@@ -45,7 +45,7 @@ port=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"
 url=http://127.0.0.1:$port
 
 echo "== a snapshot before the load"
-"$bin/../debug/examples/snapshot_probe" "$port" | tee "$root/before"
+"$bin/../debug/examples/snapshot_probe" "$port" "$root/d" | tee "$root/before"
 grep -q 'views=[1-9]' "$root/before"
 
 echo "== fill the blocking pool with work waiting on the repository lock"
@@ -63,7 +63,7 @@ done
 [ -n "$full" ] || { echo "the blocking pool never filled ($q)" >&2; exit 1; }
 
 echo "== while it is full"
-"$bin/../debug/examples/snapshot_probe" "$port" | tee "$root/during"
+"$bin/../debug/examples/snapshot_probe" "$port" "$root/d" | tee "$root/during"
 grep -q 'views=[1-9]' "$root/during" || { echo "empty snapshot" >&2; exit 1; }
 # Into a file first: `tee | grep -q` under pipefail fails when grep stops reading early.
 m status > "$root/status"; cat "$root/status"

@@ -72,6 +72,7 @@ fn serve(d: &Arc<Daemon>) -> u16 {
             .map(|p| port = p as u16)
             .is_some()
     });
+    support::remember_secret(port, d);
     port
 }
 
@@ -109,7 +110,7 @@ fn the_graph_view_carries_nodes_edges_and_zones_and_follows_changes() {
     let c2 = file(&d, "third", vec![a]);
     let port = serve(&d);
 
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.hello(0, false).unwrap();
     c.subscribe(&[ViewKind::TaskGraph], "scratch", 0).unwrap();
     let g = graph_with(&mut c, 3);
@@ -155,7 +156,7 @@ fn a_landed_task_is_left_out_and_counted_and_lanes_run_by_priority() {
     assert_eq!(state_of(&d, done), State::Landed);
     let port = serve(&d);
 
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.hello(0, false).unwrap();
     c.subscribe(&[ViewKind::TaskGraph], "scratch", 0).unwrap();
     let g = graph_with(&mut c, 2);
@@ -190,7 +191,7 @@ fn a_card_lists_every_blocker_and_a_summary() {
     );
     let port = serve(&d);
 
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.hello(0, false).unwrap();
     c.subscribe(&[ViewKind::TaskGraph], "scratch", 0).unwrap();
     let g = graph_with(&mut c, 2);

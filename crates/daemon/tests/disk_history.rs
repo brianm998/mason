@@ -19,7 +19,12 @@ fn get(s: &Scratch, path: &str) -> Value {
             .unwrap();
     let port = info["port"].as_u64().unwrap();
     let mut c = std::net::TcpStream::connect(("127.0.0.1", port as u16)).unwrap();
-    write!(c, "GET {path} HTTP/1.0\r\nHost: x\r\n\r\n").unwrap();
+    write!(
+        c,
+        "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nx-mason-secret: {}\r\n\r\n",
+        owner_secret_in(&s.data_dir)
+    )
+    .unwrap();
     let mut body = String::new();
     c.read_to_string(&mut body).unwrap();
     serde_json::from_str(body.split("\r\n\r\n").nth(1).unwrap()).unwrap()

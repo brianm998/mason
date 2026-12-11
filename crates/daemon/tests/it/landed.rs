@@ -58,6 +58,7 @@ fn serve(d: &Arc<Daemon>) -> u16 {
             .map(|p| port = p as u16)
             .is_some()
     });
+    support::remember_secret(port, d);
     port
 }
 
@@ -110,7 +111,7 @@ fn the_landed_view_lists_landed_tasks_newest_first_and_not_queued_ones() {
     }
     let port = serve(&d);
 
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.hello(0, false).unwrap();
     c.subscribe(&[ViewKind::Landed], "scratch", 0).unwrap();
     let l = landed_with(&mut c, 2);
