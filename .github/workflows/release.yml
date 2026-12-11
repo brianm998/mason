@@ -499,8 +499,7 @@ jobs:
           grep -E '\.desktop$' "$RUNNER_TEMP/files.txt"
           sudo dpkg -r mason-monitor
           # dpkg -L still succeeds for a removed package whose config files are kept: test the status.
-          status=$(dpkg-query -W -f='${Status}' mason-monitor 2>/dev/null || true)
-          if [ "$status" = "install ok installed" ]; then echo "package still installed"; exit 1; fi
+          if status=$(dpkg-query -W -f='${Status}' mason-monitor 2>/dev/null) && [ "$status" = "install ok installed" ]; then echo "package still installed"; exit 1; fi
           test ! -e "$root"
 
   compose-msi-e2e:
