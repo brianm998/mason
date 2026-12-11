@@ -274,6 +274,12 @@ impl LandingConfig {
         self.tier("clients").map(|t| t.suites.as_slice())
     }
 
+    /// Suites of the `exit` tier (decision 2161): run over a batch's union once on the merged
+    /// tree, whatever the impact map says, unless the union is docs only.
+    pub fn exit_suites(&self) -> Option<&[String]> {
+        self.tier("exit").map(|t| t.suites.as_slice())
+    }
+
     /// Does the batch tier narrow (s804)?
     pub fn narrows(&self) -> bool {
         self.tier("batch").is_some_and(|t| t.narrow)
@@ -645,6 +651,24 @@ pub fn service_problems(c: &LandingConfig, remote: bool, host: bool, ci: bool) -
         p.push(format!("mode `{}` needs a `[host]` section in the project file: the git host that opens the pull requests", m.name()));
     }
     p
+}
+
+/// Tier names the landing code reads. A tier with another name is configured and never run.
+pub const KNOWN_TIERS: &[&str] = &["batch", "clients", "exit", "lint", "node", "post-land"];
+
+/// Configured tiers that no landing code runs (decision 2161), for `mason doctor`.
+pub fn unrun_tier_problems(c: &LandingConfig) -> Vec<String> {
+    c.tiers
+        .iter()
+        .filter(|t| !KNOWN_TIERS.contains(&t.name.as_str()))
+        .map(|t| {
+            format!(
+                "tier `{}` of .mason/landing.toml is never run by landing (it reads only {})",
+                t.name,
+                KNOWN_TIERS.join(", ")
+            )
+        })
+        .collect()
 }
 
 /// `narrow = true` needs a full-test schedule with at least one trigger (`at` or `when_quiet`):
