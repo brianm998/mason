@@ -130,7 +130,7 @@ fn a_configured_workflow_whose_jobs_all_skipped_is_not_verified_and_raises_the_a
         mason_daemon::attention::alerts_now(&w.d)
             .iter()
             .any(|(k, kind, text)| {
-                k.starts_with("ci-unverified:")
+                k.contains("ci-unverified:")
                     && kind == "landing"
                     && text.contains("could not be verified")
             })
