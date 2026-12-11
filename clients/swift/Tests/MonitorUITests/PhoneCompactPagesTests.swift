@@ -33,7 +33,7 @@ final class PhoneCompactPagesTests: XCTestCase {
         var b = Mason_V1_BatchLine()
         b.id = 3; b.running = true; b.phase = "running suites"
         b.members = ([1, 2] as [UInt64]).map { var x = Mason_V1_BatchMember(); x.task = $0; x.standing = "verifying"; return x }
-        var s = Mason_V1_SuiteLine(); s.name = "unit"
+        var s = Mason_V1_BatchSuiteProgress(); s.name = "unit"
         b.suites = [s]
         card.batches = [b]
         var l = LandingView()
