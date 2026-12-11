@@ -17,8 +17,13 @@ printf '#[test]\nfn one() { assert_eq!(a::shapes::area(), 1); }\n#[test]\nfn two
 for m in m2 m3; do printf '#[test]\nfn one() {}\n#[test]\nfn two() {}\n' > crates/a/tests/it/$m.rs; done
 cargo generate-lockfile --offline -q
 git init -q . && git add -A
+# The pick compares with origin/develop and a coverage map made there (the probe builds it, since
+# the fixture has no coverage run): commit the fixture as the base, then change `area` in the tree.
+git -c user.name=t -c user.email=t@t commit -qm base
+git update-ref refs/remotes/origin/develop HEAD
+printf 'pub fn area() -> u32 { 0 + 1 }\n' > crates/a/src/shapes.rs
 
-r=$(cd "$repo" && MASON_NARROW_PROBE_ROOT="$scratch" MASON_NARROW_PROBE_PATHS="crates/a/src/shapes.rs" \
+r=$(cd "$repo" && MASON_NARROW_PROBE_COVERED=1 MASON_NARROW_PROBE_ROOT="$scratch" MASON_NARROW_PROBE_PATHS="crates/a/src/shapes.rs" \
   cargo test -q -p mason-daemon --lib scope::tests::narrow_probe -- --exact --nocapture 2>&1 \
   | grep '^NARROW:' | head -1)
 echo "$r"

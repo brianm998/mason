@@ -27,7 +27,7 @@ jf() {  # FILTER: a python expression over the parsed document `j` on stdin
   python3 -I -c 'import json,sys; j=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"
 }
 jq_state() { sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
-fail() { echo "FAILED: $*" >&2; set +e; m task show 0 >&2 2>&1; m node list >&2 2>&1; cat "$root/ran" >&2; tail -30 "$root/masond.log" >&2; cat "$root/pushes.log" >&2 2>/dev/null; exit 1; }
+fail() { echo "FAILED: $*" >&2; set +e; m task show 0 >&2 2>&1; m node list >&2 2>&1; cat "$root/ran" >&2; tail -30 "$root/masond.log" >&2; tail -30 "$root/node.log" >&2; m task show 0 --json >&2 2>&1; find "$root/d" -name "*.log" -o -name "output*" | head -20 >&2; cat "$root/pushes.log" >&2 2>/dev/null; exit 1; }
 landed() {  # TASK
   local end=$((SECONDS + 240))
   until [ "$(m task show "$1" --json 2>/dev/null | jq_state)" = landed ]; do
