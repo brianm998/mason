@@ -85,6 +85,16 @@ jobs:
             sudo apt-get install -y minisign
             bash scripts/package/check-minisign-key.sh --sign
           fi
+      # A set-but-broken .p12 fails here, not four minutes later in macos-package's import.
+      - name: APPLE_CERTIFICATE_P12_BASE64 is a .p12 macOS can import
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE_P12_BASE64" ]; then
+            bash scripts/package/check-p12.sh
+          fi
 
   # Fails the whole run early when the tag is malformed or differs from Cargo.toml.
   version:
@@ -475,15 +485,18 @@ jobs:
           set -euxo pipefail
           bash scripts/package/apt-update.sh
           sudo apt-get install -y ./dist/mason-monitor_*.deb
-          dpkg -L mason-monitor | head -40
-          launcher=$(dpkg -L mason-monitor | grep -E '/bin/[^/]+$' | head -1)
+          # No `| head` here: head closing the pipe makes the writer fail under pipefail.
+          dpkg -L mason-monitor > "$RUNNER_TEMP/files.txt"
+          head -40 "$RUNNER_TEMP/files.txt"
+          launcher=$(grep -E -m1 '/bin/[^/]+$' "$RUNNER_TEMP/files.txt")
           test -x "$launcher"
           # jpackage strips the java launcher from the runtime (jlink --strip-native-commands);
           # the shipped runtime is identified by libjvm.
           root=$(dirname "$(dirname "$launcher")")
-          find "$root/lib/runtime" -maxdepth 3 | head -40
+          find "$root/lib/runtime" -maxdepth 3 > "$RUNNER_TEMP/runtime.txt"
+          head -40 "$RUNNER_TEMP/runtime.txt"
           test -e "$root/lib/runtime/lib/server/libjvm.so"
-          dpkg -L mason-monitor | grep -E '\.desktop$'
+          grep -E '\.desktop$' "$RUNNER_TEMP/files.txt"
           sudo dpkg -r mason-monitor
           if dpkg -L mason-monitor 2>/dev/null; then echo "package still installed"; exit 1; fi
           test ! -e "$root"
@@ -557,7 +570,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "masond --version failed ($tag)" }
             $env:MASON_DATA_DIR = Join-Path $env:RUNNER_TEMP "mason-data-$tag"
             New-Item -ItemType Directory -Force $env:MASON_DATA_DIR | Out-Null
-            $p = Start-Process "$bindir\masond.exe" -ArgumentList '--demo' -PassThru `
+            $p = Start-Process "$bindir\masond.exe" -ArgumentList '--demo','--data-dir',"`"$env:MASON_DATA_DIR`"" -PassThru `
               -RedirectStandardOutput "$env:RUNNER_TEMP\masond-$tag.log" -RedirectStandardError "$env:RUNNER_TEMP\masond-$tag.err"
             try {
               $ok = $false
@@ -616,7 +629,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'installed masond --version failed' }
           $env:MASON_DATA_DIR = Join-Path $env:RUNNER_TEMP 'mason-data-msi'
           New-Item -ItemType Directory -Force $env:MASON_DATA_DIR | Out-Null
-          $p = Start-Process "$root\masond.exe" -ArgumentList '--demo' -PassThru `
+          $p = Start-Process "$root\masond.exe" -ArgumentList '--demo','--data-dir',"`"$env:MASON_DATA_DIR`"" -PassThru `
             -RedirectStandardOutput "$env:RUNNER_TEMP\masond-msi.log" -RedirectStandardError "$env:RUNNER_TEMP\masond-msi.err"
           try {
             $ok = $false

@@ -8,21 +8,6 @@ import SwiftUI
 /// The window scene's id (`Window(id:)` in the app, `openWindow(id:)` everywhere that opens it).
 public let NewProjectWindowID = "new-project"
 
-/// The picker's "+" menu entry: start a new project.
-struct NewProjectPickerMenu: View {
-    @Environment(\.openWindow) private var openWindow
-    let model: MonitorModel
-
-    var body: some View {
-        Menu {
-            Button(NewProjectWords.pickerEntry) { openWindow(id: NewProjectWindowID) }
-        } label: { Image(systemName: "chevron.down") }
-        .menuStyle(.borderlessButton).fixedSize()
-        .disabled(!model.canStartNewProject)
-        .accessibilityIdentifier("new-project-menu")
-    }
-}
-
 /// The window scene's content: sets the theme the shared views read.
 public struct NewProjectWindow: View {
     @Environment(\.colorScheme) private var scheme

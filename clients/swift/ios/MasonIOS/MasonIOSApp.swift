@@ -106,7 +106,7 @@ struct MasonIOSApp: App {
 /// Picks the layout by device idiom and the scene's width (not the size class): the pad root
 /// (the shared `RootView` until the iPad layout exists) on an iPad at least `padMinimumWidth`
 /// wide, the phone's otherwise. Navigation lives in the model, so a switch keeps the page.
-/// A gear opens Settings.
+/// Settings is the sidebar's Settings row; a pill in the top bar shows the connection.
 struct AppRoot: View {
     let model: MonitorModel
     let session: RemoteSession
@@ -114,12 +114,11 @@ struct AppRoot: View {
     let push: PushRegistrar
     private let idiom: RootChoice.Idiom = UIDevice.current.userInterfaceIdiom == .pad ? .pad : .phone
     @State private var width = Double(UIScreen.main.bounds.width)
-    @State private var settings = false
 
     var body: some View {
         Group {
             switch RootChoice.choose(idiom: idiom, width: width) {
-            case .pad: RootView(model: model, features: .iPad)
+            case .pad: PadRootView(model: model)
             case .phone: PhoneRootView(model: model)
             }
         }
@@ -127,20 +126,12 @@ struct AppRoot: View {
         .onChange(of: width, initial: true) { _, w in
             model.adoptDefaultTextScale(PlatformFeatures.defaultTextScale(iPad: idiom == .pad, width: w))
         }
-        .overlay(alignment: .bottomTrailing) {
-            Button { settings = true } label: { Image(systemName: "gearshape").padding(12) }
-                .background(.regularMaterial, in: Circle())
-                .padding()
-                .accessibilityLabel("Daemon settings")
-        }
-        .sheet(isPresented: $settings) {
-            NavigationStack {
-                PairedDaemonSettingsView(record: session.paired.map(PairedRecord.init), host: model.linkStatus, push: push) {
-                    settings = false
-                    pairing.forget()
-                }
-                .navigationTitle("Settings")
-            }
-        }
+        .environment(\.iosChrome, IOSChrome { m in
+            AnyView(IOSSettingsScreen(model: m, record: session.paired.map(PairedRecord.init),
+                                      version: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "",
+                                      forget: { pairing.forget() }) {
+                PushSettingsSection(push: push)
+            })
+        })
     }
 }
