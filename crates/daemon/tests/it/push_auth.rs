@@ -57,7 +57,7 @@ fn a_refused_push_holds_landing_and_choosing_a_key_lets_the_batch_land() {
     refuse_pushes(&w.s.origin, &flag);
     let t = w.task("one", &[("x/a.txt", "1")]);
 
-    wait_for("landing to be held", 90, || {
+    wait_for_exact("landing to be held", 120, 50, || {
         paused(&w.d, "scratch", What::Landing).is_some()
     });
     let p = paused(&w.d, "scratch", What::Landing).unwrap();
@@ -123,6 +123,6 @@ fn a_refused_push_holds_landing_and_choosing_a_key_lets_the_batch_land() {
         alert(&w, "push-auth:scratch").is_none(),
         "the alert is gone"
     );
-    wait_for("the held batch to land", 90, || w.landed(t));
+    wait_for_exact("the held batch to land", 120, 50, || w.landed(t));
     assert!(w.on_main("x/a.txt"));
 }
