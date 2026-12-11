@@ -203,6 +203,20 @@ def check(path):
         if re.search(r"(^|[\s'\"(])\.?/?scripts/", runs, re.M) and not uses_checkout:
             p.append(f"{jn}: runs a scripts/ path but has no actions/checkout step")
 
+    e2e = jobs.get("windows-e2e", {})
+    e2e_steps = e2e.get("steps", [])
+    msi_run = "\n".join(str(s.get("run", "")) for s in e2e_steps if "msi" in str(s.get("name", "")).lower())
+    for needle in ("user PATH lacks", "-notcontains $root", "reg query", "HKCU\\Environment"):
+        if needle not in msi_run:
+            p.append(f"windows-e2e: msi step must contain {needle!r}")
+    if not any(
+        str(s.get("uses", "")).startswith("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02")
+        and "always()" in str(s.get("if", ""))
+        and "msi.log" in str((s.get("with") or {}).get("path", ""))
+        for s in e2e_steps
+    ):
+        p.append("windows-e2e: needs a pinned upload-artifact step (if: always()) for msi.log")
+
     al = shutil.which("actionlint")
     if al:
         r = subprocess.run([al, str(path)], capture_output=True, text=True)
