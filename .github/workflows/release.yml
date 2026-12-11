@@ -182,7 +182,8 @@ jobs:
           data="$RUNNER_TEMP/mason-data"
           mkdir -p "$data"
           export MASON_DATA_DIR="$data"
-          masond --demo > "$RUNNER_TEMP/masond.log" 2>&1 &
+          trap 'echo "::group::masond.log"; cat "$RUNNER_TEMP/masond.log" || true; echo "::endgroup::"' ERR
+          masond --demo --data-dir "$data" > "$RUNNER_TEMP/masond.log" 2>&1 &
           pid=$!
           for _ in $(seq 1 60); do mason status >/dev/null 2>&1 && break; sleep 1; done
           mason status
@@ -347,7 +348,8 @@ jobs:
           masond --version
           export MASON_DATA_DIR="$RUNNER_TEMP/mason-data"
           mkdir -p "$MASON_DATA_DIR"
-          masond --demo > "$RUNNER_TEMP/masond.log" 2>&1 &
+          trap 'echo "::group::masond.log"; cat "$RUNNER_TEMP/masond.log" || true; echo "::endgroup::"' ERR
+          masond --demo --data-dir "$MASON_DATA_DIR" > "$RUNNER_TEMP/masond.log" 2>&1 &
           pid=$!
           for _ in $(seq 1 60); do mason status >/dev/null 2>&1 && break; sleep 1; done
           mason status
