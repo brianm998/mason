@@ -14,6 +14,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s23.XXXXXX); daemon=""; pids=()
+export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   for p in "${pids[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done
