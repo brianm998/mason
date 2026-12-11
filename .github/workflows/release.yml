@@ -278,7 +278,14 @@ jobs:
         run: |
           set -e
           mkdir -p "$RUNNER_TEMP/private_keys"
-          printf '%s' "$KEY_P8" > "$RUNNER_TEMP/private_keys/AuthKey_${KEY_ID}.p8"
+          # Raw .p8 text, as ios-testflight.yml takes it; a base64 copy (what the setup prompt
+          # shows how to make) is decoded so either form works.
+          if printf '%s' "$KEY_P8" | grep -q 'PRIVATE KEY'; then
+            printf '%s' "$KEY_P8" > "$RUNNER_TEMP/private_keys/AuthKey_${KEY_ID}.p8"
+          else
+            printf '%s' "$KEY_P8" | base64 --decode > "$RUNNER_TEMP/private_keys/AuthKey_${KEY_ID}.p8"
+          fi
+          chmod 0600 "$RUNNER_TEMP/private_keys/AuthKey_${KEY_ID}.p8"
       - name: Build, sign and notarize
         env:
           APPLE_API_KEY_PATH: ${{ runner.temp }}/private_keys/AuthKey_${{ secrets.ASC_KEY_ID }}.p8
