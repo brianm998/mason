@@ -52,6 +52,15 @@ final class IPadSnapshotTests: XCTestCase {
         }
     }
 
+    func testTopBarFitsPortraitAndNarrowerWidthsAtTheirDefaultScale() {
+        for width in [1024.0, 820.0] {
+            let m = model()
+            m.adoptDefaultTextScale(PlatformFeatures.defaultTextScale(iPad: true, width: width))
+            let least = IPadSnapshot.topBarLeastWidth(m)
+            XCTAssertLessThanOrEqual(least, CGFloat(width), "the top bar needs at least \(least) pt of \(width)")
+        }
+    }
+
     func testTopBarFitsEveryIPadWidth() {
         let least = IPadSnapshot.topBarLeastWidth(model())
         for size in IPadSnapshot.sizes {

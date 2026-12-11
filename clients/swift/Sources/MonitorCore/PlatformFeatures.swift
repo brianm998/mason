@@ -20,6 +20,16 @@ public struct PlatformFeatures: Equatable, Sendable {
     /// preference always wins.
     public static let iPadTextScale = 0.9
 
+    /// The default text scale for a scene `width` points wide: an iPhone is 1.0; an iPad is 0.9 at
+    /// 1180 pt (the 11" landscape), 1.0 from 1366 pt (the 13" landscape) up, in between linearly,
+    /// and never below 0.8 (the model's floor; the 820 pt portrait width gets it). A stored user
+    /// choice wins over this; the model applies it only when there is none.
+    public static func defaultTextScale(iPad: Bool, width: Double) -> Double {
+        guard iPad else { return 1.0 }
+        let s = 0.9 + (width - 1180) / (1366 - 1180) * 0.1
+        return (min(1.0, max(0.8, s)) * 10).rounded() / 10
+    }
+
     /// The least a tappable control's hit area is, in points (Apple's touch guideline).
     public static let minTouchTarget = 44.0
 

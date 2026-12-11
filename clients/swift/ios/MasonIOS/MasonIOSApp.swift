@@ -51,7 +51,7 @@ struct MasonIOSApp: App {
     @Environment(\.scenePhase) private var phase
 
     init() {
-        let model = MonitorModel(preferences: DefaultsPreferences(), defaultTextScale: PlatformFeatures.iPadTextScale)
+        let model = MonitorModel(preferences: DefaultsPreferences(), defaultTextScale: PlatformFeatures.defaultTextScale(iPad: UIDevice.current.userInterfaceIdiom == .pad, width: Double(UIScreen.main.bounds.width)))
         let store = DefaultsPairedStore()
         let tokens = KeychainTokenStore()
         let source = BonjourServiceSource()
@@ -101,22 +101,29 @@ struct MasonIOSApp: App {
     }
 }
 
-/// Picks the layout by horizontal size class: regular is the iPad root (the shared
-/// `RootView` until the iPad layout exists), compact is the phone's. A gear opens Settings.
+/// Picks the layout by device idiom and the scene's width (not the size class): the pad root
+/// (the shared `RootView` until the iPad layout exists) on an iPad at least `padMinimumWidth`
+/// wide, the phone's otherwise. Navigation lives in the model, so a switch keeps the page.
+/// A gear opens Settings.
 struct AppRoot: View {
     let model: MonitorModel
     let session: RemoteSession
     let pairing: PairingModel
     let push: PushRegistrar
-    @Environment(\.horizontalSizeClass) private var sizeClass
+    private let idiom: RootChoice.Idiom = UIDevice.current.userInterfaceIdiom == .pad ? .pad : .phone
+    @State private var width = Double(UIScreen.main.bounds.width)
     @State private var settings = false
 
     var body: some View {
         Group {
-            switch RootChoice.choose(regularWidth: sizeClass.map { $0 == .regular }) {
+            switch RootChoice.choose(idiom: idiom, width: width) {
             case .pad: RootView(model: model, features: .iPad)
             case .phone: PhoneRootView(model: model)
             }
+        }
+        .onGeometryChange(for: Double.self) { Double($0.size.width) } action: { width = $0 }
+        .onChange(of: width, initial: true) { _, w in
+            model.adoptDefaultTextScale(PlatformFeatures.defaultTextScale(iPad: idiom == .pad, width: w))
         }
         .overlay(alignment: .bottomTrailing) {
             Button { settings = true } label: { Image(systemName: "gearshape").padding(12) }
