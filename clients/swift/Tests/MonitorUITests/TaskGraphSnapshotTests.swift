@@ -189,14 +189,18 @@ final class TaskGraphSnapshotTests: XCTestCase {
         let rep = try XCTUnwrap(render(TaskGraphMiniView(model: m, graph: v).frame(width: 400).background(Color.white)))
         XCTAssertEqual(rep.pixelsWide, 400)
         XCTAssertEqual(CGFloat(rep.pixelsHigh), TaskGraphMini.height, accuracy: 1)
-        let g = TaskGraphGeometry(v, vertical: false, textZoom: 1, size: .xs)
-        let r = g.cardRect(v.nodes[3])
+        // ImageRenderer does not draw a ScrollView's content, so the canvas itself is drawn at xs.
+        let g = TaskGraphGeometry(v, vertical: false, textZoom: 1, size: TaskGraphMini.size)
+        let canvas = try XCTUnwrap(render(TaskGraphCanvas(model: nil, graph: v, size: TaskGraphMini.size)
+            .background(Color.white)))
+        let r = g.cardRect(v.nodes[1])
         XCTAssertEqual(r.width, 64, accuracy: 0.5)
         XCTAssertEqual(r.height, 28, accuracy: 0.5)
+        XCTAssertTrue(close(rgb(canvas, CGPoint(x: r.midX, y: r.midY)), expected(theme.graph(.running))))
         // The heading row above the cards holds ink (icon and zone names).
         var ink = false
-        for x in stride(from: 0, to: 400, by: 2) { for y in 0..<Int(g.cardRect(v.nodes[0]).minY) - 2 {
-            if rgb(rep, CGPoint(x: x, y: y)).contains(where: { $0 < 0.9 }) { ink = true }
+        for x in stride(from: 0, to: Int(g.canvasSize.width), by: 2) { for y in 0..<Int(r.minY) - 2 {
+            if rgb(canvas, CGPoint(x: x, y: y)).contains(where: { $0 < 0.9 && $0 >= 0 }) { ink = true }
         } }
         XCTAssertTrue(ink)
     }
