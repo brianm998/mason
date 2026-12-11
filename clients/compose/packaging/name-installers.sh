@@ -18,14 +18,14 @@ patch_deb() {
   dpkg-deb -R "$deb" "$d"
   for s in postinst prerm postrm; do
     [ -f "$d/DEBIAN/$s" ] || continue
-    sed -E -i.bak '/^[[:space:]]*(xdg-desktop-menu|xdg-icon-resource|xdg-desktop-icon|xdg-mime)[[:space:]]/{
-/\|\|[[:space:]]*true[[:space:]]*$/!s/$/ || true/
-}' "$d/DEBIAN/$s"
-    rm -f "$d/DEBIAN/$s.bak"
-    # A continued line would get `|| true` in the wrong place: refuse rather than ship it.
+    # A continued line cannot be wrapped on one line: refuse rather than ship it.
     if grep -E '^[[:space:]]*xdg-.*\\$' "$d/DEBIAN/$s" >/dev/null; then
       echo "name-installers: $s has a continued xdg line" >&2; exit 1
     fi
+    sed -E -i.bak '/^[[:space:]]*(xdg-desktop-menu|xdg-icon-resource|xdg-desktop-icon|xdg-mime)[[:space:]]/{
+s/^([[:space:]]*)(.*)$/\1if ! \2; then echo "name-installers: menu registration skipped" >\&2; fi/
+}' "$d/DEBIAN/$s"
+    rm -f "$d/DEBIAN/$s.bak"
   done
   dpkg-deb --root-owner-group -b "$d" "$deb.new" >/dev/null
   mv "$deb.new" "$deb"; rm -rf "$d"

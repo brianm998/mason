@@ -125,7 +125,7 @@ def check(path):
         p.append("compose-deb-e2e must check lib/runtime/lib/server/libjvm.so")
     if "jvm.dll" not in json.dumps(jobs.get("compose-msi-e2e", {})):
         p.append("compose-msi-e2e must check runtime\\bin\\server\\jvm.dll")
-    if "|| true" not in (ROOT / "clients/compose/packaging/name-installers.sh").read_text():
+    if "if ! " not in (ROOT / "clients/compose/packaging/name-installers.sh").read_text():
         p.append("name-installers.sh must make the .deb's xdg menu calls best-effort")
 
     for jn, j in jobs.items():
