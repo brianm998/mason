@@ -162,7 +162,7 @@ struct PhoneChrome: ViewModifier {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                if ios != nil { ToolbarItem(placement: .topBarLeading) { ConnectionPillView(model: model) } }
+                if ios != nil { ToolbarItem(placement: .navigation) { ConnectionPillView(model: model) } }
                 ToolbarItem(placement: .principal) { PhoneStatusLine(model: model, open: open) }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
