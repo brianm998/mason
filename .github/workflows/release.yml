@@ -81,7 +81,7 @@ jobs:
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
           if [ -n "$MINISIGN_SECRET_KEY" ]; then
-            sudo apt-get update
+            bash scripts/package/apt-update.sh
             sudo apt-get install -y minisign
             bash scripts/package/check-minisign-key.sh --sign
           fi
