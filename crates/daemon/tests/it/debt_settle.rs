@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! #2359: skip debts settle from the landing batch's whole run and from a red that is not the
+//! task's, and stop being retried after repeated reds on the same tests. Fixture store, no
+//! suite runs; nothing here waits for time to pass.
+
+use crate::support;
+use mason_daemon::suites;
+use mason_daemon::Daemon;
+use mason_landing::git;
+use serde_json::json;
+use std::sync::Arc;
+use support::*;
+
+const DEF: &str = r#"schema = 1
+start = "develop"
+
+[resource.compile]
+count = 1
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+suites = ["checks"]
+uses = { compile = 1 }
+on_red = "develop"
+max_rounds = 4
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+
+[suite.checks]
+command = "sh checks.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
+"#;
+
+const WHOLE: &str = "full|checks|fast=false|narrow=whole";
+
+fn world() -> (Scratch, Arc<Daemon>) {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    s.push_files(
+        &[
+            (".mason/mason.toml", DEF),
+            ("checks.sh", "echo 1..1\necho 'ok 1 - a'\n"),
+        ],
+        "setup",
+    );
+    let d = s.start_with(|c| {
+        c.debt_interval = std::time::Duration::ZERO;
+        c.debt_red_backoff = std::time::Duration::from_secs(3600);
+    });
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    (s, d)
+}
+
+fn tip(d: &Arc<Daemon>) -> String {
+    let p = d.project(d.project_id_by_name("scratch").unwrap()).unwrap();
+    git::run(&p.path, &["rev-parse", &p.base_ref()])
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+/// An open `suite:checks` debt of task `task`, landed at the base tip.
+fn landed_debt(d: &Arc<Daemon>, task: u64) -> u64 {
+    let id = d
+        .store
+        .add_debt(
+            task,
+            "scratch",
+            "suite:checks",
+            "skipped",
+            "brian",
+            false,
+            0,
+        )
+        .unwrap();
+    d.store.set_debt_landed(id, &tip(d)).unwrap();
+    id
+}
+
+fn row(d: &Arc<Daemon>, id: u64) -> mason_store::DebtRow {
+    d.store
+        .debts(None, false)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap()
+}
+
+fn now() -> u64 {
+    mason_daemon::daemon::now_ms()
+}
+
+fn tests(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn a_debt_whose_landing_batch_ran_the_suite_whole_and_green_settles() {
+    let (_s, d) = world();
+    let id = landed_debt(&d, 101);
+    assert_eq!(suites::settle_debts(&d), 0);
+    // A green whole run over a different head proves nothing for this task.
+    d.store
+        .put_batch_run("scratch", "b", "101@other", WHOLE, true, "{}", now())
+        .unwrap();
+    assert_eq!(suites::settle_debts(&d), 0);
+    let key = format!("101@{}", tip(&d));
+    d.store
+        .put_batch_run("scratch", "b", &key, WHOLE, true, "{}", now())
+        .unwrap();
+    assert_eq!(suites::settle_debts(&d), 1);
+    let r = row(&d, id);
+    assert_eq!(r.status, "paid");
+    assert!(
+        r.how.contains("landing batch") && r.how.contains("ran it whole"),
+        "{}",
+        r.how
+    );
+}
+
+#[test]
+fn a_batch_that_was_stopped_or_split_for_the_suite_settles_nothing() {
+    let (_s, d) = world();
+    let id = landed_debt(&d, 101);
+    let key = format!("101@{}", tip(&d));
+    let stopped = json!({"notes": ["checks: skipped by the owner (debt #9)"]}).to_string();
+    d.store
+        .put_batch_run("scratch", "b", &key, WHOLE, true, &stopped, now())
+        .unwrap();
+    d.store
+        .put_batch_run("scratch", "b", &key, "split|alone=None", true, "{}", now())
+        .unwrap();
+    d.store
+        .put_batch_run("scratch", "b2", &key, WHOLE, false, "{}", now())
+        .unwrap();
+    assert_eq!(suites::settle_debts(&d), 0);
+    assert_eq!(row(&d, id).status, "open");
+}
+
+#[test]
+fn a_red_only_on_a_known_red_settles() {
+    let (_s, d) = world();
+    let id = landed_debt(&d, 102);
+    d.store
+        .put_suite_red(
+            "scratch",
+            "checks",
+            &tip(&d),
+            &tests(&["suite::known_flaky"]),
+            now(),
+        )
+        .unwrap();
+    assert_eq!(suites::settle_debts(&d), 0, "not known red yet");
+    d.store
+        .put_quarantine(
+            "checks",
+            "suite::known_flaky",
+            "owner",
+            now() + 86_400_000,
+            "fix",
+            now(),
+        )
+        .unwrap();
+    assert_eq!(suites::settle_debts(&d), 1);
+    let r = row(&d, id);
+    assert_eq!(r.status, "paid");
+    assert!(r.how.starts_with("red only on base reds"), "{}", r.how);
+}
+
+#[test]
+fn a_red_on_a_test_the_task_touched_stays_open_however_often_it_repeats() {
+    let (_s, d) = world();
+    let id = landed_debt(&d, 103);
+    // `echo` is a line of the file the landing commit added.
+    let red = tests(&["checks::echo"]);
+    d.store
+        .put_suite_red("scratch", "checks", &tip(&d), &red, now())
+        .unwrap();
+    for _ in 0..4 {
+        d.store.debt_red_run(id, now(), &red).unwrap();
+    }
+    assert_eq!(suites::settle_debts(&d), 0);
+    assert_eq!(row(&d, id).status, "open");
+}
+
+#[test]
+fn a_red_outside_the_task_settles_only_after_it_repeats() {
+    let (_s, d) = world();
+    let id = landed_debt(&d, 104);
+    let red = tests(&["other::unrelated_thing"]);
+    d.store
+        .put_suite_red("scratch", "checks", &tip(&d), &red, now())
+        .unwrap();
+    d.store.debt_red_run(id, now(), &red).unwrap();
+    assert_eq!(suites::settle_debts(&d), 0, "one red run is not enough");
+    d.store.debt_red_run(id, now(), &red).unwrap();
+    assert_eq!(suites::settle_debts(&d), 1);
+    assert!(
+        row(&d, id).how.contains("outside the task"),
+        "{}",
+        row(&d, id).how
+    );
+}
+
+#[test]
+fn a_red_that_names_no_test_never_settles() {
+    let (_s, d) = world();
+    let id = landed_debt(&d, 105);
+    d.store
+        .put_suite_red("scratch", "checks", &tip(&d), &[], now())
+        .unwrap();
+    d.store.debt_red_run(id, now(), &[]).unwrap();
+    d.store.debt_red_run(id, now(), &[]).unwrap();
+    assert_eq!(suites::settle_debts(&d), 0);
+}
+
+#[test]
+fn three_reds_on_the_same_tests_stop_the_retries_and_raise_one_line() {
+    let (_s, d) = world();
+    let a = landed_debt(&d, 106);
+    let b = landed_debt(&d, 107);
+    let same = tests(&["x::one", "x::two"]);
+    suites::mark_tried_covering(&d, "scratch", "checks", &same);
+    suites::mark_tried_covering(&d, "scratch", "checks", &tests(&["x::two", "x::one"]));
+    assert_eq!(row(&d, a).red_streak, 2);
+    assert_eq!(row(&d, a).stuck_at, 0);
+    assert!(suites::stuck_debts_text(&d).is_none());
+    // A different set of tests starts the count again.
+    suites::mark_tried_covering(&d, "scratch", "checks", &tests(&["x::three"]));
+    assert_eq!(row(&d, a).red_streak, 1);
+    for _ in 0..2 {
+        suites::mark_tried_covering(&d, "scratch", "checks", &tests(&["x::three"]));
+    }
+    for id in [a, b] {
+        assert_eq!(row(&d, id).red_streak, 3);
+        assert!(row(&d, id).stuck_at > 0);
+    }
+    // Nothing is picked for a stopped debt, and one attention line names them and the test.
+    assert_eq!(suites::next_due_debt(&d), None);
+    let text = suites::stuck_debts_text(&d).unwrap();
+    assert!(
+        text.contains(&format!("#{a}")) && text.contains(&format!("#{b}")),
+        "{text}"
+    );
+    assert!(text.contains("x::three"), "{text}");
+    let alerts = mason_daemon::attention::alerts_now(&d);
+    assert_eq!(alerts.iter().filter(|x| x.0 == "debts-stuck").count(), 1);
+}

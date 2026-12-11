@@ -1491,6 +1491,9 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             }
         }
     }
+    if let Some(text) = crate::suites::stuck_debts_text(d) {
+        out.push(("debts-stuck".into(), "notice".into(), text));
+    }
     out.extend(crate::diagnose::alerts(d));
     out.extend(crate::plugins::approval_alerts(d));
     out.extend(crate::redwatch::alerts(d));
