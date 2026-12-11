@@ -596,6 +596,10 @@ fn working_pair_scripted(
         r#"{"rust":["1.96.0"],"xcode":[],"java":[]}"#,
     );
     std::env::set_var("MASON_NODE_POLL_MS", "50");
+    // The node reads the machine's memory pressure and swap; a busy machine
+    // must not make it refuse a test's job.
+    std::env::set_var("MASON_TEST_MEM_PRESSURE", "1");
+    std::env::set_var("MASON_TEST_SWAP_USED_MB", "0");
     let p = pair_scripted(project, on_coordinator, on_node_daemon, on_node);
     std::fs::write(
         p.sa.config_dir.join("daemon.toml"),
