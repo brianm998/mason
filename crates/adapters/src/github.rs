@@ -2009,6 +2009,24 @@ impl GitHub {
         }
     }
 
+    /// The commit a branch points at (`GET /branches/{branch}`).
+    pub fn branch_sha(&self, branch: &str) -> Result<String, ApiError> {
+        let b = branch
+            .replace('%', "%25")
+            .replace('/', "%2F")
+            .replace(' ', "%20");
+        let v = self.json(Request::get(&self.url(&format!("/branches/{b}"))))?;
+        v["commit"]["sha"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorKind::Unavailable,
+                    format!("branch {branch} has no commit"),
+                )
+            })
+    }
+
     /// Delete the Actions caches saved by `git_ref`, so a deleted run branch leaves none behind:
     /// list them (`GET /actions/caches?ref=`) and delete each by id
     /// (`DELETE /actions/caches/{id}`). GitHub's bulk `DELETE /actions/caches` needs a cache
