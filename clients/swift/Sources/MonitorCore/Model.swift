@@ -1175,13 +1175,23 @@ public final class MonitorModel {
     }
 
     /// Send a message now (the composer decides whether it is sent or queued: `submitChat`).
-    public func sendOwnerMessage(_ text: String) {
+    public func sendOwnerMessage(_ text: String, answers: UInt64? = nil) {
         guard let id = ownerSessionDialog, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         ownerSession?.working = true
         var c = Mason_V1_Command()
         c.id = "osession-send:\(id)"
-        c.raw = .with { $0.method = "POST"; $0.path = "/sessions/\(id)/messages"; $0.json = "{\"text\":\(Self.jsonString(text))}" }
+        let extra = answers.map { ",\"answers\":\($0)" } ?? ""
+        c.raw = .with { $0.method = "POST"; $0.path = "/sessions/\(id)/messages"; $0.json = "{\"text\":\(Self.jsonString(text))\(extra)}" }
         send(c)
+    }
+
+    /// An option or Other text of a choices card: the same path as a typed message (queued while a
+    /// turn is in flight), carrying the card's row id.
+    public func answerChoices(card: UInt64, text: String) {
+        guard let s = ownerSession, ChatControls.openCard(s)?.id == card,
+              !chatComposer.queued.contains(where: { $0.answers == card })
+        else { return }
+        if let t = chatComposer.submitAnswer(text, to: card, working: s.working) { sendOwnerMessage(t, answers: card) }
     }
 
     /// Return in the composer: send the draft, or queue it while a turn is in flight.
@@ -1236,7 +1246,7 @@ public final class MonitorModel {
     func chatChanged(wasWorking: Bool) {
         guard let s = ownerSession else { return }
         if s.ended { chatComposer.clearQueue(); return }
-        if wasWorking, !s.working, let next = chatComposer.turnEnded() { sendOwnerMessage(next) }
+        if wasWorking, !s.working, let next = chatComposer.turnEndedMessage() { sendOwnerMessage(next.text, answers: next.answers) }
     }
 
     // MARK: the pipeline review popup (#2082)
