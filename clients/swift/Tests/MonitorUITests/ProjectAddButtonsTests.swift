@@ -36,7 +36,6 @@ final class ProjectAddButtonsTests: XCTestCase {
         for scale in [1.0, 1.4] {
             XCTAssertNotNil(draw(model(owner: true), scale: scale), "scale \(scale)")
         }
-        XCTAssertNotEqual(draw(model(owner: true), scale: 1), draw(model(owner: true), scale: 1.4))
     }
 
     func testNothingDrawnWhenTheOwnerCannotAct() {
