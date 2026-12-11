@@ -248,6 +248,7 @@ mod run_check_kinds;
 mod run_check_own_exits;
 mod runner_limit;
 mod s1746_short_grant;
+mod schema_rollback;
 mod script_release;
 mod second_stage;
 mod selfguard;

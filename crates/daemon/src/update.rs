@@ -342,6 +342,76 @@ impl Runtimes {
         }
     }
 
+    /// What `sha` can read, from its `COMPAT` file (absent for a runtime built before #2376).
+    pub fn compat(&self, sha: &str) -> Option<Compat> {
+        let t = std::fs::read_to_string(self.dir(sha).join("COMPAT")).ok()?;
+        Compat::parse(&t)
+    }
+
+    /// Ask the build itself (`masond compat`) what it reads and record it as `COMPAT` in `dir`.
+    /// Best effort: a build that cannot answer is simply treated as one that cannot be asked.
+    pub fn write_compat(dir: &Path) {
+        let Ok(out) = Command::new(dir.join("masond")).arg("compat").output() else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        if out.status.success() && Compat::parse(&text).is_some() {
+            let _ = std::fs::write(dir.join("COMPAT"), text);
+        }
+    }
+
+    /// The pre-takeover backup recorded for the takeover into `target`: the database as it was
+    /// before `target` ever opened it, so readable by the runtime it replaced.
+    pub fn backup_for(&self, target: &str) -> Option<PathBuf> {
+        self.read(&format!("backup-for-{target}"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+    }
+
+    pub fn set_backup_for(&self, target: &str, backup: &Path) {
+        let _ = atomic_write(
+            &self.root.join(format!("backup-for-{target}")),
+            &backup.display().to_string(),
+        );
+    }
+
+    /// The runtimes a start may go back to, in the order to try: `previous`, then every other
+    /// complete runtime newest first. `current` itself is left out.
+    pub fn candidates(&self, current: &str) -> Vec<Candidate> {
+        let bad = self.bad();
+        let mut names: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                let ready = e.path().join("READY");
+                let at = std::fs::metadata(&ready).ok()?.modified().ok()?;
+                Some((at, name))
+            })
+            .collect();
+        names.sort_by(|a, b| b.cmp(a));
+        let mut order: Vec<String> = vec![];
+        if let Some(p) = self.previous() {
+            order.push(p);
+        }
+        for (_, n) in names {
+            if !order.contains(&n) {
+                order.push(n);
+            }
+        }
+        order
+            .into_iter()
+            .filter(|n| n != current)
+            .map(|sha| Candidate {
+                ready: self.is_ready(&sha),
+                bad: bad.contains(&sha),
+                compat: self.compat(&sha),
+                sha,
+            })
+            .collect()
+    }
+
     /// A note for the next daemon to raise as an alert (it is read once).
     pub fn leave_alert(&self, text: &str) {
         let _ = std::fs::create_dir_all(&self.root);
@@ -684,6 +754,8 @@ pub fn build(cfg: &UpdateCfg, rt: &Runtimes, sha: &str) -> Result<(), String> {
         sign_installed(&dest.join(b), cfg.sign_identity.as_deref())?;
     }
     std::fs::write(dest.join("SHA"), sha).map_err(|e| e.to_string())?;
+    // What this build can read, asked of the build itself (#2376), before it is marked complete.
+    Runtimes::write_compat(&dest);
     std::fs::write(dest.join("READY"), "").map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(rt.dir(sha));
     std::fs::rename(&dest, rt.dir(sha)).map_err(|e| e.to_string())?;
@@ -1018,8 +1090,11 @@ pub struct Boots {
 pub struct Boot {
     pub at_ms: u64,
     pub sha: String,
-    /// `start`, `healthy` or `refused` (a start that declined to run: not a crash).
+    /// `start`, `healthy`, `refused` (a start that declined to run: not a crash) or
+    /// `incompatible` (the database is from a newer build: not a crash either, #2376).
     pub event: String,
+    /// On a `healthy` line: the database's schema version while it ran (absent on older lines).
+    pub schema: Option<u32>,
 }
 
 impl Boots {
@@ -1030,6 +1105,12 @@ impl Boots {
     }
 
     pub fn record(&self, at_ms: u64, sha: &str, event: &str) {
+        self.record_with(at_ms, sha, event, None);
+    }
+
+    /// `record`, with the database's schema version as a fourth field (older loaders read only
+    /// the first three).
+    pub fn record_with(&self, at_ms: u64, sha: &str, event: &str, schema: Option<u32>) {
         use std::io::Write;
         if let Some(p) = self.path.parent() {
             let _ = std::fs::create_dir_all(p);
@@ -1039,7 +1120,10 @@ impl Boots {
             .append(true)
             .open(&self.path)
         {
-            let _ = writeln!(f, "{at_ms} {sha} {event}");
+            let _ = match schema {
+                Some(v) => writeln!(f, "{at_ms} {sha} {event} {v}"),
+                None => writeln!(f, "{at_ms} {sha} {event}"),
+            };
         }
     }
 
@@ -1053,6 +1137,7 @@ impl Boots {
                     at_ms: p.next()?.parse().ok()?,
                     sha: p.next()?.to_string(),
                     event: p.next()?.to_string(),
+                    schema: p.next().and_then(|v| v.parse().ok()),
                 })
             })
             .collect()
@@ -1073,9 +1158,9 @@ pub fn crashes_in(log: &[Boot], sha: &str, now_ms: u64, window_ms: u64) -> usize
         match b.event.as_str() {
             "start" => open.push(b.at_ms),
             "healthy" | "stopped" => open.clear(),
-            // The start declined to run (a daemon already there, a port taken):
-            // it cancels the start the loader recorded just before it.
-            "refused" => {
+            // The start declined to run (a daemon already there, a port taken, a database from
+            // a newer build): it cancels the start the loader recorded just before it.
+            "refused" | "incompatible" => {
                 open.pop();
             }
             _ => {}
@@ -1089,11 +1174,110 @@ pub fn crashes_in(log: &[Boot], sha: &str, now_ms: u64, window_ms: u64) -> usize
 pub const CRASH_LIMIT: usize = 3;
 pub const CRASH_WINDOW_MS: u64 = 5 * 60 * 1000;
 
+/// What a runtime can read, or what a database needs: the schema version and the event kinds.
+/// A build's `COMPAT` file is its own; a database's comes from [`mason_store::db_needs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compat {
+    pub schema: u32,
+    pub kinds: std::collections::BTreeSet<String>,
+}
+
+/// What a database needs (the same shape as what a runtime reads).
+pub type Needs = Compat;
+
+impl Compat {
+    /// What this very build reads.
+    pub fn this_build() -> Compat {
+        Compat {
+            schema: mason_store::migrations::SCHEMA_VERSION,
+            kinds: mason_store::event_kinds()
+                .iter()
+                .map(|k| k.to_string())
+                .collect(),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::json!({"schema": self.schema, "kinds": self.kinds}).to_string()
+    }
+
+    pub fn parse(text: &str) -> Option<Compat> {
+        let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+        Some(Compat {
+            schema: u32::try_from(v["schema"].as_u64()?).ok()?,
+            kinds: v["kinds"]
+                .as_array()?
+                .iter()
+                .map(|k| k.as_str().map(String::from))
+                .collect::<Option<_>>()?,
+        })
+    }
+
+    /// What the database needs that `self` cannot read, or `None` when it can read it all.
+    pub fn lacks(&self, needs: &Needs) -> Option<String> {
+        let mut said = vec![];
+        if self.schema < needs.schema {
+            said.push(format!(
+                "reads schema up to {}, the database is at {}",
+                self.schema, needs.schema
+            ));
+        }
+        let missing: Vec<&str> = needs
+            .kinds
+            .iter()
+            .filter(|k| !self.kinds.contains(*k))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            said.push(format!(
+                "does not know the event kind(s) {}",
+                missing.join(", ")
+            ));
+        }
+        (!said.is_empty()).then(|| said.join("; "))
+    }
+}
+
+/// A runtime a start could go back to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub sha: String,
+    /// Complete: built, copied and marked.
+    pub ready: bool,
+    /// Crashed when it ran, and was rolled back from.
+    pub bad: bool,
+    /// Its `COMPAT`, absent for a runtime built before #2376.
+    pub compat: Option<Compat>,
+}
+
+/// Why `c` cannot read a database that needs `needs`, or `None` when it can. A runtime with no
+/// `COMPAT` can only read what it last ran healthy on (the schema on its `healthy` boot lines);
+/// with no such record it is treated as unable.
+pub fn cannot_read(c: &Candidate, needs: &Needs, log: &[Boot]) -> Option<String> {
+    if let Some(compat) = &c.compat {
+        return compat.lacks(needs);
+    }
+    let ran = log
+        .iter()
+        .filter(|b| b.sha == c.sha && b.event == "healthy")
+        .filter_map(|b| b.schema)
+        .max();
+    match ran {
+        Some(v) if v >= needs.schema => None,
+        Some(v) => Some(format!(
+            "has no COMPAT record and last ran healthy on schema {v}, the database is at {}",
+            needs.schema
+        )),
+        None => Some("has no COMPAT record and no record of a schema it ran on".into()),
+    }
+}
+
 /// What a start should do: run `sha` as it is, or roll back first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     Run(String),
-    /// Three crashes of `from` in the window: run `to` instead.
+    /// Three crashes of `from` in the window, or a database it cannot read: run `to` instead,
+    /// which can read the database as it is.
     RollBack {
         from: String,
         to: String,
@@ -1103,26 +1287,141 @@ pub enum Decision {
         sha: String,
         crashes: usize,
     },
+    /// Nothing that exists can read the database: set it aside, put back the backup taken
+    /// before `from` took over, and run `to` (the runtime that backup belongs to).
+    Restore {
+        from: String,
+        to: String,
+        backup: PathBuf,
+        why: String,
+    },
+    /// Nothing can read the database and there is no backup to go back to: run nothing new.
+    Stranded {
+        from: String,
+        why: String,
+    },
 }
 
-/// Called at a managed start, before this start is recorded: the earlier
-/// starts of `current` that died, three within five minutes, mean it is rolled back.
-pub fn decide(current: &str, previous: Option<&str>, log: &[Boot], now_ms: u64) -> Decision {
+/// Called at a managed start, before this start is recorded: the earlier starts of `current`
+/// that died, three within five minutes, mean it is rolled back; so does a last boot that was
+/// refused for a newer database (`incompatible`), at once.
+///
+/// `needs` is what the database needs (`None`: it cannot be read, as on a first start).
+/// `cands` are the runtimes to go back to, in the order to try (`previous` first). A runtime is
+/// rolled back to only when it is ready, not bad, and reads the database. `backup` is the
+/// pre-takeover backup of the takeover into `current`, if there is one; it is restored to
+/// `previous` only when `previous` can read it.
+pub fn decide(
+    current: &str,
+    previous: Option<&str>,
+    log: &[Boot],
+    now_ms: u64,
+    needs: Option<&Needs>,
+    cands: &[Candidate],
+    backup: Option<(&Path, &Needs)>,
+) -> Decision {
     let crashes = crashes_in(log, current, now_ms, CRASH_WINDOW_MS);
-    if crashes >= CRASH_LIMIT {
-        match previous {
-            Some(p) => Decision::RollBack {
+    let refused = log
+        .iter()
+        .rfind(|b| b.sha == current)
+        .is_some_and(|b| b.event == "incompatible");
+    if crashes < CRASH_LIMIT && !refused {
+        return Decision::Run(current.into());
+    }
+    let usable: Vec<&Candidate> = cands.iter().filter(|c| c.ready && !c.bad).collect();
+    let roll = |to: &str| Decision::RollBack {
+        from: current.into(),
+        to: to.into(),
+    };
+    let Some(needs) = needs else {
+        return match usable.first() {
+            Some(c) => roll(&c.sha),
+            None if refused => Decision::Stranded {
                 from: current.into(),
-                to: p.into(),
+                why: "the database cannot be read and there is no runtime to go back to".into(),
             },
             None => Decision::RunAnyway {
                 sha: current.into(),
                 crashes,
             },
-        }
-    } else {
-        Decision::Run(current.into())
+        };
+    };
+    if let Some(c) = usable.iter().find(|c| cannot_read(c, needs, log).is_none()) {
+        return roll(&c.sha);
     }
+    if usable.is_empty() && !refused {
+        // Nothing to go back to: the old behaviour.
+        return Decision::RunAnyway {
+            sha: current.into(),
+            crashes,
+        };
+    }
+    let why = if usable.is_empty() {
+        "there is no other complete runtime".to_string()
+    } else {
+        usable
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} {}",
+                    &c.sha[..c.sha.len().min(12)],
+                    cannot_read(c, needs, log).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let restore_to = previous
+        .and_then(|p| usable.iter().find(|c| c.sha == p))
+        .filter(|c| match backup {
+            Some((_, b)) => cannot_read(c, b, log).is_none(),
+            None => false,
+        });
+    match (restore_to, backup) {
+        (Some(c), Some((path, _))) => Decision::Restore {
+            from: current.into(),
+            to: c.sha.clone(),
+            backup: path.to_path_buf(),
+            why,
+        },
+        _ => Decision::Stranded {
+            from: current.into(),
+            why,
+        },
+    }
+}
+
+/// Put the live database aside and a backup in its place (#2376). The live files (`-wal` and
+/// `-shm` with them) are moved, never deleted, to `<backups>/stranded-<now>.db`. Returns the
+/// stranded file and the last event sequence of it and of the restored copy.
+pub fn restore_database(
+    db: &Path,
+    backup: &Path,
+    backups: &Path,
+    now_ms: u64,
+) -> Result<(PathBuf, u64, u64), String> {
+    std::fs::create_dir_all(backups).map_err(|e| e.to_string())?;
+    let stranded = backups.join(format!("stranded-{now_ms}.db"));
+    let lost = last_seq_of(db);
+    let name = |p: &Path, ext: &str| {
+        let mut o = p.as_os_str().to_os_string();
+        o.push(ext);
+        PathBuf::from(o)
+    };
+    for ext in ["", "-wal", "-shm"] {
+        let from = name(db, ext);
+        if from.exists() {
+            std::fs::rename(&from, name(&stranded, ext))
+                .map_err(|e| format!("cannot move {} aside: {e}", from.display()))?;
+        }
+    }
+    std::fs::copy(backup, db)
+        .map_err(|e| format!("cannot copy {} into place: {e}", backup.display()))?;
+    Ok((stranded, lost, last_seq_of(db)))
+}
+
+fn last_seq_of(db: &Path) -> u64 {
+    mason_store::db_last_seq(db).unwrap_or(0)
 }
 
 // ---- the update itself --------------------------------------------------------------------------------------
@@ -1173,6 +1472,9 @@ pub struct Request {
     /// An exact commit instead of a channel.
     pub sha: Option<String>,
     pub rollback: bool,
+    /// Allow a move to a runtime that cannot read the live database (#2376): the loader then
+    /// goes back to a runtime that can, or restores the pre-takeover backup.
+    pub restore: bool,
     /// Build and test, but do not take over.
     pub check_only: bool,
     /// Take over without waiting for running landing batches (they are abandoned).
@@ -1298,6 +1600,23 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
             build_leased(d, &cfg, &rt, &target, promoted)?;
             (target, running)
         };
+        // A manual move back must land on a runtime that can read the live database (#2376).
+        if req.rollback && !req.restore && !req.check_only {
+            if let Ok((schema, kinds)) = mason_store::db_needs(d.cfg.store_path()) {
+                let c = Candidate {
+                    sha: target.clone(),
+                    ready: true,
+                    bad: false,
+                    compat: rt.compat(&target),
+                };
+                let needs = Needs { schema, kinds };
+                if let Some(why) = cannot_read(&c, &needs, &Boots::new(&rt).all()) {
+                    return Err(format!(
+                        "{target} cannot read the live database: it {why}. Use --restore to go there anyway"
+                    ));
+                }
+            }
+        }
         // Prove it on a copy of the real database, in a sandbox, before it is allowed near the real one.
         say(
             d,
@@ -1349,6 +1668,11 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
         if let Some(h) = &fleet {
             let wait = Duration::from_secs(cfg.update_wait_max_s);
             crate::node_fleet::deliver(d, &cfg, &target, h, wait);
+        }
+        // The database as it was before `target` takes it: what a loader puts back if nothing
+        // that exists can read what `target` leaves behind. A move back has no such backup.
+        if !req.rollback {
+            rt.set_backup_for(&target, &backup);
         }
         say(
             d,
@@ -1440,6 +1764,7 @@ fn prepare_release(
                 sign_installed(&partial.join(f), cfg.sign_identity.as_deref())?;
             }
             std::fs::write(partial.join("SHA"), &target).map_err(|e| e.to_string())?;
+            Runtimes::write_compat(&partial);
             std::fs::write(partial.join("READY"), "").map_err(|e| e.to_string())?;
             let _ = std::fs::remove_dir_all(rt.dir(&target));
             std::fs::rename(&partial, rt.dir(&target)).map_err(|e| e.to_string())
@@ -2632,7 +2957,227 @@ mod tests {
             at_ms: at,
             sha: sha.into(),
             event: ev.into(),
+            schema: None,
         }
+    }
+
+    fn cand(sha: &str, schema: u32, kinds: &[&str]) -> Candidate {
+        Candidate {
+            sha: sha.into(),
+            ready: true,
+            bad: false,
+            compat: Some(Compat {
+                schema,
+                kinds: kinds.iter().map(|k| k.to_string()).collect(),
+            }),
+        }
+    }
+
+    fn needs(schema: u32, kinds: &[&str]) -> Needs {
+        Compat {
+            schema,
+            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+        }
+    }
+
+    /// `decide` for a database nobody asked about: the plain crash rule.
+    fn plain(current: &str, previous: Option<&str>, log: &[Boot], now: u64) -> Decision {
+        let cands: Vec<Candidate> = previous
+            .map(|p| Candidate {
+                sha: p.into(),
+                ready: true,
+                bad: false,
+                compat: None,
+            })
+            .into_iter()
+            .collect();
+        decide(current, previous, log, now, None, &cands, None)
+    }
+
+    fn crashed(sha: &str) -> Vec<Boot> {
+        let m = 60_000;
+        (0..3).map(|i| boot(i * m, sha, "start")).collect()
+    }
+
+    #[test]
+    fn a_compatible_previous_is_rolled_back_to() {
+        let log = crashed("new");
+        let n = needs(5, &["a", "b"]);
+        let cands = [
+            cand("old", 5, &["a", "b", "c"]),
+            cand("older", 9, &["a", "b"]),
+        ];
+        assert_eq!(
+            decide("new", Some("old"), &log, 180_000, Some(&n), &cands, None),
+            Decision::RollBack {
+                from: "new".into(),
+                to: "old".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_previous_missing_a_kind_is_skipped_for_an_older_compatible_runtime() {
+        let log = crashed("new");
+        let n = needs(5, &["a", "b"]);
+        let cands = [cand("old", 5, &["a"]), cand("older", 6, &["a", "b"])];
+        assert_eq!(
+            decide("new", Some("old"), &log, 180_000, Some(&n), &cands, None),
+            Decision::RollBack {
+                from: "new".into(),
+                to: "older".into()
+            }
+        );
+        // A schema one behind is skipped too, and a bad or incomplete runtime never chosen.
+        let mut bad = cand("older", 6, &["a", "b"]);
+        bad.bad = true;
+        let mut unready = cand("oldest", 6, &["a", "b"]);
+        unready.ready = false;
+        let cands = [cand("old", 4, &["a", "b"]), bad, unready];
+        assert!(matches!(
+            decide("new", Some("old"), &log, 180_000, Some(&n), &cands, None),
+            Decision::Stranded { .. }
+        ));
+    }
+
+    #[test]
+    fn none_compatible_restores_the_backup_or_runs_nothing() {
+        let log = crashed("new");
+        let n = needs(7, &["a", "x"]);
+        let cands = [cand("old", 5, &["a"]), cand("older", 4, &["a"])];
+        let b = needs(5, &["a"]);
+        let backup = Path::new("/b/store-1.db");
+        match decide(
+            "new",
+            Some("old"),
+            &log,
+            180_000,
+            Some(&n),
+            &cands,
+            Some((backup, &b)),
+        ) {
+            Decision::Restore {
+                from, to, backup, ..
+            } => assert_eq!(
+                (from.as_str(), to.as_str(), backup.to_str()),
+                ("new", "old", Some("/b/store-1.db"))
+            ),
+            d => panic!("{d:?}"),
+        }
+        // No backup: nothing new runs.
+        assert!(matches!(
+            decide("new", Some("old"), &log, 180_000, Some(&n), &cands, None),
+            Decision::Stranded { .. }
+        ));
+        // A backup the previous runtime cannot read does not help either.
+        let too_new = needs(6, &["a"]);
+        assert!(matches!(
+            decide(
+                "new",
+                Some("old"),
+                &log,
+                180_000,
+                Some(&n),
+                &cands,
+                Some((backup, &too_new))
+            ),
+            Decision::Stranded { .. }
+        ));
+    }
+
+    #[test]
+    fn an_incompatible_last_boot_is_not_a_crash_but_is_not_run_either() {
+        let log = vec![
+            boot(0, "new", "start"),
+            boot(1, "new", "incompatible"),
+            boot(2, "new", "start"),
+            boot(3, "new", "incompatible"),
+        ];
+        assert_eq!(crashes_in(&log, "new", 10, CRASH_WINDOW_MS), 0);
+        let n = needs(7, &[]);
+        assert!(matches!(
+            decide(
+                "new",
+                Some("old"),
+                &log,
+                10,
+                Some(&n),
+                &[cand("old", 5, &[])],
+                None
+            ),
+            Decision::Stranded { .. }
+        ));
+        assert_eq!(
+            decide(
+                "new",
+                Some("old"),
+                &log,
+                10,
+                Some(&n),
+                &[cand("old", 8, &[])],
+                None
+            ),
+            Decision::RollBack {
+                from: "new".into(),
+                to: "old".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_runtime_without_compat_reads_only_what_it_last_ran_healthy_on() {
+        let mut healthy = boot(5, "old", "healthy");
+        healthy.schema = Some(5);
+        let log = vec![healthy];
+        let c = Candidate {
+            sha: "old".into(),
+            ready: true,
+            bad: false,
+            compat: None,
+        };
+        assert!(cannot_read(&c, &needs(5, &["a"]), &log).is_none());
+        assert!(cannot_read(&c, &needs(6, &[]), &log).is_some());
+        assert!(
+            cannot_read(&c, &needs(1, &[]), &[]).is_some(),
+            "no record: unable"
+        );
+    }
+
+    #[test]
+    fn compat_round_trips_and_a_boot_line_with_a_schema_still_parses() {
+        let c = Compat::this_build();
+        assert_eq!(Compat::parse(&c.to_json()), Some(c));
+        let d = tempfile::tempdir().unwrap();
+        let rt = Runtimes::new(d.path());
+        let boots = Boots::new(&rt);
+        boots.record_with(1, "aaa", "healthy", Some(98));
+        boots.record(2, "aaa", "start");
+        let all = boots.all();
+        assert_eq!((all[0].schema, all[1].schema), (Some(98), None));
+        assert_eq!(all[0].event, "healthy");
+    }
+
+    #[test]
+    fn restoring_moves_the_live_database_aside_and_keeps_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mk = |p: &Path, n: i64| {
+            let c = rusqlite::Connection::open(p).unwrap();
+            c.execute_batch("CREATE TABLE events (seq INTEGER PRIMARY KEY, kind TEXT)")
+                .unwrap();
+            for _ in 0..n {
+                c.execute("INSERT INTO events(kind) VALUES ('tick')", [])
+                    .unwrap();
+            }
+        };
+        let (live, backup) = (d.path().join("mason.db"), d.path().join("b.db"));
+        mk(&live, 5);
+        mk(&backup, 3);
+        let (stranded, lost, restored) =
+            restore_database(&live, &backup, &d.path().join("backups"), 42).unwrap();
+        assert_eq!((lost, restored), (5, 3));
+        assert!(stranded.ends_with("stranded-42.db") && stranded.is_file());
+        assert_eq!(last_seq_of(&live), 3);
+        assert_eq!(last_seq_of(&stranded), 5);
     }
 
     /// The copy starts out Apple-signed and ends ad-hoc signed, so the test never
@@ -2768,7 +3313,7 @@ mod tests {
         }
         assert_eq!(crashes_in(&log, "new", 3 * m, CRASH_WINDOW_MS), 0);
         assert_eq!(
-            decide("new", Some("old"), &log, 3 * m),
+            plain("new", Some("old"), &log, 3 * m),
             Decision::Run("new".into())
         );
         // Starts with no ending still count.
@@ -2786,7 +3331,7 @@ mod tests {
         }
         assert_eq!(crashes_in(&log, "new", 3 * m, CRASH_WINDOW_MS), 0);
         assert_eq!(
-            decide("new", Some("old"), &log, 3 * m),
+            plain("new", Some("old"), &log, 3 * m),
             Decision::Run("new".into())
         );
         // Real crashes still count, refusals among them do not.
@@ -2804,7 +3349,7 @@ mod tests {
             boot(2 * m, "new", "start"),
         ];
         assert!(matches!(
-            decide("new", Some("old"), &log, 3 * m),
+            plain("new", Some("old"), &log, 3 * m),
             Decision::RollBack { .. }
         ));
     }
@@ -2819,7 +3364,7 @@ mod tests {
             boot(2 * m, "new", "start"),
         ];
         assert_eq!(
-            decide("new", Some("old"), &log, 3 * m),
+            plain("new", Some("old"), &log, 3 * m),
             Decision::RollBack {
                 from: "new".into(),
                 to: "old".into()
@@ -2828,7 +3373,7 @@ mod tests {
         // Two crashes: the third start still runs.
         let log = vec![boot(0, "new", "start"), boot(m, "new", "start")];
         assert_eq!(
-            decide("new", Some("old"), &log, 2 * m),
+            plain("new", Some("old"), &log, 2 * m),
             Decision::Run("new".into())
         );
         // A healthy mark in between resets the count.
@@ -2839,7 +3384,7 @@ mod tests {
             boot(3 * m, "new", "start"),
         ];
         assert_eq!(
-            decide("new", Some("old"), &log, 4 * m),
+            plain("new", Some("old"), &log, 4 * m),
             Decision::Run("new".into())
         );
         // Crashes spread over more than five minutes do not add up.
@@ -2849,7 +3394,7 @@ mod tests {
             boot(8 * m, "new", "start"),
         ];
         assert_eq!(
-            decide("new", Some("old"), &log, 9 * m),
+            plain("new", Some("old"), &log, 9 * m),
             Decision::Run("new".into())
         );
         // Nothing to go back to: run anyway.
@@ -2859,7 +3404,7 @@ mod tests {
             boot(2 * m, "new", "start"),
         ];
         assert!(matches!(
-            decide("new", None, &log, 3 * m),
+            plain("new", None, &log, 3 * m),
             Decision::RunAnyway { crashes: 3, .. }
         ));
         // Another version's crashes are not this one's.
@@ -2869,7 +3414,7 @@ mod tests {
             boot(2 * m, "old", "start"),
         ];
         assert_eq!(
-            decide("new", Some("old"), &log, 3 * m),
+            plain("new", Some("old"), &log, 3 * m),
             Decision::Run("new".into())
         );
     }

@@ -171,10 +171,9 @@ impl R<'_> {
         }
     }
     fn done(&mut self) -> Result<(), CodecError> {
-        match self.0.next() {
-            None => Ok(()),
-            Some(_) => err("trailing fields"),
-        }
+        // A newer build may have added fields at the end: ignore them (#2376). Unknown kinds
+        // are still refused; they would leave the world wrong.
+        Ok(())
     }
 }
 
@@ -771,6 +770,76 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
     (kind, w.out())
 }
 
+/// Every event kind name [`decode`] understands, sorted. A runtime records this (with its schema
+/// version) so a rollback can tell whether it can read a database; a test checks it against the
+/// decode match and the encoder's samples.
+pub fn kinds() -> &'static [&'static str] {
+    &[
+        "admitted",
+        "answered",
+        "approved",
+        "approved_refined",
+        "blocker_added",
+        "blocker_removed",
+        "blockers_changed",
+        "canceled",
+        "closed_no_change",
+        "deferred",
+        "exploration_requested",
+        "explore_anyway",
+        "intake_decided",
+        "owner_action_filed",
+        "owner_action_item_revised",
+        "owner_action_ticked",
+        "owner_action_unticked",
+        "paused",
+        "project_registered",
+        "project_renamed",
+        "question_asked",
+        "refine_marked",
+        "rejected",
+        "release_artifact_recorded",
+        "release_asset_recorded",
+        "release_build_created",
+        "release_cancelled",
+        "release_notes_drafted",
+        "release_notes_edited",
+        "release_notes_recorded",
+        "release_notes_stale",
+        "release_outcome_recorded",
+        "release_plan_build_started",
+        "release_plan_cancelled",
+        "release_plan_card_answered",
+        "release_plan_card_raised",
+        "release_plan_created",
+        "release_plan_members_changed",
+        "release_plan_starting",
+        "release_provider_run_attached",
+        "release_step_done",
+        "release_step_failed",
+        "release_step_skipped",
+        "release_step_started",
+        "release_visibility_changed",
+        "reopened",
+        "repinned",
+        "resumed",
+        "retried",
+        "review_cap_accepted",
+        "review_capped",
+        "revived",
+        "sent_back",
+        "step_failed",
+        "step_succeeded",
+        "task_filed",
+        "task_split",
+        "tick",
+        "tracker_edited",
+        "undeferred",
+        "wait_ended",
+        "wait_started",
+    ]
+}
+
 pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
     use EventKind::*;
     let mut r = R(payload.split('\t'));
@@ -1222,11 +1291,8 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
         },
         "tick" => {
             // The only event with no fields; its payload is empty.
-            return if payload.is_empty() {
-                Ok(Tick)
-            } else {
-                err("trailing fields")
-            };
+            // Fields a newer build appended are ignored, as in `done`.
+            return Ok(Tick);
         }
         other => return err(format!("unknown event kind {other:?}")),
     };
@@ -1803,6 +1869,38 @@ mod tests {
             assert!(!payload.contains('\n'), "payload is one line");
             assert_eq!(decode(kind, &payload).unwrap(), k, "{kind}");
         }
+    }
+
+    #[test]
+    fn kinds_covers_every_sample_and_only_decodable_names() {
+        let list = kinds();
+        assert!(list.windows(2).all(|w| w[0] < w[1]), "sorted, no repeats");
+        for k in samples() {
+            let (kind, _) = encode(&k);
+            assert!(list.contains(&kind), "kinds() misses {kind}");
+        }
+        for name in list {
+            // An empty payload may fail for a missing field, but never as an unknown kind.
+            if let Err(e) = decode(name, "") {
+                assert!(
+                    !e.0.contains("unknown event kind"),
+                    "{name} is listed but unknown"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_extra_trailing_field_is_ignored_but_an_unknown_kind_is_not() {
+        let (kind, payload) = encode(&samples().remove(0));
+        let with_extra = format!("{payload}\tfuture");
+        assert_eq!(
+            decode(kind, &with_extra).unwrap(),
+            decode(kind, &payload).unwrap()
+        );
+        assert_eq!(decode("tick", "x").unwrap(), EventKind::Tick);
+        let e = decode("from_the_future", "").unwrap_err();
+        assert!(e.0.contains("unknown event kind"), "{}", e.0);
     }
 
     #[test]

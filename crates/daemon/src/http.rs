@@ -3554,6 +3554,7 @@ async fn update_start(
         channel,
         sha,
         rollback: b["rollback"].as_bool().unwrap_or(false),
+        restore: b["restore"].as_bool().unwrap_or(false),
         check_only: b["check"].as_bool().unwrap_or(false),
         now: b["now"].as_bool().unwrap_or(false),
         auto: b["auto"].as_bool().unwrap_or(false),

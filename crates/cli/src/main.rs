@@ -300,7 +300,7 @@ mason: command-line client for the MASON pipeline
   mason proposal publish <id> --preview | --confirm   send an improvement upstream, redacted
   mason proposal poll                 look at the upstream pull requests now
   mason improve \"<what to improve>\" [--project P]   ask MASON to change its own code
-  mason update [--channel stable|main|release|branch:X | --sha S] [--rollback] [--check] [--now] [--auto]
+  mason update [--channel stable|main|release|branch:X | --sha S] [--rollback [--restore]] [--check] [--now] [--auto]
   mason update --history [--limit N] | --show N   what each takeover cost the work in flight
   mason update status | ack           the runtimes, a rollback alert, an update in progress
   mason config show [--project P]     every step's settings and where each came from
@@ -3144,14 +3144,15 @@ fn main() {
                     let channel = a.opt("--channel");
                     let sha = a.opt("--sha");
                     let rollback = a.flag("--rollback");
+                    // Allow a move to a runtime that cannot read the live database.
+                    let restore = a.flag("--restore");
                     let check = a.flag("--check");
                     // Take over at once, abandoning any landing batch still running.
                     let now = a.flag("--now");
                     // Ask as a follower would: the gap between updates applies.
                     let auto = a.flag("--auto");
                     finish(&a);
-                    let mut body =
-                        json!({"rollback": rollback, "check": check, "now": now, "auto": auto});
+                    let mut body = json!({"rollback": rollback, "restore": restore, "check": check, "now": now, "auto": auto});
                     if let Some(c) = channel {
                         body["channel"] = json!(c);
                     }
