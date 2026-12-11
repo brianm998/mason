@@ -273,18 +273,7 @@ internal fun inlineMarkdown(s: String, codeBackground: androidx.compose.ui.graph
 
 @Composable
 private fun ChatCodeBlock(model: MonitorModel, language: String, text: String) {
-    val theme = LocalTheme.current
-    val shape = RoundedCornerShape(theme.radius)
-    Column(Modifier.fillMaxWidth().background(theme.background, shape).border(1.dp, theme.border, shape)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = theme.spacing, vertical = theme.spacingSmall), verticalAlignment = Alignment.CenterVertically) {
-            Text(language.ifEmpty { "code" }, style = theme.small(), modifier = Modifier.weight(1f))
-            Text("Copy", style = theme.small(color = theme.link), modifier = Modifier.clickable { (model.copier ?: ::copyToClipboard)(text) }.testTag("chat-copy"))
-        }
-        HorizontalDivider(color = theme.border)
-        SelectionContainer {
-            Text(text, style = theme.mono(theme.text), softWrap = false, modifier = Modifier.horizontalScroll(rememberScrollState()).padding(theme.spacing))
-        }
-    }
+    CodeBox(model, text, copyTag = "chat-copy", caption = language.ifEmpty { "code" })
 }
 
 /** A tool call: one line, opened to the adapter's summary of its input. */
