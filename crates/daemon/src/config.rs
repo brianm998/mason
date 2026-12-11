@@ -27,6 +27,9 @@ pub struct DaemonConfig {
     /// After a suite was red on the base for a debt, the idle pass does not run it again for
     /// debts until a landing touched a module of the red tests or this long has passed (#774).
     pub debt_red_backoff: Duration,
+    /// After this many red runs in a row that failed on the same tests, the idle pass stops
+    /// retrying a debt and raises one attention line instead (#2359). 0: never stops.
+    pub debt_red_stop: u32,
     /// How long after a step run closes (and its hosts exited) the sweep leaves its host
     /// directories in `h/` before moving them to `t/<task>/hosts/` (default a day;
     /// `MASON_HOST_GRACE_MS` sets it for the exit script).
@@ -138,6 +141,9 @@ pub struct DaemonConfig {
     /// An owner session with no message for this many hours ends by itself (`[sessions]
     /// idle_end_h` in `daemon.toml`; 0: never).
     pub idle_end_h: u64,
+    /// More automatic known-red filings than this from one filer at one base within an hour
+    /// become one task (default 5).
+    pub filer_storm_limit: usize,
     /// The pipeline health check (`[health]` in `daemon.toml`, s432).
     pub health: HealthCfg,
     /// The per-task LLM budget (`[task_budget]` in `daemon.toml`, task 2171).
@@ -1696,6 +1702,7 @@ impl DaemonConfig {
             sweep_interval: Duration::from_secs(120),
             debt_interval: Duration::from_secs(3600),
             debt_red_backoff: Duration::from_secs(24 * 3600),
+            debt_red_stop: 3,
             host_grace: std::env::var("MASON_HOST_GRACE_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1764,6 +1771,7 @@ impl DaemonConfig {
                 .or_else(|_| std::env::var("LOGNAME"))
                 .unwrap_or_else(|_| "owner".into())],
             idle_end_h: DEFAULT_IDLE_END_H,
+            filer_storm_limit: 5,
             health: HealthCfg::default(),
             task_budget: TaskBudgetCfg::default(),
             second_stage: false,

@@ -256,6 +256,25 @@ fn file_fix(c: &Ctx, test: &str, base: &str, body: &str) -> Option<basecheck::Fi
     if let Some(f) = basecheck::existing_fix(c, test) {
         return Some(f);
     }
+    if let Some(f) = basecheck::storm_task(
+        &c.d,
+        c.project_id,
+        &c.project.id,
+        "exhausted",
+        base,
+        &[test.to_string()],
+        1,
+        &c.step.name,
+        "(the step's command)",
+        body,
+    ) {
+        return Some(f);
+    }
+    basecheck::note_filed(
+        &c.d,
+        &basecheck::storm_key(c.project_id, "exhausted", base),
+        &[test.to_string()],
+    );
     let a =
         c.d.emit(EventKind::TaskFiled {
             project: c.project_id,
@@ -535,8 +554,21 @@ fn check_at_base(
             .flatten();
         let (fix, ledger) = match matched {
             Some(fix) => (fix, "the known-red ledger has the suite's `build`"),
+            None if basecheck::over_limit(t).is_some() => {
+                // Slow, not red: a normal task, no ledger entry (task 2358).
+                let fix = basecheck::file_slow(&c.d, c.project_id, &c.project.id, &base, t);
+                (
+                    fix,
+                    "not added to the known-red ledger (a script over its time limit)",
+                )
+            }
             None => {
-                let fix = file_fix(c, &basecheck::fix_name(scope, t), &base, &body);
+                let fix = if basecheck::has_evidence(&tail) {
+                    file_fix(c, &basecheck::fix_name(scope, t), &base, &body)
+                } else {
+                    basecheck::no_evidence(&c.d, &c.project.id, &base, std::slice::from_ref(t));
+                    None
+                };
                 if let Some(f) = &fix {
                     crate::knownred::add(&c.d.store, scope, t, &f.text());
                 }

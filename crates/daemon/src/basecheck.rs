@@ -417,6 +417,232 @@ pub struct Seen<'a> {
     pub follows: Option<u64>,
 }
 
+/// What the known-red filers remember for the storm brake and the attention list (task 2358).
+#[derive(Default)]
+pub struct FilerState {
+    /// One entry per automatic filing in the last hour: `(key, tests, at_ms)`. The key is
+    /// project, filer and base.
+    recent: Mutex<Vec<(String, Vec<String>, u64)>>,
+    /// Lines for the attention list: `(key, kind, text, at_ms)`. Each exists for a day.
+    notes: Mutex<Vec<(String, String, String, u64)>>,
+}
+const HOUR_MS: u64 = 3_600_000;
+const NOTE_MS: u64 = 24 * HOUR_MS;
+
+/// Raise one attention line about the filer, once per key.
+pub(crate) fn filer_note(d: &crate::daemon::Daemon, key: &str, kind: &str, text: &str) {
+    let now = crate::daemon::now_ms();
+    let mut n = d.filer.notes.lock().unwrap_or_else(|e| e.into_inner());
+    n.retain(|x| now.saturating_sub(x.3) < NOTE_MS);
+    if !n.iter().any(|x| x.0 == key) {
+        n.push((key.to_string(), kind.to_string(), text.to_string(), now));
+    }
+}
+
+/// The filer's attention lines that are still current, as `(key, kind, text)`.
+pub fn filer_alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
+    let now = crate::daemon::now_ms();
+    d.filer
+        .notes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|x| now.saturating_sub(x.3) < NOTE_MS)
+        .map(|x| (x.0.clone(), x.1.clone(), x.2.clone()))
+        .collect()
+}
+
+/// A name killed at its per-script limit (`s06 (over 900 s)`): `(script, seconds)`.
+pub fn over_limit(name: &str) -> Option<(String, String)> {
+    let (id, rest) = name.split_once(" (over ")?;
+    let secs = rest.strip_suffix(" s)")?;
+    if id.is_empty() || secs.is_empty() || !secs.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((id.to_string(), secs.to_string()))
+}
+
+/// Is there kept failing output to put in a task? Placeholder text is not output.
+pub(crate) fn has_evidence(log_tail: &str) -> bool {
+    let t = log_tail.trim();
+    !t.is_empty() && !t.starts_with("(none kept")
+}
+
+/// Say a known-red task was not filed for want of output: logged, and one attention line.
+pub(crate) fn no_evidence(d: &crate::daemon::Daemon, project: &str, base: &str, tests: &[String]) {
+    tracing::warn!(project, base, tests = ?tests, "no known-red task filed: no failing output kept");
+    filer_note(
+        d,
+        &format!("knownred-no-output:{project}:{base}"),
+        "needs_you",
+        &format!(
+            "Known-red filer: no task filed for {} at {} in {project}: no failing output was kept",
+            tests.join(", "),
+            short(base)
+        ),
+    );
+}
+
+fn recent_for(d: &crate::daemon::Daemon, key: &str, now: u64) -> Vec<Vec<String>> {
+    let mut r = d.filer.recent.lock().unwrap_or_else(|e| e.into_inner());
+    r.retain(|x| now.saturating_sub(x.2) < HOUR_MS);
+    r.iter()
+        .filter(|x| x.0 == key)
+        .map(|x| x.1.clone())
+        .collect()
+}
+
+/// One automatic filing of `tests` was made (or joined to a storm task).
+pub(crate) fn note_filed(d: &crate::daemon::Daemon, key: &str, tests: &[String]) {
+    let now = crate::daemon::now_ms();
+    d.filer
+        .recent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((key.to_string(), tests.to_vec(), now));
+}
+
+pub(crate) fn storm_key(project: ProjectId, filer: &str, base: &str) -> String {
+    format!("{}:{filer}:{base}", project.0)
+}
+
+/// The storm brake (task 2358): if filing `tests` would take the filer past its limit at this
+/// base within an hour, file them (with the ones filed singly in that hour) as one task, or
+/// join the one already open. `None`: under the limit, file as usual. A real failure with
+/// output is still filed at once while under the limit; only a storm is merged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn storm_task(
+    d: &std::sync::Arc<crate::daemon::Daemon>,
+    project: ProjectId,
+    project_name: &str,
+    filer: &str,
+    base: &str,
+    tests: &[String],
+    filings: usize,
+    step: &str,
+    cmd: &str,
+    log_tail: &str,
+) -> Option<Fix> {
+    let key = storm_key(project, filer, base);
+    let now = crate::daemon::now_ms();
+    let earlier_filings = recent_for(d, &key, now);
+    let limit = d.cfg.filer_storm_limit;
+    if earlier_filings.len() + filings <= limit {
+        return None;
+    }
+    let earlier: Vec<String> = earlier_filings.into_iter().flatten().collect();
+    let marker = format!("<!-- known-red-storm:{key} -->");
+    let open = d.world().ok().and_then(|w| {
+        w.tasks
+            .values()
+            .filter(|t| t.project == project && !t.state.is_terminal() && t.body.contains(&marker))
+            .map(|t| t.id.0)
+            .min()
+    });
+    if let Some(n) = open {
+        note_filed(d, &key, tests);
+        return Some(Fix::Task(n));
+    }
+    let mut all: Vec<String> = earlier;
+    for t in tests {
+        if !all.contains(t) {
+            all.push(t.clone());
+        }
+    }
+    let lines: Vec<String> = all.iter().map(|t| format!("- `{t}`")).collect();
+    let body = format!(
+        "{} tests or scripts failed at `{base}` in {project_name} within an hour, more than the \
+         limit of {limit} automatic filings, so they are one task instead of one each:\n\n{}\n\n\
+         Each fails at the base without any task's change; tasks that hit them are excused until \
+         this lands. Names that join this storm after this task was filed are in the known-red \
+         ledger with this task as their fix.\n\n{marker}\n\nCommand at the base (`{step}`):\n```\n{cmd}\n```\n\n\
+         Output tail:\n```\n{log_tail}\n```\n\nFiled by the known-red filer's storm brake ({filer}).",
+        all.len(),
+        lines.join("\n")
+    );
+    let a = d
+        .emit(EventKind::TaskFiled {
+            project,
+            title: format!(
+                "{} tests fail on {} (storm of {filer} filings)",
+                all.len(),
+                short(base)
+            ),
+            body,
+            priority: Priority::Urgent,
+            trust: TrustSource::Owner,
+            explored: false,
+            proposed: false,
+            blockers: vec![],
+            not_before: None,
+        })
+        .ok()?;
+    note_filed(d, &key, tests);
+    filer_note(
+        d,
+        &format!("knownred-storm:{key}"),
+        "needs_you",
+        &format!(
+            "Known-red filer: {} failures at {} in {project_name} were merged into one task \
+             (limit {limit} filings an hour)",
+            all.len(),
+            short(base)
+        ),
+    );
+    a.effects.iter().find_map(|e| match e {
+        Effect::TaskCreated { task } => Some(Fix::Task(task.0)),
+        _ => None,
+    })
+}
+
+/// A script killed at its per-script limit is slow, not red: one normal-priority task, found
+/// again while it is open, and no ledger entry (task 2358).
+pub(crate) fn file_slow(
+    d: &std::sync::Arc<crate::daemon::Daemon>,
+    project: ProjectId,
+    project_name: &str,
+    base: &str,
+    name: &str,
+) -> Option<Fix> {
+    let (id, secs) = over_limit(name)?;
+    let _g = FILING.lock().unwrap_or_else(|e| e.into_inner());
+    let marker = format!("<!-- slow-script:{id} -->");
+    let w = d.world().ok()?;
+    if let Some(t) = w
+        .tasks
+        .values()
+        .filter(|t| t.project == project && !t.state.is_terminal() && t.body.contains(&marker))
+        .min_by_key(|t| t.id.0)
+    {
+        return Some(Fix::Task(t.id.0));
+    }
+    drop(w);
+    let body = format!(
+        "`{id}` was killed at its per-script limit of {secs} s when run at `{base}` in \
+         {project_name}. That is a script that is too slow, not a failing test: it is not \
+         known red and is not excused beyond the task that hit it. Make it finish well inside \
+         the limit (narrow what it runs, or split it).\n\n{marker}\n\nFiled by the known-red \
+         filer (task 2358)."
+    );
+    let a = d
+        .emit(EventKind::TaskFiled {
+            project,
+            title: format!("{id} is slow (over {secs} s at base {})", short(base)),
+            body,
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            explored: false,
+            proposed: false,
+            blockers: vec![],
+            not_before: None,
+        })
+        .ok()?;
+    a.effects.iter().find_map(|e| match e {
+        Effect::TaskCreated { task } => Some(Fix::Task(task.0)),
+        _ => None,
+    })
+}
+
 /// The fix for `test` failing at the base: the one already open, or a new urgent task.
 fn file_fix(d: &std::sync::Arc<crate::daemon::Daemon>, s: &Seen, test: &str) -> Option<Fix> {
     file_group(d, s, &[test.to_string()])
@@ -481,6 +707,25 @@ fn file_group(
             return Some(f);
         }
     }
+    if !has_evidence(s.log_tail) {
+        no_evidence(d, s.project_name, s.base, tests);
+        return None;
+    }
+    if let Some(f) = storm_task(
+        d,
+        s.project,
+        s.project_name,
+        "basecheck",
+        s.base,
+        tests,
+        1,
+        s.step,
+        s.cmd,
+        s.log_tail,
+    ) {
+        return Some(f);
+    }
+    note_filed(d, &storm_key(s.project, "basecheck", s.base), tests);
     let found = if s.task == 0 {
         "a run over the base".to_string()
     } else {
@@ -645,6 +890,14 @@ pub fn record_red(
         if !mason_testing::gates::is_test_name(t) {
             continue;
         }
+        // Killed at its limit: slow, not red; no ledger entry (task 2358).
+        if over_limit(t).is_some() {
+            out.push((
+                t.clone(),
+                file_slow(d, s.project, s.project_name, s.base, t),
+            ));
+            continue;
+        }
         if d.store
             .ledger_seen_red(ledger_suite, t, "base", s.base, now)
             .is_err()
@@ -675,6 +928,41 @@ pub fn record_red(
             Some(g) => g.push(t),
             None => groups.push(vec![t]),
         }
+    }
+    // A storm: more than the limit at once is one task for all of them.
+    let storm = if groups.is_empty() || !has_evidence(s.log_tail) {
+        None
+    } else {
+        let _g = FILING.lock().unwrap_or_else(|e| e.into_inner());
+        let all: Vec<String> = groups.iter().flatten().cloned().collect();
+        let open_each = all
+            .iter()
+            .any(|t| existing_fix_in(d, s.project, s.project_name, t).is_some());
+        if open_each {
+            None
+        } else {
+            storm_task(
+                d,
+                s.project,
+                s.project_name,
+                "basecheck",
+                s.base,
+                &all,
+                groups.len(),
+                s.step,
+                s.cmd,
+                s.log_tail,
+            )
+        }
+    };
+    if let Some(f) = storm {
+        for t in groups.into_iter().flatten() {
+            if let Fix::Task(n) = &f {
+                let _ = d.store.ledger_set_fix(ledger_suite, &t, *n);
+            }
+            out.push((t, Some(f.clone())));
+        }
+        return out;
     }
     for g in groups {
         let f = file_group(d, s, &g);
