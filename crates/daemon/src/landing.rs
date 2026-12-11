@@ -813,6 +813,9 @@ pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
     if let Some(v) = check_dropped(c) {
         return Some(v);
     }
+    if let Some(v) = check_append_only(c) {
+        return Some(v);
+    }
     let paths = crate::suites::changed_paths(&c.project.path, &c.project.base_ref(), &c.branch)
         .unwrap_or_default();
     let def = d.current_def(pid);
@@ -1252,6 +1255,66 @@ fn check_dropped(c: &Ctx) -> Option<Verdict> {
         reason: audit::reason(&dropped),
         feedback: audit::feedback_with(&dropped, &pairs),
     })
+}
+
+/// The first way `new_rev` breaks an `append_only` file against `old_rev`, as `(path, what)`.
+pub fn append_only_violation(
+    repo: &Path,
+    paths: &[String],
+    old_rev: &str,
+    new_rev: &str,
+) -> Result<Option<(String, String)>, git::GitError> {
+    let read = |rev: &str, path: &str| -> Result<String, git::GitError> {
+        // A file absent at that revision reads as empty.
+        let spec = format!("{rev}:{path}");
+        if git::ok(repo, &["cat-file", "-e", &spec]) {
+            git::run(repo, &["show", &spec])
+        } else {
+            Ok(String::new())
+        }
+    };
+    for path in paths {
+        let (old, new) = (read(old_rev, path)?, read(new_rev, path)?);
+        if old == new {
+            continue;
+        }
+        if let Some(what) = mason_landing::appendonly::first_violation(&old, &new) {
+            return Ok(Some((path.clone(), what)));
+        }
+    }
+    Ok(None)
+}
+
+fn append_only_feedback(path: &str, what: &str) -> String {
+    format!(
+        "`{path}` may only grow: the lines the base has must stay first and unchanged. In your change, {what}. Restore the base's lines and add yours after them."
+    )
+}
+
+/// A task that rewrites an `append_only` file (the migration lock) goes back with the first
+/// differing line, before it joins the queue (task 2373).
+fn check_append_only(c: &Ctx) -> Option<Verdict> {
+    let cfg = load_config(&c.d, c.project_id).ok()?;
+    if cfg.append_only.is_empty() {
+        return None;
+    }
+    let (repo, base_ref) = (&c.project.path, c.project.base_ref());
+    let read = crate::jobs::wait_out_environment(
+        c,
+        "checking the task's append-only files against the base",
+        || {
+            let mb = git::run(repo, &["merge-base", &base_ref, &c.branch])?;
+            append_only_violation(repo, &cfg.append_only, mb.trim(), &c.branch)
+        },
+    );
+    match read {
+        Err(why) => Some(Verdict::Failed(why)),
+        Ok(None) => None,
+        Ok(Some((path, what))) => Some(Verdict::SentBack {
+            reason: format!("rewrites the append-only file {path}: {what}"),
+            feedback: append_only_feedback(&path, &what),
+        }),
+    }
 }
 
 fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
@@ -3153,6 +3216,28 @@ impl Runner {
             );
             if active.is_empty() {
                 break Ok(());
+            }
+            // The assembled batch must keep an append-only file's base lines too (task 2373).
+            if !self.cfg.append_only.is_empty() {
+                if let Ok(Some((path, what))) =
+                    append_only_violation(&p.path, &self.cfg.append_only, &asm.base_tip, &asm.head)
+                {
+                    for t in &active {
+                        parked.push(Parked {
+                            task: t.id,
+                            reason: format!(
+                                "the batch rewrites the append-only file {path}: {what}"
+                            ),
+                            feedback: append_only_feedback(&path, &what),
+                            conflict: false,
+                        });
+                    }
+                    for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
+                        deliver(d, TaskId(pk.task), pk.verdict());
+                    }
+                    active.clear();
+                    break Ok(());
+                }
             }
 
             // Every task in the batch had its test step skipped by the owner: when the base
