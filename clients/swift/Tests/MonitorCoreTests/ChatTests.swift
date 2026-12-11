@@ -401,4 +401,74 @@ final class ChatTests: XCTestCase {
         model.handle(result: busy)
         XCTAssertEqual(model.chatStepRunning, 13)
     }
+
+    // MARK: choices and suggestions (task 2266)
+
+    private static let cardJSON = ##"{"id":2,"role":"agent","kind":"choices","text":"Which?\n1. A\n2. B","meta":{"question":"Which?","options":[{"label":"A","detail":"first"},{"label":"B"}],"recommended":1,"multi_select":false}}"##
+
+    private func session(_ rows: [String], working: Bool = false, state: String = "open") -> OwnerSessionTranscript {
+        OwnerSessionTranscript(json: #"{"session":{"id":7,"state":"\#(state)","working":\#(working),"messages":[\#(rows.joined(separator: ","))]}}"#)
+    }
+
+    func testReadMetaParsesChoicesAndSuggestion() throws {
+        let s = session([Self.cardJSON, #"{"id":3,"role":"agent","kind":"suggestion","text":"yes","meta":{"text":"yes, go"}}"#])
+        let c = try XCTUnwrap(s.messages[0].choices)
+        XCTAssertEqual(c.question, "Which?")
+        XCTAssertEqual(c.options.map(\.label), ["A", "B"])
+        XCTAssertEqual(c.options[0].detail, "first")
+        XCTAssertEqual(c.recommended, 1)
+        XCTAssertFalse(c.multiSelect)
+        XCTAssertEqual(s.messages[1].suggestion, "yes, go")
+    }
+
+    func testChoicesRowsCarryTheFirstOwnerRowAfterThemAndSuggestionsAreNotRows() {
+        let open = ChatRows.rows(session([Self.cardJSON, #"{"id":3,"role":"agent","kind":"suggestion","text":"x","meta":{"text":"x"}}"#]).messages)
+        XCTAssertEqual(open.count, 1)
+        guard case .choices(_, let none) = open[0] else { return XCTFail("not a choices row") }
+        XCTAssertNil(none)
+        let done = ChatRows.rows(session([Self.cardJSON, #"{"id":3,"role":"owner","kind":"owner","text":"B"}"#, #"{"id":4,"role":"owner","kind":"owner","text":"later"}"#]).messages)
+        guard case .choices(_, let a) = done[0] else { return XCTFail("not a choices row") }
+        XCTAssertEqual(a?.id, 3)
+    }
+
+    func testTheCurrentSuggestionPrefersTheRowThenTheRecommendedLabel() {
+        let sug = #"{"id":3,"role":"agent","kind":"suggestion","text":"x","meta":{"text":"do B please"}}"#
+        XCTAssertEqual(ChatControls.currentSuggestion(session([Self.cardJSON])), "B")
+        XCTAssertEqual(ChatControls.currentSuggestion(session([Self.cardJSON, sug])), "do B please")
+        XCTAssertEqual(ChatControls.currentSuggestion(session([sug, Self.cardJSON])), "B")
+        let owner = #"{"id":9,"role":"owner","kind":"owner","text":"hi"}"#
+        XCTAssertNil(ChatControls.currentSuggestion(session([Self.cardJSON, sug, owner])))
+        XCTAssertNil(ChatControls.currentSuggestion(session([Self.cardJSON], working: true)))
+        XCTAssertNil(ChatControls.currentSuggestion(session([Self.cardJSON], state: "ended")))
+        XCTAssertNil(ChatControls.currentSuggestion(session([])))
+    }
+
+    func testOnlyTheLatestUnansweredCardTakesClicks() {
+        let second = Self.cardJSON.replacingOccurrences(of: #""id":2"#, with: #""id":5"#)
+        XCTAssertEqual(ChatControls.openCard(session([Self.cardJSON, second]))?.id, 5)
+        XCTAssertNil(ChatControls.openCard(session([Self.cardJSON, #"{"id":6,"role":"owner","kind":"owner","text":"A"}"#])))
+        XCTAssertNil(ChatControls.openCard(session([Self.cardJSON], state: "ended")))
+    }
+
+    func testTabFillsAnEmptyDraftAndLeavesATypedOneAlone() {
+        var c = ChatComposer()
+        XCTAssertFalse(c.useSuggestion(nil))
+        XCTAssertTrue(c.useSuggestion("do B"))
+        XCTAssertEqual(c.draft, "do B")
+        XCTAssertEqual(c.submitted, 0, "filled, not sent")
+        XCTAssertFalse(c.useSuggestion("other"))
+        XCTAssertEqual(c.draft, "do B")
+    }
+
+    func testChoosingAnOptionWhileWorkingQueuesItWithTheCard() {
+        var c = ChatComposer()
+        c.draft = "keep me"
+        XCTAssertNil(c.submitAnswer("A", to: 2, working: true))
+        XCTAssertEqual(c.draft, "keep me")
+        XCTAssertEqual(c.queued.map(\.text), ["A"])
+        XCTAssertEqual(c.queued.first?.answers, 2)
+        XCTAssertEqual(c.turnEndedMessage()?.answers, 2)
+        XCTAssertEqual(c.submitAnswer(" B ", to: 2, working: false), "B")
+        XCTAssertNil(c.submitAnswer("  ", to: 2, working: false))
+    }
 }

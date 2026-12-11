@@ -102,4 +102,31 @@ final class ChatSnapshotTests: XCTestCase {
         guard let jump = transcript(up), let pinned = transcript(ChatFollow()) else { return XCTFail("did not render") }
         XCTAssertNotEqual(jump, pinned)
     }
+
+    // MARK: choices card and suggestion (task 2266)
+
+    private static let card = ##"{"id":2,"role":"agent","kind":"choices","text":"Which?","meta":{"question":"Which?","options":[{"label":"A","detail":"first"},{"label":"B"}],"recommended":1,"multi_select":false}}"##
+
+    private func withRows(_ rows: String, working: Bool = false) -> MonitorModel {
+        model(#"{"session":{"id":7,"kind":"task","state":"open","working":\#(working),"messages":[\#(rows)]}}"#)
+    }
+
+    func testAnUnansweredCardAnAnsweredCardAndAPlainTranscriptLookDifferent() {
+        let open = withRows(Self.card)
+        let done = withRows(Self.card + #",{"id":3,"role":"owner","kind":"owner","text":"B"}"#)
+        let multi = withRows(Self.card.replacingOccurrences(of: "false}}", with: "true}}"))
+        guard let a = renderTranscript(open), let b = renderTranscript(done), let c = renderTranscript(multi) else { return XCTFail("did not render") }
+        XCTAssertNotEqual(a, b)
+        XCTAssertNotEqual(a, c)
+    }
+
+    func testTheComposerShowsTheSuggestionInItsPlaceholder() {
+        let with = withRows(Self.card)
+        let without = withRows(#"{"id":1,"role":"agent","kind":"agent","text":"hi"}"#)
+        func composer(_ m: MonitorModel) -> [UInt8]? {
+            draw(ChatComposerView(model: m, session: m.ownerSession!).frame(width: 600, height: 160))
+        }
+        guard let a = composer(with), let b = composer(without) else { return XCTFail("did not render") }
+        XCTAssertNotEqual(a, b)
+    }
 }

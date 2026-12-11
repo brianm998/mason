@@ -46,6 +46,32 @@ public struct ChatStatus: Equatable, Sendable {
     }
 }
 
+/// A `choices` row: the agent's question with a few options (`offer_choices`).
+public struct ChatQuestion: Equatable, Sendable {
+    public struct Option: Equatable, Sendable {
+        public var label: String
+        public var detail: String
+
+        public init(label: String, detail: String = "") {
+            self.label = label
+            self.detail = detail
+        }
+    }
+
+    public var question: String
+    public var options: [Option]
+    /// The recommended option's index (the daemon defaults it to 0).
+    public var recommended: Int
+    public var multiSelect: Bool
+
+    public init(question: String, options: [Option], recommended: Int, multiSelect: Bool) {
+        self.question = question
+        self.options = options
+        self.recommended = recommended
+        self.multiSelect = multiSelect
+    }
+}
+
 /// One stored message of the chat, whatever the provider: `kind` is `owner`, `agent`, `tool`,
 /// `edit`, `plan`, `status` or `notice`; the typed field of its kind carries the `meta`.
 public struct ChatMessage: Equatable, Sendable, Identifiable {
@@ -59,6 +85,10 @@ public struct ChatMessage: Equatable, Sendable, Identifiable {
     public var edit: ChatEdit?
     public var plan: [ChatPlanItem] = []
     public var status: ChatStatus?
+    /// A `choices` row's question and options.
+    public var choices: ChatQuestion?
+    /// A `suggestion` row's text: the agent's likely next reply for the owner.
+    public var suggestion: String?
     /// A notice's `what`: `stopped`, `ended`, `retry`, `interrupted`, `failed`, `settings`, `reopened`.
     public var what = ""
     /// The row's `meta` as JSON text, for the kinds whose fields a feature reads itself (the New
@@ -118,6 +148,16 @@ public struct ChatMessage: Equatable, Sendable, Identifiable {
             s.outputTokens = num(t["output"])
             s.costUSD = num(t["cost_usd"])
             status = s
+        case "choices":
+            let opts = (m["options"] as? [[String: Any]] ?? []).map {
+                ChatQuestion.Option(label: $0["label"] as? String ?? "", detail: $0["detail"] as? String ?? "")
+            }
+            choices = ChatQuestion(
+                question: m["question"] as? String ?? text, options: opts,
+                recommended: (m["recommended"] as? NSNumber)?.intValue ?? 0,
+                multiSelect: m["multi_select"] as? Bool ?? false)
+        case "suggestion":
+            suggestion = m["text"] as? String ?? text
         case "notice":
             what = m["what"] as? String ?? ""
         default:
@@ -140,11 +180,13 @@ public enum ChatRows {
         case tool(ChatMessage, edit: ChatMessage?)
         case edit(ChatMessage)
         case plan(ChatMessage)
+        /// A question card; `answered` is the first owner row after it.
+        case choices(ChatMessage, answered: ChatMessage?)
         case notice(ChatMessage)
 
         public var id: UInt64 {
             switch self {
-            case .owner(let m), .agent(let m), .tool(let m, _), .edit(let m), .plan(let m), .notice(let m): return m.id
+            case .owner(let m), .agent(let m), .tool(let m, _), .edit(let m), .plan(let m), .choices(let m, _), .notice(let m): return m.id
             }
         }
     }
@@ -152,8 +194,11 @@ public enum ChatRows {
     public static func rows(_ messages: [ChatMessage]) -> [Row] {
         let latestPlan = messages.last(where: { $0.kind == "plan" })?.id
         var out: [Row] = []
-        for m in messages {
+        for (i, m) in messages.enumerated() {
             switch m.kind {
+            case "choices":
+                out.append(.choices(m, answered: messages[(i + 1)...].first(where: { $0.kind == "owner" })))
+            case "suggestion": break
             case "owner": out.append(.owner(m))
             case "agent": out.append(.agent(m))
             case "tool": out.append(.tool(m, edit: nil))
@@ -349,6 +394,8 @@ public struct ChatComposer: Equatable, Sendable {
     public struct Queued: Equatable, Sendable, Identifiable {
         public var id: UInt64
         public var text: String
+        /// The `choices` row this answers, if it does.
+        public var answers: UInt64?
     }
 
     public var draft = ""
@@ -373,12 +420,24 @@ public struct ChatComposer: Equatable, Sendable {
         let t = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return nil }
         draft = ""
+        return send(t, answers: nil, working: working)
+    }
+
+    /// An answer to a choices card (a click, or Other's text): sent now, or queued while a turn is
+    /// in flight, as a typed message is. The draft is left alone.
+    public mutating func submitAnswer(_ text: String, to card: UInt64, working: Bool) -> String? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        return send(t, answers: card, working: working)
+    }
+
+    private mutating func send(_ t: String, answers: UInt64?, working: Bool) -> String? {
         unfenced = nil
         historyIndex = nil
         recalled = nil
         submitted += 1
         if working {
-            queued.append(Queued(id: nextId, text: t))
+            queued.append(Queued(id: nextId, text: t, answers: answers))
             nextId += 1
             return nil
         }
@@ -386,8 +445,22 @@ public struct ChatComposer: Equatable, Sendable {
     }
 
     /// The turn ended: the next queued message to send, if any.
-    public mutating func turnEnded() -> String? {
-        queued.isEmpty ? nil : queued.removeFirst().text
+    public mutating func turnEnded() -> String? { turnEndedMessage()?.text }
+
+    /// The same, with the card it answers.
+    public mutating func turnEndedMessage() -> Queued? {
+        queued.isEmpty ? nil : queued.removeFirst()
+    }
+
+    /// Tab: in an empty draft with a suggestion, fill the draft with it (unsent). False otherwise,
+    /// and Tab keeps its normal focus behaviour.
+    @discardableResult
+    public mutating func useSuggestion(_ suggestion: String?) -> Bool {
+        guard draft.isEmpty, let s = suggestion, !s.isEmpty else { return false }
+        historyIndex = nil
+        recalled = nil
+        draft = s
+        return true
     }
 
     public mutating func removeQueued(_ id: UInt64) { queued.removeAll { $0.id == id } }
@@ -520,6 +593,32 @@ public enum ChatPaste {
 // MARK: controls and header
 
 public enum ChatControls {
+    /// The card that takes clicks: the newest `choices` row, if no owner row follows it and the
+    /// session is open. Every other card is read-only.
+    public static func openCard(_ s: OwnerSessionTranscript) -> ChatMessage? {
+        guard !s.ended, s.id != 0, let i = s.messages.lastIndex(where: { $0.kind == "choices" }),
+              !s.messages[(i + 1)...].contains(where: \.isOwner)
+        else { return nil }
+        return s.messages[i]
+    }
+
+    /// What Tab puts in an empty composer: the newest `suggestion` row's text, or else the open
+    /// card's recommended label. Only while no owner row came after it and no turn is in flight.
+    public static func currentSuggestion(_ s: OwnerSessionTranscript) -> String? {
+        guard !s.working, !s.ended else { return nil }
+        let ms = s.messages
+        guard let i = ms.lastIndex(where: { $0.kind == "suggestion" || $0.kind == "choices" }) else { return nil }
+        if ms[(i + 1)...].contains(where: \.isOwner) { return nil }
+        // The newest of the two kinds decides: a suggestion row after a card wins, a card after a suggestion wins.
+        let m = ms[i]
+        if let t = m.suggestion?.trimmingCharacters(in: .whitespacesAndNewlines), m.kind == "suggestion" {
+            return t.isEmpty ? nil : t
+        }
+        guard let c = m.choices, !c.multiSelect, c.options.indices.contains(c.recommended) else { return nil }
+        let l = c.options[c.recommended].label
+        return l.isEmpty ? nil : l
+    }
+
     /// Stop (and Esc) are offered while a turn is in flight in a session that is still open.
     public static func canStop(_ s: OwnerSessionTranscript) -> Bool { s.working && !s.ended }
 

@@ -258,6 +258,8 @@ struct ChatRowView: View {
         case .edit(let m):
             if let e = m.edit { ChatEditCard(title: e.tool.isEmpty ? "Edit" : e.tool, edit: e) }
         case .plan(let m): ChatPlanCard(items: m.plan)
+        case .choices(let m, let answered):
+            ChatChoicesCard(model: model, message: m, answered: answered)
         case .notice(let m):
             Text(m.text).font(theme.small()).foregroundStyle(theme.muted)
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -440,13 +442,18 @@ struct ChatQueuedView: View {
     }
 }
 
-/// Several lines; Return sends, Shift-Return adds a line; Up/Down walk through earlier messages
+/// Several lines; Return sends, Shift-Return adds a line; Tab in an empty field takes the agent's
+/// suggested reply (unsent); Up/Down walk through earlier messages
 /// (in an empty field, or one still holding an unedited earlier message); Stop (and Esc) while the
 /// agent works.
 struct ChatComposerView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let session: OwnerSessionTranscript
+
+    private var suggestion: String? {
+        model.chatComposer.draft.isEmpty ? ChatControls.currentSuggestion(session) : nil
+    }
 
     var body: some View {
         let draft = Binding(
@@ -463,15 +470,25 @@ struct ChatComposerView: View {
                 .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
                 .overlay(alignment: .topLeading) {
                     if model.chatComposer.draft.isEmpty {
-                        Text("Write to the agent. Return sends, Shift-Return adds a line.")
-                            .font(theme.body()).foregroundStyle(theme.muted)
-                            .padding(theme.spacing).allowsHitTesting(false)
+                        Group {
+                            if let hint = suggestion {
+                                Text(hint) + Text("  Tab to use").font(theme.small())
+                            } else {
+                                Text("Write to the agent. Return sends, Shift-Return adds a line.")
+                            }
+                        }
+                        .font(theme.body()).foregroundStyle(theme.muted).lineLimit(2)
+                        .padding(theme.spacing).allowsHitTesting(false)
+                        .accessibilityIdentifier(suggestion == nil ? "chat-placeholder" : "chat-suggestion")
                     }
                 }
                 .onKeyPress(.return, phases: .down) { press in
                     if press.modifiers.contains(.shift) { return .ignored }
                     model.submitChat()
                     return .handled
+                }
+                .onKeyPress(.tab, phases: .down) { _ in
+                    model.chatComposer.useSuggestion(suggestion) ? .handled : .ignored
                 }
                 .onKeyPress(.upArrow, phases: .down) { _ in
                     model.chatComposer.historyUp(session.messages) ? .handled : .ignored
@@ -531,5 +548,147 @@ struct SessionHistoryList: View {
         }
         .padding(theme.spacingLarge).frame(minWidth: 480, minHeight: 280)
         .accessibilityIdentifier("session-history")
+    }
+}
+
+/// An agent's question as a card (`offer_choices`): one button per option, the recommended one
+/// prominent, an Other field, checkboxes for a multi-select. A click sends the label as the owner's
+/// message (queued while a turn is in flight). Only the newest unanswered card of an open session
+/// takes clicks; the rest are read-only, with the chosen option ticked when it matches.
+struct ChatChoicesCard: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let message: ChatMessage
+    let answered: ChatMessage?
+    @State private var other = ""
+    @State private var selection = OptionSelection(count: 0)
+    @State private var multi = MultiSelection(count: 0)
+    @FocusState private var focused: Bool
+    @FocusState private var otherFocused: Bool
+
+    private var question: ChatQuestion { message.choices ?? ChatQuestion(question: message.text, options: [], recommended: 0, multiSelect: false) }
+    private var live: Bool {
+        answered == nil && model.ownerSession.flatMap(ChatControls.openCard)?.id == message.id
+    }
+    private var queuedAlready: Bool { model.chatComposer.queued.contains { $0.answers == message.id } }
+    private var chosen: Set<String> {
+        guard let a = answered?.text else { return [] }
+        return Set(a.components(separatedBy: "; "))
+    }
+
+    private func pick(_ i: Int) {
+        guard live, question.options.indices.contains(i) else { return }
+        model.answerChoices(card: message.id, text: question.options[i].label)
+    }
+
+    private func sendMulti() {
+        let labels = multi.checked.sorted().compactMap { question.options.indices.contains($0) ? question.options[$0].label : nil }
+        guard live, !labels.isEmpty else { return }
+        model.answerChoices(card: message.id, text: labels.joined(separator: "; "))
+    }
+
+    private func sendOther() {
+        guard live, let t = otherAnswer(other) else { return }
+        model.answerChoices(card: message.id, text: t)
+        other = ""
+    }
+
+    private func reset() {
+        let rec = question.recommended
+        selection = OptionSelection(count: question.options.count, recommended: rec)
+        multi = MultiSelection(count: question.options.count, recommended: rec)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text(question.question).font(theme.body(.semibold)).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                ForEach(Array(question.options.enumerated()), id: \.offset) { i, o in row(i, o) }
+                if live && question.multiSelect {
+                    Button("Send the checked options") { sendMulti() }
+                        .disabled(multi.checked.isEmpty || queuedAlready)
+                        .accessibilityIdentifier("chat-choice-send:\(message.id)")
+                }
+                if live {
+                    TextField("Other…", text: $other)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($otherFocused)
+                        .onSubmit { sendOther() }
+                        .disabled(queuedAlready)
+                        .accessibilityIdentifier("chat-choice-other:\(message.id)")
+                } else if let a = answered, !question.options.contains(where: { chosen.contains($0.label) }) {
+                    Text("Answered: \(a.text)").font(theme.small()).foregroundStyle(theme.muted)
+                }
+            }
+            .focusable(live)
+            .focused($focused)
+            .onKeyPress(phases: .down) { press in keyPress(press) }
+        }
+        .padding(theme.spacing)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.border))
+        .opacity(live || answered != nil ? 1 : 0.8)
+        .onAppear { reset() }
+        .accessibilityIdentifier("chat-choices:\(message.id)")
+    }
+
+    private func keyPress(_ p: KeyPress) -> KeyPress.Result {
+        guard live, !otherFocused else { return .ignored }
+        let n = question.options.count
+        switch p.key {
+        case .downArrow:
+            if question.multiSelect { multi.down() } else { selection.down() }
+            return .handled
+        case .upArrow:
+            if question.multiSelect { multi.up() } else { selection.up() }
+            return .handled
+        case .space where question.multiSelect:
+            multi.toggle()
+            return .handled
+        case .return:
+            if question.multiSelect { sendMulti() } else if let i = selection.index { pick(i) } else { return .ignored }
+            return .handled
+        default:
+            if let d = p.characters.first?.wholeNumberValue, d >= 1, d <= min(4, n) {
+                if question.multiSelect { multi.toggle(d - 1) } else { pick(d - 1) }
+                return .handled
+            }
+            return .ignored
+        }
+    }
+
+    @ViewBuilder private func row(_ i: Int, _ o: ChatQuestion.Option) -> some View {
+        let rec = i == question.recommended
+        let label = VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                if question.multiSelect && live {
+                    Image(systemName: multi.checked.contains(i) ? "checkmark.square.fill" : "square")
+                } else if chosen.contains(o.label) {
+                    Image(systemName: "checkmark.circle.fill")
+                }
+                Text("\(i + 1).")
+                Text(o.label)
+                if rec { Text("recommended").font(theme.small()).opacity(0.85) }
+                Spacer(minLength: 0)
+            }
+            if !o.detail.isEmpty { Text(o.detail).font(theme.small()).opacity(0.85) }
+        }
+        if live {
+            Button {
+                if question.multiSelect { multi.toggle(i) } else { pick(i) }
+            } label: {
+                label.pill(prominent: rec)
+                    .overlay(RoundedRectangle(cornerRadius: theme.radius)
+                        .stroke(theme.text, lineWidth: (question.multiSelect ? multi.index : selection.index) == i ? 2 : 0))
+            }
+            .buttonStyle(.plain)
+            .disabled(queuedAlready)
+            .accessibilityIdentifier("chat-choice:\(message.id):\(i + 1)")
+        } else {
+            label.font(theme.body())
+                .foregroundStyle(chosen.contains(o.label) ? theme.text : theme.muted)
+                .accessibilityIdentifier("chat-choice:\(message.id):\(i + 1)")
+        }
     }
 }
