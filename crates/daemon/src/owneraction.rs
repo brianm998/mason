@@ -345,12 +345,15 @@ pub fn closes_at_ms(d: &Daemon, w: &World, task: TaskId) -> u64 {
 pub fn close_graced(d: &Arc<Daemon>) -> Vec<TaskId> {
     let Ok(w) = d.world() else { return vec![] };
     let now = d.clock_ms();
-    let due: Vec<ProjectId> = d
+    let ticked: Vec<TaskId> = d
         .owner_tick_at
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .keys()
         .copied()
+        .collect();
+    let due: Vec<ProjectId> = ticked
+        .into_iter()
         .filter(|t| {
             let at = closes_at_ms(d, &w, *t);
             at != 0 && now >= at
