@@ -51,6 +51,11 @@ public struct ChatQuestion: Equatable, Sendable {
     public struct Option: Equatable, Sendable {
         public var label: String
         public var detail: String
+
+        public init(label: String, detail: String = "") {
+            self.label = label
+            self.detail = detail
+        }
     }
 
     public var question: String
@@ -58,6 +63,13 @@ public struct ChatQuestion: Equatable, Sendable {
     /// The recommended option's index (the daemon defaults it to 0).
     public var recommended: Int
     public var multiSelect: Bool
+
+    public init(question: String, options: [Option], recommended: Int, multiSelect: Bool) {
+        self.question = question
+        self.options = options
+        self.recommended = recommended
+        self.multiSelect = multiSelect
+    }
 }
 
 /// One stored message of the chat, whatever the provider: `kind` is `owner`, `agent`, `tool`,
