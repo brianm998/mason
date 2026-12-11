@@ -296,6 +296,18 @@ fn only_the_owner_files_or_ticks_and_a_value_is_refused() {
         json!({"item": "A"}),
     );
     assert_eq!(code, 200, "{v}");
+    // The last tick waits out the grace (#2328); only the owner may undo it.
+    assert_eq!(task_of(&w.d, t).state, State::Queued);
+    for who in ["", "an-agent"] {
+        let (code, _) = post(
+            &w.d,
+            who,
+            &format!("/tasks/{}/untick", t.0),
+            json!({"item": "A"}),
+        );
+        assert_eq!(code, 403, "{who:?}");
+    }
+    pass_grace(&w.d);
     assert_eq!(task_of(&w.d, t).state, State::Landed);
 }
 
