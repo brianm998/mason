@@ -4816,6 +4816,15 @@ impl Runner {
         let mut not_run = vec![];
         let narrowed =
             self.narrowed_def(def, &local, wt, base, &mut notes, &mut not_run, &mut sized);
+        let narrowed_exit = self.narrow_exit_tier(
+            narrowed.as_ref().unwrap_or(def),
+            &local,
+            wt,
+            base,
+            &mut notes,
+            &mut not_run,
+        );
+        let narrowed = narrowed_exit.or(narrowed);
         let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
         let reuse = narrowed.is_none();
         let def = narrowed.as_ref().unwrap_or(def);
@@ -4882,6 +4891,71 @@ impl Runner {
             self.heed_network(&r);
             r
         }
+    }
+
+    /// The definition with the `exit` tier's suites narrowed to the scripts of `wt` against `base`
+    /// (decision 2200): the ones the diff adds or edits and the ones red for a member in its last
+    /// round, never the coverage map. A suite with no script is left out (`not_run`) with a
+    /// note. `None` when no exit suite is in `local` or the diff cannot be read (they then run as
+    /// before). A bisect or split step reaches this with its own part's tree.
+    fn narrow_exit_tier(
+        &self,
+        def: &mason_definition::Definition,
+        local: &[String],
+        wt: &Path,
+        base: &str,
+        notes: &mut Vec<String>,
+        not_run: &mut Vec<String>,
+    ) -> Option<mason_definition::Definition> {
+        let exit = self.cfg.exit_suites()?;
+        let names: Vec<&String> = local.iter().filter(|s| exit.contains(s)).collect();
+        if names.is_empty() {
+            return None;
+        }
+        let diff = match mason_landing::git::run(wt, &["diff", "--name-only", base, "HEAD"]) {
+            Ok(d) => d,
+            Err(e) => {
+                notes.push(format!(
+                    "exit scripts: the batch's diff is unreadable ({e}); they run as selected"
+                ));
+                return None;
+            }
+        };
+        let paths: Vec<String> = diff
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        let own = crate::greenreuse::own_exit_scripts(wt, &paths);
+        let mut red_names: Vec<String> = vec![];
+        for t in &self.member_tasks {
+            red_names.extend(crate::greenreuse::check_exit_red(&self.d.task_dir(*t)));
+        }
+        let red = crate::greenreuse::exit_paths_of(wt, &red_names);
+        let list = crate::suites::landing_exit_scripts(&own, &red);
+        let mut out = def.clone();
+        let mut any = false;
+        for name in names {
+            let Some(suite) = def.testing.suite(name) else {
+                continue;
+            };
+            match crate::suites::narrow_exit_for_landing(suite, &list) {
+                Ok((s, note)) => {
+                    if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
+                        *slot = s;
+                        any = true;
+                        notes.push(note);
+                    }
+                }
+                Err(note) => {
+                    notes.push(note);
+                    not_run.push(name.clone());
+                    any = true;
+                }
+            }
+        }
+        // A suite left out counts as a change too, so the run does not reuse a whole-suite green.
+        any.then_some(out)
     }
 
     /// `narrow` or `whole`, for the keys that keep a red result: they prove different things.
