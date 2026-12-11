@@ -30,6 +30,7 @@ import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.ContentScale
 import mason.monitor.NewProjectWords
 import mason.monitor.ReviewPopup
+import mason.monitor.canStartNewProject
 import mason.monitor.openNewProjectWindow
 import mason.monitor.busiestState
 import mason.monitor.topBarMascot
@@ -131,8 +132,8 @@ private fun TopBarRow(
             ProjectFilter(model)
             // Desktop monitors only; the Android app draws its own bar and never this one.
             if (model.canAct && model.addProjectAvailable) {
-                NavButton("+", "add-project", true) { model.openAddProject() }
-                NavButton(NewProjectWords.pickerEntry, "new-project", true) { model.openNewProjectWindow() }
+                NavButton(NewProjectWords.addExistingButton, "add-project", true) { model.openAddProject() }
+                NavButton(NewProjectWords.newProjectButton, "new-project", model.canStartNewProject) { model.openNewProjectWindow() }
             }
         }
 
