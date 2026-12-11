@@ -5349,6 +5349,32 @@ pub fn narrow_for_batch(
 /// batch: the rest of the text is the note to record.
 pub const BATCH_NOT_RUN: &str = "not run: ";
 
+/// Is every path a doc (`docs/**` or a markdown file)? An empty union counts as docs only.
+pub fn docs_only(paths: &[String]) -> bool {
+    paths
+        .iter()
+        .all(|p| p.starts_with("docs/") || p.ends_with(".md"))
+}
+
+/// Add the landing `exit` tier's suites (decision 2161) to a batch's picked suites. They choose
+/// their own scripts from the diff, so the impact map does not select them; a docs-only union
+/// skips them, and a name the definition lacks is left out.
+pub fn add_exit_tier(
+    picked: &mut Vec<String>,
+    exit: &[String],
+    paths: &[String],
+    defined: impl Fn(&str) -> bool,
+) {
+    if docs_only(paths) {
+        return;
+    }
+    for s in exit {
+        if defined(s) && !picked.contains(s) {
+            picked.push(s.clone());
+        }
+    }
+}
+
 /// [`narrow_for_batch`], running the target groups `extra` too: the red tests of a ticketed
 /// red full test (s1323). A suite whose `dev_command` takes no target groups cannot run them,
 /// so it runs whole. Also returns the target groups the copy runs (none for a package pick).
