@@ -426,6 +426,7 @@ fn window_line(
     now: u64,
     at: u64,
     points: &[(u64, f64)],
+    warn_at: f64,
 ) -> UsageWindow {
     let trend = words::trend(points);
     // Task 2186: when it runs out at this period's rate.
@@ -448,7 +449,13 @@ fn window_line(
     if let Some(r) = w.resets_at.filter(|_| reported) {
         short += &format!(", {}", words::resets_short(now, r));
     }
+    let zone = if reported {
+        crate::provider_level::window_zone(state, w.utilization, warn_at)
+    } else {
+        ""
+    };
     UsageWindow {
+        zone: zone.into(),
         id: w.id.clone(),
         label: w.label.clone(),
         reported,
@@ -551,7 +558,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             for spec in &model.windows {
                 match have.iter().find(|w| w.id == spec.id) {
                     Some(w) => {
-                        windows.push(window_line(w, true, now, at, &points_of(&w.id)));
+                        windows.push(window_line(w, true, now, at, &points_of(&w.id), a.warn_at));
                         raw.push(w.clone());
                     }
                     // With a snapshot, a window it lacks is simply not there (the Opus
@@ -565,7 +572,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                             length_secs: spec.length_secs,
                             ..Default::default()
                         };
-                        windows.push(window_line(&w, false, now, at, &[]));
+                        windows.push(window_line(&w, false, now, at, &[], a.warn_at));
                     }
                 }
             }
@@ -573,7 +580,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                 .iter()
                 .filter(|w| !model.windows.iter().any(|s| s.id == w.id))
             {
-                windows.push(window_line(w, true, now, at, &points_of(&w.id)));
+                windows.push(window_line(w, true, now, at, &points_of(&w.id), a.warn_at));
                 raw.push(w.clone());
             }
         }
@@ -929,6 +936,25 @@ pub fn spawn_probe(d: &Arc<Daemon>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn window_lines_carry_their_own_zone() {
+        use super::window_line;
+        use mason_adapter_api::usage::{Window, WindowState};
+        let w = |u: Option<f64>, state| Window {
+            id: "w".into(),
+            label: "w".into(),
+            utilization: u,
+            state,
+            ..Default::default()
+        };
+        let zone = |x: Window, reported| window_line(&x, reported, 1000, 900, &[], 0.8).zone;
+        assert_eq!(zone(w(Some(0.16), WindowState::Ok), true), "ok");
+        assert_eq!(zone(w(Some(0.83), WindowState::Ok), true), "low");
+        assert_eq!(zone(w(Some(0.4), WindowState::Warning), true), "low");
+        assert_eq!(zone(w(Some(1.0), WindowState::Blocked), true), "blocked");
+        assert_eq!(zone(w(None, WindowState::Ok), false), "");
+    }
+
     #[test]
     fn credit_cycles_start_on_the_cycle_day_and_handle_month_ends() {
         use super::{cycle_start, next_cycle};

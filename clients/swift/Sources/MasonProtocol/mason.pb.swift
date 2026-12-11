@@ -6044,6 +6044,10 @@ public nonisolated struct Mason_V1_UsageWindow: Sendable {
   /// "at this rate: limit in ~2 h 0 m, before the reset"; "" when unset
   public var runsOutText: String = String()
 
+  /// Task 2296: this window's zone, by the rule the card level uses: "ok" | "low" | "blocked";
+  /// "" when not reported.
+  public var zone: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -17570,7 +17574,7 @@ nonisolated extension Mason_V1_ProviderStats: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".UsageWindow"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}label\0\u{1}reported\0\u{3}has_percent\0\u{1}percent\0\u{3}has_reset\0\u{3}resets_at\0\u{3}resets_text\0\u{1}state\0\u{1}trend\0\u{1}age\0\u{3}short_text\0\u{3}has_runs_out_at\0\u{3}runs_out_at\0\u{3}runs_out_text\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}label\0\u{1}reported\0\u{3}has_percent\0\u{1}percent\0\u{3}has_reset\0\u{3}resets_at\0\u{3}resets_text\0\u{1}state\0\u{1}trend\0\u{1}age\0\u{3}short_text\0\u{3}has_runs_out_at\0\u{3}runs_out_at\0\u{3}runs_out_text\0\u{1}zone\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -17593,6 +17597,7 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
       case 13: try { try decoder.decodeSingularBoolField(value: &self.hasRunsOutAt_p) }()
       case 14: try { try decoder.decodeSingularUInt64Field(value: &self.runsOutAt) }()
       case 15: try { try decoder.decodeSingularStringField(value: &self.runsOutText) }()
+      case 16: try { try decoder.decodeSingularStringField(value: &self.zone) }()
       default: break
       }
     }
@@ -17644,6 +17649,9 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
     if !self.runsOutText.isEmpty {
       try visitor.visitSingularStringField(value: self.runsOutText, fieldNumber: 15)
     }
+    if !self.zone.isEmpty {
+      try visitor.visitSingularStringField(value: self.zone, fieldNumber: 16)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -17663,6 +17671,7 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
     if lhs.hasRunsOutAt_p != rhs.hasRunsOutAt_p {return false}
     if lhs.runsOutAt != rhs.runsOutAt {return false}
     if lhs.runsOutText != rhs.runsOutText {return false}
+    if lhs.zone != rhs.zone {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

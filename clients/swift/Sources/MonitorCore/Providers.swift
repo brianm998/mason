@@ -395,6 +395,17 @@ public struct ProviderWindowLine: Equatable, Sendable, Identifiable {
     public var reset: String
     public var runsOut: String
     public var blocked: Bool
+    /// The window's zone (task 2296), the tone of its run-out line.
+    public var tone: ProviderTone
+
+    public static func tone(zone: String) -> ProviderTone {
+        switch zone {
+        case "ok": return .ok
+        case "low": return .caution
+        case "blocked": return .error
+        default: return .neutral
+        }
+    }
 }
 
 /// What a card says of an account's usage (task 2190), from plain `ProviderStatus` fields.
@@ -420,7 +431,8 @@ public struct ProviderUsage: Equatable, Sendable {
             return ProviderWindowLine(
                 id: w.id, label: w.label, percent: pct, text: text,
                 reset: w.reported && w.hasReset_p ? w.resetsText : "",
-                runsOut: w.runsOutText, blocked: w.state == "blocked")
+                runsOut: w.runsOutText, blocked: w.state == "blocked",
+                tone: ProviderWindowLine.tone(zone: w.zone))
         }
         tokensWindow = Self.tokens(p.tokensWindow, "this window")
         tokensWeek = Self.tokens(p.tokensWeek, "this week")

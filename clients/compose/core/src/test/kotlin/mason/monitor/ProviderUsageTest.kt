@@ -36,6 +36,14 @@ class ProviderUsageTest {
         assertNull(ProviderUsage.window(UsageWindow(id = "w", label = "Weekly")).fraction)
     }
 
+    @Test fun windowZoneTones() {
+        fun tone(z: String) = ProviderUsage.window(UsageWindow(id = "w", label = "w", reported = true, zone = z)).tone
+        assertEquals(ProviderTone.GREEN, tone("ok"))
+        assertEquals(ProviderTone.YELLOW, tone("low"))
+        assertEquals(ProviderTone.RED, tone("blocked"))
+        assertEquals(ProviderTone.GREY, tone("sideways"))
+    }
+
     @Test fun tokensAndMoney() {
         val t = UsageTokens(by_model = listOf(TokenLine(has_input = true, input = 1_000_000, has_output = true, output = 200_000)))
         val p = ProviderStatus(

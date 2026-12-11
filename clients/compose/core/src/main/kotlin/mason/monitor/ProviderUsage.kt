@@ -94,13 +94,21 @@ data class CardPoint(val x: Float, val y: Float)
 data class StripState(val highlighted: Boolean, val text: String?)
 
 /** One window of a card: a small bar, the percentages, the reset and the run-out estimate. */
-data class WindowLine(val id: String, val label: String, val fraction: Float?, val used: String, val left: String, val reset: String, val runsOut: String)
+data class WindowLine(val id: String, val label: String, val fraction: Float?, val used: String, val left: String, val reset: String, val runsOut: String, val tone: ProviderTone = ProviderTone.GREY)
 
 /** The usage a card shows without a disclosure, as plain text lines. */
 object ProviderUsage {
     private fun pct(x: Double) = "${Math.round(x)}%"
 
     fun windows(p: ProviderStatus): List<WindowLine> = p.windows.map { w -> window(w) }
+
+    /** The tone of a window's zone (task 2296): ok green, low yellow, blocked red, else grey. */
+    fun zoneTone(zone: String): ProviderTone = when (zone) {
+        "ok" -> ProviderTone.GREEN
+        "low" -> ProviderTone.YELLOW
+        "blocked" -> ProviderTone.RED
+        else -> ProviderTone.GREY
+    }
 
     fun window(w: UsageWindow): WindowLine {
         if (!w.reported) return WindowLine(w.id, w.label, null, "not reported yet", "", "", "")
@@ -111,6 +119,7 @@ object ProviderUsage {
             if (w.has_percent) "${pct((100 - w.percent).coerceAtLeast(0.0))} left" else "",
             if (w.has_reset) w.resets_text else "",
             w.runs_out_text,
+            zoneTone(w.zone),
         )
     }
 
