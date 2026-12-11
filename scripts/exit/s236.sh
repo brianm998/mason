@@ -159,14 +159,14 @@ wait_for 120 "b3's request to wait behind another beta request" behind
 show() { res "
 $young
 print([(w['task'], w['priority'], w['since_ms'], w['interactive']) for w in ws])"; }
-echo "   waiting before: $(show)"
+wb=$(show); echo "   waiting before: $wb"
 before=$(res "
 $young
 i = [k for k, w in enumerate(ws) if w['task'] == $b3]
 print(i[0] if i else -1)")
 m task priority "$b3" urgent | tee "$root/prio.out"
 grep -q 're-ranked' "$root/prio.out" || fail "no re-rank was reported"
-echo "   waiting after:  $(show)"
+wa=$(show); echo "   waiting after:  $wa"
 after=$(res "
 $young
 i = [k for k, w in enumerate(ws) if w['task'] == $b3]
@@ -174,7 +174,7 @@ print(i[0] if i else -1, ws[i[0]]['priority'] if i else -1)")
 echo "   b3's place among beta's waiting requests: $before -> ${after%% *} (priority ${after##* })"
 case "$before $after" in
   "-1 "*|*" -1 "*) : ;;  # granted around the readings, which is also ahead of the others
-  *) [ "${after%% *}" -lt "$before" ] || fail "the request did not move ahead: $before -> $after"
+  *) [ "${after%% *}" -lt "$before" ] || fail "the request did not move ahead: $before -> $after; before $wb; after $wa"
      [ "${after##* }" = 0 ] || fail "the request's priority is not urgent: $after" ;;
 esac
 
