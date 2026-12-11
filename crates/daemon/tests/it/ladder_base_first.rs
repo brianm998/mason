@@ -4,7 +4,6 @@
 //! the failure points at (#2397). Nothing here asserts a duration.
 
 use crate::support;
-use mason_core::*;
 use support::lw::*;
 use support::*;
 
@@ -20,7 +19,8 @@ fn split_runs(w: &W) -> Vec<Vec<u64>> {
 
 #[test]
 fn a_red_base_parks_nobody_and_is_asked_before_the_suspect() {
-    let toml = "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
+    let toml =
+        "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
     // The base is red on the suite before any task is added.
     let w = world(toml, &[("x/red.integration", "base is broken")]);
     let a = w.task("one", &[("x/one.txt", "fine")]);
