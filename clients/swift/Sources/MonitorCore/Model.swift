@@ -407,6 +407,8 @@ public final class MonitorModel {
     /// lives here, not in the phone view, so a switch between the phone and pad layouts (a rotation,
     /// a Split View resize) keeps the page: both layouts read and write `page` and this stack.
     public var phoneNav = PhoneNav()
+    /// The iPhone's tab bar and each tab's stack (#2313).
+    public var phoneTabs = PhoneTabNav()
 
     /// Sets the scale for this device and width when the user has not stored a choice; it is not
     /// stored itself, so a later width gets its own default. A stored choice is left alone.

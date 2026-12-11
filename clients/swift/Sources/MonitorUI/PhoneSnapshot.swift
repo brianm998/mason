@@ -21,15 +21,15 @@ public enum PhoneSnapshot {
     public static func sizeName(_ size: CGSize) -> String { "\(Int(size.width))x\(Int(size.height))" }
 
     /// The phone root laid out at exactly `size`, with `pushed` on the stack over the sidebar.
-    public static func view(_ model: MonitorModel, pushed: [Page], size: CGSize, dark: Bool) -> some View {
-        PhoneRootView(model: model, pushed: pushed)
+    public static func view(_ model: MonitorModel, pushed: [Page], size: CGSize, dark: Bool, tab: PhoneTab? = nil) -> some View {
+        PhoneRootView(model: model, pushed: pushed, tab: tab)
             .environment(\.colorScheme, dark ? .dark : .light)
             .frame(width: size.width, height: size.height)
     }
 
     /// The picture, at `scale` (pixels are size × 2).
-    public static func image(_ model: MonitorModel, pushed: [Page], size: CGSize, dark: Bool) -> CGImage? {
-        let r = ImageRenderer(content: view(model, pushed: pushed, size: size, dark: dark))
+    public static func image(_ model: MonitorModel, pushed: [Page], size: CGSize, dark: Bool, tab: PhoneTab? = nil) -> CGImage? {
+        let r = ImageRenderer(content: view(model, pushed: pushed, size: size, dark: dark, tab: tab))
         r.scale = scale
         return r.cgImage
     }
