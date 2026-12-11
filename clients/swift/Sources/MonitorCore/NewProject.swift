@@ -19,7 +19,9 @@ private func uint(_ v: Any?) -> UInt64? { (v as? NSNumber)?.uint64Value }
 public enum NewProjectWords {
     public static let title = "New Project"
     public static let menuItem = "New Project…"
-    public static let pickerEntry = "Start a new project"
+    /// The two top-bar buttons; the File menu says the same.
+    public static let addExistingButton = "Add Existing Project"
+    public static let newProjectButton = "New Project"
     public static let brief = "Brief"
     public static let machines = "Machines"
     public static let setup = "Setup"

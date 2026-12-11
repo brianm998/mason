@@ -118,7 +118,7 @@ struct AppRoot: View {
     var body: some View {
         Group {
             switch RootChoice.choose(idiom: idiom, width: width) {
-            case .pad: RootView(model: model, features: .iPad)
+            case .pad: PadRootView(model: model)
             case .phone: PhoneRootView(model: model)
             }
         }
