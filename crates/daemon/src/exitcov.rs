@@ -1027,6 +1027,7 @@ pub fn decide(
             "--no-renames",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             base,
             head,
         ],
@@ -1124,7 +1125,7 @@ pub fn check_words(sel: &Selection) -> String {
 /// Runs `git` in `cwd`, no index of its own.
 pub fn git_in_dir(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
     use std::io::Write;
-    let mut c = std::process::Command::new(mason_landing::git::program());
+    let mut c = mason_landing::git::command_in(cwd);
     c.args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")

@@ -23,7 +23,7 @@ fn valid_name(s: &str) -> bool {
 }
 
 fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let o = mason_landing::git::command()
+    let o = mason_landing::git::command_in(repo)
         .args(args)
         .current_dir(repo)
         .output()

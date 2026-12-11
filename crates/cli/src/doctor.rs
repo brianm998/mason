@@ -228,13 +228,22 @@ fn import_rule(t: &mason_daemon::config::TrackerCfg) -> String {
     }
 }
 
-/// Can MASON reach the project's remote the way masond does (never asking, with the repository's
-/// own `core.sshCommand`)? A refusal names the account the host saw.
+/// Can MASON reach the project's remote the way masond does (never asking, with the
+/// registration's `ssh_command`)? A refusal names the account the host saw. An https remote
+/// needs the registration's `credential_helper`: masond ignores the system git config.
 fn check_remote_access(p: &ProjectCfg, out: &mut Vec<Finding>) {
     let Some(remote) = p.remote.as_deref() else {
         return;
     };
     let name = &p.id;
+    git::set_ssh_command(&p.path, p.ssh_command.clone());
+    let url =
+        git::run(&p.path, &["remote", "get-url", remote]).unwrap_or_else(|_| remote.to_string());
+    if url.starts_with("https://") && p.credential_helper.is_none() {
+        out.push(warn(format!(
+            "project {name}: the remote {url} is https and masond ignores the system git config, so no credential helper applies; set `credential_helper` in the registration (on macOS `credential_helper = \"osxkeychain\"`) and reload"
+        )));
+    }
     match git::run(&p.path, &["ls-remote", remote, "HEAD"]) {
         Ok(_) => out.push(ok(format!("project {name}: the remote {remote} accepts our credentials"))),
         Err(e) => match git::auth_failure(&e.stderr) {

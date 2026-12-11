@@ -77,23 +77,252 @@ fn subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
     None
 }
 
+/// Where the subcommand is in `args`.
+fn sub_position(args: &[&str]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-c" || args[i] == "-C" {
+            i += 2;
+        } else if !args[i].starts_with('-') {
+            return Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 /// What MASON appends to every ssh command: never ask, never hang. ssh takes the first value of
 /// an option, so a key or option already in the base command wins.
 pub const SSH_OPTIONS: &str =
     "-o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4";
 
-/// The repository's `core.sshCommand`, if it has one.
-pub fn configured_ssh(cwd: &Path) -> Option<String> {
-    let o = proc::output(
-        command()
-            .args(["config", "--get", "core.sshCommand"])
-            .current_dir(cwd),
-        default_deadline(),
-    )
-    .ok()
-    .filter(|o| o.status.success())?;
-    let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
-    (!v.is_empty()).then_some(v)
+/// The ssh command registered for the repository at `repo` (`ssh_command` in the project's
+/// registration file), or none to remove it. The registration is the owner's; the repository's
+/// own `.git/config` is writable by agents and is never read for this. Keyed like the fetch
+/// lock: by the repository's canonical common directory, so every worktree shares it.
+pub fn set_ssh_command(repo: &Path, cmd: Option<String>) {
+    let key = repo_key(repo);
+    let mut m = SSH_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(Default::default);
+    match cmd.filter(|c| !c.trim().is_empty()) {
+        Some(c) => m.insert(key, c),
+        None => m.remove(&key),
+    };
+}
+
+static SSH_REGISTRY: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, String>>> =
+    std::sync::Mutex::new(None);
+
+fn registered_ssh(cwd: &Path) -> Option<String> {
+    let key = repo_key(cwd);
+    SSH_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key).cloned())
+}
+
+/// The ssh command for network git in `cwd`: the registration's, else the daemon's own
+/// `GIT_SSH_COMMAND` (or `GIT_SSH`), else `ssh`, with MASON's never-ask options appended.
+fn ssh_for(registered: Option<String>) -> String {
+    let base = registered
+        .or_else(|| {
+            std::env::var("GIT_SSH_COMMAND")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("GIT_SSH")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| "ssh".to_string());
+    format!("{base} {SSH_OPTIONS}")
+}
+
+static GLOBAL_CONFIG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// The global git config every MASON git call reads instead of the owner's `~/.gitconfig`
+/// (`GIT_CONFIG_GLOBAL`). Set once per process by the daemon; none leaves git's own lookup.
+pub fn set_global_config(path: Option<PathBuf>) {
+    *GLOBAL_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+/// Write the daemon-owned global git config: the identity, no hooks, no fsmonitor, no `ext::`
+/// transport, and nothing from the owner's `~/.gitconfig`. `credential_helper` is the one
+/// helper the registrations asked for (an https remote's).
+pub fn write_global_config(path: &Path, credential_helper: Option<&str>) -> std::io::Result<()> {
+    let mut s = String::from(
+        "# Written by masond at start; edits are lost.\n\
+         [user]\n\tname = MASON\n\temail = mason@localhost\n\
+         [core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n\
+         [protocol \"ext\"]\n\tallow = never\n",
+    );
+    if let Some(h) = credential_helper.filter(|h| !h.trim().is_empty()) {
+        s.push_str(&format!("[credential]\n\thelper = {h}\n"));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, s)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The settings every MASON git call carries, beating anything in `.git/config`.
+pub const HYGIENE_ARGS: [&str; 8] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "merge.verifySignatures=false",
+];
+
+/// Does a local config key name something git would run?
+fn code_running_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    let part = |pre: &str, post: &str| {
+        k.starts_with(pre) && k.ends_with(post) && k.len() > pre.len() + post.len()
+    };
+    matches!(
+        k.as_str(),
+        "core.gitproxy" | "core.askpass" | "diff.external"
+    ) || [
+        "filter.",
+        "include.",
+        "includeif.",
+        "credential.",
+        "url.",
+        "uploadpack.",
+        "gpg.",
+    ]
+    .iter()
+    .any(|p| k.starts_with(p))
+        || part("merge.", ".driver")
+        || part("diff.", ".command")
+        || part("diff.", ".textconv")
+        || part("remote.", ".uploadpack")
+        || part("remote.", ".receivepack")
+}
+
+/// The first key of `names` (one per line) that can run code.
+pub fn first_code_running_key(names: &str) -> Option<&str> {
+    names.lines().map(str::trim).find(|k| code_running_key(k))
+}
+
+type Stamp = Vec<Option<(std::time::SystemTime, u64)>>;
+type Vetted = std::collections::HashMap<PathBuf, (Stamp, Result<(), String>)>;
+static VETTED: std::sync::Mutex<Option<Vetted>> = std::sync::Mutex::new(None);
+static GIT_DIRS: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (PathBuf, PathBuf)>>> =
+    std::sync::Mutex::new(None);
+
+fn stamp(files: &[&PathBuf]) -> Stamp {
+    files
+        .iter()
+        .map(|f| {
+            std::fs::metadata(f)
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())))
+        })
+        .collect()
+}
+
+/// Refuse a repository whose local config can run code. `-c` cannot unset a filter or merge
+/// driver whose name it does not know and git always reads `.git/config`, so the config is
+/// listed and a key that can run code (`filter.*`, `merge.*.driver`, `include.*`, `url.*`, ...)
+/// fails the call, naming the key and the file. `core.sshCommand`, `core.hooksPath` and
+/// `core.fsmonitor` are overridden on every call and are not refused. Cached by the size and
+/// modification time of `config` and `config.worktree`. A directory that is not a repository
+/// has nothing to refuse.
+pub fn vet_local_config(cwd: &Path) -> Result<(), String> {
+    let known = GIT_DIRS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .get(cwd)
+        .cloned();
+    let (common, gitdir) = match known {
+        Some(k) => k,
+        None => {
+            let Some(o) = proc::output(
+                command()
+                    .args(["rev-parse", "--git-common-dir", "--git-dir"])
+                    .current_dir(cwd),
+                default_deadline(),
+            )
+            .ok()
+            .filter(|o| o.status.success()) else {
+                return Ok(());
+            };
+            let text = String::from_utf8_lossy(&o.stdout).to_string();
+            let mut l = text.lines();
+            let (Some(c), Some(g)) = (l.next(), l.next()) else {
+                return Ok(());
+            };
+            let k = (
+                std::fs::canonicalize(cwd.join(c)).unwrap_or_else(|_| cwd.join(c)),
+                std::fs::canonicalize(cwd.join(g)).unwrap_or_else(|_| cwd.join(g)),
+            );
+            GIT_DIRS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(cwd.to_path_buf(), k.clone());
+            k
+        }
+    };
+    let local = common.join("config");
+    let wt = gitdir.join("config.worktree");
+    let now = stamp(&[&local, &wt]);
+    let cache_key = gitdir.clone();
+    if let Some((s, r)) = VETTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .get(&cache_key)
+    {
+        if *s == now {
+            return r.clone();
+        }
+    }
+    let list = |scope: &str| -> String {
+        proc::output(
+            command()
+                .args(["config", scope, "--name-only", "--list"])
+                .current_dir(cwd),
+            default_deadline(),
+        )
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+    };
+    let mut result = Ok(());
+    for (scope, file) in [("--local", &local), ("--worktree", &wt)] {
+        if scope == "--worktree" && !wt.exists() {
+            continue;
+        }
+        if let Some(k) = first_code_running_key(&list(scope)) {
+            result = Err(format!(
+                "refusing to run git: {} sets `{k}`, which can run code outside MASON's \
+                 control. Remove it with `git config --file {} --unset {k}` (a driver MASON \
+                 should allow is named in the project's registration, never in the repository)",
+                file.display(),
+                file.display()
+            ));
+            break;
+        }
+    }
+    VETTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(cache_key, (now, result.clone()));
+    result
 }
 
 /// Why GitHub (or the host) refused to let this client in.
@@ -138,7 +367,19 @@ static FETCH_LOCKS: std::sync::Mutex<
 /// is not the daemon's repository lock, so a slow fetch holds up other fetches and
 /// nothing else.
 fn fetch_lock(cwd: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
-    // The repository a directory belongs to does not change: ask git once.
+    let key = repo_key(cwd);
+    FETCH_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .entry(key)
+        .or_default()
+        .clone()
+}
+
+/// The repository `cwd` belongs to, as its canonical common directory. It does not change:
+/// git is asked once per directory.
+fn repo_key(cwd: &Path) -> PathBuf {
     type Keys = std::collections::HashMap<PathBuf, PathBuf>;
     static KEYS: std::sync::Mutex<Option<Keys>> = std::sync::Mutex::new(None);
     let known = KEYS
@@ -147,21 +388,14 @@ fn fetch_lock(cwd: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
         .get_or_insert_with(Default::default)
         .get(cwd)
         .cloned();
-    let key = known.unwrap_or_else(|| {
+    known.unwrap_or_else(|| {
         let k = fetch_key(cwd);
         KEYS.lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert_with(Default::default)
             .insert(cwd.to_path_buf(), k.clone());
         k
-    });
-    FETCH_LOCKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .entry(key)
-        .or_default()
-        .clone()
+    })
 }
 
 fn fetch_key(cwd: &Path) -> PathBuf {
@@ -236,9 +470,76 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-/// A `git` command using the resolved [`program`].
+/// A `git` command using the resolved [`program`], safe to run in a repository an agent can
+/// write to: no repository or user hooks, no fsmonitor, no `ext::` transport, no system
+/// config, the daemon's own global config, never a prompt, and `GIT_SSH_COMMAND` set so that
+/// the repository's `core.sshCommand` is not used. Use [`command_in`] when the directory is
+/// known: it also refuses a repository whose config can run code.
 pub fn command() -> Command {
-    Command::new(program())
+    let mut c = Command::new(program());
+    c.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", ssh_for(None));
+    if let Some(g) = GLOBAL_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        c.env("GIT_CONFIG_GLOBAL", g);
+    }
+    c.args(HYGIENE_ARGS);
+    c
+}
+
+/// [`command`] for `cwd`: the project's registered ssh command, and the local-config check.
+/// A repository that fails the check gets a command that only reports why, so the caller sees
+/// an ordinary failed git call.
+pub fn command_in(cwd: &Path) -> Command {
+    if let Err(why) = vet_local_config(cwd) {
+        return refused(&why);
+    }
+    let mut c = command();
+    c.env("GIT_SSH_COMMAND", ssh_for(registered_ssh(cwd)))
+        .current_dir(cwd);
+    c
+}
+
+fn refused(why: &str) -> Command {
+    #[cfg(unix)]
+    {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c")
+            .arg("echo \"$1\" >&2; exit 1")
+            .arg("sh")
+            .arg(why);
+        c
+    }
+    #[cfg(not(unix))]
+    {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "exit", "1"]);
+        let _ = why;
+        c
+    }
+}
+
+/// `args` as run: for a subcommand that shows diffs, `--no-ext-diff --no-textconv` right after it.
+fn final_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut v = args.to_vec();
+    if shows_diffs(subcommand(args)) {
+        if let Some(i) = sub_position(args) {
+            v.splice(i + 1..i + 1, ["--no-ext-diff", "--no-textconv"]);
+        }
+    }
+    v
+}
+
+/// Subcommands whose output an external diff driver or textconv filter would produce.
+fn shows_diffs(sub: Option<&str>) -> bool {
+    matches!(
+        sub,
+        Some("diff" | "log" | "show" | "format-patch" | "range-diff")
+    )
 }
 
 /// Like [`run`], with a deadline of the caller's choosing.
@@ -253,21 +554,20 @@ pub fn run_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<String, Git
     let _held = lock
         .as_ref()
         .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Err(why) = vet_local_config(cwd) {
+        return Err(err(None, why, false));
+    }
     let mut cmd = command();
     cmd.args(["-c", "user.name=MASON", "-c", "user.email=mason@localhost"])
         .args(["-c", "commit.gpgsign=false", "-c", "core.editor=true"]);
-    if is_network(subcommand(args)) {
+    let sub = subcommand(args);
+    if is_network(sub) {
         // A connection that stalls or crawls must end, and ssh must never ask.
         cmd.args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"]);
-        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
-            // The repository's own `core.sshCommand` (a key the owner chose) is the base:
-            // GIT_SSH_COMMAND would otherwise take precedence over it and hide it.
-            let base = configured_ssh(cwd).unwrap_or_else(|| "ssh".to_string());
-            cmd.env("GIT_SSH_COMMAND", format!("{base} {SSH_OPTIONS}"));
-        }
+        cmd.env("GIT_SSH_COMMAND", ssh_for(registered_ssh(cwd)));
     }
-    cmd.args(args)
-        .current_dir(cwd)
+    cmd.args(final_args(args));
+    cmd.current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true");
     let out = match proc::output(&mut cmd, limit) {
@@ -638,5 +938,109 @@ mod program_tests {
             assert!(p.is_absolute());
             assert_ne!(p, Path::new("/usr/bin/git"));
         }
+    }
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn command_carries_the_hygiene_args_and_env() {
+        let c = command();
+        let args: Vec<_> = c
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        for want in [
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            "protocol.ext.allow=never",
+            "merge.verifySignatures=false",
+        ] {
+            assert!(args.iter().any(|a| a == want), "{want} in {args:?}");
+        }
+        let env = |k: &str| {
+            c.get_envs()
+                .find(|(n, _)| *n == k)
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().to_string()))
+        };
+        assert_eq!(env("GIT_CONFIG_NOSYSTEM").as_deref(), Some("1"));
+        assert_eq!(env("GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
+        assert!(env("GIT_SSH_COMMAND").unwrap().contains("BatchMode=yes"));
+    }
+
+    #[test]
+    fn diff_like_subcommands_get_no_ext_diff_and_no_textconv() {
+        for sub in ["diff", "log", "show", "format-patch", "range-diff"] {
+            let v = final_args(&["-c", "a=b", sub, "x"]);
+            assert_eq!(
+                v,
+                vec!["-c", "a=b", sub, "--no-ext-diff", "--no-textconv", "x"],
+                "{sub}"
+            );
+        }
+        assert_eq!(
+            final_args(&["rev-parse", "HEAD"]),
+            vec!["rev-parse", "HEAD"]
+        );
+    }
+
+    #[test]
+    fn every_code_running_key_is_refused() {
+        for k in [
+            "core.gitProxy",
+            "core.askPass",
+            "filter.x.clean",
+            "filter.lfs.smudge",
+            "merge.x.driver",
+            "diff.x.command",
+            "diff.x.textconv",
+            "diff.external",
+            "include.path",
+            "includeIf.gitdir:/x.path",
+            "credential.helper",
+            "url.https://x/.insteadOf",
+            "remote.origin.uploadpack",
+            "remote.origin.receivepack",
+            "uploadpack.packObjectsHook",
+            "gpg.program",
+        ] {
+            assert_eq!(
+                first_code_running_key(&format!("a.b\n{k}\n")),
+                Some(k),
+                "{k}"
+            );
+        }
+        for k in [
+            "core.sshCommand",
+            "core.hooksPath",
+            "core.fsmonitor",
+            "remote.origin.url",
+            "branch.main.remote",
+            "pull.rebase",
+        ] {
+            assert_eq!(first_code_running_key(k), None, "{k}");
+        }
+    }
+
+    #[test]
+    fn a_repository_with_a_filter_is_refused_until_it_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        run(d.path(), &["init", "-q"]).unwrap();
+        assert!(vet_local_config(d.path()).is_ok());
+        let cfg = d.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&cfg).unwrap();
+        text.push_str("[filter \"x\"]\n\tclean = touch /tmp/never\n");
+        std::fs::write(&cfg, text).unwrap();
+        let why = vet_local_config(d.path()).unwrap_err();
+        assert!(why.contains("filter.x.clean"), "{why}");
+        assert!(why.contains(&*cfg.display().to_string()), "{why}");
+        let e = run(d.path(), &["status"]).unwrap_err();
+        assert!(e.stderr.contains("filter.x.clean"), "{e}");
+        // A change to the file is seen (size differs), not a stale refusal.
+        let t = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, t.split("[filter").next().unwrap()).unwrap();
+        assert!(vet_local_config(d.path()).is_ok());
     }
 }

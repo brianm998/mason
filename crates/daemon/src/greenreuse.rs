@@ -106,9 +106,8 @@ pub fn worktree_tree(wt: &Path) -> Option<String> {
     // A scratch index, so the agent's own is not touched; read-tree makes the file.
     let path = scratch("green-index");
     let run = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
+        let out = mason_landing::git::command_in(wt)
             .args(args)
-            .current_dir(wt)
             .env("GIT_INDEX_FILE", &path)
             .output()
             .ok()
