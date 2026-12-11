@@ -14,7 +14,6 @@ import SwiftUI
 public struct PhoneRootView: View {
     let model: MonitorModel
     @Environment(\.colorScheme) private var scheme
-    @State private var nav = PhoneNav()
     @State private var adding = false
     @State private var windowHeight: CGFloat = 800
     @State private var improving = false
@@ -24,9 +23,10 @@ public struct PhoneRootView: View {
 
     public init(model: MonitorModel, pushed: [Page] = []) {
         self.model = model
-        _nav = State(initialValue: PhoneNav(stack: pushed))
+        if !pushed.isEmpty { model.phoneNav = PhoneNav(stack: pushed) }
     }
 
+    /// The model's navigation, shared with the pad layout.
     public var body: some View {
         let theme = Theme(dark: scheme == .dark, scale: model.textScale)
         Group {
@@ -41,15 +41,21 @@ public struct PhoneRootView: View {
         #if !canImport(AppKit)
         .onChange(of: scenePhase, initial: true) { _, phase in SharedTick.shared.setVisible(phase == .active) }
         #endif
-        .onAppear { SharedTick.shared.model = model }
-        .onOpenURL { url in if let p = Page.from(url: url) { model.open(url: url); nav.follow(p) } }
+        .onAppear {
+            SharedTick.shared.model = model
+            // Arriving from the pad layout: show the page it was on.
+            var n = model.phoneNav
+            n.follow(model.page)
+            if n != model.phoneNav { model.phoneNav = n }
+        }
+        .onOpenURL { url in if let p = Page.from(url: url) { model.open(url: url); model.phoneNav.follow(p) } }
     }
 
     private var stack: some View {
-        NavigationStack(path: Binding(get: { nav.stack }, set: { nav.replace($0) })) {
+        NavigationStack(path: Binding(get: { model.phoneNav.stack }, set: { model.phoneNav.replace($0) })) {
             VStack(spacing: 0) {
                 BannersView(model: model, windowHeight: windowHeight)
-                PhoneSidebarScreen(model: model) { nav.select($0) }
+                PhoneSidebarScreen(model: model) { select($0) }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
             .phoneChrome(model: model, title: "MASON", open: openAttention, add: { adding = true }, improve: { improving = true })
@@ -60,19 +66,21 @@ public struct PhoneRootView: View {
         }
         // The model's page follows the stack (it picks what the daemon sends), and a page the
         // model opens itself (a link inside a page) is pushed.
-        .onChange(of: nav.stack) { _, s in
+        .onChange(of: model.phoneNav.stack) { _, s in
             let page = s.last ?? .home
             if model.page != page { model.go(page) }
         }
-        .onChange(of: model.page) { _, page in nav.follow(page) }
+        .onChange(of: model.page) { _, page in model.phoneNav.follow(page) }
         .sheet(isPresented: $adding) { AddTaskSheet(model: model, isPresented: $adding) }
         .sheet(isPresented: $improving) { ImprovePopup(model: model, isPresented: $improving, allowsReview: false) }
     }
 
     /// The attention count in the status line opens the first task that needs the owner.
     private func openAttention() {
-        if let t = model.firstNeedingYou { nav.select(.task(t)) } else { nav.select(.home) }
+        if let t = model.firstNeedingYou { select(.task(t)) } else { select(.home) }
     }
+
+    private func select(_ page: Page) { model.phoneNav.select(page) }
 }
 
 /// The title of a pushed page.

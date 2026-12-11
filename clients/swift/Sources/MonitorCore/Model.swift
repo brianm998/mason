@@ -398,7 +398,22 @@ public final class MonitorModel {
         // The daemon leaves history-row bodies out unless a body search needs them.
         didSet { if oldValue.wantsRowBodies != search.wantsRowBodies { subscribe?() } }
     }
-    public var textScale: Double { didSet { prefs.setDouble(textScale, for: Keys.scale) } }
+    public var textScale: Double { didSet { if !adoptingDefaultScale { prefs.setDouble(textScale, for: Keys.scale) } } }
+    private var adoptingDefaultScale = false
+
+    /// The one navigation state of the phone layout: a stack of pages pushed over the sidebar. It
+    /// lives here, not in the phone view, so a switch between the phone and pad layouts (a rotation,
+    /// a Split View resize) keeps the page: both layouts read and write `page` and this stack.
+    public var phoneNav = PhoneNav()
+
+    /// Sets the scale for this device and width when the user has not stored a choice; it is not
+    /// stored itself, so a later width gets its own default. A stored choice is left alone.
+    public func adoptDefaultTextScale(_ scale: Double) {
+        guard prefs.double(Keys.scale) == nil, textScale != scale else { return }
+        adoptingDefaultScale = true
+        textScale = scale
+        adoptingDefaultScale = false
+    }
     /// The panel's width before text-zoom scaling; always inside the token limits.
     public private(set) var sidebarWidth: Double
     public var muted: Bool {

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # The iOS app project, the reviewable source for XcodeGen (`make ios`). The generated
-# MasonIOS.xcodeproj is not committed. One universal app: iPhone (portrait) and iPad (landscape).
+# MasonIOS.xcodeproj is not committed. One universal app: iPhone (portrait and landscape) and iPad (all four orientations).
 name: MasonIOS
 options:
   bundleIdPrefix: com.brianm998.mason
