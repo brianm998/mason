@@ -115,6 +115,8 @@ struct PhoneTasksScreen: View {
     let add: () -> Void
     @State private var query = ""
     @State private var collapsed: Set<String> = []
+    /// A swiped Cancel waiting for its confirmation.
+    @State private var cancelAsk: UInt64?
 
     var body: some View {
         List {
@@ -133,6 +135,20 @@ struct PhoneTasksScreen: View {
                                 .equatable()
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(EdgeInsets())
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    ForEach(PhoneSwipe.items(canAct: model.canAct, allowedActions: r.allowedActions), id: \.title) { item in
+                                        switch item {
+                                        case .landNow:
+                                            Button { model.perform(.landNow, task: r.id) } label: { Text("Land now") }
+                                                .tint(.green)
+                                                .accessibilityIdentifier("swipe:\(r.id):land_now")
+                                        case .cancel:
+                                            Button(role: .destructive) { cancelAsk = r.id } label: { Text("Cancel") }
+                                                .accessibilityIdentifier("swipe:\(r.id):cancel")
+                                        default: EmptyView()
+                                        }
+                                    }
+                                }
                             }
                         }
                     } header: { header(sec, shown: rows.count) }
@@ -140,6 +156,21 @@ struct PhoneTasksScreen: View {
             }
         }
         .searchable(text: $query, prompt: "Title, #id or project")
+        .confirmationDialog("Cancel this task?", isPresented: Binding(
+            get: { cancelAsk != nil }, set: { if !$0 { cancelAsk = nil } }
+        ), titleVisibility: .visible) {
+            Button("Cancel task", role: .destructive) {
+                if let id = cancelAsk { model.perform(.cancel, task: id) }
+                cancelAsk = nil
+            }
+            Button("Keep", role: .cancel) { cancelAsk = nil }
+        }
+        .alert(model.landNowAsk?.confirmText ?? "", isPresented: Binding(
+            get: { model.landNowAsk != nil }, set: { if !$0 { model.cancelLandNow() } }
+        )) {
+            Button("Land now") { model.confirmLandNow() }
+            Button("Cancel", role: .cancel) { model.cancelLandNow() }
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button(action: add) { Image(systemName: "plus") }
