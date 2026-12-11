@@ -149,17 +149,17 @@ struct ChatTranscriptContent: View {
 }
 
 /// What the transcript's scroll view measured: the content's offset from its top and its height.
-private struct ChatScrollMetrics: Equatable {
+struct ChatScrollMetrics: Equatable {
     var offset: CGFloat = 0
     var content: CGFloat = 0
 }
 
-private struct ChatScrollKey: PreferenceKey {
+struct ChatScrollKey: PreferenceKey {
     static let defaultValue = ChatScrollMetrics()
     static func reduce(value: inout ChatScrollMetrics, nextValue: () -> ChatScrollMetrics) { value = nextValue() }
 }
 
-private struct ChatViewportKey: PreferenceKey {
+struct ChatViewportKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }

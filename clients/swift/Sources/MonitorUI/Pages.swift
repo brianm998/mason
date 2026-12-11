@@ -511,6 +511,30 @@ struct TaskDetailPage: View {
             }
         }
         .releasePlanSheet(model)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if compact, let d = barDetail { phoneBar(d) }
+        }
+    }
+
+    /// The task whose actions the phone's bottom bar shows: the page's, or the sidebar's row until it arrives.
+    private var barDetail: TaskDetailView? {
+        if let d = model.taskDetail, d.hasRow, d.row.id == id { return d }
+        if model.connected, let r = model.sidebarRow(id) { return Self.placeholder(r) }
+        return nil
+    }
+
+    /// Phone: the actions in a bottom bar, not in the scroll (task 2315).
+    @ViewBuilder private func phoneBar(_ d: TaskDetailView) -> some View {
+        let r = d.row
+        let failedPage: FailedPage? = r.state == "failed"
+            ? FailedPage.choose(hasCard: d.hasCard, diagnosing: d.hasDiagnosisRunning, actions: r.allowedActions)
+            : nil
+        ActionButtons(model: model, row: r, hasApprovalView: d.hasApproval, failedPage: failedPage,
+                      skipAllTesting: OwnerAction.controls(d).skipAllTesting, asBottomBar: true)
+            .padding(.horizontal, theme.spacingLarge).padding(.vertical, theme.spacing)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(theme.surface)
+            .overlay(alignment: .top) { Rectangle().fill(theme.border).frame(height: 1) }
     }
 
     static func placeholder(_ r: TaskRow) -> TaskDetailView {
@@ -603,7 +627,8 @@ struct TaskDetailPage: View {
                 : nil
             if failedPage == .card {
                 // The diagnosis first: its summary is the card's why, the failure line under it.
-                DecisionCardView(model: model, task: r.id, card: d.card)
+                if compact { PhoneDecisionEntry(model: model, task: r.id, card: d.card) }
+                else { DecisionCardView(model: model, task: r.id, card: d.card) }
                 if !d.failure.isEmpty {
                     LinkedText(model: model, text: "Failed: \(d.failure)", color: theme.attention)
                         .accessibilityIdentifier("detail:failure")
@@ -614,7 +639,9 @@ struct TaskDetailPage: View {
                     .font(theme.body()).foregroundStyle(theme.attention)
                     .accessibilityIdentifier("detail:diagnosing")
             }
-            ActionButtons(model: model, row: r, hasApprovalView: d.hasApproval, failedPage: failedPage, skipAllTesting: ctl.skipAllTesting)
+            if !compact {
+                ActionButtons(model: model, row: r, hasApprovalView: d.hasApproval, failedPage: failedPage, skipAllTesting: ctl.skipAllTesting)
+            }
             if !compact { AddToReleasePlanButton(model: model, task: r.id) }
             if loading {
                 Text("Loading details…").font(theme.body()).foregroundStyle(theme.muted)
@@ -653,7 +680,10 @@ struct TaskDetailPage: View {
                     .accessibilityIdentifier("number:\(n.kind)")
             }
 
-            if d.hasCard && failedPage != .card { DecisionCardView(model: model, task: r.id, card: d.card) }
+            if d.hasCard && failedPage != .card {
+                if compact { PhoneDecisionEntry(model: model, task: r.id, card: d.card) }
+                else { DecisionCardView(model: model, task: r.id, card: d.card) }
+            }
             if d.hasApproval { ApprovalView(model: model, task: r.id, approval: d.approval) }
             if d.holds == "owner" && model.canAct {
                 ProtectedApprovalToggle(model: model, task: r.id, on: d.protectedApproval)
@@ -670,13 +700,13 @@ struct TaskDetailPage: View {
                     .accessibilityIdentifier("detail:account")
             }
             if !d.stepTokens.isEmpty {
-                section("Tokens", theme: theme) {
+                collapsible("Tokens") {
                     ForEach(Array(d.stepTokens.enumerated()), id: \.offset) { _, l in
                         Text(tokenLineText(l)).font(theme.body())
                     }
                 }
             }
-            if ctl.steps { section("Steps", theme: theme) {
+            if ctl.steps { collapsible("Steps") {
                 ForEach(d.steps, id: \.run) { s in
                     let stepRow = compact
                         ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
@@ -736,17 +766,23 @@ struct TaskDetailPage: View {
                 }
             }
             if !d.plan.isEmpty || d.hasPlanView {
-                section("Plan", theme: theme) { PlanSection(model: model, detail: d) }
+                collapsible("Plan") { PlanSection(model: model, detail: d) }
             }
             if OwnerAction.isOwnerAction(d) {
                 OwnerActionChecklist(model: model, task: r.id, detail: d)
             }
             if !d.body.isEmpty {
-                section("Task", theme: theme) { LinkedText(model: model, text: d.body, selectable: true).accessibilityIdentifier("detail:body") }
+                collapsible("Task") { LinkedText(model: model, text: d.body, selectable: true).accessibilityIdentifier("detail:body") }
             }
-            LiveLogSection(model: model, live: model.live)
+            if compact { LogTailView(model: model, live: model.live) }
+            else { LiveLogSection(model: model, live: model.live) }
         }
         .padding(theme.spacingLarge)
+    }
+
+    /// A section: collapsible on the phone, the plain one elsewhere.
+    @ViewBuilder private func collapsible<C: View>(_ title: String, @ViewBuilder _ body: @escaping () -> C) -> some View {
+        if compact { PhoneCollapsibleSection(title, content: body) } else { section(title, theme: theme, body) }
     }
 }
 
