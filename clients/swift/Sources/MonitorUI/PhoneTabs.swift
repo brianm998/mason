@@ -13,6 +13,7 @@ struct PhoneTabRoot: View {
     let openAttention: () -> Void
     let add: () -> Void
     let improve: () -> Void
+    @State private var tabSize = CGSize(width: 0, height: 1)
 
     var body: some View {
         tabs
@@ -74,12 +75,16 @@ struct PhoneTabRoot: View {
     }
 
     private func tabStack(_ tab: PhoneTab) -> some View {
-        NavigationStack(path: path(tab)) {
-            VStack(spacing: 0) {
-                BannersView(model: model, windowHeight: windowHeight)
-                root(tab)
+        NavigationStack(path: splitPath(tab)) {
+            content(tab)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                setHeight(size.height)
+                if tabSize != size { tabSize = size }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { setHeight($0) }
+            .onChange(of: model.phoneTabs.stack(tab)) { _, stack in
+                // A tap in the split's list pushed a page: keep only that one.
+                if isSplit, stack.count > 1, let last = stack.last { model.phoneTabs.selectInSplit(last) }
+            }
             .phoneChrome(model: model, title: tab == .home ? "MASON" : tab.title, open: openAttention, add: add, improve: improve)
             .toolbar {
                 if tab == .home {
@@ -93,6 +98,47 @@ struct PhoneTabRoot: View {
                 PhoneDetailScreen(model: model, page: page)
                     .phoneChrome(model: model, title: phoneTitle(page, model: model), open: openAttention, add: add, improve: improve)
             }
+        }
+    }
+
+    private var shape: PhoneLandscape.Shape {
+        PhoneLandscape.shape(width: tabSize.width, height: tabSize.height)
+    }
+
+    private var isSplit: Bool {
+        if case .split = shape { return true }
+        return false
+    }
+
+    /// In the split the right pane shows the page, so the navigation path stays empty.
+    private func splitPath(_ tab: PhoneTab) -> Binding<[Page]> {
+        isSplit ? .constant([]) : path(tab)
+    }
+
+    @ViewBuilder private func content(_ tab: PhoneTab) -> some View {
+        switch PhoneLandscape.shape(width: tabSize.width, height: tabSize.height) {
+        case .split(let listWidth, let detailWidth):
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    BannersView(model: model, windowHeight: windowHeight)
+                    root(tab)
+                }
+                .frame(width: listWidth)
+                Divider()
+                if let page = PhoneLandscape.detail(stack: model.phoneTabs.stack(tab)) {
+                    PhoneDetailScreen(model: model, page: page).frame(width: detailWidth)
+                } else {
+                    Text("Choose an item").foregroundStyle(.secondary)
+                        .frame(width: detailWidth, height: nil).frame(maxHeight: .infinity)
+                }
+            }
+        case .stack(let contentWidth):
+            VStack(spacing: 0) {
+                BannersView(model: model, windowHeight: windowHeight)
+                root(tab)
+            }
+            .frame(maxWidth: contentWidth)
+            .frame(maxWidth: .infinity)
         }
     }
 
