@@ -86,7 +86,8 @@ mason: command-line client for the MASON pipeline
                          [--after ID[,ID...]]   wait for those tasks to land first
   mason task add <title> --owner-action ITEMS.json --body SUMMARY   an owner-action task
                          (owner only): a checklist of items {name, scope (repo, var,
-                         env:<name> or manual), how, encode, verify}; the body says what
+                         env:<name> or manual), how and/or blocks (typed: text,
+                         command, edit, content), encode, verify}; the body says what
                          it unlocks and why only the owner can do it
   mason task tick <id> <NAME>         mark an owner-action item done (`task show` lists them)
   mason task edit <id> [--title T] [--body TEXT | --body-file F | --body -] [--reason R]

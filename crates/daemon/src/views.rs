@@ -1856,6 +1856,11 @@ impl<'a> Ctx<'a> {
             failure: t.failure.clone().unwrap_or_default(),
             body: t.body.clone(),
             owner_action: crate::owneraction::items_proto(self.d, self.w, t.id),
+            owner_action_summary: if self.w.owner_actions.contains_key(&t.id) {
+                crate::owneraction::summary_of(&t.body)
+            } else {
+                String::new()
+            },
             route: match t.route {
                 None => String::new(),
                 Some(Route::Explore) => "explored first".into(),

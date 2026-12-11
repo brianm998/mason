@@ -108,6 +108,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
     }
     if let Some(items) = w.owner_actions.get(&t.id) {
         v["owner_action"] = crate::owneraction::view(d, w, t.id, items);
+        v["owner_action_summary"] = json!(crate::owneraction::summary_of(&t.body));
     }
     if t.state == State::Failed {
         v["retry_to"] = json!(retry_default(&task_def(d, t), t));

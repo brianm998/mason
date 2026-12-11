@@ -11,7 +11,7 @@ use crate::daemon::Daemon;
 use mason_adapter_api::http::Curl;
 use mason_adapter_api::service::ErrorKind;
 use mason_adapters::github::{ActionNames, GitHub, TokenRef};
-use mason_core::owner_action::{ActionItem, ActionScope};
+use mason_core::owner_action::{ActionBlock, ActionItem, ActionScope, EditAction};
 use mason_core::*;
 use mason_engine::World;
 use mason_releases::config::{Secret, SecretScope};
@@ -26,9 +26,51 @@ use std::time::Duration;
 pub type PresenceCache = Mutex<HashMap<ProjectId, Vec<(SecretScope, Presence)>>>;
 
 /// The keys an item may carry. Anything else (`value` above all) is refused.
-const KEYS: [&str; 5] = ["name", "scope", "how", "encode", "verify"];
+const KEYS: [&str; 6] = ["name", "scope", "how", "encode", "verify", "blocks"];
 
-/// The checklist of a filing: a JSON array of `{name, scope, how, encode, verify}`.
+/// The typed blocks of an item (#2327), checked by the one validator the tool contract uses
+/// ([`mason_adapter_api::card::check_blocks`]); an error names `who` and the block's number.
+pub fn parse_blocks(v: &Value, who: &str) -> Result<Vec<ActionBlock>, String> {
+    let mut p = vec![];
+    mason_adapter_api::card::check_blocks(v, who, &mut p);
+    if !p.is_empty() {
+        return Err(p.join("; "));
+    }
+    let list = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    Ok(list
+        .iter()
+        .filter_map(|b| {
+            let g = |k: &str| {
+                b.get(k)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            Some(match g("kind").as_str() {
+                "text" => ActionBlock::Text { text: g("text") },
+                "command" => ActionBlock::Command {
+                    run: g("run"),
+                    host: g("host"),
+                    dir: g("dir"),
+                },
+                "edit" => ActionBlock::Edit {
+                    file: g("file"),
+                    content: b.get("content")?.as_str()?.trim_end().to_string(),
+                    action: EditAction::parse(&g("action"))?,
+                },
+                "content" => ActionBlock::Content {
+                    label: g("label"),
+                    text: g("text"),
+                },
+                _ => return None,
+            })
+        })
+        .collect())
+}
+
+/// The checklist of a filing: a JSON array of `{name, scope, how, encode, verify, blocks}`;
+/// an item needs `how` or `blocks`.
 pub fn parse_checklist(v: &Value) -> Result<Vec<ActionItem>, String> {
     let list = v
         .as_array()
@@ -48,8 +90,15 @@ pub fn parse_checklist(v: &Value) -> Result<Vec<ActionItem>, String> {
         let text = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").trim();
         let name = text("name");
         let how = text("how");
-        if name.is_empty() || how.is_empty() {
-            return Err(format!("item {}: `name` and `how` are required", n + 1));
+        let blocks = match o.get("blocks") {
+            None | Some(Value::Null) => vec![],
+            Some(b) => parse_blocks(b, &format!("item {}", n + 1))?,
+        };
+        if name.is_empty() || (how.is_empty() && blocks.is_empty()) {
+            return Err(format!(
+                "item {}: `name` and `how` or `blocks` are required",
+                n + 1
+            ));
         }
         let scope = ActionScope::parse(text("scope")).ok_or_else(|| {
             format!(
@@ -68,6 +117,7 @@ pub fn parse_checklist(v: &Value) -> Result<Vec<ActionItem>, String> {
             how: how.to_string(),
             encode: text("encode").to_string(),
             verify: text("verify").to_string(),
+            blocks,
         });
     }
     Ok(out)
@@ -433,12 +483,54 @@ pub fn view(d: &Daemon, w: &World, task: TaskId, items: &[ActionItem]) -> Value 
             "how": r.item.how,
             "encode": r.item.encode,
             "verify": r.item.verify,
+            "blocks": r.item.view_blocks().iter().map(block_json).collect::<Vec<_>>(),
             "ticked": r.ticked,
             "status": r.status,
             "status_text": r.status_text,
             "tick": mason_core::owner_action::tick_command(&task.0.to_string(), &r.item.name),
         }))
         .collect::<Vec<_>>())
+}
+
+fn block_json(b: &ActionBlock) -> Value {
+    let p = block_proto(b);
+    json!({"kind": p.kind, "text": p.text, "run": p.run, "host": p.host, "dir": p.dir,
+           "file": p.file, "action": p.action, "label": p.label})
+}
+
+/// A block for the wire: an edit's content travels in `text`.
+pub fn block_proto(b: &ActionBlock) -> mason_protocol::OwnerActionBlock {
+    let mut o = mason_protocol::OwnerActionBlock {
+        kind: b.kind().into(),
+        ..Default::default()
+    };
+    match b {
+        ActionBlock::Text { text } => o.text = text.clone(),
+        ActionBlock::Command { run, host, dir } => {
+            o.run = run.clone();
+            o.host = host.clone();
+            o.dir = dir.clone();
+        }
+        ActionBlock::Edit {
+            file,
+            content,
+            action,
+        } => {
+            o.file = file.clone();
+            o.text = content.clone();
+            o.action = action.text().into();
+        }
+        ActionBlock::Content { label, text } => {
+            o.label = label.clone();
+            o.text = text.clone();
+        }
+    }
+    o
+}
+
+/// The filer's summary of an owner-action task: its body without MASON's generated sections.
+pub fn summary_of(body: &str) -> String {
+    mason_core::owner_action::summary_of_body(body)
 }
 
 /// The checklist for the task page (`TaskDetailView.owner_action`).
@@ -449,6 +541,7 @@ pub fn items_proto(d: &Daemon, w: &World, task: TaskId) -> Vec<mason_protocol::O
     rows(d, w, task, items)
         .into_iter()
         .map(|r| mason_protocol::OwnerActionItem {
+            blocks: r.item.view_blocks().iter().map(block_proto).collect(),
             name: r.item.name.clone(),
             scope: r.item.scope.text(),
             how: r.item.how,
@@ -581,6 +674,93 @@ mod tests {
         );
     }
 
+    fn one(blocks: Value) -> Result<Vec<ActionItem>, String> {
+        parse_checklist(&json!([{"name": "A", "scope": "manual", "blocks": blocks}]))
+    }
+
+    #[test]
+    fn every_block_kind_parses_and_a_bad_one_is_refused_with_its_item_and_block() {
+        let l = one(json!([
+            {"kind": "text", "text": "go `here`"},
+            {"kind": "command", "run": "ls", "host": "marmot", "dir": "~/x"},
+            {"kind": "edit", "file": "~/a.toml", "content": "[a]\nb = 1\n", "action": "replace"},
+            {"kind": "content", "label": "URL", "text": "https://x"}
+        ]))
+        .unwrap();
+        let b = &l[0].blocks;
+        assert_eq!(b.len(), 4);
+        assert_eq!(
+            b[2],
+            ActionBlock::Edit {
+                file: "~/a.toml".into(),
+                content: "[a]\nb = 1".into(),
+                action: EditAction::Replace
+            }
+        );
+        // `how` alone, `blocks` alone, or both; neither is refused.
+        assert!(parse_checklist(&json!([{"name": "A", "scope": "manual", "how": "h"}])).is_ok());
+        assert!(parse_checklist(&json!([{"name": "A", "scope": "manual"}])).is_err());
+        for (bad, want) in [
+            (json!([{"kind": "shell", "run": "x"}]), "block 1"),
+            (
+                json!([{"kind": "text", "text": "t"}, {"kind": "edit", "content": "c", "action": "add"}]),
+                "item 1, block 2",
+            ),
+            (json!([{"kind": "command"}]), "needs `run`"),
+            (
+                json!([{"kind": "edit", "file": "f", "content": "c", "action": "append"}]),
+                "`action`",
+            ),
+            (
+                json!([{"kind": "text", "text": "t", "value": "s"}]),
+                "`value` is not allowed",
+            ),
+        ] {
+            let e = one(bad.clone()).unwrap_err();
+            assert!(e.contains(want) && e.contains("item 1"), "{bad}: {e}");
+        }
+        let many: Vec<Value> = (0..13)
+            .map(|_| json!({"kind": "text", "text": "t"}))
+            .collect();
+        assert!(one(json!(many)).unwrap_err().contains("at most 12"));
+        let long = "x".repeat(2001);
+        assert!(one(json!([{"kind": "command", "run": long}])).is_err());
+        assert!(parse_checklist(
+            &json!([{"name": "A", "scope": "manual", "how": "h", "value": "v"}])
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn blocks_are_always_filled_for_clients_and_an_old_item_gets_derived_ones() {
+        let old = ActionItem {
+            name: "A".into(),
+            scope: ActionScope::Manual,
+            how: "Run:\n```bash\nls\n```".into(),
+            encode: String::new(),
+            verify: String::new(),
+            blocks: vec![],
+        };
+        let b: Vec<_> = old.view_blocks().iter().map(block_proto).collect();
+        assert_eq!(b.len(), 2);
+        assert_eq!(
+            (b[0].kind.as_str(), b[1].kind.as_str()),
+            ("text", "command")
+        );
+        assert_eq!(b[1].run, "ls");
+        let e = block_proto(&ActionBlock::Edit {
+            file: "~/f".into(),
+            content: "c".into(),
+            action: EditAction::Add,
+        });
+        assert_eq!(
+            (e.file.as_str(), e.text.as_str(), e.action.as_str()),
+            ("~/f", "c", "add")
+        );
+        let body = mason_core::owner_action::render_body("The summary.", &[old], false);
+        assert_eq!(summary_of(&body), "The summary.");
+    }
+
     #[test]
     fn statuses_follow_the_listing_and_the_ticks() {
         let item = |name: &str, scope: ActionScope| ActionItem {
@@ -589,6 +769,7 @@ mod tests {
             how: "h".into(),
             encode: String::new(),
             verify: String::new(),
+            blocks: vec![],
         };
         let manual = item("Publish", ActionScope::Manual);
         assert_eq!(item_status(&manual, false, &[]).0, "cant_verify");
