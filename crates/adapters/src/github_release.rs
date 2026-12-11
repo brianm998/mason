@@ -156,6 +156,8 @@ pub struct GitHubRelease {
     pub train: Train,
     /// Where downloads to be hashed go; removed after use.
     pub scratch: PathBuf,
+    /// The base branch name, the ref a dry run is dispatched on.
+    pub base: String,
     /// Per finished job: its `::release-step` lines and the end of its log.
     logs: Mutex<HashMap<u64, (Vec<String>, String)>>,
     hash_warnings: Mutex<Vec<String>>,
@@ -245,11 +247,13 @@ fn is_sha(s: &str) -> bool {
 }
 
 impl GitHubRelease {
-    pub fn new(gh: GitHub, train: Train, scratch: PathBuf) -> GitHubRelease {
+    /// `base` is the project's base branch name: a dry run is dispatched on it.
+    pub fn new(gh: GitHub, train: Train, scratch: PathBuf, base: String) -> GitHubRelease {
         GitHubRelease {
             gh,
             train,
             scratch,
+            base,
             logs: Mutex::new(HashMap::new()),
             hash_warnings: Mutex::new(vec![]),
         }
@@ -551,9 +555,17 @@ impl ReleaseProvider for GitHubRelease {
                 inputs.push((n.clone(), v));
             }
         }
-        // No tag exists, so the run is on the base sha.
+        // No tag exists, and GitHub takes only a branch or tag as the dispatch ref, so the run
+        // is on the base branch; refuse if its tip is no longer the sha the gate checked.
+        let tip = self.gh.branch_sha(&self.base)?;
+        if tip != r.sha {
+            return Err(invalid(format!(
+                "the base branch {} moved from {} to {tip}; the dry run was not started",
+                self.base, r.sha
+            )));
+        }
         for w in &self.train.workflows {
-            self.gh.dispatch_workflow(&w.file, &r.sha, &inputs)?;
+            self.gh.dispatch_workflow(&w.file, &self.base, &inputs)?;
         }
         Ok(Some(
             Run {
