@@ -112,6 +112,46 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(d.candidates().first, Endpoint(host: "10.0.0.7", port: 9002, viaBonjour: true))
     }
 
+    // MARK: last good address
+
+    func testLastGoodGoesFirstAndNothingIsLost() {
+        let d = RemoteDiscovery(paired: daemon(), source: nil, lastGood: "m.ts.net:7424")
+        XCTAssertEqual(d.candidates().map(\.host), ["m.ts.net", "m.local"])
+        let none = RemoteDiscovery(paired: daemon(), source: nil)
+        XCTAssertEqual(none.candidates().map(\.host), ["m.local", "m.ts.net"])
+        let other = RemoteDiscovery(paired: daemon(), source: nil, lastGood: "m.ts.net:9999")
+        XCTAssertEqual(other.candidates().map(\.host), ["m.ts.net", "m.local", "m.ts.net"])
+        XCTAssertEqual(d.current()?.host, "m.ts.net")
+    }
+
+    func testLastGoodIsRecordedOnWelcomeNotOnFailure() {
+        let d = RemoteDiscovery(paired: daemon(), source: nil)
+        let got = Box<[String]>([])
+        d.onGood { got.value.append($0) }
+        _ = d.current()
+        d.attemptEnded(welcomed: false)
+        XCTAssertEqual(got.value, [])
+        _ = d.current()
+        d.attemptEnded(welcomed: true)
+        XCTAssertEqual(got.value, ["m.ts.net:7424"])
+    }
+
+    func testSessionStoresLastGoodAndStoreRoundTripsIt() {
+        let name = "remote-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = DefaultsPairedStore(defaults: defaults)
+        var r = PairedRecord(daemon())
+        r.lastGood = "m.ts.net:7424"
+        store.save(r)
+        XCTAssertEqual(store.load()?.lastGood, "m.ts.net:7424")
+    }
+
+    func testStatusWords() {
+        XCTAssertEqual(LinkStatus.unreachable(instance: "studio", tried: ["a", "b"]), "Can't reach studio (tried a, b)")
+        XCTAssertEqual(LinkStatus.revoked, "Revoked on the daemon: pair again")
+    }
+
     // MARK: the paired store
 
     func testDefaultsStoreRoundTripsAndHoldsNoToken() {

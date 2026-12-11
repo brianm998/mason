@@ -173,6 +173,8 @@ public final class MonitorModel {
     /// What the remote link is doing ("Looking for MASON on studio…", "Reached through studio.local"),
     /// or nil for the loopback connection. The start and banner views say it when set.
     public var linkStatus: String?
+    /// Set by the remote session: tries the link again (the Retry button on the start view).
+    public var retryLink: (() -> Void)?
     /// Whether the daemon took this connection's identity for the owner's (its welcome says).
     /// Only then are the answer, approve and reject buttons drawn: anyone else sees the card.
     public var isOwner = false

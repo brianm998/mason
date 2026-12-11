@@ -77,8 +77,9 @@ public struct PairingScreenState: Equatable, Sendable {
         path = .nearby
     }
 
-    /// Digits only, at most 8.
+    /// Digits only, at most 8. A pasted `mason://pair` link is taken as a scan; `1234 5678` loses its space.
     public mutating func setCode(_ typed: String) {
+        if typed.contains("://"), scanned(typed) { return }
         code = String(typed.filter { $0.isASCII && $0.isNumber }.prefix(8))
     }
 

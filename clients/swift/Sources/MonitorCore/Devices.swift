@@ -113,6 +113,22 @@ public struct PairOffer: Equatable, Sendable {
         return .valid(secondsLeft: Int((end - nowMs + 999) / 1000))
     }
 
+    /// The code as shown: `1234 5678`.
+    public var grouped: String { Self.group(code) }
+
+    public static func group(_ code: String) -> String {
+        guard code.count == 8 else { return code }
+        return code.prefix(4) + " " + code.suffix(4)
+    }
+
+    /// "Expires in 1:59", or the expired line.
+    public func countdownText(nowMs: UInt64) -> String {
+        switch state(nowMs: nowMs) {
+        case .valid(let s): return "Expires in \(Self.clock(s))"
+        case .expired: return "This code has expired."
+        }
+    }
+
     /// "4:59".
     public static func clock(_ seconds: Int) -> String {
         String(format: "%d:%02d", seconds / 60, seconds % 60)

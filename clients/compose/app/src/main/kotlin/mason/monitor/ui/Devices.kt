@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -21,7 +20,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -87,6 +88,7 @@ private fun PairDialog(model: MonitorModel, onClose: () -> Unit) {
     val theme = LocalTheme.current
     var viewer by remember { mutableStateOf(false) }
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    val clipboard = LocalClipboardManager.current
     val role = if (viewer) "viewer" else "owner"
     LaunchedEffect(Unit) {
         if (model.pairOffer == null) model.issuePairCode(role)
@@ -110,10 +112,11 @@ private fun PairDialog(model: MonitorModel, onClose: () -> Unit) {
                 val o = model.pairOffer
                 if (o != null) {
                     QrImage(o.url, Modifier.size(240.dp).testTag("devices:qr"))
-                    SelectionContainer { Text(o.code, style = theme.title().copy(fontSize = 40.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace), modifier = Modifier.testTag("devices:code")) }
+                    Text(o.grouped, style = theme.title().copy(fontSize = 40.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace), modifier = Modifier.testTag("devices:code"))
+                    TextButton(onClick = { clipboard.setText(AnnotatedString(o.code)) }, modifier = Modifier.testTag("devices:copy")) { Text("Copy code") }
                     Text(o.hosts.joinToString(", "), style = theme.small(color = theme.muted))
                     when (val s = o.state(now)) {
-                        is PairOffer.State.Valid -> Text("Expires in ${PairOffer.clock(s.secondsLeft)}", style = theme.body(), modifier = Modifier.testTag("devices:countdown"))
+                        is PairOffer.State.Valid -> Text(o.countdownText(now), style = theme.body(), modifier = Modifier.testTag("devices:countdown"))
                         PairOffer.State.Expired -> {
                             Text("This code has expired.", style = theme.body(color = theme.muted))
                             TextButton(onClick = { model.issuePairCode(role) }, modifier = Modifier.testTag("devices:new-code")) { Text("New code") }

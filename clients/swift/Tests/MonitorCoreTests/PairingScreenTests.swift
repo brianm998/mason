@@ -20,6 +20,27 @@ final class PairingScreenTests: XCTestCase {
         XCTAssertTrue(s.canSubmit)
     }
 
+    func testCodeFieldAcceptsDigitsGroupedDigitsAndAPairLink() {
+        var s = PairingScreenState()
+        s.choose(service)
+        s.setCode("12345678")
+        XCTAssertEqual(s.code, "12345678")
+        s.setCode("1234 5678")
+        XCTAssertEqual(s.code, "12345678")
+        s.setCode(link)
+        XCTAssertEqual(s.code, "12345678")
+        XCTAssertEqual(s.address?.host, "studio.local")
+        XCTAssertNil(s.chosen)
+    }
+
+    func testGroupedCodeAndCountdownText() {
+        let o = PairOffer(code: "12345678", role: "owner", url: "u", hosts: [], expiresInS: 120, issuedAtMs: 1_000_000)
+        XCTAssertEqual(o.grouped, "1234 5678")
+        XCTAssertEqual(o.countdownText(nowMs: 1_000_000), "Expires in 2:00")
+        XCTAssertEqual(o.countdownText(nowMs: 1_061_000), "Expires in 0:59")
+        XCTAssertEqual(o.countdownText(nowMs: 1_120_000), "This code has expired.")
+    }
+
     func testScanOfNonsenseIsAnError() {
         var s = PairingScreenState()
         XCTAssertFalse(s.scanned("https://example.com"))

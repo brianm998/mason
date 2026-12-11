@@ -49,6 +49,11 @@ class DevicesTest {
         assertEquals(PairOffer.State.Expired, o.state(10_000 + 300_000))
         assertEquals(PairOffer.State.Valid(310), o.state(0))
         assertEquals("4:59", PairOffer.clock(299))
+        val g = PairOffer("12345678", "owner", "u", emptyList(), 120, 1_000_000L)
+        assertEquals("1234 5678", g.grouped)
+        assertEquals("Expires in 2:00", g.countdownText(1_000_000L))
+        assertEquals("Expires in 0:59", g.countdownText(1_061_000L))
+        assertEquals("This code has expired.", g.countdownText(1_120_000L))
         assertNull(PairOffer.parse("""{"code":"12","url":"u"}""", 0))
     }
 }
