@@ -205,6 +205,7 @@ if [ "$key" = "$PUBKEY_PLACEHOLDER" ] && [ -z "${MASON_MINISIGN_PUBKEY:-}" ]; th
 else
   case "$key" in
     RW*) [ "${#key}" -eq 56 ] || die "the minisign public key is malformed (not 56 characters); refusing to install" ;;
+    U0*) die "the minisign public key is a minisign 2 SLH-DSA key; make an Ed25519 key with minisign -G -E and pin its RW... line; refusing to install" ;;
     *) die "the minisign public key is not a key ($key); refusing to install" ;;
   esac
   command -v minisign >/dev/null 2>&1 || die "a signing key is pinned, so minisign is needed to check the release; install it (https://jedisct1.github.io/minisign/) and retry. Nothing was installed"
