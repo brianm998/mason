@@ -52,6 +52,23 @@ pub struct Facts {
     pub login: String,
 }
 
+/// Whether one window is running low: the provider's own warning, or `warn_at` reached. The
+/// card level and each window's zone share this, so they never disagree.
+pub fn window_is_low(state: &str, fraction: Option<f64>, warn_at: f64) -> bool {
+    state == "warning" || fraction.is_some_and(|x| x >= warn_at)
+}
+
+/// The zone of one window: `blocked`, `low` or `ok`.
+pub fn window_zone(state: &str, fraction: Option<f64>, warn_at: f64) -> &'static str {
+    if state == "blocked" {
+        "blocked"
+    } else if window_is_low(state, fraction, warn_at) {
+        "low"
+    } else {
+        "ok"
+    }
+}
+
 fn window_figures(ws: &[Win]) -> String {
     ws.iter()
         .filter_map(|w| {
@@ -167,7 +184,7 @@ pub fn level(f: &Facts, now: u64) -> (&'static str, String) {
     let warn: Vec<&Win> = f
         .windows
         .iter()
-        .filter(|w| w.state == "warning" || w.fraction.is_some_and(|x| x >= f.warn_at))
+        .filter(|w| window_is_low(&w.state, w.fraction, f.warn_at))
         .collect();
     if !warn.is_empty() {
         let parts: Vec<String> = warn
@@ -233,6 +250,27 @@ mod tests {
             sessions_limit: 4,
             windows: vec![win("5-hour", 0.41, "ok"), win("weekly", 0.22, "ok")],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn window_zones() {
+        assert_eq!(window_zone("ok", Some(0.16), 0.8), "ok");
+        assert_eq!(window_zone("ok", Some(0.83), 0.8), "low");
+        assert_eq!(window_zone("warning", Some(0.4), 0.8), "low");
+        assert_eq!(window_zone("blocked", Some(1.0), 0.8), "blocked");
+        assert_eq!(window_zone("ok", None, 0.8), "ok");
+    }
+
+    #[test]
+    fn a_low_level_means_a_low_zone() {
+        for (state, x) in [("ok", 0.8), ("ok", 0.95), ("warning", 0.1)] {
+            let f = Facts {
+                windows: vec![win("w", x, state)],
+                ..base()
+            };
+            assert_eq!(level(&f, NOW).0, "low");
+            assert_eq!(window_zone(state, Some(x), f.warn_at), "low");
         }
     }
 

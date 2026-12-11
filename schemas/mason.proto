@@ -2243,6 +2243,9 @@ message UsageWindow {
   bool has_runs_out_at = 13;
   uint64 runs_out_at = 14;
   string runs_out_text = 15; // "at this rate: limit in ~2 h 0 m, before the reset"; "" when unset
+  // Task 2296: this window's zone, by the rule the card level uses: "ok" | "low" | "blocked";
+  // "" when not reported.
+  string zone = 16;
 }
 
 message SpendView {
