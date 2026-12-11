@@ -10,7 +10,7 @@ t = open(".github/workflows/release.yml").read()
 m = re.search(r"\n  compose-deb-e2e:\n(.*?)\n  compose-msi-e2e:", t, re.S)
 assert m, "job not found"
 block = m.group(1)
-assert "dpkg-query -W -f='${db:Status-Status}' mason-monitor" in block, "dpkg-query probe missing"
+assert "dpkg-query -W -f='${db:Status-Abbrev}' mason-monitor" in block, "dpkg-query probe missing"
 assert "if dpkg -L mason-monitor" not in block, "dpkg -L probe remains"
 for need in ['package still installed', 'sudo dpkg -r mason-monitor', 'test ! -e "$root"']:
     assert need in block, need
