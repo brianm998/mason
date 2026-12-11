@@ -1728,6 +1728,9 @@ message TaskDetailView {
   // For an owner-action task: the filer's summary only, without MASON's generated sections
   // (how to mark items done, what MASON can check) (#2327). Empty for any other task. Additive.
   string owner_action_summary = 32;
+  // For an owner-action task whose every item is done by a tick and that closes after a short
+  // wait: when (epoch ms) it closes unless the owner undoes a tick. 0 otherwise (#2328). Additive.
+  uint64 owner_action_closes_at_ms = 33;
 }
 
 // One item of an owner-action task's checklist (#2249). Names only: an item never carries a
@@ -1755,6 +1758,9 @@ message OwnerActionItem {
   // without blocks they are derived from `how` (fenced shell blocks become commands, other
   // fences content, the rest text). Additive.
   repeated OwnerActionBlock blocks = 10;
+  // The owner ticked it and the task is still open: it can be taken back with
+  // `mason task untick` (#2328). Additive.
+  bool can_untick = 11;
 }
 
 // One typed part of an owner-action item's instructions (#2327). `kind` says which fields are

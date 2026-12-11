@@ -137,6 +137,9 @@ fn an_owner_action_task_shows_its_items_until_the_last_tick_closes_it() {
 
     // Ticking the last item closes the task.
     owneraction::tick(&d, TaskId(t), "Publish the draft").unwrap();
+    // ... after the grace (#2328), which the test's clock jumps over.
+    d.set_clock_ms(d.clock_ms() + d.owner_close_grace_ms() + 1);
+    owneraction::close_graced(&d);
     let task = d.world().unwrap().tasks[&TaskId(t)].clone();
     assert_eq!(task.state, State::Landed);
     assert_eq!(task.landed, Some(LandedOutcome::ClosedNoChange));

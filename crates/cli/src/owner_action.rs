@@ -56,6 +56,14 @@ fn block_lines(b: &Value) -> Vec<String> {
 
 /// The checklist lines for `t["owner_action"]`: nothing for any other task.
 pub fn lines(t: &Value) -> Vec<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    lines_at(t, now)
+}
+
+/// [`lines`] as of `now_ms`: during the grace after the last tick it says when the task closes.
+pub fn lines_at(t: &Value, now_ms: u64) -> Vec<String> {
     let items: Vec<&Value> = t["owner_action"].as_array().into_iter().flatten().collect();
     if items.is_empty() {
         return vec![];
@@ -75,14 +83,45 @@ pub fn lines(t: &Value) -> Vec<String> {
                 l.push_str(&format!("; mark done: {cmd}"));
             }
         }
+        if i["can_untick"].as_bool() == Some(true) {
+            if let Some(cmd) = i["untick"].as_str() {
+                l.push_str(&format!("; undo: {cmd}"));
+            }
+        }
         out.push(l);
         for b in i["blocks"].as_array().into_iter().flatten() {
             out.extend(block_lines(b));
         }
     }
     let n_done = items.iter().filter(|i| done(i)).count();
+    let closes = t["owner_action_closes_at_ms"].as_u64().unwrap_or(0);
+    if closes != 0 {
+        let s = closes.saturating_sub(now_ms).div_ceil(1000);
+        out.push(format!(
+            "  all done, closes in {s} s unless you undo a tick (mason task untick <id> <NAME>)"
+        ));
+    }
     out.push(format!("  {n_done} of {} done", items.len()));
     out
+}
+
+/// The closing line (if any) and the "N of M done" line: what `mason task tick` and `untick`
+/// print after the change.
+pub fn tail(t: &Value) -> Vec<String> {
+    let l = lines(t);
+    let from = l
+        .len()
+        .saturating_sub(if l.iter().any(|x| x.contains("closes in")) {
+            2
+        } else {
+            1
+        });
+    l[from..].iter().map(|x| x.trim().to_string()).collect()
+}
+
+/// What `mason task untick` prints when the daemon refuses.
+pub fn untick_refusal(id: u64, item: &str, why: &str) -> String {
+    format!("Cannot untick {item} on task #{id}: {why}")
 }
 
 /// What `mason task tick` prints when the daemon refuses: the reason as the task page words
@@ -138,6 +177,23 @@ mod tests {
         assert_eq!(l[5], "         y = 1");
         assert_eq!(l[6], "       run on this Mac:");
         assert_eq!(l[7], "         mason project reload");
+    }
+
+    #[test]
+    fn a_ticked_item_shows_its_undo_and_the_grace_says_when_it_closes() {
+        let t = json!({"owner_action_closes_at_ms": 100_000, "owner_action": [
+            {"name": "A", "scope": "manual", "status": "ticked", "status_text": "you marked it done",
+             "tick": "mason task tick 7 A", "can_untick": true, "untick": "mason task untick 7 A"}
+        ]});
+        let l = lines_at(&t, 58_500);
+        assert!(l[1].ends_with("; undo: mason task untick 7 A"), "{l:?}");
+        assert_eq!(
+            l[2],
+            "  all done, closes in 42 s unless you undo a tick (mason task untick <id> <NAME>)"
+        );
+        assert_eq!(l[3], "  1 of 1 done");
+        let t = json!({"owner_action": t["owner_action"]});
+        assert_eq!(lines_at(&t, 0).len(), 3);
     }
 
     #[test]

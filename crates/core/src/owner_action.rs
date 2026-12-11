@@ -447,6 +447,11 @@ pub fn fill_task_id(body: &str, id: u64) -> String {
     body.replace(TASK_ID_MARK, &id.to_string())
 }
 
+/// The command that takes the tick of `name` back (#2328).
+pub fn untick_command(task: &str, name: &str) -> String {
+    tick_command(task, name).replacen("task tick", "task untick", 1)
+}
+
 /// The command that ticks `name` on the task (the id is [`TASK_ID_MARK`] until filed).
 pub fn tick_command(task: &str, name: &str) -> String {
     if name

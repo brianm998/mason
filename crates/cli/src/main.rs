@@ -90,6 +90,8 @@ mason: command-line client for the MASON pipeline
                          command, edit, content), encode, verify}; the body says what
                          it unlocks and why only the owner can do it
   mason task tick <id> <NAME>         mark an owner-action item done (`task show` lists them)
+  mason task untick <id> <NAME>       take a tick back (while the task is open; it closes about a
+                                      minute after the last tick)
   mason task edit <id> [--title T] [--body TEXT | --body-file F | --body -] [--reason R]
                          rewrite a started or failed task's text (owner only); the next step
                          reads it. Edit when the scope changed, a retry note when a decision
@@ -4629,11 +4631,36 @@ fn main() {
                     println!("Ticked {item} on task #{id}");
                     if let Ok(t) = d.call("GET", &format!("/tasks/{id}"), None) {
                         if t["state"].as_str() == Some("queued") {
-                            if let Some(l) = owner_action::lines(&t).last() {
-                                println!("{}", l.trim());
+                            for l in owner_action::tail(&t) {
+                                println!("{l}");
                             }
                         } else {
                             println!("Task #{id} is closed: every item is done");
+                        }
+                    }
+                }
+                "untick" => {
+                    let id = task_id(&mut a);
+                    let item = a
+                        .pos()
+                        .unwrap_or_else(|| die("which item? mason task untick <task> <name>"));
+                    finish(&a);
+                    match d.call(
+                        "POST",
+                        &format!("/tasks/{id}/untick"),
+                        Some(&json!({"item": item})),
+                    ) {
+                        Ok(_) => {}
+                        Err(CallError::Api(_, why)) => {
+                            eprintln!("{}", owner_action::untick_refusal(id, &item, &why));
+                            exit(1)
+                        }
+                        Err(e) => die(&e.to_string()),
+                    }
+                    println!("Unticked {item} on task #{id}");
+                    if let Ok(t) = d.call("GET", &format!("/tasks/{id}"), None) {
+                        for l in owner_action::tail(&t) {
+                            println!("{l}");
                         }
                     }
                 }
