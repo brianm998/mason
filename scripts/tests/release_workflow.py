@@ -185,6 +185,13 @@ def check(path):
     if not (ROOT / "scripts/package/apt-update.sh").exists():
         p.append("scripts/package/apt-update.sh is missing")
 
+    for jn, job in jobs.items():
+        steps = job.get("steps", [])
+        uses_checkout = any(str(s.get("uses", "")).startswith("actions/checkout@") for s in steps)
+        runs = "\n".join(str(s.get("run", "")) for s in steps)
+        if re.search(r"(^|[\s'\"(])\.?/?scripts/", runs, re.M) and not uses_checkout:
+            p.append(f"{jn}: runs a scripts/ path but has no actions/checkout step")
+
     al = shutil.which("actionlint")
     if al:
         r = subprocess.run([al, str(path)], capture_output=True, text=True)
