@@ -96,3 +96,32 @@ fn it_closes_with_closed_no_change_and_needs_a_checklist() {
         Err(ReduceError::EmptyChecklist)
     ));
 }
+
+#[test]
+fn a_revision_changes_only_the_fields_it_gives_and_never_ticks() {
+    let mut s = Sim::new();
+    let t = file(&mut s, vec![]);
+    s.ok(E::OwnerActionItemRevised {
+        task: t,
+        item: "B".into(),
+        how: Some("add it as an environment secret".into()),
+        encode: None,
+        verify: Some("the workflow reads it".into()),
+    });
+    let b = &s.w.owner_actions[&t][1];
+    assert_eq!(b.how, "add it as an environment secret");
+    assert_eq!(b.verify, "the workflow reads it");
+    assert_eq!(b.encode, "");
+    assert_eq!(s.w.owner_actions[&t][0].how, "add it");
+    assert!(s.w.owner_ticks.get(&t).is_none_or(|x| x.is_empty()));
+    assert!(matches!(
+        s.try_ev(E::OwnerActionItemRevised {
+            task: t,
+            item: "Z".into(),
+            how: Some("x".into()),
+            encode: None,
+            verify: None,
+        }),
+        Err(ReduceError::UnknownChecklistItem(_))
+    ));
+}

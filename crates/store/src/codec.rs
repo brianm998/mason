@@ -295,6 +295,21 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0).s(item);
             "owner_action_ticked"
         }
+        OwnerActionItemRevised {
+            task,
+            item,
+            how,
+            encode,
+            verify,
+        } => {
+            let one = |o: &Option<String>| o.iter().cloned().collect::<Vec<_>>();
+            w.n(task.0)
+                .s(item)
+                .list(&one(how))
+                .list(&one(encode))
+                .list(&one(verify));
+            "owner_action_item_revised"
+        }
         Approved { task } => {
             w.n(task.0);
             "approved"
@@ -790,6 +805,27 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             task: t(&mut r)?,
             item: r.s()?,
         },
+        "owner_action_item_revised" => {
+            let task = t(&mut r)?;
+            let item = r.s()?;
+            let mut one = || -> Result<Option<String>, CodecError> {
+                let l = r.list()?;
+                if l.len() > 1 {
+                    return Err(CodecError("a revised field holds at most one text".into()));
+                }
+                Ok(l.into_iter().next())
+            };
+            let how = one()?;
+            let encode = one()?;
+            let verify = one()?;
+            OwnerActionItemRevised {
+                task,
+                item,
+                how,
+                encode,
+                verify,
+            }
+        }
         "approved" => Approved { task: t(&mut r)? },
         "approved_refined" => ApprovedRefined { task: t(&mut r)? },
         "task_split" => {
@@ -1222,6 +1258,13 @@ mod tests {
                 task: t,
                 item: nasty.into(),
             },
+            OwnerActionItemRevised {
+                task: t,
+                item: nasty.into(),
+                how: Some(nasty.into()),
+                encode: None,
+                verify: Some(String::new()),
+            },
             Approved { task: t },
             ApprovedRefined { task: t },
             RefineMarked {
@@ -1580,6 +1623,7 @@ mod tests {
             EventKind::TaskFiled { .. } => {}
             EventKind::OwnerActionFiled { .. } => {}
             EventKind::OwnerActionTicked { .. } => {}
+            EventKind::OwnerActionItemRevised { .. } => {}
             EventKind::Approved { .. } => {}
             EventKind::ApprovedRefined { .. } => {}
             EventKind::RefineMarked { .. } => {}
