@@ -10,6 +10,7 @@ struct PhoneDetailScreen: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let page: Page
+    @Environment(\.iosChrome) var ios
 
     var body: some View {
         Group {
@@ -27,7 +28,7 @@ struct PhoneDetailScreen: View {
             case .usage: ProvidersPage(model: model, compact: true)
             case .health: HealthPage(model: model)
             case .graph: TaskGraphPage(model: model, compact: true)
-            case .settings: SettingsPage(model: model)
+            case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model) }
             case .section(let name): SectionPage(model: model, name: name, compact: true)
             case .pipeline:
                 // Graph editing is not on a phone (`PhoneLayout.phoneHasNo`).

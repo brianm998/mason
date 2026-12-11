@@ -196,6 +196,31 @@ public final class RemoteDiscovery: @unchecked Sendable {
 }
 
 /// What the start and banner views say about the remote link. Pure.
+/// The small connection pill on iPhone and iPad: green connected, amber reconnecting (attempt n),
+/// red unreachable with the hosts tried.
+public enum ConnectionPill: Equatable, Sendable {
+    case connected
+    case reconnecting(attempt: Int)
+    case unreachable(detail: String)
+
+    public static func from(connected: Bool, reconnecting: Bool, linkStatus: String?, attempt: Int = 0) -> ConnectionPill {
+        if let l = linkStatus, l.hasPrefix("Can't reach") { return .unreachable(detail: l) }
+        if connected { return .connected }
+        _ = reconnecting
+        return .reconnecting(attempt: max(1, attempt))
+    }
+
+    public var label: String {
+        switch self {
+        case .connected: return "Connected"
+        case .reconnecting(let n): return "Reconnecting (attempt \(n))"
+        case .unreachable: return "Unreachable"
+        }
+    }
+
+    public var isUnreachable: Bool { if case .unreachable = self { return true } else { return false } }
+}
+
 public enum LinkStatus {
     public static func looking(instance: String) -> String { "Looking for \(instance)…" }
     public static func reached(host: String) -> String { "Reached through \(host)" }
@@ -342,6 +367,7 @@ public final class RemoteSession: ObservableObject {
 
     private func chose(_ e: Endpoint, _ rec: ServiceRecord?) {
         reachedHost = e.host
+        if !model.connected { model.linkAttempt += 1 }
         if let rec { instance = rec.instance }
         if !model.connected { model.linkStatus = LinkStatus.looking(instance: instance) }
     }

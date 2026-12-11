@@ -153,6 +153,7 @@ struct PhoneChrome: ViewModifier {
     let open: () -> Void
     let add: () -> Void
     let improve: () -> Void
+    @Environment(\.iosChrome) var ios
 
     func body(content: Content) -> some View {
         content
@@ -161,6 +162,7 @@ struct PhoneChrome: ViewModifier {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
+                if ios != nil { ToolbarItem(placement: .topBarLeading) { ConnectionPillView(model: model) } }
                 ToolbarItem(placement: .principal) { PhoneStatusLine(model: model, open: open) }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
