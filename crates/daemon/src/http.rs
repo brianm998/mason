@@ -6785,6 +6785,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/nodes/sync", post(crate::nodes::sync))
         .route("/nodes/show", post(crate::nodes::show))
         .route("/lan", get(crate::lan::status))
+        .route("/lan/doctor", get(crate::lan_doctor::doctor))
         .route("/pair/codes", post(crate::lan::issue_code))
         .route("/devices", get(crate::lan::devices))
         .route("/devices/{id}/revoke", post(crate::lan::revoke))
