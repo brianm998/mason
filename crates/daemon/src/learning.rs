@@ -301,6 +301,7 @@ pub fn file_eval_cases(d: &Arc<Daemon>, now: u64) -> Vec<TaskId> {
             reason: None,
             logs: None,
             expect,
+            slow: None,
         };
         let path = case.path();
         let f = Finding {

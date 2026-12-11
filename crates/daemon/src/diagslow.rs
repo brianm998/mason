@@ -211,6 +211,78 @@ impl SlowFacts {
     }
 }
 
+impl SlowFacts {
+    /// Read `facts.json` back (the inverse of [`SlowFacts::to_json`]), for a replayed case.
+    pub fn from_json(v: &Value) -> Result<SlowFacts, String> {
+        let u = |x: &Value, k: &str| x[k].as_u64().ok_or_else(|| format!("`{k}` is missing"));
+        let s = |x: &Value, k: &str| x[k].as_str().unwrap_or("").to_string();
+        let sum = |x: &Value| -> Result<Summary, String> {
+            Ok(Summary {
+                n: u(x, "n")?,
+                median: u(x, "median")?,
+                p90: u(x, "p90")?,
+            })
+        };
+        let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+        let mut f = SlowFacts {
+            finding: u(v, "finding")?,
+            project: s(v, "project"),
+            series: s(v, "series"),
+            key: s(v, "key"),
+            unit: s(v, "unit"),
+            title: s(v, "title"),
+            start: u(v, "start")?,
+            ..Default::default()
+        };
+        for x in list("daily") {
+            f.daily.push(DayFigure {
+                day: u(&x, "day")?,
+                n: u(&x, "n")?,
+                median: u(&x, "median")?,
+                p90: u(&x, "p90")?,
+            });
+        }
+        for x in list("hourly") {
+            f.hourly.push(HourFigure {
+                hour: u(&x, "hour")?,
+                n: u(&x, "n")?,
+                median: u(&x, "median")?,
+            });
+        }
+        for x in list("keys") {
+            f.keys.push(KeyFigure {
+                key: s(&x, "key"),
+                before: sum(&x["before"])?,
+                after: sum(&x["after"])?,
+            });
+        }
+        for x in list("causes") {
+            f.causes.push(CauseFact {
+                at: u(&x, "at")?,
+                kind: s(&x, "kind"),
+                what: s(&x, "what"),
+                detail: s(&x, "detail"),
+            });
+        }
+        for x in list("cpu_permille_by_hour") {
+            f.cpu.push((u(&x, "hour")?, u(&x, "permille")?));
+        }
+        let strings = |k: &str| -> Vec<String> {
+            list(k)
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        };
+        f.disk = strings("disk");
+        f.notes = strings("notes");
+        for x in list("related") {
+            f.related
+                .push((u(&x, "task")?, s(&x, "project"), s(&x, "title")));
+        }
+        Ok(f)
+    }
+}
+
 /// The facts as the prompt shows them.
 pub fn render(f: &SlowFacts) -> String {
     let v = |x: u64| fmt_value(x, &f.unit);
@@ -616,7 +688,7 @@ pub fn parse_utc_minute(s: &str) -> Option<u64> {
 }
 
 /// The diffstat of the merge of task `n` of project `id` on the repository's current branch.
-fn diffstat_of(path: &std::path::Path, id: &str, n: u64) -> String {
+pub(crate) fn diffstat_of(path: &std::path::Path, id: &str, n: u64) -> String {
     let pat = format!("mason/{id}/t{n}'");
     let Ok(sha) = mason_landing::git::run(
         path,
