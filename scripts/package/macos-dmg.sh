@@ -4,6 +4,7 @@
 # Usage: macos-dmg.sh [OUTPUT_DIR]   (default: build/package)
 # With SIGN_APP set the app and the dmg are signed (SIGN_IDENTITY, see bundle-monitor.sh) and
 # the dmg is notarized and stapled with scripts/package/notarize.sh (set NOTARIZE=0 to skip).
+# Without SIGN_APP the app is ad-hoc signed so the dmg stays usable.
 # Never launches the app: the bundle is checked with codesign, plutil and lipo.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -17,7 +18,11 @@ archs=$(/usr/bin/lipo -archs "$app/Contents/MacOS/MasonMonitor")
 case "$archs" in *arm64*x86_64*|*x86_64*arm64*) ;; *) echo "macos-dmg: not universal ($archs)" >&2; exit 1 ;; esac
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
-if [ -n "${SIGN_APP:-}" ]; then codesign --verify --strict "$app"; fi
+if [ -z "${SIGN_APP:-}" ]; then
+  # Unsigned (dry-run) build: seal the bundle ad hoc so it verifies and runs on Apple silicon.
+  codesign --force --deep --sign - "$app"
+fi
+codesign --verify --deep --strict "$app"
 ln -s /Applications "$stage/Applications"
 dmg="$out/MASON-$version-macos.dmg"
 rm -f "$dmg"
