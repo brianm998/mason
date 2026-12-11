@@ -2,11 +2,6 @@
 
 import MonitorCore
 import SwiftUI
-#if canImport(AppKit)
-import AppKit
-#elseif canImport(UIKit)
-import UIKit
-#endif
 
 /// Settings > Devices (s433): whether LAN access is on, the paired devices with Revoke, and
 /// "Pair a device…", which shows the `mason://pair` URL as a QR code with the 8-digit code.
@@ -116,14 +111,4 @@ struct PairSheet: View {
             }
         }
     }
-}
-
-/// Puts the 8 digits (no space) on the pasteboard.
-func copyToPasteboard(_ text: String) {
-    #if canImport(AppKit)
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(text, forType: .string)
-    #elseif canImport(UIKit)
-    UIPasteboard.general.string = text
-    #endif
 }
