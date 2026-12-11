@@ -445,6 +445,13 @@ fn record_target_times(who: &Who, suite: &str, output: &str) {
         .record_target_times(&who.project, suite, &times, now_ms());
 }
 
+/// Record how many tests each test executable of a finished cargo run holds (#2258): a filtered
+/// run says it too, in its `filtered out` figure.
+fn record_target_counts(who: &Who, suite: &str, output: &str) {
+    let counts = crate::targettimes::parse_counts(output);
+    crate::batch_progress::record_target_counts(&who.d.store, &who.project, suite, &counts);
+}
+
 /// The estimate in ms when a narrowed run of `groups` is small enough for the `test-small`
 /// lane: the definition declares it and every selected target has a recorded median whose sum
 /// is under the project's `small_run_s` (s649).
@@ -1244,6 +1251,8 @@ fn run_on_node(
     // Live counts, for progress only: the verdict is the full parse at the end.
     let name = watch.map(|w| w.name.clone()).unwrap_or_default();
     let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
+    // Which group of a multi-group batch command runs (display only, #2258).
+    let mut groups = crate::batch_progress::GroupFeed::new(id, cmd);
     // The build comes first in the job: its output counts the build (display only).
     let mut building = build
         .and(run)
@@ -1252,6 +1261,9 @@ fn run_on_node(
     let mut on_output = |_: u64, b: &[u8]| {
         if let Some(bf) = building.as_mut() {
             bf.feed(b);
+        }
+        if let Some(g) = groups.as_mut() {
+            g.feed(b);
         }
         if let (Some(run), Some(l)) = (run, live.as_mut()) {
             l.feed(b);
@@ -1543,6 +1555,8 @@ fn run_hosted_once(
             // Live test counts, for progress only: the verdict is the full parse at the end.
             // After a restart the log is read again from its start, so the counts are exact.
             let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
+            // Which group of a multi-group batch command runs (display only, #2258).
+            let mut groups = crate::batch_progress::GroupFeed::new(id, cmd);
             let name = watch.map(|w| w.name.clone()).unwrap_or_default();
             // A suite's build run: its output counts units compiled (display only).
             let mut building = crate::buildfeed::building_now()
@@ -1550,6 +1564,9 @@ fn run_hosted_once(
             if let Ok(old) = std::fs::read(&log) {
                 if let Some(bf) = building.as_mut() {
                     bf.feed(&old);
+                }
+                if let Some(g) = groups.as_mut() {
+                    g.feed(&old);
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(&old);
@@ -1564,6 +1581,9 @@ fn run_hosted_once(
                 d.progress_observe(run, id, off, b);
                 if let Some(bf) = building.as_mut() {
                     bf.feed(b);
+                }
+                if let Some(g) = groups.as_mut() {
+                    g.feed(b);
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(b);
@@ -3738,6 +3758,7 @@ fn run_suite(
         if !who.fail_first {
             record_target_times(who, &suite.name, &j.output);
         }
+        record_target_counts(who, &suite.name, &j.output);
         let out = |extra: &str| {
             format!(
                 "{extra}Last output of `{}`:\n{}",
@@ -5321,7 +5342,7 @@ pub fn narrow_for_batch(
     wt: &Path,
     base: &str,
 ) -> Result<(Suite, String), String> {
-    narrow_for_batch_plus(def, suite, wt, base, &[], None)
+    narrow_for_batch_plus(def, suite, wt, base, &[], None).map(|(s, note, _)| (s, note))
 }
 
 /// Starts the `Err` of [`narrow_for_batch_plus`] that says the suite has nothing to run for the
@@ -5330,7 +5351,7 @@ pub const BATCH_NOT_RUN: &str = "not run: ";
 
 /// [`narrow_for_batch`], running the target groups `extra` too: the red tests of a ticketed
 /// red full test (s1323). A suite whose `dev_command` takes no target groups cannot run them,
-/// so it runs whole.
+/// so it runs whole. Also returns the target groups the copy runs (none for a package pick).
 pub fn narrow_for_batch_plus(
     def: &Definition,
     suite: &Suite,
@@ -5338,7 +5359,7 @@ pub fn narrow_for_batch_plus(
     base: &str,
     extra: &[String],
     medians: Option<&std::collections::BTreeMap<String, u64>>,
-) -> Result<(Suite, String), String> {
+) -> Result<(Suite, String, Vec<String>), String> {
     let dc = suite
         .dev_command
         .as_ref()
@@ -5445,7 +5466,12 @@ pub fn narrow_for_batch_plus(
     } else {
         note
     };
-    Ok((s, note))
+    // The target groups it runs, for the batch header's expected total (#2258).
+    let groups = match n {
+        crate::scope::Narrow::Targets(t) => t,
+        crate::scope::Narrow::Packages(_) => vec![],
+    };
+    Ok((s, note, groups))
 }
 
 /// What the re-check after a split (#2262) runs of one batch-tier suite.
@@ -11234,7 +11260,7 @@ mod narrow_batch_tests {
     /// `real_suite` narrowed to the batch `base..HEAD` plus `extra`, then filled as `run_suite`
     /// fills it; asserts no command left carries `--workspace` and each names every group.
     fn narrowed_then_filled(d: &Path, b: &str, extra: &[String], groups: &[&str]) -> Suite {
-        let (s, _) =
+        let (s, _, _) =
             narrow_for_batch_plus(&Definition::empty(), &real_suite(), d, b, extra, None).unwrap();
         let s = with_project_test(&s, Some(PROJECT_TEST)).unwrap();
         let mut cmds = vec![("command", s.command.clone())];

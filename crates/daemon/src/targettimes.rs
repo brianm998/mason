@@ -49,6 +49,87 @@ pub fn parse_log(log: &str) -> Vec<(String, u64)> {
     out
 }
 
+/// The number in `N <word>` of a `test result:` line (`3 passed`, `12 filtered out`).
+fn result_number(line: &str, word: &str) -> u64 {
+    line.split(';')
+        .filter_map(|part| {
+            // `test result: ok. 2 passed` holds its first figure after the verdict.
+            let part = part.rsplit(". ").next().unwrap_or(part).trim();
+            let (n, rest) = part.split_once(' ')?;
+            (rest.trim() == word)
+                .then(|| n.parse::<u64>().ok())
+                .flatten()
+        })
+        .sum()
+}
+
+/// One `(target, tests)` per executable a cargo log ran (#2258): the tests an unfiltered run of
+/// it executes, `passed + failed + filtered out` of its `test result:` line, so a filtered run
+/// still says how big the whole executable is. Ignored tests are left out: the live count never
+/// counts them. Two executables with one key are added up, as [`parse_log`] does.
+pub fn parse_counts(log: &str) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = vec![];
+    let mut current: Option<String> = None;
+    for line in log.lines() {
+        if let Some(k) = exe_key(line) {
+            current = Some(k);
+        } else if line.trim_start().starts_with("test result:") {
+            let Some(k) = current.take() else { continue };
+            let n = result_number(line, "passed")
+                + result_number(line, "failed")
+                + result_number(line, "filtered out");
+            match out.iter_mut().find(|(x, _)| *x == k) {
+                Some(e) => e.1 += n,
+                None => out.push((k, n)),
+            }
+        }
+    }
+    out
+}
+
+/// About how many tests a narrowed run of `groups` executes (#2258): per group, the recorded
+/// size of each target it selects (`counts`, from [`parse_counts`]); a group with name filters
+/// (after ` -- `) counts the recorded test names (`names`) any filter matches, at most its
+/// targets' size. `None` when a group selects something this cannot name or a target has no
+/// recorded size: no total is better than a wrong one.
+pub fn expected_tests(
+    groups: &[String],
+    counts: &BTreeMap<String, u64>,
+    names: &[String],
+) -> Option<u64> {
+    if groups.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    for g in groups {
+        let (head, filters) = match g.split_once(" -- ") {
+            Some((h, f)) => (h.trim(), f),
+            None => (g.strip_suffix(" --").unwrap_or(g).trim(), ""),
+        };
+        let size = group_keys(head)?
+            .iter()
+            .try_fold(0u64, |a, k| Some(a.saturating_add(*counts.get(k)?)))?;
+        let filters: Vec<&str> = filters
+            .split_whitespace()
+            .filter(|f| !f.starts_with('-'))
+            .collect();
+        let n = if filters.is_empty() {
+            size
+        } else {
+            if names.is_empty() {
+                return None;
+            }
+            let hit = names
+                .iter()
+                .filter(|n| filters.iter().any(|f| n.contains(f)))
+                .count() as u64;
+            hit.min(size)
+        };
+        total = total.saturating_add(n);
+    }
+    Some(total)
+}
+
 /// The executable keys a group of `cargo test` arguments (`-p pkg --lib --test it`) runs, or
 /// `None` when it selects something this cannot name (a whole package, `--workspace`).
 fn group_keys(group: &str) -> Option<Vec<String>> {
@@ -252,5 +333,51 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let ok = vec!["-p mason-core --lib".to_string()];
         assert_eq!(small_estimate_ms(&ok, &m, 0), None);
         assert_eq!(small_estimate_ms(&[], &m, 180), None);
+    }
+
+    #[test]
+    fn counts_per_executable_include_what_a_filter_left_out() {
+        let log = format!(
+            "{LOG}     Running tests/x.rs (target/debug/deps/x-0123456789abcdef)\n\
+             test result: FAILED. 3 passed; 1 failed; 2 ignored; 0 measured; 40 filtered out; finished in 0.10s\n"
+        );
+        assert_eq!(
+            parse_counts(&log),
+            vec![
+                ("mason_core".to_string(), 2),
+                ("it".to_string(), 1),
+                ("doc:mason_core".to_string(), 0),
+                ("x".to_string(), 44),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_narrowed_selection_is_sized_from_recorded_targets_and_names() {
+        let counts = med(&[("mason_core", 300), ("it", 900), ("x", 44)]);
+        let names: Vec<String> = ["landing::a", "landing::b", "views::c"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let g = vec![
+            "-p mason-core --lib".to_string(),
+            "-p d --test it -- landing::".to_string(),
+        ];
+        assert_eq!(expected_tests(&g, &counts, &names), Some(302));
+        // A target with no recorded size, or a whole package: no total.
+        assert_eq!(
+            expected_tests(&["-p d --test new".to_string()], &counts, &names),
+            None
+        );
+        assert_eq!(
+            expected_tests(&["-p mason-core".to_string()], &counts, &names),
+            None
+        );
+        assert_eq!(expected_tests(&[], &counts, &names), None);
+        // A filter with no recorded names says nothing.
+        assert_eq!(
+            expected_tests(&["-p x --test x -- a::".to_string()], &counts, &[]),
+            None
+        );
     }
 }
