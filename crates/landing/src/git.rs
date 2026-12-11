@@ -149,14 +149,16 @@ pub fn set_global_config(path: Option<PathBuf>) {
     *GLOBAL_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
-/// Write the daemon-owned global git config: the identity, no hooks, no fsmonitor, no `ext::`
+/// Write the daemon-owned global git config: the identity, no fsmonitor,
+/// (no `core.hooksPath` here: `-c` carries it, and `GIT_CONFIG_GLOBAL` reaches the receiving
+/// repository of a local-path remote, whose own hooks must keep running) no `ext::`
 /// transport, and nothing from the owner's `~/.gitconfig`. `credential_helper` is the one
 /// helper the registrations asked for (an https remote's).
 pub fn write_global_config(path: &Path, credential_helper: Option<&str>) -> std::io::Result<()> {
     let mut s = String::from(
         "# Written by masond at start; edits are lost.\n\
          [user]\n\tname = MASON\n\temail = mason@localhost\n\
-         [core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n\
+         [core]\n\tfsmonitor = false\n\
          [protocol \"ext\"]\n\tallow = never\n",
     );
     if let Some(h) = credential_helper.filter(|h| !h.trim().is_empty()) {
