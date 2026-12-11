@@ -79,7 +79,7 @@ impl W {
                 project: self.pid(),
                 title: format!("Slower step `test` {n}"),
                 body,
-                evidence: "timing_samples rows of step:test in the store".into(),
+                evidence: "crates/daemon/src/timings.rs: timing_samples rows of step:test".into(),
                 blocks_task: false,
                 explored: false,
                 estimate: None,
