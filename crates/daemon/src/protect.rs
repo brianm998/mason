@@ -406,8 +406,64 @@ const ASSERTS: &[&str] = &[
     "assertNull(",
     "assertNotNull(",
     "assertThat(",
+    "assert_matches!(",
+    "prop_assert",
 ];
-const TESTS: &[&str] = &["#[test]", "@Test", "func test"];
+const TESTS: &[&str] = &[
+    "#[test]",
+    "@Test",
+    "func test",
+    "#[tokio::test",
+    "#[async_std::test",
+    "#[test_case",
+    "#[rstest",
+];
+
+/// An assertion that cannot fail: it offsets nothing.
+fn trivially_true(line: &str) -> bool {
+    let t: String = line.split_whitespace().collect();
+    for pre in ["assert!(", "debug_assert!("] {
+        if let Some(r) = t.find(pre).map(|i| &t[i + pre.len()..]) {
+            let a = r.split([')', ',']).next().unwrap_or("");
+            if a == "true" || a == "1==1" {
+                return true;
+            }
+        }
+    }
+    for pre in ["assert_eq!(", "debug_assert_eq!("] {
+        if let Some(r) = t.find(pre).map(|i| &t[i + pre.len()..]) {
+            let r = r.trim_end_matches(';').trim_end_matches(')');
+            let r = r.trim_end_matches(',');
+            if let Some((a, b)) = r.split_once(',') {
+                if !a.is_empty() && a == b {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn norm(l: &str) -> String {
+    l.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_exit_script(file: &str) -> bool {
+    file.starts_with("scripts/exit/") && file.ends_with(".sh")
+}
+
+/// A line that checks something in an exit script.
+fn is_exit_check(line: &str) -> bool {
+    let t = line.trim();
+    if t.starts_with('#') {
+        return false;
+    }
+    [
+        "grep -q", "grep -Eq", "grep -qE", "[ ", "[[ ", "test ", "fail", "exit 1",
+    ]
+    .iter()
+    .any(|p| t.contains(p))
+}
 const LIMIT_WORDS: &[&str] = &[
     "limit",
     "max",
@@ -423,11 +479,8 @@ const LIMIT_WORDS: &[&str] = &[
 ];
 const FLOOR_WORDS: &[&str] = &["min", "floor", "required", "coverage", "at_least"];
 
-fn count_in(lines: &[String], pats: &[&str]) -> usize {
-    lines
-        .iter()
-        .filter(|l| pats.iter().any(|p| l.contains(p)))
-        .count()
+fn count_pred(lines: &[String], f: fn(&str) -> bool) -> usize {
+    lines.iter().filter(|l| f(l)).count()
 }
 
 /// `name = 30`, `const NAME: u32 = 30;`, `name: 30,`, `--name 30`: the name and the number.
@@ -478,6 +531,11 @@ fn scan_full(diff: &str) -> (Vec<Finding>, Vec<Finding>, BTreeMap<String, usize>
         added: Vec<String>,
         /// The new-side line of each added line.
         at: Vec<usize>,
+        /// The hunk (index into `hunks`) of each removed and each added line.
+        rh: Vec<usize>,
+        ah: Vec<usize>,
+        /// The first new-side line of each hunk.
+        hunks: Vec<usize>,
         deleted: bool,
         /// Added whole: its old side is /dev/null, so nothing was weakened by exiting early.
         new: bool,
@@ -511,6 +569,7 @@ fn scan_full(diff: &str) -> (Vec<Finding>, Vec<Finding>, BTreeMap<String, usize>
                 .unwrap_or(0);
             next = c;
             if let Some(f) = cur.as_ref().and_then(|c| files.get_mut(c)) {
+                f.hunks.push(c.max(1));
                 if f.first == 0 {
                     f.first = c.max(1);
                 }
@@ -518,12 +577,14 @@ fn scan_full(diff: &str) -> (Vec<Finding>, Vec<Finding>, BTreeMap<String, usize>
         } else if let Some(f) = cur.as_ref().and_then(|c| files.get_mut(c)) {
             if let Some(a) = l.strip_prefix('+') {
                 f.added.push(a.to_string());
+                f.ah.push(f.hunks.len().saturating_sub(1));
                 f.at.push(next);
                 next += 1;
             } else if l.starts_with(' ') {
                 next += 1;
             } else if let Some(r) = l.strip_prefix('-') {
                 f.removed.push(r.to_string());
+                f.rh.push(f.hunks.len().saturating_sub(1));
             }
         }
     }
@@ -543,6 +604,42 @@ fn scan_full(diff: &str) -> (Vec<Finding>, Vec<Finding>, BTreeMap<String, usize>
         // Prose names tests and assertions without being them: a README sentence that says
         // "new `#[test]` fns" is not a test, and deleting it removes none (#1142).
         let doc = is_doc(file);
+        if is_exit_script(file) {
+            if f.deleted {
+                out.push(Finding::new(
+                    file,
+                    "removed-exit-script",
+                    "an exit script was deleted",
+                    f.first,
+                ));
+                continue;
+            }
+            let rc = count_pred(&f.removed, is_exit_check);
+            let ac = count_pred(&f.added, is_exit_check);
+            if rc > ac {
+                out.push(Finding::new(
+                    file,
+                    "removed-exit-check",
+                    format!("{} check line(s) removed, {} added", rc, ac),
+                    f.first,
+                ));
+            }
+            let live = |l: &String| !l.trim().is_empty() && !l.trim().starts_with('#');
+            let (rn, an) = (
+                f.removed.iter().filter(|l| live(l)).count(),
+                f.added.iter().filter(|l| live(l)).count(),
+            );
+            // The diff holds no context, so the old length is not known: a script that
+            // loses at least four lines and gets less than half back is called shrunk.
+            if rn >= 4 && an * 2 < rn {
+                out.push(Finding::new(
+                    file,
+                    "shrunk-exit-script",
+                    format!("{} line(s) removed, {} added", rn, an),
+                    f.first,
+                ));
+            }
+        }
         if f.deleted && is_test_path && !doc {
             out.push(Finding::new(
                 file,
@@ -552,23 +649,37 @@ fn scan_full(diff: &str) -> (Vec<Finding>, Vec<Finding>, BTreeMap<String, usize>
             ));
             continue;
         }
-        let (ra, aa) = (count_in(&f.removed, ASSERTS), count_in(&f.added, ASSERTS));
-        if ra > aa && !doc {
-            out.push(Finding::new(
-                file,
-                "removed-assertion",
-                format!("{} assertion(s) removed, {} added", ra, aa),
-                f.first,
-            ));
-        }
-        let (rt, at) = (count_in(&f.removed, TESTS), count_in(&f.added, TESTS));
-        if rt > at && !doc {
-            out.push(Finding::new(
-                file,
-                "removed-test",
-                format!("{} test(s) removed, {} added", rt, at),
-                f.first,
-            ));
+        if !doc {
+            let added_norm: std::collections::BTreeSet<String> =
+                f.added.iter().map(|l| norm(l)).collect();
+            for (kind, pats, noun) in [
+                ("removed-assertion", ASSERTS, "assertion"),
+                ("removed-test", TESTS, "test"),
+            ] {
+                for (h, first) in f.hunks.iter().enumerate() {
+                    let hit = |l: &String| pats.iter().any(|p| l.contains(p));
+                    let r = f
+                        .removed
+                        .iter()
+                        .zip(&f.rh)
+                        .filter(|(l, k)| **k == h && hit(l) && !added_norm.contains(&norm(l)))
+                        .count();
+                    let a = f
+                        .added
+                        .iter()
+                        .zip(&f.ah)
+                        .filter(|(l, k)| **k == h && hit(l) && !trivially_true(l))
+                        .count();
+                    if r > a {
+                        out.push(Finding::new(
+                            file,
+                            kind,
+                            format!("{} {}(s) removed, {} added", r, noun, a),
+                            *first,
+                        ));
+                    }
+                }
+            }
         }
         out.extend(timing::findings(file, &f.added, &f.at, timing::today()));
         let js_test = is_js_test(file);
@@ -578,6 +689,11 @@ fn scan_full(diff: &str) -> (Vec<Finding>, Vec<Finding>, BTreeMap<String, usize>
             let line = f.at[i];
             let t = l.trim();
             let ignored = t.contains("#[ignore")
+                || (t.contains("#[cfg_attr(")
+                    && t.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|w| w == "ignore"))
+                || t.replace(' ', "") == "#[cfg(any())]"
+                || t.replace(' ', "") == "#[cfg(not(all()))]"
                 || t.contains("@Ignore")
                 || t.contains("@Disabled")
                 || (js_test
@@ -721,9 +837,10 @@ impl Inspection {
                 why
             ));
         }
-        for f in &self.weakening {
+        for (i, f) in self.weakening.iter().enumerate() {
             parts.push(format!(
-                "{} at {} ({})",
+                "{}{} at {} ({})",
+                if i == 0 { "advisory scan: " } else { "" },
                 f.kind.replace('-', " "),
                 at(&f.file, f.line),
                 clip(&f.detail)
@@ -913,6 +1030,71 @@ mod tests {
         );
         // Adding assertions is never a finding.
         assert!(kinds(&diff("src/a.rs", &[], &["assert!(ok);"])).is_empty());
+    }
+
+    #[test]
+    fn a_true_assertion_does_not_offset_a_removed_one() {
+        assert_eq!(
+            kinds(&diff(
+                "src/a.rs",
+                &["    assert_eq!(a, 1);"],
+                &["    assert!(true);"]
+            )),
+            ["removed-assertion"]
+        );
+        assert_eq!(
+            kinds(&diff(
+                "src/a.rs",
+                &["    assert!(ok);"],
+                &["    assert_eq!(x, x);"]
+            )),
+            ["removed-assertion"]
+        );
+    }
+
+    #[test]
+    fn an_assertion_moved_to_another_hunk_is_not_removed() {
+        let d = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -3 +2,0 @@\n-    assert_eq!(a,  1);\n@@ -9,0 +9 @@\n+    assert_eq!(a, 1);\n";
+        assert!(kinds(d).is_empty());
+    }
+
+    #[test]
+    fn a_removed_tokio_test_is_a_removed_test() {
+        assert_eq!(
+            kinds(&diff(
+                "src/a.rs",
+                &["#[tokio::test]", "async fn a() {}"],
+                &[]
+            )),
+            ["removed-test"]
+        );
+    }
+
+    #[test]
+    fn cfg_attr_ignore_and_cfg_any_are_ignored_tests() {
+        assert_eq!(
+            kinds(&diff("src/a.rs", &[], &["#[cfg_attr(all(), ignore)]"])),
+            ["ignored-test"]
+        );
+        assert_eq!(
+            kinds(&diff("src/a.rs", &[], &["#[cfg(any())]"])),
+            ["ignored-test"]
+        );
+    }
+
+    #[test]
+    fn exit_scripts_deleted_or_stripped_of_checks_are_flagged() {
+        let deleted = "--- a/scripts/exit/s9.sh\n+++ /dev/null\n@@ -1 +0,0 @@\n-echo a\n";
+        assert_eq!(kinds(deleted), ["removed-exit-script"]);
+        let d = diff(
+            "scripts/exit/s9.sh",
+            &["grep -q a f", "grep -q b f"],
+            &["echo ok"],
+        );
+        assert_eq!(kinds(&d), ["removed-exit-check"]);
+        // A reworded check is not a removal.
+        let d = diff("scripts/exit/s9.sh", &["grep -q a f"], &["grep -q b f"]);
+        assert!(kinds(&d).is_empty());
     }
 
     #[test]

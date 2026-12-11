@@ -299,6 +299,7 @@ mod usage_resumed;
 mod version_flag;
 mod waits_snapshot;
 mod weakening_answer;
+mod weakening_scan;
 mod worktrees;
 mod write_rules;
 mod xcodecache;

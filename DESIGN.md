@@ -415,7 +415,7 @@ Five concepts that adapt to a backend API, desktop GUI, mobile client or anythin
 ### Optional gates from a library
 
 - **Negative control:** run new tests against the old code and require them to fail.
-- **Assertion-weakening scan:** a change that removes or loosens assertions must explain itself.
+- **Assertion-weakening scan (advisory):** a change that removes or loosens assertions must explain itself. It is a hint, not a control: an early `return;`, arithmetic in limits, renamed constants and logic changes get past it; review and tests are the control.
 - **Acceptance table:** each criterion in the plan needs evidence.
 - **Quarantine:** always with an owner and expiry.
 
@@ -622,7 +622,7 @@ The monitor has an "Improve the pipeline" box and the CLI has a matching command
 Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose.
 
 - The running version's copy of the rule set does this check, so a change can't switch off the check on itself.
-- A scan also flags semantic weakening in the diff, such as removed assertions, raised limits or a broadened skip, even outside the protected files.
+- The weakening scan (advisory) also flags semantic weakening in the diff, such as removed assertions, raised limits or a broadened skip, even outside the protected files.
 - A new version must replay a scripted set of golden tasks in a sandbox before it can take over.
 
 ### Runaway limits
