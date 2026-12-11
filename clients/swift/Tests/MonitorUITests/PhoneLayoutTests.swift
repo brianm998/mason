@@ -113,20 +113,30 @@ final class PhoneLayoutTests: XCTestCase {
         if case .setLimit(let l)? = sent.first?.body { XCTAssertEqual(l.units, 5) } else { XCTFail() }
     }
 
-    func testTheSidebarAndATaskRenderAtBothSizes() throws {
+    func testTheSidebarAndATaskRenderAtEverySize() throws {
         let m = model()
         m.go(.task(1234))
-        for size in PhoneSnapshot.sizes {
+        for size in PhoneSnapshot.allSizes {
             for pushed: [Page] in [[], [.task(1234)]] {
-                let rep = try XCTUnwrap(PhoneSnapshot.bitmap(m, pushed: pushed, size: size, dark: false))
-                XCTAssertGreaterThanOrEqual(rep.pixelsWide, Int(size.width))
-                XCTAssertGreaterThan(rep.pixelsHigh, 0)
+                for dark in [false, true] {
+                    let img = try XCTUnwrap(PhoneSnapshot.image(m, pushed: pushed, size: size, dark: dark))
+                    XCTAssertEqual(img.width, Int(size.width * 2))
+                    XCTAssertEqual(img.height, Int(size.height * 2))
+                    XCTAssertNotNil(IPadSnapshot.png(img))
+                }
             }
         }
         if let dir = ProcessInfo.processInfo.environment["MASON_PHONE_SHOTS"] {
             let url = URL(fileURLWithPath: dir)
-            _ = try PhoneSnapshot.write(m, name: "sidebar", pushed: [], to: url)
-            _ = try PhoneSnapshot.write(m, name: "task", pushed: [.task(1234)], to: url)
+            _ = try PhoneSnapshot.write(m, name: "sidebar", pushed: [], to: url, sizes: PhoneSnapshot.allSizes)
+            _ = try PhoneSnapshot.write(m, name: "task", pushed: [.task(1234)], to: url, sizes: PhoneSnapshot.allSizes)
+        }
+    }
+
+    func testTheTopBarFitsEveryPhoneWidthInBothOrientations() {
+        let m = model()
+        for size in PhoneSnapshot.allSizes {
+            XCTAssertLessThanOrEqual(IPadSnapshot.topBarLeastWidth(m), size.width + 0.5, "top bar at \(size.width)")
         }
     }
 }

@@ -34,3 +34,7 @@ jobs:
       # xcodebuild build only: no tests, no signing, nothing on a screen.
       - run: make ios
         working-directory: clients/swift
+      # The iOS-only code paths (touch targets, pasteboard, trait input) run in a host-less unit
+      # bundle on a simulator: no UI tests, nothing on a screen.
+      - run: make ios-test
+        working-directory: clients/swift
