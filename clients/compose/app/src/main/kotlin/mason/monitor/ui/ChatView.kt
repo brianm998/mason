@@ -16,6 +16,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.focusable
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -195,6 +197,7 @@ private fun ChatRowView(model: MonitorModel, row: ChatRows.Row) {
         is ChatRows.Row.Tool -> row.edit?.edit?.let { ChatEditCard(ChatRows.toolLine(row.m), it) } ?: ChatToolLine(row.m)
         is ChatRows.Row.Edit -> row.m.edit?.let { ChatEditCard(it.tool.ifEmpty { "Edit" }, it) }
         is ChatRows.Row.Plan -> ChatPlanCard(row.m.plan)
+        is ChatRows.Row.Choices -> ChatChoicesCard(model, row)
         is ChatRows.Row.Notice -> Text(
             row.m.text, style = theme.small(), textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().testTag("chat-notice:${row.m.id}"),
@@ -326,6 +329,94 @@ private fun ChatEditCard(title: String, edit: ChatEdit) {
     }
 }
 
+/**
+ * The agent's question (`offer_choices`): one pill per option, the recommended one prominent, an Other
+ * field, and for a multi-select checkboxes with "Send the checked options". Arrows move, Return sends,
+ * 1-4 pick. Only the newest unanswered card of an open session takes input; the rest are read-only
+ * with the answer ticked.
+ */
+@Composable
+private fun ChatChoicesCard(model: MonitorModel, row: ChatRows.Row.Choices) {
+    val theme = LocalTheme.current
+    val shape = RoundedCornerShape(theme.radius)
+    val q = row.m.choices ?: ChatQuestion(row.m.text, emptyList())
+    val session = model.ownerSession
+    val queuedAlready = model.chatComposer.queued.any { it.answers == row.id }
+    val live = session != null && ChatControls.openCard(session)?.id == row.id && !queuedAlready
+    var index by remember(row.id) { mutableIntStateOf(q.recommended.coerceIn(0, maxOf(0, q.options.size - 1))) }
+    var checked by remember(row.id) { mutableStateOf(emptySet<Int>()) }
+    var other by remember(row.id) { mutableStateOf("") }
+    val answer = row.answered?.text?.trim()
+    val picked = answer?.split("; ")?.toSet() ?: emptySet()
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    fun pick(i: Int) { if (live && i in q.options.indices) model.answerChoices(row.id, q.options[i].label) }
+    fun sendChecked() {
+        val labels = checked.sorted().mapNotNull { q.options.getOrNull(it)?.label }
+        if (labels.isNotEmpty()) model.answerChoices(row.id, labels.joinToString("; "))
+    }
+    fun toggle(i: Int) { checked = if (i in checked) checked - i else checked + i }
+    Column(
+        Modifier.fillMaxWidth().background(theme.surface, shape).padding(theme.spacing).testTag("chat-choices:${row.id}")
+            .focusRequester(focus).focusable(live)
+            .onPreviewKeyEvent { e ->
+                if (!live || e.type != KeyEventType.KeyDown || q.options.isEmpty()) return@onPreviewKeyEvent false
+                val digit = when (e.key) { Key.One -> 0; Key.Two -> 1; Key.Three -> 2; Key.Four -> 3; else -> -1 }
+                when {
+                    e.key == Key.DirectionDown -> { index = (index + 1).coerceAtMost(q.options.size - 1); true }
+                    e.key == Key.DirectionUp -> { index = (index - 1).coerceAtLeast(0); true }
+                    e.key == Key.Spacebar && q.multiSelect -> { toggle(index); true }
+                    e.key == Key.Enter || e.key == Key.NumPadEnter -> { if (q.multiSelect) sendChecked() else pick(index); true }
+                    digit in q.options.indices -> { if (q.multiSelect) toggle(digit) else pick(digit); true }
+                    else -> false
+                }
+            },
+        verticalArrangement = Arrangement.spacedBy(theme.spacingSmall),
+    ) {
+        ChatBubbleText(q.question)
+        q.options.forEachIndexed { i, o ->
+            val chosen = o.label in picked
+            val box = if (q.multiSelect) (if (live) (if (i in checked) "☑ " else "☐ ") else (if (chosen) "☑ " else "☐ ")) else (if (chosen) "✓ " else "")
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Pill(
+                    "$box${i + 1}. ${o.label}" + if (i == q.recommended && !q.multiSelect) " (recommended)" else "",
+                    prominent = i == q.recommended, enabled = live,
+                    modifier = Modifier.testTag("chat-choice:${row.id}:$i")
+                        .let { if (live && i == index) it.border(2.dp, theme.text, shape) else it },
+                ) { index = i; focus.requestFocus(); if (q.multiSelect) toggle(i) else pick(i) }
+                if (o.detail.isNotEmpty()) Text(o.detail, style = theme.small(), modifier = Modifier.padding(start = theme.spacing))
+            }
+        }
+        if (live && q.multiSelect) {
+            Pill("Send the checked options", prominent = true, enabled = checked.isNotEmpty(), modifier = Modifier.testTag("chat-choice-send:${row.id}")) { sendChecked() }
+        }
+        if (live) {
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = other, onValueChange = { other = it }, singleLine = true,
+                    placeholder = { Text("Other…", style = theme.small()) },
+                    modifier = Modifier.weight(1f).testTag("chat-choice-other:${row.id}")
+                        .onPreviewKeyEvent { e ->
+                            if (e.type == KeyEventType.KeyDown && (e.key == Key.Enter || e.key == Key.NumPadEnter)) {
+                                if (other.isNotBlank()) model.answerChoices(row.id, other)
+                                true
+                            } else false
+                        },
+                )
+                Pill("Send", enabled = other.isNotBlank(), modifier = Modifier.testTag("chat-choice-other-send:${row.id}")) { model.answerChoices(row.id, other) }
+            }
+        } else if (answer != null && q.options.none { it.label in picked }) {
+            Text("Answered: $answer", style = theme.small(color = theme.muted))
+        }
+    }
+    LaunchedEffect(live) { if (live) runCatching { focus.requestFocus() } }
+}
+
+@Composable
+private fun ChatBubbleText(text: String) {
+    val theme = LocalTheme.current
+    Text(text, style = theme.body(FontWeight.SemiBold))
+}
+
 /** The agent's latest plan as a checklist. */
 @Composable
 private fun ChatPlanCard(items: List<ChatPlanItem>) {
@@ -363,6 +454,7 @@ private fun ChatComposerView(model: MonitorModel, session: OwnerSessionTranscrip
     var field by remember { mutableStateOf(TextFieldValue(draft, TextRange(draft.length))) }
     // The composer changed the draft itself (a fenced paste, a recall, a seed, a send): follow it.
     LaunchedEffect(draft) { if (field.text != draft) field = TextFieldValue(draft, TextRange(draft.length)) }
+    val suggestion = if (draft.isEmpty()) ChatControls.currentSuggestion(session) else null
     Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         BasicTextField(
             value = field,
@@ -370,7 +462,10 @@ private fun ChatComposerView(model: MonitorModel, session: OwnerSessionTranscrip
             textStyle = theme.body(),
             decorationBox = { inner ->
                 Box(Modifier.fillMaxWidth().background(theme.surface, shape).border(1.dp, theme.border, shape).padding(theme.spacing)) {
-                    if (field.text.isEmpty()) Text("Write to the agent. Return sends, Shift-Return adds a line.", style = theme.body(color = theme.muted))
+                    if (field.text.isEmpty()) Text(
+                        suggestion?.let { "$it  —  Tab to use" } ?: "Write to the agent. Return sends, Shift-Return adds a line.",
+                        style = theme.body(color = theme.muted), modifier = Modifier.testTag("chat-suggestion"),
+                    )
                     inner()
                 }
             },
@@ -386,6 +481,8 @@ private fun ChatComposerView(model: MonitorModel, session: OwnerSessionTranscrip
                             true
                         }
                         e.key == Key.Enter || e.key == Key.NumPadEnter -> { model.submitChat(); true }
+                        // Tab in an empty draft uses the suggested reply (unsent); otherwise it keeps its focus behaviour.
+                        e.key == Key.Tab && !e.isShiftPressed -> model.useChatSuggestion()
                         // Up/Down walk the history in an empty draft or an unedited recalled entry; otherwise the cursor moves.
                         e.key == Key.DirectionUp && !e.isShiftPressed ->
                             model.chatComposer.historyUp(session.messages)?.let { model.chatComposer = it; true } ?: false
