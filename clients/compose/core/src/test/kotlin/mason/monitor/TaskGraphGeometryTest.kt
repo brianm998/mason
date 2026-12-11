@@ -22,6 +22,14 @@ class TaskGraphGeometryTest {
         zones = listOf(zone("Queued", 0, 0), zone("Developing", 1, 2), zone("Landed", 3, 3)),
     )
 
+    @Test fun holdEdgeKeepsItsKind() {
+        val v = fixture().copy(edges = listOf(GraphEdge(from = 1, to = 3, kind = "blocker"), GraphEdge(from = 1, to = 2, kind = "hold")))
+        val paths = TaskGraphGeometry.of(v).edges(v)
+        assertEquals(listOf("blocker", "hold"), paths.map { it.kind })
+        assertEquals(listOf(false, true), paths.map { it.isHold })
+        assertEquals(listOf(false, true), TaskGraphStrip.of(v, 200.0).segments(v).map { it.isHold })
+    }
+
     @Test fun pageRoundTripsThroughItsAddress() {
         assertEquals("mason://graph", Page.Graph.url)
         assertEquals(Page.Graph, Page.from(Page.Graph.url))

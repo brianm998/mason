@@ -58,7 +58,16 @@ data class GraphEdgePath(
     val control: GPoint?,
     val wingA: GPoint,
     val wingB: GPoint,
-)
+    /** The daemon's edge kind: "blocker" or "hold" (a file hold, drawn dashed); empty reads as a blocker. */
+    val kind: String = "",
+) {
+    val isHold: Boolean get() = kind == "hold"
+}
+
+/** A strip segment: destructures as (from, to); [kind] as in [GraphEdgePath]. */
+data class GraphStripSegment(val from: GPoint, val to: GPoint, val kind: String = "") {
+    val isHold: Boolean get() = kind == "hold"
+}
 
 /** How much text a card of a given size holds: title lines, then status text lines, then a project line. */
 data class GraphCardText(val titleLines: Int, val statusLines: Int, val projectLine: Boolean)
@@ -273,7 +282,7 @@ data class TaskGraphGeometry(
     fun edge(from: GRect, to: GRect, arc: Boolean): GraphEdgePath {
         if (!vertical) return edgeAcross(from, to, arc)
         val e = edgeAcross(from.flip(), to.flip(), arc)
-        return GraphEdgePath(e.start.flip(), e.end.flip(), e.control?.flip(), e.wingA.flip(), e.wingB.flip())
+        return GraphEdgePath(e.start.flip(), e.end.flip(), e.control?.flip(), e.wingA.flip(), e.wingB.flip(), e.kind)
     }
 
     private fun edgeAcross(from: GRect, to: GRect, arc: Boolean): GraphEdgePath {
@@ -303,7 +312,7 @@ data class TaskGraphGeometry(
         return view.edges.mapNotNull { e ->
             val a = rects[e.from] ?: return@mapNotNull null
             val b = rects[e.to] ?: return@mapNotNull null
-            edge(a, b, e.arc)
+            edge(a, b, e.arc).copy(kind = e.kind)
         }
     }
 }
@@ -342,12 +351,12 @@ data class TaskGraphStrip(val slotCount: Int, val laneCount: Int, val width: Dou
     fun rect(n: GraphNode) = rect(n.slot, n.lane)
 
     /** Thin edges: a segment between the two rects' centres (an arc is a straight segment here). */
-    fun segments(view: TaskGraphView): List<Pair<GPoint, GPoint>> {
+    fun segments(view: TaskGraphView): List<GraphStripSegment> {
         val rects = view.nodes.associate { it.id to rect(it) }
         return view.edges.mapNotNull { e ->
             val a = rects[e.from] ?: return@mapNotNull null
             val b = rects[e.to] ?: return@mapNotNull null
-            GPoint(a.midX, a.midY) to GPoint(b.midX, b.midY)
+            GraphStripSegment(GPoint(a.midX, a.midY), GPoint(b.midX, b.midY), e.kind)
         }
     }
 }
