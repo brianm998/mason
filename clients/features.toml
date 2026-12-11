@@ -332,6 +332,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.owner-action-cards]
+description = "An owner-action task's items as cards: header with number, name, kind, status chip and a Done button (Undo when the daemon allows it); a done card is muted and collapses to its header, and opens again on a click; typed blocks (text with inline-code chips that copy, command, edit, content) with every command, file edit and content in a bordered monospace box with a copy icon; 'How to tell it worked'; 'All done: closes in N s' during the close grace; the Task section shows the filer's summary, not the tick commands"
+platform_reason = "Compose follows in its own task (#2330)"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
 [feature.decision-card]
 description = "Ask, why, 2 to 4 options with one recommended, other, evidence; answers carry the card hash"
 swift = "done"

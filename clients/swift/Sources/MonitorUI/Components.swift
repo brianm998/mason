@@ -1717,3 +1717,113 @@ struct PendingLabel: View {
 
     }
 }
+
+/// Copies `text` through `model.copier` (a test captures it) or the pasteboard.
+@MainActor
+func copyText(_ model: MonitorModel, _ text: String) {
+    (model.copier ?? copyToPasteboard)(text)
+}
+
+/// The copy icon every copy button in the monitor shares: `doc.on.doc`, a checkmark for about 1.5 s
+/// after the click, tooltip and accessibility label "Copy".
+struct CopyIconButton: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let text: String
+    var id: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            copyText(model, text)
+            copied = true
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(theme.small())
+                .foregroundStyle(copied ? theme.accent : theme.muted)
+        }
+        .buttonStyle(.plain).touchTarget()
+        .hint("Copy")
+        .accessibilityLabel("Copy")
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// Monospace text in a bordered, rounded box: scrolls sideways, copy icon at the top right.
+struct CodeBox: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let text: String
+    /// Shown above the box (language, host and dir, a label).
+    var caption: String = ""
+    var copyId: String = "code-copy"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            if !caption.isEmpty { Text(caption).font(theme.small()).foregroundStyle(theme.muted) }
+            ZStack(alignment: .topTrailing) {
+                ScrollView(.horizontal) {
+                    Text(text).font(theme.mono()).textSelection(.enabled)
+                        .padding(theme.spacing).padding(.trailing, theme.spacingLarge)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                CopyIconButton(model: model, text: text, id: copyId).padding(theme.spacingSmall)
+            }
+            .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.background))
+            .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.border))
+        }
+    }
+}
+
+/// An inline `code` span: monospace chip with a thin border and a small copy icon; a click copies it.
+struct CodeChip: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let text: String
+    var id: String
+
+    var body: some View {
+        Button { copyText(model, text) } label: {
+            HStack(spacing: 3) {
+                Text(text).font(theme.mono())
+                Image(systemName: "doc.on.doc").font(theme.small()).foregroundStyle(theme.muted)
+            }
+            .padding(.horizontal, theme.spacingSmall)
+            .overlay(RoundedRectangle(cornerRadius: theme.radius / 2).stroke(theme.border))
+        }
+        .buttonStyle(.plain)
+        .hint("Copy")
+        .accessibilityLabel("Copy")
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// Lays children left to right and wraps to a new line when the row is full.
+struct WrapLayout: Layout {
+    var spacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let w = proposal.width ?? .infinity
+        var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, maxX: CGFloat = 0
+        for v in subviews {
+            let s = v.sizeThatFits(.unspecified)
+            if x > 0, x + s.width > w { x = 0; y += rowH + spacing; rowH = 0 }
+            x += s.width + spacing; rowH = max(rowH, s.height); maxX = max(maxX, x - spacing)
+        }
+        return CGSize(width: maxX, height: y + rowH)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, rowH: CGFloat = 0
+        for v in subviews {
+            let s = v.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + s.width > bounds.maxX { x = bounds.minX; y += rowH + spacing; rowH = 0 }
+            v.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(s))
+            x += s.width + spacing; rowH = max(rowH, s.height)
+        }
+    }
+}

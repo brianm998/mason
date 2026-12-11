@@ -149,13 +149,8 @@ struct InstructionStepView: View {
             if !step.dir.isEmpty {
                 Text("in \(step.dir)").font(theme.mono()).foregroundStyle(theme.muted).textSelection(.enabled)
             }
-            Text(step.run).font(theme.mono()).textSelection(.enabled)
-                .padding(theme.spacingSmall)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
+            CodeBox(model: model, text: step.run, copyId: "instructions-step:\(index):copy")
             HStack(spacing: theme.spacing) {
-                Button("Copy") { (model.copier ?? copyToPasteboard)(step.run) }
-                    .accessibilityIdentifier("instructions-step:\(index):copy")
                 Button("Copy as one line") { (model.copier ?? copyToPasteboard)(OwnerStepsRules.oneLine(step)) }
                     .accessibilityIdentifier("instructions-step:\(index):copy-line")
             }
