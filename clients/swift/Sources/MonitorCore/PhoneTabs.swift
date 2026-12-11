@@ -59,6 +59,17 @@ public struct PhoneTabNav: Equatable, Sendable {
         navs[tab] = n
     }
 
+    /// Choosing a page in the landscape split: the tab's stack becomes just that page, so the
+    /// right pane shows it and the stack does not grow. Home is a tab, not a page.
+    public mutating func selectInSplit(_ page: Page) {
+        let tab = PhoneTab.owning(page)
+        selected = tab
+        if page == .home { return }
+        var n = PhoneNav()
+        n.select(page)
+        navs[tab] = n
+    }
+
     /// The model went to `page` by itself (push tap, `mason://` link, a link inside a page).
     /// Home on an empty stack is the resting state, not a push.
     public mutating func follow(_ page: Page) {
