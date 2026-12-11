@@ -659,7 +659,8 @@ fn left_after_push(rig: &Rig) {
         .runner
         .host
         .bump(t, "3.0.4", 1, "v3.0.4-1", &base)
-        .unwrap();
+        .unwrap()
+        .expect("a bump commit");
     emit(EventKind::ReleaseProviderRunAttached {
         project: PROJECT,
         train: "scratch".into(),
