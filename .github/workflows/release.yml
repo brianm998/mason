@@ -74,7 +74,7 @@ jobs:
             fi
           fi
       # A set-but-broken key fails here, even in a dry run, not at the last job.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: MINISIGN_SECRET_KEY is a usable minisign key
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
