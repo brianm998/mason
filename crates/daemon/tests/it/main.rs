@@ -102,6 +102,7 @@ mod intake;
 mod intake_split;
 mod introspection_policy;
 mod keychain_alert;
+mod filer_storm;
 mod known_red_output;
 mod lan_doctor;
 mod landed;

@@ -138,6 +138,9 @@ pub struct DaemonConfig {
     /// An owner session with no message for this many hours ends by itself (`[sessions]
     /// idle_end_h` in `daemon.toml`; 0: never).
     pub idle_end_h: u64,
+    /// More automatic known-red filings than this from one filer at one base within an hour
+    /// become one task (default 5).
+    pub filer_storm_limit: usize,
     /// The pipeline health check (`[health]` in `daemon.toml`, s432).
     pub health: HealthCfg,
     /// The per-task LLM budget (`[task_budget]` in `daemon.toml`, task 2171).
@@ -1764,6 +1767,7 @@ impl DaemonConfig {
                 .or_else(|_| std::env::var("LOGNAME"))
                 .unwrap_or_else(|_| "owner".into())],
             idle_end_h: DEFAULT_IDLE_END_H,
+            filer_storm_limit: 5,
             health: HealthCfg::default(),
             task_budget: TaskBudgetCfg::default(),
             second_stage: false,

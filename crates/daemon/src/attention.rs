@@ -1498,6 +1498,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::notices::alerts(d));
     out.extend(crate::command_schedule::alerts(d));
     out.extend(silent_alerts(d));
+    out.extend(crate::basecheck::filer_alerts());
     out.extend(bursts);
     out.extend(d.landing().attention());
     out.extend(freeze_alerts(d, &w));
