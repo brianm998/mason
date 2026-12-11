@@ -95,9 +95,9 @@ unsigned, badly signed, or checked on a machine without `minisign`.
    `gh secret set MINISIGN_SECRET_KEY < minisign.key`; `check-secrets` checks its shape and test-signs with it. Without them a real run fails in `check-secrets`.
 3. Pin the public key, the second line of `minisign.pub` (starts `RW`, 56 characters), in two
    places that must match: `PINNED_PUBKEY` in `scripts/install.sh` and `PINNED_PUBKEY` in
-   `crates/daemon/src/release.rs`. Both hold the placeholder `REPLACE_WITH_MINISIGN_PUBLIC_KEY`
-   until you do; a placeholder is never used as a key, and releases are then not signature-checked.
-   Pin the key only after a signed release exists, or every install is refused.
+   `crates/daemon/src/release.rs`. The key is pinned in both (task #2248, owner-approved, commit
+   in the git log of those files); the placeholder `REPLACE_WITH_MINISIGN_PUBLIC_KEY` is never
+   used as a key. Pin a key only after a signed release exists, or every install is refused.
 4. `MASON_MINISIGN_PUBKEY` overrides the pinned key in both (tests use it).
 
 ### Dry run

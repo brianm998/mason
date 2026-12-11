@@ -242,7 +242,7 @@ pub fn sha256_hex(path: &Path) -> Result<String, String> {
 pub const PUBKEY_PLACEHOLDER: &str = "REPLACE_WITH_MINISIGN_PUBLIC_KEY";
 /// The owner's minisign public key (the second line of `minisign.pub`). Releases are refused
 /// unless `SHA256SUMS.minisig` verifies against it. scripts/install.sh pins the same key.
-pub const PINNED_PUBKEY: &str = PUBKEY_PLACEHOLDER;
+pub const PINNED_PUBKEY: &str = "RWTe5DuT5NxyheasKDu6bPAsjop5/KPntFpTX9N/axLI+HL6ZzKwjPi2";
 
 /// A minisign public key is 42 bytes in base64: 56 characters starting `RW`.
 fn looks_like_key(k: &str) -> bool {
@@ -415,6 +415,15 @@ fn unpack(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pinned_key_is_a_key_and_is_trusted() {
+        assert!(looks_like_key(PINNED_PUBKEY));
+        assert_eq!(
+            trusted_key(None, PINNED_PUBKEY),
+            Ok(Some(PINNED_PUBKEY.to_string()))
+        );
+    }
+
     #[test]
     fn the_placeholder_is_never_a_key() {
         const K: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";

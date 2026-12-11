@@ -213,6 +213,24 @@ fn start(s: &Scratch) -> Masond {
     m
 }
 
+/// Start a daemon that pins a throwaway key and sign the published release with it: the
+/// real key is pinned in the binary, so a release must be signed to be accepted at all.
+/// None when minisign is not installed (the test is skipped, as the signature tests are).
+fn start_signed(s: &Scratch) -> Option<Masond> {
+    if !have_minisign() {
+        return None;
+    }
+    let kd = tempfile::tempdir().unwrap();
+    let key = make_key(kd.path());
+    sign_release(s, kd.path(), false);
+    let mut m = s.masond(
+        &["--managed", "--healthy-after-ms", "1500"],
+        &[("MASON_MINISIGN_PUBKEY", &key)],
+    );
+    s.wait_daemon(&mut m);
+    Some(m)
+}
+
 fn said(o: &std::process::Output) -> String {
     format!(
         "{}{}",
@@ -247,7 +265,9 @@ fn wait_for(what: &str, f: impl Fn() -> bool) {
 fn a_newer_release_is_downloaded_verified_tested_and_then_taken_over() {
     let s = Scratch::new("true", json!({"steps": {}}));
     publish(&s, "99.0.0", true, false);
-    let _m = start(&s);
+    let Some(_m) = start_signed(&s) else {
+        return;
+    };
     // --check stops after the self-test: nothing takes over.
     let o = s.mason(&["update", "--check"]);
     let text = said(&o);
@@ -271,7 +291,9 @@ fn a_newer_release_is_downloaded_verified_tested_and_then_taken_over() {
 fn a_checksum_that_does_not_match_is_refused_and_nothing_is_installed() {
     let s = Scratch::new("true", json!({"steps": {}}));
     publish(&s, "99.0.0", true, true);
-    let _m = start(&s);
+    let Some(_m) = start_signed(&s) else {
+        return;
+    };
     let o = s.mason(&["update", "--check"]);
     let text = said(&o);
     assert!(!o.status.success(), "{text}");
