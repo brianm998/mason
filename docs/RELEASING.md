@@ -79,7 +79,8 @@ unsigned, badly signed, or checked on a machine without `minisign`.
    `minisign -G -p minisign.pub -s minisign.key` (it asks for a password). Keep `minisign.key`
    and the password out of the repository.
 2. Add two repository secrets: `MINISIGN_SECRET_KEY` (the whole contents of `minisign.key`) and
-   `MINISIGN_PASSWORD`. Without them a real run fails in `check-secrets`.
+   `MINISIGN_PASSWORD`. Set the key with
+   `gh secret set MINISIGN_SECRET_KEY < minisign.key`; `check-secrets` checks its shape and test-signs with it. Without them a real run fails in `check-secrets`.
 3. Pin the public key, the second line of `minisign.pub` (starts `RW`, 56 characters), in two
    places that must match: `PINNED_PUBKEY` in `scripts/install.sh` and `PINNED_PUBKEY` in
    `crates/daemon/src/release.rs`. Both hold the placeholder `REPLACE_WITH_MINISIGN_PUBLIC_KEY`
