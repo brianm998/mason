@@ -206,7 +206,7 @@ def check(path):
     e2e = jobs.get("windows-e2e", {})
     e2e_steps = e2e.get("steps", [])
     msi_run = "\n".join(str(s.get("run", "")) for s in e2e_steps if "msi" in str(s.get("name", "")).lower())
-    for needle in ("user PATH lacks", "-notcontains $root", "reg query", "HKCU\\Environment"):
+    for needle in ("user PATH lacks", "-notcontains $root.TrimEnd", "reg query", "HKCU\\Environment"):
         if needle not in msi_run:
             p.append(f"windows-e2e: msi step must contain {needle!r}")
     if not any(
@@ -216,6 +216,11 @@ def check(path):
         for s in e2e_steps
     ):
         p.append("windows-e2e: needs a pinned upload-artifact step (if: always()) for msi.log")
+    alltext = "\n".join(str(s.get("run", "")) for j in jobs.values() for s in j.get("steps", []))
+    if re.search(r"dpkg -r[^\n]*\n\s*if dpkg -L ", alltext):
+        p.append("dpkg -L used as a 'still installed' check after dpkg -r (state rc keeps exit 0); use dpkg-query Status-Abbrev")
+    if re.search(r"-(not)?contains \$root(?!\.TrimEnd)", alltext):
+        p.append("windows PATH checks must trim the trailing backslash (TrimEnd)")
 
     al = shutil.which("actionlint")
     if al:

@@ -498,7 +498,10 @@ jobs:
           test -e "$root/lib/runtime/lib/server/libjvm.so"
           grep -E '\.desktop$' "$RUNNER_TEMP/files.txt"
           sudo dpkg -r mason-monitor
-          if dpkg -L mason-monitor 2>/dev/null; then echo "package still installed"; exit 1; fi
+          # After dpkg -r the package stays known in state rc (config files), so dpkg -L exits 0.
+          if st=$(dpkg-query -W -f='${db:Status-Abbrev}' mason-monitor 2>/dev/null); then
+            case "$st" in ii*) echo "package still installed ($st)"; exit 1;; esac
+          fi
           test ! -e "$root"
 
   compose-msi-e2e:
@@ -622,8 +625,11 @@ jobs:
             if (-not (Test-Path "$root\$f")) { throw "installed folder lacks $f" }
           }
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (($userPath -split ';') -notcontains $root) {
+          # Installer directory properties end in a backslash: compare entries with it trimmed.
+          $entries = @($userPath -split ';' | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+          if ($entries -notcontains $root.TrimEnd('\')) {
             Write-Host "expected $root in the user PATH; [Environment] says: $userPath"
+            $entries | ForEach-Object { "user PATH entry: $_" }
             reg query "HKCU\Environment" /v Path
             Select-String -Path $log -Pattern 'Environment|UserPath|INSTALLFOLDER|PATH' | Select-Object -First 80 | ForEach-Object { $_.Line }
             throw "user PATH lacks $root"
@@ -650,7 +656,8 @@ jobs:
           Msi @('/x', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$env:RUNNER_TEMP\msi-uninstall.log`"") "$env:RUNNER_TEMP\msi-uninstall.log"
           if (Test-Path $root) { Get-ChildItem $root -Recurse; throw "$root left after uninstall" }
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-          if (($userPath -split ';') -contains $root) { throw 'user PATH still lists the install folder' }
+          $entries = @($userPath -split ';' | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+          if ($entries -contains $root.TrimEnd('\')) { $entries | ForEach-Object { "user PATH entry: $_" }; throw 'user PATH still lists the install folder' }
           if (Test-Path 'HKCU:\Software\MASON') { throw 'HKCU\Software\MASON left after uninstall' }
       - name: Keep the install log
         if: always()
