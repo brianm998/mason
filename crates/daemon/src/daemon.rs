@@ -555,6 +555,7 @@ impl Daemon {
             crate::releases::plans::spawn(&d);
             crate::covmap::spawn(&d);
             crate::exitcov_job::spawn(&d);
+            crate::narrowing::spawn(&d);
             crate::introspect::spawn(&d);
             crate::selfguard::on_start(&d);
         }

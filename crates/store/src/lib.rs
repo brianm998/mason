@@ -2668,6 +2668,33 @@ impl Store {
         })
     }
 
+    /// The failing tests of every baseline run (a develop run of a suite) recorded at or after
+    /// `from_ms`: `(at_ms, suite, tests)`, oldest first. The narrowing replay (#2353) reads
+    /// them as the reds that came after a task landed.
+    pub fn baseline_reds_since(
+        &self,
+        from_ms: u64,
+    ) -> Result<Vec<(u64, String, Vec<String>)>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT at, suite, failing FROM baselines WHERE at >= ?1 AND failing != '' \
+                 ORDER BY at",
+            )?;
+            let rows = st.query_map(params![from_ms as i64], |r| {
+                let f: String = r.get(2)?;
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, String>(1)?,
+                    f.lines()
+                        .filter(|l| !l.is_empty())
+                        .map(String::from)
+                        .collect(),
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// What is red on develop for `suite`: `(base, failing tests)`. The newest whole-suite
     /// baseline says which tests failed on the tree develop had (s520). A partial baseline
     /// (#1023) taken later, at a newer tip, says more about the tests it ran: one that passes a
