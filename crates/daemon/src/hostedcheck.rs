@@ -1471,6 +1471,7 @@ fn node_split_plan(
     rs: &crate::remote::RunSpec,
     nid: &str,
 ) -> Option<(Vec<crate::remote::RunSpec>, usize)> {
+    tracing::warn!(check = %rs.id, place = spec.place.is_some(), shards = ?spec.place.as_ref().map(|p| p.1.shards), cmd = %spec.cmd, pcmd = ?spec.place.as_ref().map(|p| p.1.command.clone()), "SPLITDBG");
     let (_, ps) = spec.place.as_ref()?;
     if ps.shards <= 1 || spec.cmd != ps.command {
         return None;

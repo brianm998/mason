@@ -179,3 +179,4 @@ awk '$3 ~ /^refs\/heads\/mason\/run\// && $2 !~ /^0+$/ { n++ } END { exit !(n > 
 grep -rqE 'shard [0-9] on node ' "$root/d" || fail "the records do not name a shard that ran on the node"
 grep -rqE 'shard [0-9] on GitHub' "$root/d" || fail "the records do not name a shard that ran on GitHub"
 echo "s2044 passed"
+# tmp
