@@ -92,12 +92,17 @@ public enum OwnerAction {
 
     // MARK: commands
 
+    static func json(_ s: String) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: [s]), let t = String(data: d, encoding: .utf8) else { return "\"\"" }
+        return String(t.dropFirst().dropLast())
+    }
+
     public static func tickRequest(task: UInt64, item: String) -> (method: String, path: String, json: String, id: String) {
-        ("POST", "/tasks/\(task)/tick", "{\"item\":\(MonitorModel.jsonString(item))}", "oa-tick:\(task):\(item)")
+        ("POST", "/tasks/\(task)/tick", "{\"item\":\(json(item))}", "oa-tick:\(task):\(item)")
     }
 
     public static func helpRequest(task: UInt64, item: String? = nil) -> (method: String, path: String, json: String, id: String) {
-        let body = item.map { "{\"item\":\(MonitorModel.jsonString($0))}" } ?? "{}"
+        let body = item.map { "{\"item\":\(json($0))}" } ?? "{}"
         return ("POST", "/tasks/\(task)/help", body, "oa-help:\(task)")
     }
 
