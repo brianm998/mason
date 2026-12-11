@@ -753,6 +753,8 @@ struct TaskDetailPage: View {
 struct LandingPage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
+    /// The phone: one column of full-width cards, no sideways scroll, no drag edges.
+    var compact = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
@@ -776,18 +778,32 @@ struct LandingPage: View {
                     .frame(maxWidth: .infinity)
                 }
                 let lay = LandingCards.layout(l.cards)
-                ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: theme.spacingLarge) {
+                if compact {
+                    VStack(alignment: .leading, spacing: theme.spacing) {
                         ForEach(lay.cards, id: \.project) { c in
-                            LandingCardFrame(model: model, key: c.project) { ProjectLandingCard(model: model, card: c) }
+                            LandingCardFrame(model: model, key: c.project, compact: true) { ProjectLandingCard(model: model, card: c, compact: true) }
                         }
                         if !lay.waiting.isEmpty || lay.cards.isEmpty {
-                            LandingCardFrame(model: model, key: LandingCards.waitingKey) {
+                            LandingCardFrame(model: model, key: LandingCards.waitingKey, compact: true) {
                                 WaitingCard(model: model, projects: lay.waiting)
                             }
                         }
                     }
-                    .padding(theme.spacingLarge)
+                    .padding(theme.spacing)
+                } else {
+                    ScrollView(.horizontal) {
+                        HStack(alignment: .top, spacing: theme.spacingLarge) {
+                            ForEach(lay.cards, id: \.project) { c in
+                                LandingCardFrame(model: model, key: c.project) { ProjectLandingCard(model: model, card: c) }
+                            }
+                            if !lay.waiting.isEmpty || lay.cards.isEmpty {
+                                LandingCardFrame(model: model, key: LandingCards.waitingKey) {
+                                    WaitingCard(model: model, projects: lay.waiting)
+                                }
+                            }
+                        }
+                        .padding(theme.spacingLarge)
+                    }
                 }
             }
         }
@@ -798,14 +814,33 @@ struct LandingPage: View {
 struct LandingCardFrame<Content: View>: View {
     let model: MonitorModel
     let key: String
+    /// The phone: the card is as wide as the screen lets it be, measured, and has no drag edges.
+    var compact = false
     @ViewBuilder let content: () -> Content
     @Environment(\.theme) private var theme
     @State private var width: Double? = nil
     @State private var start: Double? = nil
+    @State private var measured: Double? = nil
 
     var body: some View {
+        if compact { compactBody } else { fixedBody }
+    }
+
+    private var compactBody: some View {
+        content()
+            .padding(theme.spacing)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06)))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { measured = Double($0) }
+            .accessibilityIdentifier("landing-card:\(key)")
+            .environment(\.landingInnerWidth, LandingCards.innerWidth(cardWidth: measured ?? 300, padding: Double(theme.spacing)))
+            .environment(\.landingCompact, true)
+    }
+
+    private var fixedBody: some View {
         let w = width ?? model.landingCardWidth(key)
-        ScrollView {
+        return ScrollView {
             content().padding(theme.spacing).frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .frame(width: CGFloat(w))
@@ -857,7 +892,13 @@ struct LandingCardFrame<Content: View>: View {
 
 /// The inner width of the project card a view sits in (nil outside one: Home's list).
 private struct LandingInnerWidthKey: EnvironmentKey { static let defaultValue: Double? = nil }
+/// Set inside a phone's Landing card: its task cards use the M size.
+private struct LandingCompactKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
+    var landingCompact: Bool {
+        get { self[LandingCompactKey.self] }
+        set { self[LandingCompactKey.self] = newValue }
+    }
     var landingInnerWidth: Double? {
         get { self[LandingInnerWidthKey.self] }
         set { self[LandingInnerWidthKey.self] = newValue }
@@ -874,10 +915,11 @@ struct LandingTaskCard: View {
     var size: TaskCardSize? = nil
     @Environment(\.theme) private var theme
     @Environment(\.landingInnerWidth) private var inner
+    @Environment(\.landingCompact) private var compact
 
     var body: some View {
         let w = inner ?? 260
-        let sz = size ?? LandingCards.taskCardSize(innerWidth: w)
+        let sz = size ?? (compact ? .m : LandingCards.taskCardSize(innerWidth: w))
         var it = item
         if let standing { it.standing = standing }
         return card(it, size: sz, width: w)
@@ -914,6 +956,8 @@ struct WaitingCard: View {
 struct ProjectLandingCard: View {
     let model: MonitorModel
     let card: Mason_V1_ProjectLanding
+    /// The phone: the batch's suites and CI sit behind a disclosure.
+    var compact = false
     @Environment(\.theme) private var theme
 
     /// The card's item for a task, or one made from the id alone (a member the items lack).
@@ -981,8 +1025,21 @@ struct ProjectLandingCard: View {
             if b.lastProgressMs > 0 {
                 Text("Nothing reported for \(LandingCardText.duration(b.lastProgressMs))").font(theme.small()).foregroundStyle(theme.muted)
             }
-            ForEach(b.suites, id: \.name) { s in
-                Text(LandingCardText.suite(s)).font(theme.small()).foregroundStyle(theme.muted)
+            if compact {
+                if !b.suites.isEmpty {
+                    DisclosureGroup("Suites") {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(b.suites, id: \.name) { s in
+                                Text(LandingCardText.suite(s)).font(theme.small()).foregroundStyle(theme.muted)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .font(theme.small())
+                }
+            } else {
+                ForEach(b.suites, id: \.name) { s in
+                    Text(LandingCardText.suite(s)).font(theme.small()).foregroundStyle(theme.muted)
+                }
             }
             if b.hasCi {
                 HStack(spacing: theme.spacing) {
@@ -1158,6 +1215,8 @@ struct UsageAccount: View {
 struct HealthPage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
+    /// The phone: Findings, Recurring jobs and Digest sit behind a disclosure.
+    var compact = false
     /// Where the UI-thread numbers come from; tests inject fixed ones.
     var lateness: @MainActor () -> LatenessWindow = { MainThreadWatchdog.shared.recent() }
 
@@ -1165,10 +1224,11 @@ struct HealthPage: View {
     var backgroundLateness: @MainActor () -> LatenessWindow = { MainThreadWatchdog.shared.recentBackground() }
 
     init(
-        model: MonitorModel, lateness: (@MainActor () -> LatenessWindow)? = nil,
+        model: MonitorModel, compact: Bool = false, lateness: (@MainActor () -> LatenessWindow)? = nil,
         backgroundLateness: (@MainActor () -> LatenessWindow)? = nil
     ) {
         self.model = model
+        self.compact = compact
         if let lateness { self.lateness = lateness }
         if let backgroundLateness { self.backgroundLateness = backgroundLateness }
     }
@@ -1176,6 +1236,21 @@ struct HealthPage: View {
     static func backgroundLine(_ w: LatenessWindow) -> String { w.backgroundLine(windowMinutes: 10) }
 
     static func uiThreadLine(_ w: LatenessWindow) -> String { w.line(windowMinutes: 10) }
+
+    /// A section; on the phone a disclosure group, closed.
+    @ViewBuilder private func foldable<C: View>(_ title: String, @ViewBuilder _ c: () -> C) -> some View {
+        if compact {
+            let inner = c()
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: theme.spacingSmall) { inner }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } label: {
+                Text(title).font(theme.body(.semibold))
+            }
+        } else {
+            section(title, theme: theme, c)
+        }
+    }
 
     var body: some View {
         RestoringScroll(model: model) {
@@ -1202,7 +1277,7 @@ struct HealthPage: View {
                     }
                 }
                 if let i = model.introspection {
-                    section("Findings", theme: theme) {
+                    foldable("Findings") {
                         if i.findings.isEmpty {
                             MascotPicture(id: "all_clear", points: MasonTokens.sizeMascotStatus)
                             Text("Nothing found yet.").font(theme.body()).foregroundStyle(theme.muted)
@@ -1215,12 +1290,12 @@ struct HealthPage: View {
                             }
                         }
                     }
-                    section("Recurring jobs", theme: theme) {
+                    foldable("Recurring jobs") {
                         ForEach(i.jobs, id: \.name) { j in
                             Text("\(j.name) (\(j.kind)): \(j.runs) run(s). \(j.status)").font(theme.body())
                         }
                     }
-                    section("Digest (last 7 days)", theme: theme) {
+                    foldable("Digest (last 7 days)") {
                         ForEach(i.digest, id: \.self) { Text($0).font(theme.body()) }
                     }
                     section("Triage", theme: theme) {

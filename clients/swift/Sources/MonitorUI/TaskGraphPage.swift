@@ -237,7 +237,7 @@ struct TaskGraphPage: View {
             if let g = graph, shown, model.taskGraphVertical {
                 // Vertical: the graph scrolls down and sideways inside the page, never widening it.
                 GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: true,
-                              fresh: model.history.restore <= 0, open: { model.go(.task($0)) },
+                              fresh: model.history.restore <= 0, pinch: compact, open: { model.go(.task($0)) },
                               openLanded: { model.go(.landed) })
                     .padding(.horizontal, pad)
                 hidden(g)
@@ -246,7 +246,7 @@ struct TaskGraphPage: View {
                     VStack(alignment: .leading, spacing: theme.spacing) {
                         if let g = graph, shown {
                             GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: false,
-                                          fresh: model.history.restore <= 0, open: { model.go(.task($0)) },
+                                          fresh: model.history.restore <= 0, pinch: compact, open: { model.go(.task($0)) },
                                           openLanded: { model.go(.landed) })
                             hidden(g)
                         } else {
@@ -280,6 +280,8 @@ private struct GraphScroller: View {
     let size: TaskCardSize
     let vertical: Bool
     let fresh: Bool
+    /// The phone: a finished pinch steps the card size.
+    var pinch = false
     let open: (UInt64) -> Void
     var openLanded: () -> Void = {}
     @Environment(\.theme) var theme
@@ -305,6 +307,11 @@ private struct GraphScroller: View {
                     }
             }
             .scrollPosition(id: $nearOrigin, anchor: vertical ? .top : .leading)
+            .simultaneousGesture(MagnifyGesture().onEnded { v in
+                guard pinch, let model else { return }
+                let n = TaskGraphPinch.steps(scale: Double(v.magnification))
+                if n != 0 { model.stepTaskCardSize(view: "graph", up: n > 0, legacyScaleKey: MonitorModel.GraphKeys.scale) }
+            })
             .task(id: graph.nodes.count) {
                 guard fresh, !placed, let s = graph.openingSlot else { return }
                 placed = true

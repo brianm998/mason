@@ -9,6 +9,8 @@ struct LandingBatchPage: View {
     @Environment(\.theme) private var theme
     let model: MonitorModel
     let id: UInt64
+    /// The phone: Split, Suites, Phases and Commits sit behind a disclosure.
+    var compact = false
 
     private var detail: Mason_V1_BatchDetail? {
         model.landingPages.detail.flatMap { $0.batch.id == id ? $0 : nil }
@@ -55,7 +57,7 @@ struct LandingBatchPage: View {
         }
         let tree = LandingPages.splitTree(d.splits)
         if !tree.isEmpty {
-            section("Split") {
+            section("Split", folded: true) {
                 ForEach(tree, id: \.index) { r in
                     LinkedText(model: model, text: r.text, font: theme.body()).padding(.leading, CGFloat(r.depth) * theme.spacingLarge)
                         .accessibilityIdentifier("split-row:\(r.index)")
@@ -63,7 +65,7 @@ struct LandingBatchPage: View {
             }
         }
         if !b.suites.isEmpty {
-            section("Suites") {
+            section("Suites", folded: true) {
                 ForEach(b.suites, id: \.name) { s in Text(LandingCardText.suite(s)).font(theme.body()) }
             }
         }
@@ -77,23 +79,33 @@ struct LandingBatchPage: View {
             }
         }
         if !d.phases.isEmpty {
-            section("Phases") { ForEach(Array(d.phases.enumerated()), id: \.offset) { _, p in Text(LandingPages.phaseText(p)).font(theme.body()) } }
+            section("Phases", folded: true) { ForEach(Array(d.phases.enumerated()), id: \.offset) { _, p in Text(LandingPages.phaseText(p)).font(theme.body()) } }
         }
         if !d.note.isEmpty || !b.note.isEmpty {
             section("Notes") { Text(d.note.isEmpty ? b.note : d.note).font(theme.body()) }
         }
         if !d.baseTip.isEmpty || !d.head.isEmpty {
-            section("Commits") {
+            section("Commits", folded: true) {
                 if !d.baseTip.isEmpty { Text("Base \(d.baseTip)").font(theme.small()).foregroundStyle(theme.muted) }
                 if !d.head.isEmpty { Text("Head \(d.head)").font(theme.small()).foregroundStyle(theme.muted) }
             }
         }
     }
 
-    @ViewBuilder private func section<C: View>(_ title: String, @ViewBuilder _ c: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: theme.spacingSmall) {
-            Text(title).font(theme.body(.semibold))
-            c()
+    @ViewBuilder private func section<C: View>(_ title: String, folded: Bool = false, @ViewBuilder _ c: () -> C) -> some View {
+        if compact && folded {
+            let inner = c()
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: theme.spacingSmall) { inner }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } label: {
+                Text(title).font(theme.body(.semibold))
+            }
+        } else {
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                Text(title).font(theme.body(.semibold))
+                c()
+            }
         }
     }
 }
@@ -103,6 +115,7 @@ struct LandingHistoryPage: View {
     @Environment(\.theme) private var theme
     let model: MonitorModel
     let project: String
+    var compact = false
 
     private func color(_ h: Mason_V1_BatchHistoryLine) -> Color {
         switch LandingPages.outcomeClass(h) {
@@ -152,6 +165,8 @@ struct LandingDebtsPage: View {
     @Environment(\.theme) private var theme
     let model: MonitorModel
     let project: String
+    /// The phone: the waive confirmation stacks instead of sitting in one row.
+    var compact = false
 
     var body: some View {
         RestoringScroll(model: model, ready: model.landingPages.debts != nil) {
@@ -196,12 +211,20 @@ struct LandingDebtsPage: View {
             if model.landingPages.waiveAsk == d.id {
                 let reason = Binding(get: { model.landingPages.waiveReason }, set: { model.landingPages.waiveReason = $0 })
                 TextField("Why is this not owed?", text: reason).textFieldStyle(.roundedBorder)
-                HStack {
-                    let confirm = LandingPages.waiveConfirm(d, reason: model.landingPages.waiveReason)
-                    Text(confirm.isEmpty ? "A reason is required." : confirm).font(theme.small()).foregroundStyle(theme.muted)
+                let confirm = LandingPages.waiveConfirm(d, reason: model.landingPages.waiveReason)
+                let words = Text(confirm.isEmpty ? "A reason is required." : confirm).font(theme.small()).foregroundStyle(theme.muted)
+                let buttons = Group {
                     Button("Confirm waive") { model.waiveDebt(d.id, reason: model.landingPages.waiveReason) }
                         .disabled(confirm.isEmpty)
                     Button("Cancel") { model.landingPages.waiveAsk = nil }
+                }
+                if compact {
+                    VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                        words.fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: theme.spacing) { buttons }
+                    }
+                } else {
+                    HStack { words; buttons }
                 }
             }
             Divider()

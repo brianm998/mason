@@ -17,18 +17,18 @@ struct PhoneDetailScreen: View {
             switch page {
             case .home: HomePage(model: model, compact: true)
             case .task(let id): TaskDetailPage(model: model, id: id, compact: true)
-            case .landing: LandingPage(model: model)
-            case .landed: LandedPage(model: model)
+            case .landing: LandingPage(model: model, compact: true)
+            case .landed: LandedPage(model: model, compact: true)
             case .releases: ReleasesPage(model: model, readOnly: true)
             case .release(let id): ReleaseBuildPage(model: model, id: id, readOnly: true)
             case .downloads: DownloadsPage(model: model, readOnly: true)
-            case .landingBatch(let id): LandingBatchPage(model: model, id: id)
-            case .landingHistory(let p): LandingHistoryPage(model: model, project: p)
-            case .landingDebts(let p): LandingDebtsPage(model: model, project: p)
+            case .landingBatch(let id): LandingBatchPage(model: model, id: id, compact: true)
+            case .landingHistory(let p): LandingHistoryPage(model: model, project: p, compact: true)
+            case .landingDebts(let p): LandingDebtsPage(model: model, project: p, compact: true)
             case .usage: ProvidersPage(model: model, compact: true)
-            case .health: HealthPage(model: model)
+            case .health: HealthPage(model: model, compact: true)
             case .graph: TaskGraphPage(model: model, compact: true)
-            case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model) }
+            case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model, compact: true) }
             case .section(let name): SectionPage(model: model, name: name, compact: true)
             case .pipeline:
                 // Graph editing is not on a phone (`PhoneLayout.phoneHasNo`).
