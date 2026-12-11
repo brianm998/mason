@@ -48,15 +48,6 @@ public enum GraphEdgeKind {
     public static let hold = "hold"
 }
 
-/// A segment of the Home strip: centre to centre, with the edge's kind.
-public struct GraphStripSegment: Equatable, Sendable {
-    public var from: CGPoint
-    public var to: CGPoint
-    public var kind: String
-
-    public var isHold: Bool { kind == GraphEdgeKind.hold }
-}
-
 /// The geometry of the task graph, from the daemon's `slot`, `lane` and `arc`: no layout decision
 /// is made here. A card is about 96 x 44 pt; slots are a card plus 12 pt apart, lanes a card plus
 /// 20 pt apart, at every card size (the gaps never scale), with a heading row for the zone names on top.
@@ -347,56 +338,15 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     }
 }
 
-/// The condensed strip on Home: every card a small rect, scaled to a width and a fixed short height.
-public struct TaskGraphStrip: Equatable, Sendable {
-    public static let height: CGFloat = 48
-    public static let maxNodeWidth: CGFloat = 14
-    public static let maxNodeHeight: CGFloat = 10
-    public static let pad: CGFloat = 3
+/// The miniature task graph on Home: the page's graph at the smallest card size, horizontal, in a
+/// scroll area of a fixed height (two lanes of xs cards plus the zone headings, at text scale 1).
+public enum TaskGraphMini {
+    public static let size: TaskCardSize = .xs
+    public static let height: CGFloat = 180
+    /// Always horizontal, whatever the page's orientation setting is.
+    public static let vertical = false
 
-    public let slotCount: Int
-    public let laneCount: Int
-    public let width: CGFloat
-
-    public init(slotCount: Int, laneCount: Int, width: CGFloat) {
-        self.slotCount = max(slotCount, 0)
-        self.laneCount = max(laneCount, 0)
-        self.width = max(width, 0)
-    }
-
-    public init(_ view: TaskGraphView, width: CGFloat) {
-        let g = TaskGraphGeometry(view)
-        self.init(slotCount: g.slotCount, laneCount: g.laneCount, width: width)
-    }
-
-    public var nodeSize: CGSize {
-        let w = slotCount == 0 ? Self.maxNodeWidth : min(Self.maxNodeWidth, max(2, (width - 2 * Self.pad) / CGFloat(slotCount) - 1))
-        let h = laneCount == 0 ? Self.maxNodeHeight
-            : min(Self.maxNodeHeight, max(2, (Self.height - 2 * Self.pad) / CGFloat(laneCount) - 2))
-        return CGSize(width: w, height: h)
-    }
-
-    public func rect(slot: Int, lane: Int) -> CGRect {
-        let s = nodeSize
-        let spanX = max(width - 2 * Self.pad - s.width, 0)
-        let spanY = max(Self.height - 2 * Self.pad - s.height, 0)
-        let x = slotCount <= 1 ? Self.pad + spanX / 2 : Self.pad + spanX * CGFloat(slot) / CGFloat(slotCount - 1)
-        let y = laneCount <= 1 ? Self.pad + spanY / 2 : Self.pad + spanY * CGFloat(lane) / CGFloat(laneCount - 1)
-        return CGRect(x: x, y: y, width: s.width, height: s.height)
-    }
-
-    public func rect(_ n: Mason_V1_GraphNode) -> CGRect { rect(slot: Int(n.slot), lane: Int(n.lane)) }
-
-    /// Thin edges: a segment between the two rects' centres (an arc is a straight segment here).
-    public func segments(of view: TaskGraphView) -> [GraphStripSegment] {
-        var rects: [UInt64: CGRect] = [:]
-        for n in view.nodes { rects[n.id] = rect(n) }
-        return view.edges.compactMap { e in
-            guard let a = rects[e.from], let b = rects[e.to] else { return nil }
-            return GraphStripSegment(
-                from: CGPoint(x: a.midX, y: a.midY), to: CGPoint(x: b.midX, y: b.midY), kind: e.kind)
-        }
-    }
+    public static func height(scale: Double) -> CGFloat { height * CGFloat(max(scale, 0.5)) }
 }
 
 extension TaskGraphView {
