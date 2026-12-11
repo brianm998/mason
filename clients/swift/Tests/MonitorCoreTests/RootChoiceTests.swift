@@ -31,6 +31,7 @@ final class RootChoiceTests: XCTestCase {
         XCTAssertEqual(PlatformFeatures.defaultTextScale(iPad: true, width: 820), 0.8)
     }
 
+    @MainActor
     func testStoredTextScaleWinsOverTheWidthDefault() {
         let prefs = MemoryPreferences()
         prefs.setDouble(1.3, for: "textScale")
