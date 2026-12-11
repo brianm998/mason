@@ -203,6 +203,12 @@ def check(path):
         if re.search(r"(^|[\s'\"(])\.?/?scripts/", runs, re.M) and not uses_checkout:
             p.append(f"{jn}: runs a scripts/ path but has no actions/checkout step")
 
+    alltext = "\n".join(str(s.get("run", "")) for j in jobs.values() for s in j.get("steps", []))
+    if re.search(r"dpkg -r[^\n]*\n\s*if dpkg -L ", alltext):
+        p.append("dpkg -L used as a 'still installed' check after dpkg -r (state rc keeps exit 0); use dpkg-query Status-Abbrev")
+    if re.search(r"-(not)?contains \$root(?!\.TrimEnd)", alltext):
+        p.append("windows PATH checks must trim the trailing backslash (TrimEnd)")
+
     al = shutil.which("actionlint")
     if al:
         r = subprocess.run([al, str(path)], capture_output=True, text=True)

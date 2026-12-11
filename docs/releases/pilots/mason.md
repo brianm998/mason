@@ -46,5 +46,6 @@ The build leaves a draft. Publish the draft on GitHub; that starts the stable up
 
 ## 5. Pin the key
 
-File a follow-up task to pin `PINNED_PUBKEY` (`crates/daemon/src/release.rs` and
-`scripts/install.sh`) after the first signed build exists. Pinning earlier refuses every install.
+`PINNED_PUBKEY` (`crates/daemon/src/release.rs` and `scripts/install.sh`) is pinned (task #2248,
+owner-approved; see the git log of those files for the commit). It was pinned only after a
+signed build existed, since pinning earlier refuses every install.

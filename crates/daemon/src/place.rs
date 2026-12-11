@@ -143,6 +143,10 @@ pub struct Facts {
     /// Why a node with room was left out of `nodes` (its run times against GitHub's, or limit
     /// hits, #2029): said in the `where` line when the run goes to GitHub instead.
     pub slow_notes: Vec<String>,
+    /// The task's diff touches `.github/workflows/**` and the owner has not approved the edit:
+    /// a GitHub run would overlay the base's workflows, so a check of the edited workflow would
+    /// read the old copy. Such a run goes to a node (whose tree is the task's own) or waits.
+    pub workflow_edit_unapproved: bool,
 }
 
 /// What a `build` or `unit` check weighs when it is placed: the host of the task's last check
@@ -497,6 +501,7 @@ impl Facts {
             warm: None,
             coordinator_only: false,
             slow_notes: vec![],
+            workflow_edit_unapproved: false,
         }
     }
 
@@ -770,6 +775,55 @@ fn off_machine(f: &Facts, project_runs_on: &String, mode: Mode, from: Source) ->
 /// Two questions follow, in this order: may the run leave this machine (`may_leave`), and where
 /// off it (`off_machine`). The reason is always given.
 pub fn decide(f: &Facts) -> Place {
+    let place = decide_base(f);
+    if f.workflow_edit_unapproved && place.is_github() {
+        return without_github(f);
+    }
+    place
+}
+
+/// What a run waits for when its task's workflow edit is not approved and no node can take it.
+pub const WAITS_FOR_WORKFLOW_APPROVAL: &str = "waits for the owner's approval of the workflow edit";
+
+/// The place of a run that GitHub would have taken but must not (an unapproved workflow edit,
+/// where GitHub's overlay shows the base's workflows): a node if one has room, else a wait.
+fn without_github(f: &Facts) -> Place {
+    let mut g = f.clone();
+    g.suite_github = false;
+    g.workflow_edit_unapproved = false;
+    match decide_base(&g) {
+        Place::Node { nid, name, from, why } if wait_for(&nid) != Some("") => Place::Node {
+            nid,
+            name,
+            from,
+            why: format!("{why}; the task edits a workflow the owner has not approved, so GitHub would run the base's"),
+        },
+        _ => Place::Node {
+            nid: wait_nid(""),
+            name: String::new(),
+            from: f.effective().1,
+            why: WAITS_FOR_WORKFLOW_APPROVAL.into(),
+        },
+    }
+}
+
+/// Does `task`'s diff touch `.github/workflows/**` with no approval of the branch's workflows?
+fn workflow_edit_unapproved(d: &Daemon, project: &str, task: u64) -> bool {
+    let Some(p) = d.project_id_by_name(project).and_then(|i| d.project(i)) else {
+        return false;
+    };
+    p.services.remote.is_some()
+        && !crate::submit::workflows_from_branch(d, task)
+        && crate::suites::worktree_paths(&p.worktree(&d.cfg, task), &p.base_ref())
+            .is_some_and(|v| touches_workflows(&v))
+}
+
+/// Does any of `paths` lie under `.github/workflows/`? Pure.
+pub fn touches_workflows(paths: &[String]) -> bool {
+    paths.iter().any(|p| p.starts_with(".github/workflows/"))
+}
+
+fn decide_base(f: &Facts) -> Place {
     let place = if f.coordinator_only {
         decide_off_mac(f)
     } else {
@@ -1513,6 +1567,7 @@ pub fn facts_for(
         warm: None,
         coordinator_only: coordinator_only(d),
         slow_notes: vec![],
+        workflow_edit_unapproved: task.is_some_and(|t| workflow_edit_unapproved(d, project, t)),
     };
     let r = crate::nodes::rooms_with_notes(d, project, Some(suite));
     f.nodes = r.rooms;
@@ -3246,5 +3301,58 @@ mod tests {
         assert_eq!(super::refusal_text(&uses(&[("compile", 2)]), limits), None);
         // A class nobody declared is not this refusal (the queue says it is unknown).
         assert_eq!(super::refusal_text(&uses(&[("gradle", 1)]), limits), None);
+    }
+}
+
+#[cfg(test)]
+mod workflow_edit_tests {
+    use super::*;
+
+    fn room() -> NodeRoom {
+        NodeRoom {
+            nid: "n1".into(),
+            name: "marmot".into(),
+            free: 1,
+            warm: false,
+            die_c: None,
+        }
+    }
+
+    fn facts(approved: bool, nodes: Vec<NodeRoom>) -> Facts {
+        Facts {
+            nodes,
+            workflow_edit_unapproved: !approved,
+            ..Facts::plain(Mode::Remote)
+        }
+    }
+
+    #[test]
+    fn workflow_paths_are_recognised() {
+        assert!(touches_workflows(&[".github/workflows/release.yml".into()]));
+        assert!(!touches_workflows(&["src/a.rs".into()]));
+    }
+
+    #[test]
+    fn unapproved_workflow_edit_goes_to_a_node() {
+        match decide(&facts(false, vec![room()])) {
+            Place::Node { name, .. } => assert_eq!(name, "marmot"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unapproved_workflow_edit_without_a_node_waits_with_the_reason() {
+        let p = decide(&facts(false, vec![]));
+        assert!(p.waits_for_node(), "{p:?}");
+        assert!(
+            p.text().contains(WAITS_FOR_WORKFLOW_APPROVAL),
+            "{}",
+            p.text()
+        );
+    }
+
+    #[test]
+    fn approved_workflow_edit_goes_to_github() {
+        assert!(decide(&facts(true, vec![])).is_github());
     }
 }
