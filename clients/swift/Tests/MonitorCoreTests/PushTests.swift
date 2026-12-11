@@ -35,6 +35,11 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(t2.requests.first?.body, ["token": "0102", "env": "production"])
     }
 
+    func testPushEnvFollowsTheBuildConfiguration() {
+        XCTAssertEqual(PushEnv.forConfiguration(debug: true), .sandbox)
+        XCTAssertEqual(PushEnv.forConfiguration(debug: false), .production)
+    }
+
     func testSameTokenIsNotResentButAChangedOneIs() async {
         let (r, t, _, _) = make()
         await r.didRegister(deviceToken: Data([1]))
