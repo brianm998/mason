@@ -118,4 +118,15 @@ class AddProjectSnapshotTest {
         setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TopBar(m) } }
         onNodeWithTag("add-project").assertDoesNotExist()
     }
+
+    @Test fun theBarShowsTwoLabelledButtonsThatEachOpenTheirWindow() = runComposeUiTest {
+        val m = owner()
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TopBar(m) } }
+        onNodeWithTag("add-project").assertTextContains("Add Existing Project")
+        onNodeWithTag("new-project").assertTextContains("New Project")
+        onNodeWithTag("new-project").performClick()
+        assertEquals(true, m.newProjectWindow)
+        onNodeWithTag("add-project").performClick()
+        assertEquals(true, m.addProject != null)
+    }
 }
