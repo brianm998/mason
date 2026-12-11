@@ -1846,7 +1846,7 @@ fn a_location_that_builds_at_the_base_is_the_changes() {
 }
 
 #[test]
-fn a_stale_known_red_entry_without_a_fix_gets_one_task_over_two_alert_passes() {
+fn a_stale_known_red_entry_without_a_fix_files_nothing_for_want_of_output_and_says_so_once() {
     let s = world(vec![], &[], &def("", "", ""));
     let d = start(&s);
     let base = sh(&s.repo, &["rev-parse", "HEAD"]).trim().to_string();
@@ -1866,13 +1866,23 @@ fn a_stale_known_red_entry_without_a_fix_gets_one_task_over_two_alert_passes() {
         .filter(|t| t.title.contains(" fails on "))
         .map(|t| t.id.0)
         .collect();
-    assert_eq!(fixes.len(), 1, "{fixes:?}");
+    // Task 2358: a filing needs kept failing output, and this pass has none.
+    assert!(fixes.is_empty(), "{fixes:?}");
     let ledger = d.store.ledger().unwrap();
     let fix_of = |test: &str| {
         let e = ledger.iter().find(|e| e.test == test).unwrap();
         e.fix_task
     };
-    assert_eq!(fix_of("build"), Some(fixes[0]));
+    assert_eq!(fix_of("build"), None);
+    let lines = mason_daemon::basecheck::filer_alerts(&d);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.2.contains("no failing output"))
+            .count(),
+        1,
+        "{lines:?}"
+    );
     assert_eq!(fix_of("lost"), None);
     let alerts = d.store.alerts(true).unwrap();
     assert!(
