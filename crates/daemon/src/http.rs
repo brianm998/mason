@@ -3318,8 +3318,9 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     })
                 })
                 .collect();
-            // What each live batch's suites are doing, as the monitor's header says it.
-            let mut suites: std::collections::HashMap<u64, Vec<String>> = d2
+            // What each live batch's suites are doing, as the monitor's header says it, and what
+            // looks wrong with it, as its badge says (a count past the whole suite, #2258).
+            let mut suites: std::collections::HashMap<u64, (Vec<String>, String)> = d2
                 .world()
                 .map(|w| {
                     crate::views::Ctx::new(&d2, &w)
@@ -3328,7 +3329,12 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         .iter()
                         .map(|b| {
                             let lines = b.suites.iter().map(crate::batch_progress::line);
-                            (b.id, lines.collect())
+                            let warning = if b.severity == "ok" {
+                                String::new()
+                            } else {
+                                b.severity_reason.clone()
+                            };
+                            (b.id, (lines.collect(), warning))
                         })
                         .collect()
                 })
@@ -3339,11 +3345,13 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .unwrap_or_default()
                 .iter()
                 .map(|b| {
+                    let (lines, warning) = suites.remove(&b.id).unwrap_or_default();
                     json!({
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,
-                        "suites": suites.remove(&b.id).unwrap_or_default(),
+                        "suites": lines,
+                        "warning": warning,
                         // What a promoting batch is doing about a moving base (#2183).
                         "promote": crate::batch_progress::promote_of(b.id)
                             .filter(|_| b.finished_at.is_none() && b.phase == "promoting")

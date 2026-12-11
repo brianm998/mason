@@ -2,6 +2,7 @@
 package mason.monitor.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +41,11 @@ import mason.v1.GraphNode
  * height from the lines that fit it, for lists). An optional [accessory] sits under the card for a view's own
  * controls. A click opens the task page; links inside open their own targets. With a [node] the hover panel
  * opens below the card.
+ *
+ * Task #2221: a list that keeps its own content (the sidebar) passes [body], drawn in place of the key line and
+ * the fitted lines in the fluid layout; [selected] draws a 2 dp accent ring; [tagPrefix] and [description]
+ * replace the card's test tag ("<prefix>", badge "<prefix>:badge") and its spoken text. With a [body] the
+ * badge sits inside the corner, not over it, so it stays clear of the neighbouring cards.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -52,6 +58,10 @@ internal fun TaskCard(
     open: (Long) -> Unit = {},
     approve: ((Long) -> Unit)? = null,
     accessory: (@Composable () -> Unit)? = null,
+    selected: Boolean = false,
+    tagPrefix: String? = null,
+    description: String? = null,
+    body: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val theme = LocalTheme.current
     val id = content.id
@@ -74,19 +84,25 @@ internal fun TaskCard(
     }
     val density = LocalDensity.current.density
     val boxHeight = if (width == null) size.height else fit.height
+    val shape = RoundedCornerShape(6.dp)
+    val tag = tagPrefix ?: "graph:card:$id"
     Column {
         Box(Modifier.onPointerEvent(PointerEventType.Enter) { overCard = true }.onPointerEvent(PointerEventType.Exit) { overCard = false }) {
             Column(
                 (if (width == null) Modifier.size(size.width.dp, size.height.dp) else Modifier.width(width))
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(shape)
                     .background(theme.graph(GraphTone.of(c.status)))
+                    .let { if (selected) it.border(SidebarCard.RING.dp, theme.accent, shape) else it }
                     .clickable { open(id) }
-                    .testTag("graph:card:$id")
-                    .semantics { contentDescription = "${c.key} ${c.title}. ${c.activity}" + (badge?.let { " ${it.spoken}." } ?: "") },
+                    .testTag(tag)
+                    .semantics { contentDescription = description ?: ("${c.key} ${c.title}. ${c.activity}" + (badge?.let { " ${it.spoken}." } ?: "")) },
             ) {
                 val textModifier = (if (width == null) Modifier.weight(1f) else Modifier).fillMaxWidth().clipToBounds()
                     .padding(start = TaskCardLayout.LEFT_PAD.dp, top = TaskCardLayout.TOP_PAD.dp, end = TaskCardLayout.RIGHT_PAD.dp)
-                Column(textModifier) {
+                if (body != null) {
+                    Column(Modifier.fillMaxWidth().padding(start = TaskCardLayout.LEFT_PAD.dp, top = TaskCardLayout.TOP_PAD.dp,
+                        end = TaskCardLayout.RIGHT_PAD.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp), content = body)
+                } else Column(textModifier) {
                     KeyLine(c)
                     for (line in fit.lines) CardLine(line, c, fit, model, open, approve)
                 }
@@ -98,8 +114,10 @@ internal fun TaskCard(
                 else Spacer(Modifier.height(TaskCardLayout.barBlock(false).dp))
             }
             if (badge != null) {
-                val d = TaskBadgeStyle.DIAMETER.dp
-                TaskBadgeView(badge, d, Modifier.align(Alignment.TopEnd).offset(d / 2, -d / 2), tag = "graph:card:$id:badge")
+                // The sidebar's badge keeps its 14 dp.
+                val d = if (body != null) 14.dp else TaskBadgeStyle.DIAMETER.dp
+                val at = if (body != null) Modifier.align(Alignment.TopEnd).padding(3.dp) else Modifier.align(Alignment.TopEnd).offset(d / 2, -d / 2)
+                TaskBadgeView(badge, d, at, tag = "$tag:badge")
             }
             if (shown && node != null) {
                 Popup(offset = IntOffset(0, (boxHeight * density).toInt())) {

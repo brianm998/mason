@@ -272,16 +272,74 @@ object ChatMarkdown {
     }
 }
 
+// ---- following the transcript ----
+
+/**
+ * Whether the transcript follows new content (s2314), the rules of the Swift `ChatFollow`. It
+ * follows while the owner is at the bottom; only a scroll the owner makes up, away from the bottom,
+ * stops it, and a change in the content's size never does. While it does not follow, new content
+ * shows a Jump to latest button. The view reports what it measures; this decides, so the rule needs
+ * no screen to test. Immutable: each step returns the next.
+ */
+data class ChatFollow(
+    val pinned: Boolean = true,
+    /** New content arrived while the owner was scrolled up. */
+    val showsJump: Boolean = false,
+    private val lastOffset: Double? = null,
+    private val lastContent: Double? = null,
+) {
+    /** What [contentChanged] decided: [scroll] go to the bottom now; [showJump] offer the button. */
+    data class Change(val follow: ChatFollow, val scroll: Boolean, val showJump: Boolean)
+
+    /**
+     * The scroll view measured [offset] (from the content's top), the content's height and the
+     * viewport's. A report whose content height changed is the content moving, not the owner, so it
+     * decides nothing; so is one that moved down (a scroll to the bottom). Only moving up out of the
+     * threshold unpins, and coming back within it pins again.
+     */
+    fun scrolled(offset: Double, content: Double, viewport: Double): ChatFollow {
+        val next = copy(lastOffset = offset, lastContent = content)
+        val lo = lastOffset ?: return next
+        val lc = lastContent ?: return next
+        if (lc != content || lo == offset) return next
+        val fromBottom = content - viewport - offset
+        return when {
+            fromBottom <= THRESHOLD -> next.copy(pinned = true, showsJump = false)
+            offset < lo -> next.copy(pinned = false)
+            else -> next
+        }
+    }
+
+    /** Content changed (messages, live text, the working indicator, the queue, a row that grew). */
+    fun contentChanged(): Change =
+        if (pinned) Change(this, scroll = true, showJump = false) else Change(copy(showsJump = true), scroll = false, showJump = true)
+
+    /** The owner sent (or queued) a message: always go to the bottom and follow (the view scrolls). */
+    fun sent(): ChatFollow = copy(pinned = true, showsJump = false)
+
+    /** Jump to latest was pressed: the same as sending. */
+    fun jumped(): ChatFollow = sent()
+
+    companion object {
+        /** How near the bottom (dp) still counts as at the bottom. */
+        const val THRESHOLD: Double = 24.0
+    }
+}
+
 // ---- composer ----
 
-/** The text field's rules: queued messages, the paste-to-fence rule, recall. Immutable: each step returns the next. */
+/** The text field's rules: queued messages, the paste-to-fence rule, Up/Down history. Immutable: each step returns the next. */
 data class ChatComposer(
     val draft: String = "",
     val queued: List<Queued> = emptyList(),
-    val lastSent: String = "",
     /** The draft as it was before the last paste was fenced, while the owner can undo it. */
     val unfenced: String? = null,
     val nextId: Long = 1,
+    /** How many messages the owner has sent or queued since the dialog opened (the transcript goes to the bottom on each). */
+    val submitted: Int = 0,
+    /** Where Up/Down stand in the history, and the entry they put in the draft. */
+    val historyIndex: Int? = null,
+    val recalled: String? = null,
 ) {
     data class Queued(val id: Long, val text: String)
 
@@ -298,7 +356,7 @@ data class ChatComposer(
     fun submit(working: Boolean): Step {
         val t = draft.trim()
         if (t.isEmpty()) return Step(this)
-        val cleared = copy(draft = "", unfenced = null, lastSent = t)
+        val cleared = copy(draft = "", unfenced = null, historyIndex = null, recalled = null, submitted = submitted + 1)
         return if (working) Step(cleared.copy(queued = queued + Queued(nextId, t), nextId = nextId + 1)) else Step(cleared, t)
     }
 
@@ -308,8 +366,53 @@ data class ChatComposer(
     fun removeQueued(id: Long): ChatComposer = copy(queued = queued.filter { it.id != id })
     fun clearQueue(): ChatComposer = copy(queued = emptyList())
 
-    /** Up in an empty composer brings back the last message; null when it does not. */
-    fun recall(): ChatComposer? = if (draft.isEmpty() && lastSent.isNotEmpty()) copy(draft = lastSent) else null
+    /**
+     * What Up walks through, newest first: the session's `owner` messages (from the transcript, so
+     * a reopened dialog has them) and then the messages still queued, with consecutive duplicates
+     * removed.
+     */
+    fun history(messages: List<ChatMessage>): List<String> {
+        val all = messages.filter { it.isOwner }.map { it.text } + queued.map { it.text }
+        val out = ArrayList<String>()
+        for (t in all.asReversed()) {
+            if (t.isBlank()) continue
+            if (out.lastOrNull() != t) out.add(t)
+        }
+        return out
+    }
+
+    /** Whether the draft is an entry Up or Down put there and the owner has not edited. */
+    private val onRecalled: Boolean get() = historyIndex != null && recalled == draft
+
+    private fun at(h: List<String>, i: Int) = copy(historyIndex = i, recalled = h[i], draft = h[i], unfenced = null)
+
+    /**
+     * Up: in an empty draft, or one still holding an unedited recalled entry, the next older entry.
+     * Null when the key is not the history's (the cursor moves); at the oldest entry it stays there.
+     */
+    fun historyUp(messages: List<ChatMessage>): ChatComposer? {
+        val h = history(messages)
+        val i = historyIndex
+        val next = when {
+            onRecalled && i != null -> i + 1
+            draft.isEmpty() -> 0
+            else -> return null
+        }
+        if (next >= h.size) return if (onRecalled) this else null
+        return at(h, next)
+    }
+
+    /**
+     * Down: the next newer entry; past the newest, an empty draft. Only on an unedited recalled
+     * entry; otherwise null, and the cursor moves.
+     */
+    fun historyDown(messages: List<ChatMessage>): ChatComposer? {
+        val i = historyIndex
+        if (!onRecalled || i == null) return null
+        val h = history(messages)
+        if (i == 0 || h.isEmpty()) return copy(historyIndex = null, recalled = null, draft = "")
+        return at(h, minOf(i - 1, h.size - 1))
+    }
 
     /** Place a drafted first message for the owner to edit; never over what they have typed. */
     fun seed(text: String): ChatComposer = if (draft.isEmpty()) copy(draft = text) else this

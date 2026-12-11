@@ -944,9 +944,21 @@ pub fn held(d: &Daemon, task: u64) -> bool {
     let ttl = d.cfg.health.cause_hold_ttl_h;
     pending_causes(d).into_iter().any(|(r, a)| {
         tasks_of(&r).contains(&task)
-            && crate::diagnose::recommended(&a).0 != "retry"
+            && holds_retry(&a)
             && crate::owner_wait::cause_holds(r.at_ms, now, ttl)
     })
+}
+
+/// Whether an open cause card holds the automatic retry: it does unless its recommended option is
+/// a `retry`, or the cause is outside (`environment`) and the option files tickets and retries the
+/// failed step (s2278): such a card is left for the owner as information and the loop retries.
+pub fn holds_retry(a: &Value) -> bool {
+    let (verdict, args) = crate::diagnose::recommended(a);
+    if verdict == "retry" {
+        return false;
+    }
+    let outside = a["cause"].as_str() == Some("environment");
+    !(outside && verdict == "compound" && crate::diagnose::file_and_retry(&args).is_some())
 }
 
 // ---- starting -------------------------------------------------------------------------------
@@ -1110,14 +1122,15 @@ pub fn start_cause(
         .map_err(|e| e.to_string())
 }
 
-/// Whether a failure starts a cause diagnosis: any landing failure, and an outside failure that
-/// came a second time with the same signature (`repeated`). A one-off outside failure outside
-/// landing (a lost host, a fetch timeout) is only retried.
+/// Whether a failure starts a cause diagnosis: a landing failure that is not outside, and an
+/// outside failure that came a second time with the same signature (`repeated`). A one-off
+/// outside failure (a lost host, a fetch timeout, a job that never got a runner) is only retried.
 pub fn trigger_for(state: State, class: FailClass, repeated: bool) -> Option<Trigger> {
-    if state == State::Landing {
+    if class == FailClass::Outside {
+        // A first outside failure (a job that never got a runner) is the retry loop's.
+        repeated.then_some(Trigger::Repeat)
+    } else if state == State::Landing {
         Some(Trigger::Landing)
-    } else if class == FailClass::Outside && repeated {
-        Some(Trigger::Repeat)
     } else {
         None
     }
@@ -1130,7 +1143,7 @@ pub fn parse_stuck_key(key: &str) -> Option<(u64, u64)> {
     Some((pid, batch.parse().ok()?))
 }
 
-/// A step of a task failed: a landing failure of any class starts a cause diagnosis, and so does
+/// A step of a task failed: a landing failure that is not outside starts a cause diagnosis, and so does
 /// a second outside failure with the same signature. Anything else is left to the retry loop and
 /// to #1044.
 pub fn on_step_failed(d: &Arc<Daemon>, task: TaskId, run: StepRunId, state: State) {
@@ -2245,8 +2258,13 @@ mod tests {
             trigger_for(State::Landing, Code, false),
             Some(Trigger::Landing)
         );
+        assert_eq!(trigger_for(State::Landing, Outside, false), None);
         assert_eq!(
-            trigger_for(State::Landing, Outside, false),
+            trigger_for(State::Landing, Outside, true),
+            Some(Trigger::Repeat)
+        );
+        assert_eq!(
+            trigger_for(State::Landing, Code, true),
             Some(Trigger::Landing)
         );
         assert_eq!(
@@ -2256,6 +2274,27 @@ mod tests {
         // A one-off lost host outside landing is only retried.
         assert_eq!(trigger_for(State::Developing, Outside, false), None);
         assert_eq!(trigger_for(State::Developing, Code, true), None);
+    }
+
+    #[test]
+    fn an_outside_card_that_files_a_ticket_and_retries_does_not_hold_the_retry() {
+        let card = |cause: &str, actions: Value| {
+            json!({"kind": "cause", "cause": cause,
+                   "options": [{"label": "x", "recommended": true, "actions": actions}]})
+        };
+        let file_retry = json!([{"action": "file_task", "title": "t"}, {"action": "retry"}]);
+        assert!(!holds_retry(&card("environment", file_retry.clone())));
+        // The same option on the task's own cause still waits for the owner.
+        assert!(holds_retry(&card("code_defect", file_retry)));
+        assert!(!holds_retry(&card(
+            "code_defect",
+            json!([{"action": "retry"}])
+        )));
+        // An outside card that does not retry holds.
+        assert!(holds_retry(&card(
+            "environment",
+            json!([{"action": "file_task", "title": "t"}, {"action": "wait_for", "task": 3}])
+        )));
     }
 
     fn base(job: &str, run: u64, sha: &str, state: &str) -> BaseFact {

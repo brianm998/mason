@@ -313,6 +313,19 @@ pub fn pool_only_waiting(scope: &Path, task: u64) -> bool {
     waiting && !mine.any(|e| e.finished_ms.is_none() && !e.waiting)
 }
 
+/// When the oldest open GitHub run of `task` under `scope` went out: one that holds a pool unit
+/// (not a request still waiting for one, not a node run, not finished). `None` without one.
+/// For overloaded:slots, which names an urgent task holding the pool (s2310).
+pub fn on_github_of(scope: &Path, task: u64) -> Option<u64> {
+    let scope = scope.display().to_string();
+    reg()
+        .iter()
+        .filter(|e| e.scope == scope && e.task == task)
+        .filter(|e| e.finished_ms.is_none() && !e.waiting && !is_node_run(e))
+        .map(|e| e.since_ms)
+        .min()
+}
+
 /// The run of `task` under `scope` that is open on a node or GitHub (not a request still waiting
 /// for a runner), as words.
 pub fn running_of(scope: &Path, task: u64) -> Option<String> {
@@ -608,6 +621,35 @@ mod tests {
         assert!(!pool_waiting(&scope, 8));
         drop(guard);
         assert!(!pool_waiting(&scope, 7));
+    }
+
+    #[test]
+    fn on_github_of_counts_only_open_github_runs() {
+        let (scope, _) = run("ongithub");
+        assert!(on_github_of(&scope, 7).is_some());
+        assert_eq!(on_github_of(&scope, 8), None);
+        // A request still waiting for a pool unit holds none.
+        let s = scope.display().to_string();
+        reg().push(Entry {
+            scope: s.clone(),
+            id: "wait-9-#9-check".into(),
+            task: 9,
+            waiting: true,
+            ..Default::default()
+        });
+        assert_eq!(on_github_of(&scope, 9), None);
+        // A node run is not on GitHub.
+        node_started(
+            &scope,
+            "t10r1-u",
+            "u",
+            "marmot",
+            &PathBuf::from("/nowhere/ongithub/t10r1-u.remote"),
+        );
+        assert_eq!(on_github_of(&scope, 10), None);
+        // A finished run holds nothing.
+        finished(&scope, "t7r1-u", Some("green"));
+        assert_eq!(on_github_of(&scope, 7), None);
     }
 
     #[test]

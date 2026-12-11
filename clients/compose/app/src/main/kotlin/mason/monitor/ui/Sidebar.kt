@@ -16,7 +16,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -66,7 +70,7 @@ fun SidebarPane(model: MonitorModel, width: Dp) {
             items(entries, key = { it.key }) { e ->
                 when (e) {
                     is SidebarEntry.Header -> SectionHeader(model, e.section)
-                    is SidebarEntry.Row -> RowView(model, e.row)
+                    is SidebarEntry.Row -> RowView(model, e.row, width)
                     SidebarEntry.Rule -> HorizontalDivider(Modifier.padding(vertical = theme.spacing), color = theme.border)
                     SidebarEntry.ReleasesHint -> ReleasesHintView()
                     is SidebarEntry.ReleasesRow -> ReleasesRowView(model, e.project, e.train, e.count)
@@ -188,74 +192,131 @@ private fun SectionHeader(model: MonitorModel, s: SidebarSection) {
 }
 
 /**
- * A sidebar row: key and title, project, activity, time in state, progress cells, the model
- * when one is running, and a link for each blocker.
+ * Task #2221 (mirror of the Swift sidebar cards, #2218): a sidebar row is the shared [TaskCard] in the fluid
+ * layout at the panel's width, filled with the status colour. Its content is the row's: key and title,
+ * run-on, proposal, project and activity (task numbers in it are links), the meta line (time in state, usual
+ * time, model, account, state icon; [MetaFit] says what gives way), and the running step's line. The progress
+ * cells are the card's bar; the health badge sits in the corner. The issue link, Approve and the blockers sit
+ * under the card in its accessory slot. A fixed 6 dp gap between cards, a 2 dp accent ring when selected.
  */
 @Composable
-private fun RowView(model: MonitorModel, row: TaskRow) {
+private fun RowView(model: MonitorModel, row: TaskRow, panelWidth: Dp) {
     val theme = LocalTheme.current
     val selected = model.page == Page.Task(row.id)
-    Column(
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-        modifier = Modifier.fillMaxWidth()
-            .background(if (selected) theme.accent.copy(alpha = 0.18f) else androidx.compose.ui.graphics.Color.Transparent)
-            .padding(horizontal = theme.spacing, vertical = theme.spacingSmall + 1.dp)
-            .testTag("row:${row.state}:${row.id}")
-            .semantics { contentDescription = "${row.key} ${row.title}, ${row.project}, ${row.state}" + (TaskBadgeStyle.of(row.badge)?.let { ", ${it.spoken}" } ?: "") },
+    val p = SidebarCard.pieces(row, model.accountCount, model.canAct)
+    val ink = theme.background
+    val description = "${row.key} ${row.title}, ${row.project}, ${row.state}" + (TaskBadgeStyle.of(row.badge)?.let { ", ${it.spoken}" } ?: "")
+    val cardWidth = (panelWidth - theme.spacing * 2).coerceAtLeast(0.dp)
+    Box(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = theme.spacing, vertical = (SidebarCard.GAP / 2).dp)
+            .testTag("row:${row.state}:${row.id}"),
     ) {
-        Column(Modifier.pointingHand().clickable { model.go(Page.Task(row.id)) }, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-                Text(row.key, style = theme.linked(theme.body(FontWeight.SemiBold)), maxLines = 1, softWrap = false)
-                Text(row.title, style = theme.linked(theme.body()), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                TaskBadgeStyle.of(row.badge)?.let { TaskBadgeView(it, 14.dp, tag = "row:${row.id}:badge") }
+        TaskCard(
+            TaskCardContent.of(row, model.canAct), width = cardWidth, model = model,
+            open = { model.go(Page.Task(it)) }, selected = selected, tagPrefix = "row:${row.id}", description = description,
+            accessory = { RowAccessory(model, row, p) },
+        ) {
+            Row(Modifier.pointingHand(), horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                Text(p.key, style = theme.body(FontWeight.SemiBold, ink).copy(textDecoration = TextDecoration.Underline), maxLines = 1, softWrap = false)
+                Text(p.title, style = theme.body(color = ink).copy(textDecoration = TextDecoration.Underline), maxLines = 2,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             }
-            runOnMarker(row)?.let { Text(it, style = theme.small(), modifier = Modifier.testTag("row:${row.id}:run-on")) }
-            if (row.proposal.isNotEmpty()) Text(row.proposal, style = theme.small(), modifier = Modifier.testTag("row:${row.id}:proposal"))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                Text(Format.duration(row.inState(rememberDaemonNow(model))), style = theme.small(color = if (row.slow) theme.slow else theme.muted), maxLines = 1, softWrap = false)
-                if (row.typical.isNotEmpty()) Text(row.typical, style = theme.small(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                ProgressCells(model, row.progress, row.slow)
-                // On a tight row the model text gives way first (it takes what is left); time and cells never do.
-                if (row.display.isNotEmpty() || row.model.isNotEmpty()) {
-                    Text(row.display.ifEmpty { row.model }, style = theme.small(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                }
-                // The account serving it, only when there is more than one to tell apart (task 2181).
-                ProviderServing.rowLabel(row, model.accountCount)?.let {
-                    Text(it, style = theme.small(), maxLines = 1, softWrap = false, modifier = Modifier.testTag("row:${row.id}:account"))
-                }
-                Spacer(Modifier.weight(1f))
-                StateIcon(row.state)
-            }
-            row.progress.running?.let { ProgressLine(model, it) }
+            // A task this line names (#613) opens that task; the rest of the line opens this row's.
+            LinkedText(
+                model, p.waitLine, theme.small(color = ink.copy(alpha = 0.9f)),
+                Modifier.fillMaxWidth().pointingHand().clickable { model.go(Page.Task(row.id)) }.testTag("row:${row.id}:wait"),
+            )
+            p.runOn?.let { Text(it, style = theme.small(color = ink.copy(alpha = 0.9f)), modifier = Modifier.testTag("row:${row.id}:run-on")) }
+            p.proposal?.let { Text(it, style = theme.small(color = ink.copy(alpha = 0.9f)), modifier = Modifier.testTag("row:${row.id}:proposal")) }
+            MetaLine(model, row, p)
+            row.progress.running?.let { ProgressLine(model, it, tint = ink) }
         }
-        // Outside the row's click target: a task this line names (#613) opens that task; the rest of the line opens this row's.
-        LinkedText(
-            model, "${row.project}, ${QueueWait.line(row)}", theme.small(),
-            Modifier.fillMaxWidth().pointingHand().clickable { model.go(Page.Task(row.id)) }.testTag("row:${row.id}:wait"),
-        )
-        if (row.issue != 0L) {
+    }
+}
+
+/** Under the card: the issue link with Approve beside it, then the blockers, each a link. */
+@Composable
+private fun RowAccessory(model: MonitorModel, row: TaskRow, p: SidebarCard.Pieces) {
+    val theme = LocalTheme.current
+    if (p.issue == 0L && p.blockers.isEmpty()) return
+    Column(Modifier.padding(start = TaskCardLayout.LEFT_PAD.dp, top = 3.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (p.issue != 0L) {
             val uri = androidx.compose.ui.platform.LocalUriHandler.current
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                if (row.issue_url.isNotEmpty()) {
-                    Link(
-                        "issue #${row.issue}", theme.small(),
-                        Modifier.testTag("issue:${row.id}"),
-                    ) { runCatching { uri.openUri(row.issue_url) } }
+                if (p.issueUrl.isNotEmpty()) {
+                    Link("issue #${p.issue}", theme.small(), Modifier.testTag("issue:${row.id}")) { runCatching { uri.openUri(p.issueUrl) } }
                 } else {
-                    Text("issue #${row.issue}", style = theme.small())
+                    Text("issue #${p.issue}", style = theme.small(color = theme.muted))
                 }
-                if (row.state == "proposed" && model.canAct && "approve" in row.allowed_actions) {
+                if (p.canApprove) {
                     PendingPill(model, row.id, "approve", "Approve", prominent = true, modifier = Modifier.testTag("row:${row.id}:approve")) { model.approve(row.id, MonitorModel.DEFAULT_APPROVAL_PRIORITY) }
                 }
             }
         }
-        if (row.blockers.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+        if (p.blockers.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("row:${row.id}:blocked-by")) {
                 Text("blocked by", style = theme.small())
-                row.blockers.forEach { b ->
-                    Link("#$b", theme.small()) { model.go(Page.Task(b)) }
-                }
+                p.blockers.forEach { b -> Link("#$b", theme.small()) { model.go(Page.Task(b)) } }
             }
+        }
+    }
+}
+
+private enum class MetaPiece { DURATION, TYPICAL, MODEL, ACCOUNT, ICON }
+
+/**
+ * The card's meta line: time in state, usual time, model, account and the state icon on one line. When they
+ * do not fit, the model gives way first, then the usual time ([MetaFit.choose]); at the narrowest the
+ * account moves to a second line. The icon sits at the right end.
+ */
+@Composable
+private fun MetaLine(model: MonitorModel, row: TaskRow, p: SidebarCard.Pieces) {
+    val theme = LocalTheme.current
+    val ink = theme.background
+    val dim = theme.small(color = ink.copy(alpha = 0.9f))
+    val spacing = theme.spacing
+    Layout(
+        modifier = Modifier.fillMaxWidth().testTag("row:${row.id}:meta"),
+        content = {
+            Text(Format.duration(row.inState(rememberDaemonNow(model))),
+                style = theme.small(if (row.slow) FontWeight.Bold else FontWeight.Normal, ink.copy(alpha = 0.9f)), maxLines = 1, softWrap = false,
+                modifier = Modifier.layoutId(MetaPiece.DURATION))
+            p.typical?.let { Text(it, style = dim, maxLines = 1, softWrap = false, modifier = Modifier.layoutId(MetaPiece.TYPICAL).testTag("row:${row.id}:typical")) }
+            p.model?.let { Text(it, style = dim, maxLines = 1, softWrap = false, modifier = Modifier.layoutId(MetaPiece.MODEL).testTag("row:${row.id}:model")) }
+            p.account?.let { Text(it, style = dim, maxLines = 1, softWrap = false, modifier = Modifier.layoutId(MetaPiece.ACCOUNT).testTag("row:${row.id}:account")) }
+            Box(Modifier.layoutId(MetaPiece.ICON)) { StateIcon(row.state) }
+        },
+    ) { measurables, constraints ->
+        val gap = spacing.roundToPx()
+        val byPiece = measurables.associateBy { it.layoutId as MetaPiece }
+        val ideal = byPiece.mapValues { (_, m) -> m.maxIntrinsicWidth(Constraints.Infinity) }
+        val available = if (constraints.hasBoundedWidth) constraints.maxWidth else ideal.values.sum() + gap * (ideal.size - 1)
+        fun w(k: MetaPiece) = ideal[k]?.toDouble()
+        val fit = MetaFit.choose(available.toDouble(), gap.toDouble(), w(MetaPiece.DURATION) ?: 0.0, w(MetaPiece.TYPICAL),
+            w(MetaPiece.MODEL), w(MetaPiece.ACCOUNT), w(MetaPiece.ICON) ?: 0.0)
+        fun shown(k: MetaPiece) = when (k) {
+            MetaPiece.MODEL -> fit.showsModel
+            MetaPiece.TYPICAL -> fit.showsTypical
+            else -> true
+        }
+        val placeables = byPiece.filterKeys { shown(it) }.mapValues { (_, m) -> m.measure(Constraints(maxWidth = available)) }
+        val wrapAccount = fit == MetaFit.WRAPPED && MetaPiece.ACCOUNT in placeables
+        val topKeys = MetaPiece.entries.filter { it in placeables && it != MetaPiece.ICON && !(wrapAccount && it == MetaPiece.ACCOUNT) }
+        val icon = placeables[MetaPiece.ICON]
+        val topH = (topKeys.mapNotNull { placeables[it]?.height } + listOfNotNull(icon?.height)).maxOrNull() ?: 0
+        val account = if (wrapAccount) placeables[MetaPiece.ACCOUNT] else null
+        val lineGap = 2.dp.roundToPx()
+        val height = topH + (account?.let { lineGap + it.height } ?: 0)
+        layout(available, height) {
+            var x = 0
+            for (k in topKeys) {
+                val pl = placeables.getValue(k)
+                pl.placeRelative(x, (topH - pl.height) / 2)
+                x += pl.width + gap
+            }
+            icon?.placeRelative(available - icon.width, (topH - icon.height) / 2)
+            account?.placeRelative(0, topH + lineGap)
         }
     }
 }

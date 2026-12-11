@@ -113,7 +113,7 @@ fn an_edit_to_an_existing_doc_still_adds_the_smoke_set() {
     let (d, base) = repo();
     commit(d.path(), &OWN);
     commit(d.path(), &[("docs/guide.md", "edited\n")]);
-    let (s, _) = narrow_for_batch_plus(&def(), &suite(), d.path(), &base, &[], None)
+    let (s, _, _) = narrow_for_batch_plus(&def(), &suite(), d.path(), &base, &[], None)
         .unwrap_or_else(|e| panic!("did not narrow: {e}"));
     assert!(s.command.contains("-p b"), "{}", s.command);
 }
@@ -123,7 +123,7 @@ fn a_batch_touching_crates_is_unchanged() {
     let (d, base) = repo();
     commit(d.path(), &OWN);
     commit(d.path(), &[("crates/a/src/lib.rs", "// changed\n")]);
-    let (s, _) = narrow_for_batch_plus(&def(), &suite(), d.path(), &base, &[], None).unwrap();
+    let (s, _, _) = narrow_for_batch_plus(&def(), &suite(), d.path(), &base, &[], None).unwrap();
     assert!(s.command.contains("-p a"), "{}", s.command);
     assert!(s.command.contains("-p b"), "{}", s.command);
 }
