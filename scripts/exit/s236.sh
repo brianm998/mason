@@ -4,8 +4,10 @@
 # aging since #1273), and the owner can change a task's priority while its request waits. A real
 # masond with two scratch projects:
 #  - alpha: a three-step route (develop, test, land); its test step asks for `exclusive`.
-#  - beta: a two-step route (develop, land); its three tasks each run a stream of
-#    `mason run --needs test-suite` holders (limit 1), ahead of alpha by priority.
+#  - beta: a three-step route (develop, test, land); its three tasks' test steps each hold
+#    `test-suite` (limit 1) for a while, ahead of alpha by priority. (They are test steps, not
+#    an agent's `mason run`: since #1955 a develop step's ad-hoc run ranks as a debt, behind all
+#    task work whatever the task's priority, so a priority change cannot move it.)
 #  1. alpha's exclusive request waits behind beta's stream and is still waiting while beta has
 #     requests waiting.
 #  2. `mason task priority <beta task> urgent` moves that task's waiting request ahead of the other
@@ -97,6 +99,14 @@ start = "develop"
 [step.develop]
 type = "agent"
 category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+uses = { test-suite = 1 }
+max_rounds = 2
+on_red = "develop"
 next = "land"
 
 [step.land]
@@ -105,26 +115,25 @@ category = "landing"
 TOML
 
 # alpha's agent commits and submits at once; its test step holds the machine for 3 s.
-# beta's agent runs a stream of test-suite holders (2 s each), then submits.
+# beta's agents commit and submit at once; each test step holds test-suite for 20 s.
 python3 - "$root" "$bin" <<'PY'
 import json, sys
 root, bin_ = sys.argv[1:]
 commit = {"sh": "f=$(mktemp ./f-XXXXXX) && echo x > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm change"}
 submit = {"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}
-run = {"sh": f"{bin_}/mason --data-dir {root}/d --config-dir {root}/c run --needs test-suite -- sleep 2"}
 def w(name, turns):
     json.dump({"steps": {"develop": [turns]}}, open(f"{root}/{name}.json", "w"))
 w("alpha", [commit, submit])
-w("beta", [run] * 8 + [commit, submit])
+w("beta", [commit, submit])
 PY
 project alpha "sleep 3"
-project beta "true"
+project beta "sleep 20"
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 6 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 
-echo "== beta's stream holds test-suite; alpha's task arrives after it"
+echo "== beta's test steps hold test-suite in turn; alpha's task arrives after them"
 b1=$(m task add "beta one" --project beta --explored --priority high --body x | task_id)
 b2=$(m task add "beta two" --project beta --explored --priority high --body x | task_id)
 b3=$(m task add "beta three" --project beta --explored --priority high --body x | task_id)
