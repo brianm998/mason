@@ -269,6 +269,36 @@ mod tests {
         );
     }
 
+    /// Owner-action blocks (#2327) are field 10 of an item and the summary is field 32 of the
+    /// task page.
+    #[test]
+    fn owner_action_blocks_and_summary_round_trip() {
+        let detail = TaskDetailView {
+            owner_action_summary: "why".into(),
+            owner_action: vec![OwnerActionItem {
+                blocks: vec![OwnerActionBlock {
+                    kind: "edit".into(),
+                    file: "~/f".into(),
+                    text: "x".into(),
+                    action: "add".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = prost::Message::encode_to_vec(&detail);
+        assert_eq!(
+            <TaskDetailView as prost::Message>::decode(&bytes[..]).unwrap(),
+            detail
+        );
+        let json = serde_json::to_vec(&detail).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<TaskDetailView>(&json).unwrap(),
+            detail
+        );
+    }
+
     /// The task health badge (#2206) round-trips through both encodings on a row and a graph
     /// node, and a client that never heard of it skips it.
     #[test]

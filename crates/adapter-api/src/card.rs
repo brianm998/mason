@@ -31,6 +31,89 @@ pub const STEP_RUN_MAX: usize = 2000;
 pub const STEP_TEXT_MAX: usize = 300;
 /// The longest `host` or `dir` of a step.
 pub const STEP_WHERE_MAX: usize = 200;
+/// The most blocks one owner-action item may carry (#2327).
+pub const BLOCKS_MAX: usize = 12;
+/// The longest `text`, edit `content` or content `text` of an owner-action block.
+pub const BLOCK_TEXT_MAX: usize = 4000;
+
+/// Problems with the `blocks` of one owner-action item (or of a `revise_item` call), appended to
+/// `p`, each naming `who` and the block's number. Kinds: `text {text}`, `command {run, host,
+/// dir}`, `edit {file, content, action: add|replace}`, `content {label, text}`. A `value` key is
+/// refused: a block never carries a secret's value.
+pub fn check_blocks(v: &serde_json::Value, who: &str, p: &mut Vec<String>) {
+    use serde_json::Value;
+    let Some(l) = v.as_array() else {
+        p.push(format!("{who}: `blocks` is a list of blocks"));
+        return;
+    };
+    if l.len() > BLOCKS_MAX {
+        p.push(format!(
+            "{who}: at most {BLOCKS_MAX} blocks, not {}",
+            l.len()
+        ));
+    }
+    for (n, b) in l.iter().enumerate() {
+        let at = format!("{who}, block {}", n + 1);
+        let Some(o) = b.as_object() else {
+            p.push(format!("{at}: not an object"));
+            continue;
+        };
+        let kind = o.get("kind").and_then(Value::as_str).unwrap_or("");
+        let (allowed, required): (&[&str], &[&str]) = match kind {
+            "text" => (&["kind", "text"], &["text"]),
+            "command" => (&["kind", "run", "host", "dir"], &["run"]),
+            "edit" => (
+                &["kind", "file", "content", "action"],
+                &["file", "content", "action"],
+            ),
+            "content" => (&["kind", "label", "text"], &["text"]),
+            _ => {
+                p.push(format!(
+                    "{at}: `kind` is `text`, `command`, `edit` or `content`, not {kind:?}"
+                ));
+                continue;
+            }
+        };
+        for k in o.keys() {
+            if k == "value" {
+                p.push(format!(
+                    "{at}: `value` is not allowed (a block never carries a secret's value)"
+                ));
+            } else if !allowed.contains(&k.as_str()) {
+                p.push(format!("{at}: `{k}` is not a field of a {kind} block"));
+            }
+        }
+        for k in required {
+            if o.get(*k)
+                .and_then(Value::as_str)
+                .is_none_or(|t| t.trim().is_empty())
+            {
+                p.push(format!("{at}: a {kind} block needs `{k}`"));
+            }
+        }
+        for (k, max) in [
+            ("run", STEP_RUN_MAX),
+            ("host", STEP_WHERE_MAX),
+            ("dir", STEP_WHERE_MAX),
+            ("file", STEP_WHERE_MAX),
+            ("label", STEP_WHERE_MAX),
+            ("text", BLOCK_TEXT_MAX),
+            ("content", BLOCK_TEXT_MAX),
+        ] {
+            match o.get(k) {
+                None => {}
+                Some(Value::String(t)) if t.chars().count() <= max => {}
+                Some(_) => p.push(format!("{at}: `{k}` is a text of at most {max} characters")),
+            }
+        }
+        if let Some(a) = o.get("action").and_then(Value::as_str) {
+            if !["add", "replace"].contains(&a) {
+                p.push(format!("{at}: `action` is `add` or `replace`, not {a:?}"));
+            }
+        }
+    }
+}
+
 /// Hosts that need no registration: the coordinator, and whichever machine is handy.
 pub const STEP_HOSTS: [&str; 2] = ["coordinator", "any"];
 

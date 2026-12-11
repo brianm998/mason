@@ -621,6 +621,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             how,
             encode,
             verify,
+            blocks,
         } => {
             get(w, *task)?;
             let items = w
@@ -637,6 +638,9 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                 }
                 if let Some(v) = verify {
                     i.verify = v.clone();
+                }
+                if let Some(b) = blocks {
+                    i.blocks = b.clone();
                 }
             }
         }

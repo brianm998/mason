@@ -87,6 +87,8 @@ pub enum EventKind {
         how: Option<String>,
         encode: Option<String>,
         verify: Option<String>,
+        /// Replaces the item's blocks whole (#2327); `None` leaves them.
+        blocks: Option<Vec<crate::owner_action::ActionBlock>>,
     },
     Approved {
         task: TaskId,

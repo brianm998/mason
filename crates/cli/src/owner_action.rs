@@ -22,6 +22,38 @@ fn done(i: &Value) -> bool {
     matches!(i["status"].as_str(), Some("present" | "ticked"))
 }
 
+/// One typed block (#2327) under its item, indented; an edit names its file.
+fn block_lines(b: &Value) -> Vec<String> {
+    let s = |k: &str| b[k].as_str().unwrap_or("");
+    let ind = "       ";
+    let body = |t: &str| -> Vec<String> { t.lines().map(|l| format!("{ind}  {l}")).collect() };
+    let mut out = vec![];
+    match s("kind") {
+        "command" => {
+            let mut h = format!("{ind}run");
+            if !s("host").is_empty() {
+                h.push_str(&format!(" on {}", s("host")));
+            }
+            if !s("dir").is_empty() {
+                h.push_str(&format!(" in {}", s("dir")));
+            }
+            out.push(format!("{h}:"));
+            out.extend(body(s("run")));
+        }
+        "edit" => {
+            out.push(format!("{ind}edit {} ({}):", s("file"), s("action")));
+            out.extend(body(s("text")));
+        }
+        "content" => {
+            let l = s("label");
+            out.push(format!("{ind}{}:", if l.is_empty() { "copy" } else { l }));
+            out.extend(body(s("text")));
+        }
+        _ => out.extend(s("text").lines().map(|l| format!("{ind}{l}"))),
+    }
+    out
+}
+
 /// The checklist lines for `t["owner_action"]`: nothing for any other task.
 pub fn lines(t: &Value) -> Vec<String> {
     let items: Vec<&Value> = t["owner_action"].as_array().into_iter().flatten().collect();
@@ -44,6 +76,9 @@ pub fn lines(t: &Value) -> Vec<String> {
             }
         }
         out.push(l);
+        for b in i["blocks"].as_array().into_iter().flatten() {
+            out.extend(block_lines(b));
+        }
     }
     let n_done = items.iter().filter(|i| done(i)).count();
     out.push(format!("  {n_done} of {} done", items.len()));
@@ -84,6 +119,25 @@ mod tests {
             ]
         );
         assert!(lines(&json!({"title": "a code task"})).is_empty());
+    }
+
+    #[test]
+    fn blocks_print_under_their_item_and_an_edit_names_its_file() {
+        let t = json!({"owner_action": [
+            {"name": "CFG", "scope": "manual", "status": "cant_verify", "status_text": "",
+             "tick": "mason task tick 7 CFG", "blocks": [
+                {"kind": "text", "text": "Edit the config, then reload."},
+                {"kind": "edit", "file": "~/.config/mason/daemon.toml", "action": "add",
+                 "text": "[x]\ny = 1"},
+                {"kind": "command", "run": "mason project reload", "host": "this Mac"}]}
+        ]});
+        let l = lines(&t);
+        assert_eq!(l[2], "       Edit the config, then reload.");
+        assert_eq!(l[3], "       edit ~/.config/mason/daemon.toml (add):");
+        assert_eq!(l[4], "         [x]");
+        assert_eq!(l[5], "         y = 1");
+        assert_eq!(l[6], "       run on this Mac:");
+        assert_eq!(l[7], "         mason project reload");
     }
 
     #[test]
