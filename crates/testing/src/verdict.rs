@@ -284,6 +284,38 @@ mod tests {
     }
 
     #[test]
+    fn credited_passes_are_never_executed_tests() {
+        // `NONE` matches no pass_regex: no case at all.
+        assert_eq!(
+            judge(&Results::new(vec![]), 1, Some(0)),
+            Verdict::Vacuous {
+                executed: 0,
+                needed: 1
+            }
+        );
+        // Only credited cases: not green.
+        let credited: Vec<Case> = (1..=3)
+            .map(|i| Case::pass(format!("s{i} (cached)")).credited())
+            .collect();
+        let r = Results::new(credited.clone());
+        assert_eq!((r.executed(), r.passed(), r.credited()), (0, 0, 3));
+        assert!(!judge(&r, 1, Some(0)).is_green());
+        // One executed plus five credited with min_tests = 2.
+        let mut cases = credited;
+        cases.extend((4..=5).map(|i| Case::pass(format!("s{i} (cached)")).credited()));
+        cases.push(Case::pass("s9"));
+        let r = Results::new(cases);
+        assert_eq!(
+            judge(&r, 2, Some(0)),
+            Verdict::Vacuous {
+                executed: 1,
+                needed: 2
+            }
+        );
+        assert!(judge(&r, 1, Some(0)).is_green());
+    }
+
+    #[test]
     fn green_needs_proof() {
         let ran = Results::new(vec![Case::pass("a"), Case::pass("b")]);
         assert_eq!(judge(&ran, 2, Some(0)), Verdict::Green);

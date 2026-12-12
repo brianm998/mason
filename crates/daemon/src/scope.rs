@@ -383,6 +383,26 @@ pub fn narrow_with(
     fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
     narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
+        .map(|(n, notes, deferred, _)| (n, notes, deferred))
+}
+
+/// A pick: what to run, the notes on it, the impact picks deferred to landing, and the libtest
+/// filters it names apart from the smoke set.
+pub type Picked = (Narrow, Vec<String>, Vec<String>, Vec<String>);
+
+/// [`narrow_with`] that also returns the libtest filters the pick names, apart from the smoke set.
+/// Empty when any picked group runs a whole target or package, since the names of what runs are
+/// then not known (#2374).
+pub fn narrow_with_selected(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+    budget: Option<&crate::affected::Budget>,
+    fine: bool,
+) -> Result<Picked, String> {
+    narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
 }
 
 /// [`narrow_noted`] with the text each path is compared with taken from `old_rev`, not from the
@@ -398,7 +418,7 @@ pub fn narrow_against(
     old_rev: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
     narrow_with_old(wt, paths, tests, smoke, named, None, false, Some(old_rev))
-        .map(|(n, notes, _)| (n, notes))
+        .map(|(n, notes, _, _)| (n, notes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,10 +431,10 @@ fn narrow_with_old(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
     old_rev: Option<&str>,
-) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
+) -> Result<Picked, String> {
     if !tests {
         return changed_packages(wt, paths)
-            .map(|p| (Narrow::Packages(p), vec![], vec![]))
+            .map(|p| (Narrow::Packages(p), vec![], vec![], vec![]))
             .ok_or_else(|| "no packages found for your changes".to_string());
     }
     // No path left for this suite (docs and client files only) runs the smoke set alone.
@@ -471,6 +491,7 @@ fn narrow_with_old(
         crate::affected::Pick::Some(g) => g,
         crate::affected::Pick::All { because } => return Err(because),
     };
+    let selected = crate::affected::selected_filters(&groups);
     let mut raw = vec![];
     if smoke {
         if let Ok(text) = std::fs::read_to_string(wt.join(SMOKE_FILE)) {
@@ -489,7 +510,7 @@ fn narrow_with_old(
     if runs.is_empty() {
         return Err("no test target reads what changed".to_string());
     }
-    Ok((Narrow::Targets(runs), notes, deferred))
+    Ok((Narrow::Targets(runs), notes, deferred, selected))
 }
 
 /// What `run_check unit` runs (a suite whose `check` is `unit`): the library unit tests of the

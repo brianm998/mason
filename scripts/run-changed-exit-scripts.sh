@@ -7,7 +7,8 @@
 #
 # Prints one line per script, `PASS sNNN` or `FAIL sNNN`, which the suite's regex parser reads, and
 # keeps each failing script's output after its FAIL line. Exits non-zero if any failed. A change
-# that selects no script prints `PASS none` (a deleted script has nothing to run).
+# that selects no script prints `NONE`, which the suite's pass_regex does not match: the run
+# executed nothing, so it proves nothing and the daemon records the suite as not selected (#2374).
 #
 # Time budget: MASON_RUN_BUDGET_S (set by the daemon to the run's limit, counted from when the
 # command starts) is the time this run has. Before each script the runner checks what is left
@@ -230,7 +231,7 @@ for s in $selected; do
   fi
 done
 if [ "$n" -eq 0 ]; then
-  echo "PASS none"
+  echo "NONE"
 fi
 if [ "$answered" -gt 0 ]; then
   echo "exit-scripts: $answered script(s) answered from the cargo-workspace run"

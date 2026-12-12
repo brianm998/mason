@@ -3424,7 +3424,15 @@ impl TestChecks {
                 // The one function that decides where runs go (#698) is asked for this suite.
                 // A run beside the cargo suite starts with its answer still to come: the cargo-only
                 // scripts are deferred to that run (#1582).
-                let tests_ran = cargo_ran || (beside && is_exit);
+                // A cargo run beside answers for the scripts' own cargo lines only when it is the
+                // whole suite: one that narrows (it has a dev command and the scope is not full)
+                // does not (#2374).
+                let cargo_beside_whole = orig_scope.full
+                    || sels
+                        .iter()
+                        .find(|s| s.suite.name == crate::suites::CARGO_SUITE)
+                        .is_none_or(|s| s.suite.dev_command.is_none());
+                let tests_ran = cargo_ran || (beside && is_exit && cargo_beside_whole);
                 let defers = beside && is_exit;
                 let passed_here = cargo_passed.join(" ");
                 // With a check's own short list, the cargo suite's cargo-only extras are for those
@@ -3449,10 +3457,10 @@ impl TestChecks {
                                     passed_here.clone(),
                                 ));
                             }
-                            if defers {
-                                s.env
-                                    .push((crate::suites::CARGO_ONLY_DEFER_ENV.into(), "1".into()));
-                            }
+                        }
+                        if defers {
+                            s.env
+                                .push((crate::suites::CARGO_ONLY_DEFER_ENV.into(), "1".into()));
                         }
                     }
                     if feeds_scripts {
@@ -4047,7 +4055,10 @@ impl TestChecks {
                     ));
                     continue;
                 }
-                cargo_ran |= covers_scripts && res.is_ok();
+                // Only a whole run answers for the scripts' own cargo lines (#2374).
+                let ran_narrowed =
+                    suite.narrowed || narrowed.iter().any(|n| n.starts_with(&format!("{name}:")));
+                cargo_ran |= covers_scripts && res.is_ok() && !ran_narrowed;
                 if let (true, Ok(o)) = (covers_scripts, &res) {
                     let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
                         .unwrap_or_else(|| o.full.clone());

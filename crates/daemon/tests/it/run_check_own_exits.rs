@@ -145,9 +145,10 @@ fn a_check_of_a_change_with_no_exit_script_runs_none_and_says_the_test_step_does
     let fx = start("echo hello > hello.txt", json!({"name": "tests"}));
     let logs = fx.logs_with("exit-scripts: not run here, your change adds or edits no exit script");
     assert!(logs.contains("the test step runs none either"), "{logs}");
-    // The only run is the test step's, told it has no script to run.
-    let runs = fx.runs_when(1);
-    assert_eq!(runs, ["only=scripts/exit/(none)"], "{runs:?}");
+    // The test step has no script to run either: its suite is not selected and the runner is not
+    // started (#2374 replaces the assertion that it was told `(none)`).
+    wait_state(&fx.d, fx.t, State::Landed, 240);
+    assert!(fx.runs().is_empty(), "{:?}", fx.runs());
 }
 
 #[test]
@@ -157,8 +158,10 @@ fn a_check_that_asks_for_everything_keeps_the_suites_own_selection() {
         json!({"name": "tests", "full": true, "why": "test"}),
     );
     fx.logs_with("exit-scripts: passed");
-    // The check keeps the suite's own selection; the test step's run follows its own list.
-    let runs = fx.runs_when(2);
+    // The check keeps the suite's own selection; the test step has no script of its own, so it
+    // starts no runner (#2374 replaces the assertion that it was told `(none)`).
+    let runs = fx.runs_when(1);
     assert_eq!(runs[0], "only=unset", "{runs:?}");
-    assert_eq!(runs[1], "only=scripts/exit/(none)", "{runs:?}");
+    wait_state(&fx.d, fx.t, State::Landed, 240);
+    assert_eq!(fx.runs().len(), 1, "{:?}", fx.runs());
 }

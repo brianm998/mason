@@ -357,7 +357,11 @@ fn validate_testing(def: &Definition, p: &mut Vec<Problem>) {
                 "the regex parser needs pass_regex or fail_regex",
             ));
         }
-        for (k, v) in [("pass_regex", &s.pass_regex), ("fail_regex", &s.fail_regex)] {
+        for (k, v) in [
+            ("pass_regex", &s.pass_regex),
+            ("fail_regex", &s.fail_regex),
+            ("credit_regex", &s.credit_regex),
+        ] {
             if let Some(Err(e)) = v.as_deref().map(mason_testing::parse::check_regex) {
                 p.push(Problem::new(format!("{base}.{k}"), e));
             }

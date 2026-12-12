@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s1772 exit test (decision 1762): a task's test step runs only the task's own exit scripts.
 #  1. The real runner, told `MASON_EXIT_ONLY=scripts/exit/(none)` (what the daemon gives a test
-#     step whose change has no exit script), runs nothing, prints `PASS none` and exits 0, and
+#     step whose change has no exit script), runs nothing, prints `NONE` (not a PASS line) and exits 0, and
 #     scripts/cargo-only.sh, given the same name, selects no script either.
 #  2. Told two scripts, it runs those two and not the third.
 #  3. The daemon's own tests: the command prefix (one list, an empty list is the name no file has),
 #     and the test step end to end over a fixture runner: it is told its own script and no other,
-#     a change with none is told `(none)` and is green, a script that was red in an earlier step is
+#     a change with none is told `(none)` and its suite is not selected (#2374), a script that was red in an earlier step is
 #     run again after the change stops editing it, and the run records no green of the suite.
 # Outcomes only, no timing assertions.
 set -euo pipefail
@@ -24,9 +24,10 @@ for n in 1 2 3; do printf '#!/bin/sh\necho ran s%s >> "$RAN_LOG"\n' "$n" > "scri
 export RAN_LOG=$tmp/ran.log
 unset MASON_EXIT_SHARD MASON_RUN_BUDGET_S MASON_EXIT_CACHE
 
-echo "== a test step with no script of its own: PASS none, nothing run"
+echo "== a test step with no script of its own: NONE, nothing run"
 out=$(MASON_EXIT_ONLY='scripts/exit/(none)' bash scripts/run-changed-exit-scripts.sh) || fail "the runner is red with no script: $out"
-[ "$(printf '%s\n' "$out" | grep -c '^PASS none$')" = 1 ] || fail "no PASS none: $out"
+[ "$(printf '%s\n' "$out" | grep -c '^NONE$')" = 1 ] || fail "no NONE line: $out"
+printf '%s\n' "$out" | grep -q '^PASS' && fail "a PASS line with no script: $out"
 [ ! -e "$RAN_LOG" ] || fail "a script ran: $(cat "$RAN_LOG")"
 
 echo "== two scripts named: those two run, the third does not"
