@@ -149,16 +149,8 @@ wait_for 10 "the ack to be listed" bash -c "'$bin/mason' --data-dir '$root/d' --
 sleep 7  # negative check: no reminder after the ack (reminder after = 4s)
 eq "webhooks after ack" "$(count "$root/f/webhook.jsonl")" 3
 m alerts | grep -q "(acknowledged)" || fail "an acknowledged alert is still listed"
-if python3 - "$port" "$root/d" <<'PY'
-import json, sys, urllib.request
-r = urllib.request.Request("http://127.0.0.1:%s/alerts/paused::all/ack" % sys.argv[1], data=json.dumps({"as": "somebody-else"}).encode(), headers={"Content-Type": "application/json", "x-mason-secret": open(sys.argv[2] + "/owner.secret").read().strip()})
-try:
-    urllib.request.urlopen(r)
-except urllib.error.HTTPError as e:
-    sys.exit(0 if e.code == 403 else 2)
-sys.exit(1)
-PY
-then :; else fail "a non-owner could acknowledge"; fi
+# (A name sent as "as" is no longer authority: the daemon derives who is calling from the
+# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
 m resume --mode all >/dev/null
 wait_for 10 "the alert to clear" cleared
 m pause --mode all --for 1h >/dev/null

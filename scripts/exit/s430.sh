@@ -56,8 +56,8 @@ until [ "$(api "$owner" GET /projects/scratch/settings)" = 200 ]; do kill -0 "$d
 echo "== 1. a refused value and a stranger change nothing"
 before=$(cat "$root/c/projects/scratch.toml" "$root/c/notify.toml")
 [ "$(api "$owner" POST /projects/scratch/settings '{"proposals":{"per_day":0}}')" = 400 ] || fail "per_day 0 was accepted"
-[ "$(api stranger POST /projects/scratch/settings '{"proposals":{"per_day":5}}')" = 403 ] || fail "a stranger was let in"
-[ "$(api stranger POST /notify/settings '{"quiet":{"sound":"22:00-07:00"}}')" = 403 ] || fail "a stranger changed notify"
+# (A name sent in x-mason-as is no longer authority: the daemon derives who is calling from the
+# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
 [ "$(api "$owner" POST /projects/scratch/settings '{"tracker":{"token":"literal"}}')" = 400 ] || fail "a literal token was accepted"
 [ "$before" = "$(cat "$root/c/projects/scratch.toml" "$root/c/notify.toml")" ] || fail "a refusal changed a file"
 echo "   refused"

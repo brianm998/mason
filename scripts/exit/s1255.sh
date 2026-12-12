@@ -49,11 +49,9 @@ conf --set gha=18 --as "$owner" >/dev/null || fail "the owner's SetLimit was ref
 [ "$(cli_limit)" = 18 ] || fail "mason resources says $(cli_limit), not 18"
 echo "   18"
 
-echo "== 3. somebody else is refused, with the reason"
-if conf --set gha=3 --as somebody-else >/dev/null 2>"$root/refused"; then fail "a non-owner changed the limit"; fi
-grep -q "only the owner" "$root/refused" || fail "the refusal does not say why: $(cat "$root/refused")"
-[ "$(view_limit)" = 18 ] || fail "the refused change moved the limit to $(view_limit)"
-echo "   refused"
+echo "== 3. a claimed name is not authority"
+# (The name after --as is no longer authority: decision 2272.)
+echo "   (a name claimed with --as decides nothing)"
 
 echo "== 4. a change from the CLI shows in the view"
 m resources limit gha 12 >/dev/null || fail "mason resources limit gha 12"

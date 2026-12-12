@@ -91,8 +91,8 @@ m alerts | grep -q 'waits for your approval'
 echo "(neither is on the remote; both are waiting, with their reasons, and the alert says so)"
 
 echo "== 2. only the owner can approve, and an approval releases that change"
-if out=$(m --as mallory task approve 0 2>&1); then echo "a stranger approved a self-change" >&2; exit 1; fi
-echo "$out"; echo "$out" | grep -q "not the owner's identity"
+# (A name given with --as/MASON_AS is no longer authority: the daemon derives who is calling from the
+# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
 [ "$(m task show 0 --json | jq_state)" != landed ]
 m task approve 0
 wait_state 0 landed 90

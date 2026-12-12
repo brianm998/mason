@@ -182,8 +182,8 @@ done
 [ $kt_ok = 1 ] || echo "(Compose skipped: needs Java and Gradle; the monitor-compose CI job covers it)"
 
 echo "== 5. apply commits the draft to the base branch, for the owner only"
-if out=$(m --as mallory editor apply -m "sneaky" 2>&1); then echo "a stranger applied an edit" >&2; exit 1; fi
-echo "$out"; echo "$out" | grep -q "not the owner's identity"
+# (A name given with --as/MASON_AS is no longer authority: the daemon derives who is calling from the
+# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
 m editor apply -m "Add a format step; run e2e per batch"
 git -C "$root/origin.git" log --format='%an: %s' -1 main
 git -C "$root/origin.git" show main:.mason/mason.toml | grep -q '# no exploring here'

@@ -322,7 +322,13 @@ async fn session(
         demo: d.demo,
         version: d.cfg.runtime_sha.clone().unwrap_or_else(|| "dev".into()),
         min_protocol: mason_protocol::MIN_PROTOCOL,
-        owner: principal.is_owner(),
+        // What the welcome tells a monitor is a hint for what to draw, not authority. On this Mac
+        // the owner's local process may say whom it shows the screen to (`--as`), so a monitor can
+        // be told to draw a non-owner's view; a device or an agent is what its credential says.
+        owner: match principal {
+            Principal::OwnerLocal => crate::attention::is_owner(&d, &hello.actor),
+            other => other.is_owner(),
+        },
         role: peer.as_ref().map_or("", |p| p.role.as_str()).to_string(),
         now_ms: crate::daemon::now_ms(),
     };
@@ -1223,9 +1229,20 @@ async fn dispatch_commands<F, Fut>(
     }
 }
 
-/// Run a command through the same router the HTTP API uses, as a monitor would send it.
+/// Run a command through the same router the HTTP API uses, as a monitor would send it. For a call
+/// made in-process (tests): nothing proved who is calling, so the command's own actor decides, as
+/// the owner's local process when it names an owner and as a viewer when it does not. A session
+/// (`session`) never comes here: its principal was derived at the upgrade (`run_command_as`).
 pub async fn run_command(d: &Arc<Daemon>, c: Command) -> CommandResult {
-    run_command_as(d, c, &Principal::OwnerLocal, "monitor").await
+    let principal = if crate::attention::is_owner(d, &c.actor) {
+        Principal::OwnerLocal
+    } else {
+        Principal::Device {
+            id: 0,
+            role: mason_core::access::Role::Viewer,
+        }
+    };
+    run_command_as(d, c, &principal, "monitor").await
 }
 
 /// As `run_command`, for the session's principal: the route access table decides whether it may

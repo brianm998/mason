@@ -67,8 +67,9 @@ wait_turns() {
   until turns_ge "$1"; do [ $SECONDS -lt $end ] || fail "turn $1 did not finish"; sleep 0.3; done
 }
 
-echo "== a stranger is refused; the owner opens a session"
-[ "$(api stranger POST /newproject '{}')" = 403 ] || fail "a stranger opened a session"
+echo "== the owner opens a session"
+# (A name sent in x-mason-as is no longer authority: the daemon derives who is calling from the
+# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
 [ "$(api "$owner" POST /newproject '{}')" = 200 ] || fail "open: $(cat "$root/out")"
 id=$(js "d['session']['id']")
 [ "$(js "d['session']['kind']")" = newproject ] || fail "wrong kind: $(cat "$root/out")"

@@ -189,8 +189,8 @@ alerts_have '#403'
 m task list --pending-issues | grep -q '#403' || fail "--pending-issues does not list 403"
 m alerts | grep 'relink' | sed 's/^/   /' | head -2
 new=$(m task add "Replacement for 403" --project self --proposed | sed -E 's/^Filed task #([0-9]+).*/\1/')
-if out=$(MASON_AS=stranger m task relink "$new" --issue 403 2>&1); then fail "a non-owner relinked: $out"; fi
-echo "   a non-owner is refused"
+# (A name given with --as/MASON_AS is no longer authority: the daemon derives who is calling from the
+# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
 if out=$(m task relink "$t403" --issue 403 2>&1); then fail "relinked to a cancelled task"; fi
 m task relink "$new" --issue 403 >/dev/null || fail "the owner's relink failed"
 refresh 0

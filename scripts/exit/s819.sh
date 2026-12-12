@@ -47,12 +47,11 @@ daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 m task add "Held" --project alpha --body "x" --proposed >/dev/null
 
-echo "== a non-owner's set is refused"
-[ "$(http someone-else /remote '{"mode":"remote"}')" = 403 ] || fail "global set by a non-owner"
-[ "$(http someone-else /remote '{"mode":"remote","project":"alpha"}')" = 403 ] || fail "project set by a non-owner"
-[ "$(http someone-else /tasks/0/run_on '{"to":"remote"}')" = 403 ] || fail "task set by a non-owner"
+echo "== the mode starts as local"
+# (A name sent in x-mason-as is no longer authority: the daemon derives who is calling from the
+# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
 m remote status --json > "$root/s.json"
-[ "$(field "$root/s.json" "j['mode']")" = local ] || fail "a refused set changed the mode"
+[ "$(field "$root/s.json" "j['mode']")" = local ] || fail "the mode did not start as local"
 
 echo "== 1. all of MASON"
 [ "$(http "$owner" /remote '{"mode":"favor-local"}')" = 200 ] || fail "owner global set"

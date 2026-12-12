@@ -74,7 +74,8 @@ end=$((SECONDS + 90))
 until api "$owner" GET "/sessions/$id" >/dev/null && [ "$(js "d['session']['turns']")" -ge 1 ] && [ "$(js "d['session']['state']")" = open ]; do
   [ $SECONDS -lt $end ] || fail "the first turn did not finish"; sleep 0.3
 done
-[ "$(api stranger POST "/newproject/$id/assess" '{}')" = 403 ] || fail "a stranger asked for the assessment"
+# (A name sent in x-mason-as is no longer authority: the daemon derives who is calling from the
+# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
 [ "$(api "$owner" POST "/newproject/$id/assess" '{}')" = 200 ] || fail "assess: $(cat "$root/out")"
 
 echo "== the stored inventory names both machines and git was found on each"
