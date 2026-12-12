@@ -27,6 +27,7 @@ github: placement is set per project in the registration file; MASON's own suite
 needs: used by other projects' suites that hold a resource beyond the default
 # TEMPORARY: each of these is set by an owner edit of a protected file that has not been made.
 # Delete the line when the .mason edit lands, so the test then guards the key (#2155).
+credit_regex: PENDING owner edit of .mason/mason.toml (both exit suites; the validator of the running daemon does not know the key until this lands, #2374)
 fast_command: PENDING owner edit of .mason/mason.toml (skipped-batch fast unit tier, #500)
 ci_jobs: PENDING owner edit of .mason/mason.toml (CI job to suite mapping, s781)
 keep_on_skip: PENDING owner edit of .mason/mason.toml (#2062)
