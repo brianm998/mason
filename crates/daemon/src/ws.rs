@@ -1230,19 +1230,11 @@ async fn dispatch_commands<F, Fut>(
 }
 
 /// Run a command through the same router the HTTP API uses, as a monitor would send it. For a call
-/// made in-process (tests): nothing proved who is calling, so the command's own actor decides, as
-/// the owner's local process when it names an owner and as a viewer when it does not. A session
-/// (`session`) never comes here: its principal was derived at the upgrade (`run_command_as`).
+/// made in-process (tests): no credential was presented, so nothing is derived and the command's
+/// own actor is the identity, as before. A session never comes here: its principal was derived at
+/// the upgrade and every command carries it (`run_command_as`).
 pub async fn run_command(d: &Arc<Daemon>, c: Command) -> CommandResult {
-    let principal = if crate::attention::is_owner(d, &c.actor) {
-        Principal::OwnerLocal
-    } else {
-        Principal::Device {
-            id: 0,
-            role: mason_core::access::Role::Viewer,
-        }
-    };
-    run_command_as(d, c, &principal, "monitor").await
+    dispatch(d, c, None, "monitor").await
 }
 
 /// As `run_command`, for the session's principal: the route access table decides whether it may
@@ -1255,16 +1247,27 @@ pub async fn run_command_as(
     principal: &Principal,
     client: &str,
 ) -> CommandResult {
+    dispatch(d, c, Some(principal), client).await
+}
+
+async fn dispatch(
+    d: &Arc<Daemon>,
+    c: Command,
+    principal: Option<&Principal>,
+    client: &str,
+) -> CommandResult {
     let id = c.id.clone();
     let call = match call_for(&c) {
         Ok(x) => x,
         Err(e) => return result(&id, false, 400, e, String::new()),
     };
-    if !mason_core::access::is_self_push(call.method, &call.path) {
-        if let mason_core::access::Access::Refuse(code, why) =
-            mason_core::access::authorize(principal.kind(), call.method, &call.path)
-        {
-            return result(&id, false, u32::from(code), why, String::new());
+    if let Some(principal) = principal {
+        if !mason_core::access::is_self_push(call.method, &call.path) {
+            if let mason_core::access::Access::Refuse(code, why) =
+                mason_core::access::authorize(principal.kind(), call.method, &call.path)
+            {
+                return result(&id, false, u32::from(code), why, String::new());
+            }
         }
     }
     // A command outside the task's allowed actions is refused: the list in
@@ -1315,12 +1318,14 @@ pub async fn run_command_as(
     let Ok(mut req) = req.body(axum::body::Body::from(body)) else {
         return result(&id, false, 400, "that is not a valid path", String::new());
     };
-    crate::principal::rewrite_identity(req.headers_mut(), d, principal);
+    if let Some(principal) = principal {
+        crate::principal::rewrite_identity(req.headers_mut(), d, principal);
+        req.extensions_mut().insert(*principal);
+    }
     // The client's name is for the intervention record only: nothing decides on it.
     if let Ok(v) = axum::http::HeaderValue::from_str(client) {
         req.headers_mut().insert("x-mason-client", v);
     }
-    req.extensions_mut().insert(*principal);
     let resp = match crate::http::api_router(d.clone()).oneshot(req).await {
         Ok(r) => r,
         Err(never) => match never {},

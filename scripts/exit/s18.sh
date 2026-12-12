@@ -165,7 +165,7 @@ if command -v java >/dev/null && command -v gradle >/dev/null && [ -z "${MASON_S
 port=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json")
 for step in "" test; do
   rm -rf "$root/exp" "$root/sw" "$root/kt"
-  "$bin/conformance" editor-expected --port "$port" --project web --step "$step" --out "$root/exp"
+  "$bin/conformance" editor-expected --data-dir "$root/d" --port "$port" --project web --step "$step" --out "$root/exp"
   if [ $swift_ok = 1 ]; then
     (cd clients/swift && swift build 2>&1 | tail -1)
     clients/swift/.build/debug/monitor-tool editor --port "$port" --project web --step "$step" --out "$root/sw"

@@ -2340,7 +2340,7 @@ async fn task_override(
     Json(b): Json<Value>,
 ) -> Res {
     local_only_key(&who, b["key"].as_str().unwrap_or_default())?;
-    let by = acting(&headers, b["owner"].as_str());
+    let by = noted_by(&headers, b["owner"].as_str());
     let d2 = d.clone();
     d.pool
         .run(move || {
@@ -2632,6 +2632,16 @@ async fn project_definition(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<Str
 }
 
 // ---- the graphical editor (Part 18) -----------------------------------------------------------
+
+/// The name to record with a change, for display: the one the caller wrote if it wrote one (an
+/// override's `owner`, a skip's `owner`), else the derived identity. Only owner-only routes record
+/// by this, and it decides nothing.
+fn noted_by(h: &axum::http::HeaderMap, said: Option<&str>) -> String {
+    match said.filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => who_of(h),
+    }
+}
 
 /// Who is acting, as the daemon derived it (`principal::rewrite_identity`). The caller's own
 /// words (a body field `as`, `owner`) are never authority: they are used only when the request
@@ -3107,7 +3117,7 @@ async fn overrides_add(
     Json(b): Json<Value>,
 ) -> Res {
     local_only_key(&who, b["key"].as_str().unwrap_or_default())?;
-    let owner_name = acting(&headers, b["owner"].as_str());
+    let owner_name = noted_by(&headers, b["owner"].as_str());
     let pid = project_of(&d, &name)?;
     let d2 = d.clone();
     d.pool
@@ -3364,7 +3374,7 @@ async fn skip_task(
     };
     let (reason, owner) = (
         b["reason"].as_str().unwrap_or_default().to_string(),
-        acting(&headers, b["owner"].as_str()),
+        noted_by(&headers, b["owner"].as_str()),
     );
     let deferred = b["deferred"].as_bool().unwrap_or(false);
     let d2 = d.clone();
@@ -4291,7 +4301,7 @@ async fn quarantine_add(
     let q = mason_testing::gates::Quarantine {
         suite: b["suite"].as_str().unwrap_or_default().to_string(),
         test: b["test"].as_str().unwrap_or_default().to_string(),
-        owner: acting(&headers, b["owner"].as_str()),
+        owner: noted_by(&headers, b["owner"].as_str()),
         expires_at_ms: now + b["days"].as_u64().unwrap_or(0) * 86_400_000,
         reason: b["reason"].as_str().unwrap_or_default().to_string(),
     };
