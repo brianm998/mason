@@ -190,4 +190,88 @@ final class PendingCommandTests: XCTestCase {
         m.apply(result(sent.commands[2].id, ok: false, error: "no"))
         XCTAssertEqual(m.skipNotice, "Skipped testing for 2 of 3; refused: #12")
     }
+
+    // MARK: task #2516
+
+    private func answering() -> (MonitorModel, Sent) {
+        let (m, sent) = fixture()
+        m.sender = { c in MainActor.assumeIsolated { sent.commands.append(c) } }
+        return (m, sent)
+    }
+
+    func testARefusedAnswerReachesTheCard() {
+        let (m, sent) = answering()
+        m.answer(task: 7, "1", cardHash: "h")
+        XCTAssertEqual(m.pending.values.first?.answerText, "1")
+        m.apply(result(sent.commands[0].id, ok: false, error: "weekly cap"))
+        XCTAssertEqual(m.cardRefusal(task: 7), "weekly cap")
+        XCTAssertTrue(m.pending.isEmpty)
+    }
+
+    func testASecondClickWhilePendingSaysWhatItWaitsFor() {
+        let (m, sent) = answering()
+        m.answer(task: 7, "1", cardHash: "h")
+        m.answer(task: 7, "2", cardHash: "h")
+        XCTAssertEqual(sent.commands.count, 1)
+        XCTAssertEqual(m.actionError(task: 7), "Still waiting for Sending answer… on this task")
+    }
+
+    func testALostResultTimesOutOnTheInjectedClockAndResends() {
+        let (m, sent) = answering()
+        m.answer(task: 7, "1", cardHash: "h")
+        let t0 = m.pending.values.first!.sent
+        m.pulse(now: t0.addingTimeInterval(29))
+        XCTAssertFalse(m.pending.isEmpty)
+        m.pulse(now: t0.addingTimeInterval(31))
+        XCTAssertTrue(m.pending.isEmpty)
+        XCTAssertEqual(m.cardRefusal(task: 7), "No answer from masond in 30 s; press again to resend")
+        m.answer(task: 7, "1", cardHash: "h")
+        // pulse also sends the announcer's claim, so count the answers only.
+        XCTAssertEqual(sent.commands.filter { if case .answer? = $0.body { return true } else { return false } }.count, 2)
+        XCTAssertNil(m.actionError(task: 7))
+    }
+
+    func testANotSentEntryIsNotExpired() {
+        let (m, _) = answering()
+        m.answer(task: 7, "1", cardHash: "h")
+        let t0 = m.pending.values.first!.sent
+        m.markPendingNotSent()
+        m.pulse(now: t0.addingTimeInterval(60))
+        XCTAssertEqual(m.pending.count, 1)
+    }
+
+    func testEveryDescribedActionHasAPlaceItsRefusalIsDrawn() {
+        var bodies: [Mason_V1_Command] = []
+        func add(_ f: (inout Mason_V1_Command) -> Void) { var c = Mason_V1_Command(); f(&c); bodies.append(c) }
+        add { $0.cancel = .with { $0.task = 7 } }
+        add { $0.retry = .with { $0.task = 7 } }
+        add { $0.approve = .with { $0.task = 7 } }
+        add { $0.approveHold = .with { $0.task = 7 } }
+        add { $0.reject = .with { $0.task = 7 } }
+        add { $0.exploreAnyway = .with { $0.task = 7 } }
+        add { $0.answer = .with { $0.task = 7 } }
+        add { $0.diagnose = .with { $0.task = 7 } }
+        add { $0.skip = .with { $0.task = 7 } }
+        add { $0.skip = .with { $0.task = 7; $0.allTests = true } }
+        add { $0.landNow = .with { $0.task = 7 } }
+        add { $0.landNowBatch = .with { $0.batch = 3 } }
+        add { $0.force = .with { $0.task = 7 } }
+        add { $0.unblock = .with { $0.task = 7 } }
+        add { $0.block = .with { $0.task = 7 } }
+        add { $0.revive = .with { $0.task = 7 } }
+        add { $0.defer = .with { $0.task = 7 } }
+        add { $0.undefer = .with { $0.task = 7 } }
+        add { $0.setPlacement = .with { $0.scope = "task"; $0.task = 7 } }
+        for c in bodies {
+            guard let (action, task) = PendingCommand.describe(c) else { return XCTFail("not described") }
+            XCTAssertNotNil(PendingCommand.refusalShownAt(action: action), "\(action) has no refusal view")
+            let (m, sent) = answering()
+            m.send(c)
+            guard let id = sent.commands.last?.id else { return XCTFail("\(action) not sent") }
+            m.apply(result(id, ok: false, error: "refused \(action)"))
+            let shown = m.actionError(task: task) ?? m.lastResult
+            XCTAssertEqual(shown, "refused \(action)")
+            if action == "answer" { XCTAssertEqual(m.cardRefusal(task: task), shown) }
+        }
+    }
 }

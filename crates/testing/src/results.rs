@@ -14,6 +14,9 @@ pub struct Case {
     pub status: Status,
     /// How long it took, when the parser could read that (libtest's `--report-time`).
     pub ms: Option<u64>,
+    /// A pass that was answered from elsewhere (an earlier run's cache, another suite's run), so
+    /// nothing executed for it in this run. It is listed but never counts as executed or passed.
+    pub credited: bool,
 }
 
 impl Case {
@@ -22,6 +25,7 @@ impl Case {
             name: name.into(),
             status: Status::Pass,
             ms: None,
+            credited: false,
         }
     }
     pub fn fail(name: impl Into<String>, why: impl Into<String>) -> Case {
@@ -29,13 +33,20 @@ impl Case {
             name: name.into(),
             status: Status::Fail(why.into()),
             ms: None,
+            credited: false,
         }
+    }
+    /// This case marked as credited: a pass nothing ran for.
+    pub fn credited(mut self) -> Case {
+        self.credited = true;
+        self
     }
     pub fn skip(name: impl Into<String>) -> Case {
         Case {
             name: name.into(),
             status: Status::Skip,
             ms: None,
+            credited: false,
         }
     }
 }
@@ -61,19 +72,26 @@ impl Results {
             .collect()
     }
 
-    /// Cases that actually ran. A skipped test proves nothing.
+    /// Cases that actually ran. A skipped test proves nothing, and a credited pass was not run
+    /// here.
     pub fn executed(&self) -> usize {
         self.cases
             .iter()
-            .filter(|c| c.status != Status::Skip)
+            .filter(|c| c.status != Status::Skip && !c.credited)
             .count()
     }
 
+    /// Passes that ran here; credited ones are left out.
     pub fn passed(&self) -> usize {
         self.cases
             .iter()
-            .filter(|c| c.status == Status::Pass)
+            .filter(|c| c.status == Status::Pass && !c.credited)
             .count()
+    }
+
+    /// Passes answered from elsewhere (`credit_regex`): listed, never counted as executed.
+    pub fn credited(&self) -> usize {
+        self.cases.iter().filter(|c| c.credited).count()
     }
 
     pub fn skipped(&self) -> usize {

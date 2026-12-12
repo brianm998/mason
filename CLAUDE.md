@@ -39,7 +39,9 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   `record-exit-weights.sh` measures them; appending there makes batch-mates conflict.
 - An exit-scripts `FAIL sN (not run: out of time; ...)` is not a failure: run the check again to
   continue (or resubmit unchanged and say so); never rework the change for it, and treat only
-  scripts that ran and failed, and are not known red at the base, as yours.
+  scripts that ran and failed, and are not known red at the base, as yours. This is for a check
+  or test step only: a landing batch whose runner ran out of time is held, not sent back, so a
+  landing send-back never turns on a `not run` line and you do not resubmit unchanged for one.
 - `run_check` `build` and `unit` are cargo-only and select nothing for clients/swift or
   clients/compose: before `submit_change` on a client change, run `run_check` name `tests` with
   `changed: true` (it runs swift-clients/compose-clients on their node) and get it green.

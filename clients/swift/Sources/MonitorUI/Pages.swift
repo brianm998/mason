@@ -131,16 +131,7 @@ struct HomePage: View {
 
                 if let attention = model.home?.attention, !attention.isEmpty {
                     section("Needs you", theme: theme) {
-                        ForEach(attention, id: \.task.id) { a in
-                            VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                                Button { model.go(.task(a.task.id)) } label: {
-                                    Text("\(a.task.project) \(a.task.key): \(a.task.title)")
-                                        .font(theme.body(.semibold)).foregroundStyle(theme.muted)
-                                }.buttonStyle(.plain)
-                                if a.hasCard { DecisionCardView(model: model, task: a.task.id, card: a.card) }
-                                if a.hasApproval { ApprovalView(model: model, task: a.task.id, approval: a.approval) }
-                            }
-                        }
+                        NeedsYouQuestions(model: model, items: attention)
                     }
                 }
 
@@ -1671,6 +1662,8 @@ struct SectionPage: View {
                     }
                 case "intake":
                     IntakePage(model: model, compact: compact)
+                case "needs_attention":
+                    NeedsYouList(model: model, compact: compact)
                 default:
                     StageRows(model: model, name: name, compact: compact)
                 }
@@ -1678,6 +1671,49 @@ struct SectionPage: View {
             .padding(theme.spacingLarge)
         }
         .accessibilityIdentifier("section-page:\(name)")
+    }
+}
+
+/// One block per task that needs the owner: its link line, then the question with its options.
+/// Shared by Home's Needs you section and the Needs you page so the two cannot drift.
+struct NeedsYouQuestions: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let items: [Mason_V1_AttentionItem]
+
+    var body: some View {
+        ForEach(items, id: \.task.id) { a in
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                Button { model.go(.task(a.task.id)) } label: {
+                    Text("\(a.task.project) \(a.task.key): \(a.task.title)")
+                        .font(theme.body(.semibold)).foregroundStyle(theme.muted)
+                }.buttonStyle(.plain)
+                if a.hasCard { DecisionCardView(model: model, task: a.task.id, card: a.card) }
+                if a.hasApproval { ApprovalView(model: model, task: a.task.id, approval: a.approval) }
+            }
+            .accessibilityIdentifier("needs-you:\(a.task.id)")
+        }
+    }
+}
+
+/// The Needs you page: the questions as a plain vertical list (one column on a phone), no tiles.
+struct NeedsYouList: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    var compact = false
+
+    var body: some View {
+        let items = model.needsYouItems
+        section(MonitorModel.sectionTitle("needs_attention"), theme: theme, state: "needs_attention") {
+            if let c = model.sectionCountText("needs_attention") {
+                Text(c).font(theme.body()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("section-count:needs_attention")
+            }
+            if items.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
+            VStack(alignment: .leading, spacing: theme.spacingLarge) {
+                NeedsYouQuestions(model: model, items: items)
+            }
+        }
     }
 }
 
