@@ -413,9 +413,11 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
     fun sent() { context = TextFieldValue("") }
     fun sendOther() {
         val r = AnswerRequest.other(other.text, context.text) ?: return
-        model.answer(task, r, card.hash)
-        other = TextFieldValue("")
-        sent()
+        // A refused answer keeps the owner's words; they are cleared only once it was sent.
+        if (model.answer(task, r, card.hash)) {
+            other = TextFieldValue("")
+            sent()
+        }
     }
     /** Return (or a click) on the selected option, sent with the context field's text. */
     fun sendSelected(): Boolean {
@@ -424,8 +426,7 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
             val i = selection.index
             if (i != null && model.openInstructions(task, card, i)) return true
         }
-        model.answer(task, AnswerRequest.multi(a, context.text), card.hash)
-        sent()
+        if (model.answer(task, AnswerRequest.multi(a, context.text), card.hash)) sent()
         return true
     }
     Column(
@@ -475,16 +476,18 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
                         Text(label, style = theme.body())
                     }
                 } else if (model.canAct) {
+                    val optionPending = model.optionPendingLabel(task, i)
                     Pill(
-                        label,
+                        if (optionPending != null) "${i + 1}.  $optionPending" else label,
                         prominent = o.recommended,
+                        working = optionPending != null,
                         modifier = Modifier.fillMaxWidth()
                             .border(BorderStroke(if (selection.index == i) 2.dp else 0.dp, theme.text), shape)
                             .semantics { contentDescription = OwnerStepsRules.accessibility(o) }
                             .testTag("card:$task:option:${i + 1}"),
                     ) {
                         // An option with owner steps opens the Instructions dialog; the answer is sent from there.
-                        if (!model.openInstructions(task, card, i)) { model.answer(task, AnswerRequest.option(i, context.text), card.hash); sent() }
+                        if (!model.openInstructions(task, card, i)) { if (model.answer(task, AnswerRequest.option(i, context.text), card.hash)) sent() }
                     }
                 } else {
                     Text(label, style = theme.body())
@@ -562,7 +565,7 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
                         }
                         .testTag("card:$task:other"),
                 )
-                Pill("Send", modifier = Modifier.testTag("card:$task:send")) { sendOther() }
+                Pill(model.answerPendingLabel(task) ?: "Send", working = model.answerPendingLabel(task) != null, modifier = Modifier.testTag("card:$task:send")) { sendOther() }
             }
         }
         if (card.evidence.isNotEmpty()) {
@@ -576,7 +579,7 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
         if (!model.canAct && model.connected) {
             Text("Only the owner can answer. You are connected as ${model.identity}.", style = theme.small(), modifier = Modifier.testTag("card:$task:not-owner"))
         }
-        model.lastResult?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("card:$task:refused")) }
+        model.cardRefusal(task, card)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("card:$task:refused")) }
         // The Instructions dialog of an option with owner steps (s1685), on the card it belongs to.
         if (model.instructions?.task == task) InstructionsDialog(model)
     }

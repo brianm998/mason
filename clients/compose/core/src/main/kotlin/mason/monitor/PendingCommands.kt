@@ -30,6 +30,8 @@ data class PendingCommand(
     /** The task's state and allowed actions when the command was sent. */
     val baseline: String = "",
     val viewsSeen: Int = 0,
+    /** For an answer: the text sent ("2" for option 2), so the pressed option's row can say so. */
+    val answerText: String = "",
 ) {
     /** What the control says while this is pending. */
     val label: String
@@ -42,6 +44,20 @@ data class PendingCommand(
     companion object {
         /** How many later sidebar or task views are waited for before the action is offered again. */
         const val VIEWS_TO_WAIT = 3
+
+        /** How long a sent command may go without an answer before it is dropped and the control freed. */
+        const val ANSWER_TIMEOUT_MS = 30_000L
+
+        const val TIMEOUT_MESSAGE = "No answer from masond in 30 s; press again to resend"
+
+        /** Where a refusal of this action is drawn: the decision card, the landing page or the task page; null for an action that is not tracked. */
+        fun refusalShownAt(action: String): String? = when (action) {
+            "answer" -> "decision card"
+            "land_now_batch" -> "landing page"
+            "cancel", "retry", "approve", "reject", "explore_anyway", "diagnose", "skip_test", "skip_all_tests",
+            "land_now", "force", "unblock", "block", "revive", "defer", "undefer", "set_placement" -> "task page"
+            else -> null
+        }
 
         /** A batch's place among the task ids a pending command is kept under: batch and task ids are both small numbers, so a batch's is lifted clear of every task's. */
         fun batchKey(batch: Long): Long = (1L shl 62) or batch
@@ -111,6 +127,29 @@ fun MonitorModel.isBusy(task: Long): Boolean = pending.values.any { it.task == t
 /** The daemon's refusal of the last command about this task, shown beside its controls. */
 fun MonitorModel.actionError(task: Long): String? = actionErrors[task]
 
+/** What a decision card shows under its options: the local refusal, the served last refusal, then the last result. */
+fun MonitorModel.cardRefusal(task: Long, card: DecisionCard): String? =
+    actionErrors[task] ?: card.last_refusal.takeIf { it.isNotEmpty() } ?: lastResult
+
+/** The pending label for option [index] (0-based) of this task's card, while its answer is in flight; null otherwise. */
+fun MonitorModel.optionPendingLabel(task: Long, index: Int): String? =
+    pendingCommand(task, "answer")?.takeIf { it.answerText == (index + 1).toString() }?.label
+
+/** The pending label for the Other/Send control while an answer is in flight. */
+fun MonitorModel.answerPendingLabel(task: Long): String? = pendingLabel(task, "answer")
+
+private fun MonitorModel.showRefusal(task: Long, text: String) {
+    if (task and (1L shl 62) != 0L) lastResult = text else actionErrors = actionErrors + (task to text)
+}
+
+/** Drops every sent command that has had no answer for [PendingCommand.ANSWER_TIMEOUT_MS], with a message. Accepted and not-sent ones are left. */
+internal fun MonitorModel.expireUnanswered(nowMs: Long) {
+    val late = pending.values.filter { it.stage == PendingStage.SENDING && nowMs - it.sentMs >= PendingCommand.ANSWER_TIMEOUT_MS }
+    if (late.isEmpty()) return
+    pending = pending - late.map { it.id }.toSet()
+    late.forEach { showRefusal(it.task, PendingCommand.TIMEOUT_MESSAGE) }
+}
+
 /** The sidebar's row for a task, so its page can be drawn before masond sends the task view. */
 fun MonitorModel.sidebarRow(task: Long): TaskRow? =
     sidebar?.sections?.firstNotNullOfOrNull { s -> s.rows.firstOrNull { it.id == task } }
@@ -124,11 +163,14 @@ internal fun MonitorModel.signature(task: Long): String {
 internal fun MonitorModel.beginPending(c: Command): Command? {
     if (c.id.isNotEmpty()) return c
     val (action, task) = PendingCommand.describe(c) ?: return c
-    if (pending.values.any { it.task == task }) return null
+    pending.values.firstOrNull { it.task == task }?.let {
+        showRefusal(task, "Still waiting for ${it.label} on this task")
+        return null
+    }
     nextActionId += 1
     val id = "act:$action:$task:$nextActionId"
     actionErrors = actionErrors - task
-    pending = pending + (id to PendingCommand(id, action, task, System.currentTimeMillis(), baseline = signature(task)))
+    pending = pending + (id to PendingCommand(id, action, task, System.currentTimeMillis(), baseline = signature(task), answerText = c.answer?.answer ?: ""))
     return c.copy(id = id)
 }
 
