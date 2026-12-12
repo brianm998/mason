@@ -10,7 +10,7 @@ grep -q "testCrowdedTopBarFitsTheMainWindowMinimum" clients/swift/Tests/MonitorU
 grep -q "testZeroCountIsMutedAndNonZeroIsNot" clients/swift/Tests/MonitorUITests/TopBarFitTests.swift
 grep -q "zeroCountIsMutedAndNonZeroIsNot" clients/compose/app/src/test/kotlin/mason/monitor/ui/TopBarTest.kt
 grep -q "TopBarProviders" clients/swift/Sources/MonitorUI/TopBar.swift
-grep -q "topBarUsageLines" clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt
+grep -q "TopBarProviders" clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt
 grep -q "Grid(" clients/swift/Sources/MonitorUI/TopBar.swift
 cargo test -p mason-daemon --test it usage::
 echo "s203 ok"
