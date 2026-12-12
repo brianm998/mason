@@ -335,7 +335,7 @@ level = "landing"
 # daemon gives the list as MASON_EXIT_ONLY and runs nothing when it is empty; the coverage map is
 # not read here. The whole set is the nightly `[schedule.full-ci]` run.
 [suite.exit-scripts-landing]
-# A guess (decision 2200): a handful of scripts at up to 900 s each; revisit with `suite_times`.
+# The limit (20m) is a guess (decision 2200): a handful of scripts at up to 900 s each; revisit with `suite_times`.
 # Explicit, so a selection that cannot finish stops at a known limit; the runner's `not run` lines
 # then hold the batch instead of being bisected as a red (#2398).
 timeout = "20m"

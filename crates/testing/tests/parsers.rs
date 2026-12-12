@@ -279,3 +279,23 @@ fn the_clippy_suite_output_is_one_pass_or_one_named_failure() {
     let r = parse(ParserKind::Regex, warned, &s).unwrap();
     assert_eq!((r.executed(), r.passed()), (1, 0));
 }
+
+#[test]
+fn credit_regex_lines_become_credited_cases_and_plain_passes_stay_passes() {
+    let mut s = Suite::new("s", "x", ParserKind::Regex);
+    s.pass_regex = Some(r"^PASS (.+)$".into());
+    s.credit_regex = Some(r"\((?:cached|from cargo-workspace)\)$|^PASS none$".into());
+    let log = "PASS s1\nPASS s2 (cached)\nPASS s3 (from cargo-workspace)\nPASS none\nNONE\n";
+    let r = parse(ParserKind::Regex, log, &s).unwrap();
+    assert_eq!(r.cases.len(), 4, "NONE matches nothing");
+    assert_eq!(r.credited(), 3);
+    assert_eq!((r.executed(), r.passed()), (1, 1));
+    assert!(!r.cases[0].credited);
+    // Without credit_regex the same lines all execute (the old behaviour is opt-out).
+    s.credit_regex = None;
+    let r = parse(ParserKind::Regex, log, &s).unwrap();
+    assert_eq!((r.executed(), r.credited()), (4, 0));
+    // A bad credit_regex is an error, as a bad pass_regex is.
+    s.credit_regex = Some("(".into());
+    assert!(parse(ParserKind::Regex, log, &s).is_err());
+}

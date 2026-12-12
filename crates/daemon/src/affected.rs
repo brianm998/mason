@@ -500,6 +500,25 @@ impl Acc {
     }
 }
 
+/// The libtest filters the picked groups name, for [`mason_testing::Suite::selected_tests`]: empty
+/// when any group runs a whole target or package (what runs is then not named), or none names a
+/// filter. Called before the smoke set is added, so smoke tests never count as selected.
+pub fn selected_filters(groups: &BTreeMap<String, Group>) -> Vec<String> {
+    let whole = groups.values().any(|g| {
+        g.whole || g.lib || g.bins || g.doc || !g.tests.is_empty() || !g.bin_names.is_empty()
+    });
+    if whole {
+        return vec![];
+    }
+    let mut v: Vec<String> = groups
+        .values()
+        .flat_map(|g| g.filters.values().flatten().cloned())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// How the run of one test binary was decided, for the notes of a check (what made it big).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BinPick {

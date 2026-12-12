@@ -97,6 +97,9 @@ pub struct Suite {
     /// For the `regex` parser: lines matching `pass_regex` and `fail_regex`
     /// each count one test, named by the first capture group.
     pub pass_regex: Option<String>,
+    /// For the `regex` parser: a pass line that also matches this is credited, not executed. The
+    /// run answered it from a cache or another suite's run, so it never counts toward `min_tests`.
+    pub credit_regex: Option<String>,
     pub fail_regex: Option<String>,
     pub timeout: Option<Duration>,
     /// Files and directories worth keeping after a run.
@@ -114,6 +117,11 @@ pub struct Suite {
     /// Set by the test step on the copy it runs narrowed: such a run is no proof the suite is
     /// green for the tree, so it records no evidence (never read from a definition).
     pub narrowed: bool,
+    /// Set by the test step for a narrowed run whose pick names tests only (libtest filters, no
+    /// whole target): the filters of the picked groups, apart from the smoke set. A narrowed run
+    /// in which no executed test matches one of them proved nothing about the change (#2374).
+    /// Never read from a definition file.
+    pub selected_tests: Vec<String>,
     /// In a task's test step, run `dev_command` for the changed crates and their dependents
     /// (s396), as `run_check` does. The landing batch runs `command` whole.
     pub narrow_packages: bool,
@@ -269,6 +277,7 @@ impl Suite {
             dev_build: None,
             fast_command: None,
             pass_regex: None,
+            credit_regex: None,
             fail_regex: None,
             timeout: None,
             artifacts: vec![],
@@ -277,6 +286,7 @@ impl Suite {
             pty: false,
             narrow: None,
             narrowed: false,
+            selected_tests: vec![],
             narrow_packages: false,
             keep_on_skip: false,
             selects_by_change: false,
