@@ -656,6 +656,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
      */
     fun pulse(nowMs: Long = System.currentTimeMillis()) {
         announcer.check(nowMs)
+        expireUnanswered(nowMs)
         if (connected && nowMs - lastClaim >= CLAIM_EVERY_MS) {
             lastClaim = nowMs
             raw("POST", "/announce/claim", id = "announce", json = announcer.claimBody(clientId))
@@ -822,16 +823,18 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     // ---- commands ----
 
-    fun send(c: Command) {
+    /** True when the command was written; false when read-only or refused locally (the reason is shown). */
+    fun send(c: Command): Boolean {
         readOnlyReason?.let {
             lastResult = "Read-only: $it"
-            return
+            return false
         }
         val withActor = if (c.actor.isEmpty()) c.copy(actor = identity) else c
         // Recorded before the write, so the pressed control redraws at once; a second click
         // while one is in flight sends nothing.
-        val out = beginPending(withActor) ?: return
+        val out = beginPending(withActor) ?: return false
         sender?.invoke(out)
+        return true
     }
 
     fun cancel(task: Long) = send(Command(cancel = TaskRef(task = task)))

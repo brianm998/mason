@@ -50,10 +50,16 @@ fn known_red_world(marker: &std::path::Path, ledger: &[&str]) -> W {
     let c = checks(marker);
     let w = world_rerun(TOML, &[("checks.sh", &c), ("rerun.sh", RERUN)]);
     if !ledger.is_empty() {
-        let tests: Vec<String> = ledger.iter().map(|t| t.to_string()).collect();
-        w.d.store
-            .put_suite_red("scratch", "integration", "0123456789abcdef", &tests, 1)
-            .unwrap();
+        // Entries with no recorded error match by name.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for t in ledger {
+            w.d.store
+                .ledger_seen_red("integration", t, "base", "0123456789abcdef", now)
+                .unwrap();
+        }
     }
     w
 }

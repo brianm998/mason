@@ -1384,6 +1384,21 @@ const STEPS: &[&str] = &[
     "INSERT OR REPLACE INTO meta(key, value)
          SELECT 'kinds', COALESCE(group_concat(kind, char(10)), '')
          FROM (SELECT DISTINCT kind FROM events ORDER BY kind);",
+    // The known-red ledger keeps how a base-red test failed (`first_error`, normalised by the
+    // caller), the project it was seen in (empty on older entries) and a real expiry (#2387): base entries used to expire never (`i64::MAX`). The
+    // ones already there get 14 days from this migration. Additive.
+    "ALTER TABLE quarantine ADD COLUMN first_error TEXT NOT NULL DEFAULT '';
+     ALTER TABLE quarantine ADD COLUMN project TEXT NOT NULL DEFAULT '';
+     UPDATE quarantine SET expires_at = CAST(strftime('%s','now') AS INTEGER) * 1000 + 1209600000
+         WHERE source = 'base' AND expires_at = 9223372036854775807;",
+    // A standing approval (#2496): the owner allows protected-file changes in a project for a
+    // while. One row per project; `expires_at` is null until the owner turns it off.
+    "CREATE TABLE standing_approvals (
+         project    INTEGER PRIMARY KEY,
+         by         TEXT NOT NULL,
+         at         INTEGER NOT NULL,
+         expires_at INTEGER
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
