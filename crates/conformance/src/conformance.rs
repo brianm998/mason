@@ -852,6 +852,7 @@ mod tests {
             hash: "h".into(),
             origin: "agent".into(),
             multi_select: false,
+            last_refusal: String::new(),
         };
         let owner = card_item(7, &card, true);
         assert_eq!(owner.actions, vec!["option:1", "option:2", "other"]);

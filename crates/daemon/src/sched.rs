@@ -676,6 +676,9 @@ struct State {
     gha_macos_ceiling: u32,
     /// Percent of the `gha` limit a scheduled full-CI run may start under (s1218).
     gha_full_share: u32,
+    /// Full-CI runs MASON dispatched and still follows: (schedule row, unit bound sent as
+    /// `max_runners`, dispatched at ms). For `mason resources` (#2499).
+    full_runs: Vec<(String, u32, u64)>,
     other: OtherJobs,
     floor_mb: Option<u64>,
     /// resources.toml as read, and the gates changed since (`gates.kv`).
@@ -1305,6 +1308,7 @@ impl Broker {
                 gha_ceiling: DEFAULT_GHA_CEILING,
                 gha_macos_ceiling: DEFAULT_GHA_MACOS_CEILING,
                 gha_full_share: DEFAULT_GHA_FULL_SHARE,
+                full_runs: Vec::new(),
                 other: OtherJobs::default(),
                 floor_mb: cfg.memory_floor_mb,
                 base: cfg.clone(),
@@ -1628,6 +1632,11 @@ impl Broker {
             "other_label": st.other.label,
             "ceiling": st.gha_ceiling,
             "full_share_pct": st.gha_full_share,
+            "full_runs": st.full_runs.iter().map(|(name, cap, at)| serde_json::json!({
+                "schedule": name,
+                "units_at_most": cap,
+                "running_ms": now.saturating_sub(*at),
+            })).collect::<Vec<_>>(),
             "waiters": waiters,
             "macos": {
                 "other": st.other.macos_running,
@@ -1776,6 +1785,18 @@ impl Broker {
             }
         }
         None
+    }
+
+    /// A full-CI run of schedule row `name` was dispatched with at most `cap` runners (#2499).
+    pub fn note_full_run(&self, name: &str, cap: u32, now_ms: u64) {
+        let mut st = lock(&self.st);
+        st.full_runs.retain(|(n, _, _)| n != name);
+        st.full_runs.push((name.to_string(), cap, now_ms));
+    }
+
+    /// The followed full-CI run of schedule row `name` ended or was dropped.
+    pub fn end_full_run(&self, name: &str) {
+        lock(&self.st).full_runs.retain(|(n, _, _)| n != name);
     }
 
     /// Units of the `gha` pool in use (MASON's and other workflows'), the pool's limit, and the
@@ -5222,7 +5243,23 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(b.waits_snapshot().len() as u64, n);
+        settle_first_pass(&b);
         (b, held, rx, hs)
+    }
+
+    /// Wait (bounded) until the first full pass has finished, so a test that
+    /// counts passes does not count it.
+    fn settle_first_pass(b: &Broker) {
+        for _ in 0..6000 {
+            {
+                let st = lock(&b.st);
+                if st.last_pass.is_some() && !st.pass_running {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no scheduling pass settled");
     }
 
     #[test]
@@ -5230,15 +5267,20 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (b, held, rx, hs) = full_broker_with_waiters(dir.path(), 30);
         let base = b.pass_count.load(std::sync::atomic::Ordering::SeqCst);
+        let base_passes = lock(&b.st).passes as usize;
         let ticks = 5;
         for k in 1..=ticks {
             b.expire_pass_for_test();
-            // Wait (bounded; only to report failure) until this tick's pass ran.
+            // Wait (bounded; only to report failure) until this tick's pass
+            // has run and finished.
             let mut ran = false;
             for _ in 0..6000 {
-                if b.pass_count.load(std::sync::atomic::Ordering::SeqCst) > base + k - 1 {
-                    ran = true;
-                    break;
+                {
+                    let st = lock(&b.st);
+                    if st.passes as usize > base_passes + k - 1 && !st.pass_running {
+                        ran = true;
+                        break;
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }

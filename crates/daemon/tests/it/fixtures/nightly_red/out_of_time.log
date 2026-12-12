@@ -1,0 +1,4 @@
+== scripts/exit/s2.sh
+ok
+FAIL s3 (not run: out of time; run the check again to continue)
+FAIL s4 (not run: out of time; run the check again to continue)

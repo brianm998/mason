@@ -480,6 +480,8 @@ struct Acc {
     /// With a budget: the map's impact picks, by exact test name to how close the map puts it
     /// (0 a function-level hit, 1 file-level), ranked and cut by [`Budget`] (decision 1667).
     extras: BTreeMap<String, u8>,
+    /// Source files whose reads were ignored as ambient (shared setup opens them).
+    ambient: BTreeSet<String>,
 }
 
 impl Acc {
@@ -515,11 +517,24 @@ pub struct BinPick {
     pub tests: Vec<(String, Vec<String>)>,
     /// Set when the filter list was folded to module prefixes to fit: (prefixes, extra tests).
     pub folded: Option<(usize, usize)>,
+    /// Source files that most of the binary's tests open: their reads pick nothing.
+    pub ambient: Vec<String>,
 }
 
 impl BinPick {
     /// The one-line account of the pick.
     pub fn line(&self, commit: &str) -> String {
+        let mut line = self.line_core(commit);
+        if !self.ambient.is_empty() {
+            line.push_str(&format!(
+                "; ambient reads ignored: {}",
+                self.ambient.join(", ")
+            ));
+        }
+        line
+    }
+
+    fn line_core(&self, commit: &str) -> String {
         let id = &self.id;
         match &self.whole {
             Some(w) if self.total > 0 => format!("{id}: run whole ({} tests), {w}", self.total),
@@ -1010,7 +1025,13 @@ pub fn select_with(
             // Tests that opened the path; for a file that came or went, tests that listed its
             // directory. Without read data, an existing file that is not Rust has no answer.
             if c.reads_measured {
-                if !is_new {
+                // A source file that shared setup opens for most tests is ambient: its reads
+                // pick nothing; its changed functions and residue pick as for any source file.
+                let ambient =
+                    is_rs && !is_new && !gone && c.ambient_reads(id).contains(path.as_str());
+                if ambient {
+                    a.ambient.insert(path.clone());
+                } else if !is_new {
                     opened.extend(c.tests_reading(id, path));
                 }
                 if is_new || gone {
@@ -1209,6 +1230,7 @@ pub fn select_with(
                 })
                 .collect(),
             folded: None,
+            ambient: a.ambient.iter().cloned().collect(),
         };
         let mut names = if filter_chars(&a.names) > MAX_FILTER_CHARS {
             compress(&a.names, &all_tests)
@@ -2158,6 +2180,42 @@ mod tests {
         assert_eq!(
             fx.lines(&[data], Some(&map)),
             vec!["-p leaf --test own", "-p top --test uses"]
+        );
+    }
+
+    #[test]
+    fn a_source_file_that_shared_setup_opens_for_most_tests_picks_none_of_them() {
+        let src = "crates/leaf/src/shapes.rs";
+        let run = |extras: usize| {
+            let mut fx = Fx::new();
+            let mut map = fx.map();
+            map.reads_measured = true;
+            for i in 0..extras {
+                map.insert_test(
+                    "leaf/lib",
+                    &format!("amb::t{i}"),
+                    &BTreeSet::new(),
+                    &BTreeSet::from([src.to_string()]),
+                );
+            }
+            fx.edit(
+                src,
+                &fx.base[src].replace("SIDES: u32 = 4", "SIDES: u32 = 5"),
+            );
+            let Pick::Some(g) = fx.pick_fine(&[src], Some(&map), true) else {
+                panic!()
+            };
+            g.values().flat_map(|g| g.notes.clone()).collect::<Vec<_>>()
+        };
+        // Few tests: the reads are real and pick them.
+        let few = run(3).join("\n");
+        assert!(few.contains("files they open"), "{few}");
+        // Most of a big binary's tests open it: ambient, ignored, and said so.
+        let many = run(crate::covmap::AMBIENT_MIN_TESTS + 2).join("\n");
+        assert!(!many.contains("files they open"), "{many}");
+        assert!(
+            many.contains("ambient reads ignored: crates/leaf/src/shapes.rs"),
+            "{many}"
         );
     }
 

@@ -531,6 +531,8 @@ struct DecisionCardView: View {
                                 .stroke(theme.text, lineWidth: multi.index == i ? 2 : 0))
                         }
                         .buttonStyle(.plain)
+                        .disabled(busy)
+                        .opacity(busy && !isPendingRow(i) ? 0.5 : 1)
                         .accessibilityIdentifier("card:\(task):option:\(i + 1)")
                     } else if model.canAct {
                         Button { sendOption(i) } label: {
@@ -540,6 +542,8 @@ struct DecisionCardView: View {
                                     .stroke(theme.text, lineWidth: selection.index == i ? 2 : 0))
                         }
                         .buttonStyle(.plain)
+                        .disabled(busy)
+                        .opacity(busy && !isPendingRow(i) ? 0.5 : 1)
                         .accessibilityIdentifier("card:\(task):option:\(i + 1)")
                     } else {
                         optionLabel(i, o).font(theme.body()).foregroundStyle(theme.text)
@@ -547,7 +551,7 @@ struct DecisionCardView: View {
                 }
                 if model.canAct && card.multiSelect {
                     Button("Send the checked options") { sendMulti() }
-                        .disabled(multi.answer == nil)
+                        .disabled(multi.answer == nil || busy)
                         .accessibilityIdentifier("card:\(task):send-checked")
                 }
                 if model.canAct {
@@ -594,10 +598,15 @@ struct DecisionCardView: View {
                         .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
                         .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.muted.opacity(0.5), lineWidth: 1))
                         Button("Send") { sendOther() }
-                            .disabled(otherAnswer(other) == nil)
+                            .disabled(otherAnswer(other) == nil || busy)
                             .accessibilityIdentifier("card:\(task):send")
                     }
                 }
+            }
+            if let refused = model.cardRefusal(task: task) {
+                Text(refused).font(theme.body()).foregroundStyle(theme.attention)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("card:\(task):refused")
             }
             if !card.evidence.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
@@ -614,11 +623,6 @@ struct DecisionCardView: View {
                 Text("Only the owner can answer. You are connected as \(model.identity).")
                     .font(theme.small()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("card:\(task):not-owner")
-            }
-            if let refused = model.lastResult {
-                Text(refused).font(theme.body()).foregroundStyle(theme.attention)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("card:\(task):refused")
             }
         }
         .padding(theme.spacingLarge)
@@ -676,10 +680,22 @@ struct DecisionCardView: View {
         .help(OwnerStepsRules.accessibility(o))
     }
 
+    private var busy: Bool { model.isBusy(task: task) }
+
+    /// True for the option row whose answer is the one pending.
+    private func isPendingRow(_ i: Int) -> Bool {
+        guard let p = model.pendingCommand(task: task, action: "answer") else { return false }
+        return p.answerText == String(i + 1)
+    }
+
     private func optionLine(_ i: Int, _ o: Mason_V1_CardOption) -> some View {
         HStack {
             Text("\(i + 1).")
             Text(o.label)
+            if isPendingRow(i), let l = model.pendingLabel(task: task, action: "answer") {
+                Text(l).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                    .accessibilityIdentifier("card:\(task):option:\(i + 1):pending")
+            }
             if let m = OwnerStepsRules.marker(o) {
                 Text(m).font(theme.small(.semibold))
                     .accessibilityIdentifier("card:\(task):option:\(i + 1):needs-you")

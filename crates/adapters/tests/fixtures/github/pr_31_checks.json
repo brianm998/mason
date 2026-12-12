@@ -1,0 +1,224 @@
+[
+ {
+  "method": "GET",
+  "url": "/pulls/9",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "number": 9,
+    "html_url": "https://github.com/o/r/pull/7",
+    "node_id": "PR_node7",
+    "state": "open",
+    "merged": false,
+    "merged_at": null,
+    "mergeable_state": "unstable",
+    "head": {
+     "sha": "fff666"
+    }
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/commits/fff666/check-runs?per_page=100",
+  "response": {
+   "status": 200,
+   "headers": {
+    "Link": "<https://api.github.com/repos/o/r/commits/fff666/check-runs?per_page=100&page=2>; rel=\"next\""
+   },
+   "body": {
+    "check_runs": [
+     {
+      "name": "c0",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c1",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c2",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c3",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c4",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c5",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c6",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c7",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c8",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c9",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c10",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c11",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c12",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c13",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c14",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c15",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c16",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c17",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c18",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c19",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c20",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c21",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c22",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c23",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c24",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c25",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c26",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c27",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c28",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "name": "c29",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "&page=2",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "check_runs": [
+     {
+      "name": "c30",
+      "status": "completed",
+      "conclusion": "failure"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/commits/fff666/status",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "state": "pending",
+    "statuses": []
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/pulls/9/reviews",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": []
+  }
+ }
+]
