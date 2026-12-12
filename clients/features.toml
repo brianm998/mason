@@ -156,6 +156,15 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.decision-card-refusals]
+description = "A decision card never swallows a click: a refused answer shows its reason under the options and above the evidence, the pressed option's row shows Sending answer... while the other options and send controls are disabled, a second command for a task with one pending says Still waiting for <label> on this task, and a command with no result after 30 s becomes an error and frees the control"
+platform_reason = "The Compose monitor's decision card still draws only the last result"
+android_reason = "The Android monitor shares the Compose card"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+
 [feature.session-history]
 description = "The Active sessions panel has a History entry that lists the ended sessions (task or Pipeline health, provider and model) each with Reopen, which opens it in the chat dialog again"
 platform_reason = "The phone and iPad apps have no agent sessions"
@@ -606,6 +615,15 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 description = "The top bar says how many tasks need the owner; clicking it opens the first one"
 swift = "done"
 compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.needs-you-question-list]
+description = "The Needs you page lists the questions inline, each with its options, instead of a tile grid"
+swift = "done"
+compose = "todo"
+platform_reason = "Staged: the Swift monitor lands the list first and the Compose task lands it next"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
@@ -1179,12 +1197,12 @@ android = "todo"
 android_reason = "The phone graph still draws its own card and scale; it moves to the shared card in a later task"
 
 [feature.task-graph-home-strip]
-description = "A scrollable miniature of the task graph on Home (same zones, headings, cards, edges, hold dashes and badges as the full page, at the smallest card size, in a fixed-height two-way scroll view that opens on the first running card); its '>' opens the full graph page. Compose desktop and Android still draw the old condensed strip"
+description = "A scrollable miniature of the task graph on Home (same zones, headings, cards, edges, hold dashes and badges as the full page, at the smallest card size, in a fixed-height two-way scroll view that opens on the first running card); its '>' opens the full graph page. Android still draws the old condensed strip"
 swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
-platform_reason = "Swift and iOS first; Compose desktop and Android follow in their own tasks"
+platform_reason = "Swift, iOS and Compose desktop first; Android follows in its own task"
 
 [feature.task-health-badge]
 description = "A badge on a task card's top-right corner (graph card, sidebar row) when the daemon finds the task is not right: needs you, circling, quiet, waiting too long, slow, or held (TaskRow.badge and GraphNode.badge)"

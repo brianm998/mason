@@ -627,7 +627,7 @@ fn job_run_ref(r: &RunRec, j: &JobRec) -> RunRef {
 /// is updated in place; the caller stores it only after acting. Runs whose jobs were not
 /// read (empty `jobs`) are not counted as seen, so they are tried again.
 /// Drop ANSI colour codes and a leading `2026-11-20T01:02:03.1234567Z ` timestamp.
-fn clean_line(l: &str) -> String {
+pub(crate) fn clean_line(l: &str) -> String {
     let mut out = String::with_capacity(l.len());
     let mut it = l.chars().peekable();
     while let Some(c) = it.next() {
