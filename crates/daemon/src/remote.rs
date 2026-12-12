@@ -4317,6 +4317,304 @@ pub fn reap_hold_etag(site: &Site, holds: &Path, record: &Path, etag: &mut Optio
     true
 }
 
+/// How long a run GitHub reports over keeps its lease's units before the reaper gives them back:
+/// the run's own caller collects the result in this time (#2487).
+pub const OVER_GRACE_MS: u64 = 5 * 60 * 1000;
+
+/// A run whose GitHub status has not changed for this long, with no result, is shown as stalled.
+pub const STALL_BOUND_MS: u64 = 3 * 60 * 60 * 1000;
+
+/// What GitHub says of the run behind a hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// Queued or in progress (its status).
+    Active(String),
+    /// Completed, cancelled, never made or gone, and why.
+    Over(String),
+    /// GitHub could not be asked now.
+    Unknown,
+}
+
+/// What the last look at a hold's run found, for `mason status`.
+#[derive(Clone, Debug, Default)]
+pub struct Seen {
+    pub label: String,
+    pub units: u32,
+    /// GitHub confirmed the run queued or in progress at the last look.
+    pub active: bool,
+    pub status: String,
+    /// When `status` was first seen (ms).
+    pub since_ms: u64,
+    /// Why the run is over, when it is.
+    pub over: Option<String>,
+}
+
+fn seen_map() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, Seen>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Seen>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+/// What the reaper last saw of each GitHub hold's run, by record.
+pub fn seen_holds() -> Vec<(PathBuf, Seen)> {
+    seen_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(r, s)| (r.clone(), s.clone()))
+        .collect()
+}
+
+/// Record a look at the hold of `record`.
+fn note_seen(record: &Path, label: &str, units: u32, look: &Look, now_ms: u64) {
+    let mut m = seen_map().lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(record.to_path_buf()).or_default();
+    e.label = label.to_string();
+    e.units = units;
+    match look {
+        Look::Active(status) => {
+            if e.status != *status {
+                e.status = status.clone();
+                e.since_ms = now_ms;
+            }
+            e.active = true;
+            e.over = None;
+        }
+        Look::Over(why) => {
+            e.active = false;
+            e.over = Some(why.clone());
+        }
+        Look::Unknown => {}
+    }
+}
+
+/// Forget the holds not in `keep`.
+fn retain_seen(keep: &[PathBuf]) {
+    seen_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|r, _| keep.contains(r));
+}
+
+/// For `mason status`: the runner units whose run GitHub confirmed queued or in progress at the
+/// last look, and the holds that look stale, as `(label, why)`: the run is over on GitHub but the
+/// units are still held, or its status has not changed for [`STALL_BOUND_MS`].
+pub fn hold_confirmation(now_ms: u64) -> (u32, Vec<(String, String)>) {
+    confirmation_of(&seen_holds(), now_ms)
+}
+
+/// [`hold_confirmation`] over given looks. Pure.
+pub fn confirmation_of(seen: &[(PathBuf, Seen)], now_ms: u64) -> (u32, Vec<(String, String)>) {
+    let mut confirmed = 0;
+    let mut stale = vec![];
+    for (_, s) in seen {
+        if s.active {
+            confirmed += s.units;
+            if s.since_ms > 0 && now_ms.saturating_sub(s.since_ms) >= STALL_BOUND_MS {
+                stale.push((
+                    s.label.clone(),
+                    format!(
+                        "stalled: GitHub status \"{}\" unchanged for {} min, no output",
+                        s.status,
+                        now_ms.saturating_sub(s.since_ms) / 60_000
+                    ),
+                ));
+            }
+        } else if let Some(why) = &s.over {
+            stale.push((s.label.clone(), format!("run over: {why}")));
+        }
+    }
+    (confirmed, stale)
+}
+
+/// A hold a lease keeps (a grant of this process that holds units), as the reaper sees it.
+pub struct LeaseHold {
+    pub id: String,
+    pub record: PathBuf,
+    pub label: String,
+    pub dir: PathBuf,
+    /// When the hold file was written (ms), if it says.
+    pub written_ms: Option<u64>,
+    pub grant: Grant,
+}
+
+/// The holds of the grants of this process that count units.
+fn lease_holds() -> Vec<LeaseHold> {
+    let grants: Vec<Grant> = live_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter_map(|w| w.upgrade())
+        .map(|inner| Grant { inner })
+        .filter(|g| g.counts_as_holder())
+        .collect();
+    grants
+        .into_iter()
+        .filter_map(|grant| {
+            let (dir, id) = grant.lock().hold.clone()?;
+            let kv = read_kv(&hold_file(&dir, &id)).ok()?;
+            Some(LeaseHold {
+                record: PathBuf::from(kv.get("record")?),
+                label: kv.get("label").cloned().unwrap_or_else(|| id.clone()),
+                written_ms: hold_written_ms(&kv),
+                id,
+                dir,
+                grant,
+            })
+        })
+        .collect()
+}
+
+/// Does a grant of this process hold the units of the run behind `record`, whatever key it
+/// holds them under? One run, one hold (#2487).
+fn grant_holds_record(record: &Path) -> bool {
+    lease_holds().iter().any(|h| h.record == record)
+}
+
+/// What GitHub says of the run behind `record`, for a hold written at `written_ms`. Asks at
+/// most once; a run GitHub never made counts as over only past the orphan window.
+pub fn look_at_run(site: &Site, record: &Path, written_ms: Option<u64>) -> Look {
+    let now = site.clock.now_ms();
+    let Some(st) = State::load(record) else {
+        let young = written_ms.is_some_and(|w| now.saturating_sub(w) < orphan_after_ms(site));
+        return if young {
+            Look::Active("being pushed".into())
+        } else {
+            Look::Over("no record of the run".into())
+        };
+    };
+    if st.collected || st.released {
+        return Look::Over("its record says collected or released".into());
+    }
+    let run = match st.run_id {
+        Some(rid) => match site.gh.run_changed(rid, None) {
+            Ok(Some((r, _))) => Some(r),
+            Ok(None) => return Look::Unknown,
+            Err(_) => return Look::Unknown,
+        },
+        None => match site.gh.runs_for_sha(&st.sha) {
+            Ok(v) => v.into_iter().find(|r| r.branch == st.ref_name),
+            Err(_) => return Look::Unknown,
+        },
+    };
+    match run {
+        Some(r) if r.status == "completed" => Look::Over(format!(
+            "GitHub reports run {} completed ({})",
+            r.id,
+            r.conclusion.as_deref().unwrap_or("no conclusion")
+        )),
+        Some(r) => Look::Active(r.status),
+        None if st.run_id.is_none()
+            && now.saturating_sub(st.pushed_ms) >= orphan_after_ms(site) =>
+        {
+            Look::Over("GitHub never made a run for it".into())
+        }
+        None => Look::Active("not listed yet".into()),
+    }
+}
+
+/// One pass over the leases' holds: a hold whose run `look` says is over for [`OVER_GRACE_MS`]
+/// gives its units back and its hold file goes; every look is noted for `mason status`. A run
+/// queued or in progress is never released. `over_since` is the reaper's memory. Returns what
+/// was freed, for the log.
+pub fn reap_leases(
+    holds: &[LeaseHold],
+    look: &dyn Fn(&LeaseHold) -> Look,
+    over_since: &mut std::collections::HashMap<PathBuf, u64>,
+    now_ms: u64,
+    grace_ms: u64,
+) -> Vec<String> {
+    let mut freed = vec![];
+    over_since.retain(|r, _| holds.iter().any(|h| h.record == *r));
+    for h in holds {
+        let l = look(h);
+        note_seen(
+            &h.record,
+            &h.label,
+            h.grant.units().get("gha").copied().unwrap_or(0),
+            &l,
+            now_ms,
+        );
+        match l {
+            Look::Over(why) => {
+                let first = *over_since.entry(h.record.clone()).or_insert(now_ms);
+                if now_ms.saturating_sub(first) < grace_ms {
+                    continue;
+                }
+                let units = h.grant.units();
+                if units.is_empty() {
+                    continue;
+                }
+                h.grant.give(&units);
+                remove_hold(&h.dir, &h.id);
+                over_since.remove(&h.record);
+                freed.push(format!(
+                    "freed {} runner unit(s) of {} ({}): {why}, for {} s",
+                    units.values().sum::<u32>(),
+                    h.label,
+                    h.id,
+                    now_ms.saturating_sub(first) / 1000
+                ));
+            }
+            Look::Active(_) | Look::Unknown => {
+                over_since.remove(&h.record);
+            }
+        }
+    }
+    freed
+}
+
+/// [`reap_leases`] over this process's grants, and a look at the adopted holds for the status.
+/// Off the caller's thread, one pass at a time, every [`REAP_EVERY_S`] at most, not while the
+/// quota is used up.
+pub fn reap_stale_holds(d: &Arc<Daemon>) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OVER: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, u64>>> =
+        std::sync::Mutex::new(None);
+    if github_budget::wait_s().is_some() {
+        return;
+    }
+    let now = now_ms();
+    let every = github_budget::paced(REAP_EVERY_S, Priority::Background) * 1000;
+    if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::SeqCst)) < every
+        || BUSY.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    LAST.store(now, std::sync::atomic::Ordering::SeqCst);
+    let d = d.clone();
+    std::thread::spawn(move || {
+        let _caller = github_budget::as_caller("remote-hold");
+        let leases = lease_holds();
+        let site_for_record = |rec: &Path| site_of_state(&d, &State::load(rec)?);
+        let look = |h: &LeaseHold| match site_for_record(&h.record) {
+            Some(site) => look_at_run(&site, &h.record, h.written_ms),
+            None => Look::Unknown,
+        };
+        let mut memo = OVER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        for line in reap_leases(&leases, &look, &mut memo, now_ms(), OVER_GRACE_MS) {
+            tracing::warn!("{line}");
+        }
+        *OVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(memo);
+        // The adopted holds are freed by [`reap_adopted`]; look at them for the status.
+        let mut keep: Vec<PathBuf> = leases.iter().map(|h| h.record.clone()).collect();
+        for (_, rec) in d.broker.adopted_remote() {
+            if let Some(site) = site_for_record(&rec) {
+                let l = look_at_run(&site, &rec, None);
+                note_seen(&rec, &out_label(&rec), 1, &l, now_ms());
+            }
+            keep.push(rec);
+        }
+        retain_seen(&keep);
+        BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
 /// How long after its push a record with no run on GitHub is given up: the pickup timeout, and
 /// never under half an hour.
 fn orphan_after_ms(site: &Site) -> u64 {
@@ -4767,6 +5065,7 @@ pub fn reap_adopted(d: &Arc<Daemon>) {
         return;
     }
     reconcile_out_runs(d);
+    reap_stale_holds(d);
     // Debt runs give way to waiting work (see `debtyield`).
     crate::debtyield::yield_debts(d);
     // Runs a newer check took over are no longer counted but still owe a verdict (#1253); one
@@ -4889,7 +5188,10 @@ fn adopt_out_run_in(b: &crate::sched::Broker, record: &Path, label: &str, why: &
     };
     let id = record_id(record).unwrap_or_default();
     // A run a newer call took over is the reaper's: it is cancelled, not counted.
-    if grant_holds(&id) || b.taken_over_remote().iter().any(|(_, r)| r == record) {
+    if grant_holds(&id)
+        || grant_holds_record(record)
+        || b.taken_over_remote().iter().any(|(_, r)| r == record)
+    {
         return false;
     }
     let label = format!("{label} (adopted: dispatched with no units held)");
@@ -8611,6 +8913,163 @@ mod tests {
             // It comes before the step that runs the command.
             assert!(at < text.find("- name: run\n").unwrap(), "{rel}");
         }
+    }
+
+    /// A lease of `n` runner units, noted under hold id `id` for `record`.
+    fn leased_hold(
+        b: &Arc<crate::sched::Broker>,
+        holds: &Path,
+        id: &str,
+        record: &Path,
+        n: u32,
+    ) -> Grant {
+        let lease = b
+            .acquire(
+                mason_core::TaskId(1),
+                "#1 check",
+                mason_scheduler::Rank::new(false, 3, 0, 1, 1, false),
+                mason_scheduler::Needs::of(&[("gha", n)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        let grant = Grant::of(lease);
+        write_hold(
+            holds,
+            id,
+            &RemoteHold {
+                key: "task 1".into(),
+                label: "#1 check".into(),
+                units: units_of(n),
+                record: record.to_path_buf(),
+                kind: "check".into(),
+                task: 1,
+                ..Default::default()
+            },
+        );
+        grant.note_hold(holds, id);
+        grant
+    }
+
+    #[test]
+    fn a_lease_whose_run_is_over_is_freed_after_the_grace_and_a_live_one_is_kept() {
+        use crate::sched::tests::runner_broker;
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let logs = tempfile::tempdir().unwrap();
+        let bdir = tempfile::tempdir().unwrap();
+        let b = runner_broker(bdir.path(), 4, 1, 0);
+        let holds = logs.path().join("remote-holds");
+        let (_, done_rec) = adopted(&r, logs.path(), "stale1");
+        let (_, live_rec) = adopted(&r, logs.path(), "live1");
+        let g_done = leased_hold(&b, &holds, "stale1", &done_rec, 1);
+        let g_live = leased_hold(&b, &holds, "live1", &live_rec, 2);
+        assert_eq!(b.used("gha"), 3);
+        // GitHub: the first run completed, the second is queued.
+        let mut over = Arc::try_unwrap(FakeGh::new(&r, &zip, Mode::Normal))
+            .ok()
+            .unwrap();
+        over.queued = 0;
+        over.running = 0;
+        let site_over = site(&r, Arc::new(over), clock(), false);
+        let site_live = site(&r, FakeGh::new(&r, &zip, Mode::NeverPicked), clock(), false);
+        let view: Vec<LeaseHold> = lease_holds()
+            .into_iter()
+            .filter(|h| h.id == "stale1" || h.id == "live1")
+            .collect();
+        assert_eq!(view.len(), 2);
+        let look = |h: &LeaseHold| {
+            if h.id == "stale1" {
+                look_at_run(&site_over, &h.record, h.written_ms)
+            } else {
+                look_at_run(&site_live, &h.record, h.written_ms)
+            }
+        };
+        let mut memo = Default::default();
+        // First sight of the finished run: inside the grace, nothing is freed.
+        assert!(reap_leases(&view, &look, &mut memo, 1_000, OVER_GRACE_MS).is_empty());
+        assert_eq!(b.used("gha"), 3);
+        let freed = reap_leases(
+            &view,
+            &look,
+            &mut memo,
+            1_000 + OVER_GRACE_MS,
+            OVER_GRACE_MS,
+        );
+        assert_eq!(freed.len(), 1, "{freed:?}");
+        assert!(
+            freed[0].contains("#1 check") && freed[0].contains("completed"),
+            "{freed:?}"
+        );
+        assert_eq!(b.used("gha"), 2, "only the live run's units remain");
+        assert!(!hold_file(&holds, "stale1").exists());
+        assert!(hold_file(&holds, "live1").exists());
+        assert_eq!(g_live.units(), units_of(2));
+        assert!(g_done.units().is_empty());
+        // The status sees one confirmed run and no stale one beyond the freed.
+        let (confirmed, _) = confirmation_of(
+            &seen_holds()
+                .into_iter()
+                .filter(|(rec, _)| *rec == live_rec)
+                .collect::<Vec<_>>(),
+            1_000,
+        );
+        assert_eq!(confirmed, 2);
+    }
+
+    #[test]
+    fn a_record_held_by_a_lease_under_another_key_is_not_adopted_again() {
+        use crate::sched::tests::runner_broker;
+        let logs = tempfile::tempdir().unwrap();
+        let bdir = tempfile::tempdir().unwrap();
+        let b = runner_broker(bdir.path(), 4, 1, 0);
+        let holds = logs.path().join("remote-holds");
+        let rec = logs.path().join("77").join("t77r1-check-x0.remote");
+        State {
+            dispatched: true,
+            runs_on: "ubuntu-latest".into(),
+            ..Default::default()
+        }
+        .save(&rec);
+        // The lease's hold is noted under an id that is not the record's.
+        let _g = leased_hold(&b, &holds, "other-key", &rec, 1);
+        assert_eq!(b.used("gha"), 1);
+        assert!(!adopt_out_run_in(&b, &rec, "#77 check", "test"));
+        assert_eq!(b.used("gha"), 1, "one run, one hold");
+    }
+
+    #[test]
+    fn a_status_names_a_stalled_hold_and_an_over_one() {
+        let seen = vec![
+            (
+                PathBuf::from("a.remote"),
+                Seen {
+                    label: "#9 check".into(),
+                    units: 2,
+                    active: true,
+                    status: "queued".into(),
+                    since_ms: 1,
+                    over: None,
+                },
+            ),
+            (
+                PathBuf::from("b.remote"),
+                Seen {
+                    label: "#8 check".into(),
+                    units: 1,
+                    active: false,
+                    over: Some("completed".into()),
+                    ..Default::default()
+                },
+            ),
+        ];
+        let (confirmed, stale) = confirmation_of(&seen, 2 + STALL_BOUND_MS);
+        assert_eq!(confirmed, 2);
+        assert_eq!(stale.len(), 2);
+        assert!(stale[0].1.starts_with("stalled"), "{stale:?}");
+        assert!(stale[1].1.starts_with("run over"), "{stale:?}");
     }
 
     fn units_of(n: u32) -> std::collections::BTreeMap<String, u32> {

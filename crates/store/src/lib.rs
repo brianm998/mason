@@ -1997,6 +1997,18 @@ impl Store {
         })
     }
 
+    /// Forget the suites recorded red for `task`: it landed or was canceled, so no test step
+    /// will read them.
+    pub fn clear_task_step_reds(&self, task: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM task_step_reds WHERE task = ?1",
+                params![task as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// The suites that were red since the task's last green test step, with the failing tests.
     pub fn task_step_reds(&self, task: u64) -> Result<Vec<(String, Vec<String>)>, StoreError> {
         self.read(move |c| {
