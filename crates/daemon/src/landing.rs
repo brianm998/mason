@@ -2305,6 +2305,9 @@ fn run_batch(
                     ci_infra: Default::default(),
                     ci_focus: Default::default(),
                     split_delta: Default::default(),
+                    forced_why: Default::default(),
+                    forced_run: Default::default(),
+                    whole_pending: Default::default(),
                     ci_red_first: Default::default(),
                     redispatched: Mutex::new(None),
                     ci_red_pages: Default::default(),
@@ -2489,6 +2492,12 @@ struct Runner {
     /// While the re-check after a split runs (#2262): each batch-tier suite's pick over what the
     /// parked tasks changed, or `None` for a suite with nothing to run but the red tests.
     split_delta: Mutex<Option<BTreeMap<String, Option<mason_testing::Suite>>>>,
+    /// Why the batch tier runs whole for this batch (`whole_every`, #2388), once a run was forced.
+    forced_why: Mutex<Option<String>>,
+    /// Set by `narrowed_def` when the run being set up is a forced whole one.
+    forced_run: std::sync::atomic::AtomicBool,
+    /// What the latest forced whole run proved, lifted only after the batch has landed.
+    whole_pending: Mutex<crate::whole_every::Pending>,
     /// The CI jobs the batch's full verification was red in, kept before any rerun overwrites
     /// `ci_red_jobs` (a rerun may run a local suite of the same name and be red in that).
     ci_red_first: Mutex<Vec<String>>,
@@ -4712,6 +4721,9 @@ impl Runner {
             &commit,
             true,
         );
+        if phase == "landed" && !commit.is_empty() {
+            self.record_forced_whole(&commit);
+        }
         self.clean_outside();
         // The integration branch was disposable.
         {
@@ -4948,8 +4960,11 @@ impl Runner {
         // The batch tier's narrowed selection, when `narrow = true` and the full test stands behind it.
         let mut sized: Vec<crate::batch_progress::SuitePlan> = vec![];
         let mut not_run = vec![];
+        self.forced_run
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let narrowed =
             self.narrowed_def(def, &local, wt, base, &mut notes, &mut not_run, &mut sized);
+        let forced = self.forced_run.load(std::sync::atomic::Ordering::SeqCst);
         let narrowed_exit = self.narrow_exit_tier(
             narrowed.as_ref().unwrap_or(def),
             &local,
@@ -5023,6 +5038,22 @@ impl Runner {
             });
             r.notes.splice(0..0, notes);
             self.heed_network(&r);
+            if forced {
+                // What passed whole over this tree; written only once the batch has landed.
+                let whole: BTreeMap<String, Vec<String>> = r
+                    .passed
+                    .iter()
+                    .filter(|(k, _)| {
+                        self.cfg.batch_suites().is_some_and(|t| t.contains(k))
+                            || self.cfg.clients_suites().is_some_and(|t| t.contains(k))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                self.whole_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .saw_run(r.green, &whole);
+            }
             r
         }
     }
@@ -5092,9 +5123,46 @@ impl Runner {
         any.then_some(out)
     }
 
+    /// The batch landed at `commit`: if its tier ran whole because `whole_every` was due, record
+    /// the run as a full test with trigger `batch` and lift what it proved (#2388).
+    fn record_forced_whole(&self, commit: &str) {
+        let Some(why) = self
+            .forced_why
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let pending =
+            std::mem::take(&mut *self.whole_pending.lock().unwrap_or_else(|e| e.into_inner()));
+        // A forced batch whose last whole run was not green proved nothing to record.
+        if !pending.held() {
+            return;
+        }
+        let lifted = crate::whole_every::record_landed(
+            &self.d,
+            self.project(),
+            commit,
+            pending,
+            &format!("forced whole batch: {why}"),
+        );
+        for t in lifted {
+            tracing::info!("known-red entry lifted by the forced whole batch: {t}");
+        }
+    }
+
     /// `narrow` or `whole`, for the keys that keep a red result: they prove different things.
     fn narrow_tag(&self) -> &'static str {
-        if self.cfg.narrows() {
+        // A forced whole run (#2388) must not reuse a narrowed result kept under the same key.
+        let forced = crate::whole_every::forced_reason(
+            &self.d,
+            self.project(),
+            &self.cfg,
+            crate::daemon::now_ms(),
+        )
+        .is_some();
+        if self.cfg.narrows() && !forced {
             "narrow"
         } else {
             "whole"
@@ -5143,6 +5211,22 @@ impl Runner {
                 }
             }
             return any.then_some(out);
+        }
+        // A due `whole_every` rule (#2388) runs the tier whole whatever the pick says, and
+        // whatever the nightly's or the known-red record's state: being red is no reason to skip.
+        if local.iter().any(|s| tier.contains(s)) {
+            if let Some(why) = crate::whole_every::forced_reason(
+                &self.d,
+                self.project(),
+                &self.cfg,
+                crate::daemon::now_ms(),
+            ) {
+                notes.push(format!("forced whole run: {why}"));
+                *self.forced_why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+                self.forced_run
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return None;
+            }
         }
         // Narrowing is driven by the changed files and the measured coverage alone; the last
         // full test's verdict and age play no part (the nightly files tickets for its reds).
@@ -6729,6 +6813,7 @@ impl Runner {
             // A run the network stopped is never kept (it is a service error).
             network: None,
             timed_out: strs(&v["timed_out"]).into_iter().collect(),
+            passed: Default::default(),
         };
         self.floor_red.store(
             v["floor"].as_bool().unwrap_or(false),

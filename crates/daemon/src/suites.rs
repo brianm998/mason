@@ -4450,15 +4450,20 @@ fn record_known_red(
     }
 }
 
-/// Lift ledger entries for tests this run executed and passed. Only a run on the base
-/// branch calls this; a run that did not execute a test never lifts it.
-fn lift_proven(d: &Daemon, suite: &str, results: &Results) {
-    let passed: Vec<String> = results
+/// The names of the tests a run executed and passed.
+fn passed_names(results: &Results) -> Vec<String> {
+    results
         .cases
         .iter()
         .filter(|c| c.status == mason_testing::Status::Pass)
         .map(|c| c.name.clone())
-        .collect();
+        .collect()
+}
+
+/// Lift ledger entries for tests this run executed and passed. Only a run on the base
+/// branch calls this; a run that did not execute a test never lifts it.
+fn lift_proven(d: &Daemon, suite: &str, results: &Results) {
+    let passed = passed_names(results);
     if passed.is_empty() {
         return;
     }
@@ -4668,6 +4673,7 @@ pub fn run_alone(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        passed: Default::default(),
     };
     let mut ran_before = false;
     for (name, tests) in failing {
@@ -9422,6 +9428,7 @@ fn hold_below_all(
     def: &Definition,
     project: &str,
     label: &str,
+    normal_rank: bool,
     alive: &dyn Fn() -> bool,
 ) -> Result<Option<crate::sched::Lease>, String> {
     let Some(step) = def
@@ -9445,7 +9452,12 @@ fn hold_below_all(
                 .declare(name, def.resources.get(name).copied().unwrap_or(1));
         }
     }
-    let rank = mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false);
+    // A forced whole run (#2388) waits at the rank of a landing, so it cannot be starved.
+    let rank = if normal_rank {
+        mason_scheduler::Rank::new(false, 0, 2, now_ms(), 0, false)
+    } else {
+        mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false)
+    };
     d.broker
         .acquire_beside(TaskId(0), label, rank, needs, alive, &mut |_| {})
         .map(Some)
@@ -9466,6 +9478,20 @@ pub fn run_whole(
     names: &[String],
     at: &str,
     force: bool,
+    alive: &dyn Fn() -> bool,
+) -> Result<Whole, String> {
+    run_whole_ranked(d, pid, names, at, force, false, alive)
+}
+
+/// [`run_whole`] with the rank it waits at: `normal_rank` holds its slots at a landing's rank
+/// instead of below every task (#2388).
+pub fn run_whole_ranked(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    names: &[String],
+    at: &str,
+    force: bool,
+    normal_rank: bool,
     alive: &dyn Fn() -> bool,
 ) -> Result<Whole, String> {
     let p = d.project(pid).ok_or("its project is gone")?.clone();
@@ -9498,7 +9524,7 @@ pub fn run_whole(
             }
         }
     };
-    let _lease = hold_below_all(d, &def, &p.id, "scheduled full test", alive)?;
+    let _lease = hold_below_all(d, &def, &p.id, "scheduled full test", normal_rank, alive)?;
     // The commit the caller decided on; nothing is fetched here, so the record and the run agree.
     let tip = git::run(&p.path, &["rev-parse", &format!("{at}^{{commit}}")])
         .map_err(|e| e.to_string())?
@@ -10277,6 +10303,9 @@ pub struct OverRun {
     /// Every suite stopped at its time limit, whether it named failing tests or not: its run
     /// did not reach the tests after the kill (#2262).
     pub timed_out: std::collections::BTreeSet<String>,
+    /// For each suite that ran green over the tree (proven or reused): the tests that passed. A
+    /// forced whole batch lifts known-red entries by it once the batch has landed (#2388).
+    pub passed: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 static LAST_FULL: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
@@ -10423,6 +10452,7 @@ pub fn run_over(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        passed: Default::default(),
     };
     for name in suites {
         let Some(suite) = def.testing.suite(name) else {
@@ -10512,14 +10542,20 @@ pub fn run_over(
         match res {
             SuiteRun::Done {
                 outcome:
-                    SuiteOutcome::Proven
+                    outcome @ (SuiteOutcome::Proven
                     | SuiteOutcome::Reused
                     | SuiteOutcome::Flaky
                     | SuiteOutcome::Excused
-                    | SuiteOutcome::NotSelected,
+                    | SuiteOutcome::NotSelected),
                 notes,
-                ..
-            } => out.notes.push(notes.join("; ")),
+                results,
+            } => {
+                if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                    let names = results.as_ref().map_or_else(Vec::new, passed_names);
+                    out.passed.insert(name.clone(), names);
+                }
+                out.notes.push(notes.join("; "))
+            }
             SuiteRun::Done {
                 outcome: SuiteOutcome::Skipped,
                 notes,
