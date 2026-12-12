@@ -1391,6 +1391,22 @@ const STEPS: &[&str] = &[
      ALTER TABLE quarantine ADD COLUMN project TEXT NOT NULL DEFAULT '';
      UPDATE quarantine SET expires_at = CAST(strftime('%s','now') AS INTEGER) * 1000 + 1209600000
          WHERE source = 'base' AND expires_at = 9223372036854775807;",
+    // A deferred answer to a failed task's diagnosis card (#2518): the owner picked `option` of
+    // the card with hash `hash` and asked for it to be carried out when `blocker` lands. `status`
+    // is `waiting`, or `ended` when the wait ran out (`why` says how) and the card stays for the
+    // owner. Additive.
+    "CREATE TABLE deferred_answers (
+         task      INTEGER NOT NULL PRIMARY KEY,
+         blocker   INTEGER NOT NULL,
+         option    INTEGER NOT NULL,
+         hash      TEXT NOT NULL,
+         diagnosis INTEGER NOT NULL,
+         who       TEXT NOT NULL,
+         context   TEXT NOT NULL DEFAULT '',
+         status    TEXT NOT NULL DEFAULT 'waiting',
+         why       TEXT NOT NULL DEFAULT '',
+         at_ms     INTEGER NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

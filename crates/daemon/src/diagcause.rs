@@ -949,6 +949,9 @@ pub fn held(d: &Daemon, task: u64) -> bool {
     {
         return true;
     }
+    if crate::deferred::held(d, task) {
+        return true;
+    }
     if d.store
         .diagnosis_waits()
         .unwrap_or_default()
@@ -1539,6 +1542,7 @@ pub fn pass(d: &Arc<Daemon>) {
 /// Tasks told to wait for another task (`wait_for`): retried when it lands, released when it is
 /// canceled, forgotten when they have moved on.
 pub fn pass_waits(d: &Arc<Daemon>) {
+    crate::deferred::pass(d);
     let Ok(w) = d.world() else { return };
     for (task, blocker) in d.store.diagnosis_waits().unwrap_or_default() {
         let Some(t) = w.tasks.get(&TaskId(task)) else {
