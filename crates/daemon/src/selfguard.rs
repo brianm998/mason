@@ -260,6 +260,135 @@ pub fn set_protected_approval(
     )
 }
 
+/// The most hours a standing approval can be given for; longer means `None` (until turned off).
+pub const STANDING_MAX_HOURS: u64 = 168;
+
+/// What a hold approved under a standing approval is recorded as: "<owner> (standing approval)".
+fn standing_label(by: &str) -> String {
+    format!("{by} (standing approval)")
+}
+
+fn refuse_not_owner(d: &Arc<Daemon>, who: &str) -> (u16, String) {
+    crate::attention::intervene(
+        d,
+        "refused_answer",
+        None,
+        who,
+        "not the owner's identity",
+        "",
+    );
+    (
+        403,
+        format!("{who:?} is not the owner's identity; only the owner can approve protected file changes"),
+    )
+}
+
+/// The owner allows protected-file changes in `project` for `hours` (1 to 168), or until turned
+/// off (`None`) (#2496). It covers a protected-only change, never a weakening finding or an
+/// unreadable change, and a task already waiting is released. `now` is the clock.
+pub fn set_standing_approval(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    hours: Option<u64>,
+    who: &str,
+    now: u64,
+) -> Result<mason_store::StandingApproval, (u16, String)> {
+    if !crate::attention::is_owner(d, who) {
+        return Err(refuse_not_owner(d, who));
+    }
+    let p = d
+        .project(project)
+        .ok_or((404, "no such project".to_string()))?;
+    if let Some(h) = hours {
+        if !(1..=STANDING_MAX_HOURS).contains(&h) {
+            return Err((
+                400,
+                format!(
+                    "hours must be 1 to {STANDING_MAX_HOURS}, or null for until you turn it off"
+                ),
+            ));
+        }
+    }
+    let expires = hours.map(|h| now + h * 3_600_000);
+    d.store
+        .set_standing_approval(project.0, who, now, expires)
+        .map_err(|e| (500, e.to_string()))?;
+    let detail = match hours {
+        Some(h) => format!("{}: on for {h} h", p.id),
+        None => format!("{}: on until turned off", p.id),
+    };
+    crate::attention::intervene(d, "standing_approval", None, who, &detail, "");
+    d.landing().wake();
+    d.poke();
+    Ok(mason_store::StandingApproval {
+        project: project.0,
+        by: who.to_string(),
+        at: now,
+        expires_at: expires,
+    })
+}
+
+/// The owner turns the standing approval off. False if none was on.
+pub fn end_standing_approval(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    who: &str,
+) -> Result<bool, (u16, String)> {
+    if !crate::attention::is_owner(d, who) {
+        return Err(refuse_not_owner(d, who));
+    }
+    let p = d
+        .project(project)
+        .ok_or((404, "no such project".to_string()))?;
+    let was = d
+        .store
+        .clear_standing_approval(project.0)
+        .map_err(|e| (500, e.to_string()))?;
+    if was {
+        crate::attention::intervene(
+            d,
+            "standing_approval_end",
+            None,
+            who,
+            &format!("{}: turned off", p.id),
+            "",
+        );
+    }
+    Ok(was)
+}
+
+/// Drop the standing approvals that ran out by `now` and record each end once. A grant that has
+/// expired counts as none whether or not this ran; it only keeps the record.
+pub fn expire_standing_approvals(d: &Arc<Daemon>, now: u64) {
+    for s in d.store.standing_approvals().unwrap_or_default() {
+        if s.live_at(now) {
+            continue;
+        }
+        if d.store.clear_standing_approval(s.project).unwrap_or(false) {
+            let name = d
+                .project(ProjectId(s.project))
+                .map_or_else(|| format!("#{}", s.project), |p| p.id.clone());
+            crate::attention::intervene(
+                d,
+                "standing_approval_end",
+                None,
+                &s.by,
+                &format!("{name}: expired"),
+                "",
+            );
+        }
+    }
+}
+
+/// Who a standing approval in force at `now` names, if there is one for the project.
+fn standing_by(d: &Daemon, project: ProjectId, now: u64) -> Option<String> {
+    d.store
+        .standing_approval(project.0, now)
+        .ok()
+        .flatten()
+        .map(|s| s.by)
+}
+
 /// One finding as the agent reads it: file, line and rule.
 pub fn describe_finding(f: &protect::Finding) -> String {
     match f.line {
@@ -362,6 +491,15 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
                 }
                 return Gate::Go;
             }
+            expire_standing_approvals(d, now_ms());
+            if let Some(by) = standing_by(d, c.project_id, now_ms()) {
+                if d.store.put_hold(c.task.0, &hash, &why, now_ms()).is_ok() {
+                    let _ = d
+                        .store
+                        .approve_hold(c.task.0, &standing_label(&by), now_ms());
+                }
+                return Gate::Go;
+            }
         }
         return wait_for_owner(c, &why, &hash, coverable);
     }
@@ -416,7 +554,7 @@ fn wait_for_owner(c: &Ctx, why: &str, hash: &str, flag_releases: bool) -> Gate {
         c.project_id,
         &key,
         "needs_you",
-        &format!("Task #{} changes MASON's own rules and waits for your approval{before}: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change.", c.task.0, c.task.0, c.task.0),
+        &format!("Task #{} changes MASON's own rules and waits for your approval{before}: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change, or `mason approve-protected-always --project {} --for 4h` for every one in the project.", c.task.0, c.task.0, c.task.0, c.project.id),
     );
     d.poke();
     let waited = c.emit(EventKind::WaitStarted {
@@ -442,6 +580,12 @@ fn wait_for_owner(c: &Ctx, why: &str, hash: &str, flag_releases: bool) -> Gate {
                 let _ = d
                     .store
                     .approve_hold(c.task.0, &format!("{by} (in advance)"), now_ms());
+                break Gate::Go;
+            }
+            if let Some(by) = standing_by(d, c.project_id, now_ms()) {
+                let _ = d
+                    .store
+                    .approve_hold(c.task.0, &standing_label(&by), now_ms());
                 break Gate::Go;
             }
         }
