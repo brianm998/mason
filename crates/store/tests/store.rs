@@ -1545,6 +1545,17 @@ fn a_task_step_green_is_kept_per_task_and_clears_the_reds_since() {
 }
 
 #[test]
+fn clearing_a_tasks_recorded_reds_leaves_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path().join("s.db")).unwrap();
+    s.put_task_step_red(1, "cargo", &["t".to_string()]).unwrap();
+    s.put_task_step_red(2, "cargo", &[]).unwrap();
+    s.clear_task_step_reds(1).unwrap();
+    assert!(s.task_step_reds(1).unwrap().is_empty());
+    assert_eq!(s.task_step_reds(2).unwrap().len(), 1);
+}
+
+#[test]
 fn a_batch_run_is_found_again_only_for_the_same_base_and_task_heads() {
     let (_d, p) = db();
     let s = Store::open(&p).unwrap();
