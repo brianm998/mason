@@ -571,6 +571,7 @@ public final class MonitorModel {
     public func pulse(now: Date = Date()) {
         muteBox.value = muted
         announcer.check(now: now)
+        expireUnanswered(now: now)
         if daemonDown != announcer.daemonDown { daemonDown = announcer.daemonDown }
         if connected, now.timeIntervalSince(lastClaim) >= Self.claimEvery {
             lastClaim = now

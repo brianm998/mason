@@ -156,6 +156,15 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.decision-card-refusals]
+description = "A decision card never swallows a click: a refused answer shows its reason under the options and above the evidence, the pressed option's row shows Sending answer... while the other options and send controls are disabled, a second command for a task with one pending says Still waiting for <label> on this task, and a command with no result after 30 s becomes an error and frees the control"
+platform_reason = "The Compose monitor's decision card still draws only the last result"
+android_reason = "The Android monitor shares the Compose card"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+
 [feature.session-history]
 description = "The Active sessions panel has a History entry that lists the ended sessions (task or Pipeline health, provider and model) each with Reopen, which opens it in the chat dialog again"
 platform_reason = "The phone and iPad apps have no agent sessions"
