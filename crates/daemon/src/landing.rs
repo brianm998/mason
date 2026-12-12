@@ -4313,6 +4313,12 @@ impl Runner {
                             let jobs = self.ci_jobs_of(&vr);
                             for t in &sb.tasks {
                                 self.leave_jobs(*t, &jobs);
+                                crate::batch_jobs::record_landing_red(
+                                    &self.d,
+                                    TaskId(*t),
+                                    &vr.failed,
+                                    &vr.failing,
+                                );
                                 parked.push(Parked {
                                     task: *t,
                                     reason: why.clone(),
@@ -4367,6 +4373,12 @@ impl Runner {
                         now_ms(),
                     );
                     for t in &all {
+                        crate::batch_jobs::record_landing_red(
+                            &self.d,
+                            TaskId(*t),
+                            &vr.failed,
+                            &vr.failing,
+                        );
                         parked.push(Parked {
                             task: *t,
                             reason: why.clone(),
@@ -8245,6 +8257,7 @@ impl Runner {
         let jobs = self.ci_jobs_of(vr);
         for id in blamed {
             self.leave_jobs(*id, &jobs);
+            crate::batch_jobs::record_landing_red(&self.d, TaskId(*id), &vr.failed, &vr.failing);
             parked.push(Parked {
                 task: *id,
                 reason: format!(
@@ -9546,6 +9559,12 @@ impl Runner {
             let jobs = self.ci_jobs_of(vr);
             for t in g.iter().filter(|t| !self.left(**t)) {
                 self.leave_jobs(*t, &jobs);
+                crate::batch_jobs::record_landing_red(
+                    &self.d,
+                    TaskId(*t),
+                    &vr.failed,
+                    &vr.failing,
+                );
                 parked.push(Parked {
                     task: *t,
                     reason: reason.clone(),
