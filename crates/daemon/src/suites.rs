@@ -2482,6 +2482,43 @@ pub(crate) fn exit_only_paths_command(command: &str, paths: &[String]) -> String
     )
 }
 
+/// The exit scripts a landing batch runs (decision 2200): the union of what its members add or
+/// edit (`own`, from the batch's diff) and what was red for a member in its last round (`red`),
+/// as sorted paths, each once. The coverage map is not read: the nightly run has the whole set.
+pub fn landing_exit_scripts(own: &[String], red: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = own.iter().chain(red.iter()).cloned().collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The note a landing batch records for an exit suite that has no script to run.
+pub const LANDING_NO_EXIT: &str = "no exit scripts in the batch";
+
+/// `suite` (an exit tier suite running the changed-exit-scripts runner) narrowed to `list`
+/// (decision 2200): its command and shard command get `MASON_EXIT_ONLY`. An empty list is `Err`
+/// with the note to record and runs nothing: an empty `MASON_EXIT_ONLY` must never mean "every
+/// script". The copy is marked narrowed, so it records no evidence.
+pub fn narrow_exit_for_landing(suite: &Suite, list: &[String]) -> Result<(Suite, String), String> {
+    if list.is_empty() {
+        return Err(format!("{}: {BATCH_NOT_RUN}{LANDING_NO_EXIT}", suite.name));
+    }
+    let mut s = suite.clone();
+    s.command = exit_only_paths_command(&suite.command, list);
+    s.shard_command = suite
+        .shard_command
+        .as_deref()
+        .map(|sc| exit_only_paths_command(sc, list));
+    s.min_tests = 1;
+    s.narrowed = true;
+    let note = format!(
+        "{}: narrowed to the batch's own {} script(s); the nightly full run has the rest",
+        suite.name,
+        list.len()
+    );
+    Ok((s, note))
+}
+
 /// The exit scripts a task's test step runs (decision 1762), as paths: the ones its change adds or
 /// edits relative to its merge base, those that failed in an earlier test step of the task (`reds`,
 /// the names the step kept) and those red in its checks. Not the coverage selection: the landing
@@ -12517,5 +12554,62 @@ mod debt_settle_rules {
             note_excused("checks: excused, quarantined: x"),
             vec!["x".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod landing_exit_tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn exit_suite() -> Suite {
+        let mut s = Suite::new(
+            "exit-scripts-landing",
+            "bash scripts/run-changed-exit-scripts.sh",
+            mason_testing::ParserKind::Regex,
+        );
+        s.min_tests = 3;
+        s
+    }
+
+    #[test]
+    fn an_empty_union_runs_nothing_and_says_so() {
+        assert!(landing_exit_scripts(&[], &[]).is_empty());
+        let why = narrow_exit_for_landing(&exit_suite(), &[]).unwrap_err();
+        assert!(
+            why.contains("not run: no exit scripts in the batch"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn two_members_editing_one_script_name_it_once() {
+        let own = v(&[
+            "scripts/exit/s2.sh",
+            "scripts/exit/s1.sh",
+            "scripts/exit/s2.sh",
+        ]);
+        let red = v(&["scripts/exit/s1.sh", "scripts/exit/s9.sh"]);
+        assert_eq!(
+            landing_exit_scripts(&own, &red),
+            v(&[
+                "scripts/exit/s1.sh",
+                "scripts/exit/s2.sh",
+                "scripts/exit/s9.sh"
+            ])
+        );
+    }
+
+    #[test]
+    fn the_narrowed_suite_names_its_scripts_and_records_no_evidence() {
+        let (s, _) = narrow_exit_for_landing(&exit_suite(), &v(&["scripts/exit/s1.sh"])).unwrap();
+        assert!(s
+            .command
+            .starts_with("MASON_EXIT_ONLY='scripts/exit/s1.sh' "));
+        assert!(s.narrowed);
+        assert_eq!(s.min_tests, 1);
     }
 }
