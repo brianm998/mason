@@ -10020,6 +10020,18 @@ pub fn still_running(output: &str) -> Vec<String> {
     slow
 }
 
+/// How many more times a landing round runs a suite whose only red entries did not run.
+const MAX_CONTINUE_PASSES: usize = 6;
+
+/// Split a red suite's failing names into those that ran and those that never started
+/// (`s12 (not run: out of time; ...)`), by the one parser ([`crate::exhausted::ran`]).
+fn split_not_run(failing: &[String]) -> (Vec<String>, Vec<String>) {
+    failing
+        .iter()
+        .cloned()
+        .partition(|n| crate::exhausted::ran(n))
+}
+
 /// Whether a red suite's feedback is a timeout's: its run was stopped at its time limit.
 fn ran_out_of_time(feedback: &str) -> bool {
     feedback
@@ -10278,10 +10290,29 @@ pub fn run_over(
             }
             None => None,
         };
-        let res = run_suite(&who, &p.path, &lock, def, suite, wt, &tree, &mut |_| {});
+        let mut res = run_suite(&who, &p.path, &lock, def, suite, wt, &tree, &mut |_| {});
         // Whatever the run did not give back as its jobs ended goes now: the next suite takes
         // its own units when it goes to GitHub.
         who.cover.release_units();
+        // A run whose only red entries are scripts that never started (`not run: out of time`)
+        // is unfinished, not red (#2492): the suite is run again, and the scripts that passed
+        // for this tree are kept, so only the rest runs. It goes on while each pass runs more.
+        let mut left_to_continue: Option<usize> = None;
+        let mut passes = 0;
+        while let SuiteRun::Product { failing, .. } = &res {
+            let (_, not_run) = split_not_run(failing);
+            if not_run.is_empty() || not_run.len() != failing.len() {
+                break;
+            }
+            let before = not_run.len();
+            if passes >= MAX_CONTINUE_PASSES || left_to_continue.is_some_and(|l| before >= l) {
+                break;
+            }
+            passes += 1;
+            left_to_continue = Some(before);
+            res = run_suite(&who, &p.path, &lock, def, suite, wt, &tree, &mut |_| {});
+            who.cover.release_units();
+        }
         drop(runners);
         if full && !matches!(res, SuiteRun::Gone | SuiteRun::Network { .. }) {
             note_full_run(&p.id);
@@ -10343,13 +10374,26 @@ pub fn run_over(
                 if ran_out_of_time(&feedback) {
                     out.timed_out.insert(name.clone());
                 }
-                if failing.is_empty() {
-                    if let Some(names) = timeout_names(&feedback) {
+                // Scripts that never started are no failure: red only for those that ran.
+                let (ran, not_run) = split_not_run(&failing);
+                if ran.is_empty() {
+                    if !not_run.is_empty() {
+                        out.notes.push(format!(
+                            "{name}: unfinished, {} script(s) left to continue: they did not run (out of time), no script that ran failed",
+                            not_run.len()
+                        ));
+                        out.unfinished.insert(name.clone(), not_run);
+                    } else if let Some(names) = timeout_names(&feedback) {
                         out.unfinished.insert(name.clone(), names);
                     }
-                }
-                if !failing.is_empty() {
-                    out.failing.insert(name.clone(), failing);
+                } else {
+                    if !not_run.is_empty() {
+                        out.notes.push(format!(
+                            "{name}: {} script(s) left to continue besides the failures",
+                            not_run.len()
+                        ));
+                    }
+                    out.failing.insert(name.clone(), ran);
                 }
                 out.notes.push(format!("{name}: {}", tail(&feedback, 12)));
             }
@@ -12517,5 +12561,34 @@ mod debt_settle_rules {
             note_excused("checks: excused, quarantined: x"),
             vec!["x".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod not_run_split_tests {
+    use super::split_not_run;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_not_run_lines_are_unfinished() {
+        let (ran, not_run) = split_not_run(&v(&[
+            "s5 (not run: out of time; run the check again to continue)",
+            "s6 (not run: out of time; run the check again to continue)",
+        ]));
+        assert!(ran.is_empty());
+        assert_eq!(not_run.len(), 2);
+    }
+
+    #[test]
+    fn a_real_failure_stays_red_alone() {
+        let (ran, not_run) = split_not_run(&v(&[
+            "s02",
+            "s5 (not run: out of time; run the check again to continue)",
+        ]));
+        assert_eq!(ran, v(&["s02"]));
+        assert_eq!(not_run.len(), 1);
     }
 }
