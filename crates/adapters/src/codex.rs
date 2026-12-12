@@ -707,6 +707,8 @@ mod tests {
         (c.args, c.cwd)
     }
 
+    // Unix-only: the fixture makes a symlink with std::os::unix.
+    #[cfg(unix)]
     #[test]
     fn the_workdir_is_resolved_and_a_linked_worktrees_git_dirs_are_writable() {
         let root = tmp("linked");
