@@ -97,6 +97,7 @@ path = "$root/repo"
 base = "main"
 remote = "origin"
 test = "true"
+claude_bin = "$PWD/$bin/fake-claude"
 
 [self]
 max_open = 1
@@ -105,6 +106,7 @@ max_steps = 1
 
 [tracker]
 kind = "github"
+refine = "off"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
 token = "env:FAKE_GITHUB_TOKEN"
@@ -115,12 +117,14 @@ path = "$root/repo2"
 base = "main"
 remote = "origin"
 test = "true"
+claude_bin = "$PWD/$bin/fake-claude"
 
 [self]
 max_open = 1
 
 [tracker]
 kind = "github"
+refine = "off"
 api = "http://127.0.0.1:$port2"
 repo = "o/r2"
 token = "env:FAKE_GITHUB_TOKEN"

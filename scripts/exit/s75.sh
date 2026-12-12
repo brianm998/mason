@@ -86,9 +86,11 @@ path = "$root/repo"
 base = "main"
 remote = "origin"
 test = "true"
+claude_bin = "$PWD/$bin/fake-claude"
 
 [tracker]
 kind = "github"
+refine = "off"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
 token = "env:FAKE_GITHUB_TOKEN"
