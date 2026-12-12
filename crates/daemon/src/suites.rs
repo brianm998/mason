@@ -733,7 +733,7 @@ fn run_hosted_resuming(
                     &env,
                     nid,
                     &mut refused,
-                    place.map(|(_, s)| s),
+                    place,
                 )?
             }
             crate::remote::Executor::Local => None,
@@ -764,7 +764,7 @@ fn run_hosted_resuming(
                     &env,
                     &room.nid,
                     &mut refused,
-                    place.map(|(_, s)| s),
+                    place,
                 )? {
                     return Ok(ran);
                 }
@@ -958,7 +958,7 @@ fn off_machine_until_placed(
             )?,
             rm::Executor::Node { nid, .. } => run_on_node(
                 d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env, nid,
-                refused, suite,
+                refused, place,
             )?,
             rm::Executor::Local => None,
         };
@@ -980,7 +980,7 @@ fn off_machine_until_placed(
             if let Some(room) = crate::nodes::best_room(d, project, suite) {
                 ran = run_on_node(
                     d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env,
-                    &room.nid, refused, suite,
+                    &room.nid, refused, place,
                 )?;
             }
         }
@@ -1228,7 +1228,7 @@ fn run_on_node(
     env: &[(String, String)],
     nid: &str,
     refused: &mut Option<String>,
-    placed: Option<&Suite>,
+    place: Option<(Option<TaskId>, &Suite)>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let Some(base_ref) = rm::base_ref_of(d, project) else {
@@ -1241,7 +1241,7 @@ fn run_on_node(
     );
     // A rerun watches no suite: it is still that suite's, for what a node needs to run it.
     if spec.suite.is_empty() {
-        spec.suite = placed.map(|s| s.name.clone()).unwrap_or_default();
+        spec.suite = place.map(|(_, s)| s.name.clone()).unwrap_or_default();
     }
     let stop = || match check() {
         Stop::No => None,
@@ -1270,16 +1270,56 @@ fn run_on_node(
             suite_counts(d, run, &name, l);
         }
     };
-    match crate::node_exec::execute(
-        d,
-        Some(nid),
-        &spec,
-        cwd,
-        &base_ref,
-        log_dir,
-        &stop,
-        &mut on_output,
-    ) {
+    // A task's test step of a suite with shards is split as its checks are: the shards the node
+    // has no room for go to GitHub (#2429). The suite decides it, not the node.
+    let outcome = match place.filter(|(t, _)| t.is_some()) {
+        Some((task, suite)) => {
+            let guard = check.clone();
+            let cs = crate::hostedcheck::CheckSpec {
+                id_prefix: id.to_string(),
+                log_dir: log_dir.to_path_buf(),
+                cmd: cmd.to_string(),
+                build: build.map(str::to_string),
+                cwd: cwd.to_path_buf(),
+                env: env.to_vec(),
+                limit,
+                tree: crate::hostedcheck::tree_key(cwd),
+                stop: Some(Arc::new(move || match guard() {
+                    Stop::No => None,
+                    _ => Some("the step's run ended".to_string()),
+                })),
+                holds: Default::default(),
+                label: format!(
+                    "{} {id}",
+                    task.map_or_else(String::new, |t| format!("#{}", t.0))
+                ),
+                place: Some((task, Box::new(suite.clone()))),
+                global: false,
+            };
+            crate::hostedcheck::execute_on_node(
+                d,
+                &cs,
+                project,
+                &spec,
+                nid,
+                &base_ref,
+                &stop,
+                &mut on_output,
+            )
+            .0
+        }
+        None => crate::node_exec::execute(
+            d,
+            Some(nid),
+            &spec,
+            cwd,
+            &base_ref,
+            log_dir,
+            &stop,
+            &mut on_output,
+        ),
+    };
+    match outcome {
         Ok(rm::Outcome::Done(f)) => {
             let ran = remote_ran(f, watch);
             if let (Some(r), Some(w), true) = (run, watch, build.is_some() && ran.code == 0) {

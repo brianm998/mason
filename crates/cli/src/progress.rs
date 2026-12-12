@@ -164,9 +164,8 @@ pub fn record_of(c: &ProgressCell) -> Value {
 /// line for each (or its full JSON record with `json`). Ends when the task is over, or when the
 /// daemon goes away.
 pub fn watch(d: &Daemon, task: Option<u64>, json: bool) -> Result<(), String> {
-    use mason_protocol::client::Client;
     use mason_protocol::Encoding;
-    let mut c = Client::connect(d.port, Encoding::Json)?;
+    let mut c = d.connect(Encoding::Json)?;
     c.hello(0, false)?;
     let (views, id) = match task {
         Some(t) => (vec![ViewKind::TaskDetail], t),

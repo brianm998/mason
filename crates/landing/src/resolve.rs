@@ -156,7 +156,7 @@ pub fn keeps_added(base: &str, ours: &str, theirs: &str, merged: &str) -> bool {
 }
 
 fn stage(wt: &Path, n: u8, path: &str) -> Option<String> {
-    let mut cmd = git::command();
+    let mut cmd = git::command_in(wt);
     cmd.args(["show", &format!(":{n}:{path}")]).current_dir(wt);
     let o = crate::proc::output(&mut cmd, git::default_deadline()).ok()?;
     if !o.status.success() {

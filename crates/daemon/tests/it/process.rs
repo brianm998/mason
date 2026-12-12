@@ -143,11 +143,12 @@ fn doctor_checks_the_setup_and_names_what_is_wrong() {
     assert!(out.contains("`base` is required"), "{out}");
 }
 
-fn http_post(port: u16, path: &str) -> String {
+fn http_post(sc: &Scratch, port: u16, path: &str) -> String {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(
         s,
-        "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-mason-secret: {}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        owner_secret_in(&sc.data_dir)
     )
     .unwrap();
     let mut out = String::new();
@@ -167,6 +168,7 @@ fn the_watchdog_notices_when_the_event_loop_is_blocked() {
         serde_json::from_str(&std::fs::read_to_string(s.data_dir.join("daemon.json")).unwrap())
             .unwrap();
     let reply = http_post(
+        &s,
         info["port"].as_u64().unwrap() as u16,
         "/debug/stall?ms=1200",
     ); // blocks the loop on purpose
@@ -183,7 +185,12 @@ fn the_watchdog_notices_when_the_event_loop_is_blocked() {
     let info: Value =
         serde_json::from_str(&std::fs::read_to_string(s2.data_dir.join("daemon.json")).unwrap())
             .unwrap();
-    assert!(http_post(info["port"].as_u64().unwrap() as u16, "/debug/stall?ms=10").contains("404"));
+    assert!(http_post(
+        &s2,
+        info["port"].as_u64().unwrap() as u16,
+        "/debug/stall?ms=10"
+    )
+    .contains("404"));
 }
 
 #[test]

@@ -340,12 +340,15 @@ impl GitHostAdapter for FakeHost {
         })
     }
 
-    fn merge_pr(&self, n: u64) -> Result<(), ApiError> {
+    fn merge_pr(&self, n: u64, sha: &str) -> Result<(), ApiError> {
         let mut v = self.read(n)?;
         if v["state"] != "open" {
             return Err(invalid("the PR is not open"));
         }
         let head = self.head_sha(v["head"].as_str().unwrap_or(""))?;
+        if head != sha {
+            return Err(invalid("the PR's head is not the commit to merge"));
+        }
         if self.checks_of(&head).0 != Checks::Green {
             return Err(invalid("checks have not passed"));
         }

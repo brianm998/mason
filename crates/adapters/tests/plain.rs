@@ -34,7 +34,7 @@ fn the_plain_kit_catches_a_host_that_pretends() {
         fn pr_status(&self, _: u64) -> Result<PrStatus, ApiError> {
             Err(ApiError::new(ErrorKind::Unavailable, "x"))
         }
-        fn merge_pr(&self, _: u64) -> Result<(), ApiError> {
+        fn merge_pr(&self, _: u64, _: &str) -> Result<(), ApiError> {
             Ok(())
         }
         fn enqueue(&self, _: u64) -> Result<(), ApiError> {
