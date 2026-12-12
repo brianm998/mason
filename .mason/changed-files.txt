@@ -1,0 +1,15 @@
+.mason/landing.toml
+.mason/run.json
+crates/daemon/src/ci_schedule.rs
+crates/daemon/src/introspect.rs
+crates/daemon/src/landing.rs
+crates/daemon/src/lib.rs
+crates/daemon/src/suites.rs
+crates/daemon/src/whole_every.rs
+crates/daemon/tests/it/ci_schedule.rs
+crates/daemon/tests/it/forced_whole_batch.rs
+crates/daemon/tests/it/main.rs
+crates/landing/src/config.rs
+docs/decisions/2282-forced-whole-batch.md
+docs/stages/s2507.md
+scripts/exit/s2507.sh
