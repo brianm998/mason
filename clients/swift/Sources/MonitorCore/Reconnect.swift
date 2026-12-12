@@ -11,12 +11,16 @@ public struct DaemonInfo: Equatable, Sendable {
     /// Where to connect when it is not loopback: the host chosen for this attempt (remote
     /// connections only). It never counts toward `replaces`.
     public var host: String?
+    /// The loopback owner secret (`owner.secret` beside `daemon.json`), sent as `x-mason-secret`.
+    /// nil for a remote connection and for a hand-given port. It never counts toward `replaces`.
+    public var secret: String?
 
-    public init(port: UInt16, pid: Int? = nil, startedMs: Int? = nil, host: String? = nil) {
+    public init(port: UInt16, pid: Int? = nil, startedMs: Int? = nil, host: String? = nil, secret: String? = nil) {
         self.port = port
         self.pid = pid
         self.startedMs = startedMs
         self.host = host
+        self.secret = secret
     }
 
     /// A different daemon (or a restarted one) than `old`. A hand-given port has no
@@ -90,8 +94,14 @@ final class URLSessionSocket: MonitorSocket {
     private let session = URLSession(configuration: .ephemeral)
     private var task: URLSessionWebSocketTask?
 
-    func open(port: UInt16) {
-        let t = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(port)/ws")!)
+    func open(port: UInt16) { open(info: DaemonInfo(port: port)) }
+
+    func open(info: DaemonInfo) {
+        // The daemon refuses any request with an `Origin`; URLSession adds none to a WebSocket
+        // task (not checked on a device: a refusal would show as a 403 here).
+        var req = URLRequest(url: URL(string: "ws://127.0.0.1:\(info.port)/ws")!)
+        if let secret = info.secret { req.setValue(secret, forHTTPHeaderField: "x-mason-secret") }
+        let t = session.webSocketTask(with: req)
         // URLSession refuses a message over 1 MiB by default; the daemon's first view of a busy
         // pipeline is larger (2026-11-15: 40 tasks landing, "Message too long" on every connect).
         t.maximumMessageSize = monitorMaxMessage

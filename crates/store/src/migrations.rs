@@ -1378,6 +1378,12 @@ const STEPS: &[&str] = &[
     "ALTER TABLE debts ADD COLUMN red_tests TEXT NOT NULL DEFAULT '';
      ALTER TABLE debts ADD COLUMN red_streak INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE debts ADD COLUMN stuck_at INTEGER NOT NULL DEFAULT 0;",
+    // The event kinds ever appended (#2376), newline-separated, so a loader can tell whether a
+    // runtime can read this database without opening it. Filled once from the log here; `persist`
+    // adds a kind when it is new.
+    "INSERT OR REPLACE INTO meta(key, value)
+         SELECT 'kinds', COALESCE(group_concat(kind, char(10)), '')
+         FROM (SELECT DISTINCT kind FROM events ORDER BY kind);",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

@@ -2,7 +2,7 @@
 
 //! s512: reds of one test class on one base commit file one task, not one each.
 
-mod support;
+use crate::support;
 use mason_core::*;
 use mason_daemon::basecheck::{record_red, Fix, Seen};
 use serde_json::json;

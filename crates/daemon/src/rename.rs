@@ -10,7 +10,6 @@ use crate::daemon::Daemon;
 use mason_core::{EventKind, State};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 /// The landing worktrees of `name`: `l/<name>-b<N>`, and no other project's.
@@ -38,7 +37,7 @@ fn named_branches(repo: &Path, name: &str) -> Vec<String> {
         format!("refs/heads/mason/int/{name}/*"),
         format!("refs/heads/mason/ci/{name}-*"),
     ];
-    let mut cmd = Command::new("git");
+    let mut cmd = mason_landing::git::command_in(repo);
     cmd.arg("-C")
         .arg(repo)
         .args(["for-each-ref", "--format=%(refname:short)"]);
@@ -165,7 +164,7 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .insert(pid, leaked);
         for t in &trees {
-            let ok = Command::new("git")
+            let ok = mason_landing::git::command_in(&cfg.path)
                 .arg("-C")
                 .arg(&cfg.path)
                 .args(["worktree", "remove", "--force"])
@@ -176,7 +175,7 @@ impl Daemon {
                 tracing::warn!(tree = %t.display(), "could not remove the old landing worktree");
             }
         }
-        let _ = Command::new("git")
+        let _ = mason_landing::git::command_in(&cfg.path)
             .arg("-C")
             .arg(&cfg.path)
             .args(["worktree", "prune"])

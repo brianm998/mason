@@ -107,7 +107,7 @@ impl Host for Plain {
     fn bump_branch(&self, _t: &Train) -> Option<String> {
         None
     }
-    fn bump(&self, _: &Train, _: &str, _: u64, _: &str, _: &str) -> Result<String, String> {
+    fn bump(&self, _: &Train, _: &str, _: u64, _: &str, _: &str) -> Result<Option<String>, String> {
         Err("no bump".into())
     }
     fn revert_bump(&self, _c: &str) -> Result<(), String> {

@@ -1,0 +1,14 @@
+[
+ {
+  "method": "PUT",
+  "url": "/pulls/7/merge",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "merged": true,
+    "sha": "bbb222"
+   }
+  }
+ }
+]

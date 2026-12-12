@@ -48,7 +48,7 @@ port=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['port'
 pid_before=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['pid'])" "$root/d/daemon.json")
 owner=${USER:-$(id -un)}
 api() {  # WHO METHOD PATH [BODY]: prints the status code, body in $root/out
-  curl -s -o "$root/out" -w '%{http_code}' -X "$2" -H "x-mason-as: $1" -H 'content-type: application/json' \
+  curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s -o "$root/out" -w '%{http_code}' -X "$2" -H "x-mason-as: $1" -H 'content-type: application/json' \
     ${4:+--data "$4"} "http://127.0.0.1:$port$3"
 }
 until [ "$(api "$owner" GET /projects/scratch/settings)" = 200 ]; do kill -0 "$daemon" || fail "masond exited"; sleep 0.2; done

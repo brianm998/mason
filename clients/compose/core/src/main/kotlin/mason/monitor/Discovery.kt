@@ -30,6 +30,7 @@ object Discovery {
         val text = runCatching { file.readText() }.getOrNull() ?: return null
         fun num(key: String) = Regex("\"$key\"\\s*:\\s*(\\d+)").find(text)?.groupValues?.get(1)?.toLongOrNull()
         val port = num("port")?.toInt() ?: return null
-        return DaemonInfo(port, num("pid"), num("started_ms"))
+        val secret = runCatching { File(file.parentFile, "owner.secret").readText().trim() }.getOrNull()
+        return DaemonInfo(port, num("pid"), num("started_ms"), secret = secret)
     }
 }

@@ -43,7 +43,7 @@ use tokio_rustls::rustls::{DigitallySignedStruct, DistinguishedName, SignatureSc
 pub const DEFAULT_NODE_PORT: u16 = 7425;
 
 /// The node protocol. A coordinator and a node that disagree do not work together.
-pub const NODE_PROTO: u32 = 1;
+pub const NODE_PROTO: u32 = 2;
 
 /// The one route a coordinator uses to bring a node up to date. It is not versioned by
 /// [`NODE_PROTO`]: a node on any protocol must be able to take a runtime from a coordinator on
@@ -90,6 +90,8 @@ pub struct NodeInfo {
 pub struct NodeState {
     dir: PathBuf,
     pairing: Mutex<Pairing>,
+    /// Key exchanges started and not yet confirmed (task 2377).
+    sessions: Mutex<crate::node_pake::Sessions>,
     info: Mutex<Option<NodeInfo>>,
     coordinators: Mutex<Option<Vec<Coordinator>>>,
     /// The settings each coordinator last sent, by fingerprint. Memory only: a node restarted
@@ -114,6 +116,7 @@ impl NodeState {
         NodeState {
             dir: data_dir.join("node"),
             pairing: Mutex::new(Pairing::default()),
+            sessions: Mutex::new(crate::node_pake::Sessions::default()),
             info: Mutex::new(None),
             coordinators: Mutex::new(None),
             settings: Mutex::new(BTreeMap::new()),
@@ -1089,7 +1092,8 @@ impl ClientCertVerifier for AnyClientCert {
     }
 }
 
-fn server_config(
+/// The listener's TLS settings (public for the tests' relay).
+pub fn server_config(
     cert: Vec<u8>,
     key: Vec<u8>,
 ) -> std::io::Result<Arc<tokio_rustls::rustls::ServerConfig>> {
@@ -1120,7 +1124,7 @@ pub fn txt_record(fingerprint: &str, nid: &str, port: u16, arch: &str) -> BTreeM
 
 /// Accept TLS connections and serve the node's routes on them, each request carrying the
 /// fingerprint of the certificate its connection presented.
-async fn serve(
+pub async fn serve(
     listener: tokio::net::TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
     app: Router,
@@ -1233,7 +1237,9 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .layer(axum::middleware::from_fn_with_state(d.clone(), guard))
         .with_state(d.clone());
     Router::new()
-        .route("/node-pair", post(pair))
+        .route("/node-pair", post(pair_retired))
+        .route("/node-pair/start", post(pair_start))
+        .route("/node-pair/finish", post(pair_finish))
         .with_state(d)
         .merge(guarded)
 }
@@ -1276,9 +1282,28 @@ pub fn coordinator_key(name: &str) -> String {
     format!("{head}-{:08x}", h & 0xffff_ffff)
 }
 
-/// `POST /node-pair {code, name}`: a coordinator that has the code. Its certificate, which the
-/// handshake gave us, is what gets trusted.
-async fn pair(
+/// `POST /node-pair`: retired. The code used to be sent here in the clear, and a machine that
+/// relayed it could pair itself as a coordinator.
+async fn pair_retired() -> Res {
+    Err(fail(
+        410,
+        "update the coordinator; pairing now proves both certificates",
+    ))
+}
+
+fn pair_err(e: PairError) -> (StatusCode, Json<Value>) {
+    let status = match e {
+        PairError::Malformed | PairError::Wrong => 400,
+        PairError::Expired => 410,
+        PairError::Locked => 429,
+    };
+    fail(status, e.message())
+}
+
+/// `POST /node-pair/start {name, team_id, msg}`: the coordinator's first key-exchange message.
+/// The pending code is taken out and spent here, so a session has exactly one guess; the
+/// session is kept under the coordinator's certificate fingerprint and a fresh id.
+async fn pair_start(
     State(d): State<Arc<Daemon>>,
     Extension(PeerFp(fp)): Extension<PeerFp>,
     Json(b): Json<Value>,
@@ -1286,36 +1311,112 @@ async fn pair(
     if fp.is_empty() {
         return Err(fail(400, "no client certificate"));
     }
-    let code = b["code"].as_str().unwrap_or_default().to_string();
+    let Some(info) = d.node.info() else {
+        return Err(fail(409, "this daemon is not serving as a node"));
+    };
     let name = coordinator_key(b["name"].as_str().unwrap_or_default());
     if name.is_empty() {
         return Err(fail(400, "the coordinator needs a name"));
     }
-    let now = now_ms();
-    d.node
-        .pairing
-        .lock()
-        .map_err(|_| fail(500, "internal error"))?
-        .attempt(&code, now)
-        .map_err(|e| {
-            let status = match e {
-                PairError::Malformed | PairError::Wrong => 400,
-                PairError::Expired => 410,
-                PairError::Locked => 429,
-            };
-            fail(status, e.message())
-        })?;
-    // The team the coordinator is signed by, which a runtime it sends must be signed by too.
+    let their = b["msg"]
+        .as_str()
+        .and_then(crate::node_pake::from_hex)
+        .ok_or_else(|| fail(400, "the pairing message is malformed"))?;
     let team = b["team_id"]
         .as_str()
         .filter(|t| !t.is_empty() && t.len() <= 20 && t.bytes().all(|c| c.is_ascii_alphanumeric()))
         .map(String::from);
+    let now = now_ms();
+    // A session that was never finished voids its code: that is a miss.
+    let stale = d
+        .node
+        .sessions
+        .lock()
+        .map_err(|_| fail(500, "internal error"))?
+        .expire(now, mason_core::access::CODE_TTL_MS);
+    let mut pairing = d
+        .node
+        .pairing
+        .lock()
+        .map_err(|_| fail(500, "internal error"))?;
+    for _ in 0..stale {
+        pairing.note_miss();
+    }
+    let (code, _role) = pairing.take(now).map_err(pair_err)?;
+    drop(pairing);
+    let (x, msg) = crate::node_pake::start_b(&code, &fp, &info.fingerprint);
+    let keyed = match x.finish(&their) {
+        Ok(k) => k,
+        Err(e) => {
+            if let Ok(mut p) = d.node.pairing.lock() {
+                p.note_miss();
+            }
+            return Err(fail(400, e));
+        }
+    };
+    let id = crate::node_pake::new_session_id().map_err(|e| fail(500, e))?;
     d.node
-        .add_coordinator(&fp, &name, now, team)
+        .sessions
+        .lock()
+        .map_err(|_| fail(500, "internal error"))?
+        .insert(crate::node_pake::Session {
+            id: id.clone(),
+            peer: fp,
+            keyed,
+            name,
+            team,
+            started_ms: now,
+        });
+    Ok(Json(
+        json!({"session": id, "msg": crate::node_pake::to_hex(&msg)}),
+    ))
+}
+
+/// `POST /node-pair/finish {session, confirm}`: the coordinator proves it has the key. The
+/// session is used up either way; a wrong confirmation counts as a miss. Only a right one
+/// trusts the certificate that presented it.
+async fn pair_finish(
+    State(d): State<Arc<Daemon>>,
+    Extension(PeerFp(fp)): Extension<PeerFp>,
+    Json(b): Json<Value>,
+) -> Res {
+    let id = b["session"].as_str().unwrap_or_default();
+    let confirm = b["confirm"]
+        .as_str()
+        .and_then(crate::node_pake::from_hex)
+        .unwrap_or_default();
+    let now = now_ms();
+    let session = d
+        .node
+        .sessions
+        .lock()
+        .map_err(|_| fail(500, "internal error"))?
+        .take(&fp, id);
+    let Some(s) = session else {
+        return Err(fail(410, "no such pairing session; start again"));
+    };
+    if now.saturating_sub(s.started_ms) >= mason_core::access::CODE_TTL_MS {
+        if let Ok(mut p) = d.node.pairing.lock() {
+            p.note_miss();
+        }
+        return Err(pair_err(PairError::Expired));
+    }
+    if !s.keyed.check_a(&confirm) {
+        if let Ok(mut p) = d.node.pairing.lock() {
+            p.note_miss();
+        }
+        return Err(fail(
+            400,
+            "the pairing confirmation did not match; the code is spent, ask for a new one",
+        ));
+    }
+    d.node
+        .add_coordinator(&fp, &s.name, now, s.team.clone())
         .map_err(|e| fail(409, e))?;
-    tracing::info!(coordinator = %name, "coordinator paired");
+    tracing::info!(coordinator = %s.name, "coordinator paired");
     let info = d.node.info();
     Ok(Json(json!({
+        "confirm": crate::node_pake::to_hex(&s.keyed.confirm_b()),
         "nid": info.as_ref().map(|i| i.nid.clone()),
         "name": lan::hostname(),
         "fingerprint": info.map(|i| i.fingerprint),
@@ -1844,7 +1945,7 @@ pub async fn issue_code(State(d): State<Arc<Daemon>>) -> Res {
         .pairing
         .lock()
         .map_err(|_| fail(500, "internal error"))?
-        .issue(code.clone(), Role::Owner, now_ms());
+        .issue_only(code.clone(), Role::Owner, now_ms());
     Ok(Json(json!({
         "code": code,
         "expires_in_s": mason_core::access::CODE_TTL_MS / 1000,

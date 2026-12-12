@@ -99,10 +99,18 @@ fn a_refused_push_holds_landing_and_choosing_a_key_lets_the_batch_land() {
     .unwrap_err();
     assert!(err.contains("landing stays held"), "{err}");
     assert!(paused(&w.d, "scratch", What::Landing).is_some());
-    let cfg = mason_landing::git::run(&repo, &["config", "--local", "core.sshCommand"]).unwrap();
+    // The key is chosen in the registration file; the repository's `.git/config` (which an
+    // agent can write) is not touched.
+    let reg = std::fs::read_to_string(w.s.config_dir.join("projects/scratch.toml")).unwrap();
     assert!(
-        cfg.contains("id_test") && cfg.contains("IdentitiesOnly=yes"),
-        "{cfg}"
+        reg.contains("ssh_command")
+            && reg.contains("id_test")
+            && reg.contains("IdentitiesOnly=yes"),
+        "{reg}"
+    );
+    assert!(
+        mason_landing::git::run(&repo, &["config", "--local", "--get", "core.sshCommand"]).is_err(),
+        "core.sshCommand is not written to .git/config"
     );
 
     // One that gets through lifts it; the owner's fix lets pushes through too.

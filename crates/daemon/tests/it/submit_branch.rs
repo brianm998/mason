@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Task 2202: `mason task submit`. A pushed hand-made branch becomes a task that starts at the
-//! test step and lands; one that changes a workflow waits for the owner first and then runs with
-//! its own workflow; an unpushed, merged or task-owned branch is refused. State is polled.
+//! test step and lands; one that changes a workflow lands without a wait and with the base's
+//! workflows, or under `[self] holds = "owner"` waits for the owner first and then runs with its
+//! own workflow; an unpushed, merged or task-owned branch is refused. State is polled.
 
 use crate::support;
 use mason_core::*;
@@ -45,9 +46,14 @@ fn post(d: &Arc<Daemon>, who: &str, path: &str, body: Value) -> (u16, Value) {
 }
 
 fn world_open() -> W {
+    world_open_with("")
+}
+
+/// [`world_open`], with `extra` added to the project's registration.
+fn world_open_with(extra: &'static str) -> W {
     let w = world_full(
         "mode = \"direct\"\nwindow = \"0s\"\n",
-        &|_| String::new(),
+        &|_| extra.to_string(),
         &[],
         "true",
         true,
@@ -183,8 +189,8 @@ fn skipping_review_is_the_owners_alone() {
 }
 
 #[test]
-fn a_branch_that_changes_a_workflow_waits_for_the_owner_and_then_runs_its_own() {
-    let w = world_open();
+fn under_holds_owner_a_branch_that_changes_a_workflow_waits_for_the_owner_and_then_runs_its_own() {
+    let w = world_open_with("[self]\nholds = \"owner\"\n");
     hand(
         &w.s,
         "fix/workflow",
@@ -218,6 +224,38 @@ fn a_branch_that_changes_a_workflow_waits_for_the_owner_and_then_runs_its_own() 
     assert_eq!(code, 200, "{r}");
     assert!(mason_daemon::submit::workflows_from_branch(&w.d, t.0));
     wait_for("it to land", 120, || w.landed(t));
+    assert_eq!(
+        sh(&w.s.origin, &["show", "main:.github/workflows/ci.yml"]),
+        "name: ci-fixed"
+    );
+}
+
+#[test]
+fn by_default_a_branch_that_changes_a_workflow_lands_without_a_wait_and_with_the_base_workflows() {
+    let w = world_open();
+    hand(
+        &w.s,
+        "fix/workflow",
+        &[(".github/workflows/ci.yml", "name: ci-fixed\n")],
+        true,
+    );
+    let (code, r) = submit(&w, "fix/workflow");
+    assert_eq!(code, 200, "{r}");
+    let t = TaskId(r["task"].as_u64().unwrap());
+    // No `[self]`, so `holds = "review"`: the protected change is recorded, not waited on.
+    wait_for("it to land", 120, || w.landed(t));
+    let hold = w.d.store.hold(t.0).unwrap().unwrap();
+    assert!(
+        hold.reasons.contains(".github/workflows/ci.yml"),
+        "{}",
+        hold.reasons
+    );
+    assert_eq!(
+        hold.approved_by.as_deref(),
+        Some(mason_daemon::submit::REVIEWED)
+    );
+    // Nobody approved it, so its own workflows never ran in its checks.
+    assert!(!mason_daemon::submit::workflows_from_branch(&w.d, t.0));
     assert_eq!(
         sh(&w.s.origin, &["show", "main:.github/workflows/ci.yml"]),
         "name: ci-fixed"

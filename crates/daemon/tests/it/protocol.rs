@@ -67,6 +67,7 @@ fn serve(d: &Arc<Daemon>) -> u16 {
             .map(|p| port = p as u16)
             .is_some()
     });
+    support::remember_secret(port, d);
     port
 }
 
@@ -132,7 +133,7 @@ fn views_of(msgs: &[ServerMessage]) -> Vec<View> {
 fn a_new_client_gets_a_snapshot_in_either_encoding() {
     for enc in [Encoding::Json, Encoding::Protobuf] {
         let (_d, port, _dir) = demo();
-        let mut c = Client::connect(port, enc).unwrap();
+        let mut c = support::connect(port, enc).unwrap();
         let w = c.hello(0, false).unwrap();
         assert_eq!(w.resume, ResumeKind::Snapshot as i32, "{enc:?}");
         assert!(w.demo && w.protocol == PROTOCOL);
@@ -153,7 +154,7 @@ fn a_new_client_gets_a_snapshot_in_either_encoding() {
 #[test]
 fn the_welcome_names_the_daemons_build_and_the_oldest_client_it_serves() {
     let (_d, port, _dir) = demo();
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     let w = c.hello(0, false).unwrap();
     assert_eq!(w.version, "dev", "not started from a runtime");
     assert_eq!(w.min_protocol, mason_protocol::MIN_PROTOCOL);
@@ -163,7 +164,7 @@ fn the_welcome_names_the_daemons_build_and_the_oldest_client_it_serves() {
 fn a_client_too_old_gets_a_welcome_it_can_read_then_an_explanation_and_no_views() {
     for enc in [Encoding::Json, Encoding::Protobuf] {
         let (_d, port, _dir) = demo();
-        let mut c = Client::connect(port, enc).unwrap();
+        let mut c = support::connect(port, enc).unwrap();
         let w = c.hello_as(0, 0, false).unwrap();
         assert_eq!(
             (w.min_protocol, w.protocol),
@@ -187,7 +188,7 @@ fn a_client_too_old_gets_a_welcome_it_can_read_then_an_explanation_and_no_views(
 #[test]
 fn a_client_that_reconnects_gets_only_what_it_missed() {
     let (d, port, _dir) = demo();
-    let mut a = Client::connect(port, Encoding::Json).unwrap();
+    let mut a = support::connect(port, Encoding::Json).unwrap();
     a.hello(0, false).unwrap();
     collect(&mut a, Duration::from_secs(2), |m| !m.is_empty());
     // Two steps while connected: the client sees every event and remembers the last.
@@ -213,7 +214,7 @@ fn a_client_that_reconnects_gets_only_what_it_missed() {
     assert!(total > last);
 
     // It comes back with its last sequence number: only the missed events.
-    let mut b = Client::connect(port, Encoding::Json).unwrap();
+    let mut b = support::connect(port, Encoding::Json).unwrap();
     let w = b.hello(last, false).unwrap();
     assert_eq!(w.resume, ResumeKind::Events as i32);
     assert_eq!(w.seq, total);
@@ -236,13 +237,13 @@ fn a_client_that_reconnects_gets_only_what_it_missed() {
     assert!(!views_of(&got).is_empty(), "and the views as they stand");
 
     // Up to date: nothing is replayed.
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     let w = c.hello(total, false).unwrap();
     assert_eq!(w.resume, ResumeKind::UpToDate as i32);
     assert!(collect(&mut c, Duration::from_millis(400), |_| false).is_empty());
 
     // Too far ahead (the daemon's data was reset): a snapshot, not a guess.
-    let mut e = Client::connect(port, Encoding::Json).unwrap();
+    let mut e = support::connect(port, Encoding::Json).unwrap();
     assert_eq!(
         e.hello(total + 500, false).unwrap().resume,
         ResumeKind::Snapshot as i32
@@ -252,7 +253,7 @@ fn a_client_that_reconnects_gets_only_what_it_missed() {
 #[test]
 fn live_changes_arrive_as_events_and_fresh_views() {
     let (d, port, _dir) = demo();
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
     collect(&mut c, Duration::from_secs(2), |m| !m.is_empty());
     d.demo_next().unwrap(); // projects
@@ -296,7 +297,7 @@ fn every_entity_carries_its_allowed_actions_why_waiting_and_progress() {
     for _ in 0..5 {
         d.demo_next().unwrap();
     }
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.hello(0, false).unwrap();
     c.subscribe(&[ViewKind::Sidebar, ViewKind::TaskDetail], "", 1)
         .unwrap();
@@ -386,7 +387,7 @@ fn the_task_detail_carries_the_plan_readably_and_as_written() {
         let tdir = dir.path().join("d").join("t").join("1");
         std::fs::create_dir_all(&tdir).unwrap();
         std::fs::write(tdir.join("plan.json"), text).unwrap();
-        let mut c = Client::connect(port, Encoding::Json).unwrap();
+        let mut c = support::connect(port, Encoding::Json).unwrap();
         c.hello(0, false).unwrap();
         c.subscribe(&[ViewKind::Sidebar, ViewKind::TaskDetail], "", 1)
             .unwrap();
@@ -610,7 +611,7 @@ fn a_command_outside_the_allowed_actions_is_refused_and_one_inside_works() {
     for _ in 0..7 {
         d.demo_next().unwrap();
     }
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.hello(0, true).unwrap();
     let cmd = |body| Command {
         id: String::new(),
@@ -672,7 +673,7 @@ fn an_answer_carries_the_card_hash_over_the_socket_too() {
     for _ in 0..4 {
         d.demo_next().unwrap();
     }
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.hello(0, true).unwrap();
     let cmd = |hash: &str, actor: &str| Command {
         id: String::new(),
@@ -710,7 +711,7 @@ fn an_answer_carries_the_card_hash_over_the_socket_too() {
 fn garbage_and_early_commands_get_an_error_not_a_crash() {
     let (_d, port, _dir) = demo();
     // A command before hello.
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.send(&ClientMessage {
         body: Some(client_message::Body::Ping(Ping { nonce: 1 })),
     })
@@ -722,7 +723,7 @@ fn garbage_and_early_commands_get_an_error_not_a_crash() {
         other => panic!("{other:?}"),
     }
     // The wrong protocol version.
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.send(&ClientMessage {
         body: Some(client_message::Body::Hello(Hello {
             protocol: 99,
@@ -752,7 +753,7 @@ fn garbage_and_early_commands_get_an_error_not_a_crash() {
         other => panic!("{other:?}"),
     }
     // Ping works after hello.
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, true).unwrap();
     c.send(&ClientMessage {
         body: Some(client_message::Body::Ping(Ping { nonce: 7 })),
@@ -769,7 +770,7 @@ fn garbage_and_early_commands_get_an_error_not_a_crash() {
 #[test]
 fn a_state_change_reaches_a_local_client_within_250_ms() {
     let (d, port, _dir) = demo();
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
     collect(&mut c, Duration::from_secs(2), |m| !m.is_empty());
     let mut lat = vec![];
@@ -986,7 +987,7 @@ fn a_full_main_pool_does_not_blank_a_new_client_or_stop_updates() {
     std::thread::sleep(Duration::from_millis(300));
     clog(&d.pool, &gate);
     assert!(d.pool.spawn(|| {}).is_err(), "the main pool is full");
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
     let got = collect(&mut c, Duration::from_secs(5), |m| !m.is_empty());
     assert_eq!(snapshot_views(&got), Some(3), "a full snapshot: {got:?}");
@@ -1004,7 +1005,7 @@ fn a_full_main_pool_does_not_blank_a_new_client_or_stop_updates() {
 #[test]
 fn views_owed_while_the_view_pool_is_busy_arrive_when_it_clears_without_another_event() {
     let (d, port, _dir) = demo();
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
     collect(&mut c, Duration::from_secs(2), |m| !m.is_empty());
     let gate = Arc::new(std::sync::Mutex::new(()));
@@ -1044,7 +1045,7 @@ fn a_snapshot_waits_for_the_view_pool_and_is_never_empty() {
     });
     tx.1.recv().unwrap();
     clog(&d.view_pool, &gate);
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
     let got = collect(&mut c, Duration::from_secs(6), |m| !m.is_empty());
     releaser.join().unwrap();
@@ -1059,7 +1060,7 @@ fn a_snapshot_that_cannot_be_computed_closes_the_socket_instead_of_going_out_emp
     clog(&d.view_pool, &gate);
     std::thread::sleep(Duration::from_millis(300));
     clog(&d.view_pool, &gate);
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     // The welcome needs the view pool too, so it may never come: either way,
     // the client sees no snapshot, only a close.
     let hello = c.hello(0, false);
@@ -1107,7 +1108,7 @@ fn a_blocked_command_does_not_stop_pings_or_a_new_task_detail_view() {
     for _ in 0..5 {
         d.demo_next().unwrap();
     }
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
     collect(&mut c, Duration::from_secs(5), |m| !m.is_empty());
     // The command waits in the blocking pool; two of the view pool's threads are held too.
@@ -1163,7 +1164,7 @@ fn a_blocked_command_does_not_stop_pings_or_a_new_task_detail_view() {
 #[test]
 fn a_burst_of_ticks_queues_at_most_one_rebuild_for_a_session() {
     let (d, port, _dir) = demo();
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
     // The snapshot is queued on the view pool after the welcome: wait for it before
     // holding threads.
@@ -1248,7 +1249,7 @@ fn views_are_stamped_and_none_for_the_old_project_follows_the_new_one() {
             .collect()
     }
     let (d, port, _dir) = demo();
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
     collect(&mut c, Duration::from_secs(2), |m| !m.is_empty());
     let kinds = [
@@ -1300,13 +1301,8 @@ fn disk_history_is_served_over_http_and_as_a_view() {
     assert_eq!(h.points[1].readings[0].free_bytes, 38 * gb);
     assert_eq!(h.points[1].readings[0].total_bytes, 100 * gb);
 
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    use std::io::{Read, Write};
-    write!(s, "GET /disk/history?span=5m HTTP/1.0\r\nHost: x\r\n\r\n").unwrap();
-    let mut body = String::new();
-    s.read_to_string(&mut body).unwrap();
     let v: serde_json::Value =
-        serde_json::from_str(body.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        serde_json::from_str(&support::http_get(port, "/disk/history?span=5m")).unwrap();
     assert_eq!(v["volumes"][0]["name"], "alpha");
     assert_eq!(v["points"].as_array().unwrap().len(), 2);
     assert_eq!(v["spanMs"].to_string().trim_matches('"'), "300000");
@@ -1325,7 +1321,7 @@ fn disk_history_is_served_over_http_and_as_a_view() {
 fn changing_the_disk_span_resubscribes() {
     let (d, port, _dir) = demo();
     disk_history_fixture(&d);
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, false).unwrap();
     let spans = |msgs: &[ServerMessage]| -> Vec<u64> {
         views_of(msgs)
@@ -1361,7 +1357,7 @@ fn sidebar_views(msgs: &[ServerMessage]) -> Vec<mason_protocol::SidebarView> {
 #[test]
 fn an_unchanged_view_is_not_sent_again_and_a_changed_one_is() {
     let (d, port, _dir) = live();
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, true).unwrap();
     let kinds = [ViewKind::Sidebar, ViewKind::Usage];
     c.subscribe(&kinds, "", 0).unwrap();
@@ -1446,7 +1442,7 @@ fn history_bodies_come_with_row_bodies_and_the_sidebar_is_sent_once() {
         })
         .unwrap();
     }
-    let mut c = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut c = support::connect(port, Encoding::Protobuf).unwrap();
     c.hello(0, true).unwrap();
     let size = |s: &mason_protocol::SidebarView| {
         let m = ServerMessage {
@@ -1490,7 +1486,7 @@ fn history_bodies_come_with_row_bodies_and_the_sidebar_is_sent_once() {
 #[test]
 fn a_demo_client_gets_all_three_views_at_every_step_even_when_nothing_changed() {
     let (d, port, _dir) = demo();
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     c.hello(0, false).unwrap();
     collect(&mut c, Duration::from_secs(5), |m| !m.is_empty());
     for _ in 0..8 {

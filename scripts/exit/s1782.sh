@@ -170,10 +170,10 @@ PY
 
   # What the Compose client reads: the steps chat's session as the daemon serves it.
   local sid
-  sid=$(curl -s "http://127.0.0.1:$dport/sessions?state=all&task=$t" | python3 -I -c '
+  sid=$(curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s "http://127.0.0.1:$dport/sessions?state=all&task=$t" | python3 -I -c '
 import json, sys
 print([s["id"] for s in json.load(sys.stdin)["sessions"] if s["kind"] == "steps"][0])')
-  curl -s "http://127.0.0.1:$dport/sessions/$sid" > "$base/recorded/$label.json"
+  curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s "http://127.0.0.1:$dport/sessions/$sid" > "$base/recorded/$label.json"
   kill -9 "$daemon" 2>/dev/null || true; daemon=""
 }
 

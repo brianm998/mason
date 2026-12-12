@@ -119,7 +119,14 @@ impl Host for Spy {
     fn bump_branch(&self, t: &Train) -> Option<String> {
         self.inner.bump_branch(t)
     }
-    fn bump(&self, t: &Train, v: &str, b: u64, tag: &str, base: &str) -> Result<String, String> {
+    fn bump(
+        &self,
+        t: &Train,
+        v: &str,
+        b: u64,
+        tag: &str,
+        base: &str,
+    ) -> Result<Option<String>, String> {
         self.inner.bump(t, v, b, tag, base)
     }
     fn revert_bump(&self, c: &str) -> Result<(), String> {
@@ -652,7 +659,8 @@ fn left_after_push(rig: &Rig) {
         .runner
         .host
         .bump(t, "3.0.4", 1, "v3.0.4-1", &base)
-        .unwrap();
+        .unwrap()
+        .expect("a bump commit");
     emit(EventKind::ReleaseProviderRunAttached {
         project: PROJECT,
         train: "scratch".into(),
@@ -868,4 +876,45 @@ fn exit_kill_mid_build() {
     assert_eq!(again.on_origin("VERSION"), "3.0.4");
     assert_eq!(again.on_origin("BUILD"), "1");
     drop(keep);
+}
+
+#[test]
+fn files_already_at_the_values_bump_nothing_and_tag_the_base() {
+    // A train with no build file, like MASON's own: only the version file can hold values.
+    let mut rig = Rig::new();
+    rig.train.build.source = mason_releases::BuildSource::Files(vec![]);
+    std::fs::write(rig.repo.join("VERSION"), "3.0.4\n").unwrap();
+    gi(&rig.repo, &["commit", "-q", "-am", "already there"]);
+    gi(&rig.repo, &["push", "-q", "origin", "main"]);
+    let base = gi(&rig.origin, &["rev-parse", "main"]).trim().to_string();
+    // The host alone: nothing to commit, the base stays.
+    let host = GitHost {
+        project: PROJECT,
+        repo: mason_daemon::releases::version::Repo {
+            path: rig.repo.clone(),
+            base: "main".into(),
+            remote: Some("origin".into()),
+        },
+        judge: rig.stub.clone(),
+        annotated: false,
+        now_ms: now,
+    };
+    let got = host
+        .bump(&rig.train, "3.0.4", 1, "v3.0.4-1", &base)
+        .unwrap();
+    assert_eq!(got, None);
+    assert_eq!(gi(&rig.origin, &["rev-parse", "main"]).trim(), base);
+    assert_eq!(gi(&rig.repo, &["rev-parse", "main"]).trim(), base);
+    // The whole build: tagged on the base, with no bump run.
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.tags(), ["v3.0.4-1"]);
+    assert_eq!(
+        gi(&rig.origin, &["rev-parse", "v3.0.4-1^{commit}"]).trim(),
+        base
+    );
+    assert_eq!(gi(&rig.origin, &["rev-parse", "main"]).trim(), base);
+    let r = rig.records().pop().unwrap();
+    assert!(r.runs.iter().all(|x| x.step != "bump"), "{r:?}");
 }

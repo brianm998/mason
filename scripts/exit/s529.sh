@@ -14,7 +14,7 @@ run() {
     echo "$out" | grep -E '^test result' | tail -1
 }
 
-run "a real daemon serves the volumes of the disk file and a project adds one" -p mason-daemon --test disk_history
+run "a real daemon serves the volumes of the disk file and a project adds one" -p mason-daemon --test it disk_history::
 run "the ring keeps the last reading of a minute and round-trips" -p mason-daemon --lib diskhistory
 run "paths on one volume make one entry" -p mason-daemon --lib disk::tests
 echo "s529 OK"
