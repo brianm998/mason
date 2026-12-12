@@ -12434,7 +12434,10 @@ mod debt_units_tests {
             c.contains("{ cargo test -p x -- --report-time mod::\n}"),
             "{c}"
         );
-        assert!(c.contains("bash scripts/cargo-only.sh run"), "{c}");
+        assert!(
+            c.contains("bash \"${MASON_GATES:-.}/scripts/cargo-only.sh\" run"),
+            "{c}"
+        );
         assert!(c.ends_with("exit $mason_wrap_co"), "{c}");
         assert!(!c.contains("MASON_EXIT_ONLY"), "{c}");
     }
