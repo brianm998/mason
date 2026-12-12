@@ -162,6 +162,7 @@ mod newproject_e2e;
 mod newproject_steps;
 mod newproject_tasks;
 mod nightly_no_narrow_gate;
+mod nightly_red_shards;
 mod node_leftovers;
 mod node_model;
 mod node_warm_slots;

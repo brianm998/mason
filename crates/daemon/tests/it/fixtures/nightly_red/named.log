@@ -1,0 +1,11 @@
+2026-12-11T11:43:14.0040525Z ran on:
+2026-12-11T11:43:14.0040868Z   develop     claude (claude), model sonnet, in 4 out 50, 0.0 min
+2026-12-11T11:43:14.0107630Z nodes are on (prefer nodes)
+2026-12-11T11:43:14.0107862Z studio           127.0.0.1:41033        accepting
+2026-12-11T11:43:14.0135537Z shard  node
+2026-12-11T11:43:14.0161237Z 2026-12-11T11:43:08.051965Z  INFO mason_daemon::http: masond listening on loopback port=39471
+2026-12-11T11:43:14.0161578Z 2026-12-11T11:43:08.196240Z  INFO mason_daemon::nodes: paired with a node node=studio
+2026-12-11T11:43:14.0186276Z a6df18c22f8ed5c0bb56f968cc205e7e8f277688 b76a891e615b1af0d08597e8c3be0b309f2ccd0c refs/heads/main
+2026-12-11T11:43:14.0478950Z FAILED: scripts/exit/s2044.sh
+2026-12-11T11:43:14.0479444Z -- last 40 lines of s2044
+2026-12-11T11:43:14.0479816Z s2044: 56 s
