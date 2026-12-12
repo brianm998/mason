@@ -435,6 +435,23 @@ pub fn measure_volumes(
 /// Why this node cannot take a job now, in plain words, or `None` when it can. The first rule
 /// that fails is named; the order is the plan's (§3.4): switch, heat, the owner's own work,
 /// a free slot, disk. A reading that is not known never refuses.
+/// The swap in use (MB) when it is over the limit; `None` when the limit is
+/// off (0) or the reading is unknown.
+pub fn swap_over_limit(r: &Readings, s: &NodeSettings) -> Option<u64> {
+    r.swap_used_mb
+        .filter(|mb| s.max_swap_used_gb > 0 && *mb > s.max_swap_used_gb * 1024)
+}
+
+/// Swap is over the limit but nothing is running and pressure is normal: the
+/// level is left over, so the node accepts.
+pub fn swap_stale(r: &Readings, s: &NodeSettings) -> bool {
+    swap_over_limit(r, s).is_some()
+        && r.jobs_running == 0
+        && !r
+            .mem_pressure
+            .is_some_and(|l| l > crate::node_mem::NORMAL_PRESSURE)
+}
+
 pub fn why_not(r: &Readings, s: &NodeSettings) -> Option<String> {
     if !r.switch_on {
         return Some(match (r.jobs_running, s.on_switch_off) {
@@ -470,10 +487,9 @@ pub fn why_not(r: &Readings, s: &NodeSettings) -> Option<String> {
             if l >= 4 { "critical" } else { "high" }
         ));
     }
-    if let Some(mb) = r
-        .swap_used_mb
-        .filter(|mb| s.max_swap_used_gb > 0 && *mb > s.max_swap_used_gb * 1024)
-    {
+    // Swap over the limit refuses only under real load; with nothing running it
+    // is a stale level that only a reboot lowers (decision 2245).
+    if let Some(mb) = swap_over_limit(r, s).filter(|_| r.jobs_running > 0) {
         return Some(format!(
             "{:.1} GB of swap in use (limit {} GB)",
             mb as f64 / 1024.0,
@@ -922,6 +938,7 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
     let jobs_running = d.node.jobs.running();
     let g = gather(d, s, jobs_running);
     let why = why_not(&g.readings, s);
+    let stale = swap_stale(&g.readings, s);
     let projects: serde_json::Map<String, Value> = d
         .projects()
         .values()
@@ -955,6 +972,8 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
             "pressure": g.memory.pressure,
             "swap_used_mb": g.memory.swap_used_mb,
             "max_swap_used_gb": s.max_swap_used_gb,
+            "swap_stale": stale,
+            "swap_note": if stale { Some("stale: nothing running") } else { None },
         },
         "leftovers_stopped": d.node.jobs.leftovers_stopped(),
         "disks": g.other_disks.iter().map(|v| json!({
@@ -1973,16 +1992,49 @@ mod tests {
         assert!(why_not(&with(Some(4), None), &s)
             .unwrap()
             .contains("critical"));
-        let w = why_not(&with(Some(1), Some(7782)), &s).unwrap();
-        assert!(
-            w.contains("7.6 GB of swap") && w.contains("limit 4 GB"),
-            "{w}"
-        );
+        // Over the limit with nothing running and normal pressure: stale, accepts.
+        assert_eq!(why_not(&with(Some(1), Some(7782)), &s), None);
+        assert!(swap_stale(&with(Some(1), Some(7782)), &s));
+        assert!(!swap_stale(&with(Some(1), Some(100)), &s));
+        // Over the limit with pressure above normal: the pressure reason.
+        let w = why_not(&with(Some(2), Some(7782)), &s).unwrap();
+        assert!(w.contains("memory pressure"), "{w}");
+        assert!(!swap_stale(&with(Some(2), Some(7782)), &s));
         let off = NodeSettings {
             max_swap_used_gb: 0,
             ..s
         };
         assert_eq!(why_not(&with(Some(1), Some(99_999)), &off), None);
+    }
+
+    #[test]
+    fn swap_over_limit_with_nothing_running_is_stale_and_accepts() {
+        let s = NodeSettings::default();
+        let r = Readings {
+            mem_pressure: Some(1),
+            swap_used_mb: Some(7782),
+            jobs_running: 0,
+            ..ok()
+        };
+        assert_eq!(why_not(&r, &s), None);
+        assert!(swap_stale(&r, &s));
+    }
+
+    #[test]
+    fn swap_over_limit_with_jobs_running_refuses_with_the_limit_wording() {
+        let s = NodeSettings::default();
+        let r = Readings {
+            mem_pressure: Some(1),
+            swap_used_mb: Some(7782),
+            jobs_running: 1,
+            ..ok()
+        };
+        let w = why_not(&r, &s).unwrap();
+        assert!(
+            w.contains("7.6 GB of swap") && w.contains("limit 4 GB"),
+            "{w}"
+        );
+        assert!(!swap_stale(&r, &s));
     }
 
     #[test]

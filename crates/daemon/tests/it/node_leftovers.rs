@@ -103,15 +103,13 @@ echo $! > leftover.pid"#;
     let st = mason_daemon::node_serve::status_value(&d, &NodeSettings::default(), None);
     assert!(st["leftovers_stopped"].as_u64().unwrap_or(0) >= 1, "{st}");
 
-    // Swap over the limit: the node refuses, with the numbers.
+    // Swap over the limit with nothing running and normal pressure is stale: the
+    // node accepts and says why. (The loaded wording is pinned by the unit test
+    // swap_over_limit_with_jobs_running_refuses_with_the_limit_wording.)
     mason_daemon::node_serve::set_switch(&d, true, "test").unwrap();
     std::env::set_var("MASON_TEST_SWAP_USED_MB", "5000");
     let st = mason_daemon::node_serve::status_value(&d, &NodeSettings::default(), None);
     std::env::remove_var("MASON_TEST_SWAP_USED_MB");
-    let why = st["why_not"].as_str().unwrap_or_default().to_string();
-    assert!(
-        why.contains("of swap in use") && why.contains("limit 4 GB"),
-        "{st}"
-    );
-    assert_eq!(st["accepting"], false);
+    assert_eq!(st["accepting"], true, "{st}");
+    assert_eq!(st["memory"]["swap_note"], "stale: nothing running", "{st}");
 }

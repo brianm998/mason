@@ -26,8 +26,11 @@ fn memory_line(r: &serde_json::Value) -> String {
         .map_or("?".to_string(), |mb| {
             format!("{:.1} GB", mb as f64 / 1024.0)
         });
+    let note = r["memory"]["swap_note"]
+        .as_str()
+        .map_or(String::new(), |n| format!(" [{n}]"));
     format!(
-        "memory pressure {level}   swap in use {swap} (limit {} GB)   leftover processes stopped {}",
+        "memory pressure {level}   swap in use {swap} (limit {} GB){note}   leftover processes stopped {}",
         r["memory"]["max_swap_used_gb"],
         r["leftovers_stopped"].as_u64().unwrap_or(0)
     )
