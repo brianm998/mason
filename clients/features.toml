@@ -158,10 +158,10 @@ android_phone = "phone.agent-sessions"
 
 [feature.decision-card-refusals]
 description = "A decision card never swallows a click: a refused answer shows its reason under the options and above the evidence, the pressed option's row shows Sending answer... while the other options and send controls are disabled, a second command for a task with one pending says Still waiting for <label> on this task, and a command with no result after 30 s becomes an error and frees the control"
-platform_reason = "The Compose monitor's decision card still draws only the last result"
+platform_reason = "Only the Android monitor is left: its phone card still draws no refusal"
 android_reason = "The Android monitor shares the Compose card"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
 
