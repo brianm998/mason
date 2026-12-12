@@ -61,7 +61,7 @@ pub fn record(d: &Daemon, p: &crate::config::ProjectCfg) -> Record {
     }
 }
 
-/// Why the batch being verified runs whole, or `None` when it is not due (or there is no rule).
+/// Why the batch being verified (counted as the next landing) runs whole, or `None` when it is not due (or there is no rule).
 pub fn forced_reason(
     d: &Daemon,
     p: &crate::config::ProjectCfg,
@@ -70,7 +70,9 @@ pub fn forced_reason(
 ) -> Option<String> {
     let rule = cfg.whole_every()?;
     let r = record(d, p);
-    whole_due(r.landings_since, r.last_whole_ms, now, &rule)
+    // The batch being verified is the next landing: with `landings = 2` the second batch since a
+    // whole run is the whole one.
+    whole_due(r.landings_since + 1, r.last_whole_ms, now, &rule)
 }
 
 /// The tests of a green whole run that landed, held until the batch is promoted. Nothing lifts

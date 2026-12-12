@@ -50,7 +50,7 @@ suites = ["cargo-workspace"]
 # full-test schedule (`kind = "ci"` with `at` or `when_quiet`, s782). Narrowing looks at the changed
 # files and the measured coverage alone; the last full test's verdict and age decide nothing.
 # `whole_every` (#2388) puts a whole-suite run back into landing: a batch runs the batch and clients
-# tiers whole every `landings` landings or once the last whole run (a forced batch or a full test)
+# tiers whole on every `landings`th landing or once the last whole run (a forced batch or a full test)
 # is `max_age` old, even while the nightly is red or known-red entries exist. A forced batch is
 # recorded as a full test with trigger `batch`, and after it lands its green lifts the known-red
 # entries it proved. A queue idle for `max_age` gets the same run on the base tip. The exit tier
