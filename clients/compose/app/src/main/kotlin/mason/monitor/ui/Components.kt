@@ -49,6 +49,9 @@ import mason.monitor.PendingCommand
 import mason.monitor.PendingStage
 import mason.monitor.RestartAsk
 import mason.monitor.actionError
+import mason.monitor.answerPendingLabel
+import mason.monitor.cardRefusal
+import mason.monitor.optionPendingLabel
 import mason.monitor.isBusy
 import mason.monitor.pendingCommand
 import mason.monitor.pendingLabel
