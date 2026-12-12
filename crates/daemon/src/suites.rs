@@ -6377,7 +6377,13 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     };
     let lock = d.repo_lock(c.project_id);
 
-    let sels = plan(&c.project, &c.def, &c.step, &c.branch);
+    let mut sels = plan(&c.project, &c.def, &c.step, &c.branch);
+    // A suite red for this task in its last landing runs again, even where narrowing would
+    // leave it out.
+    crate::batch_jobs::force_red_suites(
+        &mut sels,
+        &d.store.task_step_reds(c.task.0).unwrap_or_default(),
+    );
     // One sub-count per selected suite, each with the total it is expected to reach.
     let subs: Vec<SubProgress> = sels
         .iter()
@@ -8466,8 +8472,17 @@ fn suite_settled(
     landed: &str,
     tip: &str,
 ) -> Option<String> {
+    let moved = row
+        .reason
+        .strip_prefix(OWED_TO_FULL_TEST)
+        .unwrap_or(&row.reason)
+        .starts_with(MOVED_BASE_DEBT);
     suite_proof(d, p, row, suite, landed, tip)
-        .or_else(|| batch_whole_proof(d, p, row, suite, landed, tip))
+        .or_else(|| {
+            (!moved)
+                .then(|| batch_whole_proof(d, p, row, suite, landed, tip))
+                .flatten()
+        })
         .or_else(|| red_excuse(d, p, row, suite, landed, tip))
 }
 
@@ -9835,6 +9850,45 @@ fn pay_ci(
 /// One deferred debt for each of `tasks` and each scope in `scopes` that it does not owe yet:
 /// what Land now stopped, to be run on the base after the merge.
 pub fn defer_stopped(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String]) {
+    owe_scopes(
+        d,
+        project,
+        tasks,
+        scopes,
+        "Land now: skipped to land past slow testing; runs after the merge",
+    );
+}
+
+/// What a debt's reason starts with when landing left the suite for the scheduled full test:
+/// [`after_landing`] does not pay it at the merge, the nightly run does and closes it.
+pub const OWED_TO_FULL_TEST: &str = "Owed to the full test: ";
+
+/// How a moved-base debt's reason starts (after [`OWED_TO_FULL_TEST`] when one is scheduled):
+/// the suite went unrun over the folded tree, so the batch's whole run before the fold proves
+/// nothing about it and [`batch_whole_proof`] must not settle it.
+pub const MOVED_BASE_DEBT: &str = "the base moved while ";
+
+/// Landing did not run `scopes` again for `tasks` (the base moved under a verified batch: build
+/// and lint ran on the folded tree, the suites did not). Each is owed like a skipped suite. When
+/// the project has a full-test schedule (`scheduled`) the scheduled run pays it; without one the
+/// debt is paid after the merge as any other.
+pub fn owe_to_full_test(
+    d: &Daemon,
+    project: &str,
+    tasks: &[u64],
+    scopes: &[String],
+    scheduled: bool,
+    why: &str,
+) {
+    let reason = if scheduled {
+        format!("{OWED_TO_FULL_TEST}{why}")
+    } else {
+        why.to_string()
+    };
+    owe_scopes(d, project, tasks, scopes, &reason);
+}
+
+fn owe_scopes(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String], reason: &str) {
     let owner = d.cfg.owner_names.first().cloned().unwrap_or_default();
     for t in tasks {
         let open = d.store.debts(Some(*t), true).unwrap_or_default();
@@ -9842,15 +9896,9 @@ pub fn defer_stopped(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String]
             if open.iter().any(|x| &x.scope == sc) {
                 continue;
             }
-            let _ = d.store.add_debt(
-                *t,
-                project,
-                sc,
-                "Land now: skipped to land past slow testing; runs after the merge",
-                &owner,
-                true,
-                now_ms(),
-            );
+            let _ = d
+                .store
+                .add_debt(*t, project, sc, reason, &owner, true, now_ms());
         }
     }
 }
@@ -9914,6 +9962,10 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
         .name(format!("debts-{}", task.0))
         .spawn(move || {
             for r in rows {
+                // Left for the scheduled full test: it pays and closes the debt.
+                if r.reason.starts_with(OWED_TO_FULL_TEST) {
+                    continue;
+                }
                 match pay(&d, r.id) {
                     Ok(m) => tracing::info!(debt = r.id, "{m}"),
                     Err(e) => tracing::warn!(debt = r.id, "deferred run: {e}"),
@@ -10460,6 +10512,26 @@ fn batch_reuse(
     Some((run, plan))
 }
 
+/// What one suite of [`run_over`] came to before its result is judged.
+struct Prepared {
+    /// Notes made before the run (the reuse note), kept in front of its result's.
+    notes: Vec<String>,
+    end: End,
+}
+
+enum End {
+    /// The landing tier names a suite the definition lacks.
+    Missing,
+    /// Every target was reused: nothing ran.
+    Reused,
+    /// The wait for its runner units was ended.
+    Stopped,
+    Ran {
+        res: SuiteRun,
+        full: bool,
+    },
+}
+
 /// Run the named suites in `wt` (a batch's integration worktree, at the tree
 /// to be landed) once, as the landing engine does over a batch's union diff.
 /// They belong to no task, so a skip is read from `members`: the run stops when every member
@@ -10522,14 +10594,31 @@ pub fn run_over(
         network: None,
         timed_out: Default::default(),
     };
-    for name in suites {
+    // The suites of one round that run off this Mac (GitHub or a node) and take nothing of the
+    // batch's lease run side by side, each asking for its own runner units at the batch's landing
+    // rank, beside the suites that run here, which stay one after another in the given order.
+    // Results are judged below in the order the suites were given, so the verdict, the notes and
+    // the stop at a network failure are those of running them in order.
+    let concurrent: Vec<bool> = suites
+        .iter()
+        .map(|name| {
+            def.testing.suite(name).is_some_and(|suite| {
+                // One that runs under slots of this machine the batch's lease holds stays in
+                // line with the local suites (a suite that needs nothing of it holds nothing).
+                let needs = crate::landing::suites_needs(def, std::slice::from_ref(name));
+                let under_lease =
+                    cover.holds(&needs) && (needs.exclusive || !needs.amounts.is_empty());
+                !under_lease && crate::remote::suite_goes_remote(d, &p.id, None, suite)
+            })
+        })
+        .collect();
+    let one = |name: &String| -> Prepared {
+        let mut notes: Vec<String> = vec![];
         let Some(suite) = def.testing.suite(name) else {
-            out.green = false;
-            out.failed.insert(name.clone());
-            out.notes.push(format!(
-                "{name}: the landing tier names a suite the definition does not have"
-            ));
-            continue;
+            return Prepared {
+                notes,
+                end: End::Missing,
+            };
         };
         // Targets green on the same inputs are left out, except on the periodic full run that
         // checks the keys (s707).
@@ -10544,11 +10633,14 @@ pub fn run_over(
         if reuse && p.reuse_green {
             if let Some((s, plan)) = batch_reuse(&who, p, def, suite, wt, full) {
                 if let Some(note) = plan.note() {
-                    out.notes.push(note);
+                    notes.push(note);
                 }
                 if plan.all_reused() {
                     who.cover.release_units();
-                    continue;
+                    return Prepared {
+                        notes,
+                        end: End::Reused,
+                    };
                 }
                 if !plan.reused.is_empty() {
                     left_out = Some(s);
@@ -10572,10 +10664,10 @@ pub fn run_over(
             // Skipped while it waited: `run_suite` sees the skip and runs nothing.
             Some(Err(())) if members.stop_running(d, name).is_some() => None,
             Some(Err(())) => {
-                out.green = false;
-                out.failed.insert(name.clone());
-                out.notes.push(format!("{name}: stopped"));
-                continue;
+                return Prepared {
+                    notes,
+                    end: End::Stopped,
+                };
             }
             None => None,
         };
@@ -10584,6 +10676,58 @@ pub fn run_over(
         // its own units when it goes to GitHub.
         who.cover.release_units();
         drop(runners);
+        Prepared {
+            notes,
+            end: End::Ran { res, full },
+        }
+    };
+    // Two suites side by side would both read the batch's runner units as held and run on the
+    // same ones, and the first to end would free them under the other: give them back now, so
+    // each suite that goes to GitHub asks for its own at the batch's landing rank.
+    if concurrent.iter().filter(|c| **c).count() > 1 {
+        who.cover.release_units();
+    }
+    let mut prepared: Vec<Option<Prepared>> = suites.iter().map(|_| None).collect();
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = suites
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| concurrent[*i])
+            .map(|(i, name)| (i, sc.spawn(|| one(name))))
+            .collect();
+        for (i, name) in suites.iter().enumerate() {
+            if !concurrent[i] {
+                prepared[i] = Some(one(name));
+            }
+        }
+        for (i, h) in handles {
+            prepared[i] = Some(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+    });
+    for (name, pre) in suites.iter().zip(prepared) {
+        let Prepared {
+            notes: pre_notes,
+            end,
+        } = pre.expect("every suite ran");
+        out.notes.extend(pre_notes);
+        let (res, full) = match end {
+            End::Missing => {
+                out.green = false;
+                out.failed.insert(name.clone());
+                out.notes.push(format!(
+                    "{name}: the landing tier names a suite the definition does not have"
+                ));
+                continue;
+            }
+            End::Reused => continue,
+            End::Stopped => {
+                out.green = false;
+                out.failed.insert(name.clone());
+                out.notes.push(format!("{name}: stopped"));
+                continue;
+            }
+            End::Ran { res, full } => (res, full),
+        };
         if full && !matches!(res, SuiteRun::Gone | SuiteRun::Network { .. }) {
             note_full_run(&p.id);
         }

@@ -416,6 +416,9 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "remote": home.remote.as_ref().map(|r| json!({
                     "pools": r.pools.iter().map(|p| json!({"name": p.name, "used": p.used, "limit": p.limit})).collect::<Vec<_>>(),
                     "checks": r.checks, "test_steps": r.test_steps, "batches": r.batches, "debts": r.debts,
+                    "confirmed_units": crate::remote::hold_confirmation(crate::daemon::now_ms()).0,
+                    "stale_holds": crate::remote::hold_confirmation(crate::daemon::now_ms()).1.iter()
+                        .map(|(l, w)| json!({"label": l, "why": w})).collect::<Vec<_>>(),
                     "runs": r.runs.iter().map(|x| json!({
                         "kind": x.kind, "task": x.task, "runs_on": x.runs_on, "url": x.url,
                         "units": x.units, "label": x.label,
