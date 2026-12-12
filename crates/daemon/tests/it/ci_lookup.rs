@@ -171,6 +171,8 @@ fn a_branch_alone_finds_its_newest_runs_and_a_workflow_narrows_them() {
     all.push(run(50, SHA_B, "develop", "Nightly", "failure"));
     all.push(run(60, SHA_B, "other", "CI", "success"));
     f.runs(json!(all), &[]);
+    // The fake answers a workflow file's runs from its own list.
+    f.put("wf-runs.json", json!(all).to_string());
     let said = ask(&f, json!({"branch": "develop"})).unwrap();
     assert_eq!(said.matches("\n- run ").count(), 12, "{said}");
     assert!(
