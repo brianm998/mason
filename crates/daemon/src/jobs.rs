@@ -948,8 +948,24 @@ fn execute(c: &Ctx, step: State) {
     // A branch handed over with `mason task submit` that changes a protected path (a workflow
     // included) waits for the owner before its tests run, holding nothing while it waits: the
     // tests then run the workflows the branch changed (decision 2019).
-    if c.step.kind == StepType::Test && crate::submit::is_submitted(&c.d, c.task.0) {
-        match crate::selfguard::gate_submitted(c) {
+    // In a `holds = "owner"` project every task gets the same early gate (#2495); landing keeps
+    // its own as the last check and passes at once with a matching approval.
+    let early = if c.step.kind != StepType::Test {
+        None
+    } else if crate::submit::is_submitted(&c.d, c.task.0) {
+        Some(crate::selfguard::gate_submitted(c))
+    } else if c
+        .project
+        .self_cfg
+        .as_ref()
+        .is_some_and(|s| s.holds == crate::config::Holds::Owner)
+    {
+        Some(crate::selfguard::gate(c))
+    } else {
+        None
+    };
+    if let Some(g) = early {
+        match g {
             crate::selfguard::Gate::Gone => return,
             crate::selfguard::Gate::SentBack { reason, feedback } => {
                 return c.conclude(Outcome::Red, reason, Some(feedback))

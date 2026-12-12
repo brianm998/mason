@@ -335,8 +335,24 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
     {
         why = format!("{why}; {note}");
     }
-    let hash = protect::diff_hash(&ch.diff);
+    // An approval for protected changes only follows the protected hunks, so a rebase or a review
+    // round on other files keeps it (#2495). A weakening finding stays an exact-diff approval.
+    let hash = if owner_decides && found.weakening.is_empty() {
+        let paths: Vec<String> = found.protected.iter().map(|(p, _)| p.clone()).collect();
+        protect::protected_diff_hash(&ch.diff, &paths)
+    } else {
+        protect::diff_hash(&ch.diff)
+    };
     if owner_decides {
+        // An approval that no longer matches says what moved, instead of asking cold.
+        if let Ok(Some(old)) = d.store.hold(c.task.0) {
+            if old.approved_by.is_some() && old.diff_hash != hash {
+                why = format!(
+                    "the change moved since your approval (was {}): {why}",
+                    old.diff_hash.chars().take(14).collect::<String>()
+                );
+            }
+        }
         // The owner's "approve protected file changes" covers a protected-only change; it never
         // covers a weakening finding (those keep the exact-diff approval or the waiver).
         let coverable = found.weakening.is_empty();
@@ -393,13 +409,15 @@ fn wait_for_owner(c: &Ctx, why: &str, hash: &str, flag_releases: bool) -> Gate {
     if hold.approved_by.is_some() {
         return Gate::Go; // approved before (a restart, or a retry of the same diff)
     }
-    let on = format!("waiting for your approval: {why}");
+    let early = c.step.kind == mason_definition::StepType::Test;
+    let before = if early { " before its tests" } else { "" };
+    let on = format!("waiting for your approval{before}: {why}");
     let key = format!("self-hold:{}", c.task.0);
     d.landing().raise(
         c.project_id,
         &key,
         "needs_you",
-        &format!("Task #{} changes MASON's own rules and waits for your approval: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change.", c.task.0, c.task.0, c.task.0),
+        &format!("Task #{} changes MASON's own rules and waits for your approval{before}: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change.", c.task.0, c.task.0, c.task.0),
     );
     d.poke();
     let waited = c.emit(EventKind::WaitStarted {

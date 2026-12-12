@@ -772,6 +772,30 @@ pub fn diff_hash(diff: &str) -> String {
     hex(&sha256(diff.as_bytes()))
 }
 
+/// The identity of what the owner is asked about: the changed lines of the protected files only
+/// (#2495). Hunk headers, `index` lines, context lines and every unprotected file are left out, so
+/// a rebase onto a newer develop, or a review round that touches only other files, keeps it.
+/// Differs from [`diff_hash`] in kind (prefixed `p:`), so the two never compare equal.
+pub fn protected_diff_hash(diff: &str, protected: &[String]) -> String {
+    let mut out = String::new();
+    let mut keep = false;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let path = rest.rsplit_once(" b/").map(|(_, p)| p).unwrap_or(rest);
+            keep = protected.iter().any(|p| p == path);
+            if keep {
+                out.push_str("file ");
+                out.push_str(path);
+                out.push('\n');
+            }
+        } else if keep && (line.starts_with('+') || line.starts_with('-')) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    format!("p:{}", hex(&sha256(out.as_bytes())))
+}
+
 /// Does the line set `skip` to true? Spaces are ignored, but a longer key that merely ends in
 /// `skip` (`keep_on_skip`) is not a skip.
 fn has_skip_true(lower: &str) -> bool {
@@ -804,6 +828,23 @@ mod tests {
             (t[0].file.as_str(), t[0].line),
             ("crates/x/tests/t.rs", Some(12))
         );
+    }
+
+    #[test]
+    fn the_protected_hash_follows_only_the_protected_hunks() {
+        let prot = vec!["crates/testing/src/verdict.rs".to_string()];
+        let base = "diff --git a/crates/testing/src/verdict.rs b/crates/testing/src/verdict.rs\nindex 111..222 100644\n--- a/crates/testing/src/verdict.rs\n+++ b/crates/testing/src/verdict.rs\n@@ -10,0 +11,1 @@\n+let a = 1;\ndiff --git a/src/x.rs b/src/x.rs\nindex 1..2 100644\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1,0 +2,1 @@\n+one\n";
+        let h = protected_diff_hash(base, &prot);
+        // An unprotected file changes, and the protected hunk moves and gets a new index line.
+        let other = base
+            .replace("+one", "+two")
+            .replace("@@ -10,0 +11,1 @@", "@@ -40,0 +41,1 @@")
+            .replace("index 111..222", "index 333..444");
+        assert_eq!(h, protected_diff_hash(&other, &prot));
+        // A protected hunk changes.
+        let changed = base.replace("+let a = 1;", "+let a = 2;");
+        assert_ne!(h, protected_diff_hash(&changed, &prot));
+        assert_ne!(h, diff_hash(base));
     }
 
     #[test]
