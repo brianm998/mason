@@ -1070,7 +1070,8 @@ pub fn decide(
 /// the scripts its own change adds or edits (`own`) and the ones that were red for the task in its
 /// last check or test round (`red`), both as paths under `scripts/exit/`. The coverage map is not
 /// read, and no change (a `Cargo.lock` in the diff, no map) widens this to every script. The test
-/// step runs the same list (decision 1762); the landing batch runs what [`decide`] selects.
+/// step runs the same list (decision 1762); the landing batch runs the union of its members' own
+/// lists (decision 2200); base runs use what [`decide`] selects.
 pub fn check_selection(own: &[String], red: &[String]) -> Selection {
     let mut sel = Selection::default();
     for p in own {

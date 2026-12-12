@@ -946,8 +946,9 @@ fn execute(c: &Ctx, step: State) {
         return;
     }
     // A branch handed over with `mason task submit` that changes a protected path (a workflow
-    // included) waits for the owner before its tests run, holding nothing while it waits: the
-    // tests then run the workflows the branch changed (decision 2019).
+    // included) is judged before its tests run; under `[self] holds = "owner"` it waits for the
+    // owner, holding nothing while it waits, and the tests then run the workflows the branch
+    // changed (decision 2019).
     // In a `holds = "owner"` project every task gets the same early gate (#2495); landing keeps
     // its own as the last check and passes at once with a matching approval.
     let early = if c.step.kind != StepType::Test {
