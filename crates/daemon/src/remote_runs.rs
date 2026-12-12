@@ -327,12 +327,22 @@ pub fn on_github_of(scope: &Path, task: u64) -> Option<u64> {
 }
 
 /// The run of `task` under `scope` that is open on a node or GitHub (not a request still waiting
-/// for a runner), as words.
-pub fn running_of(scope: &Path, task: u64) -> Option<String> {
+/// for a runner), as words. A GitHub run that was never polled and has been open `stale_ms` or
+/// longer is not counted (#2484): a poll runs in the step host, so a run never polled after that
+/// long has no poll behind it, and it must not keep a silent host from being restarted.
+pub fn running_of(scope: &Path, task: u64, now: u64, stale_ms: u64) -> Option<String> {
     let scope = scope.display().to_string();
     reg()
         .iter()
-        .find(|e| e.scope == scope && e.task == task && e.finished_ms.is_none() && !e.waiting)
+        .find(|e| {
+            e.scope == scope
+                && e.task == task
+                && e.finished_ms.is_none()
+                && !e.waiting
+                && !(!is_node_run(e)
+                    && e.polled_ms.is_none()
+                    && now.saturating_sub(e.since_ms) >= stale_ms)
+        })
         .map(|e| {
             let on = if e.runs_on.is_empty() {
                 "GitHub"
@@ -588,6 +598,39 @@ mod tests {
             LIMIT,
         );
         (scope, record)
+    }
+
+    #[test]
+    fn an_unpolled_github_run_past_the_threshold_is_not_live() {
+        let (scope, record) = run("unpolled_stale");
+        let since = reg()
+            .iter()
+            .find(|e| e.scope == scope.display().to_string())
+            .unwrap()
+            .since_ms;
+        let stale = 30 * MIN;
+        assert_eq!(running_of(&scope, 7, since + 31 * MIN, stale), None);
+        assert_eq!(
+            running_of(&scope, 7, since + 5 * MIN, stale).as_deref(),
+            Some("an open test step on ubuntu-latest")
+        );
+        polled(&record, Some(PICKED), since + 30 * MIN);
+        assert!(running_of(&scope, 7, since + 31 * MIN, stale).is_some());
+    }
+
+    #[test]
+    fn an_unpolled_node_run_stays_live_and_finished_or_waiting_do_not_count() {
+        let scope = PathBuf::from("/nowhere/unpolled_node/hosts");
+        let record = PathBuf::from("/nowhere/unpolled_node/t7r1-n.remote");
+        node_started(&scope, "t7r1-n", "task 7", "marmot", &record);
+        let since = reg()
+            .iter()
+            .find(|e| e.scope == scope.display().to_string())
+            .unwrap()
+            .since_ms;
+        assert!(running_of(&scope, 7, since + 31 * MIN, 30 * MIN).is_some());
+        finished(&scope, "t7r1-n", Some("success"));
+        assert_eq!(running_of(&scope, 7, since + 1, 30 * MIN), None);
     }
 
     #[test]
