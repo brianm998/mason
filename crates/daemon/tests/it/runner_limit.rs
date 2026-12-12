@@ -6,7 +6,6 @@
 
 use crate::support::*;
 use mason_daemon::views::Ctx;
-use mason_protocol::client::Client;
 use mason_protocol::*;
 use std::time::Duration;
 
@@ -56,7 +55,8 @@ fn set_limit_for_gha_over_the_socket_changes_the_view_and_is_kept_for_a_restart(
             .map(|p| port = p as u16)
             .is_some()
     });
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    remember_secret(port, &d);
+    let mut c = connect(port, Encoding::Json).unwrap();
     c.hello(0, true).unwrap();
     let owner = d.cfg.owner_names[0].clone();
 
