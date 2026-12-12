@@ -60,7 +60,7 @@ final class FailedDiagnosisSnapshotTests: XCTestCase {
         m.taskDetail = detail(card: true, running: false)
         m.sender = { _ in }
         m.answer(task: 9, "1", cardHash: "h")
-        m.actionErrors[9] = "weekly filing cap reached"
+        m.lastResult = "weekly filing cap reached"
         let view = TaskDetailPage(model: m, id: 9).environment(\.theme, Theme(dark: false, scale: 1))
             .frame(width: 700, height: 600).background(Color.white)
         let r = ImageRenderer(content: view)
