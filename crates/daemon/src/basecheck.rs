@@ -882,6 +882,19 @@ pub fn record_red(
     s: &Seen,
     tests: &[String],
 ) -> Vec<(String, Option<Fix>)> {
+    record_red_with_errors(d, ledger_suite, s, tests, &[])
+}
+
+/// [`record_red`] with how each test failed: `(test, first error)`. The error is kept on the
+/// ledger entry, which later excuses only a red that fails the same way, and the entry expires
+/// [`mason_store::KNOWN_RED_TTL_MS`] after its first sighting.
+pub fn record_red_with_errors(
+    d: &std::sync::Arc<crate::daemon::Daemon>,
+    ledger_suite: &str,
+    s: &Seen,
+    tests: &[String],
+    errors: &[(String, String)],
+) -> Vec<(String, Option<Fix>)> {
     let now = crate::daemon::now_ms();
     let mut out: Vec<(String, Option<Fix>)> = vec![];
     // Tests with no fix yet, in order; grouped by class below.
@@ -898,8 +911,21 @@ pub fn record_red(
             ));
             continue;
         }
+        let error = errors
+            .iter()
+            .find(|(n, _)| n == t)
+            .map_or("", |(_, e)| e.as_str());
         if d.store
-            .ledger_seen_red(ledger_suite, t, "base", s.base, now)
+            .ledger_seen_red_with(
+                ledger_suite,
+                t,
+                "base",
+                s.base,
+                now,
+                error,
+                s.project_name,
+                now.saturating_add(mason_store::KNOWN_RED_TTL_MS),
+            )
             .is_err()
         {
             out.push((t.clone(), None));

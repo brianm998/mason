@@ -25,8 +25,8 @@ use crate::jobs::Ctx;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapter_api::service::{
-    BuildSystemAdapter, CheckCounts, Checks, CiJobCounts, CiRunJobs, CiState, GitHostAdapter,
-    Observed, PollEvent, Poller, PrState, Review,
+    BuildSystemAdapter, CheckCounts, Checks, CiJobCounts, CiRunJobs, CiState, CiVerdict,
+    GitHostAdapter, Observed, PollEvent, Poller, PrState, Review,
 };
 use mason_core::progress::{Change, Figure};
 use mason_core::*;
@@ -3616,6 +3616,27 @@ impl Runner {
                     && vr.failing.is_empty()
                     && !vr.unfinished.is_empty()
                     && vr.failed.iter().all(|n| vr.unfinished.contains_key(n));
+                // A runner that stopped itself ("not run: out of time") proved nothing about the
+                // tasks: it is not a red to rerun, blame or bisect (#2398).
+                let not_run_only = !floor
+                    && not_run_only(&vr.failing)
+                    && vr.failed.iter().all(|n| vr.failing.contains_key(n));
+                if not_run_only {
+                    let names: Vec<&String> = vr.failing.values().flatten().collect();
+                    let n = names.len();
+                    let why = format!(
+                        "batch #{batch_id}: {} did not finish: {n} script(s) were not run (out of time), so no task is blamed and the batch is held; the selection is owed to the nightly full run",
+                        vr.failed.iter().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                    self.d.landing.raise(
+                        self.pid,
+                        "timeout",
+                        "landing",
+                        &format!("{}: {why}", self.project().id),
+                    );
+                    self.d.poke();
+                    break 'outer Err(why);
+                }
                 // A lint red (or a red only in the fmt/SPDX gate tests) names its files:
                 // the tasks whose diff touches one are sent back, the rest stay (s691).
                 if let Some(files) = self.lint_blame_files(
@@ -7383,6 +7404,13 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        // What the configured workflow and required jobs must show, and the newest run already on
+        // the ref (read before the push, so only this push's runs count).
+        let rule = ci_rule(&cfg);
+        let mut floor = ci
+            .runs_floor(&name)
+            .map_err(|e| format!("CI: could not read the runs on {name}: {}", e.detail))?;
+        let unverified_key = self.alert_key("ci-unverified");
         let (sha, mut ref_id) = self.push_candidate(wt, head, "ci", &name)?;
         let started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
@@ -7419,7 +7447,25 @@ impl Runner {
                     return Ok(Some(CiState::Green));
                 }
                 let (state, detail) = match &focus {
-                    None => ci.status_detail(&run)?,
+                    None => match ci.verdict(&run, &name, floor, &rule)? {
+                        CiVerdict::State(CiState::Pending) => {
+                            // The jobs by state are for the display and the stall watch only.
+                            let detail = ci.status_detail(&run).map(|d| d.1).unwrap_or_default();
+                            (CiState::Pending, detail)
+                        }
+                        CiVerdict::State(done) => (done, vec![]),
+                        CiVerdict::NotVerified(why) => {
+                            let text = format!(
+                                "{}: batch {batch}: CI on {name} could not be verified: {why}; no task is blamed and the batch waits",
+                                self.project().id
+                            );
+                            self.d
+                                .landing
+                                .raise(self.pid, &unverified_key, "landing", &text);
+                            self.d.poke();
+                            not_verified_state(&why)
+                        }
+                    },
                     Some(f) => focus_state(ci.focus_verdict(&run, &name, f)?, f),
                 };
                 if focus.is_some() && state != CiState::Pending {
@@ -7473,6 +7519,7 @@ impl Runner {
             let cancelled = self.cancel_ci(&run, &name);
             ci.disown(&run, &name);
             let next = next_name();
+            floor = ci.runs_floor(&next).unwrap_or(0);
             // A push that fails ends the batch; the old ref is left to the cleanup below.
             match self.push_candidate(wt, head, "ci", &next) {
                 Ok((_, id)) => {
@@ -7506,7 +7553,10 @@ impl Runner {
             .landing
             .clear(self.pid, &self.alert_key("ci-stuck-outside"));
         match &r {
-            Ok(CiState::Green) => self.d.landing.ci.finish(batch, "green"),
+            Ok(CiState::Green) => {
+                self.d.landing.clear(self.pid, &unverified_key);
+                self.d.landing.ci.finish(batch, "green")
+            }
             Ok(CiState::Red { .. }) => self.d.landing.ci.finish(batch, "red"),
             _ => {}
         }
@@ -10035,6 +10085,38 @@ fn focus_state(
     }
 }
 
+/// What a landing's CI has to show, from `[ci]`.
+fn ci_rule(c: &crate::config::CiCfg) -> mason_adapter_api::service::CiRule {
+    mason_adapter_api::service::CiRule {
+        workflow: match &c.kind {
+            crate::config::CiKind::GithubActions { workflow, .. } => workflow.clone(),
+            _ => None,
+        },
+        required: c.required.clone(),
+    }
+}
+
+/// "Nothing was verified" as the state the CI wait reads: a red whose only job is infrastructure
+/// (`infra` set), so `ci_verify` holds the batch and blames no task, as for a focused job that
+/// gave no answer.
+fn not_verified_state(why: &str) -> (CiState, Vec<mason_adapter_api::service::CiRunJobs>) {
+    let text = format!("not verified: {why}");
+    (
+        CiState::Red {
+            failed: vec!["CI".into()],
+            summary: text.clone(),
+            jobs: vec![mason_adapter_api::service::JobFailure {
+                workflow: String::new(),
+                job: "CI".into(),
+                infra: Some(text),
+                log: None,
+                url: None,
+            }],
+        },
+        vec![],
+    )
+}
+
 fn judges(c: &crate::config::CiCfg) -> bool {
     c.infra_judge || !matches!(c.kind, crate::config::CiKind::GithubActions { .. })
 }
@@ -10392,9 +10474,36 @@ mod outage_tests {
     }
 }
 
+/// Is every failing name a script the runner never started (`(not run: ...)` or `NOT RUN`)?
+/// Such a red proves nothing about any task (#2398).
+fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bool {
+    !failing.is_empty()
+        && failing
+            .values()
+            .all(|t| !t.is_empty() && t.iter().all(|n| !crate::exhausted::ran(n)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_run_only_needs_every_name_unstarted() {
+        let mut f = std::collections::BTreeMap::new();
+        f.insert(
+            "exit-scripts-landing".to_string(),
+            vec![
+                "s1 (not run: out of time; run the check again to continue)".to_string(),
+                "NOT RUN s2 (killed)".to_string(),
+            ],
+        );
+        assert!(not_run_only(&f));
+        f.get_mut("exit-scripts-landing")
+            .unwrap()
+            .push("s3".to_string());
+        assert!(!not_run_only(&f));
+        assert!(!not_run_only(&Default::default()));
+    }
 
     fn red_with(notes: &[&str], failing: &[&str]) -> crate::suites::OverRun {
         let mut r = crate::suites::OverRun {
