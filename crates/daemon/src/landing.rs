@@ -6854,7 +6854,9 @@ impl Runner {
             .ok()
             .and_then(|w| w.tasks.get(&first).cloned())
         {
-            Some(t) => self.d.rank_for(&t, def, &step),
+            // Whatever the first task's step is, the batch's own requests are a landing's: first
+            // in line for runner units and node slots, ahead of task test steps and checks.
+            Some(t) => self.d.rank_for(&t, def, &step).landing(),
             None => return Err("the batch's first task is gone".into()),
         };
         Ok(Some(crate::remote::BatchOwner {

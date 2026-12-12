@@ -26,6 +26,7 @@ mod base_check_narrow;
 mod base_probe_placement;
 mod base_red;
 mod base_red_group;
+mod batch_concurrent_tiers;
 mod batch_jobs;
 mod batch_own_files_only;
 mod batch_remote_hold;

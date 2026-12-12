@@ -10506,6 +10506,26 @@ fn batch_reuse(
     Some((run, plan))
 }
 
+/// What one suite of [`run_over`] came to before its result is judged.
+struct Prepared {
+    /// Notes made before the run (the reuse note), kept in front of its result's.
+    notes: Vec<String>,
+    end: End,
+}
+
+enum End {
+    /// The landing tier names a suite the definition lacks.
+    Missing,
+    /// Every target was reused: nothing ran.
+    Reused,
+    /// The wait for its runner units was ended.
+    Stopped,
+    Ran {
+        res: SuiteRun,
+        full: bool,
+    },
+}
+
 /// Run the named suites in `wt` (a batch's integration worktree, at the tree
 /// to be landed) once, as the landing engine does over a batch's union diff.
 /// They belong to no task, so a skip is read from `members`: the run stops when every member
@@ -10568,14 +10588,31 @@ pub fn run_over(
         network: None,
         timed_out: Default::default(),
     };
-    for name in suites {
+    // The suites of one round that run off this Mac (GitHub or a node) and take nothing of the
+    // batch's lease run side by side, each asking for its own runner units at the batch's landing
+    // rank, beside the suites that run here, which stay one after another in the given order.
+    // Results are judged below in the order the suites were given, so the verdict, the notes and
+    // the stop at a network failure are those of running them in order.
+    let concurrent: Vec<bool> = suites
+        .iter()
+        .map(|name| {
+            def.testing.suite(name).is_some_and(|suite| {
+                // One that runs under slots of this machine the batch's lease holds stays in
+                // line with the local suites (a suite that needs nothing of it holds nothing).
+                let needs = crate::landing::suites_needs(def, std::slice::from_ref(name));
+                let under_lease =
+                    cover.holds(&needs) && (needs.exclusive || !needs.amounts.is_empty());
+                !under_lease && crate::remote::suite_goes_remote(d, &p.id, None, suite)
+            })
+        })
+        .collect();
+    let one = |name: &String| -> Prepared {
+        let mut notes: Vec<String> = vec![];
         let Some(suite) = def.testing.suite(name) else {
-            out.green = false;
-            out.failed.insert(name.clone());
-            out.notes.push(format!(
-                "{name}: the landing tier names a suite the definition does not have"
-            ));
-            continue;
+            return Prepared {
+                notes,
+                end: End::Missing,
+            };
         };
         // Targets green on the same inputs are left out, except on the periodic full run that
         // checks the keys (s707).
@@ -10590,11 +10627,14 @@ pub fn run_over(
         if reuse && p.reuse_green {
             if let Some((s, plan)) = batch_reuse(&who, p, def, suite, wt, full) {
                 if let Some(note) = plan.note() {
-                    out.notes.push(note);
+                    notes.push(note);
                 }
                 if plan.all_reused() {
                     who.cover.release_units();
-                    continue;
+                    return Prepared {
+                        notes,
+                        end: End::Reused,
+                    };
                 }
                 if !plan.reused.is_empty() {
                     left_out = Some(s);
@@ -10618,10 +10658,10 @@ pub fn run_over(
             // Skipped while it waited: `run_suite` sees the skip and runs nothing.
             Some(Err(())) if members.stop_running(d, name).is_some() => None,
             Some(Err(())) => {
-                out.green = false;
-                out.failed.insert(name.clone());
-                out.notes.push(format!("{name}: stopped"));
-                continue;
+                return Prepared {
+                    notes,
+                    end: End::Stopped,
+                };
             }
             None => None,
         };
@@ -10630,6 +10670,52 @@ pub fn run_over(
         // its own units when it goes to GitHub.
         who.cover.release_units();
         drop(runners);
+        Prepared {
+            notes,
+            end: End::Ran { res, full },
+        }
+    };
+    let mut prepared: Vec<Option<Prepared>> = suites.iter().map(|_| None).collect();
+    std::thread::scope(|sc| {
+        let handles: Vec<_> = suites
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| concurrent[*i])
+            .map(|(i, name)| (i, sc.spawn(|| one(name))))
+            .collect();
+        for (i, name) in suites.iter().enumerate() {
+            if !concurrent[i] {
+                prepared[i] = Some(one(name));
+            }
+        }
+        for (i, h) in handles {
+            prepared[i] = Some(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+    });
+    for (name, pre) in suites.iter().zip(prepared) {
+        let Prepared {
+            notes: pre_notes,
+            end,
+        } = pre.expect("every suite ran");
+        out.notes.extend(pre_notes);
+        let (res, full) = match end {
+            End::Missing => {
+                out.green = false;
+                out.failed.insert(name.clone());
+                out.notes.push(format!(
+                    "{name}: the landing tier names a suite the definition does not have"
+                ));
+                continue;
+            }
+            End::Reused => continue,
+            End::Stopped => {
+                out.green = false;
+                out.failed.insert(name.clone());
+                out.notes.push(format!("{name}: stopped"));
+                continue;
+            }
+            End::Ran { res, full } => (res, full),
+        };
         if full && !matches!(res, SuiteRun::Gone | SuiteRun::Network { .. }) {
             note_full_run(&p.id);
         }
