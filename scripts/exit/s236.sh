@@ -4,12 +4,15 @@
 # aging since #1273), and the owner can change a task's priority while its request waits. A real
 # masond with two scratch projects:
 #  - alpha: a three-step route (develop, test, land); its test step asks for `exclusive`.
-#  - beta: a two-step route (develop, land); its three tasks each run a stream of
-#    `mason run --needs test-suite` holders (limit 1), ahead of alpha by priority.
+#  - beta: a three-step route (develop, test, land); its three tasks' test steps each hold
+#    `test-suite` (limit 1) for a while, ahead of alpha by priority. (They are test steps, not
+#    an agent's `mason run`: since #1955 a develop step's ad-hoc run ranks as a debt, behind all
+#    task work whatever the task's priority, so a priority change cannot move it.)
 #  1. alpha's exclusive request waits behind beta's stream and is still waiting while beta has
 #     requests waiting.
 #  2. `mason task priority <beta task> urgent` moves that task's waiting request ahead of the other
 #     beta requests in `mason resources --json`; a non-owner is refused.
+# The order is decision 1323's: priority, then when the task first started (no aging).
 # Waits poll the state; no fixed sleeps decide a result.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -29,7 +32,7 @@ cargo build -q --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
-fail() { set +e; echo "FAILED: $*" >&2; m task list >&2 2>&1; m resources >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
+fail() { set +e; echo "FAILED: $*" >&2; m task list >&2 2>&1; m resources >&2 2>&1; tail -20 "$root/masond.log" >&2; echo "FAILED: $*" >&2; exit 1; }
 task_id() { sed -n 's/.*#\([0-9]*\).*/\1/p'; }
 wait_for() {  # SECONDS DESCRIPTION COMMAND...
   local end=$((SECONDS + $1)) what=$2; shift 2
@@ -93,9 +96,20 @@ repo beta <<'TOML'
 schema = 1
 start = "develop"
 
+[resource.test-suite]
+count = 1
+
 [step.develop]
 type = "agent"
 category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+uses = { test-suite = 1 }
+max_rounds = 2
+on_red = "develop"
 next = "land"
 
 [step.land]
@@ -104,26 +118,25 @@ category = "landing"
 TOML
 
 # alpha's agent commits and submits at once; its test step holds the machine for 3 s.
-# beta's agent runs a stream of test-suite holders (2 s each), then submits.
+# beta's agents commit and submit at once; each test step holds test-suite for 20 s.
 python3 - "$root" "$bin" <<'PY'
 import json, sys
 root, bin_ = sys.argv[1:]
 commit = {"sh": "f=$(mktemp ./f-XXXXXX) && echo x > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm change"}
 submit = {"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}
-run = {"sh": f"{bin_}/mason --data-dir {root}/d --config-dir {root}/c run --needs test-suite -- sleep 2"}
 def w(name, turns):
     json.dump({"steps": {"develop": [turns]}}, open(f"{root}/{name}.json", "w"))
 w("alpha", [commit, submit])
-w("beta", [run] * 8 + [commit, submit])
+w("beta", [commit, submit])
 PY
 project alpha "sleep 3"
-project beta "true"
+project beta "sleep 20"
 
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 6 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 
-echo "== beta's stream holds test-suite; alpha's task arrives after it"
+echo "== beta's test steps hold test-suite in turn; alpha's task arrives after them"
 b1=$(m task add "beta one" --project beta --explored --priority high --body x | task_id)
 b2=$(m task add "beta two" --project beta --explored --priority high --body x | task_id)
 b3=$(m task add "beta three" --project beta --explored --priority high --body x | task_id)
@@ -155,12 +168,17 @@ $young
 i = [k for k, w in enumerate(ws) if w['task'] == $b3]
 sys.exit(0 if i and i[0] >= 1 and ws[i[0]]['priority'] == 1 else 1)"; }
 wait_for 120 "b3's request to wait behind another beta request" behind
+show() { res "
+$young
+print([(w['task'], w['priority'], w['since_ms'], w['interactive']) for w in ws])"; }
+wb=$(show); echo "   waiting before: $wb"
 before=$(res "
 $young
 i = [k for k, w in enumerate(ws) if w['task'] == $b3]
 print(i[0] if i else -1)")
 m task priority "$b3" urgent | tee "$root/prio.out"
 grep -q 're-ranked' "$root/prio.out" || fail "no re-rank was reported"
+wa=$(show); echo "   waiting after:  $wa"
 after=$(res "
 $young
 i = [k for k, w in enumerate(ws) if w['task'] == $b3]
@@ -168,7 +186,7 @@ print(i[0] if i else -1, ws[i[0]]['priority'] if i else -1)")
 echo "   b3's place among beta's waiting requests: $before -> ${after%% *} (priority ${after##* })"
 case "$before $after" in
   "-1 "*|*" -1 "*) : ;;  # granted around the readings, which is also ahead of the others
-  *) [ "${after%% *}" -lt "$before" ] || fail "the request did not move ahead: $before -> $after"
+  *) [ "${after%% *}" -lt "$before" ] || fail "the request did not move ahead: $before -> $after; before $wb; after $wa"
      [ "${after##* }" = 0 ] || fail "the request's priority is not urgent: $after" ;;
 esac
 
