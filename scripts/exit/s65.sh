@@ -31,7 +31,7 @@ cargo build -q --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
-fail() { echo "FAILED: $*" >&2; set +e; m task list >&2 2>&1; m alerts >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
+fail() { echo "FAILED: $*" >&2; set +e; m task list >&2 2>&1; m alerts >&2 2>&1; tail -20 "$root/masond.log" >&2; for t in 0 1 3; do m task show $t >&2 2>&1; done; git -C "$root/repo" log --all --graph --format='%h %an %cn %s' >&2 2>&1; git -C "$root/repo" worktree list >&2 2>&1; git -C "$root/repo" config -l >&2 2>&1; exit 1; }
 # An outside issue: a stranger's, labeled for MASON (imported, and counted against the limits).
 outside() {  # NUMBER
   printf ' {"number": %s, "node_id": "I_%s", "title": "Issue %s", "body": "text", "state": "open", "user": {"login": "stranger"}, "labels": [{"name": "mason"}]}' "$1" "$1" "$1"
