@@ -12415,7 +12415,7 @@ mod narrow_map_tests {
 
 #[cfg(test)]
 mod not_run_tests {
-    use super::split_unrun_names;
+    use super::split_not_run;
 
     #[test]
     fn not_run_scripts_are_not_flakes() {
