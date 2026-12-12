@@ -51,7 +51,9 @@ def http_req(method, path, token=None, pin=None, body=None, headers=None):
 def loop(method, path, body=None):
     c = http.client.HTTPConnection("127.0.0.1", loop_port, timeout=10)
     c.request(method, path, body=json.dumps(body) if body is not None else None,
-              headers={"Content-Type": "application/json"} if body is not None else {})
+              headers={**({"Content-Type": "application/json"} if body is not None else {}),
+                       **({"x-mason-secret": open(os.environ["MASON_OWNER_SECRET_FILE"]).read().strip()}
+                          if os.environ.get("MASON_OWNER_SECRET_FILE") else {})})
     r = c.getresponse()
     return r.status, json.loads(r.read().decode() or "null")
 

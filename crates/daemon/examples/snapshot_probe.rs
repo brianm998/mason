@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `snapshot_probe PORT`: connect as a monitor, say hello, and print how many
+//! `snapshot_probe PORT [DATA_DIR]`: connect as a monitor, say hello, and print how many
 //! views the first snapshot holds (`snapshot views=N`). Used by the exit scripts.
 //! Exits 1 if no snapshot arrives within 20 seconds.
 
@@ -13,7 +13,15 @@ fn main() {
         .nth(1)
         .and_then(|p| p.parse().ok())
         .expect("usage: snapshot_probe PORT");
-    let mut c = Client::connect(port, Encoding::Protobuf).expect("connect");
+    // An optional second argument: the daemon's data dir, for its owner secret.
+    let secret = std::env::args()
+        .nth(2)
+        .map(|d| {
+            std::fs::read_to_string(std::path::Path::new(&d).join("owner.secret"))
+                .expect("owner.secret")
+        })
+        .unwrap_or_default();
+    let mut c = Client::connect_with(port, Encoding::Protobuf, &secret).expect("connect");
     c.hello(0, false).expect("welcome");
     let end = Instant::now() + Duration::from_secs(20);
     while Instant::now() < end {

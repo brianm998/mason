@@ -9,7 +9,7 @@
 
 use mason_daemon::config::DaemonConfig;
 use mason_daemon::stable_app;
-use mason_daemon::update::{decide, sign_installed, Boots, Decision, Runtimes};
+use mason_daemon::update::{decide, sign_installed, Boots, Candidate, Decision, Runtimes};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -114,7 +114,13 @@ fn a_runtime_started_through_the_old_loader_that_keeps_crashing_still_rolls_back
         let _ = stable_app::relaunch_target(&cfg, &rt.masond("aaaa"));
         now += 1000;
     }
-    match decide("aaaa", Some("zzzz"), &boots.all(), now) {
+    let prev = Candidate {
+        sha: "zzzz".into(),
+        ready: true,
+        bad: false,
+        compat: None,
+    };
+    match decide("aaaa", Some("zzzz"), &boots.all(), now, None, &[prev], None) {
         Decision::RollBack { from, to } => {
             assert_eq!((from.as_str(), to.as_str()), ("aaaa", "zzzz"))
         }

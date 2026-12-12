@@ -20,13 +20,40 @@ fn io(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The upgrade request: the loopback URL and the secret header, nothing browser-like.
+pub fn upgrade_request(
+    port: u16,
+    secret: &str,
+) -> Result<tungstenite::handshake::client::Request, String> {
+    use tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .map_err(io)?;
+    let secret = secret.trim();
+    if !secret.is_empty() {
+        req.headers_mut().insert(
+            "x-mason-secret",
+            secret
+                .parse()
+                .map_err(|_| "owner secret is not a header value".to_string())?,
+        );
+    }
+    Ok(req)
+}
+
 impl Client {
+    /// Connect without a secret: only a `--demo` daemon accepts that.
     pub fn connect(port: u16, enc: Encoding) -> Result<Client, String> {
+        Client::connect_with(port, enc, "")
+    }
+
+    /// Connect to the daemon on loopback, presenting its owner secret (`owner.secret` beside
+    /// `daemon.json`) as an upgrade header; an empty secret sends none. No `Origin` is sent: the daemon refuses any.
+    pub fn connect_with(port: u16, enc: Encoding, secret: &str) -> Result<Client, String> {
         let stream = TcpStream::connect(("127.0.0.1", port))
             .map_err(|e| format!("cannot reach masond on 127.0.0.1:{port}: {e}"))?;
         let _ = stream.set_nodelay(true);
-        let (ws, _) =
-            tungstenite::client(format!("ws://127.0.0.1:{port}/ws"), stream).map_err(io)?;
+        let (ws, _) = tungstenite::client(upgrade_request(port, secret)?, stream).map_err(io)?;
         Ok(Client {
             ws,
             enc,
@@ -233,5 +260,16 @@ impl Client {
 
     pub fn close(mut self) {
         let _ = self.ws.close(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_upgrade_carries_the_secret_and_no_origin() {
+        let r = super::upgrade_request(4000, "abc123\n").unwrap();
+        assert_eq!(r.headers()["x-mason-secret"], "abc123");
+        assert!(r.headers().get("origin").is_none());
+        assert_eq!(r.headers()["host"], "127.0.0.1:4000");
     }
 }
