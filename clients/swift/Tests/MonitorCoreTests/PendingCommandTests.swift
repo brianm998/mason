@@ -226,7 +226,8 @@ final class PendingCommandTests: XCTestCase {
         XCTAssertTrue(m.pending.isEmpty)
         XCTAssertEqual(m.cardRefusal(task: 7), "No answer from masond in 30 s; press again to resend")
         m.answer(task: 7, "1", cardHash: "h")
-        XCTAssertEqual(sent.commands.count, 2)
+        // pulse also sends the announcer's claim, so count the answers only.
+        XCTAssertEqual(sent.commands.filter { if case .answer? = $0.body { return true } else { return false } }.count, 2)
         XCTAssertNil(m.actionError(task: 7))
     }
 
