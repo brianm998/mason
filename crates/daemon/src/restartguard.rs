@@ -96,7 +96,12 @@ fn waiting(d: &Daemon, t: &Task) -> Option<String> {
 /// has shown progress within `[health] host_silent` (a run's progress, or its host's output).
 fn live(d: &Daemon, w: &World, task: TaskId) -> Option<String> {
     let hosts_dir = d.cfg.hosts_dir();
-    if let Some(r) = crate::remote_runs::running_of(&hosts_dir, task.0) {
+    if let Some(r) = crate::remote_runs::running_of(
+        &hosts_dir,
+        task.0,
+        now_ms(),
+        d.cfg.health.limits.stuck_min_ms,
+    ) {
         return Some(r);
     }
     let hosts: Vec<_> = Registry::new(hosts_dir)
