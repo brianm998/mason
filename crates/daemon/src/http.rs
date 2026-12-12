@@ -546,10 +546,17 @@ pub fn check_after(d: &Arc<Daemon>, ids: &[TaskId]) -> Result<(), String> {
 
 async fn add_task(
     Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(caller): crate::principal::Caller,
     headers: axum::http::HeaderMap,
     Json(b): Json<Value>,
 ) -> Res {
     let who = who_of(&headers);
+    // A step's agent files as an agent: the `[self]` caps count its filings, and its `explored`
+    // is not honoured (#2378). Only the owner, here or on a device, files as the owner.
+    let trust = match caller {
+        mason_core::access::Principal::Agent { .. } => TrustSource::OwnerAgent,
+        _ => TrustSource::Owner,
+    };
     let d2 = d.clone();
     let v = d
         .pool
@@ -586,8 +593,7 @@ async fn add_task(
                     .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
                 return Ok(json!({"task": task.0}));
             }
-            // Filed from the owner's own CLI.
-            let (task, seq) = file_request(&d2, pid, &b, TrustSource::Owner)?;
+            let (task, seq) = file_request(&d2, pid, &b, trust)?;
             Ok(json!({"task": task, "seq": seq}))
         })
         .await
@@ -681,8 +687,8 @@ pub(crate) fn file_request_guarded(
         }
     };
     // Only the owner's own text may claim to be explored already.
-    let explored = b["explored"].as_bool().unwrap_or(false)
-        || (trust == TrustSource::Owner && filing.explored);
+    let explored = trust == TrustSource::Owner
+        && (b["explored"].as_bool().unwrap_or(false) || filing.explored);
     let body = filing.body;
     if body.len() > 100_000 {
         return Err(fail(
@@ -1887,15 +1893,14 @@ pub fn retry_task(
 
 async fn retry(
     Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(who): crate::principal::Caller,
     headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     body: Option<Json<Value>>,
 ) -> Res {
-    // An agent inside a step is not the owner, whatever name it sends.
-    let agent = headers
-        .get("x-mason-client")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|c| c.starts_with("agent:"));
+    // An agent inside a step is not the owner, whatever name it sends: the daemon decided that
+    // from the run token it presented.
+    let agent = matches!(who, mason_core::access::Principal::Agent { .. });
     let owner = !agent && crate::attention::is_owner(&d, &who_of(&headers));
     let ask = RetryAsk {
         to: body
@@ -2329,9 +2334,13 @@ async fn explore_anyway(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> 
 /// An override for one task only.
 async fn task_override(
     Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(who): crate::principal::Caller,
+    headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     Json(b): Json<Value>,
 ) -> Res {
+    local_only_key(&who, b["key"].as_str().unwrap_or_default())?;
+    let by = acting(&headers, b["owner"].as_str());
     let d2 = d.clone();
     d.pool
         .run(move || {
@@ -2361,7 +2370,7 @@ async fn task_override(
                     id,
                     key,
                     value,
-                    b["owner"].as_str().unwrap_or("owner"),
+                    if by.is_empty() { "owner" } else { &by },
                     now_ms(),
                 )
                 .map_err(store_err)?;
@@ -2623,6 +2632,31 @@ async fn project_definition(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<Str
 }
 
 // ---- the graphical editor (Part 18) -----------------------------------------------------------
+
+/// Who is acting, as the daemon derived it (`principal::rewrite_identity`). The caller's own
+/// words (a body field `as`, `owner`) are never authority: they are used only when the request
+/// carries no derived identity at all, which happens only for a call made in-process, past no
+/// guard.
+fn acting(h: &axum::http::HeaderMap, said: Option<&str>) -> String {
+    let w = who_of(h);
+    if w.is_empty() {
+        said.unwrap_or_default().to_string()
+    } else {
+        w
+    }
+}
+
+/// The override keys that run a program: only the owner on this Mac sets them.
+fn local_only_key(
+    who: &mason_core::access::Principal,
+    key: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if matches!(key, "command" | "build") {
+        crate::principal::require_local(who, &format!("set the override {key:?}"))
+            .map_err(|crate::principal::Refusal(c, m)| fail(c, m))?;
+    }
+    Ok(())
+}
 
 fn who_of(h: &axum::http::HeaderMap) -> String {
     h.get("x-mason-as")
@@ -2917,6 +2951,7 @@ async fn onboarding_plan(
 /// Set a project up, register it and file the proof task. Owner only.
 async fn onboarding_apply(
     Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(caller): crate::principal::Caller,
     headers: axum::http::HeaderMap,
     Json(b): Json<Value>,
 ) -> Res {
@@ -2933,7 +2968,14 @@ async fn onboarding_apply(
         let task = json!({"project": a.id, "title": mason_onboard::PROOF_TITLE,
             "body": mason_onboard::PROOF_BODY, "priority": "normal", "proposed": false,
             "explored": true, "after": []});
-        match add_task(Shared(d.clone()), headers.clone(), Json(task)).await {
+        match add_task(
+            Shared(d.clone()),
+            crate::principal::Caller(caller),
+            headers.clone(),
+            Json(task),
+        )
+        .await
+        {
             Ok(Json(v)) => out["proof_task"] = v["task"].clone(),
             Err((_, Json(e))) => out["proof_error"] = e["error"].clone(),
         }
@@ -3059,9 +3101,13 @@ async fn overrides_list(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>
 /// set a step attribute, never change the graph.
 async fn overrides_add(
     Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(who): crate::principal::Caller,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Json(b): Json<Value>,
 ) -> Res {
+    local_only_key(&who, b["key"].as_str().unwrap_or_default())?;
+    let owner_name = acting(&headers, b["owner"].as_str());
     let pid = project_of(&d, &name)?;
     let d2 = d.clone();
     d.pool
@@ -3070,7 +3116,7 @@ async fn overrides_add(
                 b["key"].as_str().unwrap_or_default(),
                 b["value"].as_str().unwrap_or_default(),
             );
-            let owner = b["owner"].as_str().unwrap_or_default();
+            let owner = owner_name.as_str();
             let secs = b["expires_in_s"].as_u64().ok_or_else(|| {
                 fail(
                     StatusCode::BAD_REQUEST,
@@ -3212,7 +3258,7 @@ async fn record_interventions(
 ) -> axum::response::Response {
     let post = req.method() == axum::http::Method::POST;
     let path = req.uri().path().to_string();
-    let (who, reason, client) = {
+    let (who, reason, client, said) = {
         let get = |h: &axum::http::HeaderMap, name: &str| {
             h.get(name).and_then(|v| v.to_str().ok()).map(String::from)
         };
@@ -3222,6 +3268,8 @@ async fn record_interventions(
                 .unwrap_or_else(|| d.cfg.owner_names.first().cloned().unwrap_or_default()),
             get(h, "x-mason-reason").unwrap_or_default(),
             client_marker(&get(h, "x-mason-client").unwrap_or_default()),
+            // What the caller wrote about itself: a note on the record, never authority.
+            get(h, "x-mason-display").filter(|s| !s.is_empty()),
         )
     };
     let resp = next.run(req).await;
@@ -3230,6 +3278,10 @@ async fn record_interventions(
             let mut detail = format!("{path} via {client}");
             if let Some(Changed(what)) = resp.extensions().get::<Changed>() {
                 detail = format!("{detail}: {what}");
+            }
+            if let Some(s) = said.as_deref().filter(|s| *s != who) {
+                let s: String = s.chars().filter(|c| !c.is_control()).take(40).collect();
+                detail = format!("{detail} (the caller wrote {s:?})");
             }
             let d2 = d.clone();
             let record = move || {
@@ -3294,6 +3346,7 @@ fn debt_json(x: &mason_store::DebtRow) -> Value {
 /// Force-skip a suite or a step, now or ahead of time. Records a debt.
 async fn skip_task(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     Json(b): Json<Value>,
 ) -> Res {
@@ -3311,7 +3364,7 @@ async fn skip_task(
     };
     let (reason, owner) = (
         b["reason"].as_str().unwrap_or_default().to_string(),
-        b["owner"].as_str().unwrap_or_default().to_string(),
+        acting(&headers, b["owner"].as_str()),
     );
     let deferred = b["deferred"].as_bool().unwrap_or(false);
     let d2 = d.clone();
@@ -4229,12 +4282,16 @@ async fn quarantine_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
 }
 
 /// Quarantine a test: always with an owner and an expiry.
-async fn quarantine_add(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+async fn quarantine_add(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
     let now = now_ms();
     let q = mason_testing::gates::Quarantine {
         suite: b["suite"].as_str().unwrap_or_default().to_string(),
         test: b["test"].as_str().unwrap_or_default().to_string(),
-        owner: b["owner"].as_str().unwrap_or_default().to_string(),
+        owner: acting(&headers, b["owner"].as_str()),
         expires_at_ms: now + b["days"].as_u64().unwrap_or(0) * 86_400_000,
         reason: b["reason"].as_str().unwrap_or_default().to_string(),
     };
@@ -4278,13 +4335,14 @@ async fn quarantine_remove(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>)
 /// the owner's identity. `context` is optional: the owner's added words.
 async fn answer_task(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     Json(b): Json<Value>,
 ) -> Res {
     let (answer, hash, who) = (
         b["answer"].as_str().unwrap_or_default().to_string(),
         b["hash"].as_str().unwrap_or_default().to_string(),
-        b["as"].as_str().unwrap_or_default().to_string(),
+        acting(&headers, b["as"].as_str()),
     );
     let context = match &b["context"] {
         Value::Null => None,
@@ -4386,6 +4444,7 @@ pub fn mark_land_override(
 /// debt; the landing engine reads the mark when the task is in the queue.
 async fn land_override(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path((id, kind)): Path<(u64, String)>,
     body: Option<Json<Value>>,
 ) -> Res {
@@ -4398,11 +4457,7 @@ async fn land_override(
         .and_then(|b| b["reason"].as_str())
         .unwrap_or_default()
         .to_string();
-    let who = body
-        .as_ref()
-        .and_then(|b| b["as"].as_str())
-        .map(String::from)
-        .unwrap_or_else(|| d.cfg.owner_names.first().cloned().unwrap_or_default());
+    let who = acting(&headers, body.as_ref().and_then(|b| b["as"].as_str()));
     let d2 = d.clone();
     let kind2 = kind.clone();
     let reason2 = reason.clone();
@@ -4443,14 +4498,11 @@ async fn land_override(
 /// Land now for a whole batch: flags every member of the running batch.
 async fn land_now_batch(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
     body: Option<Json<Value>>,
 ) -> Res {
-    let who = body
-        .as_ref()
-        .and_then(|b| b["as"].as_str())
-        .map(String::from)
-        .unwrap_or_else(|| d.cfg.owner_names.first().cloned().unwrap_or_default());
+    let who = acting(&headers, body.as_ref().and_then(|b| b["as"].as_str()));
     let d2 = d.clone();
     let members = d
         .pool
@@ -5065,11 +5117,12 @@ async fn ssh_key_choose(
 
 async fn pause_set(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Json(b): Json<Value>,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
     let project = b["project"].as_str().unwrap_or_default().to_string();
     let mode = b["mode"].as_str().unwrap_or("all").to_string();
-    let owner = b["owner"].as_str().unwrap_or_default().to_string();
+    let owner = acting(&headers, b["owner"].as_str());
     let secs = b["for_s"].as_u64().unwrap_or(0);
     let d2 = d.clone();
     let made = d
@@ -5121,12 +5174,10 @@ async fn pause_clear(
     Ok(resp)
 }
 
-fn account_actor(d: &Daemon, b: &Value) -> String {
-    b["by"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| d.cfg.owner_names.first().cloned().unwrap_or_default())
+/// Who an account change is recorded as. These routes are owner-only in the access table, so the
+/// caller is the owner whatever `by` says: the body's `by` is no longer read (#2378).
+fn account_actor(d: &Daemon, _b: &Value) -> String {
+    crate::lan::owner_identity(d)
 }
 
 /// Hold an account by hand (`mason account hold`).
@@ -5505,16 +5556,25 @@ async fn ack_alert_key(d: Arc<Daemon>, key: String, who: Option<String>) -> Res 
 
 async fn alert_ack(
     Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
     Path(key): Path<String>,
     body: Option<Json<Value>>,
 ) -> Res {
-    let who = body.and_then(|b| b["as"].as_str().map(String::from));
+    let who = Some(acting(
+        &headers,
+        body.as_ref().and_then(|b| b["as"].as_str()),
+    ));
     ack_alert_key(d, key, who).await
 }
 
-async fn alert_ack_body(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+async fn alert_ack_body(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
     let key = b["key"].as_str().unwrap_or_default().to_string();
-    ack_alert_key(d, key, b["as"].as_str().map(String::from)).await
+    let who = Some(acting(&headers, b["as"].as_str()));
+    ack_alert_key(d, key, who).await
 }
 
 /// A monitor asks whether it is the one that speaks, and is given what is waiting if so.
@@ -5641,20 +5701,24 @@ async fn remote_set(
 /// Who is asking, for the Project page: the identity the request names, and whether it came
 /// through a paired device (the LAN guard and the relay set `x-mason-paired`; this Mac's own
 /// loopback requests never carry it).
-fn caller_of(h: &axum::http::HeaderMap) -> crate::projsettings::Caller {
+fn caller_of(
+    h: &axum::http::HeaderMap,
+    p: &mason_core::access::Principal,
+) -> crate::projsettings::Caller {
     crate::projsettings::Caller {
         who: who_of(h),
-        paired: h.contains_key("x-mason-paired"),
+        principal: *p,
     }
 }
 
 async fn project_settings_get(
     Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(principal): crate::principal::Caller,
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
 ) -> Res {
     project_of(&d, &name)?;
-    let caller = caller_of(&headers);
+    let caller = caller_of(&headers, &principal);
     let d2 = d.clone();
     let r = d
         .pool
@@ -5668,13 +5732,14 @@ async fn project_settings_get(
 /// registration file, and apply them without a restart. Owner only.
 async fn project_settings_set(
     Shared(d): Shared<Arc<Daemon>>,
+    crate::principal::Caller(principal): crate::principal::Caller,
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     Json(b): Json<Value>,
 ) -> Res {
     owner_only(&d, &who_of(&headers), "change project settings")?;
     project_of(&d, &name)?;
-    let caller = caller_of(&headers);
+    let caller = caller_of(&headers, &principal);
     let d2 = d.clone();
     let r = d
         .pool
@@ -5684,13 +5749,14 @@ async fn project_settings_set(
     r.map(Json).map_err(|(c, m)| fail(code(c), m))
 }
 
-async fn notify_test(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+async fn notify_test(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
     owner_only(
         &d,
-        b["as"]
-            .as_str()
-            .filter(|w| !w.is_empty())
-            .unwrap_or(d.cfg.owner_names.first().map_or("", String::as_str)),
+        &acting(&headers, b["as"].as_str()),
         "send a test notification",
     )?;
     let channel = b["channel"].as_str().unwrap_or_default().to_string();
@@ -7273,6 +7339,7 @@ pub async fn serve_until(
         secret: (!d.demo).then_some(secret),
         port,
         path: crate::loopback::secret_path(&d.cfg.data_dir),
+        daemon: d.clone(),
     });
     let app = router(d).layer(axum::middleware::from_fn_with_state(
         guard,

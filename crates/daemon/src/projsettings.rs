@@ -910,15 +910,15 @@ fn type_json(ty: Ty) -> Value {
 #[derive(Clone, Debug)]
 pub struct Caller {
     pub who: String,
-    /// The request came through a paired device (LAN or relay), not from this Mac.
-    pub paired: bool,
+    /// What the daemon derived the caller to be (`principal`), not what the caller says.
+    pub principal: mason_core::access::Principal,
 }
 
 impl Caller {
     pub fn local(who: &str) -> Caller {
         Caller {
             who: who.to_string(),
-            paired: false,
+            principal: mason_core::access::Principal::OwnerLocal,
         }
     }
 }
@@ -933,7 +933,9 @@ fn why_not(d: &Daemon, c: &Caller, k: &K) -> Option<String> {
             "only the owner can change settings (viewers see everything and change nothing)".into(),
         );
     }
-    if k.sens.local_only() && c.paired {
+    if k.sens.local_only()
+        && crate::principal::require_local(&c.principal, "change this key").is_err()
+    {
         return Some(
             "this key runs a program or weakens a guard, so it is editable only from a monitor on the daemon's own Mac".into(),
         );
@@ -1122,7 +1124,7 @@ pub fn catalogue(d: &Daemon, name: &str, c: &Caller, legacy: &Value) -> Result<V
         "sections": sections,
         "models": models(d, pid, cfg, &doc, c),
         "unrecognised": unrecognised,
-        "caller": {"owner": crate::attention::is_owner(d, &c.who), "paired": c.paired},
+        "caller": {"owner": crate::attention::is_owner(d, &c.who), "paired": c.principal.is_device()},
     }))
 }
 

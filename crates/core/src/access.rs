@@ -68,6 +68,391 @@ pub fn decide(role: Role, method: &str, path: &str) -> Access {
     }
 }
 
+// ---- who is calling, and the route access table (#2378) ---------------------------------------
+
+/// Who is making a request. Derived by the daemon from what the caller proves (the owner secret,
+/// a run token, a device token), never from a name the caller writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Principal {
+    /// A local process that holds the owner secret: the owner's CLI and monitors.
+    OwnerLocal,
+    /// A step's agent, holding the run token of its live run.
+    Agent { run: u64, task: u64 },
+    /// A paired device, with the role its token carries.
+    Device { id: u64, role: Role },
+}
+
+/// What a principal is, for the access table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    OwnerLocal,
+    Agent,
+    OwnerDevice,
+    Viewer,
+}
+
+impl Principal {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Principal::OwnerLocal => Kind::OwnerLocal,
+            Principal::Agent { .. } => Kind::Agent,
+            Principal::Device {
+                role: Role::Owner, ..
+            } => Kind::OwnerDevice,
+            Principal::Device {
+                role: Role::Viewer, ..
+            } => Kind::Viewer,
+        }
+    }
+    /// A request that came over the network from a paired device.
+    pub fn is_device(&self) -> bool {
+        matches!(self, Principal::Device { .. })
+    }
+    /// The owner, locally or on a paired device.
+    pub fn is_owner(&self) -> bool {
+        matches!(self.kind(), Kind::OwnerLocal | Kind::OwnerDevice)
+    }
+}
+
+/// What a route needs of its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// Any principal, viewers included.
+    Read,
+    /// The owner: `OwnerLocal` or an owner device.
+    OwnerOnly,
+    /// `OwnerLocal` only: the route sets a command, a definition, a node or a pairing.
+    LocalOnly,
+    /// The owner, or the agent of a live run.
+    AgentOk,
+    /// Its own credential (the GitHub webhook's HMAC).
+    Open,
+}
+
+use Rule::*;
+
+/// One row per `(method, route pattern)` of `http::api_router`, plus `/ws`. A test reads
+/// `http.rs` and fails on a route with no row or a row with no route.
+pub const ROUTES: &[(&str, &str, Rule)] = &[
+    ("GET", "/status", Read),
+    ("GET", "/agents", Read),
+    ("GET", "/node/status", Read),
+    ("POST", "/node/pair-code", LocalOnly),
+    ("POST", "/node/accept", LocalOnly),
+    ("GET", "/node/coordinators", Read),
+    ("POST", "/node/coordinators/remove", LocalOnly),
+    ("POST", "/node/stop-jobs", LocalOnly),
+    ("GET", "/node/jobs", Read),
+    ("POST", "/node/doctor", OwnerOnly),
+    ("GET", "/nodes", Read),
+    ("POST", "/nodes/add", LocalOnly),
+    ("POST", "/nodes/update", LocalOnly),
+    ("POST", "/nodes/remove", LocalOnly),
+    ("POST", "/nodes/use", LocalOnly),
+    ("POST", "/nodes/settings", LocalOnly),
+    ("POST", "/nodes/sync", LocalOnly),
+    ("POST", "/nodes/show", OwnerOnly),
+    ("GET", "/lan", OwnerOnly),
+    ("GET", "/lan/doctor", OwnerOnly),
+    ("POST", "/pair/codes", LocalOnly),
+    ("POST", "/pair/requests/{id}/allow", LocalOnly),
+    ("POST", "/pair/requests/{id}/deny", OwnerOnly),
+    ("GET", "/devices", OwnerOnly),
+    ("POST", "/devices/{id}/revoke", OwnerOnly),
+    ("POST", "/devices/self/push", OwnerOnly),
+    ("DELETE", "/devices/self/push", OwnerOnly),
+    ("GET", "/releases", Read),
+    ("GET", "/releases/last", Read),
+    ("GET", "/releases/last-attempt", Read),
+    ("POST", "/releases/start", OwnerOnly),
+    ("POST", "/releases/setup/start", OwnerOnly),
+    ("POST", "/releases/setup/open", OwnerOnly),
+    ("GET", "/releases/plans", Read),
+    ("POST", "/releases/plans", OwnerOnly),
+    ("GET", "/releases/plans/{id}", Read),
+    ("POST", "/releases/plans/{id}/add", OwnerOnly),
+    ("POST", "/releases/plans/{id}/drop", OwnerOnly),
+    ("POST", "/releases/plans/{id}/cancel", OwnerOnly),
+    ("POST", "/releases/plans/{id}/answer", OwnerOnly),
+    ("POST", "/releases/clear-failed", OwnerOnly),
+    ("POST", "/releases/{id}/cancel", OwnerOnly),
+    ("POST", "/releases/{id}/retry", OwnerOnly),
+    ("POST", "/releases/{id}/watch", OwnerOnly),
+    ("POST", "/releases/{id}/notes-edit", OwnerOnly),
+    ("POST", "/releases/{id}/notes-regenerate", OwnerOnly),
+    ("GET", "/releases/secrets", OwnerOnly),
+    ("GET", "/releases/version", Read),
+    ("GET", "/releases/accounting", Read),
+    ("GET", "/releases/downloads", Read),
+    ("POST", "/releases/cleanup", OwnerOnly),
+    ("GET", "/releases/{id}", Read),
+    ("GET", "/tasks", Read),
+    ("POST", "/tasks", AgentOk),
+    ("POST", "/tasks/submit", OwnerOnly),
+    ("GET", "/tasks/{id}", Read),
+    ("POST", "/tasks/{id}/cancel", OwnerOnly),
+    ("POST", "/tasks/{id}/move", OwnerOnly),
+    ("POST", "/tasks/{id}/tick", OwnerOnly),
+    ("POST", "/tasks/{id}/untick", OwnerOnly),
+    ("POST", "/tasks/{id}/help", OwnerOnly),
+    ("GET", "/tasks/{id}/edits", Read),
+    ("GET", "/tasks/{id}/owner-notes", Read),
+    ("POST", "/tasks/{id}/notes", OwnerOnly),
+    ("POST", "/tasks/{id}/refine", OwnerOnly),
+    ("GET", "/tasks/{id}/split", Read),
+    ("POST", "/tasks/{id}/split", OwnerOnly),
+    ("POST", "/tasks/{id}/owner-notes/clear", OwnerOnly),
+    ("POST", "/tasks/{id}/retry", AgentOk),
+    ("POST", "/tasks/{id}/diagnose", OwnerOnly),
+    ("GET", "/tasks/{id}/diagnoses", Read),
+    ("POST", "/tasks/{id}/diagnoses/{did}/{what}", OwnerOnly),
+    ("POST", "/tasks/{id}/approve", OwnerOnly),
+    ("POST", "/tasks/{id}/waive-weakening", OwnerOnly),
+    ("POST", "/tasks/{id}/approve-protected", OwnerOnly),
+    ("POST", "/tasks/{id}/reject", OwnerOnly),
+    ("POST", "/tasks/{id}/defer", OwnerOnly),
+    ("POST", "/tasks/{id}/undefer", OwnerOnly),
+    ("POST", "/tasks/{id}/explore-anyway", OwnerOnly),
+    ("POST", "/tasks/{id}/overrides", OwnerOnly),
+    ("POST", "/tasks/{id}/priority", OwnerOnly),
+    ("GET", "/tasks/{id}/budget", Read),
+    ("POST", "/tasks/{id}/budget", OwnerOnly),
+    ("POST", "/tasks/{id}/update-priority", OwnerOnly),
+    ("POST", "/tasks/{id}/edit", OwnerOnly),
+    ("POST", "/tasks/{id}/run_on", OwnerOnly),
+    ("GET", "/projects/{name}/definition", Read),
+    ("GET", "/projects/{name}/extensions", Read),
+    (
+        "POST",
+        "/projects/{name}/extensions/{ext}/approve",
+        OwnerOnly,
+    ),
+    ("GET", "/notices", Read),
+    ("POST", "/notices/{project}/{name}/act", OwnerOnly),
+    ("GET", "/projects/{name}/editor", Read),
+    ("POST", "/projects/{name}/editor/op", LocalOnly),
+    ("POST", "/projects/{name}/editor/simulate", OwnerOnly),
+    ("POST", "/projects/{name}/editor/apply", LocalOnly),
+    ("POST", "/projects/{name}/editor/{what}", OwnerOnly),
+    ("POST", "/projects/{name}/reload", OwnerOnly),
+    ("POST", "/projects/{name}/register", LocalOnly),
+    ("POST", "/projects/{name}/rename", OwnerOnly),
+    ("GET", "/onboarding/candidates", Read),
+    ("POST", "/onboarding/plan", OwnerOnly),
+    ("POST", "/onboarding/apply", LocalOnly),
+    ("POST", "/projects/{name}/registration/reload", LocalOnly),
+    ("GET", "/projects/{name}/config", Read),
+    ("GET", "/projects/{name}/overrides", Read),
+    ("POST", "/projects/{name}/overrides", OwnerOnly),
+    ("POST", "/projects/{name}/overrides/remove", OwnerOnly),
+    ("GET", "/tasks/{id}/logs", Read),
+    ("GET", "/tasks/{id}/progress", Read),
+    ("GET", "/resources", Read),
+    ("GET", "/cpu", Read),
+    ("GET", "/cpu/history", Read),
+    ("GET", "/disk/history", Read),
+    ("GET", "/disk/worktrees", Read),
+    ("POST", "/disk/clean", OwnerOnly),
+    ("GET", "/views/home", Read),
+    ("GET", "/views/task_graph", Read),
+    ("GET", "/views/landed", Read),
+    ("GET", "/targets", Read),
+    ("GET", "/health", Read),
+    ("GET", "/digest", Read),
+    ("GET", "/report", Read),
+    ("GET", "/schedules", Read),
+    ("POST", "/schedules/run", OwnerOnly),
+    ("POST", "/check/explain", AgentOk),
+    ("POST", "/check/run", AgentOk),
+    ("POST", "/check/poll", AgentOk),
+    ("POST", "/narrowing/replay", OwnerOnly),
+    ("POST", "/narrowing/poll", OwnerOnly),
+    ("GET", "/review", Read),
+    ("POST", "/review", OwnerOnly),
+    ("POST", "/review/run", OwnerOnly),
+    ("GET", "/triage", Read),
+    ("POST", "/triage/{id}/review", OwnerOnly),
+    ("POST", "/tasks/{id}/skip", OwnerOnly),
+    ("POST", "/tasks/{id}/answer", OwnerOnly),
+    ("GET", "/tasks/{id}/session", OwnerOnly),
+    ("POST", "/tasks/{id}/owner-session", OwnerOnly),
+    ("POST", "/cards/{task}/{option}/steps-session", OwnerOnly),
+    ("GET", "/sessions", Read),
+    ("GET", "/sessions/choices", Read),
+    ("POST", "/newproject", OwnerOnly),
+    ("GET", "/newproject/choices", Read),
+    ("GET", "/newproject/{id}", Read),
+    ("POST", "/newproject/{id}/create", OwnerOnly),
+    ("POST", "/newproject/{id}/assess", OwnerOnly),
+    ("GET", "/newproject/{id}/steps", Read),
+    ("GET", "/newproject/{id}/tasks", Read),
+    ("POST", "/newproject/{id}/tasks/approve", OwnerOnly),
+    ("POST", "/newproject/{id}/tasks/{n}", OwnerOnly),
+    ("POST", "/newproject/{id}/steps/{n}", OwnerOnly),
+    ("POST", "/sessions/review", OwnerOnly),
+    ("GET", "/sessions/review/draft", Read),
+    ("GET", "/sessions/{id}", Read),
+    ("POST", "/sessions/{id}/messages", OwnerOnly),
+    ("POST", "/sessions/{id}/stop", OwnerOnly),
+    ("POST", "/sessions/{id}/end", OwnerOnly),
+    ("POST", "/sessions/{id}/settings", OwnerOnly),
+    ("POST", "/sessions/{id}/reopen", OwnerOnly),
+    ("GET", "/health/pipeline", Read),
+    ("POST", "/health/check", OwnerOnly),
+    ("GET", "/health/history", Read),
+    ("POST", "/batches/{id}/land-now", OwnerOnly),
+    ("POST", "/tasks/{id}/{kind}", OwnerOnly),
+    ("POST", "/account/hold", OwnerOnly),
+    ("POST", "/account/release", OwnerOnly),
+    ("GET", "/llm/policy", Read),
+    ("POST", "/llm/policy", OwnerOnly),
+    ("GET", "/llm/routing", Read),
+    ("POST", "/llm/routing", OwnerOnly),
+    ("GET", "/providers", Read),
+    ("POST", "/providers", OwnerOnly),
+    ("GET", "/providers/adapters", Read),
+    ("POST", "/providers/order", OwnerOnly),
+    ("POST", "/providers/reload", OwnerOnly),
+    ("DELETE", "/providers/{name}", OwnerOnly),
+    ("GET", "/providers/{name}/test", Read),
+    ("POST", "/providers/{name}/test", OwnerOnly),
+    ("POST", "/providers/{name}/pause", OwnerOnly),
+    ("POST", "/providers/{name}/resume", OwnerOnly),
+    ("GET", "/projects/{name}/ssh-keys", Read),
+    ("POST", "/projects/{name}/ssh-key", LocalOnly),
+    ("POST", "/pause", OwnerOnly),
+    ("POST", "/resume", OwnerOnly),
+    ("GET", "/pauses", Read),
+    ("GET", "/usage", Read),
+    ("GET", "/provider/stats", Read),
+    ("GET", "/alerts", Read),
+    ("POST", "/alerts/ack", OwnerOnly),
+    ("POST", "/alerts/{key}/ack", OwnerOnly),
+    ("POST", "/announce/claim", OwnerOnly),
+    ("GET", "/notify", Read),
+    ("POST", "/notify/test", OwnerOnly),
+    ("GET", "/notify/settings", Read),
+    ("POST", "/notify/settings", OwnerOnly),
+    ("GET", "/remote", Read),
+    ("POST", "/remote", OwnerOnly),
+    ("GET", "/remote/runs", Read),
+    ("GET", "/projects/{name}/settings", Read),
+    ("POST", "/projects/{name}/settings", OwnerOnly),
+    ("GET", "/metrics", Read),
+    ("GET", "/demo", Read),
+    ("POST", "/demo/next", OwnerOnly),
+    ("GET", "/landing", Read),
+    ("GET", "/self", Read),
+    ("POST", "/hooks/github", Open),
+    ("GET", "/update", Read),
+    ("POST", "/update", OwnerOnly),
+    ("POST", "/update/ack", OwnerOnly),
+    ("GET", "/update/takeovers", Read),
+    ("GET", "/update/takeovers/{id}", Read),
+    ("POST", "/update/now", OwnerOnly),
+    ("POST", "/update/monitor", OwnerOnly),
+    ("POST", "/update/monitor/cancel", OwnerOnly),
+    ("POST", "/tasks/{id}/refresh", OwnerOnly),
+    ("POST", "/tasks/{id}/relink", OwnerOnly),
+    ("POST", "/tasks/{id}/unblock", OwnerOnly),
+    ("POST", "/tasks/{id}/block", OwnerOnly),
+    ("POST", "/tasks/{id}/revive", OwnerOnly),
+    ("GET", "/pending-issues", Read),
+    ("GET", "/intake", Read),
+    ("POST", "/intake/{project}/{number}/{act}", OwnerOnly),
+    ("GET", "/proposals", Read),
+    ("POST", "/proposals", AgentOk),
+    ("POST", "/proposals/poll", OwnerOnly),
+    ("GET", "/proposals/held", Read),
+    ("POST", "/proposals/held/{id}/drop", OwnerOnly),
+    ("GET", "/proposals/{task}", Read),
+    ("POST", "/proposals/{task}/{act}", OwnerOnly),
+    ("POST", "/projects/{name}/improve", OwnerOnly),
+    ("GET", "/debts", Read),
+    ("POST", "/debts/{id}/waive", OwnerOnly),
+    ("GET", "/batches", Read),
+    ("GET", "/batches/{id}", Read),
+    ("POST", "/debts/{id}/run", OwnerOnly),
+    ("GET", "/quarantine", Read),
+    ("POST", "/quarantine", OwnerOnly),
+    ("POST", "/quarantine/remove", OwnerOnly),
+    ("POST", "/resources/limit", OwnerOnly),
+    ("POST", "/resources/gate", OwnerOnly),
+    ("POST", "/leases", AgentOk),
+    ("GET", "/leases/{id}", Read),
+    ("GET", "/stall/waiting", Read),
+    ("POST", "/stall/event", AgentOk),
+    ("POST", "/leases/{id}/release", AgentOk),
+    ("GET", "/agent-resume/{task}", Read),
+    ("POST", "/debug/stall", OwnerOnly),
+    ("POST", "/debug/store-writes", OwnerOnly),
+    ("POST", "/debug/hold-repo-lock", OwnerOnly),
+    ("POST", "/debug/wait-repo", OwnerOnly),
+    ("GET", "/ws", Read),
+];
+
+fn segments_match(pattern: &str, path: &str) -> Option<usize> {
+    let (mut p, mut q) = (pattern.split('/'), path.split('/'));
+    let mut literal = 0;
+    loop {
+        match (p.next(), q.next()) {
+            (None, None) => return Some(literal),
+            (Some(a), Some(b)) => {
+                if a.starts_with('{') && a.ends_with('}') {
+                    if b.is_empty() {
+                        return None;
+                    }
+                } else if a == b {
+                    literal += 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The row of a request: the matching pattern with the most literal segments (as the router
+/// prefers `/tasks/{id}/skip` to `/tasks/{id}/{kind}`). The query string is not part of the path.
+pub fn rule_of(method: &str, path: &str) -> Option<Rule> {
+    let path = path.split('?').next().unwrap_or(path);
+    let method = if method.eq_ignore_ascii_case("HEAD") {
+        "GET"
+    } else {
+        method
+    };
+    ROUTES
+        .iter()
+        .filter(|(m, _, _)| m.eq_ignore_ascii_case(method))
+        .filter_map(|(_, pat, r)| segments_match(pat, path).map(|n| (n, *r)))
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, r)| r)
+}
+
+/// May this kind of principal make this request? Pure: the one place the answer comes from.
+pub fn authorize(kind: Kind, method: &str, path: &str) -> Access {
+    let Some(rule) = rule_of(method, path) else {
+        return Access::Refuse(403, "no access rule for this route".into());
+    };
+    let ok = match rule {
+        Read | Open => true,
+        AgentOk => !matches!(kind, Kind::Viewer),
+        OwnerOnly => matches!(kind, Kind::OwnerLocal | Kind::OwnerDevice),
+        LocalOnly => matches!(kind, Kind::OwnerLocal),
+    };
+    if ok {
+        return Access::Allow;
+    }
+    let why = match (kind, rule) {
+        (Kind::Viewer, _) => "a viewer can look but not change anything",
+        (Kind::Agent, _) => "an agent cannot do that; only the owner can",
+        (_, LocalOnly) => "that is done on the Mac running masond, not from a device",
+        _ => "not allowed for this caller",
+    };
+    Access::Refuse(403, why.into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairError {
     /// Not eight digits.
@@ -295,5 +680,153 @@ mod tests {
         assert_eq!(p.attempt("12", 0), Err(PairError::Malformed));
         assert_eq!(p.attempt("1234567a", 0), Err(PairError::Malformed));
         assert!(!well_formed("123456789"));
+    }
+
+    fn allowed(k: Kind, m: &str, p: &str) -> bool {
+        authorize(k, m, p) == Access::Allow
+    }
+
+    #[test]
+    fn every_principal_kind_against_a_sample_of_rows() {
+        use Kind::*;
+        // (method, path, owner local, agent, owner device, viewer)
+        let rows = [
+            ("GET", "/tasks", [true, true, true, true]),
+            ("POST", "/tasks", [true, true, true, false]),
+            ("POST", "/tasks/7/retry", [true, true, true, false]),
+            ("POST", "/tasks/7/approve", [true, false, true, false]),
+            ("POST", "/tasks/7/force", [true, false, true, false]),
+            ("POST", "/tasks/7/skip", [true, false, true, false]),
+            ("POST", "/batches/3/land-now", [true, false, true, false]),
+            ("POST", "/pair/codes", [true, false, false, false]),
+            ("POST", "/nodes/add", [true, false, false, false]),
+            (
+                "POST",
+                "/projects/p/editor/apply",
+                [true, false, false, false],
+            ),
+            ("GET", "/devices", [true, false, true, false]),
+            ("POST", "/devices/self/push", [true, false, true, false]),
+            ("POST", "/hooks/github", [true, true, true, true]),
+        ];
+        for (m, p, want) in rows {
+            for (k, w) in [OwnerLocal, Agent, OwnerDevice, Viewer]
+                .into_iter()
+                .zip(want)
+            {
+                assert_eq!(allowed(k, m, p), w, "{k:?} {m} {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_query_string_is_not_part_of_the_path() {
+        assert_eq!(rule_of("GET", "/devices?x"), rule_of("GET", "/devices"));
+        assert_eq!(rule_of("GET", "/devices?x"), Some(Rule::OwnerOnly));
+        assert!(!allowed(Kind::Viewer, "GET", "/devices?x=1"));
+        assert!(allowed(Kind::Viewer, "HEAD", "/tasks?state=open"));
+    }
+
+    #[test]
+    fn an_unknown_route_is_refused() {
+        for k in [
+            Kind::OwnerLocal,
+            Kind::Agent,
+            Kind::OwnerDevice,
+            Kind::Viewer,
+        ] {
+            assert_eq!(
+                authorize(k, "GET", "/no/such/route"),
+                Access::Refuse(403, "no access rule for this route".into())
+            );
+        }
+        assert!(matches!(
+            authorize(Kind::OwnerLocal, "PUT", "/tasks"),
+            Access::Refuse(403, _)
+        ));
+    }
+
+    #[test]
+    fn the_most_specific_row_wins() {
+        assert_eq!(rule_of("POST", "/tasks/9/retry"), Some(Rule::AgentOk));
+        assert_eq!(rule_of("POST", "/tasks/9/force"), Some(Rule::OwnerOnly));
+        assert_eq!(
+            rule_of("POST", "/projects/p/editor/apply"),
+            Some(Rule::LocalOnly)
+        );
+        assert_eq!(
+            rule_of("POST", "/projects/p/editor/undo"),
+            Some(Rule::OwnerOnly)
+        );
+    }
+
+    /// Every `(method, path)` the router serves, read from its source.
+    fn routes_in_http_rs() -> Vec<(String, String)> {
+        let src = include_str!("../../daemon/src/http.rs");
+        let a = src.find("pub fn api_router").unwrap();
+        let b = src[a..].find("pub fn router").unwrap() + a;
+        let body = &src[a..b];
+        let mut out: Vec<(String, String)> = vec![("GET".into(), "/ws".into())];
+        let mut rest = body;
+        while let Some(i) = rest.find(".route(") {
+            rest = &rest[i + ".route(".len()..];
+            // The call's text: up to its matching close parenthesis.
+            let mut depth = 1;
+            let mut end = 0;
+            for (n, ch) in rest.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = n;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let call = &rest[..end];
+            let q1 = call.find('"').unwrap();
+            let q2 = call[q1 + 1..].find('"').unwrap() + q1 + 1;
+            let path = call[q1 + 1..q2].to_string();
+            let handlers = &call[q2 + 1..];
+            let bytes = handlers.as_bytes();
+            for m in ["get", "post", "delete", "put", "patch"] {
+                let needle = format!("{m}(");
+                let mut from = 0;
+                while let Some(j) = handlers[from..].find(&needle) {
+                    let at = from + j;
+                    let before = if at == 0 { b' ' } else { bytes[at - 1] };
+                    if !(before.is_ascii_alphanumeric() || before == b'_') {
+                        out.push((m.to_uppercase(), path.clone()));
+                    }
+                    from = at + needle.len();
+                }
+            }
+            rest = &rest[end..];
+        }
+        out
+    }
+
+    #[test]
+    fn every_route_has_exactly_one_row_and_no_row_is_stale() {
+        let routes = routes_in_http_rs();
+        assert!(
+            routes.len() > 200,
+            "the parser found {} routes",
+            routes.len()
+        );
+        for (m, p) in &routes {
+            let n = ROUTES
+                .iter()
+                .filter(|(rm, rp, _)| rm == m && rp == p)
+                .count();
+            assert_eq!(n, 1, "{m} {p} has {n} rows");
+        }
+        for (m, p, _) in ROUTES {
+            let n = routes.iter().filter(|(rm, rp)| rm == m && rp == p).count();
+            assert_eq!(n, 1, "row {m} {p} matches {n} routes (stale row?)");
+        }
     }
 }

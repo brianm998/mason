@@ -194,6 +194,7 @@ mod plugin_adapters;
 mod plugins;
 mod pool_reserve;
 mod port;
+mod principals;
 mod process;
 mod projsettings;
 mod promote_verified;

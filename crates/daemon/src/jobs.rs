@@ -7377,6 +7377,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // another task.
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     spec.env.push(("MASON_TASK".into(), c.task.0.to_string()));
+    // The agent's credential (#2378): a token for this run, valid while the run is live. The
+    // `mason` CLI presents it in place of the owner secret, so the agent acts as an agent.
+    crate::principal::put_token(&mut spec.env, &c.d, c.run.0);
     spec.env.retain(|(k, _)| k != "MASON_TASK_CACHE");
     spec.env.push((
         "MASON_TASK_CACHE".into(),

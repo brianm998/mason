@@ -63,6 +63,8 @@ pub struct Guard {
     pub secret: Option<String>,
     pub port: u16,
     pub path: PathBuf,
+    /// The daemon, to tell whether a run token's run is live and to name the owner.
+    pub daemon: Arc<crate::daemon::Daemon>,
 }
 
 /// A refusal: the status and the words.
@@ -126,19 +128,73 @@ pub fn decide(
     }
 }
 
-/// The axum middleware: `serve_until` layers it onto the loopback router.
-pub async fn guard(State(g): State<Arc<Guard>>, req: Request, next: Next) -> Response {
-    match decide(
+/// The axum middleware: `serve_until` layers it onto the loopback router. Past the credential
+/// check it derives the caller's principal (#2378): a valid run token of a live run is `Agent`,
+/// the owner secret alone is `OwnerLocal`, and a request with both is `Agent`. The principal goes
+/// into the request's extensions, the caller's `x-mason-as` is replaced by the derived identity,
+/// and the route access table decides whether this principal may make the request.
+pub async fn guard(State(g): State<Arc<Guard>>, mut req: Request, next: Next) -> Response {
+    use mason_core::access::{authorize, Access, Principal};
+    let token = header(req.headers(), crate::principal::TOKEN_HEADER).map(str::to_string);
+    // A request with a run token is checked for the token below, not for the secret.
+    let secret_for_decide = if token.is_some() {
+        None
+    } else {
+        g.secret.as_deref()
+    };
+    if let Err(Refusal(code, msg)) = decide(
         req.method(),
         req.uri().path(),
         req.headers(),
         g.port,
-        g.secret.as_deref(),
+        secret_for_decide,
         &g.path,
     ) {
-        Ok(()) => next.run(req).await,
-        Err(Refusal(code, msg)) => (code, msg).into_response(),
+        return (code, msg).into_response();
     }
+    let webhook = req.method() == Method::POST && req.uri().path() == "/hooks/github";
+    let principal = if webhook {
+        // Its credential is the webhook's HMAC; it acts as nobody.
+        Principal::Device {
+            id: 0,
+            role: mason_core::access::Role::Viewer,
+        }
+    } else if let Some(token) = token {
+        let unauthorized = |why: &str| (StatusCode::UNAUTHORIZED, why.to_string()).into_response();
+        let Some(secret) = g.secret.as_deref() else {
+            return unauthorized("this daemon issues no run tokens");
+        };
+        let Some(run) = crate::principal::verify_token(secret, &token) else {
+            return unauthorized("that run token is not valid");
+        };
+        let d2 = g.daemon.clone();
+        let live = g
+            .daemon
+            .pool
+            .run(move || {
+                d2.world()
+                    .ok()
+                    .and_then(|w| crate::principal::live_task(&w, run))
+            })
+            .await
+            .ok()
+            .flatten();
+        match live {
+            Some(task) => Principal::Agent { run, task },
+            None => return unauthorized("that run is not live; its token no longer works"),
+        }
+    } else {
+        Principal::OwnerLocal
+    };
+    if let Access::Refuse(code, why) =
+        authorize(principal.kind(), req.method().as_str(), req.uri().path())
+    {
+        let code = StatusCode::from_u16(code).unwrap_or(StatusCode::FORBIDDEN);
+        return (code, axum::Json(serde_json::json!({"error": why}))).into_response();
+    }
+    crate::principal::rewrite_identity(req.headers_mut(), &g.daemon, &principal);
+    req.extensions_mut().insert(principal);
+    next.run(req).await
 }
 
 #[cfg(test)]
