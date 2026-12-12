@@ -76,7 +76,7 @@ start = "develop"
 [step.develop]
 type = "command"
 category = "developing"
-command = "[ -n \"$MASON_TASK\" ] || exit 0; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
+command = "case $(git rev-parse --abbrev-ref HEAD) in mason/self/t*) ;; *) exit 0;; esac; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
 next = "test"
 
 [step.test]
