@@ -11,8 +11,11 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
-        test -n "$xcode" -a -d "$xcode" || { echo "no Xcode 26.x on this runner image" >&2; ls /Applications | grep -i xcode >&2 || true; exit 1; }
+        xcode=""
+        for d in /Applications/Xcode_26*.app; do
+          if [ -d "$d" ]; then xcode="$d"; fi
+        done
+        test -n "$xcode" || { echo "no Xcode 26.x on this runner image" >&2; ls /Applications | grep -i xcode >&2 || true; exit 1; }
         sudo xcode-select -s "$xcode/Contents/Developer"
         xcodebuild -version
     - name: Cache XcodeGen
