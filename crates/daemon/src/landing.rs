@@ -261,6 +261,9 @@ struct State {
     postland: HashMap<ProjectId, PostLandQueue>,
     /// Projects whose last post-land run was red: no new task is admitted until a green one.
     postland_holds: HashMap<ProjectId, PostLandHold>,
+    /// Pairs of tasks whose merge needed a conflict resolved: they never share a batch while
+    /// both wait (#2493). Dropped when a task leaves the queue.
+    apart: HashMap<ProjectId, Vec<(u64, u64)>>,
 }
 
 /// Landings waiting for a post-land run: `(batch, commit)` in landing order.
@@ -837,6 +840,7 @@ pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
         footprint: Footprint {
             files: paths.into_iter().collect(),
             suites,
+            tests: test_names(&c.project.path, &c.project.base_ref(), &c.branch),
         },
     };
     {
@@ -1503,6 +1507,89 @@ fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize 
     }
 }
 
+/// The tasks `task` must not share a batch with, from conflicts that were resolved when a
+/// batch was assembled (#2493), among the tasks still waiting.
+fn apart_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTreeSet<u64> {
+    let g = d.landing.lock();
+    let waiting = g.waiting.get(&pid);
+    g.apart
+        .get(&pid)
+        .into_iter()
+        .flatten()
+        .filter_map(|(a, b)| match (*a == task, *b == task) {
+            (true, _) => Some(*b),
+            (_, true) => Some(*a),
+            _ => None,
+        })
+        .filter(|o| waiting.is_some_and(|q| q.iter().any(|w| w.task.0 == *o)))
+        .collect()
+}
+
+/// Remember that a batch's assembly resolved conflicts in `resolved`: each such task stays apart
+/// from the tasks merged before it in that batch (`order`), so the pair is never one batch again.
+fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
+    let mut g = d.landing.lock();
+    let v = g.apart.entry(pid).or_default();
+    for r in resolved {
+        for e in order.iter().take_while(|t| *t != r) {
+            if !v.contains(&(*e, *r)) {
+                v.push((*e, *r));
+            }
+        }
+    }
+}
+
+/// Say on each later task of an overlapping pair that it overlaps an earlier one, so a
+/// duplicate is visible before it costs a round (#2493).
+fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
+    for (later, earlier) in plan::overlaps_of(normal) {
+        if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
+            d.progress_report(w.run, |p, now| {
+                p.set_message(&format!("waits: overlaps #{earlier}"), now)
+            });
+        }
+    }
+}
+
+/// Names of the tests a branch adds or changes against the base: the `fn`/`func` after a test
+/// attribute in the diff, or a changed hunk inside one (git names its function).
+fn test_names(repo: &std::path::Path, base: &str, branch: &str) -> BTreeSet<String> {
+    let range = format!("{base}...{branch}");
+    let diff =
+        mason_landing::git::run(repo, &["diff", "-U1", "--no-color", &range]).unwrap_or_default();
+    test_names_in(&diff)
+}
+
+fn test_names_in(diff: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut attr = false;
+    for l in diff.lines() {
+        let body = l.strip_prefix(['+', '-', ' ']).unwrap_or(l).trim();
+        if body.starts_with("#[test]") || body.starts_with("#[tokio::test") {
+            attr = true;
+            continue;
+        }
+        if let Some(rest) = body
+            .split_once("fn ")
+            .map(|(_, r)| r)
+            .or_else(|| body.split_once("func ").map(|(_, r)| r))
+        {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let swift_test = body.contains("func test");
+            if !name.is_empty() && (attr || swift_test) && !l.starts_with("@@") {
+                out.insert(name);
+            }
+        }
+        if !body.starts_with("#[") && !body.is_empty() {
+            attr = false;
+        }
+    }
+    out
+}
+
 /// The batches the project's queued tasks would form if nothing changed, in landing order, by
 /// the same rules [`form_and_start`] uses (`plan::form_batch` through `plan::plan_groups`).
 /// Tasks marked to land now start alone at once and tasks held by a freeze wait for it: neither
@@ -1549,6 +1636,7 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
             rank: w.rank,
             ready_at: w.ready_at,
             footprint: w.footprint.clone(),
+            apart_from: apart_of(d, pid, w.task.0),
         });
     }
     let moving = moving_tasks(d, pid);
@@ -1856,6 +1944,7 @@ fn form_and_start(
                     rank: w.rank,
                     ready_at: w.ready_at,
                     footprint: w.footprint.clone(),
+                    apart_from: apart_of(d, pid, w.task.0),
                 });
             }
         }
@@ -1868,6 +1957,7 @@ fn form_and_start(
         take(d, pid, w.task);
         start(d, pid, vec![w], cfg.clone(), &kind, None);
     }
+    note_overlaps(d, &normal, &waiting);
     let now = landing_clock(d);
     let moving = moving_tasks(d, pid);
     // `moving.len()` is what the plan sees; the setting makes the window always count.
@@ -3147,6 +3237,8 @@ impl Runner {
             active.retain(|t| asm.merged.contains(&t.id));
             if !asm.resolved.is_empty() {
                 note = format!("conflicts in tasks {:?} were resolved", asm.resolved);
+                let order: Vec<u64> = active.iter().map(|t| t.id).collect();
+                mark_apart(d, self.pid, &order, &asm.resolved);
             }
             self.record(
                 batch_id, "merged", &landed, &parked, &note, &asm.head, false,
@@ -4200,6 +4292,7 @@ impl Runner {
             let union_fp = Footprint {
                 files: batch.union_diff(&asm).into_iter().collect(),
                 suites: suites.iter().cloned().collect(),
+                ..Default::default()
             };
             let impacts = |path: &str| -> Vec<String> {
                 match def.testing.impact.select(&[path.to_string()], &suites) {
@@ -8680,6 +8773,7 @@ impl Runner {
         let union_fp = Footprint {
             files: batch.union_diff(a).into_iter().collect(),
             suites: suites.iter().cloned().collect(),
+            ..Default::default()
         };
         let impacts = |path: &str| -> Vec<String> {
             match def.testing.impact.select(&[path.to_string()], &suites) {
@@ -10151,6 +10245,14 @@ mod outage_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_names_come_from_added_test_functions() {
+        let diff = "+++ b/a.rs\n+    #[test]\n+    fn load_warning_clears() {\n+        helper();\n+    }\n+    fn helper() {}\n+    func testSwift() {}\n";
+        let n = test_names_in(diff);
+        assert!(n.contains("load_warning_clears") && n.contains("testSwift"));
+        assert!(!n.contains("helper"));
+    }
+
     use super::*;
 
     fn red_with(notes: &[&str], failing: &[&str]) -> crate::suites::OverRun {
@@ -10398,6 +10500,7 @@ mod tests {
             rank: 0,
             ready_at: clock.saturating_sub(age_s),
             footprint: Footprint::default(),
+            apart_from: Default::default(),
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
