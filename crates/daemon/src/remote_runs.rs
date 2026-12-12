@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(running_of(&scope, 7, since + 31 * MIN, stale), None);
         assert_eq!(
             running_of(&scope, 7, since + 5 * MIN, stale).as_deref(),
-            Some("an open test_step on ubuntu-latest")
+            Some("an open test step on ubuntu-latest")
         );
         polled(&record, Some(PICKED), since + 30 * MIN);
         assert!(running_of(&scope, 7, since + 31 * MIN, stale).is_some());
