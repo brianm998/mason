@@ -31,7 +31,7 @@ cargo build -q --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
-fail() { echo "FAILED: $*" >&2; set +e; m task list >&2 2>&1; m alerts >&2 2>&1; tail -20 "$root/masond.log" >&2; for t in 0 3; do m task show $t 2>&1 | head -12 >&2; done; git -C "$root/d/l/self-b0" log --graph --all -8 --format='%h %an %cn %s' >&2 2>&1; git -C "$root/d/l/self-b0" status --short >&2 2>&1; git -C "$root/d/l/self-b0" reflog -8 >&2 2>&1; exit 1; }
+fail() { echo "FAILED: $*" >&2; set +e; m task list >&2 2>&1; m alerts >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
 # An outside issue: a stranger's, labeled for MASON (imported, and counted against the limits).
 outside() {  # NUMBER
   printf ' {"number": %s, "node_id": "I_%s", "title": "Issue %s", "body": "text", "state": "open", "user": {"login": "stranger"}, "labels": [{"name": "mason"}]}' "$1" "$1" "$1"
@@ -70,7 +70,7 @@ start = "develop"
 [step.develop]
 type = "command"
 category = "developing"
-command = "while [ -e HOLDFILE ]; do sleep 0.2; done; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
+command = "case $(git symbolic-ref -q --short HEAD) in mason/int/*|'') exit 0;; esac; while [ -e HOLDFILE ]; do sleep 0.2; done; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
 next = "test"
 
 [step.test]

@@ -62,7 +62,7 @@ start = "develop"
 [step.develop]
 type = "command"
 category = "developing"
-command = "f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
+command = "case $(git symbolic-ref -q --short HEAD) in mason/int/*|'') exit 0;; esac; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
 next = "test"
 
 [step.test]
