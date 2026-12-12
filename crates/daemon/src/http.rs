@@ -440,6 +440,7 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     "tasks_waiting": d2.broker.disk_held(),
                 })),
                 "update_wait": crate::update::status_line_of(&d2),
+                "narrowing": crate::narrowing::status_line(&d2),
                 "projects": d2.projects().values().map(|p| p.id.clone()).collect::<Vec<_>>(),
                 "step_hosts_running": running,
                 "trackers": d2.projects().keys().map(|pid| crate::tracker::state_json(&d2, *pid)).collect::<Vec<_>>(),
@@ -5844,6 +5845,23 @@ async fn check_explain(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> 
     Ok(Json(v))
 }
 
+/// `mason narrowing replay` (#2353): start the replay in the background; `/narrowing/poll` asks
+/// for its report.
+async fn narrowing_replay(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let days = b["since_s"].as_u64().unwrap_or(7 * 86_400);
+    let since = (crate::daemon::now_ms() / 1000).saturating_sub(days);
+    let project = b["project"].as_str().map(String::from);
+    let id = crate::narrowing::start(&d, since, project);
+    Ok(Json(json!({"id": id})))
+}
+
+async fn narrowing_poll(Json(b): Json<Value>) -> Res {
+    match crate::narrowing::poll(b["id"].as_u64().unwrap_or(0)) {
+        Some(v) => Ok(Json(v)),
+        None => Err(fail(StatusCode::NOT_FOUND, "no such replay")),
+    }
+}
+
 /// `mason check` (#2203): start running the selected suites; the run is polled with
 /// `/check/poll`.
 async fn check_run(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
@@ -6932,6 +6950,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/check/explain", post(check_explain))
         .route("/check/run", post(check_run))
         .route("/check/poll", post(check_poll))
+        .route("/narrowing/replay", post(narrowing_replay))
+        .route("/narrowing/poll", post(narrowing_poll))
         .route("/review", get(review_get).post(review_set))
         .route("/review/run", post(review_run))
         .route("/triage", get(triage_list))

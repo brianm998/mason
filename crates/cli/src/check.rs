@@ -130,6 +130,9 @@ pub fn explain_lines(explain: &Value) -> Vec<String> {
         if let Some(c) = s["coverage"].as_str() {
             out.push(format!("         {c}"));
         }
+        if s["tests"].is_object() {
+            out.extend(mason_daemon::narrowing::explain_lines(&s["tests"]));
+        }
     }
     out
 }
@@ -314,5 +317,35 @@ mod tests {
         assert!(l.contains("a.txt (impact **)"), "{l}");
         assert!(l.contains("coverage: narrowed"), "{l}");
         assert!(l.contains("skip slow"), "{l}");
+    }
+
+    #[test]
+    fn the_test_level_pick_reaches_both_the_words_and_the_json() {
+        let tests = json!({
+            "binaries": [
+                {"id": "p/lib", "total": 3, "picked": 1, "whole": null,
+                 "reasons": {"changed functions": 1},
+                 "tests": [{"test": "t_one", "reasons": ["changed functions"]}]},
+                {"id": "q/lib", "total": 9, "whole": "the coverage map does not cover it",
+                 "whole_kind": "not in the coverage map", "tests": []}],
+            "totals": {"binaries": 2, "whole": 1, "picked": 1, "reasons": {}, "whole_reasons": {}},
+        });
+        let explain = json!({
+            "project": "p", "worktree": "/w", "base": "b", "paths_from": "diff", "paths": ["a.rs"],
+            "suites": [{"suite": "cargo", "selected": true, "reason": "path", "why": "",
+                        "paths": [], "coverage": "coverage: narrowed to 1 packages (p)",
+                        "tests": tests}],
+        });
+        let l = explain_lines(&explain).join("\n");
+        assert!(l.contains("t_one <- changed functions"), "{l}");
+        assert!(
+            l.contains("q/lib: whole, the coverage map does not cover it"),
+            "{l}"
+        );
+        let j = json_answer(&explain, None);
+        assert_eq!(
+            j["suites"][0]["tests"]["binaries"][0]["tests"][0]["reasons"][0],
+            "changed functions"
+        );
     }
 }

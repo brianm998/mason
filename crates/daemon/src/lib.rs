@@ -108,6 +108,7 @@ pub mod markers;
 pub mod modelbench;
 pub mod monitor_inplace;
 pub mod moves;
+pub mod narrowing;
 pub mod net;
 pub mod newproject;
 pub mod newproject_assess;
