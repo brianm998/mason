@@ -1391,6 +1391,14 @@ const STEPS: &[&str] = &[
      ALTER TABLE quarantine ADD COLUMN project TEXT NOT NULL DEFAULT '';
      UPDATE quarantine SET expires_at = CAST(strftime('%s','now') AS INTEGER) * 1000 + 1209600000
          WHERE source = 'base' AND expires_at = 9223372036854775807;",
+    // A standing approval (#2496): the owner allows protected-file changes in a project for a
+    // while. One row per project; `expires_at` is null until the owner turns it off.
+    "CREATE TABLE standing_approvals (
+         project    INTEGER PRIMARY KEY,
+         by         TEXT NOT NULL,
+         at         INTEGER NOT NULL,
+         expires_at INTEGER
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
