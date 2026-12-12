@@ -3,6 +3,7 @@ package mason.monitor
 
 import mason.v1.Command
 import mason.v1.CommandResult
+import mason.v1.DecisionCard
 import mason.v1.TaskRow
 
 /** How far a pending command has got. */
@@ -129,7 +130,7 @@ fun MonitorModel.actionError(task: Long): String? = actionErrors[task]
 
 /** What a decision card shows under its options: the local refusal, the served last refusal, then the last result. */
 fun MonitorModel.cardRefusal(task: Long, card: DecisionCard): String? =
-    actionErrors[task] ?: card.last_refusal.takeIf { it.isNotEmpty() } ?: lastResult
+    actionErrors[task] ?: card.last_refusal?.takeIf { it.isNotEmpty() } ?: lastResult
 
 /** The pending label for option [index] (0-based) of this task's card, while its answer is in flight; null otherwise. */
 fun MonitorModel.optionPendingLabel(task: Long, index: Int): String? =
