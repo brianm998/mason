@@ -2,8 +2,8 @@
 
 //! The weakening scan under `holds = "review"` (s2414): three evasions that the old per-file
 //! net count let through (an assertion swapped for a true one, a `tokio::test` removed, a
-//! check line deleted from an exit script) are each sent back with the finding's kind (hyphens
-//! shown as spaces) and file:line, and none lands.
+//! check line deleted from an exit script) are each sent back with the finding's kind
+//! (as the scan names it) and file:line, and none lands.
 
 use crate::support::lw::*;
 use crate::support::wait_for;
@@ -55,17 +55,17 @@ fn three_evasions_are_each_sent_back_with_kind_and_line() {
     });
     let wa = w.sent_back(a).unwrap();
     assert!(
-        wa.contains("removed assertion") && wa.contains("crates/engine/tests/a.rs:"),
+        wa.contains("removed-assertion") && wa.contains("crates/engine/tests/a.rs:"),
         "{wa}"
     );
     let wb = w.sent_back(b).unwrap();
     assert!(
-        wb.contains("removed test") && wb.contains("crates/engine/tests/b.rs:"),
+        wb.contains("removed-test") && wb.contains("crates/engine/tests/b.rs:"),
         "{wb}"
     );
     let wc = w.sent_back(c).unwrap();
     assert!(
-        wc.contains("removed exit check") && wc.contains("scripts/exit/s9.sh:"),
+        wc.contains("removed-exit-check") && wc.contains("scripts/exit/s9.sh:"),
         "{wc}"
     );
     std::thread::sleep(Duration::from_secs(2));
