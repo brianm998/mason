@@ -61,7 +61,8 @@ pub trait Host: Send + Sync {
     fn bump_branch(&self, train: &Train) -> Option<String>;
     /// Put the version and build number into the train's files and land the commit on the
     /// base. A base that moved since `base_sha` is refused, never overwritten. Finding the
-    /// build's own bump already landed is success (a re-run). Returns the commit.
+    /// build's own bump already landed is success (a re-run). Returns the commit, or `None` when
+    /// the files already hold the build's values (nothing to commit: the tag goes on the base).
     fn bump(
         &self,
         train: &Train,
@@ -69,7 +70,7 @@ pub trait Host: Send + Sync {
         build: u64,
         tag: &str,
         base_sha: &str,
-    ) -> Result<String, String>;
+    ) -> Result<Option<String>, String>;
     /// How many commits landed on the base since `sha`, leaving out MASON's own release
     /// commits. `None`: not known (taken as "something landed").
     fn landed_since(&self, _sha: &str) -> Result<Option<u64>, String> {
@@ -772,8 +773,14 @@ impl Runner {
             .host
             .bump(&job.train, &r.version, r.build, &r.tag, &r.base_sha)
             .map_err(|e| before(format!("the version bump did not land: {e}")))?;
-        self.attach_git(r, "bump", &commit)
-            .map_err(|e| before(e.to_string()))
+        // No commit: the files already hold the values, so no `bump` run is attached and the
+        // tag goes on the base (`tag_sha`).
+        match commit {
+            Some(commit) => self
+                .attach_git(r, "bump", &commit)
+                .map_err(|e| before(e.to_string())),
+            None => Ok(()),
+        }
     }
 
     /// The sha the tag is on: the bump commit, or the base when there is none.
