@@ -27,6 +27,7 @@
 //! (`POST /v1/tasks/{id}/diagnose`) within the same budget. Rows of the older single-verdict
 //! shape stay readable.
 
+use crate::attention::Actor;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card::{Card, OPTION_MAX, WHY_MAX};
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
@@ -1318,7 +1319,7 @@ fn likely_duplicate(o: &Value, open: &[(u64, String, String, String)]) -> Option
     }
 }
 
-/// Do what a diagnosis says. `auto`: the daemon does it by itself.
+/// Do what a diagnosis says. `auto`: the daemon does it by itself; otherwise it is the owner's.
 pub fn apply_args(
     d: &Arc<Daemon>,
     task: u64,
@@ -1326,6 +1327,19 @@ pub fn apply_args(
     a: &Value,
     auto: bool,
 ) -> Result<String, String> {
+    apply_args_by(d, task, verdict, a, (!auto).then_some(Actor::Owner))
+}
+
+/// [`apply_args`] with who answered: `None` is the daemon on its own, `Some` an answer to a card.
+/// Only the owner's answer files a ticket as the owner's (task 2515).
+pub fn apply_args_by(
+    d: &Arc<Daemon>,
+    task: u64,
+    verdict: &str,
+    a: &Value,
+    by: Option<Actor>,
+) -> Result<String, String> {
+    let auto = by.is_none();
     let s = |k: &str| {
         a[k].as_str()
             .map(str::to_string)
@@ -1387,10 +1401,16 @@ pub fn apply_args(
         }
         // Several actions of one option, in order; the first that fails stops the rest.
         "compound" => {
-            let mut said = vec![];
+            let mut said: Vec<String> = vec![];
             let mut filed: Option<u64> = None;
-            for act in a["actions"].as_array().into_iter().flatten() {
-                let name = act["action"].as_str().unwrap_or("none");
+            let names: Vec<String> = a["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|x| x["action"].as_str().unwrap_or("none").to_string())
+                .collect();
+            for (i, act) in a["actions"].as_array().into_iter().flatten().enumerate() {
+                let name = names[i].as_str();
                 let mut act = act.clone();
                 if act["diagnosis"].is_null() {
                     act["diagnosis"] = a["diagnosis"].clone();
@@ -1399,7 +1419,10 @@ pub fn apply_args(
                 if name == "wait_for" && act["task"].is_null() {
                     act["task"] = json!(filed);
                 }
-                let out = apply_args(d, task, name, &act, auto)?;
+                let out = match apply_args_by(d, task, name, &act, by) {
+                    Ok(out) => out,
+                    Err(why) => return Err(compound_refusal(&said, &names[i..], &why)),
+                };
                 if name == "file_task" {
                     filed = crate::diagcause::filed_number(&out);
                 }
@@ -1419,7 +1442,7 @@ pub fn apply_args(
                 .unwrap_or(""),
             !auto,
         ),
-        "file_task" => match crate::diagcause::file_task(d, task, a) {
+        "file_task" => match crate::diagcause::file_task(d, task, a, by == Some(Actor::Owner)) {
             // The ticket exists already: wait on it instead, and let the rest of the option run.
             Err(why) => match duplicate_in(&why).filter(|_| a["keep_refusal"] != true) {
                 Some(n) => {
@@ -1441,6 +1464,20 @@ pub fn apply_args(
         "open_session" => crate::diagcause::open_session(d, task, a),
         _ => Err("this diagnosis has nothing to apply: decide yourself, or dismiss it".into()),
     }
+}
+
+/// The refusal of a compound option that failed part-way: why, then what ran and what did not.
+/// `not_done` starts with the action that failed. An option that failed at its first action has
+/// nothing done, and the text is the failure alone (as for a single action).
+pub fn compound_refusal(done: &[String], not_done: &[String], why: &str) -> String {
+    if done.is_empty() {
+        return why.to_string();
+    }
+    format!(
+        "{why} (done: {}; not done: {})",
+        done.join(" | "),
+        not_done.join(", ")
+    )
 }
 
 /// An owner's decision on a pending diagnosis is checked and carried out under this, so two sent
@@ -1516,6 +1553,7 @@ pub fn answer_card(
     picked: Option<usize>,
     words: &str,
     context: Option<&str>,
+    by: Actor,
 ) -> Result<(), String> {
     use crate::attention::with_context;
     still_pending(d, row)?;
@@ -1542,7 +1580,12 @@ pub fn answer_card(
             "answered",
         ),
     };
-    carry_out(d, row, &verdict, args)?;
+    if let Err(why) = carry_out(d, row, &verdict, args, Some(by)) {
+        // The card stays pending; what was refused is stored on it for the monitors.
+        store_refusal(d, row, Some(&why));
+        return Err(why);
+    }
+    store_refusal(d, row, None);
     // For the challenger's report (task 2272): did the owner choose the recommendation?
     crate::challenge::note_answer(d, row, picked);
     d.store
@@ -1552,6 +1595,44 @@ pub fn answer_card(
     Ok(())
 }
 
+/// Put the refusal of the last answer into the row's args (`last_refusal`), or clear it. A row
+/// whose args are not an object is left alone.
+fn store_refusal(d: &Daemon, row: &DiagnosisRow, why: Option<&str>) {
+    let Ok(mut a) = serde_json::from_str::<Value>(&row.args) else {
+        return;
+    };
+    // The row as read may be older than the stored args: read them again.
+    if let Some(now) = d
+        .store
+        .diagnoses(Some(row.task))
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|r| r.id == row.id))
+        .and_then(|r| serde_json::from_str::<Value>(&r.args).ok())
+    {
+        a = now;
+    }
+    let Some(obj) = a.as_object_mut() else {
+        return;
+    };
+    match why {
+        Some(text) => {
+            obj.insert("last_refusal".into(), json!({"at": now_ms(), "text": text}));
+        }
+        None => {
+            if obj.remove("last_refusal").is_none() {
+                return;
+            }
+        }
+    }
+    let _ = d.store.set_diagnosis_args(row.id, &a.to_string());
+}
+
+/// The refusal the last answer to this card met, if the card still holds it.
+pub fn last_refusal(row: &DiagnosisRow) -> Option<String> {
+    let a: Value = serde_json::from_str(&row.args).ok()?;
+    a["last_refusal"]["text"].as_str().map(str::to_string)
+}
+
 /// Carry out what the owner chose: a cause's card acts on every task it lists, any other on its
 /// task.
 fn carry_out(
@@ -1559,13 +1640,14 @@ fn carry_out(
     row: &DiagnosisRow,
     verdict: &str,
     mut args: Value,
+    by: Option<Actor>,
 ) -> Result<String, String> {
     args["diagnosis"] = json!(row.id);
     if is_cause(row) {
         let tasks = crate::diagcause::tasks_of(row);
-        return crate::diagcause::apply_all(d, row, &tasks, verdict, &args, false);
+        return crate::diagcause::apply_all(d, row, &tasks, verdict, &args, by);
     }
-    apply_args(d, row.task, verdict, &args, false)
+    apply_args_by(d, row.task, verdict, &args, by)
 }
 
 /// Apply a pending diagnosis the owner chose.
@@ -1574,7 +1656,7 @@ pub fn apply(d: &Arc<Daemon>, row: &DiagnosisRow) -> Result<String, String> {
     still_pending(d, row)?;
     let a: Value = serde_json::from_str(&row.args).unwrap_or(json!({}));
     let (verdict, args) = recommended(&a);
-    let r = carry_out(d, row, &verdict, args)?;
+    let r = carry_out(d, row, &verdict, args, Some(Actor::Owner))?;
     let _ = d.store.set_diagnosis_status(row.id, "applied", now_ms());
     Ok(r)
 }
@@ -1949,6 +2031,19 @@ mod tests {
                 assert_eq!(decide(f), Action::Card, "{v}");
             }
         }
+    }
+
+    #[test]
+    fn a_compound_refusal_names_what_ran_and_what_did_not() {
+        let done = vec!["filed #5 in p".to_string()];
+        let rest = vec!["wait_for".to_string(), "retry".to_string()];
+        let text = compound_refusal(&done, &rest, "no such task");
+        assert_eq!(
+            text,
+            "no such task (done: filed #5 in p; not done: wait_for, retry)"
+        );
+        // Nothing ran: the failure alone, as for a single action.
+        assert_eq!(compound_refusal(&[], &rest, "no such task"), "no such task");
     }
 
     #[test]
