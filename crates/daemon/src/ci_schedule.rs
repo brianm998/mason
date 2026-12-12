@@ -624,11 +624,13 @@ pub fn run(
         }
     }
     if !row.follow.is_empty() {
-        return (
-            follow(d, pid, ci, &spec.name, &host, &repo, row, now),
-            false,
-        );
+        let said = follow(d, pid, ci, &spec.name, &host, &repo, row, now);
+        if row.follow.is_empty() {
+            d.broker.end_full_run(&row.name);
+        }
+        return (said, false);
     }
+    d.broker.end_full_run(&row.name);
     let (trigger, force) = d
         .intro
         .triggers
@@ -907,6 +909,28 @@ fn dispatch_inputs(ci: &CiSpec, macos_ceiling: u32, macos_off: bool) -> Vec<(Str
     v
 }
 
+/// The most runners one full run may use: `share_pct` percent of the `gha` pool, at least 1.
+/// `None` when the pool has no limit to take a share of.
+pub fn full_runner_cap(limit: u32, share_pct: u32) -> Option<u32> {
+    if limit == 0 {
+        return None;
+    }
+    let n = u64::from(limit) * u64::from(share_pct.min(100)) / 100;
+    Some((n as u32).max(1))
+}
+
+/// Bound the `max_runners` input to `cap` (#2499), so a started run cannot exceed its share of
+/// the pool, whatever the schedule asked for. Returns the value sent.
+fn cap_max_runners(inputs: &mut [(String, String)], cap: Option<u32>) -> u32 {
+    let mut sent = 0;
+    for (_, v) in inputs.iter_mut().filter(|(k, _)| k == "max_runners") {
+        let asked = v.parse::<u32>().unwrap_or(u32::MAX);
+        sent = cap.map_or(asked, |c| asked.min(c));
+        *v = sent.to_string();
+    }
+    sent
+}
+
 /// [`dispatch`] with the trigger named. Both triggers and the manual one come through here, so
 /// one rule decides: the record of full tests first, then what the CI host knows.
 #[allow(clippy::too_many_arguments)]
@@ -958,11 +982,11 @@ pub fn dispatch_as(
         }
         let (m_used, m_limit, m_ceiling, m_waiting) = d.broker.gha_macos_use();
         let left_out = macos_left_out(m_used, m_limit.min(m_ceiling), m_waiting);
-        host.dispatch(
-            &ci.workflow,
-            &branch,
-            &dispatch_inputs(ci, m_ceiling, left_out.is_some()),
-        )?;
+        let mut inputs = dispatch_inputs(ci, m_ceiling, left_out.is_some());
+        let (_, limit, share) = d.broker.gha_use();
+        let cap = cap_max_runners(&mut inputs, full_runner_cap(limit, share));
+        host.dispatch(&ci.workflow, &branch, &inputs)?;
+        d.broker.note_full_run(&row.name, cap, now);
         let _ = d.store.add_full_test(&FullTestRow {
             project: project_name(d, pid),
             schedule: asked.schedule.to_string(),
@@ -1652,6 +1676,19 @@ mod share_tests {
 #[cfg(test)]
 mod max_runners_tests {
     use super::*;
+
+    #[test]
+    fn a_started_run_is_bounded_to_its_share_of_the_pool() {
+        assert_eq!(full_runner_cap(18, 50), Some(9));
+        assert_eq!(full_runner_cap(18, 0), Some(1));
+        assert_eq!(full_runner_cap(0, 50), None);
+        let mut v = vec![("max_runners".to_string(), "14".to_string())];
+        assert_eq!(cap_max_runners(&mut v, Some(9)), 9);
+        assert_eq!(v[0].1, "9");
+        let mut v = vec![("max_runners".to_string(), "4".to_string())];
+        assert_eq!(cap_max_runners(&mut v, Some(9)), 4, "a smaller ask stays");
+        assert_eq!(cap_max_runners(&mut v, None), 4);
+    }
 
     #[test]
     fn the_dispatch_carries_max_runners() {
