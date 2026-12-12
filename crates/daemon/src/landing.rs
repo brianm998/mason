@@ -6337,7 +6337,8 @@ impl Runner {
             "the run after the merge"
         };
         let why = format!(
-            "the base moved while {what} landed: lint and the build ran on the folded tree, {names} did not run again; owed to {to}"
+            "{}{what} landed: lint and the build ran on the folded tree, {names} did not run again; owed to {to}",
+            crate::suites::MOVED_BASE_DEBT
         );
         crate::suites::owe_to_full_test(
             &self.d,

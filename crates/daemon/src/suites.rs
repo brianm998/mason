@@ -8466,8 +8466,17 @@ fn suite_settled(
     landed: &str,
     tip: &str,
 ) -> Option<String> {
+    let moved = row
+        .reason
+        .strip_prefix(OWED_TO_FULL_TEST)
+        .unwrap_or(&row.reason)
+        .starts_with(MOVED_BASE_DEBT);
     suite_proof(d, p, row, suite, landed, tip)
-        .or_else(|| batch_whole_proof(d, p, row, suite, landed, tip))
+        .or_else(|| {
+            (!moved)
+                .then(|| batch_whole_proof(d, p, row, suite, landed, tip))
+                .flatten()
+        })
         .or_else(|| red_excuse(d, p, row, suite, landed, tip))
 }
 
@@ -9847,6 +9856,11 @@ pub fn defer_stopped(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String]
 /// What a debt's reason starts with when landing left the suite for the scheduled full test:
 /// [`after_landing`] does not pay it at the merge, the nightly run does and closes it.
 pub const OWED_TO_FULL_TEST: &str = "Owed to the full test: ";
+
+/// How a moved-base debt's reason starts (after [`OWED_TO_FULL_TEST`] when one is scheduled):
+/// the suite went unrun over the folded tree, so the batch's whole run before the fold proves
+/// nothing about it and [`batch_whole_proof`] must not settle it.
+pub const MOVED_BASE_DEBT: &str = "the base moved while ";
 
 /// Landing did not run `scopes` again for `tasks` (the base moved under a verified batch: build
 /// and lint ran on the folded tree, the suites did not). Each is owed like a skipped suite. When
