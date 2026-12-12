@@ -1232,6 +1232,9 @@ message DecisionCard {
   string origin = 6;
   // Several answers are allowed (s297).
   bool multi_select = 7;
+  // Why the last answer to this card was refused (some actions of a compound option may have
+  // run); empty until one is, and cleared by the next answer (task 2515).
+  string last_refusal = 8;
 }
 
 // What a task waiting for the owner's approval is waiting on, in full.

@@ -1255,6 +1255,9 @@ impl<'a> Ctx<'a> {
             hash: hash.clone(),
             origin: c.origin.name().into(),
             multi_select: c.multi_select,
+            last_refusal: crate::diagnose::pending_for(self.d, t)
+                .and_then(|r| crate::diagnose::last_refusal(&r))
+                .unwrap_or_default(),
         })
     }
 

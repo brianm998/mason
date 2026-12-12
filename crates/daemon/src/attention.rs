@@ -473,7 +473,9 @@ fn answer_inner(
         // Written first: the retried step reads it as it starts.
         let before = decisions_len(d, task);
         record(d, &card.ask);
-        if let Err(why) = crate::diagnose::answer_card(d, row, picked, answer.trim(), context) {
+        if let Err(why) =
+            crate::diagnose::answer_card(d, row, picked, answer.trim(), context, actor)
+        {
             forget_after(d, task, before);
             return Err((409, why));
         }
