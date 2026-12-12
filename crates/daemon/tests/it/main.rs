@@ -80,6 +80,7 @@ mod downtime;
 mod dropped_stale_base;
 mod duration_verdict;
 mod e2e;
+mod early_owner_gate;
 mod editor;
 mod escalate;
 mod exit_follow_up;
