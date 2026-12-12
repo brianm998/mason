@@ -3733,6 +3733,11 @@ impl Runner {
                     let blamed = blame_by_files(&files, &active, &self.fps);
                     if !blamed.is_empty() {
                         self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
+                        let n = parked.len();
+                        for p in &mut parked[n - blamed.len()..] {
+                            p.reason
+                                .push_str(&format!("; evidence: lint file {}", files.join(", ")));
+                        }
                         continue 'outer;
                     }
                 }
@@ -6178,6 +6183,56 @@ impl Runner {
                     "{name}: clean ({ran_on}, {})",
                     took(began.elapsed().as_secs())
                 )),
+                Ok(o) if env_lint_failure(&o.full, &self.union_files()) => {
+                    // A registry or network error is the machine's, not a task's (#2491): run
+                    // the lint once more, and when it fails the same way, end the round as a
+                    // service failure, which parks nobody.
+                    let again = self.check_through_outage(
+                        def,
+                        d,
+                        &spec,
+                        crate::sched::needs_of(&crate::jobs::build_uses(), None),
+                    );
+                    match again {
+                        Ok(o2) if o2.stopped.is_some() => out.notes.push(format!(
+                            "{name}: not run to the end: {}",
+                            o2.stopped.unwrap_or_default()
+                        )),
+                        Ok(o2) if o2.passed => out.notes.push(format!(
+                            "{name}: clean on the second run after an environmental failure ({ran_on})"
+                        )),
+                        Ok(o2) if !env_lint_failure(&o2.full, &self.union_files()) => {
+                            out.green = false;
+                            out.failed.insert(name.clone());
+                            *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
+                                lint_files(&o2.full, &self.union_files());
+                            *self.lint_where.lock().unwrap_or_else(|e| e.into_inner()) =
+                                lint_places(&o2.full);
+                            out.notes.push(format!(
+                                "{name}: the batch is not lint clean ({ran_on}){}\n{}",
+                                lint_places(&o2.full),
+                                crate::jobs::tail(&o2.output, 15)
+                            ));
+                        }
+                        Ok(o2) => {
+                            let why = format!(
+                                "{name}: the lint check failed twice for the environment ({ran_on}), not for any task; nobody is blamed: {}",
+                                crate::jobs::tail(&o2.output, 3).replace('\n', " | ")
+                            );
+                            self.fail_service(why.clone());
+                            out.green = false;
+                            out.notes.push(why);
+                            return out;
+                        }
+                        Err(e) => {
+                            let why = format!("{name}: the lint check gave no result: {e}");
+                            self.fail_service(why.clone());
+                            out.green = false;
+                            out.notes.push(why);
+                            return out;
+                        }
+                    }
+                }
                 Ok(o) => {
                     out.green = false;
                     out.failed.insert(name.clone());
@@ -10693,6 +10748,26 @@ fn lint_files(output: &str, known: &[String]) -> Vec<String> {
     v
 }
 
+/// Output marks of a registry or network failure (#2491).
+const ENV_LINT_MARKS: [&str; 9] = [
+    "download of config.json failed",
+    "failed to download from",
+    "failed to get successful HTTP response",
+    "failed to query replaced source registry",
+    "Could not resolve host",
+    "failed to lookup address information",
+    "Connection reset by peer",
+    "Connection timed out",
+    "spurious network error",
+];
+
+/// Did a lint fail for the network rather than for the code? Its output shows a registry or
+/// network error and names no file the batch changed.
+fn env_lint_failure(output: &str, known: &[String]) -> bool {
+    let out = strip_ansi(output);
+    ENV_LINT_MARKS.iter().any(|m| out.contains(m)) && lint_files(&out, known).is_empty()
+}
+
 /// The tasks whose diff touches one of `files`. A lint path matches a diff path when they are
 /// equal (a leading `./` ignored) or the lint path ends with `/` + the diff path (see
 /// `path_names`), so absolute paths printed on a runner or node still blame the right task.
@@ -11025,6 +11100,15 @@ mod tests {
         let out = "\x1b[1m\x1b[91merror\x1b[0m: x\n  \x1b[1m\x1b[94m--> \x1b[0mcrates/a/b.rs:969:42\nDiff in c/d.rs:3:\n";
         assert_eq!(lint_files(out, &[]), vec!["crates/a/b.rs", "c/d.rs"]);
         assert_eq!(lint_places(out), " (at crates/a/b.rs:969, c/d.rs:3)");
+    }
+
+    #[test]
+    fn a_registry_download_failure_is_environmental_not_a_lint_red() {
+        let net = "error: failed to load source for dependency `base64`\nCaused by: download of config.json failed";
+        assert!(env_lint_failure(net, &[]));
+        let real = "error: unused\n --> crates/a/src/b.rs:3:1\n download of config.json failed";
+        assert!(!env_lint_failure(real, &["crates/a/src/b.rs".to_string()]));
+        assert!(!env_lint_failure("error: unused variable", &[]));
     }
 
     #[test]
