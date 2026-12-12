@@ -72,6 +72,10 @@ fn env() {
     );
     std::env::set_var("MASON_NODE_POLL_MS", "50");
     std::env::set_var("MASON_NO_MDNS", "1");
+    // The node here is in-process and would judge the host's own swap and memory pressure, and
+    // refuse the job on a busy Mac. Pin both readings (1 = normal pressure).
+    std::env::set_var("MASON_TEST_SWAP_USED_MB", "0");
+    std::env::set_var("MASON_TEST_MEM_PRESSURE", "1");
 }
 
 fn remote_mode(w: &support::lw::W) {
