@@ -1886,3 +1886,156 @@ fn create_repo_on_the_fake_host_makes_a_bare_repository() {
         ErrorKind::Invalid
     );
 }
+
+#[test]
+fn merge_pr_sends_the_sha_to_merge() {
+    let g = gh("merge_sha.json");
+    g.gh.merge_pr(7, "abc123").unwrap();
+    let reqs = g.http.requests();
+    let body = reqs
+        .iter()
+        .find(|r| r.url.ends_with("/pulls/7/merge"))
+        .and_then(|r| r.body.clone())
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["sha"], "abc123");
+    assert_eq!(v["merge_method"], "merge");
+}
+
+#[test]
+fn the_fake_host_refuses_to_merge_a_stale_sha() {
+    let (_d, bare, root) = fake_world();
+    let host = FakeHost {
+        dir: root.join("state"),
+        remote: bare,
+        checks_cmd: None,
+        require_approval: false,
+        merge_queue: false,
+    };
+    let pr = host.open_pr("develop", "feature", "t", "b").unwrap();
+    let head = host.pr_status(pr.number).unwrap().head;
+    let e = host.merge_pr(pr.number, "0000").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert_eq!(host.pr_status(pr.number).unwrap().state, PrState::Open);
+    host.merge_pr(pr.number, &head).unwrap();
+    assert_eq!(host.pr_status(pr.number).unwrap().state, PrState::Merged);
+}
+
+// ---- the verdict a landing waits on (#2392) -------------------------------------------------
+
+const CI_REF: &str = "mason/ci/x-b1";
+
+fn rule(workflow: Option<&str>, required: &[&str]) -> CiRule {
+    CiRule {
+        workflow: workflow.map(String::from),
+        required: required.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+fn verdict(script: &str, floor: u64, r: &CiRule) -> CiVerdict {
+    let g = gh(script);
+    g.gh.verdict("aaa111", CI_REF, floor, r).unwrap()
+}
+
+#[test]
+fn a_fast_unrelated_workflow_is_not_the_configured_one_and_the_verdict_waits() {
+    assert_eq!(
+        verdict("verdict_unrelated_only.json", 0, &rule(Some("ci.yml"), &[])),
+        CiVerdict::State(CiState::Pending)
+    );
+}
+
+#[test]
+fn a_configured_workflow_whose_jobs_all_skipped_verified_nothing() {
+    let v = verdict("verdict_all_skipped.json", 0, &rule(Some("ci.yml"), &[]));
+    assert!(matches!(v, CiVerdict::NotVerified(w) if w.contains("none of its jobs passed")));
+}
+
+#[test]
+fn runs_on_another_branch_or_below_the_floor_are_ignored() {
+    // The run on `main` would be green, the one below the floor red: neither is read.
+    assert_eq!(
+        verdict("verdict_ignored_runs.json", 10, &rule(Some("ci.yml"), &[])),
+        CiVerdict::State(CiState::Pending)
+    );
+}
+
+#[test]
+fn the_configured_workflow_with_a_passed_job_and_its_required_job_is_green() {
+    assert_eq!(
+        verdict(
+            "verdict_green.json",
+            0,
+            &rule(Some("ci.yml"), &["CI/build", "ci.yml/build"])
+        ),
+        CiVerdict::State(CiState::Green)
+    );
+}
+
+#[test]
+fn a_required_job_that_is_not_listed_yet_is_pending() {
+    assert_eq!(
+        verdict(
+            "verdict_required_missing.json",
+            0,
+            &rule(Some("ci.yml"), &["CI/build", "CI/test"])
+        ),
+        CiVerdict::State(CiState::Pending)
+    );
+}
+
+#[test]
+fn a_failed_run_on_the_second_page_of_runs_is_red() {
+    let v = verdict("verdict_two_pages.json", 0, &rule(Some("ci.yml"), &[]));
+    assert!(matches!(v, CiVerdict::State(CiState::Red { .. })), "{v:?}");
+}
+
+#[test]
+fn the_31st_check_run_of_a_pull_request_is_read_and_red() {
+    let g = gh("pr_31_checks.json");
+    let st = g.gh.pr_status(9).unwrap();
+    assert_eq!(st.checks, Checks::Red);
+    assert_eq!(st.failed, vec!["c30".to_string()]);
+    assert!(g.http.unused().is_empty(), "{:?}", g.http.unused());
+}
+
+#[test]
+fn a_failed_commit_status_makes_green_checks_red() {
+    let g = gh("pr_status_failure.json");
+    let st = g.gh.pr_status(9).unwrap();
+    assert_eq!(st.checks, Checks::Red);
+    assert_eq!(st.failed, vec!["ci/outside".to_string()]);
+}
+
+#[test]
+fn a_required_status_context_that_has_not_reported_is_pending_and_a_success_is_green() {
+    let mut g = gh("pr_required_missing.json");
+    g.gh.required_checks = vec!["ci/outside".into()];
+    assert_eq!(g.gh.pr_status(9).unwrap().checks, Checks::Pending);
+    let mut g = gh("pr_required_present.json");
+    g.gh.required_checks = vec!["ci/outside".into()];
+    assert_eq!(g.gh.pr_status(9).unwrap().checks, Checks::Green);
+}
+
+#[test]
+fn a_pull_request_whose_checks_all_skipped_is_not_green() {
+    let g = gh("pr_all_skipped.json");
+    assert_eq!(g.gh.pr_status(9).unwrap().checks, Checks::Pending);
+}
+
+#[test]
+fn doctor_warns_when_the_ci_names_no_workflow_and_no_required_job() {
+    let d = tempfile::tempdir().unwrap();
+    let mut g = gh("ci_pending.json");
+    assert!(g
+        .gh
+        .doctor(d.path())
+        .iter()
+        .any(|p| p.0.contains("required")));
+    g.gh.required = vec!["CI/build".into()];
+    assert!(!g
+        .gh
+        .doctor(d.path())
+        .iter()
+        .any(|p| p.0.contains("required")));
+}

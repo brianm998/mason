@@ -345,39 +345,33 @@ fun TaskGraphPage(model: MonitorModel) {
     }
 }
 
-/** The condensed graph of Home. It reads only the graph, so graph updates recompose nothing else. */
-@Composable
-internal fun TaskGraphStripView(model: MonitorModel) {
-    TaskGraphStripContent(model.taskGraph, Modifier.clickable { model.go(Page.Graph) })
-}
+/** The height of Home's mini graph, in dp at text scale 1 (decision 2132: two xs lanes plus the scroll bar). */
+internal const val MINI_GRAPH_HEIGHT = 180
 
-/** The strip itself: a rounded rect per node (no text), thin edges behind. */
+/**
+ * Home's miniature of the task graph: the real graph at the smallest card size, always horizontal, in a
+ * fixed-height two-way scroll area that opens on the first running card. It never writes the page's
+ * size, orientation or scroll state.
+ */
 @Composable
-internal fun TaskGraphStripContent(graph: TaskGraphView?, modifier: Modifier = Modifier) {
+internal fun MiniTaskGraph(model: MonitorModel) {
     val theme = LocalTheme.current
-    if (graph == null || graph.nodes.isEmpty()) {
-        Text("Nothing to show", style = theme.small(),
-            modifier = modifier.fillMaxWidth().heightIn(min = TaskGraphStrip.HEIGHT.dp).testTag("home:graph-strip"))
+    val g = model.taskGraph
+    if (g == null || (g.nodes.isEmpty() && g.landed_count == 0)) {
+        Text("Nothing to show", style = theme.small(), modifier = Modifier.fillMaxWidth().testTag("home:graph-strip"))
         return
     }
-    val edge = theme.edgeColor().copy(alpha = 0.33f)
-    val tones = theme
-    val attention = theme.attention
-    val slow = theme.slow
-    val d = LocalDensity.current.density
-    Canvas(modifier.fillMaxWidth().height(TaskGraphStrip.HEIGHT.dp).testTag("home:graph-strip")
-        .semantics { contentDescription = "Task graph, ${graph.nodes.size} tasks" }) {
-        val s = TaskGraphStrip.of(graph, size.width.toDouble() / d)
-        for (seg in s.segments(graph)) drawLine(edge, seg.from.offset(d), seg.to.offset(d), strokeWidth = 1f * d,
-            pathEffect = if (seg.isHold) PathEffect.dashPathEffect(floatArrayOf(2f * d, 2f * d)) else null)
-        for (n in graph.nodes) {
-            val r = s.rect(n)
-            drawRoundRect(tones.graph(GraphTone.of(n.status)), Offset(r.x.toFloat() * d, r.y.toFloat() * d),
-                Size(r.width.toFloat() * d, r.height.toFloat() * d), CornerRadius(2f * d))
-            TaskBadgeStyle.of(n.badge)?.takeIf { it.level != TaskBadgeStyle.Level.INFO }?.let { b ->
-                drawRect(if (b.level == TaskBadgeStyle.Level.ACT) attention else slow,
-                    Offset(r.x.toFloat() * d, r.y.toFloat() * d), Size(r.width.toFloat() * d, 2f * d))
-            }
-        }
+    val horizontal = remember { ScrollState(0) }
+    val down = remember { ScrollState(0) }
+    val density = LocalDensity.current.density
+    LaunchedEffect(g.openingSlot()) {
+        val slot = g.openingSlot() ?: return@LaunchedEffect
+        val x = TaskGraphGeometry.of(g, 1.0, false, theme.scale, TaskCardSize.XS).slotOffset(slot) * density
+        snapshotFlow { horizontal.maxValue }.first { it > 0 || x <= 0 }
+        horizontal.scrollTo(x.toInt())
+    }
+    Box(Modifier.fillMaxWidth().height((MINI_GRAPH_HEIGHT * theme.scale).dp).verticalScroll(down).horizontalScroll(horizontal)
+        .testTag("home:graph-strip")) {
+        TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = TaskCardSize.XS, vertical = false, model = model) { model.go(Page.Task(it)) }
     }
 }

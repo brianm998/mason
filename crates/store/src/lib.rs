@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 
-pub use codec::{decode as decode_event, encode as encode_event, state_name, CodecError};
+pub use codec::{
+    decode as decode_event, encode as encode_event, kinds as event_kinds, state_name, CodecError,
+};
 pub use devices::{DeviceRow, PushTarget};
 pub use introspect::{FindingRow, FullTestRow, ScheduleRow, StepHistoryRow, TriageRow};
 pub use nodes::NodeRow;
@@ -53,6 +55,11 @@ pub enum StoreError {
     /// Projections disagree with the log.
     Inconsistent(String),
     WriterGone,
+    /// The database was migrated by a newer build than this one (#2376). Nothing was written.
+    NewerSchema {
+        db: u32,
+        build: u32,
+    },
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -63,7 +70,13 @@ impl From<rusqlite::Error> for StoreError {
 
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            StoreError::NewerSchema { db, build } => write!(
+                f,
+                "the database is at schema {db}, this build reads up to {build}"
+            ),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 
@@ -666,8 +679,73 @@ fn open_write(path: &Path) -> Result<Connection, StoreError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    let db = migrations::version(&conn)?;
+    if db > migrations::SCHEMA_VERSION {
+        return Err(StoreError::NewerSchema {
+            db,
+            build: migrations::SCHEMA_VERSION,
+        });
+    }
     migrations::migrate_to(&mut conn, migrations::SCHEMA_VERSION)?;
     Ok(conn)
+}
+
+/// What a database needs from a build that reads it (#2376): its schema `user_version` and the
+/// set of event kinds ever appended. Read-only and `Store`-free, so a loader can ask before any
+/// build opens the store. A database with no `kinds` row (never opened by a build that records
+/// it) reports the kinds found in its log.
+pub fn db_needs(
+    path: impl AsRef<Path>,
+) -> Result<(u32, std::collections::BTreeSet<String>), StoreError> {
+    let conn = Connection::open_with_flags(
+        path.as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    let v = migrations::version(&conn)?;
+    let row: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'kinds'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let kinds = match row {
+        Some(s) => s
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect(),
+        None => {
+            let mut st = conn.prepare("SELECT DISTINCT kind FROM events")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        }
+    };
+    Ok((v, kinds))
+}
+
+/// The last event sequence number of the database at `path`, read-only (0: no events).
+pub fn db_last_seq(path: impl AsRef<Path>) -> Result<u64, StoreError> {
+    let conn = Connection::open_with_flags(
+        path.as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    last_seq(&conn)
+}
+
+fn load_kinds(conn: &Connection) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+    let row: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'kinds'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(row
+        .map(|s| {
+            s.lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 fn read_events(
@@ -971,6 +1049,7 @@ fn writer_loop(conn: Connection, world: Arc<World>, rx: std::sync::mpsc::Receive
 pub const WRITER_PANIC_EXIT: i32 = 70;
 
 fn writer_run(mut conn: Connection, mut world: Arc<World>, rx: std::sync::mpsc::Receiver<Cmd>) {
+    let mut kinds = load_kinds(&conn).expect("read the recorded event kinds");
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Shutdown => break,
@@ -996,7 +1075,7 @@ fn writer_run(mut conn: Connection, mut world: Arc<World>, rx: std::sync::mpsc::
                 let _ = reply.send(r);
             }
             Cmd::Append(ev, reply) => {
-                let _ = reply.send(append_one(&mut conn, &mut world, &ev));
+                let _ = reply.send(append_one(&mut conn, &mut world, &mut kinds, &ev));
             }
         }
     }
@@ -1012,11 +1091,12 @@ fn writer_run(mut conn: Connection, mut world: Arc<World>, rx: std::sync::mpsc::
 fn append_one(
     conn: &mut Connection,
     world: &mut Arc<World>,
+    kinds: &mut std::collections::BTreeSet<String>,
     ev: &Event,
 ) -> Result<Appended, StoreError> {
     let (effects, touched) =
         reduce_in_place(Arc::make_mut(world), ev).map_err(StoreError::Rejected)?;
-    match persist(conn, world, ev, &touched) {
+    match persist(conn, world, kinds, ev, &touched) {
         Ok(seq) => Ok(Appended { seq, effects }),
         Err(e) => {
             *world = Arc::new(replay(conn).expect("replay after a failed append"));
@@ -1028,11 +1108,24 @@ fn append_one(
 fn persist(
     conn: &mut Connection,
     world: &World,
+    kinds: &mut std::collections::BTreeSet<String>,
     ev: &Event,
     touched: &Touched,
 ) -> Result<u64, StoreError> {
     let (kind, payload) = codec::encode(&ev.kind);
     let tx = conn.transaction()?;
+    // The set of kinds is rewritten only when this one is new to it, so the common append
+    // costs nothing (#2376).
+    let new_kind = !kinds.contains(kind);
+    if new_kind {
+        let mut all = kinds.clone();
+        all.insert(kind.to_string());
+        let joined = all.into_iter().collect::<Vec<_>>().join("\n");
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('kinds', ?1)",
+            params![joined],
+        )?;
+    }
     tx.execute(
         "INSERT INTO events(at, kind, payload) VALUES (?1, ?2, ?3)",
         params![ev.at.0 as i64, kind, payload],
@@ -1041,6 +1134,9 @@ fn persist(
     write_touched(&tx, world, touched)?;
     set_projected(&tx, seq)?;
     tx.commit()?;
+    if new_kind {
+        kinds.insert(kind.to_string());
+    }
     Ok(seq)
 }
 
@@ -1059,7 +1155,14 @@ pub struct LedgerRow {
     pub last_seen_ms: u64,
     pub at: u64,
     pub note: String,
+    /// How the test failed when first seen red at the base, normalised; empty when not recorded.
+    pub first_error: String,
+    /// The project it was seen in; empty on entries from before the column.
+    pub project: String,
 }
+
+/// How long a base-red ledger entry excuses anything before the owner must renew or fix it.
+pub const KNOWN_RED_TTL_MS: u64 = 14 * 86_400_000;
 
 impl Store {
     /// Open or create the database, migrate it, and bring projections up to
@@ -2672,6 +2775,33 @@ impl Store {
                 })
             })
             .collect()
+        })
+    }
+
+    /// The failing tests of every baseline run (a develop run of a suite) recorded at or after
+    /// `from_ms`: `(at_ms, suite, tests)`, oldest first. The narrowing replay (#2353) reads
+    /// them as the reds that came after a task landed.
+    pub fn baseline_reds_since(
+        &self,
+        from_ms: u64,
+    ) -> Result<Vec<(u64, String, Vec<String>)>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT at, suite, failing FROM baselines WHERE at >= ?1 AND failing != '' \
+                 ORDER BY at",
+            )?;
+            let rows = st.query_map(params![from_ms as i64], |r| {
+                let f: String = r.get(2)?;
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, String>(1)?,
+                    f.lines()
+                        .filter(|l| !l.is_empty())
+                        .map(String::from)
+                        .collect(),
+                ))
+            })?;
+            rows.collect()
         })
     }
 
@@ -6571,8 +6701,7 @@ impl Store {
         })
     }
 
-    /// Note that `test` was seen red at `base`. Adds a ledger entry (source `base`, no
-    /// expiry) if there is none and returns `true`; otherwise only refreshes `last_seen_ms`.
+    /// Note that `test` was seen red at `base`, with no error recorded and the default expiry.
     pub fn ledger_seen_red(
         &self,
         suite: &str,
@@ -6581,27 +6710,93 @@ impl Store {
         base: &str,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
-        let (s, t, src, b) = (
+        self.ledger_seen_red_with(
+            suite,
+            test,
+            source,
+            base,
+            now_ms,
+            "",
+            "",
+            now_ms.saturating_add(KNOWN_RED_TTL_MS),
+        )
+    }
+
+    /// Note that `test` was seen red at `base` with `first_error` (normalised) in `project`.
+    /// Adds a ledger entry expiring at `expires_at` if there is none and returns `true`;
+    /// otherwise only refreshes `last_seen_ms` (the expiry is never pushed out) and fills in an
+    /// error and project the entry lacks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ledger_seen_red_with(
+        &self,
+        suite: &str,
+        test: &str,
+        source: &str,
+        base: &str,
+        now_ms: u64,
+        first_error: &str,
+        project: &str,
+        expires_at: u64,
+    ) -> Result<bool, StoreError> {
+        let (s, t, src, b, e, p) = (
             suite.to_string(),
             test.to_string(),
             source.to_string(),
             base.to_string(),
+            first_error.to_string(),
+            project.to_string(),
         );
         self.write(move |c| {
             let n = c.execute(
-                "UPDATE quarantine SET last_seen_ms = ?3 WHERE suite = ?1 AND test = ?2",
-                params![s, t, now_ms as i64],
+                "UPDATE quarantine SET last_seen_ms = ?3, \
+                 first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
+                 project = CASE WHEN project = '' THEN ?5 ELSE project END \
+                 WHERE suite = ?1 AND test = ?2",
+                params![s, t, now_ms as i64, e, p],
             )?;
             if n > 0 {
                 return Ok(false);
             }
             c.execute(
-                "INSERT INTO quarantine(suite, test, owner, expires_at, reason, at, source, first_base, last_seen_ms) \
-                 VALUES (?1,?2,'mason',?6,'red at the merge base',?3,?4,?5,?3)",
-                params![s, t, now_ms as i64, src, b, i64::MAX],
+                "INSERT INTO quarantine(suite, test, owner, expires_at, reason, at, source, first_base, last_seen_ms, first_error, project) \
+                 VALUES (?1,?2,'mason',?6,'red at the merge base',?3,?4,?5,?3,?7,?8)",
+                params![s, t, now_ms as i64, src, b, expires_at.min(i64::MAX as u64) as i64, e, p],
             )
             .map(|_| true)
         })
+    }
+
+    /// The unexpired base-red entries for `suite`: `(test, first_error)`. What may excuse a red.
+    pub fn ledger_base_reds(
+        &self,
+        suite: &str,
+        now_ms: u64,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let s = suite.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT test, first_error FROM quarantine WHERE suite = ?1 AND source = 'base' AND expires_at > ?2 ORDER BY test",
+            )?;
+            let rows = st.query_map(params![s, now_ms as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
+    /// Lift landing's known-red ceiling freeze. Another source's freeze stays.
+    pub fn clear_known_red_freeze(&self, project: &str) -> Result<bool, StoreError> {
+        self.clear_freeze_from("known-red-ceiling", project)
+    }
+
+    /// Freeze landing because the unexpired known-red entries exceed the ceiling. Never replaces
+    /// another source's freeze.
+    pub fn set_known_red_freeze(
+        &self,
+        project: &str,
+        reason: &str,
+        fix_task: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.set_freeze_from("known-red-ceiling", project, reason, fix_task, now_ms)
     }
 
     /// Set the fix task of a ledger entry (and clear the note).
@@ -6658,7 +6853,7 @@ impl Store {
     pub fn ledger(&self) -> Result<Vec<LedgerRow>, StoreError> {
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT suite, test, owner, expires_at, reason, source, fix_task, first_base, last_seen_ms, at, note \
+                "SELECT suite, test, owner, expires_at, reason, source, fix_task, first_base, last_seen_ms, at, note, first_error, project \
                  FROM quarantine ORDER BY suite, test",
             )?;
             let rows = st.query_map([], |r| {
@@ -6674,6 +6869,8 @@ impl Store {
                     last_seen_ms: r.get::<_, i64>(8)? as u64,
                     at: r.get::<_, i64>(9)? as u64,
                     note: r.get(10)?,
+                    first_error: r.get(11)?,
+                    project: r.get(12)?,
                 })
             })?;
             rows.collect()

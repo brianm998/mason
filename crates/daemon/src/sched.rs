@@ -5243,7 +5243,23 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(b.waits_snapshot().len() as u64, n);
+        settle_first_pass(&b);
         (b, held, rx, hs)
+    }
+
+    /// Wait (bounded) until the first full pass has finished, so a test that
+    /// counts passes does not count it.
+    fn settle_first_pass(b: &Broker) {
+        for _ in 0..6000 {
+            {
+                let st = lock(&b.st);
+                if st.last_pass.is_some() && !st.pass_running {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no scheduling pass settled");
     }
 
     #[test]
@@ -5251,15 +5267,20 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (b, held, rx, hs) = full_broker_with_waiters(dir.path(), 30);
         let base = b.pass_count.load(std::sync::atomic::Ordering::SeqCst);
+        let base_passes = lock(&b.st).passes as usize;
         let ticks = 5;
         for k in 1..=ticks {
             b.expire_pass_for_test();
-            // Wait (bounded; only to report failure) until this tick's pass ran.
+            // Wait (bounded; only to report failure) until this tick's pass
+            // has run and finished.
             let mut ran = false;
             for _ in 0..6000 {
-                if b.pass_count.load(std::sync::atomic::Ordering::SeqCst) > base + k - 1 {
-                    ran = true;
-                    break;
+                {
+                    let st = lock(&b.st);
+                    if st.passes as usize > base_passes + k - 1 && !st.pass_running {
+                        ran = true;
+                        break;
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }

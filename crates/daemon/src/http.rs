@@ -440,6 +440,7 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     "tasks_waiting": d2.broker.disk_held(),
                 })),
                 "update_wait": crate::update::status_line_of(&d2),
+                "narrowing": crate::narrowing::status_line(&d2),
                 "projects": d2.projects().values().map(|p| p.id.clone()).collect::<Vec<_>>(),
                 "step_hosts_running": running,
                 "trackers": d2.projects().keys().map(|pid| crate::tracker::state_json(&d2, *pid)).collect::<Vec<_>>(),
@@ -3554,6 +3555,7 @@ async fn update_start(
         channel,
         sha,
         rollback: b["rollback"].as_bool().unwrap_or(false),
+        restore: b["restore"].as_bool().unwrap_or(false),
         check_only: b["check"].as_bool().unwrap_or(false),
         now: b["now"].as_bool().unwrap_or(false),
         auto: b["auto"].as_bool().unwrap_or(false),
@@ -5025,7 +5027,7 @@ fn hostname() -> String {
         .unwrap_or_default()
 }
 
-/// Use a key for the project's remote: write the repository's `core.sshCommand`, unlock the key
+/// Use a key for the project's remote: write the project's `ssh_command` in its registration file, unlock the key
 /// (a dialog on this host), probe. A probe that gets through lifts the hold. No passphrase is
 /// ever a field of this request.
 async fn ssh_key_choose(
@@ -5842,6 +5844,23 @@ async fn check_explain(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> 
         .map_err(pool_err)?
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(v))
+}
+
+/// `mason narrowing replay` (#2353): start the replay in the background; `/narrowing/poll` asks
+/// for its report.
+async fn narrowing_replay(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let days = b["since_s"].as_u64().unwrap_or(7 * 86_400);
+    let since = (crate::daemon::now_ms() / 1000).saturating_sub(days);
+    let project = b["project"].as_str().map(String::from);
+    let id = crate::narrowing::start(&d, since, project);
+    Ok(Json(json!({"id": id})))
+}
+
+async fn narrowing_poll(Json(b): Json<Value>) -> Res {
+    match crate::narrowing::poll(b["id"].as_u64().unwrap_or(0)) {
+        Some(v) => Ok(Json(v)),
+        None => Err(fail(StatusCode::NOT_FOUND, "no such replay")),
+    }
 }
 
 /// `mason check` (#2203): start running the selected suites; the run is polled with
@@ -6932,6 +6951,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/check/explain", post(check_explain))
         .route("/check/run", post(check_run))
         .route("/check/poll", post(check_poll))
+        .route("/narrowing/replay", post(narrowing_replay))
+        .route("/narrowing/poll", post(narrowing_poll))
         .route("/review", get(review_get).post(review_set))
         .route("/review/run", post(review_run))
         .route("/triage", get(triage_list))
@@ -7210,6 +7231,7 @@ pub async fn serve_until(
 ) -> std::io::Result<()> {
     ensure_single(&d.cfg)?;
     let info = d.cfg.info_path();
+    let secret = crate::loopback::load_or_create(&d.cfg.data_dir)?;
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", d.cfg.port)).await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -7247,7 +7269,16 @@ pub async fn serve_until(
     tokio::spawn(crate::watchdog::run(d.clone()));
     tracing::info!(port, "masond listening on loopback");
     let again = d.clone();
-    axum::serve(listener, router(d))
+    let guard = Arc::new(crate::loopback::Guard {
+        secret: (!d.demo).then_some(secret),
+        port,
+        path: crate::loopback::secret_path(&d.cfg.data_dir),
+    });
+    let app = router(d).layer(axum::middleware::from_fn_with_state(
+        guard,
+        crate::loopback::guard,
+    ));
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown.await;
             again.shut_down();

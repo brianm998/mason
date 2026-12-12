@@ -1103,7 +1103,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         });
     }
     let tracked_list: Vec<String> = sh(
-        Command::new("git").args(["ls-files"]).current_dir(&root),
+        mason_landing::git::command_in(&root).args(["ls-files"]),
         "git ls-files",
     )
     .map(|o| {

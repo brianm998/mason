@@ -29,6 +29,7 @@
 //! mason hosts [--json]
 //! mason run --needs compile[=N],... [--exclusive] [--label L] [--origin O] -- <cmd>...
 //! mason check [--explain] [--base REF] [--paths P...] [--suite S...] [--dir D] [--json]
+//! mason narrowing replay [--since 7d] [--project P] [--json]
 //! mason hold --needs R[,R...] [--exclusive] --pipeline NAME --label L [--pid P]
 //! mason disk [--json] | mason disk clean [--dry-run]
 //! mason targets list [--json]
@@ -54,6 +55,7 @@ mod guard;
 mod hookbash;
 mod hosts;
 mod init;
+mod narrowing;
 mod new;
 mod node;
 mod owner_action;
@@ -225,6 +227,9 @@ mason: command-line client for the MASON pipeline
                                       the suites the test step would select for this worktree's diff, with
                                       the reason; without --explain run them where the test step would
                                       (exit 1 if any is red or did not run)
+  mason narrowing replay [--since 7d] [--project P] [--json]
+                                      what the test selector picks now for each task that landed in the
+                                      window, per reason, and the red tests it missed
   mason hold --needs R[,R...] [--exclusive] --pipeline NAME --label L [--pid P]
                                       hold resources for a process's life: prints `granted`, then holds until
                                       stdin closes, --pid exits or it is signalled
@@ -300,7 +305,7 @@ mason: command-line client for the MASON pipeline
   mason proposal publish <id> --preview | --confirm   send an improvement upstream, redacted
   mason proposal poll                 look at the upstream pull requests now
   mason improve \"<what to improve>\" [--project P]   ask MASON to change its own code
-  mason update [--channel stable|main|release|branch:X | --sha S] [--rollback] [--check] [--now] [--auto]
+  mason update [--channel stable|main|release|branch:X | --sha S] [--rollback [--restore]] [--check] [--now] [--auto]
   mason update --history [--limit N] | --show N   what each takeover cost the work in flight
   mason update status | ack           the runtimes, a rollback alert, an update in progress
   mason config show [--project P]     every step's settings and where each came from
@@ -914,6 +919,9 @@ fn main() {
     let d: Daemon = or_die(client::find(&data_dir));
     if cmd == "new" {
         exit(new::run_real(std::mem::take(&mut a.rest), &d));
+    }
+    if cmd == "narrowing" {
+        exit(narrowing::run(std::mem::take(&mut a.rest), &d, json_out));
     }
     if cmd == "check" {
         exit(check::run(std::mem::take(&mut a.rest), &d, json_out));
@@ -3144,14 +3152,15 @@ fn main() {
                     let channel = a.opt("--channel");
                     let sha = a.opt("--sha");
                     let rollback = a.flag("--rollback");
+                    // Allow a move to a runtime that cannot read the live database.
+                    let restore = a.flag("--restore");
                     let check = a.flag("--check");
                     // Take over at once, abandoning any landing batch still running.
                     let now = a.flag("--now");
                     // Ask as a follower would: the gap between updates applies.
                     let auto = a.flag("--auto");
                     finish(&a);
-                    let mut body =
-                        json!({"rollback": rollback, "check": check, "now": now, "auto": auto});
+                    let mut body = json!({"rollback": rollback, "restore": restore, "check": check, "now": now, "auto": auto});
                     if let Some(c) = channel {
                         body["channel"] = json!(c);
                     }
@@ -3894,6 +3903,9 @@ fn main() {
             );
             if let Some(l) = s["update_wait"].as_str() {
                 println!("update: {l}");
+            }
+            if let Some(l) = s["narrowing"].as_str() {
+                println!("{l}");
             }
             for p in s["places"].as_array().into_iter().flatten() {
                 println!(

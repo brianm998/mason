@@ -9,7 +9,7 @@
 //! `hang.build.alpha` for the build floor) writes its pid to the path the file holds, which is
 //! what the tests wait on; nothing here asserts a duration.
 
-mod support;
+use crate::support;
 use mason_core::*;
 use mason_daemon::suites::{landing_scope, skip, skip_has_no_effect, Members};
 use std::path::PathBuf;

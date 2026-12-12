@@ -68,7 +68,9 @@ pub fn site(p: &ProjectCfg) -> Result<Site, String> {
             };
             (api, repo, token, c.fetch_file_mb, c.fetch_task_mb)
         }
-        (c, Some(HostCfg::Github { api, repo, token })) => (
+        (c, Some(HostCfg::Github {
+            api, repo, token, ..
+        })) => (
             api,
             repo,
             token,

@@ -160,6 +160,9 @@ pub struct LandingConfig {
     /// light-tier session, gated by the marker check and the dropped-line audit, before the task
     /// is deferred or sent back to development. A `resolver` command takes precedence.
     pub agent_resolver: bool,
+    /// `append_only = [paths]` (task 2373): files that may only grow. A change must keep the
+    /// base's lines first and unchanged (comments and blank lines aside), or it is sent back.
+    pub append_only: Vec<String>,
     /// `json_union = [globs]` (#1550): conflicted JSON files matching one are merged key-wise
     /// before the resolver runs, when no key was changed differently on both sides.
     pub json_union: Vec<String>,
@@ -188,6 +191,10 @@ pub struct LandingConfig {
     /// `llm_blame` (#2100): before a red that the ladder could not pin sends every task back, a
     /// light LLM session may name the one task (or pair) to send back. Off unless set.
     pub llm_blame: bool,
+    /// `known_red_max` (#2387): the most unexpired known-red entries (tests red at the base) the
+    /// project may carry. Over it landing freezes, and only fix tasks pass, until the count
+    /// drops to it or below.
+    pub known_red_max: usize,
     /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
@@ -232,6 +239,7 @@ impl Default for LandingConfig {
             ],
             resolver: None,
             agent_resolver: false,
+            append_only: vec![],
             json_union: vec![],
             resolve: Default::default(),
             max_fold: 3,
@@ -241,6 +249,7 @@ impl Default for LandingConfig {
             request_full_test: true,
             narrow_past_red: false,
             llm_blame: false,
+            known_red_max: DEFAULT_KNOWN_RED_MAX,
             verify: Verify::Before,
             ignored: vec![],
         }
@@ -315,6 +324,9 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 }
 
 /// Every top-level key of a `landing.toml` this build parses.
+/// The default of `known_red_max`.
+pub const DEFAULT_KNOWN_RED_MAX: usize = 20;
+
 pub const TOP: &[&str] = &[
     "mode",
     "base",
@@ -326,6 +338,7 @@ pub const TOP: &[&str] = &[
     "on_red",
     "resolver",
     "agent_resolver",
+    "append_only",
     "json_union",
     "resolve",
     "max_fold",
@@ -335,6 +348,7 @@ pub const TOP: &[&str] = &[
     "request_full_test",
     "narrow_past_red",
     "llm_blame",
+    "known_red_max",
     "verify",
 ];
 
@@ -415,6 +429,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                 Some(b) => c.request_full_test = b,
                 None => p.push("request_full_test: must be true or false".into()),
             },
+            "known_red_max" => match v.as_integer() {
+                Some(n) if (1..=10_000).contains(&n) => c.known_red_max = n as usize,
+                _ => p.push("known_red_max: must be a whole number from 1 to 10000".into()),
+            },
             "llm_blame" => match v.as_bool() {
                 Some(b) => c.llm_blame = b,
                 None => p.push("llm_blame: must be true or false".into()),
@@ -430,6 +448,14 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "agent_resolver" => match v.as_bool() {
                 Some(b) => c.agent_resolver = b,
                 None => p.push("agent_resolver: must be true or false".into()),
+            },
+            "append_only" => match v.as_array().map(|a| {
+                a.iter()
+                    .map(|x| x.as_str().filter(|s| !s.trim().is_empty()))
+                    .collect::<Option<Vec<_>>>()
+            }) {
+                Some(Some(g)) => c.append_only = g.into_iter().map(String::from).collect(),
+                _ => p.push("append_only: must be a list of file paths".into()),
             },
             "json_union" => match v.as_array().map(|a| {
                 a.iter()
@@ -819,6 +845,14 @@ mod tests {
         assert_eq!(parse("verify = \"after\"\n").unwrap().verify, Verify::After);
         assert!(parse("verify = \"later\"\n").is_err());
         assert!(parse("verify = 1\n").is_err());
+    }
+
+    #[test]
+    fn known_red_max_defaults_to_twenty_and_reads_a_count() {
+        assert_eq!(parse("").unwrap().known_red_max, 20);
+        assert_eq!(parse("known_red_max = 1\n").unwrap().known_red_max, 1);
+        assert!(parse("known_red_max = 0\n").is_err());
+        assert!(parse("known_red_max = \"ten\"\n").is_err());
     }
 
     #[test]

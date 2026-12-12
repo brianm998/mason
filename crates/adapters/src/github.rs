@@ -66,6 +66,11 @@ pub struct GitHub {
     token: TokenRef,
     /// The workflow file a dispatch targets (`ci.yml`), if CI is dispatched.
     pub workflow: Option<String>,
+    /// `[host] required_checks`: check or status names a pull request needs green before its
+    /// checks count as green (`pr_status`). Empty: whatever reported.
+    pub required_checks: Vec<String>,
+    /// `[ci] required`, for the doctor: the jobs a landing's CI must show passed.
+    pub required: Vec<String>,
     /// Judge each failed job as infrastructure or real (`[ci] infra_judge`). `None` is
     /// off: no log is fetched and nothing is reported per job. `Some` holds the
     /// project's extra log patterns, added to the built-in ones.
@@ -187,6 +192,8 @@ impl GitHub {
             repo: repo.to_string(),
             token,
             workflow: None,
+            required_checks: vec![],
+            required: vec![],
             infra: None,
             names: Default::default(),
             login: Default::default(),
@@ -260,6 +267,64 @@ impl GitHub {
 
     fn url(&self, path: &str) -> String {
         format!("{}/repos/{}{}", self.api, self.repo, path)
+    }
+
+    /// Every page of a list (`path` already carries `per_page=100`): the `key` array of each
+    /// page, while a `Link` header names a next one. At most `MAX_LIST_PAGES` pages.
+    fn paged(&self, path: &str, key: &str) -> Result<Vec<Value>, ApiError> {
+        let mut out = vec![];
+        for page in 1..=MAX_LIST_PAGES {
+            let at = if page == 1 {
+                path.to_string()
+            } else {
+                format!("{path}&page={page}")
+            };
+            let resp = self.send(Request::get(&self.url(&at)))?;
+            let v: Value = serde_json::from_str(&resp.body).map_err(|e| {
+                ApiError::new(
+                    ErrorKind::Unavailable,
+                    format!("the answer is not JSON: {e}"),
+                )
+            })?;
+            out.extend(v[key].as_array().cloned().unwrap_or_default());
+            if !has_next(resp.header("link")) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The commit's statuses (`/commits/{sha}/status`), every page. A host that has none to
+    /// give (404) gives an empty list.
+    fn commit_status(&self, sha: &str) -> Result<CommitStatus, ApiError> {
+        let path = format!("/commits/{sha}/status?per_page=100");
+        let mut out = CommitStatus::default();
+        for page in 1..=MAX_LIST_PAGES {
+            let at = if page == 1 {
+                path.clone()
+            } else {
+                format!("{path}&page={page}")
+            };
+            let resp = match self.send(Request::get(&self.url(&at))) {
+                Ok(r) => r,
+                Err(e) if e.kind == ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            };
+            let v: Value = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+            if page == 1 {
+                out.state = v["state"].as_str().unwrap_or_default().to_string();
+            }
+            for s in v["statuses"].as_array().into_iter().flatten() {
+                out.contexts.push((
+                    s["context"].as_str().unwrap_or("?").to_string(),
+                    s["state"].as_str().unwrap_or_default().to_string(),
+                ));
+            }
+            if !has_next(resp.header("link")) {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// The request with the token, whatever the answer's status.
@@ -524,10 +589,14 @@ impl GitHostAdapter for GitHub {
         } else {
             PrState::Open
         };
-        let runs = self.json(Request::get(
-            &self.url(&format!("/commits/{head}/check-runs")),
-        ))?;
-        let (checks, failed) = fold_checks(&runs["check_runs"]);
+        // Every page of check runs (100 each), and the commit's statuses: an outside CI reports
+        // as a status, and a red one is red.
+        let runs = json!({"check_runs": self.paged(
+            &format!("/commits/{head}/check-runs?per_page=100"),
+            "check_runs",
+        )?});
+        let status = self.commit_status(&head)?;
+        let (checks, failed) = fold_pr_checks(&runs["check_runs"], &status, &self.required_checks);
         let mut jobs = vec![];
         {
             for r in runs["check_runs"].as_array().into_iter().flatten() {
@@ -568,11 +637,11 @@ impl GitHostAdapter for GitHub {
         })
     }
 
-    fn merge_pr(&self, number: u64) -> Result<(), ApiError> {
+    fn merge_pr(&self, number: u64, sha: &str) -> Result<(), ApiError> {
         self.send(
             Request::post(
                 &self.url(&format!("/pulls/{number}/merge")),
-                &Self::body(json!({"merge_method": "merge"})),
+                &Self::body(json!({"merge_method": "merge", "sha": sha})),
             )
             .method("PUT"),
         )
@@ -665,6 +734,73 @@ fn fold_checks(runs: &Value) -> (Checks, Vec<String>) {
         Checks::Green
     };
     (checks, failed)
+}
+
+/// The most pages one list is read over (100 items each).
+const MAX_LIST_PAGES: usize = 20;
+
+/// A commit's statuses as `/commits/{sha}/status` gives them.
+#[derive(Default, Debug)]
+struct CommitStatus {
+    /// The combined state: `success`, `failure`, `error` or `pending`.
+    state: String,
+    /// `(context, state)` of each.
+    contexts: Vec<(String, String)>,
+}
+
+impl CommitStatus {
+    fn failed(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .contexts
+            .iter()
+            .filter(|(_, s)| matches!(s.as_str(), "failure" | "error"))
+            .map(|(c, _)| c.clone())
+            .collect();
+        // A combined failure whose contexts were not listed is still a failure.
+        if out.is_empty() && matches!(self.state.as_str(), "failure" | "error") {
+            out.push("commit status".into());
+        }
+        out
+    }
+
+    fn succeeded(&self, context: &str) -> bool {
+        self.contexts
+            .iter()
+            .any(|(c, s)| c == context && s == "success")
+    }
+}
+
+/// The checks of a pull request's head: `fold_checks` over the check runs, then the commit's
+/// statuses (a failed one is red), then what counts as green: something passed (all skipped is
+/// not verified, so pending) and every required check or status context succeeded.
+fn fold_pr_checks(
+    runs: &Value,
+    status: &CommitStatus,
+    required: &[String],
+) -> (Checks, Vec<String>) {
+    let (checks, mut failed) = fold_checks(runs);
+    failed.extend(status.failed());
+    if !failed.is_empty() {
+        return (Checks::Red, failed);
+    }
+    if checks != Checks::Green {
+        return (checks, failed);
+    }
+    let list = runs.as_array().map_or(&[][..], Vec::as_slice);
+    let passed = |r: &&Value| matches!(r["conclusion"].as_str(), Some("success" | "neutral"));
+    if !list.iter().any(|r| passed(&r)) && !status.contexts.iter().any(|(_, s)| s == "success") {
+        return (Checks::Pending, failed);
+    }
+    let met = |name: &String| {
+        list.iter()
+            .any(|r| r["name"].as_str() == Some(name) && r["conclusion"] == "success")
+            || status.succeeded(name)
+    };
+    if required.iter().all(met) {
+        (Checks::Green, failed)
+    } else {
+        (Checks::Pending, failed)
+    }
 }
 
 /// Each reviewer's last verdict counts. A branch the host calls `blocked` while
@@ -1453,6 +1589,52 @@ impl BuildSystemAdapter for GitHub {
         self.finished(&runs)
     }
 
+    /// The verdict a landing waits on (see the trait): the runs of the commit on exactly
+    /// `git_ref` with an id above `floor`, every page, and the commit's statuses.
+    fn verdict(
+        &self,
+        run: &str,
+        git_ref: &str,
+        floor: u64,
+        rule: &CiRule,
+    ) -> Result<CiVerdict, ApiError> {
+        let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        let all = self.paged(
+            &format!("/actions/runs?head_sha={run}&per_page=100"),
+            "workflow_runs",
+        )?;
+        let runs: Vec<Value> = self
+            .owned(run, all)
+            .into_iter()
+            .filter(|r| {
+                r["head_branch"].as_str() == Some(branch) && r["id"].as_u64().unwrap_or(0) > floor
+            })
+            .collect();
+        let status = self.commit_status(run)?;
+        let failed = status.failed();
+        if !failed.is_empty() {
+            return Ok(CiVerdict::State(CiState::Red {
+                summary: format!("commit status {} failed", failed.join(", ")),
+                failed,
+                jobs: vec![],
+            }));
+        }
+        if runs.is_empty() {
+            return Ok(CiVerdict::State(CiState::Pending)); // not started yet
+        }
+        if runs.iter().any(|r| r["status"] != "completed") {
+            let mut read = std::collections::HashMap::new();
+            return self
+                .pending_or_red_early(&runs, &mut read)
+                .map(CiVerdict::State);
+        }
+        let state = self.finished(&runs)?;
+        if state != CiState::Green {
+            return Ok(CiVerdict::State(state));
+        }
+        self.rule_met(&runs, &status, rule)
+    }
+
     /// While a run is unfinished the jobs of every run of the commit are read (one request
     /// each, no logs) and told apart by state, one entry per workflow run. A failed read of
     /// the jobs only leaves the detail out; the verdict never depends on it.
@@ -1511,15 +1693,13 @@ impl BuildSystemAdapter for GitHub {
         git_ref: &str,
         jobs: &[String],
     ) -> Result<JobVerdict, ApiError> {
-        let v = self.json(Request::get(
-            &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
-        ))?;
-        let runs: Vec<Value> = v["workflow_runs"]
-            .as_array()
+        let all = self.paged(
+            &format!("/actions/runs?head_sha={run}&per_page=100"),
+            "workflow_runs",
+        )?;
+        let runs: Vec<Value> = all
             .into_iter()
-            .flatten()
             .filter(|r| git_ref.is_empty() || r["head_branch"].as_str() == Some(git_ref))
-            .cloned()
             .collect();
         if runs.is_empty() {
             return Ok(JobVerdict::Pending);
@@ -1528,9 +1708,10 @@ impl BuildSystemAdapter for GitHub {
         let mut passed: std::collections::BTreeSet<String> = Default::default();
         for r in &runs {
             let Some(id) = r["id"].as_u64() else { continue };
-            let read = self.json(Request::get(&self.url(&format!(
-                "/actions/runs/{id}/jobs?filter=latest&per_page=100"
-            ))))?;
+            let read = json!({"jobs": self.paged(
+                &format!("/actions/runs/{id}/jobs?filter=latest&per_page=100"),
+                "jobs",
+            )?});
             for j in read["jobs"].as_array().into_iter().flatten() {
                 let name = j["name"].as_str().unwrap_or("?");
                 if !jobs.iter().any(|n| n == name) {
@@ -1570,14 +1751,12 @@ impl BuildSystemAdapter for GitHub {
         git_ref: &str,
         jobs: &[String],
     ) -> Result<FocusVerdict, ApiError> {
-        let v = self.json(Request::get(
-            &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
-        ))?;
+        let all = self.paged(
+            &format!("/actions/runs?head_sha={run}&per_page=100"),
+            "workflow_runs",
+        )?;
         let runs: Vec<Value> = self
-            .owned(
-                run,
-                v["workflow_runs"].as_array().cloned().unwrap_or_default(),
-            )
+            .owned(run, all)
             .into_iter()
             .filter(|r| git_ref.is_empty() || r["head_branch"].as_str() == Some(git_ref))
             .collect();
@@ -1590,9 +1769,10 @@ impl BuildSystemAdapter for GitHub {
         let mut detail = vec![];
         for r in &runs {
             let Some(id) = r["id"].as_u64() else { continue };
-            let read = self.json(Request::get(&self.url(&format!(
-                "/actions/runs/{id}/jobs?filter=latest&per_page=100"
-            ))))?;
+            let read = json!({"jobs": self.paged(
+                &format!("/actions/runs/{id}/jobs?filter=latest&per_page=100"),
+                "jobs",
+            )?});
             let wf = r["name"].as_str().unwrap_or("?");
             let mut counts = CiJobCounts::default();
             for j in read["jobs"].as_array().into_iter().flatten() {
@@ -1710,11 +1890,100 @@ impl BuildSystemAdapter for GitHub {
     }
 
     fn doctor(&self, repo: &Path) -> Vec<Problem> {
-        workflow_problems(repo)
+        let mut out = workflow_problems(repo);
+        if self.workflow.is_none() && self.required.is_empty() {
+            out.push(Problem(
+                "the CI names no `workflow` and no `required` job: a landing is verified by any \
+                 workflow that finishes on the commit, even an unrelated one; set \
+                 `[ci] workflow` or `[ci] required`"
+                    .into(),
+            ));
+        }
+        out
     }
 }
 
 impl GitHub {
+    /// Every kept run is over and none failed: is what the rule asks for there?
+    fn rule_met(
+        &self,
+        runs: &[Value],
+        status: &CommitStatus,
+        rule: &CiRule,
+    ) -> Result<CiVerdict, ApiError> {
+        let pending = || Ok(CiVerdict::State(CiState::Pending));
+        let ours: Vec<&Value> = runs
+            .iter()
+            .filter(|r| rule.workflow.as_deref().is_none_or(|w| is_workflow(r, w)))
+            .collect();
+        if ours.is_empty() {
+            // The configured workflow is not listed (yet): another workflow's end proves nothing.
+            return pending();
+        }
+        if rule.workflow.is_none() && rule.required.is_empty() {
+            // Nothing is named: every run that finished must not all have been skipped.
+            let any = runs
+                .iter()
+                .any(|r| matches!(r["conclusion"].as_str(), Some("success" | "neutral")));
+            return Ok(if any {
+                CiVerdict::State(CiState::Green)
+            } else {
+                CiVerdict::NotVerified("every workflow run was skipped: nothing ran".into())
+            });
+        }
+        // `(workflow name, workflow file, job name, conclusion, in the configured workflow)`
+        let mut jobs: Vec<(String, String, String, String, bool)> = vec![];
+        for r in runs {
+            let Some(id) = r["id"].as_u64() else { continue };
+            let wf = self.workflow_name(r);
+            let file = r["path"]
+                .as_str()
+                .map(|p| p.split('@').next().unwrap_or(p).to_string())
+                .unwrap_or_default();
+            let mine = ours.iter().any(|o| o["id"] == r["id"]);
+            let read = self.paged(
+                &format!("/actions/runs/{id}/jobs?filter=latest&per_page=100"),
+                "jobs",
+            )?;
+            for j in read {
+                jobs.push((
+                    wf.clone(),
+                    file.clone(),
+                    j["name"].as_str().unwrap_or("?").to_string(),
+                    j["conclusion"].as_str().unwrap_or_default().to_string(),
+                    mine,
+                ));
+            }
+        }
+        let names = |j: &(String, String, String, String, bool), want: &str| {
+            want == j.2
+                || want == format!("{}/{}", j.0, j.2)
+                || (!j.1.is_empty()
+                    && (want == format!("{}/{}", j.1, j.2)
+                        || want == format!("{}/{}", j.1.rsplit('/').next().unwrap_or(&j.1), j.2)))
+        };
+        for want in &rule.required {
+            let hit: Vec<&(String, String, String, String, bool)> =
+                jobs.iter().filter(|j| names(j, want)).collect();
+            if hit.iter().any(|j| j.3 == "success") || status.succeeded(want) {
+                continue;
+            }
+            if !hit.is_empty() && hit.iter().all(|j| j.3 == "skipped") {
+                return Ok(CiVerdict::NotVerified(format!(
+                    "the required check {want} was skipped: it did not run"
+                )));
+            }
+            return pending(); // not listed yet
+        }
+        if !jobs.iter().any(|j| j.4 && j.3 == "success") {
+            let what = rule.workflow.as_deref().unwrap_or("CI");
+            return Ok(CiVerdict::NotVerified(format!(
+                "{what} finished but none of its jobs passed (all skipped): nothing was verified"
+            )));
+        }
+        Ok(CiVerdict::State(CiState::Green))
+    }
+
     /// The verdict of runs that have all finished.
     fn finished(&self, runs: &[Value]) -> Result<CiState, ApiError> {
         let bad: Vec<&Value> = runs

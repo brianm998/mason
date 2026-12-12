@@ -632,6 +632,7 @@ jobs:
             $entries | ForEach-Object { "user PATH entry: $_" }
             reg query "HKCU\Environment" /v Path
             Select-String -Path $log -Pattern 'Environment|UserPath|INSTALLFOLDER|PATH' | Select-Object -First 80 | ForEach-Object { $_.Line }
+            if (Test-Path "$env:RUNNER_TEMP\msi.log") { Get-Content "$env:RUNNER_TEMP\msi.log" -Tail 80 }
             throw "user PATH lacks $root"
           }
           & "$root\mason.exe" --version
