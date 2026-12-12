@@ -619,6 +619,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.needs-you-question-list]
+description = "The Needs you page lists the questions inline, each with its options, instead of a tile grid"
+swift = "done"
+compose = "todo"
+platform_reason = "Staged: the Swift monitor lands the list first and the Compose task lands it next"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
 [feature.reserved-numbers]
 description = "The task detail lists the stage, exit-script and decision numbers MASON reserved for the task; a cancelled task's are shown as released, never reused"
 swift = "done"
