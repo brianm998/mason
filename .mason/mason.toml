@@ -242,7 +242,6 @@ shards = 4
 shard_command = "MASON_EXIT_SHARD=$MASON_SHARD/$MASON_SHARDS bash scripts/run-changed-exit-scripts.sh"
 parser = "regex"
 pass_regex = '^PASS (.+)$'
-credit_regex = '\((?:cached|from cargo-workspace|deferred to cargo-workspace)\)$'
 fail_regex = '^FAIL (.+)$'
 min_tests = 1
 level = "unit"
@@ -340,7 +339,6 @@ level = "landing"
 command = "bash scripts/run-changed-exit-scripts.sh"
 parser = "regex"
 pass_regex = '^PASS (.+)$'
-credit_regex = '\((?:cached|from cargo-workspace|deferred to cargo-workspace)\)$'
 fail_regex = '^FAIL (.+)$'
 min_tests = 1
 level = "landing"
