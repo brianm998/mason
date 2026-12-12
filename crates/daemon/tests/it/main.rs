@@ -135,6 +135,7 @@ mod landing_hop;
 mod landing_known_red;
 mod landing_lint_split;
 mod landing_modes;
+mod landing_moved_base;
 mod landing_new_tests;
 mod landing_newer_config;
 mod landing_skip;

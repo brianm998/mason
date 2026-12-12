@@ -476,7 +476,7 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
 3. Branches merge into a disposable integration branch, in a persistent worktree so builds stay incremental. A conflict goes to a resolving agent, and if that fails the task is ejected without harming the others.
 4. The batch's configured suites run once over the union diff, selected by the impact map.
 5. On red, the ladder runs: rerun failures, blame by impact where the evidence is clear, bisect by halves, then ask you. Only blamed tasks are parked.
-6. Promotion happens under a lock. If the base moved, it folds in the new tip and re-verifies, up to a limit.
+6. Promotion happens under a lock. If the base moved, it folds in the new tip and checks the folded tree, up to a limit: lint and the build, and for a sub-batch of a split also the red tests again. The suites are not run again; each landed task owes them, and the scheduled full test pays the debt.
 7. Every phase is in the event log and merges are idempotent, so a crash at any point resumes without losing or double-landing anything.
 8. Post-land tests run on the base. A red result can **freeze** landing, except for fixes, and automatically files a top-priority fix task.
 

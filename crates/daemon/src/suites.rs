@@ -9835,6 +9835,40 @@ fn pay_ci(
 /// One deferred debt for each of `tasks` and each scope in `scopes` that it does not owe yet:
 /// what Land now stopped, to be run on the base after the merge.
 pub fn defer_stopped(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String]) {
+    owe_scopes(
+        d,
+        project,
+        tasks,
+        scopes,
+        "Land now: skipped to land past slow testing; runs after the merge",
+    );
+}
+
+/// What a debt's reason starts with when landing left the suite for the scheduled full test:
+/// [`after_landing`] does not pay it at the merge, the nightly run does and closes it.
+pub const OWED_TO_FULL_TEST: &str = "Owed to the full test: ";
+
+/// Landing did not run `scopes` again for `tasks` (the base moved under a verified batch: build
+/// and lint ran on the folded tree, the suites did not). Each is owed like a skipped suite. When
+/// the project has a full-test schedule (`scheduled`) the scheduled run pays it; without one the
+/// debt is paid after the merge as any other.
+pub fn owe_to_full_test(
+    d: &Daemon,
+    project: &str,
+    tasks: &[u64],
+    scopes: &[String],
+    scheduled: bool,
+    why: &str,
+) {
+    let reason = if scheduled {
+        format!("{OWED_TO_FULL_TEST}{why}")
+    } else {
+        why.to_string()
+    };
+    owe_scopes(d, project, tasks, scopes, &reason);
+}
+
+fn owe_scopes(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String], reason: &str) {
     let owner = d.cfg.owner_names.first().cloned().unwrap_or_default();
     for t in tasks {
         let open = d.store.debts(Some(*t), true).unwrap_or_default();
@@ -9842,15 +9876,9 @@ pub fn defer_stopped(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String]
             if open.iter().any(|x| &x.scope == sc) {
                 continue;
             }
-            let _ = d.store.add_debt(
-                *t,
-                project,
-                sc,
-                "Land now: skipped to land past slow testing; runs after the merge",
-                &owner,
-                true,
-                now_ms(),
-            );
+            let _ = d
+                .store
+                .add_debt(*t, project, sc, reason, &owner, true, now_ms());
         }
     }
 }
@@ -9914,6 +9942,10 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
         .name(format!("debts-{}", task.0))
         .spawn(move || {
             for r in rows {
+                // Left for the scheduled full test: it pays and closes the debt.
+                if r.reason.starts_with(OWED_TO_FULL_TEST) {
+                    continue;
+                }
                 match pay(&d, r.id) {
                     Ok(m) => tracing::info!(debt = r.id, "{m}"),
                     Err(e) => tracing::warn!(debt = r.id, "deferred run: {e}"),

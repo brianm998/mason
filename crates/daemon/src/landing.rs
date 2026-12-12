@@ -4446,6 +4446,8 @@ impl Runner {
             };
             let legacy = self.legacy_cmd(&def);
             let wt_for_cmd = int_wt.clone();
+            // The suites a moved base made this landing skip (P4).
+            let owed_moved = std::cell::RefCell::new(BTreeSet::<String>::new());
             let verify_moved = |moved: &[String]| -> bool {
                 if force || self.forced() {
                     return true;
@@ -4596,15 +4598,19 @@ impl Runner {
                 if !outside && !plan::needs_reverify(moved, &union_fp, &impacts) {
                     return true;
                 }
-                self.verify(
-                    &def,
-                    &suites,
-                    &wt_for_cmd,
-                    &asm.base_tip,
-                    &log_dir,
-                    &format!("b{batch_id}-r{rounds}-fold"),
-                )
-                .green
+                let prefix = format!("b{batch_id}-r{rounds}-fold");
+                if outside {
+                    return self
+                        .verify(&def, &suites, &wt_for_cmd, &asm.base_tip, &log_dir, &prefix)
+                        .green;
+                }
+                // Lint and the build on the folded tree; the suites are owed (P4), unless
+                // testing was skipped or waived for every task, where the skip debts say so.
+                let r = self.moved_checks(&def, &wt_for_cmd, &asm.base_tip, &log_dir, &prefix);
+                if r.green && !tests_skipped && !all_immune {
+                    owed_moved.borrow_mut().extend(suites.iter().cloned());
+                }
+                r.green
             };
             // What the page shows of a promote: the fold round, the commits chased, the step.
             let mut chase = Chase {
@@ -4730,6 +4736,8 @@ impl Runner {
                     }
                     // Before the verdict: the post-land payment runs what Land now stopped.
                     self.defer_stopped(&landed);
+                    let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
+                    self.owe_moved(&owed_moved.borrow(), &ids, &format!("batch #{batch_id}"));
                     break Ok(());
                 }
             }
@@ -6269,6 +6277,83 @@ impl Runner {
             }
         }
         out
+    }
+
+    /// The check after the base moved under a verified batch (P4): the lint tier and the build
+    /// floor on the folded tree, and the fast tier when every task's testing was skipped. The
+    /// suites are not run again; the caller owes them (`owe_moved`). A red is the batch's.
+    fn moved_checks(
+        &self,
+        def: &mason_definition::Definition,
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+    ) -> crate::suites::OverRun {
+        let red = |r: crate::suites::OverRun| crate::suites::OverRun {
+            green: false,
+            failed: r.failed,
+            notes: r.notes,
+            failing: Default::default(),
+            ..Default::default()
+        };
+        let mut l = self.lint_checks(def, wt, log_dir, prefix);
+        if !l.green {
+            return red(l);
+        }
+        let f = self.build_floor(def, wt, base, log_dir, prefix);
+        if !f.green {
+            self.floor_red
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return red(f);
+        }
+        l.notes.extend(f.notes);
+        if self.fast_tier.load(std::sync::atomic::Ordering::SeqCst) {
+            let t = self.fast_tests(def, wt, base, log_dir, prefix);
+            if !t.green {
+                return red(t);
+            }
+            l.notes.extend(t.notes);
+        }
+        crate::suites::OverRun {
+            green: true,
+            notes: l.notes,
+            ..Default::default()
+        }
+    }
+
+    /// The suites a landing did not run again because the base moved under it are owed by each
+    /// task that landed, to the scheduled full test when the project has one (P4, P7). Says so
+    /// in the batch's note.
+    fn owe_moved(&self, owed: &BTreeSet<String>, landed: &[u64], what: &str) {
+        if owed.is_empty() || landed.is_empty() {
+            return;
+        }
+        let names = owed.iter().cloned().collect::<Vec<_>>().join(", ");
+        let scheduled = crate::schedule::has_full_test_trigger(&self.project().schedules());
+        let to = if scheduled {
+            "the scheduled full test"
+        } else {
+            "the run after the merge"
+        };
+        let why = format!(
+            "the base moved while {what} landed: lint and the build ran on the folded tree, {names} did not run again; owed to {to}"
+        );
+        crate::suites::owe_to_full_test(
+            &self.d,
+            &self.project().id,
+            landed,
+            &owed
+                .iter()
+                .map(|n| format!("suite:{n}"))
+                .collect::<Vec<_>>(),
+            scheduled,
+            &why,
+        );
+        self.sub_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(format!("{what}: {why}"));
     }
 
     /// The build floor. A batch that no suite verifies (the project has no batch tier) and no
@@ -9095,8 +9180,35 @@ impl Runner {
                 return F::RedElsewhere;
             }
             keep(&k, false, format!("green (finish run{proven_note})"));
+            // The red test(s) again over the tree a moved base was folded into (P4); lint alone
+            // is the whole of R for a lint-only split, and the finish ran it.
+            let rerun_r = |prefix: &str| -> bool {
+                let tip = git::rev_parse(&self.project().path, &batch.base_ref())
+                    .unwrap_or_else(|_| a.base_tip.clone());
+                let head = git::rev_parse(int_wt, "HEAD").unwrap_or_else(|_| a.head.clone());
+                let job = SplitJob {
+                    subset: k.clone(),
+                    a: Assembled {
+                        base_tip: tip,
+                        head,
+                        ..a.clone()
+                    },
+                    run_key: run_key.clone(),
+                    run_filter: format!(
+                        "split|moved|alone={:?}|failed={}|narrow={}",
+                        alone,
+                        failed.join(","),
+                        self.narrow_tag()
+                    ),
+                    prefix: format!("{prefix}-r"),
+                    wt: int_wt.to_path_buf(),
+                };
+                !execute(&job).green
+            };
+            let red_again: Option<&dyn Fn(&str) -> bool> =
+                (!lint_only).then_some(&rerun_r as &dyn Fn(&str) -> bool);
             match self.land_early(
-                def, batch, lock, &rest, log_dir, batch_id, rounds, &k, &a, tested,
+                def, batch, lock, &rest, log_dir, batch_id, rounds, &k, &a, tested, red_again,
             ) {
                 Some((commit, onto)) => {
                     gone.borrow_mut().extend_from_slice(&k);
@@ -9376,8 +9488,9 @@ impl Runner {
     /// was the verification a batch of exactly these tasks would get (`verify`: lint, the suites
     /// their union selects, run whole, and the build floor, CI or candidate-ref gate), and
     /// nothing today's promotion checks has changed. What lands is the verified tree: the
-    /// integration worktree is put on the commit that was verified and folded and re-verified by
-    /// `finish_with` if the base has moved since, as for any batch. `None`: nothing landed, and
+    /// integration worktree is put on the commit that was verified and folded by `finish_with`
+    /// if the base has moved since; the fold is checked with lint, the build and the split's red
+    /// test(s) again (P4), and the suites it did not run are owed. `None`: nothing landed, and
     /// the tasks stay in the batch for the ordinary landing.
     #[allow(clippy::too_many_arguments)]
     fn land_early(
@@ -9392,6 +9505,9 @@ impl Runner {
         subset: &[u64],
         a: &Assembled,
         tested: &HashMap<u64, String>,
+        // Runs the split's red test(s) again over the tree in the worktree (the prefix names the
+        // run) and says whether they are red. Asked when the base moved under the half.
+        red_again: Option<&dyn Fn(&str) -> bool>,
     ) -> Option<(String, String)> {
         if !self.early_ok(def, batch, active, subset, a, tested) {
             return None;
@@ -9435,7 +9551,9 @@ impl Runner {
             }
         };
         let int_wt = batch.int_wt.to_path_buf();
-        // The base moved since the half was verified: the same rule as at promotion.
+        // The base moved since the half was verified: the same rule as at promotion, and the
+        // red test(s) of the split run again on the folded tree (P4).
+        let owed = std::cell::RefCell::new(BTreeSet::<String>::new());
         let mut reverify = |moved: &[String]| -> bool {
             if self.forced() {
                 return true;
@@ -9443,15 +9561,29 @@ impl Runner {
             if !outside && !plan::needs_reverify(moved, &union_fp, &impacts) {
                 return true;
             }
-            self.verify(
-                def,
-                &suites,
-                &int_wt,
-                &a.base_tip,
-                log_dir,
-                &format!("b{batch_id}-r{rounds}-early-fold"),
-            )
-            .green
+            let prefix = format!("b{batch_id}-r{rounds}-early-fold");
+            if outside {
+                return self
+                    .verify(def, &suites, &int_wt, &a.base_tip, log_dir, &prefix)
+                    .green;
+            }
+            let r = self.moved_checks(def, &int_wt, &a.base_tip, log_dir, &prefix);
+            if !r.green {
+                return false;
+            }
+            if let Some(again) = red_again {
+                if again(&prefix) {
+                    self.sub_notes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(format!(
+                            "sub-batch {names}: red on the red test(s) again after the base moved: not landed"
+                        ));
+                    return false;
+                }
+            }
+            owed.borrow_mut().extend(suites.iter().cloned());
+            true
         };
         // The base the half is pushed onto, read just before the push (decision 1401).
         let onto = Mutex::new(String::new());
@@ -9474,6 +9606,7 @@ impl Runner {
         match fin {
             Ok(Ok(Finish::Promoted { commit, .. })) => {
                 self.defer_stopped(subset);
+                self.owe_moved(&owed.borrow(), subset, &format!("sub-batch {names}"));
                 let onto = onto.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 Some((commit, onto))
             }
@@ -9559,12 +9692,7 @@ impl Runner {
             let jobs = self.ci_jobs_of(vr);
             for t in g.iter().filter(|t| !self.left(**t)) {
                 self.leave_jobs(*t, &jobs);
-                crate::batch_jobs::record_landing_red(
-                    &self.d,
-                    TaskId(*t),
-                    &vr.failed,
-                    &vr.failing,
-                );
+                crate::batch_jobs::record_landing_red(&self.d, TaskId(*t), &vr.failed, &vr.failing);
                 parked.push(Parked {
                     task: *t,
                     reason: reason.clone(),
