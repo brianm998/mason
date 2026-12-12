@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 
-pub use codec::{decode as decode_event, encode as encode_event, state_name, CodecError};
+pub use codec::{
+    decode as decode_event, encode as encode_event, kinds as event_kinds, state_name, CodecError,
+};
 pub use devices::{DeviceRow, PushTarget};
 pub use introspect::{FindingRow, FullTestRow, ScheduleRow, StepHistoryRow, TriageRow};
 pub use nodes::NodeRow;
@@ -53,6 +55,11 @@ pub enum StoreError {
     /// Projections disagree with the log.
     Inconsistent(String),
     WriterGone,
+    /// The database was migrated by a newer build than this one (#2376). Nothing was written.
+    NewerSchema {
+        db: u32,
+        build: u32,
+    },
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -63,7 +70,13 @@ impl From<rusqlite::Error> for StoreError {
 
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            StoreError::NewerSchema { db, build } => write!(
+                f,
+                "the database is at schema {db}, this build reads up to {build}"
+            ),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 
@@ -666,8 +679,73 @@ fn open_write(path: &Path) -> Result<Connection, StoreError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
+    let db = migrations::version(&conn)?;
+    if db > migrations::SCHEMA_VERSION {
+        return Err(StoreError::NewerSchema {
+            db,
+            build: migrations::SCHEMA_VERSION,
+        });
+    }
     migrations::migrate_to(&mut conn, migrations::SCHEMA_VERSION)?;
     Ok(conn)
+}
+
+/// What a database needs from a build that reads it (#2376): its schema `user_version` and the
+/// set of event kinds ever appended. Read-only and `Store`-free, so a loader can ask before any
+/// build opens the store. A database with no `kinds` row (never opened by a build that records
+/// it) reports the kinds found in its log.
+pub fn db_needs(
+    path: impl AsRef<Path>,
+) -> Result<(u32, std::collections::BTreeSet<String>), StoreError> {
+    let conn = Connection::open_with_flags(
+        path.as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    let v = migrations::version(&conn)?;
+    let row: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'kinds'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let kinds = match row {
+        Some(s) => s
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect(),
+        None => {
+            let mut st = conn.prepare("SELECT DISTINCT kind FROM events")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<_, _>>()?
+        }
+    };
+    Ok((v, kinds))
+}
+
+/// The last event sequence number of the database at `path`, read-only (0: no events).
+pub fn db_last_seq(path: impl AsRef<Path>) -> Result<u64, StoreError> {
+    let conn = Connection::open_with_flags(
+        path.as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    last_seq(&conn)
+}
+
+fn load_kinds(conn: &Connection) -> rusqlite::Result<std::collections::BTreeSet<String>> {
+    let row: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = 'kinds'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(row
+        .map(|s| {
+            s.lines()
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 fn read_events(
@@ -971,6 +1049,7 @@ fn writer_loop(conn: Connection, world: Arc<World>, rx: std::sync::mpsc::Receive
 pub const WRITER_PANIC_EXIT: i32 = 70;
 
 fn writer_run(mut conn: Connection, mut world: Arc<World>, rx: std::sync::mpsc::Receiver<Cmd>) {
+    let mut kinds = load_kinds(&conn).expect("read the recorded event kinds");
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Shutdown => break,
@@ -996,7 +1075,7 @@ fn writer_run(mut conn: Connection, mut world: Arc<World>, rx: std::sync::mpsc::
                 let _ = reply.send(r);
             }
             Cmd::Append(ev, reply) => {
-                let _ = reply.send(append_one(&mut conn, &mut world, &ev));
+                let _ = reply.send(append_one(&mut conn, &mut world, &mut kinds, &ev));
             }
         }
     }
@@ -1012,11 +1091,12 @@ fn writer_run(mut conn: Connection, mut world: Arc<World>, rx: std::sync::mpsc::
 fn append_one(
     conn: &mut Connection,
     world: &mut Arc<World>,
+    kinds: &mut std::collections::BTreeSet<String>,
     ev: &Event,
 ) -> Result<Appended, StoreError> {
     let (effects, touched) =
         reduce_in_place(Arc::make_mut(world), ev).map_err(StoreError::Rejected)?;
-    match persist(conn, world, ev, &touched) {
+    match persist(conn, world, kinds, ev, &touched) {
         Ok(seq) => Ok(Appended { seq, effects }),
         Err(e) => {
             *world = Arc::new(replay(conn).expect("replay after a failed append"));
@@ -1028,11 +1108,24 @@ fn append_one(
 fn persist(
     conn: &mut Connection,
     world: &World,
+    kinds: &mut std::collections::BTreeSet<String>,
     ev: &Event,
     touched: &Touched,
 ) -> Result<u64, StoreError> {
     let (kind, payload) = codec::encode(&ev.kind);
     let tx = conn.transaction()?;
+    // The set of kinds is rewritten only when this one is new to it, so the common append
+    // costs nothing (#2376).
+    let new_kind = !kinds.contains(kind);
+    if new_kind {
+        let mut all = kinds.clone();
+        all.insert(kind.to_string());
+        let joined = all.into_iter().collect::<Vec<_>>().join("\n");
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('kinds', ?1)",
+            params![joined],
+        )?;
+    }
     tx.execute(
         "INSERT INTO events(at, kind, payload) VALUES (?1, ?2, ?3)",
         params![ev.at.0 as i64, kind, payload],
@@ -1041,6 +1134,9 @@ fn persist(
     write_touched(&tx, world, touched)?;
     set_projected(&tx, seq)?;
     tx.commit()?;
+    if new_kind {
+        kinds.insert(kind.to_string());
+    }
     Ok(seq)
 }
 

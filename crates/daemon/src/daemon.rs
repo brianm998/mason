@@ -239,6 +239,12 @@ fn kind_name(k: &EventKind) -> String {
         .to_string()
 }
 
+/// The start of the error `Daemon::start` returns when the database is from a newer build.
+pub const NEWER_SCHEMA: &str = "newer database schema: ";
+
+/// The exit status of a daemon that refused a database from a newer build (EX_CONFIG).
+pub const INCOMPATIBLE_EXIT: i32 = 78;
+
 impl Daemon {
     /// Open the store, register the configured projects, resume whatever was
     /// in flight when the last daemon died, and start the reconcile sweep.
@@ -271,8 +277,11 @@ impl Daemon {
         } else {
             load_projects(&cfg.config_dir).map_err(|e| e.join("\n"))?
         };
-        let store =
-            Store::open(cfg.store_path()).map_err(|e| format!("cannot open the store: {e}"))?;
+        let store = Store::open(cfg.store_path()).map_err(|e| match e {
+            // Not a crash: the loader tells it apart by the prefix (#2376).
+            mason_store::StoreError::NewerSchema { .. } => format!("{NEWER_SCHEMA}{e}"),
+            e => format!("cannot open the store: {e}"),
+        })?;
 
         // Give each configured project a stable numeric id, registering new ones.
         let world = store.world().map_err(|e| e.to_string())?;
