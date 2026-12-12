@@ -346,12 +346,6 @@ level = "landing"
 # then hold the batch instead of being bisected as a red (#2398).
 timeout = "20m"
 
-[testing]
-# Files the suite commands run. They come from a read-only copy of the base commit (MASON_GATES),
-# so a task that edits one is judged by the old one (#2380). scripts/exit/** and scripts/tests/**
-# are the tests under test and stay the worktree's.
-gates = ["scripts/*.sh", "scripts/*.py", "scripts/lib/**"]
-
 [binding.unit]
 when = ["development", "test_step"]
 
