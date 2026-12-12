@@ -37,21 +37,23 @@ fn only_the_task_that_breaks_a_suite_goes_back_and_the_other_two_land() {
 }
 
 #[test]
-fn two_tasks_that_break_it_only_together_both_go_back_named_together() {
-    let w = world(TOML, &[]);
+fn two_tasks_that_break_it_only_together_the_first_lands_and_the_second_goes_back_naming_it() {
+    // Each of the pair is green alone: they are sub-batches that land one after the other, and
+    // the second, probed on top of the first, is red there. What landed is never sent back.
+    let w = world(&full_batch(3), &[]);
     let t1 = w.task("one", &[("x/one.txt", "1")]);
     let a = w.task("left", &[("x/joint.a", "1")]);
     let b = w.task("right", &[("x/joint.b", "1")]);
-    wait_for("the innocent one to land", 120, || w.landed(t1));
-    wait_for("both to go back", 60, || {
-        w.sent_back(a).is_some() && w.sent_back(b).is_some()
-    });
-    for (t, mate) in [(a, b), (b, a)] {
-        let why = w.sent_back(t).unwrap();
-        assert!(why.contains(&format!("#{}", mate.0)), "{why}");
-    }
-    assert!(w.sent_back(t1).is_none());
-    assert!(!w.on_main("x/joint.a") && !w.on_main("x/joint.b"));
+    wait_for(
+        "the innocent one and the first of the pair to land",
+        120,
+        || w.landed(t1) && w.landed(a),
+    );
+    wait_for("the second to go back", 60, || w.sent_back(b).is_some());
+    let why = w.sent_back(b).unwrap();
+    assert!(why.contains(&format!("#{}", a.0)), "{why}");
+    assert!(w.sent_back(t1).is_none() && w.sent_back(a).is_none());
+    assert!(w.on_main("x/joint.a") && !w.on_main("x/joint.b"));
 }
 
 #[test]
@@ -109,7 +111,7 @@ fn batch_logs(w: &W) -> Vec<(String, String)> {
 }
 
 #[test]
-fn a_red_batch_reruns_and_bisects_on_the_failing_tests_and_runs_the_whole_suite_twice() {
+fn a_red_batch_reruns_and_bisects_on_the_failing_tests_and_runs_the_whole_suite_once() {
     // #682: the red run names its failing test; the rerun and every bisect run only that test.
     let w = world_rerun(TOML, &[]);
     let t1 = w.task("one", &[("x/one.txt", "1")]);
@@ -131,7 +133,9 @@ fn a_red_batch_reruns_and_bisects_on_the_failing_tests_and_runs_the_whole_suite_
         })
         .map(|(n, _)| n.as_str())
         .collect();
-    assert_eq!(whole.len(), 2, "whole-suite logs: {whole:?} of {names:?}");
+    // Only the red round: the halves that pass land on the failing test alone, with nothing
+    // else left to run, instead of the survivors' whole run in a second round.
+    assert_eq!(whole.len(), 1, "whole-suite logs: {whole:?} of {names:?}");
     let bis: Vec<&(String, String)> = logs
         .iter()
         .filter(|(n, _)| n.contains("-bis") && n.contains("-n-"))
@@ -154,8 +158,8 @@ fn a_red_batch_reruns_and_bisects_on_the_failing_tests_and_runs_the_whole_suite_
             .iter()
             .any(|b| b.note.contains("bisected on 1 failing test"))
     });
-    // A split that ran only the failing tests lands nothing early (#1396).
-    assert!(!batch_notes(&w).iter().any(|n| n.contains("landed early")));
+    // A half that is green on the failing tests alone lands early.
+    assert!(batch_notes(&w).iter().any(|n| n.contains("landed early")));
 }
 
 /// A batch that forms when it holds exactly `size` tasks: these tests depend on who is in
@@ -252,24 +256,26 @@ fn a_half_whose_base_moved_is_verified_again_before_it_lands_early() {
     wait_for("the culprit to go back", 60, || w.sent_back(t3).is_some());
     assert!(w.on_main("moved.txt") && w.on_main("x/one.txt") && w.on_main("x/two.txt"));
     assert!(!w.on_main("x/red.integration"));
-    let logs = batch_logs(&w);
+    // The base moved after the red test ran: it runs again on top of it before the half lands.
     assert!(
-        logs.iter().any(|(n, _)| n.contains("-early-fold")),
+        batch_notes(&w)
+            .iter()
+            .any(|n| n.contains("the base moved since its probe")),
         "{:?}",
-        logs.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        batch_notes(&w)
     );
 }
 
 #[test]
-fn a_red_that_needs_tasks_from_both_halves_lands_nothing_early() {
+fn a_red_that_needs_tasks_from_both_halves_lands_the_first_early() {
     let w = world(&full_batch(2), &[]);
     let a = w.task("left", &[("x/joint.a", "1")]);
     let b = w.task("right", &[("x/joint.b", "1")]);
-    wait_for("both to go back", 120, || {
-        w.sent_back(a).is_some() && w.sent_back(b).is_some()
+    wait_for("the first to land and the second to go back", 120, || {
+        w.landed(a) && w.sent_back(b).is_some()
     });
-    assert!(!batch_notes(&w).iter().any(|n| n.contains("landed early")));
-    assert!(!w.on_main("x/joint.a") && !w.on_main("x/joint.b"));
+    assert!(batch_notes(&w).iter().any(|n| n.contains("landed early")));
+    assert!(w.on_main("x/joint.a") && !w.on_main("x/joint.b"));
 }
 
 #[test]
