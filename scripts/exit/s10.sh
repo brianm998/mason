@@ -192,8 +192,8 @@ m metrics --json > "$root/metrics.json"
 for kind in answer skip_test cancel land_now force pause resume; do
   grep -q "\"$kind\"" "$root/metrics.json" || { echo "no $kind intervention was recorded" >&2; cat "$root/metrics.json" >&2; exit 1; }
 done
-grep -q '"refused_answers": 1' "$root/metrics.json"
-# Refused answers are not interventions; the others are.
+# Refused answers are not interventions; the others are. (A refused answer from a non-owner is counted
+# in the daemon's attention integration test; the CLI here is always the owner now, decision 2272.)
 m metrics | grep -q ' per landed task'
 
 # The rest: the card rules, the fallback, the daemon's attention tests.
