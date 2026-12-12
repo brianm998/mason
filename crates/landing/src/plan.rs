@@ -52,6 +52,13 @@ fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The path inside its crate (`src/health.rs` for `crates/core/src/health.rs`), or None for a
+/// path that is not under `crates/<name>/`.
+fn in_crate(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("crates/")?;
+    rest.split_once('/').map(|(_, p)| p)
+}
+
 impl Footprint {
     pub fn new<'a>(
         files: impl IntoIterator<Item = &'a str>,
@@ -71,16 +78,21 @@ impl Footprint {
     }
 
     /// Do the two change the same behaviour without sharing a file: a test of the same name,
-    /// or a file of the same name (not a common one like `lib.rs`) in another directory or
-    /// crate? Two fixes of one warning in `crates/core/src/health.rs` and
-    /// `crates/daemon/src/health.rs` are such a pair.
+    /// or the same file (not a common one like `lib.rs`) in another crate?
+    /// Two fixes of one warning in `crates/core/src/health.rs` and `crates/daemon/src/health.rs` are such a pair.
     pub fn same_behaviour(&self, other: &Footprint) -> bool {
         if !self.tests.is_disjoint(&other.tests) {
             return true;
         }
         self.files.iter().any(|a| {
             let n = base_name(a);
-            !GENERIC_NAMES.contains(&n) && other.files.iter().any(|b| b != a && base_name(b) == n)
+            !GENERIC_NAMES.contains(&n)
+                && in_crate(a).is_some_and(|ia| {
+                    other
+                        .files
+                        .iter()
+                        .any(|b| b != a && in_crate(b) == Some(ia))
+                })
         })
     }
 
