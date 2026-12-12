@@ -277,26 +277,23 @@ pub fn gate(c: &Ctx) -> Gate {
 }
 
 /// The gate for a branch handed over with `mason task submit` (task 2202), run before its test
-/// step in any project, `[self]` or not: a protected path (`.github/workflows/**` and the rest of
-/// [`protect::PROTECTED`]) waits for the owner whatever `holds` says, because from here on the
-/// branch's own workflows run in its checks (decision 2019). A project's `[self] protect` globs
-/// still count; one without a `[self]` section has none beyond the compiled list.
+/// step in any project, `[self]` or not. It follows the project's `[self] holds`, and a project
+/// without a `[self]` section judges as under the default `holds = "review"`: a protected-only
+/// change goes on to its tests without a wait, and a weakening one goes back. Only under
+/// `holds = "owner"` does a protected path (`.github/workflows/**` and the rest of
+/// [`protect::PROTECTED`], plus the project's `[self] protect` globs) wait for the owner.
+/// A hold approved by "review" never lets the branch's own workflows run in its checks
+/// ([`crate::submit::workflows_from_branch`]): that still takes a person's approval (decision 2019).
 pub fn gate_submitted(c: &Ctx) -> Gate {
-    let cfg = match c.project.self_cfg.clone() {
-        Some(cfg) => SelfCfg {
-            holds: crate::config::Holds::Owner,
-            ..cfg
-        },
-        None => SelfCfg {
-            protect: vec![],
-            max_open: 0,
-            per_week: 0,
-            max_steps: 0,
-            period_h: 0,
-            cooldown_h: 0,
-            holds: crate::config::Holds::Owner,
-        },
-    };
+    let cfg = c.project.self_cfg.clone().unwrap_or(SelfCfg {
+        protect: vec![],
+        max_open: 0,
+        per_week: 0,
+        max_steps: 0,
+        period_h: 0,
+        cooldown_h: 0,
+        holds: crate::config::Holds::Review,
+    });
     gate_with(c, cfg)
 }
 
@@ -377,7 +374,9 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
     // passed, so it lands. The record keeps what it touched (`mason self`), as approved by
     // the review rather than by a person.
     if d.store.put_hold(c.task.0, &hash, &why, now_ms()).is_ok() {
-        let _ = d.store.approve_hold(c.task.0, "review", now_ms());
+        let _ = d
+            .store
+            .approve_hold(c.task.0, crate::submit::REVIEWED, now_ms());
     }
     Gate::Go
 }
