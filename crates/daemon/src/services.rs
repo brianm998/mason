@@ -43,8 +43,14 @@ const PLUGIN_CALL: std::time::Duration = std::time::Duration::from_secs(60);
 pub fn host(p: &ProjectCfg) -> Result<Option<Arc<dyn GitHostAdapter>>, String> {
     Ok(match &p.services.host {
         None => None,
-        Some(HostCfg::Github { api, repo, token }) => {
+        Some(HostCfg::Github {
+            api,
+            repo,
+            token,
+            required_checks,
+        }) => {
             let mut g = github(api, repo, token, None)?;
+            g.required_checks = required_checks.clone();
             // Pull-request checks are judged by the same `[ci]` setting.
             g.infra = infra_of(p.services.ci.as_ref());
             Some(Arc::new(g))
@@ -146,6 +152,7 @@ pub fn ci(p: &ProjectCfg) -> Result<Option<Ci>, String> {
                 } => {
                     let mut g = github(api, repo, token, workflow.clone())?;
                     g.infra = infra_of(Some(c));
+                    g.required = c.required.clone();
                     Arc::new(g)
                 }
                 CiKind::Jenkins {

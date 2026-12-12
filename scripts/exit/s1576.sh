@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 h=crates/daemon/tests/support/mod.rs
-grep -q 'c.network_backoff = vec!\[Duration::from_millis(20); 3\];' "$h" \
+grep -q 'c.network_backoff = vec!\[Duration::from_millis(TEST_NETWORK_BACKOFF_MS); 3\];' "$h" \
   || { echo "the harness does not shorten network_backoff" >&2; exit 1; }
 grep -q 'network_backoff: \[10, 30, 90\]' crates/daemon/src/config.rs \
   || { echo "the production backoff changed" >&2; exit 1; }
