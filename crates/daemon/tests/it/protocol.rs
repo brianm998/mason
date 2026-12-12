@@ -697,8 +697,16 @@ fn an_answer_carries_the_card_hash_over_the_socket_too() {
     );
     let w = d.world().unwrap();
     let card = mason_daemon::attention::card_of(&d, &w.tasks[&TaskId(2)]).unwrap();
-    // (A name written in `actor` is no longer authority: who may answer is derived from the
-    // connection's credential. An agent's run token is refused: principals.rs.)
+    // A name written in `actor` is no longer authority (who may answer is derived from the
+    // connection's credential; an agent's run token is refused: principals.rs), so a stale hash
+    // is refused for any name.
+    let (r, _) = c
+        .command(cmd("0000000000000000", "mallory"), Duration::from_secs(5))
+        .unwrap();
+    assert!(
+        !r.ok && r.status == 409 && r.error.contains("stale"),
+        "{r:?}"
+    );
     let (r, _) = c
         .command(cmd(&card.1, &who), Duration::from_secs(5))
         .unwrap();

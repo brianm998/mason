@@ -142,7 +142,16 @@ fn approving_sends_the_diff_shown_and_a_different_one_is_refused() {
         .unwrap();
     assert!(!r.ok && r.status == 409, "{r:?}");
     assert!(w.d.store.hold(t.0).unwrap().unwrap().approved_by.is_none());
-    // (Not the owner: an agent's run token is refused, whatever name it writes; principals.rs.)
+    // A name written in `actor` decides nothing, so a stale diff is refused for any name; what a
+    // non-owner may do is derived from the credential (an agent's run token: principals.rs).
+    let (r, _) = c
+        .command(
+            with_actor(approve_hold(t.0, "not-the-diff"), "mallory"),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(!r.ok && r.status == 409, "{r:?}");
+    assert!(w.d.store.hold(t.0).unwrap().unwrap().approved_by.is_none());
     let (r, _) = c
         .command(
             with_actor(approve_hold(t.0, &hash), &who),
@@ -175,6 +184,7 @@ fn rejecting_a_hold_cancels_the_task_with_the_reason() {
     wait_for("it to be canceled", 30, || {
         task_of(&w.d, t).state == State::Canceled
     });
+    assert_eq!(task_of(&w.d, t).state, State::Canceled);
     assert!(!w.landed(t));
 }
 

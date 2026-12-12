@@ -63,8 +63,17 @@ fn set_limit_for_gha_over_the_socket_changes_the_view_and_is_kept_for_a_restart(
     let before = pool(&d, "gha");
     assert!(before.ceiling > 0 && before.limit > 0, "{before:?}");
 
-    // (A name written in `actor` is no longer authority: who may change a limit is derived from
-    // the connection's credential. An agent's run token is refused: principals.rs.)
+    // A name written in `actor` is no longer authority: who may change a limit is derived from
+    // the connection's credential (an agent's run token is refused: principals.rs). So this name
+    // changes the limit as the owner's local connection does, and the owner can set it back.
+    let (r, _) = c
+        .command(
+            set_limit("gha", 2, "somebody-else"),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert!(r.ok, "{r:?}");
+    assert_eq!(pool(&d, "gha").limit, 2);
 
     // The owner, the way a monitor sends it.
     let (r, _) = c
