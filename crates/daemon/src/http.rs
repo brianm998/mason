@@ -3452,6 +3452,8 @@ async fn update_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "current": rt.current(),
                 "previous": rt.previous(),
                 "bad": rt.bad(),
+                "rollback_rule": rt.rollback_rule(),
+                "last_milestone": d2.cfg.runtime_sha.as_deref().and_then(|s| crate::update::last_milestone(&crate::update::Boots::new(&rt).all(), s)),
                 "alert": rt.alert(),
                 "channel": crate::update::UpdateCfg::load(&d2.cfg.config_dir).ok().map(|c| c.channel.name()),
                 "held_since_ms": held.map(|h| h.0), "next_window_ms": held.map(|h| h.1),

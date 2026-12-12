@@ -256,6 +256,7 @@ mod review_chat;
 mod review_rounds;
 mod review_severity;
 mod review_validate;
+mod rollback_health;
 mod round_feedback;
 mod row_bodies;
 mod run_check_beside;

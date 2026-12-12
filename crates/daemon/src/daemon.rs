@@ -282,6 +282,7 @@ impl Daemon {
             mason_store::StoreError::NewerSchema { .. } => format!("{NEWER_SCHEMA}{e}"),
             e => format!("cannot open the store: {e}"),
         })?;
+        crate::update::reached(crate::update::Milestone::StoreOpen);
 
         // Give each configured project a stable numeric id, registering new ones.
         let world = store.world().map_err(|e| e.to_string())?;
@@ -526,6 +527,7 @@ impl Daemon {
                 crate::shed::spawn(&d);
             }
             d.recover();
+            crate::update::reached(crate::update::Milestone::Recovered);
             // Recovered steps have been started; a takeover that led here is over (#2087).
             let _ = std::fs::remove_file(
                 d.cfg
@@ -1322,6 +1324,7 @@ impl Daemon {
                 break;
             }
         }
+        crate::update::reached(crate::update::Milestone::Admitted);
     }
 
     /// Run `f` while no task is admitted (a filing that must be finished before its task may
