@@ -126,6 +126,34 @@ impl Pairing {
         self.wrong = 0;
     }
 
+    /// Record a new code as the only one waiting: any earlier code is dropped. A node pairs
+    /// through one code at a time, so a session knows which code it is using.
+    pub fn issue_only(&mut self, code: String, role: Role, now_ms: u64) {
+        self.pending.clear();
+        self.issue(code, role, now_ms);
+    }
+
+    /// Take the newest waiting code out for a key exchange that proves it without sending it.
+    /// The code is spent whether or not the exchange then succeeds: one guess per code. With no
+    /// code waiting, or one past its time, the attempt counts as a miss.
+    pub fn take(&mut self, now_ms: u64) -> Result<(String, Role), PairError> {
+        if self.wrong >= MAX_WRONG {
+            return Err(PairError::Locked);
+        }
+        let Some(p) = self.pending.pop() else {
+            return Err(self.miss(PairError::Wrong).unwrap_err());
+        };
+        if now_ms.saturating_sub(p.issued_ms) >= CODE_TTL_MS {
+            return Err(self.miss(PairError::Expired).unwrap_err());
+        }
+        Ok((p.code, p.role))
+    }
+
+    /// Count a failed confirmation as a miss.
+    pub fn note_miss(&mut self) {
+        let _ = self.miss(PairError::Wrong);
+    }
+
     /// Try a code. A right one is used up.
     pub fn attempt(&mut self, code: &str, now_ms: u64) -> Result<Role, PairError> {
         if self.wrong >= MAX_WRONG {
@@ -157,6 +185,25 @@ impl Pairing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_spends_the_code_and_issue_only_replaces() {
+        let mut p = Pairing::default();
+        p.issue_only("11111111".into(), Role::Owner, 0);
+        p.issue_only("22222222".into(), Role::Owner, 1);
+        let (code, _) = p.take(2).unwrap();
+        assert_eq!(code, "22222222");
+        // Spent: the old code is gone too, and the next take is a miss.
+        assert_eq!(p.take(3).unwrap_err(), PairError::Wrong);
+        assert_eq!(p.attempt("11111111", 3).unwrap_err(), PairError::Wrong);
+    }
+
+    #[test]
+    fn take_refuses_an_expired_code() {
+        let mut p = Pairing::default();
+        p.issue_only("11111111".into(), Role::Owner, 0);
+        assert_eq!(p.take(CODE_TTL_MS).unwrap_err(), PairError::Expired);
+    }
 
     #[test]
     fn viewer_reads_but_changes_nothing() {

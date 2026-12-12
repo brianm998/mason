@@ -196,6 +196,9 @@ fn a_node_pairs_by_code_reports_its_switch_and_takes_the_coordinators_settings()
         "00000000"
     };
     assert_eq!(add(&p, wrong, &fp, "b").unwrap_err().0, 400);
+    assert_eq!(p.b.node.coordinators().len(), 0);
+    // A wrong code spends the code (one guess per code): a new one is needed.
+    let (c, fp) = code(&p);
 
     // Pair with the right code, and it works once only.
     let paired = add(&p, &c, &fp, "b").unwrap();
@@ -300,17 +303,16 @@ fn a_client_certificate_that_was_never_paired_gets_403_and_a_wrong_server_finger
     let r = run(&p, client.request("POST", "/node/status", Some(&json!({})))).unwrap();
     assert_eq!(r.status, 403, "{}", r.error_text());
 
-    // The pairing route is open to any certificate that has a code, and to nobody without one.
+    // The old route, which took the code in the clear, is retired; the new one is open to any
+    // certificate and does nothing without a code waiting.
     let r = run(
         &p,
-        client.request(
-            "POST",
-            "/node-pair",
-            Some(&json!({"code": "12345678", "name": "x"})),
-        ),
+        client.request("POST", "/node-pair", Some(&json!({"code": c, "name": "x"}))),
     )
     .unwrap();
-    assert!(r.status == 400, "{}", r.status);
+    assert_eq!(r.status, 410, "{}", r.status);
+    assert!(r.error_text().contains("both certificates"));
+    assert_eq!(p.b.node.coordinators().len(), 0);
 
     // The wrong pinned fingerprint: the connection is refused before anything is sent.
     let wrong = NodeClient::new(
@@ -1838,7 +1840,7 @@ fn a_node_that_lost_its_mirror_is_sent_everything_again_and_a_missing_commit_is_
 /// A node on another protocol is listed as incompatible, never used, and raises an alert.
 #[test]
 fn a_node_on_another_protocol_is_incompatible_and_never_used() {
-    let p = working_pair_with(2, "", "", |n| n.proto = 2);
+    let p = working_pair_with(2, "", "", |n| n.proto = node_serve::NODE_PROTO + 1);
     let n = listed(&p, "b");
     assert!(n["state"].as_str().unwrap().contains("incompatible"), "{n}");
     assert_eq!(n["usable"], false);
@@ -4079,4 +4081,150 @@ fn a_node_answers_its_inventory_and_the_coordinator_gathers_it() {
     let client = NodeClient::new(stranger, "127.0.0.1", p.port, &fp_b).unwrap();
     let r = run(&p, client.request("GET", "/node/inventory", None)).unwrap();
     assert_eq!(r.status, 403);
+}
+
+/// Pairing proves both certificates (task 2377): a machine that relays the code cannot use it,
+/// and mDNS cannot swap a known node's certificate.
+mod pairing_binds_certificates {
+    use super::*;
+    use axum::routing::any;
+    use axum::Router;
+
+    /// A relay: it answers the coordinator on its own certificate and forwards every request to
+    /// the real node on its own client certificate.
+    struct Relay {
+        fp: String,
+        port: u16,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn forward(
+        State(c): State<Arc<NodeClient>>,
+        req: axum::extract::Request,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let (parts, body) = req.into_parts();
+        let bytes = axum::body::to_bytes(body, 1 << 20)
+            .await
+            .unwrap_or_default();
+        let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+        match c
+            .request(parts.method.as_str(), parts.uri.path(), json.as_ref())
+            .await
+        {
+            Ok(r) => (
+                axum::http::StatusCode::from_u16(r.status).unwrap(),
+                [("content-type", "application/json")],
+                r.body,
+            )
+                .into_response(),
+            Err(e) => (axum::http::StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+        }
+    }
+
+    fn start_relay(p: &Pair, real_fp: &str) -> Relay {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = lan::load_or_create_identity(dir.path()).unwrap();
+        let fp = lan::sha256_hex(&identity.0);
+        let client =
+            Arc::new(NodeClient::new(identity.clone(), "127.0.0.1", p.port, real_fp).unwrap());
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            node_serve::server_config(identity.0, identity.1).unwrap(),
+        );
+        let port = run(p, async {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = l.local_addr().unwrap().port();
+            let app = Router::new().fallback(any(forward)).with_state(client);
+            tokio::spawn(node_serve::serve(l, acceptor, app));
+            port
+        });
+        Relay {
+            fp,
+            port,
+            _dir: dir,
+        }
+    }
+
+    fn record(nid: &str, fp: &str, port: u16) -> nodes::Discovered {
+        nodes::Discovered {
+            nid: nid.into(),
+            name: "b-host".into(),
+            addrs: vec!["127.0.0.1".into()],
+            port,
+            fingerprint: fp.into(),
+            node_proto: node_serve::NODE_PROTO,
+            version: String::new(),
+            arch: String::new(),
+            fullname: format!("{fp}.b-host"),
+        }
+    }
+
+    fn add_target(p: &Pair, target: &str, code: &str) -> Result<Value, (u16, String)> {
+        run(
+            p,
+            nodes::add(
+                State(p.a.clone()),
+                Json(json!({"target": target, "code": code, "name": "b"})),
+            ),
+        )
+        .map(|j| j.0)
+        .map_err(|(s, j)| {
+            (
+                s.as_u16(),
+                j.0["error"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+    }
+
+    #[test]
+    fn a_relay_that_advertises_the_nodes_id_gets_nothing_and_the_code_is_spent() {
+        let p = pair();
+        let (c, fp) = code(&p);
+        let nid = p.b.node.info().unwrap().nid;
+        let relay = start_relay(&p, &fp);
+        p.a.nodes.see(record(&nid, &relay.fp, relay.port));
+
+        let e = add_target(&p, &nid, &c).unwrap_err();
+        assert!(e.0 >= 400, "{e:?}");
+        let who = p.b.node.coordinators();
+        assert!(who.is_empty(), "the relay was trusted: {who:?}");
+        assert!(p.a.store.list_nodes().unwrap().is_empty());
+        // The code was spent by that one try.
+        assert_eq!(add(&p, &c, &fp, "b").unwrap_err().0, 400);
+        assert!(p.b.node.coordinators().is_empty());
+    }
+
+    #[test]
+    fn a_target_with_no_relay_pairs_as_before() {
+        let p = pair();
+        let (c, fp) = code(&p);
+        let nid = p.b.node.info().unwrap().nid;
+        p.a.nodes.see(record(&nid, &fp, p.port));
+        let r = add_target(&p, &nid, &c).unwrap();
+        assert_eq!(r["nid"], nid.as_str());
+        assert_eq!(p.b.node.coordinators().len(), 1);
+        let rows = p.a.store.list_nodes().unwrap();
+        assert_eq!(rows[0].fingerprint, fp);
+    }
+
+    #[test]
+    fn a_spoofed_record_does_not_change_a_paired_nodes_fingerprint() {
+        let p = pair();
+        let (c, fp) = code(&p);
+        let nid = p.b.node.info().unwrap().nid;
+        add(&p, &c, &fp, "b").unwrap();
+        let relay = start_relay(&p, &fp);
+        p.a.nodes.see(record(&nid, &relay.fp, relay.port));
+        let (c2, _) = code(&p);
+        let e = add_target(&p, &nid, &c2).unwrap_err();
+        assert_eq!(e.0, 409);
+        assert!(e.1.contains("claims to be"), "{}", e.1);
+        assert!(e.1.contains("--host H:PORT --fp"), "{}", e.1);
+        let rows = p.a.store.list_nodes().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fingerprint, fp);
+        assert_eq!(p.b.node.coordinators().len(), 1);
+    }
 }
