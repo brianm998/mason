@@ -436,6 +436,246 @@ pub fn pin_early_guessed(
     pin_with(ids, red, pair, passed, base_first)
 }
 
+/// How the finish of a sub-batch that was green on the red tests (R) ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finished {
+    /// It landed: its tasks are on the base.
+    Landed,
+    /// The base moved after R was run, and R is red on the base as it is now: the sub-batch is
+    /// searched further (a single task is sent back, with what landed before it named).
+    RedOnR,
+    /// The rest of its checks (what the red round had not proven) are red: not landed.
+    RedElsewhere,
+    /// It could not land now (landing is off for it, the search is stopping): it stays in the
+    /// batch for the next round, blamed on nobody.
+    Left,
+}
+
+/// What the search of sub-batches asks of the engine.
+pub struct SubOps<'a> {
+    /// Run R over each set of tasks, side by side when several are asked at once, and say
+    /// which are red. An empty set is the base alone.
+    pub probe: &'a mut dyn FnMut(&[Vec<u64>]) -> Vec<bool>,
+    /// Finish a sub-batch that was green on R (what the red round had not proven, lint, the
+    /// build) and land it.
+    pub finish: &'a mut dyn FnMut(&[u64]) -> Finished,
+    /// The search must stop (an update is waiting, the service gave no answer).
+    pub halt: &'a dyn Fn() -> bool,
+}
+
+/// What [`pin_sub_batches`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubFound {
+    pub pin: Pin,
+    /// The sub-batches that landed, in the order they did.
+    pub landed: Vec<Vec<u64>>,
+    /// A task sent back with the tasks that landed while it was green: it breaks R together
+    /// with them.
+    pub interacts: Vec<(u64, Vec<u64>)>,
+}
+
+/// Split a red batch (`ids`, known red on R as a whole) into sub-batches that each go their own
+/// way: the two halves are probed side by side (with the base alone beside them when
+/// `base_first`); a half green on R is finished and lands at once, without waiting for its red
+/// sibling's search; a red half is split again; a single red task is sent back. When both
+/// halves are green on R (an interaction) the first lands, and the second is probed on top of
+/// it: red there, it is searched further on the new base, so what already landed is never sent
+/// back. `suspect` is run alone first, as [`pin_early_guessed`] does.
+pub fn pin_sub_batches(
+    ids: &[u64],
+    suspect: Option<u64>,
+    base_first: bool,
+    ops: &mut SubOps,
+) -> SubFound {
+    if let Some(s) = suspect.filter(|s| ids.len() > 1 && ids.contains(s)) {
+        if (ops.probe)(&[vec![s]]).first().copied().unwrap_or(false) {
+            return SubFound {
+                pin: Pin::Groups(vec![vec![s]]),
+                landed: vec![],
+                interacts: vec![],
+            };
+        }
+    }
+    let mut s = SubSearch {
+        ops,
+        groups: vec![],
+        landed: vec![],
+        interacts: vec![],
+        base_red: false,
+        green_at: vec![],
+    };
+    s.solve(ids, base_first && ids.len() > 1, &[]);
+    let halted = (s.ops.halt)();
+    let singles = s.groups.len() == ids.len() && s.groups.iter().all(|g| g.len() == 1);
+    // Nothing found and nothing landed (landing was not possible): shrink as the search
+    // always did, so the round does not go round again with the same red.
+    if !halted && !s.base_red && s.groups.is_empty() && s.landed.is_empty() && ids.len() > 1 {
+        s.shrink(ids);
+    }
+    if !halted
+        && !s.base_red
+        && !base_first
+        && ids.len() > 1
+        && s.landed.is_empty()
+        && singles
+        && (s.ops.probe)(&[vec![]]).first().copied().unwrap_or(false)
+    {
+        s.base_red = true;
+    }
+    let pin = if s.base_red {
+        Pin::Base
+    } else {
+        Pin::Groups(s.groups)
+    };
+    SubFound {
+        pin,
+        landed: s.landed,
+        interacts: s.interacts,
+    }
+}
+
+struct SubSearch<'a, 'b> {
+    ops: &'b mut SubOps<'a>,
+    groups: Vec<Vec<u64>>,
+    landed: Vec<Vec<u64>>,
+    interacts: Vec<(u64, Vec<u64>)>,
+    base_red: bool,
+    /// For each set that was green on R: how many tasks had landed by then.
+    green_at: Vec<(Vec<u64>, usize)>,
+}
+
+fn sorted(ids: &[u64]) -> Vec<u64> {
+    let mut k = ids.to_vec();
+    k.sort_unstable();
+    k
+}
+
+impl SubSearch<'_, '_> {
+    fn landed_count(&self) -> usize {
+        self.landed.iter().map(Vec::len).sum()
+    }
+
+    fn blame(&mut self, id: u64, with: &[u64]) {
+        self.groups.push(vec![id]);
+        if !with.is_empty() {
+            self.interacts.push((id, with.to_vec()));
+        }
+    }
+
+    /// Search `ids`, known red on R as they stand. `with_base`: ask the base alone beside the
+    /// halves. `with`: the tasks that landed while these were green, named when one is sent
+    /// back.
+    fn solve(&mut self, ids: &[u64], with_base: bool, with: &[u64]) {
+        if (self.ops.halt)() {
+            return;
+        }
+        match ids {
+            [] => return,
+            [one] => {
+                self.blame(*one, with);
+                return;
+            }
+            _ => {}
+        }
+        let (a, b) = ids.split_at(ids.len() / 2);
+        let mut sets = vec![a.to_vec(), b.to_vec()];
+        if with_base {
+            sets.push(vec![]);
+        }
+        let r = (self.ops.probe)(&sets);
+        if (self.ops.halt)() {
+            return;
+        }
+        if with_base && r.get(2).copied().unwrap_or(false) {
+            self.base_red = true;
+            return;
+        }
+        let (ra, rb) = (
+            r.first().copied().unwrap_or(false),
+            r.get(1).copied().unwrap_or(false),
+        );
+        let mark = self.landed_count();
+        for (half, red) in [(a, ra), (b, rb)] {
+            if !red {
+                self.green_at.push((sorted(half), mark));
+            }
+        }
+        match (ra, rb) {
+            (true, true) => {
+                self.solve(a, false, with);
+                self.solve(b, false, with);
+            }
+            (false, true) => {
+                self.land(a, with);
+                self.solve(b, false, with);
+            }
+            (true, false) => {
+                self.land(b, with);
+                self.solve(a, false, with);
+            }
+            (false, false) => {
+                // Each half is green on R and the whole is red: they break it together. The
+                // first lands; the second is probed on top of it by its own finish.
+                let (fa, fb) = (self.land(a, with), self.land(b, with));
+                let none = |f: Finished| matches!(f, Finished::Left | Finished::RedElsewhere);
+                if none(fa) && none(fb) && self.landed_count() == mark {
+                    self.shrink(ids);
+                }
+            }
+        }
+    }
+
+    /// Finish `half`, which was green on R, and land it; a half that turns out red on R on the
+    /// base as it is now is searched further.
+    fn land(&mut self, half: &[u64], with: &[u64]) -> Finished {
+        if (self.ops.halt)() {
+            return Finished::Left;
+        }
+        let f = (self.ops.finish)(half);
+        match f {
+            Finished::Landed => self.landed.push(half.to_vec()),
+            Finished::RedOnR => {
+                let since = self
+                    .green_at
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| *k == sorted(half))
+                    .map_or(0, |(_, n)| *n);
+                let mut with = with.to_vec();
+                for t in self.landed.iter().flatten().skip(since) {
+                    if !with.contains(t) {
+                        with.push(*t);
+                    }
+                }
+                self.solve(half, false, &with);
+            }
+            Finished::RedElsewhere if half.len() == 1 => self.blame(half[0], &[]),
+            Finished::RedElsewhere | Finished::Left => {}
+        }
+        f
+    }
+
+    /// Shrink a set that is red as a whole but whose halves are not, one task at a time, to
+    /// the tasks that are needed.
+    fn shrink(&mut self, ids: &[u64]) {
+        let mut cur = ids.to_vec();
+        for id in ids {
+            if cur.len() <= 2 || (self.ops.halt)() {
+                break;
+            }
+            let without: Vec<u64> = cur.iter().copied().filter(|x| x != id).collect();
+            if (self.ops.probe)(std::slice::from_ref(&without))
+                .first()
+                .copied()
+                .unwrap_or(false)
+            {
+                cur = without;
+            }
+        }
+        self.groups.push(cur);
+    }
+}
+
 type PairFn<'a> = &'a mut dyn FnMut(&[u64], &[u64]) -> (bool, bool);
 
 fn pin_with(
@@ -860,6 +1100,171 @@ mod tests {
         assert_eq!(r, pin(&[1, 2, 3, 4], &mut |s| red(s)));
     }
 
+    /// A model of the engine for [`pin_sub_batches`]: a set is red on R when, together with what
+    /// has landed, it holds a task of `bad` or both tasks of a pair in `joint`; the base alone is
+    /// red when `base_red`. Finishing a set lands it unless it is red on R by then (the base moved
+    /// under it) or `no_landing` is set. Returns what was found and the log of probes and
+    /// finishes in the order they happened.
+    fn subs(
+        ids: &[u64],
+        bad: &[u64],
+        joint: &[(u64, u64)],
+        base_red: bool,
+        no_landing: bool,
+        suspect: Option<u64>,
+    ) -> (SubFound, Vec<String>) {
+        use std::cell::RefCell;
+        let landed: RefCell<Vec<u64>> = Default::default();
+        let log: RefCell<Vec<String>> = Default::default();
+        let red = |set: &[u64], landed: &[u64]| -> bool {
+            if set.is_empty() {
+                return base_red;
+            }
+            let all: Vec<u64> = set.iter().chain(landed).copied().collect();
+            all.iter().any(|t| bad.contains(t))
+                || joint
+                    .iter()
+                    .any(|(a, b)| all.contains(a) && all.contains(b))
+        };
+        let mut probe = |sets: &[Vec<u64>]| -> Vec<bool> {
+            let l = landed.borrow();
+            log.borrow_mut().push(format!(
+                "probe {}",
+                sets.iter()
+                    .map(|s| format!("{s:?}"))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ));
+            sets.iter().map(|s| red(s, &l)).collect()
+        };
+        let mut finish = |set: &[u64]| -> Finished {
+            log.borrow_mut().push(format!("finish {set:?}"));
+            if no_landing {
+                return Finished::Left;
+            }
+            if red(set, &landed.borrow()) {
+                return Finished::RedOnR;
+            }
+            landed.borrow_mut().extend_from_slice(set);
+            Finished::Landed
+        };
+        let halt = || false;
+        let mut ops = SubOps {
+            probe: &mut probe,
+            finish: &mut finish,
+            halt: &halt,
+        };
+        let found = pin_sub_batches(ids, suspect, base_red, &mut ops);
+        (found, log.into_inner())
+    }
+
+    #[test]
+    fn a_green_half_lands_before_its_red_sibling_is_searched() {
+        let (f, log) = subs(&[1, 2, 3, 4], &[3], &[], false, false, None);
+        assert_eq!(f.pin, Pin::Groups(vec![vec![3]]));
+        assert_eq!(f.landed, vec![vec![1, 2], vec![4]]);
+        // {1,2} lands straight after the first probe, before {3,4} is split.
+        assert_eq!(
+            log,
+            vec![
+                "probe [1, 2] | [3, 4]",
+                "finish [1, 2]",
+                "probe [3] | [4]",
+                "finish [4]",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_single_red_task_is_sent_back_and_the_other_lands() {
+        let (f, _) = subs(&[1, 2], &[2], &[], false, false, None);
+        assert_eq!(f.pin, Pin::Groups(vec![vec![2]]));
+        assert_eq!(f.landed, vec![vec![1]]);
+        assert!(f.interacts.is_empty());
+    }
+
+    #[test]
+    fn halves_green_on_r_land_first_then_the_second_is_probed_on_top() {
+        // 2 and 3 break R only together; 1 is innocent.
+        let (f, log) = subs(&[1, 2, 3], &[], &[(2, 3)], false, false, None);
+        // {1} is green and {2,3} red (the pair), so 1 lands; then {2} and {3} are each green,
+        // 2 lands and 3, probed on top of it, is red: only 3 goes back, naming 2.
+        assert_eq!(f.landed, vec![vec![1], vec![2]]);
+        assert_eq!(f.pin, Pin::Groups(vec![vec![3]]));
+        assert_eq!(f.interacts, vec![(3, vec![2])]);
+        assert_eq!(log.iter().filter(|l| l.starts_with("finish")).count(), 3);
+    }
+
+    #[test]
+    fn nothing_that_landed_is_ever_sent_back() {
+        let (f, _) = subs(&[1, 2, 3, 4], &[], &[(1, 4), (2, 3)], false, false, None);
+        let sent: Vec<u64> = match &f.pin {
+            Pin::Groups(g) => g.iter().flatten().copied().collect(),
+            Pin::Base => vec![],
+        };
+        for t in f.landed.iter().flatten() {
+            assert!(!sent.contains(t), "{t} landed and was sent back");
+        }
+        let mut all: Vec<u64> = sent;
+        all.extend(f.landed.iter().flatten());
+        all.sort_unstable();
+        assert_eq!(all, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_red_base_is_asked_beside_the_first_split_and_nothing_lands() {
+        let (f, log) = subs(&[1, 2, 3, 4], &[], &[], true, false, None);
+        assert_eq!(f.pin, Pin::Base);
+        assert!(f.landed.is_empty());
+        assert_eq!(log, vec!["probe [1, 2] | [3, 4] | []"]);
+    }
+
+    #[test]
+    fn without_failing_tests_the_base_is_asked_after_every_task_went_back() {
+        // Each task is red on its own and the base is too, with nothing landed: the base's.
+        let (f, log) = subs(&[1, 2], &[1, 2], &[], false, false, None);
+        assert_eq!(f.pin, Pin::Groups(vec![vec![1], vec![2]]));
+        assert_eq!(log.last().map(String::as_str), Some("probe []"));
+        assert_eq!(log.len(), 2);
+    }
+
+    #[test]
+    fn when_nothing_can_land_a_red_that_needs_both_halves_is_shrunk() {
+        let (f, _) = subs(&[1, 2, 3, 4], &[], &[(1, 4)], false, true, None);
+        assert_eq!(f.pin, Pin::Groups(vec![vec![1, 4]]));
+        assert!(f.landed.is_empty());
+    }
+
+    #[test]
+    fn the_suspect_red_alone_is_all_that_runs() {
+        let (f, log) = subs(&[1, 2, 3, 4], &[3], &[], false, false, Some(3));
+        assert_eq!(f.pin, Pin::Groups(vec![vec![3]]));
+        assert_eq!(log, vec!["probe [3]"]);
+    }
+
+    #[test]
+    fn a_halt_stops_the_search_before_anything_lands() {
+        let mut probes = 0;
+        let mut finishes = 0;
+        let mut probe = |s: &[Vec<u64>]| {
+            probes += 1;
+            s.iter().map(|x| x.contains(&3)).collect()
+        };
+        let mut finish = |_: &[u64]| {
+            finishes += 1;
+            Finished::Landed
+        };
+        let halt = || true;
+        let mut ops = SubOps {
+            probe: &mut probe,
+            finish: &mut finish,
+            halt: &halt,
+        };
+        let f = pin_sub_batches(&[1, 2, 3, 4], None, false, &mut ops);
+        assert_eq!(f.pin, Pin::Groups(vec![]));
+        assert_eq!((probes, finishes), (0, 0));
+    }
+
     #[test]
     fn a_red_every_task_reproduces_is_the_bases() {
         assert_eq!(pin(&[1, 2, 3], &mut |_| true), Pin::Base);
@@ -1118,6 +1523,20 @@ mod tests {
                 prop_assert!((1..=max).contains(&w.size()));
             }
             prop_assert!((1..=max).contains(&batch_size(max, &reds)));
+        }
+
+        // With one task red alone, every other task lands and only it goes back, whatever
+        // the size, and the search asks for no more finishes than there are other tasks.
+        #[test]
+        fn sub_batches_land_every_innocent_task_and_name_the_bad_one(n in 2usize..20, bad in 0usize..20) {
+            let bad = (bad % n) as u64;
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let (f, _) = subs(&ids, &[bad], &[], false, false, None);
+            prop_assert_eq!(f.pin, Pin::Groups(vec![vec![bad]]));
+            let mut landed: Vec<u64> = f.landed.iter().flatten().copied().collect();
+            landed.sort_unstable();
+            let want: Vec<u64> = ids.iter().copied().filter(|t| *t != bad).collect();
+            prop_assert_eq!(landed, want);
         }
 
         // Footprint overlap is symmetric.

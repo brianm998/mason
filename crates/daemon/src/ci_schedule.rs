@@ -1337,12 +1337,25 @@ fn range_note(d: &Daemon, pid: ProjectId, schedule: &str, sha: &str) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // Landing leaves suites to this run when it did not run them again (the base moved under a
+    // verified batch): those tasks are the first suspects.
+    let project = project_name(d, pid);
+    let mut owed: Vec<String> = d
+        .store
+        .debts(None, true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.project == project && r.reason.starts_with(crate::suites::OWED_TO_FULL_TEST))
+        .map(|r| format!("#{} ({})", r.task, r.scope))
+        .collect();
+    owed.truncate(30);
     format!(
-        "Since the last green full test ({} at {}): {count} commit(s), `{range}`.\nTasks landed in it whose changes select suites: {}.\nLanded in it with only docs or other paths no suite reads: {}.",
+        "Since the last green full test ({} at {}): {count} commit(s), `{range}`.\nTasks landed in it whose changes select suites: {}.\nLanded in it with only docs or other paths no suite reads: {}.\nLanded with suites owed to this run (the base moved under their batch, so landing built and linted but did not run them again): {}.",
         full::short(&green.commit),
         when_text(green.finished_ms, crate::daemon::now_ms()),
         if selecting.is_empty() { "none found".into() } else { list(&selecting) },
         if quiet.is_empty() { "none".into() } else { list(&quiet) },
+        if owed.is_empty() { "none".into() } else { owed.join(", ") },
     )
 }
 

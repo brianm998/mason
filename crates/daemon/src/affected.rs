@@ -500,6 +500,25 @@ impl Acc {
     }
 }
 
+/// The libtest filters the picked groups name, for [`mason_testing::Suite::selected_tests`]: empty
+/// when any group runs a whole target or package (what runs is then not named), or none names a
+/// filter. Called before the smoke set is added, so smoke tests never count as selected.
+pub fn selected_filters(groups: &BTreeMap<String, Group>) -> Vec<String> {
+    let whole = groups.values().any(|g| {
+        g.whole || g.lib || g.bins || g.doc || !g.tests.is_empty() || !g.bin_names.is_empty()
+    });
+    if whole {
+        return vec![];
+    }
+    let mut v: Vec<String> = groups
+        .values()
+        .flat_map(|g| g.filters.values().flatten().cloned())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// How the run of one test binary was decided, for the notes of a check (what made it big).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BinPick {
@@ -939,10 +958,27 @@ pub fn select_with(
             } else {
                 format!("`{path}` is not in the coverage map")
             };
+            // An existing module of a directory target (`tests/it/x.rs`) the map has not
+            // measured yet runs as its module; `main.rs` and the module list run whole.
+            let module = if change.is_some() && !is_new {
+                owning
+                    .and_then(|(_, t)| dirs.get(&t.src))
+                    .and_then(|d| d.module_of(path))
+            } else {
+                None
+            };
             match (&owning, owner_pkg) {
                 (Some((p, t)), _) => {
                     let id = crate::covmap::bin_id(&p.name, "test", &t.name);
-                    acc.entry(id).or_default().run_whole(why);
+                    let a = acc.entry(id).or_default();
+                    match module {
+                        Some(m) => {
+                            let f = format!("{m}::");
+                            a.names.insert(f.clone());
+                            a.because("module not in the coverage map yet", [f]);
+                        }
+                        None => a.run_whole(why),
+                    }
                 }
                 (None, Some(p)) => {
                     whole_pkgs.insert(p.name.as_str());
@@ -2440,6 +2476,38 @@ mod tests {
             m.file_hashes.insert(f.clone(), residue_hash(t));
         }
         m
+    }
+
+    #[test]
+    fn an_unmapped_it_module_runs_its_module_and_an_unmapped_main_runs_whole() {
+        let mut fx = with_dir();
+        let map = with_dir_map(&fx);
+        // `d` landed after the map was made: base and tree have it, the map does not.
+        for (p, t) in [
+            ("crates/top/tests/it/main.rs", "mod a;\nmod b;\nmod d;\n"),
+            ("crates/top/tests/it/d.rs", "#[test]\nfn four() {}\n"),
+        ] {
+            fx.base.insert(p.into(), t.into());
+            fx.files.insert(p.into(), t.into());
+        }
+        fx.edit(
+            "crates/top/tests/it/d.rs",
+            "#[test]\nfn four() { let _x = 1; }\n",
+        );
+        assert_eq!(
+            fx.lines(&["crates/top/tests/it/d.rs"], Some(&map)),
+            vec!["-p top --test it -- d::"]
+        );
+        // An unknown `main.rs` is not a module: the binary runs whole.
+        let mut fx = with_dir();
+        let mut map = with_dir_map(&fx);
+        map.file_hashes.remove("crates/top/tests/it/main.rs");
+        fx.edit(
+            "crates/top/tests/it/main.rs",
+            "mod a;\nmod b;\n\nfn helper() {}\n",
+        );
+        let r = fx.lines(&["crates/top/tests/it/main.rs"], Some(&map));
+        assert_eq!(r, vec!["-p top --test it"], "{r:?}");
     }
 
     #[test]
