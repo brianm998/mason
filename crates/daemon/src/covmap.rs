@@ -283,6 +283,31 @@ impl CoverageMap {
         self.tests_where(bin, |e| e.reads.binary_search(&id).is_ok())
     }
 
+    /// Rust source files that most of `bin`'s tests open: shared setup (a harness, a spawned
+    /// daemon, a fixture copy) reads them, not the tests' own bodies. More than half of at least
+    /// [`AMBIENT_MIN_TESTS`] tests. A change to one is judged by its changed functions and
+    /// residue like any source file, so such reads pick nothing.
+    pub fn ambient_reads(&self, bin: &str) -> BTreeSet<&str> {
+        let prefix = format!("{bin}/");
+        let mut n = 0usize;
+        let mut count: BTreeMap<u32, usize> = BTreeMap::new();
+        for (_, e) in self.tests.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+            n += 1;
+            for r in &e.reads {
+                *count.entry(*r).or_default() += 1;
+            }
+        }
+        if n < AMBIENT_MIN_TESTS {
+            return BTreeSet::new();
+        }
+        count
+            .into_iter()
+            .filter(|(_, c)| *c * 2 > n)
+            .map(|(i, _)| self.syms[i as usize].as_str())
+            .filter(|p| p.ends_with(".rs"))
+            .collect()
+    }
+
     fn tests_where<'a>(&'a self, bin: &'a str, f: impl Fn(&Entry) -> bool) -> BTreeSet<&'a str> {
         let prefix = format!("{bin}/");
         self.tests
@@ -2179,6 +2204,9 @@ fn make(
     }
 }
 
+/// A binary needs this many tests before a file most of them open can be called ambient.
+pub const AMBIENT_MIN_TESTS: usize = 10;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2235,6 +2263,24 @@ mod tests {
             ("crates/c/src/a.rs".to_string(), A_RS.to_string()),
             ("crates/c/tests/it/t.rs".to_string(), T_RS.to_string()),
         ])
+    }
+
+    #[test]
+    fn a_source_file_every_test_opens_is_ambient_and_one_test_body_read_is_not() {
+        let mut m = map();
+        for i in 0..AMBIENT_MIN_TESTS {
+            let mut reads = set(&["crates/c/src/main.rs"]);
+            if i == 0 {
+                reads.insert("crates/c/src/only.rs".into());
+            }
+            m.insert_test("c/amb", &format!("t{i}"), &BTreeSet::new(), &reads);
+        }
+        let amb = m.ambient_reads("c/amb");
+        assert!(amb.contains("crates/c/src/main.rs"));
+        assert!(!amb.contains("crates/c/src/only.rs"));
+        assert_eq!(m.tests_reading("c/amb", "crates/c/src/only.rs").len(), 1);
+        // too few tests: nothing is ambient
+        assert!(m.ambient_reads("c/it").is_empty());
     }
 
     #[test]
