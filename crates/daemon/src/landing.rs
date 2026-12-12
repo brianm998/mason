@@ -2974,6 +2974,8 @@ impl Runner {
         let mut went_red = false;
         let mut note = String::new();
         let mut split_note = String::new();
+        // What a resolver edited outside its conflict (task 2393) stays in the closing note.
+        let mut outside_note = String::new();
         // What the round that split a red batch leaves for the next one (#2262).
         let mut carry: Option<SplitCarry> = None;
         // What the last such round's re-check ran, or why it ran the whole pick, for the note.
@@ -3193,11 +3195,14 @@ impl Runner {
                 note = format!("conflicts in tasks {:?} were resolved", asm.resolved);
             }
             for o in &asm.outside {
-                note.push_str(&format!(
-                    "{}task #{}: resolver edited files outside the conflict: {}",
-                    if note.is_empty() { "" } else { "; " },
-                    o.id,
-                    o.what
+                let n = format!(
+                    "task #{}: resolver edited files outside the conflict: {}",
+                    o.id, o.what
+                );
+                note.push_str(&format!("{}{n}", if note.is_empty() { "" } else { "; " }));
+                outside_note.push_str(&format!(
+                    "{}{n}",
+                    if outside_note.is_empty() { "" } else { "; " }
                 ));
             }
             self.record(
@@ -3406,6 +3411,13 @@ impl Runner {
                     split_note.clone()
                 } else {
                     format!("{split_note}; {note}")
+                };
+            }
+            if !outside_note.is_empty() && !note.contains(&outside_note) {
+                note = if note.is_empty() {
+                    outside_note.clone()
+                } else {
+                    format!("{outside_note}; {note}")
                 };
             }
             // And what the round after it re-checked (#2262).

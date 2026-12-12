@@ -823,8 +823,10 @@ fn a_resolver_that_commits_twice_is_refused() {
     let fx = Fx::new();
     let a = scoped(
         &fx,
-        "printf 'both\\n' > shared.txt && git add shared.txt && git commit -q --no-edit \
-         && printf 'again\\n' > shared.txt && git commit -q -a -m again",
+        "printf 'both\\n' > shared.txt && git add shared.txt \
+         && git -c user.name=t -c user.email=t@t commit -q --no-edit \
+         && printf 'again\\n' > shared.txt \
+         && git -c user.name=t -c user.email=t@t commit -q -a -m again",
     );
     assert_eq!(a.merged, [1]);
     assert!(a.resolved.is_empty());
