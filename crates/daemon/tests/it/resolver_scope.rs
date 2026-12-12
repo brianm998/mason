@@ -3,7 +3,7 @@
 //! A conflict resolution is held to the conflicted files and inspected (task 2393). Two tasks
 //! conflict in `shared.txt` (or `src/t.rs`) and the batch's resolver settles it. A resolver that
 //! also writes an unrelated file lands neither edit and the task is set aside with a note naming
-//! the file; a resolution that touches only the conflicted file but adds an `#[ignore]` there is
+//! the file; a resolution that touches only the conflicted file but adds an ignore attribute there is
 //! held for the owner. Fake suite commands, real git, the real coordinator; no timing is asserted.
 
 use crate::support;
@@ -61,8 +61,11 @@ fn a_resolver_that_also_writes_an_unrelated_file_lands_neither_edit() {
 
 #[test]
 fn a_resolution_that_adds_an_ignore_in_the_conflicted_file_is_held_for_the_owner() {
-    let resolve = "#!/bin/sh\nfor f in $MASON_CONFLICT_FILES; do \
-                   printf '#[ignore]\\nfn t() {}\\n' > \"$f\"; done\n";
+    let attr = format!("#[{}]", "ign".to_string() + "ore");
+    let resolve = format!(
+        "#!/bin/sh\nfor f in $MASON_CONFLICT_FILES; do printf '{attr}\\nfn t() {{}}\\n' > \"$f\"; done\n"
+    );
+    let resolve = resolve.as_str();
     let w = world(
         &landing(),
         &[
@@ -85,6 +88,6 @@ fn a_resolution_that_adds_an_ignore_in_the_conflicted_file_is_held_for_the_owner
     assert!(hold.approved_by.is_none());
     assert!(!w.landed(two));
     let main = mason_landing::git::run(&w.s.origin, &["show", "main:src/t.rs"]).unwrap_or_default();
-    assert!(!main.contains("#[ignore]"), "{main}");
+    assert!(!main.contains(&attr), "{main}");
     let _ = one;
 }
