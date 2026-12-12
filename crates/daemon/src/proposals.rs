@@ -238,7 +238,21 @@ pub fn compose_body(body: &str, evidence: &str, from: Option<TaskId>) -> String 
 /// Apply every rule and, if the proposal passes, file it. `Err` is the reason it was
 /// refused, in words the agent can act on; nothing is filed then.
 pub fn file(d: &Arc<Daemon>, f: &Filing) -> Result<Filed, String> {
-    file_as(d, f, false)
+    file_as(d, f, Filer::Agent)
+}
+
+/// [`file`] for a ticket the owner chose on a decision card: it is the owner's filing, so the
+/// self-task caps neither count nor hold it. The duplicate checks, the per-task and per-day
+/// proposal caps and the rollback cooldown still apply.
+pub fn file_for_owner(d: &Arc<Daemon>, f: &Filing) -> Result<Filed, String> {
+    file_as(d, f, Filer::Owner)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filer {
+    Agent,
+    Health,
+    Owner,
 }
 
 /// [`file`] for a health session (source `health`, s1175): a proposal that lands in MASON's
@@ -246,10 +260,10 @@ pub fn file(d: &Arc<Daemon>, f: &Filing) -> Result<Filed, String> {
 /// must not wait out the week); it has its own `[health] health_proposals_per_week` limit.
 /// Duplicates are refused as for any filing.
 pub fn file_from_health(d: &Arc<Daemon>, f: &Filing) -> Result<Filed, String> {
-    file_as(d, f, true)
+    file_as(d, f, Filer::Health)
 }
 
-fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
+fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
     let title = f.title.trim().to_string();
     if title.is_empty() || title.chars().count() > 120 {
         return Err("title must be 1 to 120 characters".into());
@@ -426,7 +440,10 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
         // limits (decision 0046); the cooldown after a rollback still refuses it.
         if all {
             crate::selfguard::check_filing_proposal(d, tid)?;
-        } else if health {
+        } else if filer == Filer::Owner {
+            // The owner chose this filing: only the rollback cooldown refuses it.
+            crate::selfguard::check_filing_as(d, tid, TrustSource::Owner)?;
+        } else if filer == Filer::Health {
             let week = d
                 .store
                 .health_since(&["proposal"], now.saturating_sub(7 * DAY_MS))
@@ -468,7 +485,11 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, health: bool) -> Result<Filed, String> {
             title: title.clone(),
             body: compose_body(&f.body, &f.evidence, f.from_task),
             priority: Priority::Normal,
-            trust: TrustSource::OwnerAgent,
+            trust: if filer == Filer::Owner {
+                TrustSource::Owner
+            } else {
+                TrustSource::OwnerAgent
+            },
             explored: f.explored,
             proposed,
             blockers: vec![],

@@ -4,6 +4,10 @@ all-features = true
 
 [advisories]
 version = 2
+# RUSTSEC-2026-0620: see docs/decisions/2265-curve25519-avx512-advisory-not-compiled.md
+ignore = [
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is pulled only by spake2 0.4.0 (node pairing), which pins ^4 and cannot take a fixed release. The AVX-512 bug needs nightly with runtime avx512 backend selection for 4.0.0-4.1.3, and this repo builds on pinned stable 1.96.0 with no curve25519_dalek_backend cfg, target-cpu or avx512 target feature. Revisit when spake2 moves off curve25519-dalek 4.x." },
+]
 
 [licenses]
 version = 2
