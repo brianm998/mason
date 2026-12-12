@@ -268,7 +268,7 @@ pub fn set_protected_approval(
     d.poke();
     Ok(
         if submitted || cfg.is_some_and(|c| c.holds == crate::config::Holds::Owner) {
-            "in effect: holds = owner (the default)"
+            "in effect: holds = owner"
         } else {
             "none: holds = review (set explicitly)"
         },
@@ -356,6 +356,12 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str) -> Gate {
     } else {
         protect::diff_hash(&ch.diff)
     };
+    // An approval of the protected hunks alone (#2495) is for those hunks, wherever the branch
+    // now stands: it follows a rebase to the head this gate judged. Any other hold is for one
+    // head and one diff.
+    if hash.starts_with("p:") {
+        let _ = d.store.rebind_hold_head(c.task.0, &hash, head);
+    }
     if owner_decides {
         // An approval that no longer matches says what moved, instead of asking cold.
         if let Ok(Some(old)) = d.store.hold(c.task.0) {

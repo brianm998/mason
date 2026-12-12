@@ -140,7 +140,7 @@ fn review_mode_ignores_flag() {
     let w = world_in("review");
     let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
     let effect = selfguard::set_protected_approval(&w.d, t, true, &owner(&w)).unwrap();
-    assert_eq!(effect, "none: holds = review");
+    assert_eq!(effect, "none: holds = review (set explicitly)");
     wait_for("it to land", 60, || w.landed(t));
     assert_eq!(hold(&w, t).unwrap().approved_by.as_deref(), Some("review"));
 }

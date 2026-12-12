@@ -889,9 +889,9 @@ pub fn moved_after_gate(head: &str) -> String {
     )
 }
 
-/// A task's branch must still be at the commit gated, and (when its last green test step is on
-/// record) that commit's tree must be the tree that went green. Landing compared neither
-/// before: it re-resolved the branch name and pinned whatever it pointed at (#2381).
+/// A task's branch must still be at the commit gated. Landing used to re-resolve the branch name
+/// and pin whatever it pointed at (#2381). (The tree of that commit is not compared with the last
+/// green test tree: the batch tests the merged tree, and a rebased head lands by design, #2495.)
 fn check_head_unmoved(c: &Ctx, head: &str) -> Option<Verdict> {
     let repo = &c.project.path;
     if mason_landing::git::rev_parse(repo, &c.branch)
@@ -902,25 +902,6 @@ fn check_head_unmoved(c: &Ctx, head: &str) -> Option<Verdict> {
         let reason = moved_after_gate(head);
         return Some(Verdict::SentBack {
             feedback: format!("{reason}. Submit it again; it will be gated again at its new head."),
-            reason,
-        });
-    }
-    if !crate::selfguard::is_self(&c.project) {
-        return None;
-    }
-    let (green, _) = c.d.store.last_task_step_green(c.task.0).ok()??;
-    // A key that is not a tree of this repository (a dirty worktree's hash) says nothing.
-    let is_tree =
-        mason_landing::git::run(repo, &["cat-file", "-e", &format!("{green}^{{tree}}")]).is_ok();
-    let tree = mason_landing::git::run(repo, &["rev-parse", &format!("{head}^{{tree}}")]).ok()?;
-    if is_tree && tree.trim() != green.trim() {
-        let reason = format!(
-            "its tree at {} is not the tree its test step passed ({}): it goes back to be tested again",
-            mason_core::full_test::short(head),
-            mason_core::full_test::short(&green)
-        );
-        return Some(Verdict::SentBack {
-            feedback: format!("{reason}."),
             reason,
         });
     }

@@ -4913,6 +4913,24 @@ impl Store {
         Ok(self.hold(task)?.expect("just written"))
     }
 
+    /// Move a hold for exactly this diff hash to a new head, keeping its approval. Only for a
+    /// hold whose hash stands for content rather than a commit (the protected hunks, #2495).
+    pub fn rebind_hold_head(
+        &self,
+        task: u64,
+        diff_hash: &str,
+        head: &str,
+    ) -> Result<(), StoreError> {
+        let (h, hd) = (diff_hash.to_string(), head.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE self_holds SET head = ?3 WHERE task = ?1 AND diff_hash = ?2",
+                params![task as i64, h, hd],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// Turn the owner's "approve protected file changes" for a task on or off (task 1714).
     /// Keyed by task, so a restart or a retry keeps it and `clear_hold` leaves it.
     pub fn set_protected_approval(
