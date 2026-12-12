@@ -1499,7 +1499,39 @@ pub fn node_cannot_run(
     if timed_out || phase_s > PREFLIGHT_S || (code == 0 && signal == 0) {
         return None;
     }
-    let marker = output.lines().map(str::trim).find(|l| {
+    let reason = if let Some(l) = missing_marker_line(output) {
+        Some(l.chars().take(200).collect::<String>())
+    } else {
+        (code == 127 && signal == 0).then(|| {
+            let said = output
+                .lines()
+                .rev()
+                .find(|l| l.contains("not found"))
+                .map_or_else(String::new, |l| {
+                    format!(": {}", l.trim().chars().take(200).collect::<String>())
+                });
+            format!("exit status 127{said}")
+        })
+    };
+    // A variable the node set and withheld from the job is the likely cause: say so.
+    reason.map(|r| {
+        let withheld: Vec<&str> = output
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(crate::node_run::WITHHELD_PREFIX))
+            .collect();
+        if withheld.is_empty() {
+            r
+        } else {
+            format!("{r} ({})", withheld.join("; "))
+        }
+    })
+}
+
+/// The first line of `output` that starts with a preflight marker ending `-MISSING`
+/// (`ANDROID-SDK-MISSING`), trimmed. Pure.
+pub fn missing_marker_line(output: &str) -> Option<&str> {
+    output.lines().map(str::trim).find(|l| {
         let word = l
             .split(|c: char| c.is_whitespace() || c == ':')
             .next()
@@ -1510,19 +1542,6 @@ pub fn node_cannot_run(
                     .bytes()
                     .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || b"-_".contains(&c))
         })
-    });
-    if let Some(l) = marker {
-        return Some(l.chars().take(200).collect());
-    }
-    (code == 127 && signal == 0).then(|| {
-        let said = output
-            .lines()
-            .rev()
-            .find(|l| l.contains("not found"))
-            .map_or_else(String::new, |l| {
-                format!(": {}", l.trim().chars().take(200).collect::<String>())
-            });
-        format!("exit status 127{said}")
     })
 }
 
@@ -1728,6 +1747,16 @@ mod tests {
         assert_eq!(cant(1, 0, "-MISSING\n"), None);
         assert_eq!(cant(127, PREFLIGHT_S + 1, "x: command not found\n"), None);
         assert_eq!(node_cannot_run(127, 0, true, 0, ""), None);
+    }
+
+    #[test]
+    fn node_cannot_run_reason_carries_the_withheld_variable_line() {
+        let out = "ANDROID-SDK-MISSING\nnode: this node sets ANDROID_HOME, but the job did not get it; add \"env:ANDROID_HOME\" to the suite's needs\n";
+        let why = node_cannot_run(1, 0, false, 0, out).unwrap();
+        assert!(why.starts_with("ANDROID-SDK-MISSING ("), "{why}");
+        assert!(why.contains("node: this node sets ANDROID_HOME"), "{why}");
+        let plain = node_cannot_run(1, 0, false, 0, "ANDROID-SDK-MISSING\n").unwrap();
+        assert_eq!(plain, "ANDROID-SDK-MISSING");
     }
 
     #[test]
