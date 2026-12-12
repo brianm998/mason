@@ -842,6 +842,14 @@ pub fn gha_line(g: &Value, now: u64) -> Option<String> {
             None => line.push_str(" (a full run may start)"),
         }
     }
+    for r in g["full_runs"].as_array().into_iter().flatten() {
+        line.push_str(&format!(
+            "; full run {} holds up to {} units, for {} min",
+            r["schedule"].as_str().unwrap_or("?"),
+            r["units_at_most"].as_u64().unwrap_or(0),
+            r["running_ms"].as_u64().unwrap_or(0) / 60_000
+        ));
+    }
     if g["macos"].is_object() {
         line.push_str(&format!(
             "; macOS: other {} running, {} queued, ceiling {}",
