@@ -1676,6 +1676,59 @@ pub(crate) fn env_build_red(r: &crate::suites::OverRun) -> bool {
     })
 }
 
+/// Where to read the failed CI jobs: each job's page address and its run and job numbers, as
+/// ` Jobs: pr-gate/Desktop: <address> (run N, job M)`; empty when no job has a page (task 2510).
+/// A task filed from a batch-red reason then carries what `fetch_ci` needs.
+pub fn red_links(repo: Option<&str>, pages: &[crate::cifiles::RedJob]) -> String {
+    if pages.is_empty() {
+        return String::new();
+    }
+    let each: Vec<String> = pages
+        .iter()
+        .map(|j| match repo {
+            Some(r) => format!(
+                "{}: https://github.com/{r}/actions/runs/{}/job/{} (run {}, job {})",
+                j.label, j.run, j.job, j.run, j.job
+            ),
+            None => format!("{}: run {}, job {}", j.label, j.run, j.job),
+        })
+        .collect();
+    format!(" CI jobs: {}.", each.join("; "))
+}
+
+/// What a check of the base alone says about a red: `Some(true)` red there too, `Some(false)`
+/// green, `None` no answer. A CI run that gave no answer (cancelled, timed out, runner lost) is
+/// not green and not the same red: it is `None`, never "the base shows the same failure".
+pub fn base_reading(green: bool, ci_gave_no_answer: bool) -> Option<bool> {
+    if green {
+        Some(false)
+    } else if ci_gave_no_answer {
+        None
+    } else {
+        Some(true)
+    }
+}
+
+/// The reason a batch waits on a build failure that names no test (task 2510). `at_base` is
+/// [`base_reading`]; `links` is [`red_links`].
+pub fn env_build_reason(
+    batch_id: u64,
+    failed: &[String],
+    at_base: Option<bool>,
+    links: &str,
+) -> String {
+    format!(
+        "batch #{batch_id} is red in {} with a build failure that names no test ({}), twice; {} nobody is blamed and the batch waits.{links}",
+        failed.join(", "),
+        ENV_BUILD_MARKS.join(" / "),
+        if at_base.is_some() {
+            "the base shows the same failure,"
+        } else {
+            "the base could not be checked,"
+        }
+    )
+}
+
 /// Batch-note markers (#1673): a landing that went alone under `verify = "after"`, and a red
 /// post-land run recorded on the batch it was run for. `mason report` counts both.
 pub const LANDED_ALONE: &str = "landed alone, verified after landing";
@@ -3675,6 +3728,12 @@ impl Runner {
                     {
                         env_checked = true;
                         let failed: Vec<String> = vr.failed.iter().cloned().collect();
+                        // The batch's own CI jobs, before the base check replaces them.
+                        let own_pages = self
+                            .ci_red_pages
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                         let at_base = self.red_at_base_alone(
                             &def, &batch, &lock, &failed, &log_dir, batch_id, rounds,
                         );
@@ -3698,15 +3757,14 @@ impl Runner {
                                 waits - 1
                             ));
                         } else if at_base != Some(false) {
-                            let why = format!(
-                                "batch #{batch_id} is red in {} with a build failure that names no test ({}), twice; {} nobody is blamed and the batch waits",
-                                failed.join(", "),
-                                ENV_BUILD_MARKS.join(" / "),
-                                if at_base.is_some() {
-                                    "the base shows the same failure,"
-                                } else {
-                                    "the base could not be checked,"
-                                }
+                            let repo = crate::cifiles::site(self.project())
+                                .ok()
+                                .map(|s| s.gh.repo().to_string());
+                            let why = env_build_reason(
+                                batch_id,
+                                &failed,
+                                at_base,
+                                &red_links(repo.as_deref(), &own_pages),
                             );
                             self.d.landing.raise(
                                 self.pid,
@@ -3729,8 +3787,17 @@ impl Runner {
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
                         if let Some(infra) = infra {
+                            let repo = crate::cifiles::site(self.project())
+                                .ok()
+                                .map(|s| s.gh.repo().to_string());
+                            let pages = self
+                                .ci_red_pages
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
                             let why = format!(
-                                "batch #{batch_id}: CI could not verify it ({infra}); that is the runner's or GitHub's, not a task's: nobody is blamed and the batch waits"
+                                "batch #{batch_id}: CI could not verify it ({infra}); that is the runner's or GitHub's, not a task's: nobody is blamed and the batch waits.{}",
+                                red_links(repo.as_deref(), &pages)
                             );
                             self.d.landing.raise(
                                 self.pid,
@@ -8156,7 +8223,7 @@ impl Runner {
 
     /// Run the failed suites on the base alone, with nothing of the batch: `Some(true)` when they
     /// are red there too, `Some(false)` when green, `None` when the base cannot be assembled or
-    /// the run gave no result. The integration worktree is reused: the next round assembles again.
+    /// the run gave no result (a CI run that was cancelled or timed out is no result, #2510). The integration worktree is reused: the next round assembles again.
     #[allow(clippy::too_many_arguments)]
     fn red_at_base_alone(
         &self,
@@ -8184,7 +8251,7 @@ impl Runner {
             log_dir,
             &format!("b{batch_id}-r{rounds}-envbase"),
         );
-        Some(!r.green)
+        base_reading(r.green, self.ci_infra_now())
     }
 
     /// Where the lint pointed, for a parked task's reason, when every failed suite is in the

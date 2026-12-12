@@ -1203,6 +1203,21 @@ pub struct ActionsRun {
     pub event: String,
 }
 
+/// A run a lookup found (task 2510).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FoundRun {
+    pub id: u64,
+    /// The workflow's name.
+    pub workflow: String,
+    /// The workflow's file path (`.github/workflows/ci.yml`).
+    pub path: String,
+    pub sha: String,
+    pub branch: String,
+    pub url: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
 /// One run of a named workflow, finished or not, as a scheduled CI run needs it (s175).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkflowRun {
@@ -2628,6 +2643,100 @@ impl GitHub {
     pub fn see_run(&self, run: u64) -> Result<(), ApiError> {
         self.json(Request::get(&self.url(&format!("/actions/runs/{run}"))))
             .map(|_| ())
+    }
+
+    /// Runs of this repository by what a ticket usually carries (task 2510): a commit (full or
+    /// short SHA), a branch and a workflow (its file, or its name), newest first, at most
+    /// `limit`. A filter that is `None` is not applied. A run the answer says belongs to another
+    /// repository is dropped.
+    pub fn find_runs(
+        &self,
+        commit: Option<&str>,
+        branch: Option<&str>,
+        workflow: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FoundRun>, ApiError> {
+        let enc = |t: &str| -> String {
+            t.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || b"-_./".contains(&b) {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect()
+        };
+        let mut q = vec!["per_page=100".to_string()];
+        if let Some(b) = branch {
+            q.push(format!("branch={}", enc(b)));
+        }
+        // GitHub matches `head_sha` whole: a short one is matched here.
+        if let Some(c) = commit.filter(|c| c.len() == 40) {
+            q.push(format!("head_sha={}", enc(c)));
+        }
+        let file = workflow.filter(|w| w.ends_with(".yml") || w.ends_with(".yaml"));
+        let path = match file {
+            Some(f) => format!("/actions/workflows/{}/runs", enc(f)),
+            None => "/actions/runs".to_string(),
+        };
+        let v = self.json(Request::get(&self.url(&format!("{path}?{}", q.join("&")))))?;
+        let mut runs: Vec<FoundRun> = v["workflow_runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let run = FoundRun {
+                    id: r["id"].as_u64()?,
+                    workflow: r["name"].as_str().unwrap_or_default().to_string(),
+                    path: r["path"].as_str().unwrap_or_default().to_string(),
+                    sha: r["head_sha"].as_str().unwrap_or_default().to_string(),
+                    branch: r["head_branch"].as_str().unwrap_or_default().to_string(),
+                    url: r["html_url"].as_str().unwrap_or_default().to_string(),
+                    status: r["status"].as_str().unwrap_or_default().to_string(),
+                    conclusion: r["conclusion"].as_str().map(String::from),
+                };
+                // Only this repository's runs.
+                if let Some(full) = r["repository"]["full_name"].as_str() {
+                    if !full.eq_ignore_ascii_case(&self.repo) {
+                        return None;
+                    }
+                }
+                if !run.url.is_empty()
+                    && !run
+                        .url
+                        .to_ascii_lowercase()
+                        .contains(&format!("/{}/actions/", self.repo.to_ascii_lowercase()))
+                {
+                    return None;
+                }
+                if let Some(c) = commit {
+                    if !run
+                        .sha
+                        .to_ascii_lowercase()
+                        .starts_with(&c.to_ascii_lowercase())
+                    {
+                        return None;
+                    }
+                }
+                if let Some(b) = branch {
+                    if run.branch != b {
+                        return None;
+                    }
+                }
+                if let Some(w) = workflow {
+                    let base = run.path.rsplit('/').next().unwrap_or("");
+                    let named = run.workflow.eq_ignore_ascii_case(w);
+                    if !(named || (file.is_some() && (base == w || run.path == w))) {
+                        return None;
+                    }
+                }
+                Some(run)
+            })
+            .collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.id));
+        runs.truncate(limit);
+        Ok(runs)
     }
 
     /// The artifacts of a run (the first 100).
