@@ -59,6 +59,46 @@ fn toml_str(s: &str) -> String {
     o
 }
 
+/// The git directories of a linked worktree at `workdir`: the gitdir its `.git` file names and
+/// that gitdir's `commondir`, real paths, those that exist. A plain checkout (`.git` is a
+/// directory, inside the root already) or no repository gives none. Reads files only.
+fn git_dirs(workdir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(workdir.join(".git")) else {
+        return vec![];
+    };
+    let Some(g) = text.lines().find_map(|l| l.strip_prefix("gitdir:")) else {
+        return vec![];
+    };
+    let g = std::path::Path::new(g.trim());
+    let gitdir = if g.is_absolute() {
+        g.to_path_buf()
+    } else {
+        workdir.join(g)
+    };
+    let mut out = vec![];
+    if gitdir.exists() {
+        out.push(crate::sandbox::canon(&gitdir));
+    }
+    if let Ok(c) = std::fs::read_to_string(gitdir.join("commondir")) {
+        let c = std::path::Path::new(c.trim());
+        let common = if c.is_absolute() {
+            c.to_path_buf()
+        } else {
+            gitdir.join(c)
+        };
+        if common.exists() {
+            let common = crate::sandbox::canon(&common);
+            if !out.contains(&common) {
+                out.push(common);
+            }
+        }
+    }
+    out
+}
+
+/// The CLI's refusal of a writable root with a symlink in its path.
+const SYMLINK_REFUSAL: &str = "symlinked writable roots are not supported";
+
 impl CodexAdapter {
     pub fn new(
         bin: impl Into<PathBuf>,
@@ -99,20 +139,30 @@ impl CodexAdapter {
         netguard::check_endpoint("OPENAI_BASE_URL", base_url)?;
 
         let mut args: Vec<String> = vec!["exec".into(), "--json".into()];
-        args.extend(["-C".into(), spec.workdir.display().to_string()]);
+        // The CLI's own sandbox refuses a writable root with a symlink in its path, and
+        // MASON's data dir is one: hand it the real path.
+        let workdir = crate::sandbox::canon(&spec.workdir);
+        args.extend(["-C".into(), workdir.display().to_string()]);
         // Read-only steps get no way to change the tree; the others may write
         // inside the worktree and nowhere else. Network stays off in both.
+        let read_only = spec.access == Some(mason_adapter_api::Access::ReadOnly)
+            || (spec.access.is_none() && spec.step.read_only());
         args.extend([
             "-s".into(),
-            if spec.access == Some(mason_adapter_api::Access::ReadOnly)
-                || (spec.access.is_none() && spec.step.read_only())
-            {
+            if read_only {
                 "read-only"
             } else {
                 "workspace-write"
             }
             .into(),
         ]);
+        // A linked worktree keeps its git data in the main checkout, outside the writable
+        // root: without it `git commit` is refused.
+        if !read_only {
+            for d in git_dirs(&workdir) {
+                args.extend(["--add-dir".into(), d.display().to_string()]);
+            }
+        }
         let mut cfg = |k: &str, v: String| args.extend(["-c".into(), format!("{k}={v}")]);
         cfg("approval_policy", toml_str("never"));
         if let Some(m) = &spec.effort {
@@ -164,7 +214,7 @@ impl CodexAdapter {
             program: self.bin.clone(),
             args,
             env,
-            cwd: spec.workdir.clone(),
+            cwd: workdir,
             stdin,
         })
     }
@@ -248,6 +298,18 @@ fn failure(msg: &str) -> ResultInfo {
             .and_then(|n| n.parse::<u32>().ok())
             .filter(|n| (400..600).contains(n))
     };
+    // An environment fault of the host: neither the agent nor the owner can answer it, so the
+    // message says so and the step ends as a crash, never a question.
+    if low.contains(SYMLINK_REFUSAL) {
+        return ResultInfo {
+            is_error: true,
+            text: format!(
+                "environment failure, not answerable by the owner or the agent (fix the host: \
+                 the worktree path must have no symlink): {msg}"
+            ),
+            api_error_status: None,
+        };
+    }
     let text = match low.split_once("try again at ") {
         Some((_, when)) => format!("{msg} · resets {}", when.trim_end_matches('.')),
         None => msg.to_string(),
@@ -630,6 +692,81 @@ mod tests {
             .build_command(&spec(StepKind::Develop), None)
             .unwrap();
         assert!(d.args.join(" ").contains("-s workspace-write"));
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mason-codex-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(&d).unwrap()
+    }
+
+    fn args_of(dir: &std::path::Path, step: StepKind) -> (Vec<String>, PathBuf) {
+        let sp = SessionSpec::new(step, "do it", dir);
+        let c = adapter().build_command(&sp, None).unwrap();
+        (c.args, c.cwd)
+    }
+
+    #[test]
+    fn the_workdir_is_resolved_and_a_linked_worktrees_git_dirs_are_writable() {
+        let root = tmp("linked");
+        let main = root.join("main");
+        let gitdir = main.join(".git/worktrees/x");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let via = link.clone();
+
+        let (args, cwd) = args_of(&via, StepKind::Develop);
+        assert_eq!(cwd, real);
+        let at = args.iter().position(|a| a == "-C").unwrap();
+        assert_eq!(args[at + 1], real.display().to_string());
+        let adds: Vec<&String> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| *a == "--add-dir")
+            .map(|(i, _)| &args[i + 1])
+            .collect();
+        let want_git = std::fs::canonicalize(&gitdir)
+            .unwrap()
+            .display()
+            .to_string();
+        let want_common = std::fs::canonicalize(main.join(".git"))
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(adds, vec![&want_git, &want_common]);
+
+        let (ro, _) = args_of(&via, StepKind::Explore);
+        assert!(!ro.iter().any(|a| a == "--add-dir"), "{ro:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_plain_checkout_adds_no_directory() {
+        let root = tmp("plain");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let (args, cwd) = args_of(&root, StepKind::Develop);
+        assert_eq!(cwd, root);
+        assert!(!args.iter().any(|a| a == "--add-dir"), "{args:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_symlinked_root_refusal_is_an_environment_failure() {
+        let mut st = ParseState::new(Dialect::Codex);
+        let line = r#"{"type":"turn.failed","error":{"message":"writable root /a/b contains symlink component /a; symlinked writable roots are not supported"}}"#;
+        crate::claude::parse_line(line, &mut st);
+        match final_outcome(&st, false, Some(1), "") {
+            Outcome::Crash { detail } => {
+                assert!(detail.contains("environment failure"), "{detail}")
+            }
+            o => panic!("{o:?}"),
+        }
     }
 
     #[test]

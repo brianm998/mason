@@ -2000,7 +2000,7 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) -> Option<u6
             .find(|r| r.id == id);
         if let Some(row) = row {
             let args = json!({"actions": safe, "diagnosis": id});
-            match apply_all(d, &row, &tasks, "compound", &args, true) {
+            match apply_all(d, &row, &tasks, "compound", &args, None) {
                 Ok(what) => tracing::info!("red base: #{id} applied its safe part: {what}"),
                 Err(e) => tracing::warn!("red base: the safe part could not be applied: {e}"),
             }
@@ -2017,7 +2017,7 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) -> Option<u6
         if let Some(row) = row {
             let mut args = rec_args.clone();
             args["diagnosis"] = json!(id);
-            match apply_all(d, &row, &tasks, &verdict, &args, true) {
+            match apply_all(d, &row, &tasks, &verdict, &args, None) {
                 Ok(what) => tracing::info!("cause diagnosis #{id} applied by itself: {what}"),
                 Err(e) => {
                     tracing::warn!("the cause diagnosis could not be applied: {e}");
@@ -2082,7 +2082,7 @@ pub fn apply_all(
     tasks: &[u64],
     verdict: &str,
     args: &Value,
-    auto: bool,
+    by: Option<crate::attention::Actor>,
 ) -> Result<String, String> {
     let acts = actions_of(verdict, args);
     if acts.is_empty() {
@@ -2105,13 +2105,13 @@ pub fn apply_all(
     let primary = tasks.first().copied().unwrap_or(row.task);
     let mut said: Vec<String> = vec![];
     let mut filed: Option<u64> = None;
-    for act in &acts {
+    for (i, act) in acts.iter().enumerate() {
         let name = act["action"].as_str().unwrap_or("none").to_string();
         let mut act = act.clone();
         act["diagnosis"] = json!(row.id);
         // On a slowdown card `close` is the false alarm: it closes the finding, not a task.
         if name == "close" && a["slowdown"].is_object() {
-            said.push(close_slowdown(d, &a, &act)?);
+            said.push(close_slowdown(d, &a, &act).map_err(|why| partial(&said, &acts, i, &why))?);
             continue;
         }
         // A wait that names no task waits for the task filed just before it.
@@ -2130,7 +2130,8 @@ pub fn apply_all(
             }
             // A cause card keeps its refusal of a duplicate filing (the card names the ticket).
             act["keep_refusal"] = json!(true);
-            let out = crate::diagnose::apply_args(d, primary, &name, &act, auto)?;
+            let out = crate::diagnose::apply_args_by(d, primary, &name, &act, by)
+                .map_err(|why| partial(&said, &acts, i, &why))?;
             if name == "file_task" {
                 filed = filed_number(&out);
             }
@@ -2140,13 +2141,13 @@ pub fn apply_all(
         let mut oks = vec![];
         let mut errs = vec![];
         for t in tasks {
-            match crate::diagnose::apply_args(d, *t, &name, &act, auto) {
+            match crate::diagnose::apply_args_by(d, *t, &name, &act, by) {
                 Ok(s) => oks.push(format!("#{t}: {s}")),
                 Err(e) => errs.push(format!("#{t}: {e}")),
             }
         }
         if oks.is_empty() {
-            return Err(errs.join("; "));
+            return Err(partial(&said, &acts, i, &errs.join("; ")));
         }
         said.push(format!("{name}: {}", oks.join("; ")));
         if !errs.is_empty() {
@@ -2154,6 +2155,15 @@ pub fn apply_all(
         }
     }
     Ok(said.join(" | "))
+}
+
+/// The refusal when action `i` of a cause card's option failed: what ran and what did not.
+fn partial(said: &[String], acts: &[Value], i: usize, why: &str) -> String {
+    let names: Vec<String> = acts[i..]
+        .iter()
+        .map(|x| x["action"].as_str().unwrap_or("none").to_string())
+        .collect();
+    crate::diagnose::compound_refusal(said, &names, why)
 }
 
 /// A slowdown card's `close`: the finding (and the findings that joined the card) is closed with
@@ -2232,7 +2242,8 @@ pub fn filed_number(said: &str) -> Option<u64> {
 }
 
 /// `file_task`: through `proposals::file`, with its dedupe, caps and evidence rule.
-pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String> {
+/// `owner`: the ticket is the owner's choice on a card, not an agent's filing.
+pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value, owner: bool) -> Result<String, String> {
     let name = s_of(a, "project").ok_or("file_task needs a project")?;
     let pid = d
         .project_id_by_name(&name)
@@ -2277,8 +2288,12 @@ pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String
         estimate: None,
         lookback: None,
     };
-    let filed =
-        crate::proposals::file(d, &f).map_err(|why| format!("the ticket was refused: {why}"))?;
+    let filed = if owner {
+        crate::proposals::file_for_owner(d, &f)
+    } else {
+        crate::proposals::file(d, &f)
+    }
+    .map_err(|why| format!("the ticket was refused: {why}"))?;
     for blocker in a["after"]
         .as_array()
         .into_iter()
