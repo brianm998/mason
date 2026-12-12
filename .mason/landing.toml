@@ -15,7 +15,10 @@ window   = "10m"
 # Up to 10 tasks per batch (owner, 2026-11-15). Tasks arrive tested, so a red batch is rare and
 # is split to find the culprit (s394); a larger batch means fewer build cycles when several
 # tasks finish together.
-max_size = 10
+# 2026-12-11, owner: down to 4. A red 7-task batch (#1443) spent 9 h splitting and re-running
+# while nothing landed; a smaller batch keeps a red to one short bisect. Raise it again once
+# the split and re-run fixes (#2486, #2491-#2493, #2501, #2502) have landed.
+max_size = 4
 parallel = 1
 # 2026-12-07, owner: the last full test has been red since 2026-11-30, some of it with no ticket, so
 # every batch and bisect split ran the whole suite (4,652 tests, 25-40 min) and asked GitHub for
