@@ -6503,7 +6503,19 @@ fn github_line(r: &Value) -> Option<String> {
         .filter(|(u, _)| *u > 0)
         .map(|(u, l)| format!("; macOS {u} of {l}"))
         .unwrap_or_default();
-    Some(format!("{head}: {}{mac}", parts.join(", ")))
+    let mut line = format!("{head}: {}{mac}", parts.join(", "));
+    if let Some(n) = r["confirmed_units"].as_u64() {
+        let used = pool("gha").map_or(0, |(u, _)| u);
+        line.push_str(&format!("; GitHub confirms {n} of {used} in use"));
+    }
+    for h in r["stale_holds"].as_array().into_iter().flatten() {
+        line.push_str(&format!(
+            "; stale hold {} ({})",
+            h["label"].as_str().unwrap_or("?"),
+            h["why"].as_str().unwrap_or("?")
+        ));
+    }
+    Some(line)
 }
 
 /// Name this user as the actor for an owner-only act, unless `--as` or the

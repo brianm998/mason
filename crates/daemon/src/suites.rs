@@ -1806,7 +1806,17 @@ fn judge_ran_with(suite: &Suite, ran: &Ran, cwd: &Path, plugin: Option<&PluginPa
                     why: RAN_OUT_OF_TIME.into(),
                 }
             } else {
-                judge(&results, suite.min_tests, exit)
+                match judge(&results, suite.min_tests, exit) {
+                    // Selected means executed: the smoke set always passes, so a pick whose own
+                    // tests never ran proved nothing about the change (#2374).
+                    Verdict::Green if !selected_executed(&results, &suite.selected_tests) => {
+                        Verdict::Vacuous {
+                            executed: 0,
+                            needed: 1,
+                        }
+                    }
+                    v => v,
+                }
             };
             Judged {
                 results,
@@ -2312,19 +2322,15 @@ pub(crate) fn is_exit_runner(suite: &Suite) -> bool {
     suite.command.contains("run-changed-exit-scripts")
 }
 
-/// Did the cargo suite run, among the suites of a test step that came before this one? A green
-/// reused from the same tree or inputs counts; a skipped or unselected suite does not.
-fn cargo_suite_ran(outcomes: &[(String, SuiteOutcome)]) -> bool {
-    outcomes.iter().any(|(name, o)| {
-        name == CARGO_SUITE
-            && matches!(
-                o,
-                SuiteOutcome::Proven
-                    | SuiteOutcome::Reused
-                    | SuiteOutcome::Flaky
-                    | SuiteOutcome::Excused
-            )
-    })
+/// Did the cargo suite run the whole workspace and prove it, among the suites of a test step that
+/// came before this one? Only a `Proven` run that was not narrowed counts: a narrowed run, a reused
+/// or flaky or excused one did not execute every test, so the exit scripts must run their own
+/// cargo lines (#2374). `whole` says the cargo run was not narrowed.
+fn cargo_suite_ran(outcomes: &[(String, SuiteOutcome)], whole: bool) -> bool {
+    whole
+        && outcomes
+            .iter()
+            .any(|(name, o)| name == CARGO_SUITE && matches!(o, SuiteOutcome::Proven))
 }
 
 /// A line for a check's answer naming the exit scripts its runner reported as too slow for a
@@ -2452,6 +2458,56 @@ pub(crate) fn unanswered_in_log(log: &str, passed: &[String]) -> Vec<String> {
     v
 }
 
+/// Did a test the pick named (not the smoke set) execute? `selected` are the libtest filters of
+/// [`Suite::selected_tests`]; empty means the pick's names are not known, and the answer is yes.
+/// A filter is a substring of the test's path, as libtest matches it.
+fn selected_executed(results: &Results, selected: &[String]) -> bool {
+    selected.is_empty()
+        || results.cases.iter().any(|c| {
+            c.status != mason_testing::Status::Skip
+                && !c.credited
+                && selected.iter().any(|f| c.name.contains(f.as_str()))
+        })
+}
+
+/// The line the exit runner prints when no script ran: it does not match `pass_regex`.
+const NONE_LINE: &str = "NONE";
+
+/// A run that executed nothing, credited nothing and failed nothing, whose runner printed `NONE`:
+/// it had nothing selected to run (#2374). Any other vacuous run stays vacuous.
+fn ran_none(results: &Results, output: &str) -> bool {
+    results.executed() == 0
+        && results.credited() == 0
+        && results.failures().is_empty()
+        && output.lines().any(|l| l.trim_end() == NONE_LINE)
+}
+
+/// A run with no executed case whose passes were all credited (a cache, another suite's run).
+fn only_credited(results: &Results) -> bool {
+    results.executed() == 0 && results.credited() > 0 && results.failures().is_empty()
+}
+
+/// Where a run's credited passes came from, for a note.
+fn credit_sources(results: &Results) -> String {
+    let has = |m: &str| {
+        results
+            .cases
+            .iter()
+            .any(|c| c.credited && c.name.contains(m))
+    };
+    let mut v = vec![];
+    if has("(cached)") {
+        v.push("an earlier run (cache)");
+    }
+    if has(FROM_CARGO_SUFFIX) || has(DEFERRED_SUFFIX) {
+        v.push("the cargo-workspace run");
+    }
+    if v.is_empty() {
+        v.push("elsewhere");
+    }
+    v.join(" and ")
+}
+
 /// Is a script of this run still waiting for the cargo run's answer? Such a run proves nothing yet.
 fn has_deferred(results: &Results) -> bool {
     results
@@ -2508,7 +2564,7 @@ pub(crate) fn exit_only_command(command: &str, ids: &[String]) -> String {
 
 /// What the runner and `scripts/cargo-only.sh` are given when a run has no exit script to run: no
 /// file has this name, so the list is not empty (which means "select by the coverage map") and
-/// nothing is run, and the runner prints `PASS none` (decision 1762).
+/// nothing is run, and the runner prints `NONE` (decision 1762, #2374).
 pub(crate) const EXIT_NONE: &str = "scripts/exit/(none)";
 
 /// [`exit_only_command`] for scripts given as paths. An empty list is [`EXIT_NONE`].
@@ -2596,6 +2652,14 @@ fn exit_own_step(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) -> Option<S
         return None;
     }
     let list = test_step_exit_scripts(c, reds)?;
+    if list.is_empty() {
+        // Nothing to run is "not selected", not a pass of a script named `none`: no evidence,
+        // no task green (#2374). The landing batch runs the scripts the change may affect.
+        return Some(StepNarrow::NotRun(format!(
+            "{}: not run, your change adds or edits no exit script; the landing batch runs the ones it may affect",
+            suite.name
+        )));
+    }
     let mut s = suite.clone();
     s.command = exit_only_paths_command(&suite.command, &list);
     s.shard_command = suite
@@ -2604,23 +2668,16 @@ fn exit_own_step(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) -> Option<S
         .map(|sc| exit_only_paths_command(sc, &list));
     s.min_tests = 1;
     s.narrowed = true;
-    let note = if list.is_empty() {
-        format!(
-            "{}: not run, your change adds or edits no exit script; the landing batch runs the ones it may affect",
-            suite.name
-        )
-    } else {
-        let ids: Vec<&str> = list
-            .iter()
-            .map(|p| p.rsplit('/').next().unwrap_or(p).trim_end_matches(".sh"))
-            .collect();
-        format!(
-            "{}: narrowed to {} script(s) of your own and those red for you ({}); the landing batch runs the ones your change may affect",
-            suite.name,
-            list.len(),
-            ids.join(", ")
-        )
-    };
+    let ids: Vec<&str> = list
+        .iter()
+        .map(|p| p.rsplit('/').next().unwrap_or(p).trim_end_matches(".sh"))
+        .collect();
+    let note = format!(
+        "{}: narrowed to {} script(s) of your own and those red for you ({}); the landing batch runs the ones your change may affect",
+        suite.name,
+        list.len(),
+        ids.join(", ")
+    );
     Some(StepNarrow::Run(Box::new(s), note, None))
 }
 
@@ -3908,6 +3965,31 @@ fn run_suite(
                         "{}: green, {} tests ran",
                         suite.name,
                         j.results.executed()
+                    )],
+                }
+            }
+            Verdict::Vacuous { .. } if ran_none(&j.results, &j.output) => {
+                // The runner had no script to run and said so (`NONE`): nothing was selected, so
+                // nothing is proven and nothing recorded (#2374).
+                SuiteRun::Done {
+                    outcome: SuiteOutcome::NotSelected,
+                    results: None,
+                    notes: vec![format!(
+                        "{}: not run, the runner had nothing to run for this change",
+                        suite.name
+                    )],
+                }
+            }
+            Verdict::Vacuous { .. } if only_credited(&j.results) => {
+                // Every pass was answered from elsewhere: listed, not counted, and no new proof.
+                SuiteRun::Done {
+                    outcome: SuiteOutcome::Reused,
+                    results: Some(j.results.clone()),
+                    notes: vec![format!(
+                        "{}: no test ran here; {} pass(es) credited from {}",
+                        suite.name,
+                        j.results.credited(),
+                        credit_sources(&j.results)
                     )],
                 }
             }
@@ -5414,7 +5496,7 @@ fn narrow_packages_for_step(
     // adds for itself does not add the smoke set (decision 1978).
     let own_only =
         crate::scope::wants_tests(dc) && crate::scope::only_new_own_files_in(&c.wt, &paths);
-    let n = crate::scope::narrow_with(
+    let n = crate::scope::narrow_with_selected(
         &c.wt,
         &paths,
         crate::scope::wants_tests(dc),
@@ -5423,8 +5505,8 @@ fn narrow_packages_for_step(
         budget.as_ref(),
         true,
     );
-    let (n, deferred, what_drove) = match n {
-        Ok((n, notes, deferred)) => (n, deferred, notes.first().cloned()),
+    let (n, deferred, what_drove, selected) = match n {
+        Ok((n, notes, deferred, selected)) => (n, deferred, notes.first().cloned(), selected),
         Err(why) if own_only && why == "no test target reads what changed" => {
             return Err(Some(format!(
                 "{}: only new stage/exit files changed; smoke set not added, and no test reads them, so it does not run",
@@ -5451,6 +5533,7 @@ fn narrow_packages_for_step(
     }
     s.min_tests = 1;
     s.narrowed = true;
+    s.selected_tests = selected;
     let left = left_out_note(&dropped);
     let note = format!(
         "{}: narrowed to {}{}; the landing batch runs it whole",
@@ -5963,6 +6046,7 @@ fn exit_beside(
 /// from the start (the step is green only if the cargo suite is too), and the cargo-only scripts
 /// deferred to the cargo run (#1582).
 fn run_exit_beside(
+    cargo_whole: bool,
     c: &Ctx,
     who: &Who,
     lock: &crate::daemon::RepoLock,
@@ -5973,7 +6057,10 @@ fn run_exit_beside(
     let covered_needs = needs.amounts.clone();
     let mut who = who.clone();
     who.env = held_env(c, &needs);
-    who.env.push((TESTS_ALREADY_RAN_ENV.into(), "1".into()));
+    // Only a whole cargo run beside answers for the scripts' own cargo lines (#2374).
+    if cargo_whole {
+        who.env.push((TESTS_ALREADY_RAN_ENV.into(), "1".into()));
+    }
     who.env.push((CARGO_ONLY_DEFER_ENV.into(), "1".into()));
     let check = who.check(&suite.name);
     let lease = match check() {
@@ -6315,6 +6402,8 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         Change::Urgent
     });
     let mut outcomes: Vec<(String, SuiteOutcome)> = vec![];
+    // Set once the cargo suite ended `Proven` from a run that was not narrowed (#2374).
+    let mut cargo_whole = false;
     let mut notes: Vec<String> = vec![];
     // Why, for every suite that did not simply pass: the closing note says it.
     let mut details: Vec<String> = vec![];
@@ -6648,6 +6737,9 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     if plan.all_reused() {
                         reused_whole = Some(plan.reused.len());
                     } else if !plan.reused.is_empty() {
+                        // Targets left out of the run are green already: which of the picked
+                        // tests still run is not known, so the selection check does not apply.
+                        suite.selected_tests.clear();
                         if let Some(dc) = suite.dev_command.as_deref() {
                             suite.command = crate::scope::expand(
                                 dc,
@@ -6709,7 +6801,8 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         // The cargo suite itself also runs the cargo-only scripts' lines when exit scripts run
         // beside it, and the exit scripts are told which of them passed (#1281).
         let covered;
-        let after_cargo = runs_changed_exit_scripts(&suite) && cargo_suite_ran(&outcomes);
+        let after_cargo =
+            runs_changed_exit_scripts(&suite) && cargo_suite_ran(&outcomes, cargo_whole);
         // The cargo-only extras follow the exit suite's own list (decision 1762): those of the
         // scripts that run, and none when none run. `None`: the exit suite keeps its selection.
         let exit_list: Option<Vec<String>> = (suite.name == CARGO_SUITE)
@@ -6770,6 +6863,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             })
             .flatten();
         let round_started = std::time::Instant::now();
+        let mut whole_again = false;
         let mut first_ms = None;
         let mut red_first = false;
         let ran = match ran_beside {
@@ -6831,7 +6925,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                             || {
                                 let mut w = who.clone();
                                 w.stop = Some(stop.clone());
-                                run_exit_beside(c, &w, &lock, &es, &tree)
+                                run_exit_beside(!suite.narrowed, c, &w, &lock, &es, &tree)
                             },
                         );
                         side.insert(es.name.clone(), exit_run);
@@ -6847,11 +6941,11 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 // A narrowed run that executed no tests (the pick was a base class, say) says
                 // nothing about the change: run the suite whole once instead of going red.
                 if suite.narrowed
-                    && groups.is_none()
                     && follow_up.is_none()
-                    && whole_suite.narrow.is_some()
                     && !whole_suite.narrowed
                     && narrow_vacuous(&ran)
+                    && ((groups.is_none() && whole_suite.narrow.is_some())
+                        || (whole_suite.narrow_packages && !suite.selected_tests.is_empty()))
                 {
                     let note = format!(
                         "{name}: the narrowed filters matched no tests (`{}`); ran {name} whole",
@@ -6859,6 +6953,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     );
                     details.push(note.clone());
                     notes.push(note);
+                    whole_again = true;
                     let mut again = who.clone();
                     again.id_prefix.push('w');
                     ran = run_suite(
@@ -6958,6 +7053,9 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         notes.extend(from_cargo_note(&name, n));
                     }
                     head_results.push((sel.suite.clone(), r));
+                }
+                if name == CARGO_SUITE {
+                    cargo_whole = whole_again || !suite.narrowed;
                 }
                 outcomes.push((name, outcome));
             }
@@ -12736,6 +12834,101 @@ mod debt_settle_rules {
         assert_eq!(
             note_excused("checks: excused, quarantined: x"),
             vec!["x".to_string()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod executed_proof_tests {
+    use super::*;
+    use mason_testing::Case;
+
+    fn outcomes(o: SuiteOutcome) -> Vec<(String, SuiteOutcome)> {
+        vec![(CARGO_SUITE.to_string(), o)]
+    }
+
+    #[test]
+    fn only_a_whole_proven_cargo_run_answers_for_the_exit_scripts_cargo_lines() {
+        assert!(cargo_suite_ran(&outcomes(SuiteOutcome::Proven), true));
+        // A narrowed run executed a pick and the smoke set, not every test.
+        assert!(!cargo_suite_ran(&outcomes(SuiteOutcome::Proven), false));
+        for o in [
+            SuiteOutcome::Reused,
+            SuiteOutcome::Flaky,
+            SuiteOutcome::Excused,
+            SuiteOutcome::NotSelected,
+            SuiteOutcome::Vacuous,
+        ] {
+            assert!(!cargo_suite_ran(&outcomes(o), true));
+        }
+        assert!(!cargo_suite_ran(&[], true));
+    }
+
+    #[test]
+    fn a_run_is_none_only_when_nothing_ran_and_the_runner_said_so() {
+        let empty = Results::new(vec![]);
+        assert!(ran_none(&empty, "NONE\n"));
+        assert!(!ran_none(&empty, ""), "a silent run stays vacuous");
+        let ran = Results::new(vec![Case::pass("s1")]);
+        assert!(!ran_none(&ran, "PASS s1\nNONE\n"));
+        let credited = Results::new(vec![Case::pass("s1 (cached)").credited()]);
+        assert!(!ran_none(&credited, "NONE\n"));
+    }
+
+    #[test]
+    fn credited_passes_alone_are_reused_not_proof() {
+        let cached = Results::new(vec![
+            Case::pass("s1 (cached)").credited(),
+            Case::pass("s2 (from cargo-workspace)").credited(),
+        ]);
+        assert!(only_credited(&cached));
+        assert!(credit_sources(&cached).contains("cache"));
+        assert!(credit_sources(&cached).contains("cargo-workspace"));
+        let mixed = Results::new(vec![Case::pass("s1"), Case::pass("s2 (cached)").credited()]);
+        assert!(!only_credited(&mixed));
+        assert!(!only_credited(&Results::new(vec![])));
+    }
+
+    #[test]
+    fn a_pick_whose_selected_tests_never_ran_is_vacuous_though_smoke_passed() {
+        let selected = vec!["suites::tests::renamed".to_string()];
+        let smoke_only = Results::new(vec![Case::pass("smoke::a"), Case::pass("smoke::b")]);
+        assert!(!selected_executed(&smoke_only, &selected));
+        // An ignored match did not execute either.
+        let ignored = Results::new(vec![
+            Case::pass("smoke::a"),
+            Case::skip("suites::tests::renamed_one"),
+        ]);
+        assert!(!selected_executed(&ignored, &selected));
+        let ran = Results::new(vec![
+            Case::pass("smoke::a"),
+            Case::pass("suites::tests::renamed_one"),
+        ]);
+        assert!(selected_executed(&ran, &selected));
+        // No names known (a whole target was picked): nothing to check.
+        assert!(selected_executed(&smoke_only, &[]));
+        // Through the judge: the run is Vacuous, which sends it to the whole-once path.
+        let mut s = Suite::new("cargo-workspace", "x", mason_testing::ParserKind::Regex);
+        s.pass_regex = Some(r"^PASS (.+)$".into());
+        s.narrowed = true;
+        s.selected_tests = selected;
+        let ran = Ran {
+            code: 0,
+            signal: 0,
+            output: "PASS smoke::a\nPASS smoke::b\n".into(),
+            stop: Stop::No,
+            timed_out: false,
+            stalled: None,
+            ran_ms: None,
+            narrowed: true,
+            resumed: None,
+            ran_on: None,
+        };
+        let j = judge_ran_with(&s, &ran, Path::new("."), None);
+        assert!(
+            matches!(j.verdict, Verdict::Vacuous { .. }),
+            "{:?}",
+            j.verdict
         );
     }
 }
