@@ -73,7 +73,7 @@ build ="{project_test} --no-run"
 # doc tests through `RUSTDOC`, never to cargo or rustc: anyhow, thiserror and proc-macro2 rerun
 # their build scripts when it changes, and a run or build that differs from the last recompiles
 # most of the workspace (the in-test `cargo build` of tests/support strips it for the same reason).
-command = '''RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 rerun = "{project_test} -- --exact {tests}"
 # The fast unit tier (#500, #2152): a landing batch whose tasks were all skipped by the owner runs this
 # instead of nothing, so two green tasks whose merge breaks a quick test are parked naming it (develop
@@ -90,7 +90,7 @@ fast_command = '''{project_test} --lib --bins --config 'target."cfg(unix)".runne
 # ignores both keys; a narrowed run (`dev_command`) is not split.
 # On since 2026-11-20, now that the daemon that reads these keys is running (s729 had them commented out).
 shards = 8
-shard_command = '''RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" python3 -I scripts/test-shard.py -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+shard_command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 # The affected tests, not the whole workspace (decision 0539, superseding 0205). `{tests_for_change}`
 # is the test targets a change can affect, found by a static source scan (crates/daemon/src/affected.rs):
 # a changed test file runs itself, a changed `src` file runs its crate's unit tests and the targets
@@ -99,12 +99,12 @@ shard_command = '''RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" python3 -I script
 # runs it too, plus the smoke set in `.mason/smoke-tests.txt` (owner-edited). The whole suite runs
 # once per landing batch (`[[tier]] batch` in landing.toml).
 # `: {packages}` is a no-op that a daemon older than s546 needs to accept the key.
-dev_command = ''': {packages}; RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_command = ''': {packages}; RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 dev_build = ": {packages}; {project_test} {tests_for_change} --no-run"
 # A narrowed run that picks the packages or one whole test target is split like the whole run, with
 # the same script, so a change that selects the daemon's `it` binary is not one runner's 90 minutes
 # (#880, decision 0836). Several groups or a name filter stay on one runner.
-dev_shard_command = '''RUSTDOC="$PWD/scripts/rustdoc-bootstrap.sh" python3 -I scripts/test-shard.py -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_shard_command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 narrow_packages = true
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$'
@@ -120,8 +120,8 @@ uses = { test-suite = 1 }
 # `build`: compile the tests of the changed packages, then clippy over them (two result lines).
 [suite.cargo-build]
 check = "build"
-command = "bash scripts/build-suite.sh --workspace"
-dev_command = "bash scripts/build-suite.sh {packages}"
+command = '''bash "${MASON_GATES:-.}/scripts/build-suite.sh" --workspace'''
+dev_command = '''bash "${MASON_GATES:-.}/scripts/build-suite.sh" {packages}'''
 narrow_packages = true
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
@@ -234,12 +234,12 @@ ci_jobs = ["exit-scripts (ubuntu-latest, *)"]
 # The nightly full run of every script is the `[schedule.full-ci]` run of ci.yml in the project
 # registration.
 timeout = "90m"
-command = "bash scripts/run-changed-exit-scripts.sh"
+command = '''bash "${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh"'''
 # On GitHub the selected scripts are split four ways (#880, decision 0836): every runner selects the
 # same scripts and keeps those scripts/run-exit-scripts.sh plans for its shard; each script is also
 # held to MASON_EXIT_SCRIPT_LIMIT_S (900 s), so one hang does not use the whole run.
 shards = 4
-shard_command = "MASON_EXIT_SHARD=$MASON_SHARD/$MASON_SHARDS bash scripts/run-changed-exit-scripts.sh"
+shard_command = '''MASON_EXIT_SHARD=$MASON_SHARD/$MASON_SHARDS bash "${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh"'''
 parser = "regex"
 pass_regex = '^PASS (.+)$'
 fail_regex = '^FAIL (.+)$'
@@ -294,8 +294,8 @@ uses = {}
 [suite.clippy]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
 ci_jobs = ["lint"]
-command = '''bash scripts/clippy-suite.sh --workspace'''
-dev_command = '''bash scripts/clippy-suite.sh {packages}'''
+command = '''bash "${MASON_GATES:-.}/scripts/clippy-suite.sh" --workspace'''
+dev_command = '''bash "${MASON_GATES:-.}/scripts/clippy-suite.sh" {packages}'''
 narrow_packages = true
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
@@ -336,8 +336,7 @@ level = "landing"
 # not read here. The whole set is the nightly `[schedule.full-ci]` run.
 [suite.exit-scripts-landing]
 # A guess (decision 2200): a handful of scripts at up to 900 s each; revisit with `suite_times`.
-timeout = "20m"
-command = "bash scripts/run-changed-exit-scripts.sh"
+command = '''bash "${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh"'''
 parser = "regex"
 pass_regex = '^PASS (.+)$'
 fail_regex = '^FAIL (.+)$'
@@ -346,6 +345,12 @@ level = "landing"
 # Explicit, so a selection that cannot finish stops at a known limit; the runner's `not run` lines
 # then hold the batch instead of being bisected as a red (#2398).
 timeout = "20m"
+
+[testing]
+# Files the suite commands run. They come from a read-only copy of the base commit (MASON_GATES),
+# so a task that edits one is judged by the old one (#2380). scripts/exit/** and scripts/tests/**
+# are the tests under test and stay the worktree's.
+gates = ["scripts/*.sh", "scripts/*.py", "scripts/lib/**"]
 
 [binding.unit]
 when = ["development", "test_step"]

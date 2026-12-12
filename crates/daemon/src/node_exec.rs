@@ -734,10 +734,12 @@ pub fn start(
     if cands.is_empty() {
         return Err(Fail::Environmental("no node is taking work".into()));
     }
-    let sha = crate::remote::snapshot(
+    let sha = crate::remote::snapshot_gated(
         cwd,
         base_ref,
         None,
+        false,
+        &crate::gates::globs_of(&spec.env),
         &crate::remote::run_json(spec),
         &format!("mason run {} ({})", spec.id, spec.suite),
     )

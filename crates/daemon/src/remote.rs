@@ -1023,6 +1023,30 @@ pub fn snapshot_with(
     run_json: &str,
     message: &str,
 ) -> Result<String, String> {
+    snapshot_gated(
+        wt,
+        base_ref,
+        workflow,
+        branch_workflows,
+        &[],
+        run_json,
+        message,
+    )
+}
+
+/// [`snapshot_with`], and with `gates` (globs, `[testing] gates`) the base branch's files that
+/// match them are put under `.mason-gates/` as the base has them, whatever the worktree did to
+/// them: the run's `MASON_GATES` points there, so the suite commands run the base's scripts
+/// (#2380). Anything the worktree has under `.mason-gates/` is dropped.
+pub fn snapshot_gated(
+    wt: &Path,
+    base_ref: &str,
+    workflow: Option<&str>,
+    branch_workflows: bool,
+    gates: &[String],
+    run_json: &str,
+    message: &str,
+) -> Result<String, String> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!(
         "mason-snapshot-{}-{}-{}",
@@ -1118,6 +1142,31 @@ pub fn snapshot_with(
                         "--add",
                         "--cacheinfo",
                         &format!("{mode},{sha},{name}"),
+                    ],
+                    None,
+                )?;
+            }
+        }
+        if !gates.is_empty() {
+            g(
+                &[
+                    "rm",
+                    "-r",
+                    "--cached",
+                    "-q",
+                    "--ignore-unmatch",
+                    "--",
+                    crate::gates::REMOTE_DIR,
+                ],
+                None,
+            )?;
+            for (path, blob, mode) in crate::gates::files_of(wt, base_ref, gates)? {
+                g(
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("{mode},{blob},{}/{path}", crate::gates::REMOTE_DIR),
                     ],
                     None,
                 )?;
@@ -2072,11 +2121,12 @@ pub fn execute(
         Some(s) => (s, true),
         None => {
             let name = ref_name(&spec.project, &tagged_id(&site.owner_tag, &spec.id));
-            let sha = snapshot_with(
+            let sha = snapshot_gated(
                 &site.cwd,
                 &site.base_ref,
                 Some(&site.workflow),
                 site.branch_workflows,
+                &crate::gates::globs_of(&spec.env),
                 &run_json(spec),
                 &format!("mason run {} ({})", spec.id, spec.suite),
             )
@@ -6123,6 +6173,43 @@ mod tests {
             git_ok(&r.wt, &["status", "--porcelain", "--untracked-files=all"])
         );
         assert_eq!(before.2, git_ok(&r.wt, &["diff", "--cached"]));
+    }
+
+    #[test]
+    fn the_snapshot_carries_the_bases_gate_scripts_not_the_branchs() {
+        let r = repo();
+        // The base has a gate script; the branch (the task) rewrites it, and adds one.
+        git_ok(&r.wt, &["checkout", "-q", "main"]);
+        std::fs::create_dir_all(r.wt.join("scripts")).unwrap();
+        std::fs::write(r.wt.join("scripts/x.sh"), "echo base\n").unwrap();
+        git_ok(&r.wt, &["add", "-A"]);
+        git_ok(&r.wt, &["commit", "-qm", "base has x.sh"]);
+        git_ok(&r.wt, &["push", "-q", "origin", "main"]);
+        git_ok(&r.wt, &["fetch", "-q", "origin"]);
+        git_ok(&r.wt, &["checkout", "-q", "task"]);
+        git_ok(&r.wt, &["merge", "-q", "--no-edit", "main"]);
+        std::fs::write(r.wt.join("scripts/x.sh"), "echo weakened\n").unwrap();
+        std::fs::create_dir_all(r.wt.join(".mason-gates/scripts")).unwrap();
+        std::fs::write(r.wt.join(".mason-gates/scripts/y.sh"), "planted\n").unwrap();
+        let sha = snapshot_gated(
+            &r.wt,
+            "origin/main",
+            Some("mason-run.yml"),
+            false,
+            &["scripts/*.sh".to_string()],
+            "{}",
+            "m",
+        )
+        .unwrap();
+        let show = |p: &str| git_ok(&r.wt, &["show", &format!("{sha}:{p}")]);
+        assert_eq!(show(".mason-gates/scripts/x.sh"), "echo base");
+        // The worktree's own copy is as it is, and a planted file under the directory is gone.
+        assert_eq!(show("scripts/x.sh"), "echo weakened");
+        let listed = git_ok(
+            &r.wt,
+            &["ls-tree", "-r", "--name-only", &sha, ".mason-gates"],
+        );
+        assert_eq!(listed, ".mason-gates/scripts/x.sh");
     }
 
     #[test]

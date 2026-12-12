@@ -96,6 +96,7 @@ mod flaky_probation;
 mod follow_up_filing;
 mod foreign_instructions;
 mod gates;
+mod gates_from_base;
 mod gha_hop;
 mod ghost_batch;
 mod git_hygiene;
