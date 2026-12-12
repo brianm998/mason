@@ -749,7 +749,10 @@ fn a_base_that_was_red_before_the_batch_leaves_it_alone() {
 fn a_change_the_owner_was_asked_about_is_not_reverted() {
     let b = broken(|_| {});
     let t = b.tasks[1].0;
-    b.w.d.store.put_hold(t, "hash", "a trust file", 1).unwrap();
+    b.w.d
+        .store
+        .put_hold(t, "h1", "hash", "a trust file", 1)
+        .unwrap();
     b.w.d.store.approve_hold(t, "owner", 2).unwrap();
     let before = tip(&b.w);
     b.red(&reverting(false));

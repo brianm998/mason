@@ -1391,6 +1391,9 @@ const STEPS: &[&str] = &[
      ALTER TABLE quarantine ADD COLUMN project TEXT NOT NULL DEFAULT '';
      UPDATE quarantine SET expires_at = CAST(strftime('%s','now') AS INTEGER) * 1000 + 1209600000
          WHERE source = 'base' AND expires_at = 9223372036854775807;",
+    // A self-change hold names the commit it was judged at (#2381): an approval is for one head
+    // and one diff. Rows from before are empty and match no head. Additive.
+    "ALTER TABLE self_holds ADD COLUMN head TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

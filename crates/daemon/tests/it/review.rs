@@ -19,7 +19,7 @@ use support::*;
 
 const LANDING: &str = "mode = \"direct\"\nwindow = \"0s\"\n";
 /// `scratch` is MASON's own; its table would queue a low, small finding.
-const OWN: &str = "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n\
+const OWN: &str = "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n\
                    [proposals.introspection]\nlow_small = \"queued\"\n";
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;

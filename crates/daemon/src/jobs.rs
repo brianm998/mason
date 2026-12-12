@@ -950,7 +950,8 @@ fn execute(c: &Ctx, step: State) {
     // owner, holding nothing while it waits, and the tests then run the workflows the branch
     // changed (decision 2019).
     if c.step.kind == StepType::Test && crate::submit::is_submitted(&c.d, c.task.0) {
-        match crate::selfguard::gate_submitted(c) {
+        let head = mason_landing::git::rev_parse(&c.project.path, &c.branch).unwrap_or_default();
+        match crate::selfguard::gate_submitted(c, &head) {
             crate::selfguard::Gate::Gone => return,
             crate::selfguard::Gate::SentBack { reason, feedback } => {
                 return c.conclude(Outcome::Red, reason, Some(feedback))
@@ -9582,7 +9583,12 @@ fn land_job(c: &Ctx) {
     // MASON's own repository: a change that weakens a check goes back to development, and
     // one that touches its gates is recorded (`[self] holds = "owner"` makes either wait for
     // the owner), by the running version's rules, before it may join the queue.
-    match crate::selfguard::gate(c) {
+    // One commit from the gate to the pin: the branch is resolved once, here (#2381).
+    let head = match mason_landing::git::rev_parse(&c.project.path, &c.branch) {
+        Ok(h) => h,
+        Err(e) => return c.fail(format!("cannot resolve branch {}: {e}", c.branch)),
+    };
+    match crate::selfguard::gate(c, &head) {
         crate::selfguard::Gate::Gone => return,
         crate::selfguard::Gate::SentBack { reason, feedback } => {
             return c.conclude(Outcome::Red, reason, Some(feedback))
@@ -9598,7 +9604,7 @@ fn land_job(c: &Ctx) {
     }
     // Landing is batched per project: join the queue and wait for the verdict.
     let verdict = loop {
-        let Some(v) = crate::landing::submit_and_wait(c) else {
+        let Some(v) = crate::landing::submit_and_wait(c, &head) else {
             return; // approved, rejected, cancelled or retried while waiting
         };
         if matches!(v, crate::landing::Verdict::Held) {

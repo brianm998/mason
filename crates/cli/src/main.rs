@@ -3546,13 +3546,19 @@ fn main() {
                 );
             }
             for h in r["holds"].as_array().into_iter().flatten() {
+                let head = h["head"].as_str().unwrap_or("");
                 println!(
-                    "task #{:<4} {}: {}",
+                    "task #{:<4} {}{}: {}",
                     h["task"],
                     if h["approved_by"].is_null() {
                         "WAITING FOR YOU"
                     } else {
                         "approved"
+                    },
+                    if head.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" at {}", head.get(..10).unwrap_or(head))
                     },
                     h["reasons"].as_str().unwrap_or("")
                 );

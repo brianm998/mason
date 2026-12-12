@@ -619,9 +619,9 @@ The monitor has an "Improve the pipeline" box and the CLI has a matching command
 
 ### Protection against weakening its own gates
 
-Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose.
+Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose (unless the project sets `holds = "review"`).
 
-The `[self]` list names more than the rule files (task 2373): the gate scripts the suites run from the worktree, the release and signing scripts and local actions, the store migrations and their lock, the build inputs (`Cargo.toml`, `build.rs`, `.cargo/**`, the toolchain) and the agent settings (`.claude/**`, `CLAUDE.md`). Under `holds = "review"` the list records and does not stop; under `holds = "owner"` it stops. `append_only` in `landing.toml` keeps the migration lock growing only, against the base.
+The `[self]` list names more than the rule files (task 2373): the gate scripts the suites run from the worktree, the release and signing scripts and local actions, the store migrations and their lock, the build inputs (`Cargo.toml`, `build.rs`, `.cargo/**`, the toolchain) and the agent settings (`.claude/**`, `CLAUDE.md`). Under an explicit `holds = "review"` the list records and does not stop; by default (`holds = "owner"`) it stops. `append_only` in `landing.toml` keeps the migration lock growing only, against the base.
 
 - The running version's copy of the rule set does this check, so a change can't switch off the check on itself.
 - A scan also flags semantic weakening in the diff, such as removed assertions, raised limits or a broadened skip, even outside the protected files.

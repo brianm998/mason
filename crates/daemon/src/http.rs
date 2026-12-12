@@ -3663,7 +3663,7 @@ async fn self_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .holds()
                 .unwrap_or_default()
                 .iter()
-                .map(|h| json!({"task": h.task, "reasons": h.reasons, "since": h.at, "approved_by": h.approved_by}))
+                .map(|h| json!({"task": h.task, "head": h.head, "reasons": h.reasons, "since": h.at, "approved_by": h.approved_by}))
                 .collect();
             json!({"projects": projects, "holds": holds})
         })

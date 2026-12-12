@@ -266,6 +266,7 @@ mod schema_rollback;
 mod script_release;
 mod second_stage;
 mod selfguard;
+mod selfguard_sha;
 mod serving;
 mod settings;
 mod single;

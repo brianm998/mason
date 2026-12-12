@@ -17,7 +17,7 @@ fn world_in(mode: &str) -> W {
     let extra = if mode == "owner" {
         "[self]\nholds = \"owner\"\n"
     } else {
-        "[self]\n"
+        "[self]\nholds = \"review\"\n"
     };
     world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
