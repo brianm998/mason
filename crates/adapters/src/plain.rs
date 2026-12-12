@@ -65,7 +65,7 @@ impl GitHostAdapter for PlainGit {
         ))
     }
 
-    fn merge_pr(&self, _: u64) -> Result<(), ApiError> {
+    fn merge_pr(&self, _: u64, _: &str) -> Result<(), ApiError> {
         Err(none("pull requests to merge"))
     }
 

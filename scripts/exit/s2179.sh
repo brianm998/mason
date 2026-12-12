@@ -58,7 +58,7 @@ until mn node status >/dev/null 2>&1; do kill -0 "$node" || fail "the node exite
 until [ -s "$root/d/daemon.json" ]; do sleep 0.1; done
 port=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['port'])" "$root/d/daemon.json")
 api() {  # WHO METHOD PATH [BODY]: prints the status code, body in $root/out
-  curl -s -o "$root/out" -w '%{http_code}' -X "$2" -H "x-mason-as: $1" -H 'content-type: application/json' \
+  curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s -o "$root/out" -w '%{http_code}' -X "$2" -H "x-mason-as: $1" -H 'content-type: application/json' \
     ${4:+--data "$4"} "http://127.0.0.1:$port$3"
 }
 

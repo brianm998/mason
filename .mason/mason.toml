@@ -227,9 +227,10 @@ ci_jobs = ["exit-scripts (ubuntu-latest, *)"]
 # Which scripts run: in a task's test step and in its agent's check, the scripts the task adds or
 # edits and those that were red for it (decisions 1709 and 1762), and no others: the coverage
 # selection took 790 of 954 scripts in 14 of 14 overnight runs, which ran out of time at 88 min.
-# The landing `exit-scripts-landing` tier below and base runs still use the selection the daemon
-# makes from its measured coverage map (decisions 1657 and 1658): the scripts the map says execute or
-# open what the change touched, plus every script not in the map; every script when there is no map.
+# Base runs still use the selection the daemon makes from its measured coverage map (decisions 1657
+# and 1658): the scripts the map says execute or open what the change touched, plus every script not
+# in the map; every script when there is no map. The landing `exit-scripts-landing` tier below
+# runs only the batch's own scripts (decision 2200).
 # The nightly full run of every script is the `[schedule.full-ci]` run of ci.yml in the project
 # registration.
 timeout = "90m"
@@ -316,9 +317,13 @@ min_tests = 1
 # names this level, so only the landing tier runs it.
 level = "landing"
 
-# The same selection over the merged tree, once per batch (the `exit` tier of .mason/landing.toml, s669).
-# MASON_BASE is unset there, so the daemon compares with origin/develop.
+# The exit scripts the batch's members add or edit, plus those red for a member in its last round,
+# run once over the merged tree (the `exit` tier of .mason/landing.toml, s669; decision 2200). The
+# daemon gives the list as MASON_EXIT_ONLY and runs nothing when it is empty; the coverage map is
+# not read here. The whole set is the nightly `[schedule.full-ci]` run.
 [suite.exit-scripts-landing]
+# A guess (decision 2200): a handful of scripts at up to 900 s each; revisit with `suite_times`.
+timeout = "20m"
 command = "bash scripts/run-changed-exit-scripts.sh"
 parser = "regex"
 pass_regex = '^PASS (.+)$'

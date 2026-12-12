@@ -315,9 +315,18 @@ pub fn refusal_key<'a>(suite_name: &'a str, command: &'a str) -> &'a str {
     }
 }
 
+impl Inner {
+    /// The record for this node at the fingerprint it was paired with.
+    fn seen(&self, nid: &str, fp: &str) -> Option<&Discovered> {
+        self.discovered.get(&(nid.to_string(), fp.to_string()))
+    }
+}
+
 #[derive(Default)]
 struct Inner {
-    discovered: BTreeMap<String, Discovered>,
+    /// By `(nid, fingerprint)`: a later record that claims a known id with another certificate
+    /// sits beside the real one and never replaces it (task 2377).
+    discovered: BTreeMap<(String, String), Discovered>,
     views: BTreeMap<String, View>,
     identity: Option<(Vec<u8>, Vec<u8>)>,
     /// The paired nodes as of the last poll (or add or remove), so a placement decision reads no
@@ -424,7 +433,9 @@ impl Nodes {
     }
 
     pub fn see(&self, n: Discovered) {
-        self.lock().discovered.insert(n.nid.clone(), n);
+        self.lock()
+            .discovered
+            .insert((n.nid.clone(), n.fingerprint.clone()), n);
     }
 
     pub fn forget_instance(&self, fullname: &str) {
@@ -466,7 +477,7 @@ impl Nodes {
                 {
                     return None;
                 }
-                let (host, port) = endpoint(r, g.discovered.get(&r.nid));
+                let (host, port) = endpoint(r, g.seen(&r.nid, &r.fingerprint));
                 Some((r.clone(), host, port, s))
             })
             .collect();
@@ -491,7 +502,7 @@ impl Nodes {
         let (row, host, port, arch) = {
             let g = self.lock();
             let row = g.paired.iter().find(|r| r.nid == nid)?.clone();
-            let (host, port) = endpoint(&row, g.discovered.get(nid));
+            let (host, port) = endpoint(&row, g.seen(&row.nid, &row.fingerprint));
             let arch = g
                 .views
                 .get(nid)
@@ -634,7 +645,7 @@ async fn poll_one(
     needs: &[String],
 ) -> View {
     let before = d.nodes.view(&row.nid).unwrap_or_default();
-    let seen = d.nodes.lock().discovered.get(&row.nid).cloned();
+    let seen = d.nodes.lock().seen(&row.nid, &row.fingerprint).cloned();
     let (host, port) = endpoint(row, seen.as_ref());
     let mut v = View {
         polled_ms: now_ms(),
@@ -718,7 +729,7 @@ async fn poll_one(
 /// it was paired). This is the existing node address; the model server's port goes with it.
 pub fn node_host(d: &Daemon, name: &str) -> Option<String> {
     let row = paired(d).into_iter().find(|r| r.name == name)?;
-    let seen = d.nodes.lock().discovered.get(&row.nid).cloned();
+    let seen = d.nodes.lock().seen(&row.nid, &row.fingerprint).cloned();
     Some(endpoint(&row, seen.as_ref()).0)
 }
 
@@ -1648,6 +1659,64 @@ fn own_team() -> Option<String> {
     .clone()
 }
 
+/// A pairing answer that is not a success, as the error to return.
+fn pair_status(r: &crate::node_client::Response) -> (axum::http::StatusCode, axum::Json<Value>) {
+    fail(
+        if matches!(r.status, 400 | 409 | 410 | 429) {
+            r.status
+        } else {
+            502
+        },
+        r.error_text(),
+    )
+}
+
+/// The advice when a record disagrees with a paired node's certificate.
+fn spoof_advice(name: &str) -> String {
+    format!(
+        "a machine on the network claims to be {name} with another certificate; if the node's certificate really changed, pair with `--host H:PORT --fp <fingerprint from mason node pair-code>`"
+    )
+}
+
+/// The discovered record `target` (a host name or node id) names, or why none may be used. A
+/// record is refused when it names a paired node with another certificate than the one stored,
+/// and when records for the same name or id carry different certificates: either way something
+/// else on the network is claiming the node, and the owner decides with `--host/--fp`.
+pub fn pick_target(
+    t: &str,
+    found: &[Discovered],
+    paired: &[mason_store::NodeRow],
+) -> Result<Discovered, (u16, String)> {
+    let hits: Vec<&Discovered> = found.iter().filter(|n| n.name == t || n.nid == t).collect();
+    for n in &hits {
+        if paired
+            .iter()
+            .any(|r| r.nid == n.nid && r.fingerprint != n.fingerprint)
+        {
+            return Err((409, spoof_advice(&n.name)));
+        }
+    }
+    let mut fps: Vec<&str> = hits.iter().map(|n| n.fingerprint.as_str()).collect();
+    fps.sort_unstable();
+    fps.dedup();
+    if fps.len() > 1 {
+        return Err((409, spoof_advice(t)));
+    }
+    match hits.as_slice() {
+        [n] => Ok((*n).clone()),
+        [] => Err((
+            404,
+            format!(
+                "no node called {t:?} was found over mDNS; use `--host H:PORT --fp FINGERPRINT`"
+            ),
+        )),
+        _ => Err((
+            409,
+            format!("more than one node is called {t:?}; use its id"),
+        )),
+    }
+}
+
 /// `POST /nodes/add {target?, host?, port?, fp?, code, name?}`: pair with a node. `target` names
 /// a node mDNS has found (its host name or id); `host` and `fp` name one that is not found.
 pub async fn add(
@@ -1661,25 +1730,22 @@ pub async fn add(
             "the pairing code is needed (`mason node pair-code` on the node)",
         ));
     }
-    let (host, port, fp) = if let Some(t) = b["target"].as_str() {
-        let found: Vec<Discovered> = d
-            .nodes
-            .discovered()
-            .into_iter()
-            .filter(|n| n.name == t || n.nid == t)
-            .collect();
-        match found.as_slice() {
-            [n] => match n.addrs.first() {
-                Some(a) => (a.clone(), n.port, n.fingerprint.clone()),
-                None => return Err(fail(409, format!("mDNS found {t} but gave no address for it"))),
-            },
-            [] => {
+    let explicit = b["target"].as_str().is_none();
+    let (host, port, fp, want_nid) = if let Some(t) = b["target"].as_str() {
+        let n = pick_target(t, &d.nodes.discovered(), &paired(&d)).map_err(|(c, m)| fail(c, m))?;
+        match n.addrs.first() {
+            Some(a) => (
+                a.clone(),
+                n.port,
+                n.fingerprint.clone(),
+                Some(n.nid.clone()),
+            ),
+            None => {
                 return Err(fail(
-                    404,
-                    format!("no node called {t:?} was found over mDNS; use `--host H:PORT --fp FINGERPRINT`"),
+                    409,
+                    format!("mDNS found {t} but gave no address for it"),
                 ))
             }
-            _ => return Err(fail(409, format!("more than one node is called {t:?}; use its id"))),
         }
     } else {
         let h = b["host"].as_str().unwrap_or_default();
@@ -1695,37 +1761,80 @@ pub async fn add(
                 "`fp` must be the node's fingerprint (64 hex digits, printed by `mason node pair-code`)",
             ));
         }
-        (host, port, fp)
+        (host, port, fp, None)
     };
     let identity = d
         .nodes
         .identity(&d)
         .map_err(|e| fail(500, format!("no certificate: {e}")))?;
+    // Both certificates are the identities of the key exchange: ours, and the node's as the
+    // TLS connection verifies it (the pinned fingerprint).
+    let my_fp = crate::lan::sha256_hex(&identity.0);
     let client =
         NodeClient::new(identity, &host, port, &fp).map_err(|e| fail(500, e.to_string()))?;
     let me = crate::lan::hostname();
+    let (exchange, msg) = crate::node_pake::start_a(&code, &my_fp, &fp);
     let r = client
         .request(
             "POST",
-            "/node-pair",
-            Some(&json!({"code": code, "name": me, "team_id": own_team()})),
+            "/node-pair/start",
+            Some(&json!({
+                "name": me, "team_id": own_team(), "msg": crate::node_pake::to_hex(&msg),
+            })),
+        )
+        .await
+        .map_err(|e| fail(502, e.to_string()))?;
+    if r.status == 404 || r.status == 405 {
+        return Err(fail(
+            409,
+            "that node is too old to pair (it has no `/node-pair/start`); update the node first",
+        ));
+    }
+    if r.status != 200 {
+        return Err(pair_status(&r));
+    }
+    let started = r.json();
+    let session = started["session"].as_str().unwrap_or_default().to_string();
+    let their = started["msg"]
+        .as_str()
+        .and_then(crate::node_pake::from_hex)
+        .filter(|_| !session.is_empty())
+        .ok_or_else(|| fail(502, "the node's pairing answer is malformed"))?;
+    let keyed = exchange.finish(&their).map_err(|e| fail(502, e))?;
+    let r = client
+        .request(
+            "POST",
+            "/node-pair/finish",
+            Some(&json!({
+                "session": session, "confirm": crate::node_pake::to_hex(&keyed.confirm_a()),
+            })),
         )
         .await
         .map_err(|e| fail(502, e.to_string()))?;
     if r.status != 200 {
-        return Err(fail(
-            if r.status == 400 || r.status == 410 || r.status == 429 || r.status == 409 {
-                r.status
-            } else {
-                502
-            },
-            r.error_text(),
-        ));
+        return Err(pair_status(&r));
     }
     let reply = r.json();
+    // The node must prove the key too, before anything is recorded.
+    let proved = reply["confirm"]
+        .as_str()
+        .and_then(crate::node_pake::from_hex)
+        .is_some_and(|c| keyed.check_b(&c));
+    if !proved {
+        return Err(fail(
+            502,
+            "the node did not prove it holds the pairing code; nothing was recorded",
+        ));
+    }
     let nid = reply["nid"].as_str().unwrap_or_default().to_string();
     if nid.is_empty() {
         return Err(fail(502, "the node did not say who it is"));
+    }
+    if want_nid.as_ref().is_some_and(|w| *w != nid) {
+        return Err(fail(
+            409,
+            "the node that answered is not the one mDNS announced; nothing was recorded",
+        ));
     }
     let name = b["name"]
         .as_str()
@@ -1742,7 +1851,7 @@ pub async fn add(
         paired_at: now_ms(),
     };
     d.store
-        .put_node(&row)
+        .put_node(&row, explicit)
         .map_err(|e| fail(500, e.to_string()))?;
     d.nodes.forget_view(&nid);
     d.nodes.set_paired(paired(&d));
@@ -1969,6 +2078,76 @@ pub async fn settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rec(nid: &str, name: &str, fp: &str) -> Discovered {
+        Discovered {
+            nid: nid.into(),
+            name: name.into(),
+            addrs: vec!["10.0.0.2".into()],
+            port: 7000,
+            fingerprint: fp.into(),
+            node_proto: NODE_PROTO,
+            version: String::new(),
+            arch: String::new(),
+            fullname: format!("{fp}.{name}"),
+        }
+    }
+
+    fn row_of(nid: &str, name: &str, fp: &str) -> mason_store::NodeRow {
+        mason_store::NodeRow {
+            nid: nid.into(),
+            name: name.into(),
+            host: "h".into(),
+            port: 1,
+            fingerprint: fp.into(),
+            paired_at: 1,
+        }
+    }
+
+    #[test]
+    fn a_later_record_for_a_known_id_sits_beside_the_first_and_replaces_nothing() {
+        let n = Nodes::default();
+        n.see(rec("n1", "studio", "aa"));
+        n.see(rec("n1", "studio", "bb"));
+        assert_eq!(n.discovered().len(), 2);
+        // The same record again is the same record.
+        n.see(rec("n1", "studio", "aa"));
+        assert_eq!(n.discovered().len(), 2);
+    }
+
+    #[test]
+    fn two_records_for_one_name_or_id_with_different_certificates_are_refused() {
+        let found = [rec("n1", "studio", "aa"), rec("n1", "studio", "bb")];
+        for t in ["studio", "n1"] {
+            let e = pick_target(t, &found, &[]).unwrap_err();
+            assert_eq!(e.0, 409);
+            assert!(e.1.contains("another certificate"), "{}", e.1);
+            assert!(e.1.contains("--host H:PORT --fp"), "{}", e.1);
+        }
+        // Another id under the same name with another certificate is just as ambiguous.
+        let found = [rec("n1", "studio", "aa"), rec("n2", "studio", "bb")];
+        assert!(pick_target("studio", &found, &[]).is_err());
+    }
+
+    #[test]
+    fn a_record_that_disagrees_with_a_paired_node_is_refused() {
+        let paired = [row_of("n1", "studio", "aa")];
+        let e = pick_target("n1", &[rec("n1", "studio", "bb")], &paired).unwrap_err();
+        assert_eq!(e.0, 409);
+        assert!(e.1.contains("claims to be studio"), "{}", e.1);
+        // Even with the real record beside it.
+        let both = [rec("n1", "studio", "aa"), rec("n1", "studio", "bb")];
+        assert!(pick_target("studio", &both, &paired).is_err());
+        // The real one alone is fine, as is an unknown node.
+        assert_eq!(
+            pick_target("studio", &[rec("n1", "studio", "aa")], &paired)
+                .unwrap()
+                .fingerprint,
+            "aa"
+        );
+        assert!(pick_target("mini", &[rec("n2", "mini", "cc")], &paired).is_ok());
+        assert_eq!(pick_target("none", &[], &paired).unwrap_err().0, 404);
+    }
 
     fn txt(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs

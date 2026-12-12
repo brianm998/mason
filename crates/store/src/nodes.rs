@@ -31,11 +31,25 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRow> {
 const COLS: &str = "nid, name, host, port, fingerprint, paired_at";
 
 impl Store {
-    /// Record a paired node. The same `nid` again replaces its row (a node that moved or whose
-    /// certificate was replaced and was paired anew); another node holding the name loses it.
-    pub fn put_node(&self, n: &NodeRow) -> Result<(), StoreError> {
+    /// Record a paired node. The same `nid` again replaces its row (a node that moved and was
+    /// paired anew); another node holding the name loses it. A stored fingerprint is changed
+    /// only when `replace_fingerprint` is set, which only an explicit `--host/--fp` pairing does
+    /// (task 2377): otherwise a different one is refused and nothing is written.
+    pub fn put_node(&self, n: &NodeRow, replace_fingerprint: bool) -> Result<(), StoreError> {
         let n = n.clone();
-        self.write(move |c| {
+        let refused = self.write(move |c| {
+            if !replace_fingerprint {
+                let old: Option<String> = c
+                    .query_row(
+                        "SELECT fingerprint FROM nodes WHERE nid = ?1",
+                        params![n.nid],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if old.is_some_and(|o| o != n.fingerprint) {
+                    return Ok(true);
+                }
+            }
             c.execute(
                 "DELETE FROM nodes WHERE name = ?2 AND nid <> ?1",
                 params![n.nid, n.name],
@@ -52,8 +66,14 @@ impl Store {
                     n.paired_at as i64
                 ],
             )?;
-            Ok(())
-        })
+            Ok(false)
+        })?;
+        if refused {
+            return Err(StoreError::Inconsistent(
+                "a paired node keeps its certificate fingerprint; pair again with an explicit host and fingerprint to change it".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Every paired node, by name.

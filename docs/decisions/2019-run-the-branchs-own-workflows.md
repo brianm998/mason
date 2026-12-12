@@ -7,3 +7,5 @@ Decision: for a task made by `mason task submit`, once the owner has approved it
 Why: the owner approving a `.github/workflows/**` diff is the same trust as approving any gate change; running it only after that approval, and only for the files it changed, keeps secrets away from unreviewed workflow code, while a workflow fix can be proven by its own run.
 
 Consequence: CI proves a workflow change by that change for approved submitted tasks only; every other task still runs the base's workflows. Landing is unchanged.
+
+Amended 2026-12-11 (owner): the submit gate follows the project's `[self] holds` (a project without `[self]` judges as `holds = "review"`), so a submitted branch that touches a protected path waits for the owner only under `holds = "owner"`. A hold that `review` let through is approved by `review`, not by a person, and does not keep the branch's workflows: such a branch's checks run the base's workflows. Only a person's approval (`mason task approve`, or `approve-protected` in advance) lets the branch's own workflows run.

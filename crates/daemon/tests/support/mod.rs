@@ -1471,3 +1471,53 @@ mod crash_sample_tests {
         }
     }
 }
+
+/// The owner secrets of the daemons a test served in-process, by loopback port (#2371).
+static SECRETS: std::sync::Mutex<Vec<(u16, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Note the secret of the daemon just served on `port`, for [`connect`] and [`http_get`].
+pub fn remember_secret(port: u16, d: &Daemon) {
+    let s = std::fs::read_to_string(mason_daemon::loopback::secret_path(&d.cfg.data_dir))
+        .unwrap_or_default();
+    SECRETS.lock().unwrap().push((port, s.trim().to_string()));
+}
+
+fn secret_of(port: u16) -> String {
+    let all = SECRETS.lock().unwrap();
+    all.iter()
+        .rev()
+        .find(|(p, _)| *p == port)
+        .map(|(_, s)| s.clone())
+        .unwrap_or_default()
+}
+
+/// `Client::connect` with the secret of the daemon served on `port`.
+pub fn connect(
+    port: u16,
+    enc: mason_protocol::Encoding,
+) -> Result<mason_protocol::client::Client, String> {
+    mason_protocol::client::Client::connect_with(port, enc, &secret_of(port))
+}
+
+/// A plain `GET` of the loopback API, with the secret: the response body.
+pub fn http_get(port: u16, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nx-mason-secret: {}\r\n\r\n",
+        secret_of(port)
+    )
+    .unwrap();
+    let mut body = String::new();
+    s.read_to_string(&mut body).unwrap();
+    body.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+}
+
+/// The owner secret of a daemon (or `masond`) that has served on `data_dir`.
+pub fn owner_secret_in(data_dir: &Path) -> String {
+    std::fs::read_to_string(mason_daemon::loopback::secret_path(data_dir))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}

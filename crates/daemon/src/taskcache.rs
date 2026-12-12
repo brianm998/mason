@@ -637,7 +637,7 @@ pub fn cargo_config_text(dir: &str) -> String {
 }
 
 fn git_out(wt: &Path, args: &[&str]) -> Result<(bool, String), String> {
-    let o = mason_landing::git::command()
+    let o = mason_landing::git::command_in(wt)
         .args(args)
         .current_dir(wt)
         .output()
