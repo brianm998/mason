@@ -450,9 +450,8 @@ pub fn swap_over_limit(r: &Readings, s: &NodeSettings) -> Option<u64> {
 pub fn swap_stale(r: &Readings, s: &NodeSettings) -> bool {
     swap_over_limit(r, s).is_some()
         && r.jobs_running == 0
-        && !r
-            .mem_pressure
-            .is_some_and(|l| l > crate::node_mem::NORMAL_PRESSURE)
+        && r.mem_pressure
+            .is_none_or(|l| l <= crate::node_mem::NORMAL_PRESSURE)
 }
 
 pub fn why_not(r: &Readings, s: &NodeSettings) -> Option<String> {
