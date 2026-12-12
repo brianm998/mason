@@ -343,6 +343,9 @@ pass_regex = '^PASS (.+)$'
 fail_regex = '^FAIL (.+)$'
 min_tests = 1
 level = "landing"
+# Explicit, so a selection that cannot finish stops at a known limit; the runner's `not run` lines
+# then hold the batch instead of being bisected as a red (#2398).
+timeout = "20m"
 
 [binding.unit]
 when = ["development", "test_step"]

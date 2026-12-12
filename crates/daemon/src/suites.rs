@@ -2306,6 +2306,12 @@ pub(crate) fn runs_changed_exit_scripts(suite: &Suite) -> bool {
     suite.level != "landing" && suite.command.contains("run-changed-exit-scripts")
 }
 
+/// Is `suite`'s command the exit-script runner, at any level? A rerun by script id works for it
+/// at the landing level too (#2398).
+pub(crate) fn is_exit_runner(suite: &Suite) -> bool {
+    suite.command.contains("run-changed-exit-scripts")
+}
+
 /// Did the cargo suite run, among the suites of a test step that came before this one? A green
 /// reused from the same tree or inputs counts; a skipped or unselected suite does not.
 fn cargo_suite_ran(outcomes: &[(String, SuiteOutcome)]) -> bool {
@@ -4511,7 +4517,7 @@ fn rerun_failing(
     };
     note_attempt(who, "r", &suite.name, &id, &key);
     let still = run_tests_alone(who, suite, cwd, failures, &id, false, dev)?;
-    if runs_changed_exit_scripts(suite) && exit_rerun_command(suite, failures).is_some() {
+    if is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some() {
         // The rerun's lines may be worded differently (`over 900 s` against `over 412 s`): a
         // script is still red when its id is.
         let still_ids: Vec<&str> = still.iter().map(|t| exit_id(t)).collect();
@@ -4531,7 +4537,7 @@ fn rerun_failing(
 fn rerun_command(suite: &Suite, tests: &[String], serial: bool) -> String {
     let Some(t) = &suite.rerun else {
         // The exit scripts rerun the named scripts, not the whole selection (#1962).
-        if runs_changed_exit_scripts(suite) {
+        if is_exit_runner(suite) {
             if let Some(c) = exit_rerun_command(suite, tests) {
                 return c;
             }
@@ -4606,7 +4612,10 @@ pub fn can_run_alone(
     !failed.is_empty()
         && failed.iter().all(|n| {
             failing.get(n).is_some_and(|t| !t.is_empty())
-                && def.testing.suite(n).is_some_and(|s| s.rerun.is_some())
+                && def
+                    .testing
+                    .suite(n)
+                    .is_some_and(|s| s.rerun.is_some() || is_exit_runner(s))
         })
 }
 
@@ -11146,6 +11155,23 @@ mod reuse_tests {
             // Not a script id: the whole command, as before.
             let c = rerun_command(&s, &strs(&["select-exit-scripts"]), false);
             assert_eq!(c, s.command);
+        }
+
+        #[test]
+        fn rerun_command_for_landing_exit_suite_runs_named_ids() {
+            let mut s = Suite::new(
+                "exit-scripts-landing",
+                "bash scripts/run-changed-exit-scripts.sh",
+                mason_testing::ParserKind::Regex,
+            );
+            s.level = "landing".into();
+            let c = rerun_command(&s, &strs(&["s2 (not run: out of time; again)"]), false);
+            assert_eq!(
+                c,
+                "MASON_EXIT_ONLY='scripts/exit/s2.sh' bash scripts/run-changed-exit-scripts.sh"
+            );
+            assert!(is_exit_runner(&s));
+            assert!(!runs_changed_exit_scripts(&s));
         }
     }
 
