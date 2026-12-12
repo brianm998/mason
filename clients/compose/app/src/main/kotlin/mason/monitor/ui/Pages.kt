@@ -209,7 +209,7 @@ fun HomePage(model: MonitorModel) {
             }
         }
         if (adding) AddTaskDialog(model) { adding = false }
-        Section("Task graph", open = { model.go(Page.Graph) }) { TaskGraphStripView(model) }
+        Section("Task graph", open = { model.go(Page.Graph) }) { MiniTaskGraph(model) }
         h?.queue_hold?.let { QueueHoldBanner(model, it) }
         val attention = h?.attention.orEmpty()
         if (attention.isNotEmpty()) {
