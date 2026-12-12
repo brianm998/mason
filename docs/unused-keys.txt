@@ -43,3 +43,5 @@ full_test_max_age: obsolete and ignored, still accepted so old files parse
 verify: the default ("before") is kept
 # TEMPORARY, as above.
 json_union: PENDING star's .mason/landing.toml line for its localisation catalogues (#1550)
+request_full_test: obsolete and ignored since 9a8728e29, still parsed so old project files load; MASON no longer sets it (#2388)
+narrow_past_red: obsolete and ignored since 9a8728e29, still parsed so old project files load; MASON no longer sets it (#2388)
