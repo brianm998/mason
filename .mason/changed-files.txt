@@ -1,0 +1,11 @@
+.mason/run.json
+crates/daemon/src/daemon.rs
+crates/daemon/src/http.rs
+crates/daemon/src/main.rs
+crates/daemon/src/update.rs
+crates/daemon/tests/it/main.rs
+crates/daemon/tests/it/rollback_health.rs
+crates/daemon/tests/it/update.rs
+docs/decisions/2281-healthy-after-serving.md
+docs/stages/s2506.md
+scripts/exit/s2506.sh
