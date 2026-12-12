@@ -10025,7 +10025,7 @@ const MAX_CONTINUE_PASSES: usize = 6;
 
 /// Split a red suite's failing names into those that ran and those that never started
 /// (`s12 (not run: out of time; ...)`), by the one parser ([`crate::exhausted::ran`]).
-fn split_not_run(failing: &[String]) -> (Vec<String>, Vec<String>) {
+fn split_unrun_names(failing: &[String]) -> (Vec<String>, Vec<String>) {
     failing
         .iter()
         .cloned()
@@ -10300,7 +10300,7 @@ pub fn run_over(
         let mut left_to_continue: Option<usize> = None;
         let mut passes = 0;
         while let SuiteRun::Product { failing, .. } = &res {
-            let (_, not_run) = split_not_run(failing);
+            let (_, not_run) = split_unrun_names(failing);
             if not_run.is_empty() || not_run.len() != failing.len() {
                 break;
             }
@@ -10375,7 +10375,7 @@ pub fn run_over(
                     out.timed_out.insert(name.clone());
                 }
                 // Scripts that never started are no failure: red only for those that ran.
-                let (ran, not_run) = split_not_run(&failing);
+                let (ran, not_run) = split_unrun_names(&failing);
                 if ran.is_empty() {
                     if !not_run.is_empty() {
                         out.notes.push(format!(
@@ -12415,7 +12415,7 @@ mod narrow_map_tests {
 
 #[cfg(test)]
 mod not_run_tests {
-    use super::split_not_run;
+    use super::split_unrun_names;
 
     #[test]
     fn not_run_scripts_are_not_flakes() {
@@ -12566,7 +12566,7 @@ mod debt_settle_rules {
 
 #[cfg(test)]
 mod not_run_split_tests {
-    use super::split_not_run;
+    use super::split_unrun_names;
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
@@ -12574,7 +12574,7 @@ mod not_run_split_tests {
 
     #[test]
     fn only_not_run_lines_are_unfinished() {
-        let (ran, not_run) = split_not_run(&v(&[
+        let (ran, not_run) = split_unrun_names(&v(&[
             "s5 (not run: out of time; run the check again to continue)",
             "s6 (not run: out of time; run the check again to continue)",
         ]));
@@ -12584,7 +12584,7 @@ mod not_run_split_tests {
 
     #[test]
     fn a_real_failure_stays_red_alone() {
-        let (ran, not_run) = split_not_run(&v(&[
+        let (ran, not_run) = split_unrun_names(&v(&[
             "s02",
             "s5 (not run: out of time; run the check again to continue)",
         ]));
