@@ -30,6 +30,98 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: scripts the daemon runs when changes land",
     ),
     ("scripts/run-exit-scripts.sh", "gates: the exit-test runner"),
+    (
+        "scripts/build-suite.sh",
+        "gates: the build suite's command, run from the task's own worktree",
+    ),
+    (
+        "scripts/clippy-suite.sh",
+        "gates: the lint suite's command, run from the task's own worktree",
+    ),
+    (
+        "scripts/run-changed-exit-scripts.sh",
+        "gates: the exit-scripts suite's command",
+    ),
+    (
+        "scripts/select-exit-scripts.sh",
+        "gates: which exit scripts a change runs",
+    ),
+    (
+        "scripts/cargo-only.sh",
+        "gates: what the daemon and the exit-scripts suite run to tell a cargo-only change",
+    ),
+    (
+        "scripts/record-exit-weights.sh",
+        "gates: the exit-scripts suite's timing record",
+    ),
+    (
+        "scripts/rustdoc-bootstrap.sh",
+        "gates: the test suite's rustdoc wrapper",
+    ),
+    (
+        "scripts/lib-target-dir.sh",
+        "gates: sourced by the build and lint suites",
+    ),
+    (
+        "scripts/daemon-shard.sh",
+        "gates: how CI selects the daemon tests",
+    ),
+    (
+        "scripts/*.py",
+        "gates: the test sharder and the scripts the suites run (test-shard.py, test-parallel.py)",
+    ),
+    ("scripts/lib/**", "gates: helpers the gate scripts source"),
+    // release trust: what runs with the signing secrets
+    (
+        "scripts/package/**",
+        "trust: packaging and signing-key checks run with release secrets in the environment",
+    ),
+    (
+        "scripts/install.sh",
+        "trust: the installer the release workflow runs",
+    ),
+    (
+        "scripts/release-version.sh",
+        "trust: the version script the release workflows run",
+    ),
+    (
+        ".github/actions/**",
+        "trust: local actions that run with release secrets",
+    ),
+    // store: the migration history and the lock that guards it
+    (
+        "crates/store/src/migrations.rs",
+        "gates: append-only store migrations",
+    ),
+    (
+        "crates/store/migrations.lock",
+        "gates: the migration lock (also append-only against the base)",
+    ),
+    // build: what is built and how
+    (
+        "Cargo.toml",
+        "gates: the workspace manifest decides what is built",
+    ),
+    (
+        "crates/*/Cargo.toml",
+        "gates: a crate manifest decides what is built",
+    ),
+    ("**/build.rs", "gates: build scripts run on every build"),
+    ("rust-toolchain.toml", "gates: the toolchain"),
+    (
+        ".cargo/**",
+        "gates: cargo's config can replace the compiler or the test runner",
+    ),
+    (
+        ".gitattributes",
+        "gates: how git treats files in diffs and merges",
+    ),
+    // agent settings: what read-only agent sessions load
+    (
+        ".claude/**",
+        "trust: settings and hooks that agent sessions load from the worktree",
+    ),
+    ("CLAUDE.md", "trust: instructions agent sessions load"),
     (".github/workflows/**", "gates: CI"),
     ("deny.toml", "gates: dependency policy"),
     ("clients/features.toml", "gates: client parity"),
@@ -45,6 +137,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
     (
         "crates/daemon/src/suites.rs",
         "verdict logic: running suites",
+    ),
+    (
+        "crates/daemon/src/suites/**",
+        "verdict logic: running suites (submodules)",
     ),
     (
         "crates/daemon/src/selftest.rs",
@@ -110,6 +206,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
     (
         "crates/daemon/src/protect.rs",
         "self-change rules: this check",
+    ),
+    (
+        "crates/daemon/src/protect/**",
+        "self-change rules: this check (submodules)",
     ),
     (
         "crates/daemon/src/selfguard.rs",
@@ -1416,5 +1516,81 @@ mod tests {
             1
         );
         assert!(inspect_changed(&[], &d, &[]).clean());
+    }
+
+    #[test]
+    fn the_widened_list_protects_gate_release_build_and_agent_files() {
+        for p in [
+            "scripts/clippy-suite.sh",
+            "scripts/build-suite.sh",
+            "scripts/lib/bounded.sh",
+            "scripts/test-shard.py",
+            "scripts/package/check-p12.sh",
+            "scripts/install.sh",
+            ".github/actions/ios-setup/action.yml",
+            "crates/store/migrations.lock",
+            "crates/store/src/migrations.rs",
+            "Cargo.toml",
+            "crates/daemon/Cargo.toml",
+            "crates/cli/build.rs",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            ".gitattributes",
+            ".claude/settings.json",
+            "CLAUDE.md",
+            "crates/daemon/src/protect/timing.rs",
+            "crates/daemon/src/suites/base_red.rs",
+        ] {
+            assert!(
+                protected_because(p, &[]).is_some(),
+                "{p} should be protected"
+            );
+        }
+        for p in ["scripts/tests/pick.sh", "scripts/spike/x.sh", "docs/x.md"] {
+            assert!(protected_because(p, &[]).is_none(), "{p} should not be");
+        }
+    }
+
+    #[test]
+    fn a_new_file_under_a_new_glob_is_held() {
+        let files = [Changed {
+            path: "scripts/lib/new.sh".into(),
+            added: true,
+        }];
+        assert!(!inspect_changed(&files, "", &[]).protected.is_empty());
+        assert!(!ADDED_OK.iter().any(|g| glob(g, "scripts/lib/new.sh")));
+    }
+
+    /// Every `scripts/...` path a suite command in `.mason/mason.toml` names must be protected,
+    /// so a new gate script cannot be added unprotected.
+    #[test]
+    fn every_script_a_suite_command_reaches_is_protected() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.mason/mason.toml");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut seen = 0;
+        for line in text.lines() {
+            let key = line.split('=').next().unwrap_or("").trim();
+            if line.trim_start().starts_with('#') || !key.ends_with("command") {
+                continue;
+            }
+            let mut rest = line;
+            while let Some(i) = rest.find("scripts/") {
+                rest = &rest[i..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || "_./-".contains(c)))
+                    .unwrap_or(rest.len());
+                let script = &rest[..end];
+                rest = &rest[end..];
+                if script.ends_with('/') {
+                    continue;
+                }
+                seen += 1;
+                assert!(
+                    protected_because(script, &[]).is_some(),
+                    "{script} is run by a suite command but is not protected"
+                );
+            }
+        }
+        assert!(seen > 0, "found no scripts in the suite commands");
     }
 }

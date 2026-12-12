@@ -13,6 +13,7 @@ mod abandoned_run;
 mod agent_bin;
 mod announce;
 mod apns;
+mod append_only;
 mod approvals;
 mod attempts;
 mod attention;
