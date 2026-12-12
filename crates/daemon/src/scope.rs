@@ -396,6 +396,9 @@ pub fn narrow_with(
         .map(|(n, notes, deferred, _, _)| (n, notes, deferred))
 }
 
+/// A narrowing, its notes, its deferred groups and the selected libtest filters.
+pub type NarrowSelected = (Narrow, Vec<String>, Vec<String>, Vec<String>);
+
 /// [`narrow_with`] that also returns the libtest filters the pick names, apart from the smoke set.
 /// Empty when any picked group runs a whole target or package, since the names of what runs are
 /// then not known (#2374).
@@ -407,7 +410,7 @@ pub fn narrow_with_selected(
     named: &str,
     budget: Option<&crate::affected::Budget>,
     fine: bool,
-) -> Result<(Narrow, Vec<String>, Vec<String>, Vec<String>), String> {
+) -> Result<NarrowSelected, String> {
     narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
         .map(|(n, notes, deferred, _, selected)| (n, notes, deferred, selected))
 }

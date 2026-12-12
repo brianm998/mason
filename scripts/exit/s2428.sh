@@ -11,7 +11,7 @@ fail() { echo "s2428 FAIL: $*" >&2; exit 1; }
 tmp=$(mktemp -d /tmp/mason-s2428.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/scripts/exit"
-cp scripts/run-changed-exit-scripts.sh scripts/cargo-only.sh "$tmp/scripts/"
+cp scripts/run-changed-exit-scripts.sh scripts/run-exit-scripts.sh scripts/cargo-only.sh "$tmp/scripts/"
 out=$(cd "$tmp" && git init -q . && MASON_EXIT_ONLY='scripts/exit/(none)' bash scripts/run-changed-exit-scripts.sh) || fail "red with no script: $out"
 [ "$(printf '%s\n' "$out" | grep -c '^NONE$')" = 1 ] || fail "no NONE line: $out"
 printf '%s\n' "$out" | grep -q '^PASS' && fail "a PASS line with nothing run: $out"
