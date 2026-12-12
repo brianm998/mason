@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! #2262, decision 2087: after a red batch is split and the culprit parked, the round that
-//! verifies the rest re-checks only what removing the parked tasks could change (their files'
-//! pick plus the red tests), when the red round vouches for everything else: the same base, the
-//! same remaining heads, a finished run, and no red but the tests the bisect ran alone. Otherwise
-//! it runs the whole narrowed pick and the batch note says why.
+//! What a split of a red batch leaves to run (the red round's ledger, decision 2087 and #2262
+//! carried into the sub-batches): a sub-batch that is green on the red tests lands without a
+//! second round, running only what the red round had not proven over a tree that held it.
+//! When the red round vouches for the rest (a finished run, no red but the tests the bisect ran
+//! alone) nothing else runs; when a suite ran out of time its own pick runs in the finish.
 //!
 //! Real git, real suites, the real coordinator; no timing is asserted.
 
@@ -203,7 +203,7 @@ fn round_args(w: &W, round: u32) -> (Vec<String>, Vec<String>) {
 }
 
 #[test]
-fn the_round_after_the_split_runs_the_parked_tasks_pick_and_the_red_test() {
+fn the_sub_batches_that_are_green_on_the_red_test_land_with_nothing_else_to_run() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ran");
     let w = world(&log, false);
@@ -215,21 +215,17 @@ fn the_round_after_the_split_runs_the_parked_tasks_pick_and_the_red_test() {
         ],
     );
     settle(&w, &log, ids);
+    // No second round: the sub-batches that were green on the red test landed on it alone.
     let (reruns, picks) = round_args(&w, 2);
     let all = format!("reruns {reruns:?}, picks {picks:?}");
-    assert!(reruns.iter().any(|a| a.contains("redtest")), "{all}");
-    assert!(!picks.is_empty(), "{all}");
-    for p in &picks {
-        assert!(p.contains("-p b"), "{all}");
-        assert!(!p.contains("-p a") && !p.contains("-p c"), "{all}");
-    }
+    assert!(reruns.is_empty() && picks.is_empty(), "{all}");
     let n = notes(&w);
-    assert!(n.contains("re-check narrowed to"), "{n}");
-    assert!(n.contains("over the parked tasks' 2 file(s)"), "{n}");
+    assert!(n.contains("landed early"), "{n}");
+    assert!(n.contains("nothing else left to run"), "{n}");
 }
 
 #[test]
-fn a_base_that_moved_between_the_rounds_gets_the_whole_pick() {
+fn a_base_that_moved_during_the_search_does_not_stop_the_sub_batches_landing() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ran");
     let hold = dir.path().join("ran.hold");
@@ -259,19 +255,12 @@ fn a_base_that_moved_between_the_rounds_gets_the_whole_pick() {
     std::fs::remove_file(&hold).unwrap();
     settle(&w, &log, ids);
     let n = notes(&w);
-    assert!(n.contains("the base moved since the red round"), "{n}");
-    // The round that lands ran the remaining union's whole narrowed pick.
-    let rounds: Vec<(Vec<String>, Vec<String>)> = (2..=4).map(|r| round_args(&w, r)).collect();
-    assert!(
-        rounds.iter().any(|(_, p)| {
-            p.iter().any(|a| a.contains("-p a")) && p.iter().any(|a| a.contains("-p c"))
-        }),
-        "{rounds:?}"
-    );
+    assert!(n.contains("landed early"), "{n}");
+    assert!(w.on_main("shared.txt"));
 }
 
 #[test]
-fn a_red_round_with_a_suite_out_of_time_gets_the_whole_pick() {
+fn a_red_round_with_a_suite_out_of_time_leaves_each_sub_batch_its_own_pick() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ran");
     let w = world(&log, true);
@@ -284,31 +273,23 @@ fn a_red_round_with_a_suite_out_of_time_gets_the_whole_pick() {
     );
     settle(&w, &log, ids);
     let n = notes(&w);
-    assert!(n.contains("ran out of time"), "{n}");
-    assert!(!n.contains("re-check narrowed to"), "{n}");
-    let (_, picks) = round_args(&w, 2);
-    assert!(picks.iter().any(|a| a.contains("-p a")), "{picks:?}");
-    assert!(picks.iter().any(|a| a.contains("-p c")), "{picks:?}");
+    // A suite that ran out of time proves nothing beyond its red tests: each landing
+    // sub-batch finishes with its own pick of both suites.
+    assert!(n.contains("finishing with cargo, slow"), "{n}");
+    assert!(!n.contains("nothing else left to run"), "{n}");
 }
 
 #[test]
-fn a_parked_task_no_test_reads_leaves_only_the_red_test_to_run() {
+fn a_parked_task_no_test_reads_leaves_only_the_red_test_to_run_for_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ran");
     let w = world(&log, false);
     let ids = three(&w, &[("docs/red.cargo", "boom")]);
     settle(&w, &log, ids);
-    let (reruns, picks) = round_args(&w, 2);
-    let all = format!("reruns {reruns:?}, picks {picks:?}");
-    assert!(reruns.iter().any(|a| a.contains("redtest")), "{all}");
-    assert!(picks.is_empty(), "{all}");
+    let (_, picks) = round_args(&w, 2);
+    assert!(picks.is_empty(), "{picks:?}");
     let n = notes(&w);
-    assert!(
-        n.contains("red test(s) alone: no test reads the parked tasks' 1 file(s)"),
-        "{n}"
-    );
-    // Each test group of the red round named the red test once.
-    assert!(n.contains("re-check narrowed to the "), "{n}");
+    assert!(n.contains("nothing else left to run"), "{n}");
 }
 
 #[test]
