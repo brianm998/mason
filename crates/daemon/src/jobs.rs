@@ -949,9 +949,27 @@ fn execute(c: &Ctx, step: State) {
     // included) is judged before its tests run; under `[self] holds = "owner"` it waits for the
     // owner, holding nothing while it waits, and the tests then run the workflows the branch
     // changed (decision 2019).
-    if c.step.kind == StepType::Test && crate::submit::is_submitted(&c.d, c.task.0) {
-        let head = mason_landing::git::rev_parse(&c.project.path, &c.branch).unwrap_or_default();
-        match crate::selfguard::gate_submitted(c, &head) {
+    // In a `holds = "owner"` project every task gets the same early gate (#2495); landing keeps
+    // its own as the last check and passes at once with a matching approval.
+    // The head is resolved here, once, and the gate judges that commit (#2381).
+    let gate_head =
+        || mason_landing::git::rev_parse(&c.project.path, &c.branch).unwrap_or_default();
+    let early = if c.step.kind != StepType::Test {
+        None
+    } else if crate::submit::is_submitted(&c.d, c.task.0) {
+        Some(crate::selfguard::gate_submitted(c, &gate_head()))
+    } else if c
+        .project
+        .self_cfg
+        .as_ref()
+        .is_some_and(|s| s.holds == crate::config::Holds::Owner)
+    {
+        Some(crate::selfguard::gate(c, &gate_head()))
+    } else {
+        None
+    };
+    if let Some(g) = early {
+        match g {
             crate::selfguard::Gate::Gone => return,
             crate::selfguard::Gate::SentBack { reason, feedback } => {
                 return c.conclude(Outcome::Red, reason, Some(feedback))
