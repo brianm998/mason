@@ -2544,7 +2544,7 @@ mod tests {
     }
 
     #[test]
-    fn withheld_env_lines_name_the_variable_the_node_set_and_the_job_lacked() {
+    fn withheld_env_lines_name_the_variable() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let node = s(&["HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "SECRET_TOKEN"]);
         let job = s(&["HOME"]);
