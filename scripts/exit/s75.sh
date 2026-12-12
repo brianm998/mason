@@ -30,7 +30,8 @@ m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() {
   echo "FAILED: $*" >&2; set +e; m task list >&2 2>&1; m alerts >&2 2>&1
   for n in $(m task list 2>/dev/null | sed -nE 's/^#([0-9]+) .*/\1/p'); do echo "-- task show $n" >&2; m task show "$n" >&2 2>&1; done
-  for w in "$root"/d/w/*/*; do [ -d "$w" ] || continue; echo "-- git in $w" >&2; git -C "$w" reflog -12 >&2 2>&1; git -C "$w" log --graph --oneline --all -12 >&2 2>&1; git -C "$w" status --short >&2 2>&1; done
+  git -C "$root/repo" worktree list >&2 2>&1
+  for w in $(git -C "$root/repo" worktree list --porcelain | sed -n 's/^worktree //p'); do [ -d "$w" ] || continue; echo "-- git in $w" >&2; git -C "$w" reflog -12 --format="%h %gd %gs %ci" >&2 2>&1; git -C "$w" status --short >&2 2>&1; done
   tail -60 "$root/masond.log" >&2; exit 1
 }
 issue() {  # NUMBER
