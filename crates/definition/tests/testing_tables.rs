@@ -533,7 +533,20 @@ fn masons_own_impact_map_selects_suites_by_path() {
             .map(String::from)
             .to_vec(),
     );
-    assert_eq!(pick(&["clients/tokens.toml"]), three);
+    // `clients/tokens.toml` also runs the conformance check that reads it.
+    assert_eq!(
+        pick(&["clients/tokens.toml"]),
+        Selection::Some(
+            [
+                "cargo-workspace",
+                "swift-clients",
+                "compose-clients",
+                "client-conformance"
+            ]
+            .map(String::from)
+            .to_vec()
+        )
+    );
     assert_eq!(pick(&["schemas/mason.proto"]), three);
     assert_eq!(
         pick(&["scripts/exit/s1.sh"]),
@@ -554,13 +567,13 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert!(picked(&["crates/daemon/src/a.rs"]));
     assert!(!picked(&["clients/swift/Sources/A.swift"]));
     assert!(!picked(&["docs/x.md"]));
-    // `[step.test] suites` lists six. The binding is by level, though, so all eight unit-level
+    // `[step.test] suites` lists seven. The binding is by level, though, so all nine unit-level
     // suites are bound to run_check and the test step: `guards` and `exit-guards` run under
     // run_check but are not in the step's list (s998, decision 0991). This follows the
     // definition as written; a change to the bindings updates the number on purpose.
-    assert_eq!(all.len(), 6);
-    assert_eq!(d.testing.bound(When::Development).len(), 8);
-    assert_eq!(d.testing.bound(When::TestStep).len(), 8);
+    assert_eq!(all.len(), 7);
+    assert_eq!(d.testing.bound(When::Development).len(), 9);
+    assert_eq!(d.testing.bound(When::TestStep).len(), 9);
 }
 
 #[test]
