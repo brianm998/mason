@@ -73,6 +73,7 @@ fn set_limit_for_gha_over_the_socket_changes_the_view_and_is_kept_for_a_restart(
         )
         .unwrap();
     assert!(r.ok, "{r:?}");
+    assert!(r.error.is_empty(), "{r:?}");
     assert_eq!(pool(&d, "gha").limit, 2);
 
     // The owner, the way a monitor sends it.
