@@ -1,0 +1,7 @@
+.mason/run.json
+crates/cli/src/node.rs
+crates/daemon/src/node_serve.rs
+crates/daemon/tests/it/node_leftovers.rs
+docs/decisions/2245-swap-guard-stale-when-idle.md
+docs/stages/s2470.md
+scripts/exit/s2470.sh
