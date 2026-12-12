@@ -6783,6 +6783,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_landing_request_gets_the_next_runner_unit_before_task_steps_that_queued_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 2, 1, 0);
+        // Other workflows' jobs and a running task step fill the pool.
+        b.set_other_jobs(OtherJobs {
+            gha_running: 1,
+            label: "other workflow: 1 job".into(),
+            ..Default::default()
+        });
+        let running = queue_ranked(&b, 1, false, &gha(1));
+        assert!(held(&b, running));
+        // Test steps of older tasks queue first; the landing round queues last.
+        let waiting: Vec<u64> = (2..=4)
+            .map(|t| queue_ranked(&b, t, false, &gha(1)))
+            .collect();
+        let landing = queue_ranked(&b, 9, true, &gha(1));
+        assert!(waiting.iter().all(|id| !held(&b, *id)) && !held(&b, landing));
+        // The next unit to come free goes to the landing round.
+        lock(&b.st).ledger.release(running);
+        drop(b.pass(lock(&b.st)));
+        assert!(held(&b, landing), "the landing round takes the freed unit");
+        assert!(waiting.iter().all(|id| !held(&b, *id)));
+        // When the other workflows' job ends, the next unit goes to the oldest task step.
+        b.set_other_jobs(OtherJobs::default());
+        assert!(held(&b, waiting[0]));
+        assert!(!held(&b, waiting[1]));
+    }
+
+    #[test]
     fn other_workflows_jobs_and_the_ceiling_limit_what_mason_can_take() {
         let dir = tempfile::tempdir().unwrap();
         let b = runner_broker(dir.path(), 16, 4, 0);
