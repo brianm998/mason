@@ -123,6 +123,11 @@ fn main() {
             }
         }
     }
+    // `masond compat`: what this build reads, as JSON, recorded as `runtimes/<sha>/COMPAT`.
+    if args.first().map(String::as_str) == Some("compat") {
+        println!("{}", mason_daemon::update::Compat::this_build().to_json());
+        std::process::exit(0);
+    }
     let managed = args.iter().any(|a| a == "--managed");
     let mut owners_set = false;
     let (mut demo, mut demo_manual, mut demo_step) = (false, false, Duration::from_millis(1500));
@@ -386,10 +391,13 @@ fn main() {
     if let Some(sha) = &cfg.runtime_sha {
         use mason_daemon::update::{Boots, Runtimes};
         let boots = Boots::new(&Runtimes::new(&cfg.data_dir));
-        let (sha, after) = (sha.clone(), cfg.healthy_after);
+        let (sha, after, store) = (sha.clone(), cfg.healthy_after, cfg.store_path());
         std::thread::spawn(move || {
             std::thread::sleep(after);
-            boots.record(mason_daemon::daemon::now_ms(), &sha, "healthy");
+            // The schema the database was at while this build ran: what a build with no
+            // COMPAT record can be said to read (#2376).
+            let schema = mason_store::db_needs(&store).ok().map(|(v, _)| v);
+            boots.record_with(mason_daemon::daemon::now_ms(), &sha, "healthy", schema);
         });
     }
     // One event loop, as the design says (Part 2): it only dispatches. Anything
@@ -512,11 +520,38 @@ fn main() {
             eprintln!("masond: {e}");
             std::process::exit(1);
         }
+        // The database was migrated by a newer build: not a crash. Say so in boots.log and
+        // leave with a status of its own, so the loader goes back to a runtime that can read it.
+        Err(e) if e.starts_with(mason_daemon::daemon::NEWER_SCHEMA) => {
+            eprintln!("masond: {e}");
+            if let Some(sha) = &cfg_after.runtime_sha {
+                use mason_daemon::update::{Boots, Runtimes};
+                Boots::new(&Runtimes::new(&cfg_after.data_dir)).record(
+                    mason_daemon::daemon::now_ms(),
+                    sha,
+                    "incompatible",
+                );
+            }
+            std::process::exit(mason_daemon::daemon::INCOMPATIBLE_EXIT);
+        }
         Err(e) => {
             eprintln!("masond: {e}");
             std::process::exit(1);
         }
     }
+}
+
+/// Nothing that exists can read the database and no backup can be put back: leave an alert and
+/// exit with the incompatible status, so launchd's restarts run nothing new (#2376).
+fn stranded_exit(rt: &mason_daemon::update::Runtimes, from: &str, why: &str, schema: u32) -> ! {
+    let text = format!(
+        "nothing runs: the database is at schema {schema} and {} cannot be started on it; this build reads up to {}. {why}. There is no backup to restore, so the database was left as it is",
+        &from[..from.len().min(12)],
+        mason_store::migrations::SCHEMA_VERSION
+    );
+    rt.leave_alert(&text);
+    eprintln!("masond: {text}");
+    std::process::exit(mason_daemon::daemon::INCOMPATIBLE_EXIT);
 }
 
 /// What one try at starting the chosen runtime came to.
@@ -531,21 +566,45 @@ enum Started {
 /// Pick the runtime (rolling back after three crashes in five minutes) and start it:
 /// by `exec` on Unix, which only returns if that fails; as a child on Windows.
 fn managed_once(cfg: &DaemonConfig) -> Started {
-    use mason_daemon::update::{decide, Boots, Decision, Runtimes};
+    use mason_daemon::update::{decide, Boots, Decision, Needs, Runtimes};
     let rt = Runtimes::new(&cfg.data_dir);
     let Some(cur) = rt.current().filter(|c| rt.is_ready(c)) else {
         return Started::Fallback;
     };
     let boots = Boots::new(&rt);
     let now = mason_daemon::daemon::now_ms();
-    let chosen = match decide(&cur, rt.previous().as_deref(), &boots.all(), now) {
+    let db = cfg.store_path();
+    let needs = mason_store::db_needs(&db)
+        .ok()
+        .map(|(schema, kinds)| Needs { schema, kinds });
+    let backup = rt.backup_for(&cur).and_then(|p| {
+        mason_store::db_needs(&p).ok().map(|(v, k)| {
+            (
+                p,
+                Needs {
+                    schema: v,
+                    kinds: k,
+                },
+            )
+        })
+    });
+    let backup_needs = backup.as_ref().map(|(_, n)| n.clone());
+    let chosen = match decide(
+        &cur,
+        rt.previous().as_deref(),
+        &boots.all(),
+        now,
+        needs.as_ref(),
+        &rt.candidates(&cur),
+        backup.as_ref().map(|(p, n)| (p.as_path(), n)),
+    ) {
         Decision::Run(s) => s,
         Decision::RollBack { from, to } => {
             rt.mark_bad(&from);
             rt.record_rollback(&from, &to, now);
             let _ = rt.set_current(&to);
             rt.leave_alert(&format!(
-                "{} crashed three times in five minutes and was rolled back to {}",
+                "{} crashed three times in five minutes, or could not read the database, and was rolled back to {}",
                 &from[..from.len().min(12)],
                 &to[..to.len().min(12)]
             ));
@@ -558,6 +617,48 @@ fn managed_once(cfg: &DaemonConfig) -> Started {
                 &sha[..sha.len().min(12)]
             ));
             sha
+        }
+        Decision::Restore {
+            from,
+            to,
+            backup,
+            why,
+        } => {
+            let schemas = needs.as_ref().map_or(0, |n| n.schema);
+            match mason_daemon::update::restore_database(
+                &db,
+                &backup,
+                &rt.root.join("backups"),
+                now,
+            ) {
+                Ok((stranded, lost, kept)) => {
+                    rt.mark_bad(&from);
+                    rt.record_rollback(&from, &to, now);
+                    let _ = rt.set_current(&to);
+                    let kept_schema = backup_needs.as_ref().map_or(0, |n| n.schema);
+                    rt.leave_alert(&format!(
+                        "no runtime can read the database (it is at schema {schemas}): {why}. The live database was set aside as {} (last event {lost}); the pre-takeover backup {} (schema {kept_schema}, last event {kept}) was restored, so {} event(s) are lost. Running {}.",
+                        stranded.display(),
+                        backup.display(),
+                        lost.saturating_sub(kept),
+                        &to[..to.len().min(12)],
+                    ));
+                    eprintln!(
+                        "masond: {from} left a database nothing can read; restored {} for {to}",
+                        backup.display()
+                    );
+                    to
+                }
+                Err(e) => stranded_exit(
+                    &rt,
+                    &from,
+                    &format!("{why}; the restore failed: {e}"),
+                    schemas,
+                ),
+            }
+        }
+        Decision::Stranded { from, why } => {
+            stranded_exit(&rt, &from, &why, needs.as_ref().map_or(0, |n| n.schema))
         }
     };
     if !rt.is_ready(&chosen) {

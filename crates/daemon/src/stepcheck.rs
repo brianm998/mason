@@ -343,7 +343,7 @@ impl Probe for Live<'_> {
 /// `git ls-remote` against `url`, with no prompt for a password and a limit of 30 seconds.
 pub fn git_ls_remote(url: &str) -> Result<(), String> {
     {
-        let mut child = std::process::Command::new("git")
+        let mut child = mason_landing::git::command()
             .args(["ls-remote", "--exit-code", "--heads", "--", url])
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(std::process::Stdio::null())

@@ -628,7 +628,8 @@ fn a_merged_pull_request_returns_the_channel_to_main() {
     let host = mason_daemon::services::host(d.project(pid(d, "scratch")).unwrap())
         .unwrap()
         .unwrap();
-    host.merge_pr(n).unwrap();
+    let head = host.pr_status(n).unwrap().head;
+    host.merge_pr(n, &head).unwrap();
     improve::poll(d);
     assert_eq!(channel(&p), "main");
     assert!(improve::switched(d).is_none());

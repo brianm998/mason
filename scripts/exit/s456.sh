@@ -23,7 +23,7 @@ field() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])'
 port=$(field port < "$root/d/daemon.json")
 lan=$(field lan_port < "$root/d/daemon.json")
 
-issued=$(curl -fsS -X POST -H 'Content-Type: application/json' -d '{"role":"owner"}' "http://127.0.0.1:$port/pair/codes") || fail "no pairing code"
+issued=$(curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -fsS -X POST -H 'Content-Type: application/json' -d '{"role":"owner"}' "http://127.0.0.1:$port/pair/codes") || fail "no pairing code"
 code=$(echo "$issued" | field code); fp=$(echo "$issued" | field fingerprint)
 paired=$(curl -fsSk -X POST -H 'Content-Type: application/json' -d "{\"code\":\"$code\",\"name\":\"s456\"}" "https://127.0.0.1:$lan/pair") || fail "pairing refused"
 token=$(echo "$paired" | field token)

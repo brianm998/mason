@@ -121,7 +121,8 @@ fi
 body=""
 ok=0
 if [ -n "$port" ]; then
-  if body=$("$curl_cmd" -sS -f -m "$timeout" "http://127.0.0.1:$port/status" 2>/dev/null); then
+  secret=$(cat "$(dirname "$djson")/owner.secret" 2>/dev/null || true)
+  if body=$("$curl_cmd" -sS -f -m "$timeout" -H "x-mason-secret: $secret" "http://127.0.0.1:$port/status" 2>/dev/null); then
     ok=1
   fi
 fi

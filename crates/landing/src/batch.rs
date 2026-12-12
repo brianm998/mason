@@ -135,6 +135,14 @@ pub enum Finish {
     Conflict(String),
     /// The base kept moving.
     BaseKeptMoving,
+    /// At promote time the worktree no longer held the verified commit, or held uncommitted
+    /// changes: something that ran after the verdict (a suite, a generator) changed it.
+    /// Nothing was pushed.
+    Tampered {
+        expected: String,
+        found: String,
+        dirty: Vec<String>,
+    },
     /// Nobody may move a checked-out local base.
     LocalBaseCheckedOut(PathBuf),
 }
@@ -434,6 +442,8 @@ impl Batch<'_> {
         let wt = self.int_wt;
         // The base tip the tree in the worktree has been verified on (or built on).
         let mut seen = a.base_tip.clone();
+        // The commit that was verified: the assembled head, then each fold's merge commit.
+        let mut verified = a.head.clone();
         let mut folds = 0;
         // Moves that touched the batch's own files: the ones that can make it give up early.
         let mut touching = 0;
@@ -456,6 +466,7 @@ impl Batch<'_> {
                     {
                         return Ok(Ok(Finish::Conflict(files)));
                     }
+                    verified = git::rev_parse(wt, "HEAD")?;
                     let moved = self.changed(&seen, &tip);
                     folds += 1;
                     if moved.iter().any(|f| own.contains(f)) {
@@ -480,7 +491,21 @@ impl Batch<'_> {
             let _g = lock();
             self.fetch()?;
             let tip = git::rev_parse(self.repo, &base_ref)?;
-            let commit = git::rev_parse(wt, "HEAD")?;
+            let found = git::rev_parse(wt, "HEAD")?;
+            let dirty: Vec<String> =
+                git::run(wt, &["--no-optional-locks", "status", "--porcelain"])?
+                    .lines()
+                    .map(|l| l.trim_end().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+            if found != verified || !dirty.is_empty() {
+                return Ok(Ok(Finish::Tampered {
+                    expected: verified,
+                    found,
+                    dirty,
+                }));
+            }
+            let commit = verified.clone();
             if git::is_ancestor(wt, &commit, &base_ref) {
                 // Already promoted (a repeat after a crash).
                 return Ok(Ok(Finish::Promoted { commit, folds }));
