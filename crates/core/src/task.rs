@@ -197,6 +197,10 @@ pub struct Task {
     pub explore_returns: u32,
     /// The owner approved it (matters for tasks from outside).
     pub approved: bool,
+    /// The title and body the owner approved (or last edited while approved). Outside text
+    /// that differs from it never becomes the task; the tracker poll hands it to the owner.
+    /// Rebuilt from the log on replay.
+    pub approved_text: Option<(String, String)>,
     /// "Explore anyway" was asked before the task started.
     pub force_explore: bool,
     /// What the refine pass is doing with a proposed task from the tracker (#1749).

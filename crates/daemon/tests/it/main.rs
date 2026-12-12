@@ -311,6 +311,7 @@ mod test_step_own_exits;
 mod testing;
 mod tool_errors;
 mod tracker;
+mod tracker_pin;
 mod triage;
 mod triage_settles;
 mod unused_keys;

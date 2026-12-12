@@ -112,6 +112,7 @@ fn file_task(
         route: None,
         explore_returns: 0,
         approved: false,
+        approved_text: None,
         force_explore: false,
         refine: None,
         split_into: vec![],
@@ -668,6 +669,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             let t = w.tasks.get_mut(task).expect("exists");
             t.state = S::Queued;
             t.approved = true;
+            t.approved_text = Some((t.title.clone(), t.body.clone()));
         }
         E::ApprovedRefined { task } => {
             let from = get(w, *task)?.state;
@@ -677,6 +679,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             let t = w.tasks.get_mut(task).expect("exists");
             t.state = S::Queued;
             t.approved = true;
+            t.approved_text = Some((t.title.clone(), t.body.clone()));
             t.explored = true;
             t.refine = None;
         }
@@ -703,7 +706,9 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                     w, fx, project, &p.title, &p.body, p.priority, trust, true, false, &blockers,
                     None,
                 )?;
-                w.tasks.get_mut(&id).expect("exists").approved = true;
+                let kid = w.tasks.get_mut(&id).expect("exists");
+                kid.approved = true;
+                kid.approved_text = Some((kid.title.clone(), kid.body.clone()));
                 made.push(id);
             }
             let t = w.tasks.get_mut(parent).expect("exists");
@@ -1163,6 +1168,12 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             t.title = title.clone();
             t.body = body.clone();
             t.priority = *priority;
+            // The owner's own edits (and CI watch's) arrive here; outside text after
+            // approval is held back by the tracker poll, so the pin follows what is
+            // applied.
+            if t.approved_text.is_some() {
+                t.approved_text = Some((t.title.clone(), t.body.clone()));
+            }
         }
         E::ReleaseBuildCreated {
             project,

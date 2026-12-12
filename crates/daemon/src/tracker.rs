@@ -29,7 +29,10 @@
 //!   waiting) while a child failed or when all were canceled.
 //! - **The tracker owns title, body, priority and closure**; the database owns
 //!   state. A change there reaches the task (`TrackerEdited`); a closure
-//!   cancels it. State goes back out as a comment or a close, best effort: a
+//!   cancels it (branch kept). Exception, for an outside issue whose task the owner
+//!   approved: the approved text is pinned (`Task::approved_text`), so an edit after
+//!   approval becomes a reporter note plus an owner alert, and a close only an alert
+//!   (`mason task cancel`). The text is applied again only by an owner edit. State goes back out as a comment or a close, best effort: a
 //!   failure to mirror never blocks the work.
 
 use crate::config::{ImportAs, TrackerCfg};
@@ -152,6 +155,18 @@ pub struct Waiting {
     pub number: u64,
     pub title: String,
     pub reason: String,
+}
+
+/// Is the task an approved outside task whose pinned text differs from this title and body?
+fn outside_pin_differs(d: &Daemon, task: TaskId, title: &str, body: &str) -> bool {
+    d.world().ok().is_some_and(|w| {
+        w.tasks.get(&task).is_some_and(|t| {
+            t.trust == TrustSource::Outside
+                && t.approved_text
+                    .as_ref()
+                    .is_some_and(|(pt, pb)| pt != title || pb != body)
+        })
+    })
 }
 
 struct Seen {
@@ -1008,14 +1023,46 @@ pub fn sync_with_rule(
         let tracker_priority = pending.as_deref().unwrap_or(&it.priority);
         let changed =
             row.title != it.title || row.body != it.body || row.priority != tracker_priority;
+        // Outside text after the owner approved is not the task: it goes to the owner.
+        let text_changed = row.title != it.title || row.body != it.body;
+        let pinned = text_changed && outside_pin_differs(d, TaskId(row.task), &it.title, &it.body);
         if changed {
-            // The tracker owns these; the task takes them if it can still change.
-            let _ = d.emit(EventKind::TrackerEdited {
-                task: TaskId(row.task),
-                title: it.title.clone(),
-                body: it.body.clone(),
-                priority: priority(tracker_priority),
-            });
+            if pinned {
+                // Priority may still sync; the text stays as approved.
+                if row.priority != tracker_priority {
+                    if let Some(t) = d
+                        .world()
+                        .ok()
+                        .and_then(|w| w.tasks.get(&TaskId(row.task)).cloned())
+                    {
+                        let _ = d.emit(EventKind::TrackerEdited {
+                            task: t.id,
+                            title: t.title.clone(),
+                            body: t.body.clone(),
+                            priority: priority(tracker_priority),
+                        });
+                    }
+                }
+                crate::ownernotes::append_as(
+                    &d.task_dir(TaskId(row.task)),
+                    crate::daemon::now_ms(),
+                    crate::ownernotes::NOTE_STEP,
+                    &format!(
+                        "The issue changed on the tracker after approval (outside text, not the task). Its title is now {:?}; its body now reads:\n{}",
+                        it.title, it.body
+                    ),
+                    "reporter",
+                    "tracker",
+                );
+            } else {
+                // The tracker owns these; the task takes them if it can still change.
+                let _ = d.emit(EventKind::TrackerEdited {
+                    task: TaskId(row.task),
+                    title: it.title.clone(),
+                    body: it.body.clone(),
+                    priority: priority(tracker_priority),
+                });
+            }
             // A split issue's children are the owner's parts: they get a note, not the text.
             if let Some(kids) = splits.get(&it.number) {
                 let now = crate::daemon::now_ms();
@@ -1047,25 +1094,33 @@ pub fn sync_with_rule(
             let live = d
                 .world()
                 .ok()
-                .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| t.state));
-            if live.is_some_and(|s| !matches!(s, State::Landed | State::Canceled | State::Failed)) {
-                let _ = d.emit(EventKind::Canceled {
-                    task: TaskId(row.task),
-                    delete_branch: true,
-                });
+                .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| (t.state, t.trust == TrustSource::Outside && t.approved)));
+            // An approved outsider's close never cancels: the owner is alerted (see below).
+            if let Some((s, held)) = live {
+                if !held
+                    && !matches!(s, State::Landed | State::Canceled | State::Failed)
+                {
+                    let _ = d.emit(EventKind::Canceled {
+                        task: TaskId(row.task),
+                        delete_branch: false,
+                    });
+                }
             }
             // Every child of a split that has not landed stops the same way.
             for k in splits.get(&it.number).into_iter().flatten() {
                 let st = d
                     .world()
                     .ok()
-                    .and_then(|w| w.tasks.get(&TaskId(*k)).map(|t| t.state));
-                if st.is_some_and(|s| !matches!(s, State::Landed | State::Canceled | State::Failed))
-                {
-                    let _ = d.emit(EventKind::Canceled {
-                        task: TaskId(*k),
-                        delete_branch: true,
-                    });
+                    .and_then(|w| w.tasks.get(&TaskId(*k)).map(|t| (t.state, t.trust == TrustSource::Outside && t.approved)));
+                if let Some((s, held)) = st {
+                    if !held
+                        && !matches!(s, State::Landed | State::Canceled | State::Failed)
+                    {
+                        let _ = d.emit(EventKind::Canceled {
+                            task: TaskId(*k),
+                            delete_branch: false,
+                        });
+                    }
                 }
             }
             sum.closed += 1;
@@ -1175,6 +1230,56 @@ pub fn sync_with_rule(
                     reason: format!(
                         "linked to task #{}, which was canceled and will never run; link a live task with `mason task relink <task> --issue {}` (owner only), or close the issue",
                         row.task, it.number
+                    ),
+                });
+            }
+        }
+    }
+
+    // Outside issues that changed or closed after the owner approved: the task kept its
+    // approved text and was not canceled, so the owner decides. Raised while it holds.
+    if let Ok(w) = d.world() {
+        for it in items.iter().filter(|i| !i.is_pr) {
+            let Some(row) = rows.get(&it.number) else {
+                continue;
+            };
+            let mut mine: Vec<TaskId> = vec![TaskId(row.task)];
+            mine.extend(
+                splits
+                    .get(&it.number)
+                    .into_iter()
+                    .flatten()
+                    .map(|k| TaskId(*k)),
+            );
+            let live: Vec<&Task> = mine
+                .iter()
+                .filter_map(|t| w.tasks.get(t))
+                .filter(|t| t.trust == TrustSource::Outside && t.approved)
+                .filter(|t| !matches!(t.state, State::Landed | State::Canceled | State::Failed))
+                .collect();
+            if !it.open {
+                for t in &live {
+                    pending.push(Waiting {
+                        number: it.number,
+                        title: it.title.clone(),
+                        reason: format!(
+                            "the issue was closed on the tracker by its reporter, task #{} was not canceled; if the work is no longer wanted run `mason task cancel {}` (branch kept)",
+                            t.id.0, t.id.0
+                        ),
+                    });
+                }
+            } else if let Some(t) = live.iter().find(|t| {
+                t.id.0 == row.task
+                    && t.approved_text
+                        .as_ref()
+                        .is_some_and(|(pt, pb)| *pt != it.title || *pb != it.body)
+            }) {
+                pending.push(Waiting {
+                    number: it.number,
+                    title: it.title.clone(),
+                    reason: format!(
+                        "the issue changed on the tracker after approval; task #{} keeps the approved text and the new text is a reporter note. Nothing is needed to keep the approved text; to use the new text, cancel the task and refile it",
+                        t.id.0
                     ),
                 });
             }
