@@ -113,3 +113,126 @@ pub fn promote(
         Err(_) => Err(PromoteError::Moved),
     }
 }
+
+/// What `sync_local_base` found and did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// The local base already equals the remote's.
+    Current,
+    /// The local base was fast-forwarded to the remote's.
+    Moved { from: String, to: String },
+    /// The local base has commits the remote lacks (ahead, or diverged); left alone.
+    Diverged { ahead: u32, behind: u32 },
+    /// Checked out at `path`, and git refused the fast-forward (uncommitted changes to files the
+    /// remote changed); nothing was touched.
+    Refused { path: PathBuf, why: String },
+    /// Not looked at: no local base branch, or the remote's base could not be read.
+    Skipped(String),
+}
+
+impl SyncOutcome {
+    /// Whether the local base now equals the remote's.
+    pub fn in_sync(&self) -> bool {
+        matches!(self, SyncOutcome::Current | SyncOutcome::Moved { .. })
+    }
+
+    /// Why the local base is not the remote's, in words for the owner; `None` when it is.
+    pub fn problem(&self) -> Option<String> {
+        match self {
+            SyncOutcome::Current | SyncOutcome::Moved { .. } => None,
+            SyncOutcome::Diverged { ahead, behind } => Some(if *behind == 0 {
+                format!("the local base has {ahead} commits the remote lacks")
+            } else {
+                format!(
+                    "the local base has {ahead} commits the remote lacks and the remote has {behind} the local base lacks"
+                )
+            }),
+            SyncOutcome::Refused { path, .. } => Some(format!(
+                "the checkout at {} has uncommitted changes to files the remote changed",
+                path.display()
+            )),
+            SyncOutcome::Skipped(why) => Some(why.clone()),
+        }
+    }
+}
+
+/// Bring `refs/heads/<base>` of `repo` up to the remote's base, by fast-forward only. It fetches
+/// the remote first (best effort), then: a local base behind the remote is moved (compare-and-swap
+/// `update-ref` when no worktree has it checked out, `merge --ff-only` in the worktree that has
+/// it); equal is nothing; a local base with commits the remote lacks is left alone. It never
+/// resets, stashes, checks out or cleans, and touches no branch but `<base>`. Never an error:
+/// every refusal is an outcome.
+pub fn sync_local_base(repo: &Path, remote: &str, base: &str) -> SyncOutcome {
+    let _ = git::run(repo, &["fetch", "--quiet", remote, base]);
+    let remote_ref = format!("refs/remotes/{remote}/{base}");
+    let local_ref = format!("refs/heads/{base}");
+    let Ok(target) = git::rev_parse(repo, &remote_ref) else {
+        return SyncOutcome::Skipped(format!(
+            "the remote base {remote}/{base} cannot be read, so it cannot be compared with the local one"
+        ));
+    };
+    let Ok(old) = git::rev_parse(repo, &local_ref) else {
+        return SyncOutcome::Skipped(format!("there is no local branch {base}"));
+    };
+    if old == target {
+        return SyncOutcome::Current;
+    }
+    if !git::is_ancestor(repo, &old, &target) {
+        let ahead = git::commits_ahead(repo, &target, &old).unwrap_or(0);
+        let behind = git::commits_ahead(repo, &old, &target).unwrap_or(0);
+        return SyncOutcome::Diverged { ahead, behind };
+    }
+    let checked_out = git::worktrees(repo).ok().and_then(|w| {
+        w.into_iter()
+            .find(|(_, b)| b.as_deref() == Some(base))
+            .map(|(p, _)| p)
+    });
+    let moved = SyncOutcome::Moved {
+        from: old.clone(),
+        to: target.clone(),
+    };
+    match checked_out {
+        Some(path) => match git::run(&path, &["merge", "--ff-only", "--quiet", &target]) {
+            Ok(_) => moved,
+            Err(e) => SyncOutcome::Refused {
+                path,
+                why: e.stderr.trim().to_string(),
+            },
+        },
+        None => match git::run(repo, &["update-ref", &local_ref, &target, &old]) {
+            Ok(_) => moved,
+            // The ref moved under us: look again next time.
+            Err(e) => SyncOutcome::Skipped(format!(
+                "the local base moved while it was being updated: {}",
+                e.stderr.trim()
+            )),
+        },
+    }
+}
+
+/// `sync_local_base` after a landing, best effort: the outcome never fails the landing. A change
+/// of state for a repository and base (not each landing) is written to stderr, once.
+pub fn sync_after_promote(repo: &Path, remote: Option<&str>, base: &str) -> Option<SyncOutcome> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<(PathBuf, String), String>>> = OnceLock::new();
+    let remote = remote?;
+    let out = sync_local_base(repo, remote, base);
+    let state = match &out {
+        SyncOutcome::Current | SyncOutcome::Moved { .. } => "in sync".to_string(),
+        o => o.problem().unwrap_or_default(),
+    };
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = seen.insert((repo.to_path_buf(), base.to_string()), state.clone());
+    if prev.as_deref() != Some(state.as_str()) && state != "in sync" {
+        eprintln!(
+            "landing: the local {base} of {} is not the remote's: {state}; `git -C {} merge --ff-only {remote}/{base}` fixes a clean checkout",
+            repo.display(),
+            repo.display()
+        );
+    }
+    Some(out)
+}

@@ -207,6 +207,11 @@ impl Host for GitHost {
         self.judge.base_red()
     }
 
+    fn sync_local_base(&self) -> Option<String> {
+        let r = self.repo.remote.as_deref()?;
+        mason_landing::promote::sync_local_base(self.dir(), r, self.base()).problem()
+    }
+
     fn local_sha(&self) -> Result<String, String> {
         g(
             self.dir(),

@@ -154,6 +154,7 @@ mod limits;
 mod live_tokens;
 mod llm_policy;
 mod llm_routing;
+mod local_base_sync;
 mod local_model;
 mod log_plain;
 mod loopback_secret;

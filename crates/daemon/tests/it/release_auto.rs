@@ -92,7 +92,6 @@ fn rig() -> T {
         ],
         "release setup",
     );
-    sync(&w);
     let fake = Arc::new(FakeRelease::new());
     w.d.release_cmds.set_kit(Some(Kit {
         provider: fake.clone(),
@@ -119,13 +118,6 @@ fn rig() -> T {
             .unwrap();
     }
     T { w, fake, t0 }
-}
-
-/// The local base is the origin's (the runner refuses a base that is not the remote's).
-fn sync(w: &W) {
-    sh(&w.s.repo, &["fetch", "-q", "origin"]);
-    sh(&w.s.repo, &["update-ref", "refs/heads/main", "origin/main"]);
-    sh(&w.s.repo, &["reset", "-q", "--hard", "HEAD"]);
 }
 
 impl T {
@@ -181,7 +173,6 @@ impl T {
 
     fn land(&self, what: &str) {
         self.w.s.push_files(&[(what, "x\n")], what);
-        sync(&self.w);
     }
 }
 

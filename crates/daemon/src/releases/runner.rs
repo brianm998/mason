@@ -50,6 +50,11 @@ pub trait Host: Send + Sync {
     /// The base branch is red now.
     fn base_red(&self) -> Result<bool, String>;
     fn local_sha(&self) -> Result<String, String>;
+    /// Bring the local base up to the remote's by fast-forward before the gate compares them.
+    /// `Some(why)`: it could not, and the local base is not the remote's for that reason.
+    fn sync_local_base(&self) -> Option<String> {
+        None
+    }
     /// `None`: the remote cannot be read.
     fn remote_sha(&self) -> Result<Option<String>, String>;
     fn ci(&self, sha: &str) -> Result<Ci, String>;
@@ -746,6 +751,7 @@ impl Runner {
                     && !x.finished()
             })
             .map(|x| x.build);
+        let unsynced = self.host.sync_local_base();
         let local_sha = self.host.local_sha().map_err(before)?;
         let facts = GateFacts {
             base_red: self.host.base_red().map_err(before)?,
@@ -755,7 +761,14 @@ impl Runner {
             running,
             ci_override: job.ci_override.clone(),
         };
-        let log = gate(&facts).map_err(|g| before(g.to_string()))?;
+        let log = gate(&facts).map_err(|mut g| {
+            if g.gate == Gate::BaseNotRemote {
+                if let Some(why) = &unsynced {
+                    g.reason = format!("{why} ({})", g.reason);
+                }
+            }
+            before(g.to_string())
+        })?;
         for line in log {
             self.emit(EventKind::ReleaseNotesDrafted {
                 project: r.project,

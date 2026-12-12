@@ -733,7 +733,9 @@ pub fn apply(
             &commit,
             &[],
         ) {
-            Ok(()) => {}
+            Ok(()) => {
+                mason_landing::promote::sync_after_promote(&p.path, remote.as_deref(), &p.base);
+            }
             Err(mason_landing::promote::PromoteError::Moved) => {
                 return Err(
                     "the base branch moved while applying; the draft is kept: try again".into(),

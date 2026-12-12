@@ -476,6 +476,35 @@ fn remote_run_findings(
     out
 }
 
+/// A registered checkout whose base branch is behind the remote's (or has commits the remote
+/// lacks) makes the release gate refuse. Reads the remote-tracking ref as it is; fetches nothing.
+fn check_local_base(p: &ProjectCfg, remote: &str, out: &mut Vec<Finding>) {
+    let name = &p.id;
+    let base = &p.base;
+    let (Ok(local), Ok(theirs)) = (
+        git::rev_parse(&p.path, &format!("refs/heads/{base}")),
+        git::rev_parse(&p.path, &format!("refs/remotes/{remote}/{base}")),
+    ) else {
+        return;
+    };
+    if local == theirs {
+        return;
+    }
+    let behind = git::commits_ahead(&p.path, &local, &theirs).unwrap_or(0);
+    let ahead = git::commits_ahead(&p.path, &theirs, &local).unwrap_or(0);
+    let path = p.path.display();
+    if ahead > 0 {
+        out.push(warn(format!(
+            "project {name}: the local {base} in {path} has {ahead} commits {remote}/{base} lacks{}; a release build is refused until they are pushed or dropped",
+            if behind > 0 { format!(" and is {behind} behind it") } else { String::new() }
+        )));
+    } else {
+        out.push(warn(format!(
+            "project {name}: the local {base} in {path} is {behind} commits behind {remote}/{base}; a release build is refused until it is current: `git -C {path} fetch {remote} && git -C {path} merge --ff-only {remote}/{base}` (landing keeps it current after the next landing)"
+        )));
+    }
+}
+
 fn check_project(p: &ProjectCfg, agents: Option<&serde_json::Value>, out: &mut Vec<Finding>) {
     let name = &p.id;
     if !p.path.join(".git").exists() && !p.path.is_dir() {
@@ -513,6 +542,7 @@ fn check_project(p: &ProjectCfg, agents: Option<&serde_json::Value>, out: &mut V
             )));
         } else {
             out.push(ok(format!("project {name}: remote {r:?} is configured")));
+            check_local_base(p, r, out);
         }
     } else {
         out.push(warn(format!("project {name}: no remote; `direct` landing needs one (or the base branch checked out nowhere)")));

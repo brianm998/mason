@@ -145,6 +145,7 @@ impl DirectLanding<'_> {
                 self.push_backoff,
             ) {
                 Ok(()) => {
+                    crate::promote::sync_after_promote(self.repo, self.remote, self.base);
                     point("land_after_push");
                     return Ok(Landed::Promoted { commit });
                 }
