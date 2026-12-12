@@ -6,5 +6,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -q -p mason-daemon --lib circling
-cargo test -q -p mason-daemon --test circling
+cargo test -q -p mason-daemon --test it circling::
 echo "s511: ok"

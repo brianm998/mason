@@ -37,7 +37,9 @@ public enum Discovery {
         guard let data = try? Data(contentsOf: file),
               let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let p = v["port"] as? Int, let port = UInt16(exactly: p) else { return nil }
-        return DaemonInfo(port: port, pid: v["pid"] as? Int, startedMs: v["started_ms"] as? Int)
+        let secret = (try? String(contentsOf: file.deletingLastPathComponent().appendingPathComponent("owner.secret"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return DaemonInfo(port: port, pid: v["pid"] as? Int, startedMs: v["started_ms"] as? Int, secret: secret)
     }
 }
 

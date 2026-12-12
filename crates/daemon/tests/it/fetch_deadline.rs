@@ -3,7 +3,7 @@
 //! A remote that accepts connections and never answers stalls a fetch, but only up to
 //! its deadline, and not the cleanup of another task in the same repository.
 
-mod support;
+use crate::support;
 use mason_core::*;
 use mason_landing::git;
 use serde_json::json;
@@ -25,13 +25,20 @@ fn a_stalled_fetch_neither_blocks_cleanup_nor_outlives_its_deadline() {
     git::ensure_worktree(&p.path, &wt, &p.branch(b.0), "main").unwrap();
     assert!(wt.join(".git").exists());
 
-    // The remote stops answering: its upload-pack takes a minute to say anything. (The
-    // exit script does the same with a real listener; a sandbox may allow only `file`.)
+    // The remote stops answering: its ssh command takes a minute to say anything. (The exit
+    // script does the same with a real listener; a sandbox may allow only `file`.) The repository's
+    // own `uploadpack` setting is no longer a way to do it: the daemon refuses such a repository.
     git::run(
         &p.path,
-        &["config", "remote.origin.uploadpack", "sleep 60 #"],
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://localhost/nonexistent.git",
+        ],
     )
     .unwrap();
+    git::set_ssh_command(&p.path, Some("sleep 60 #".to_string()));
 
     let started = Instant::now();
     let d2 = d.clone();

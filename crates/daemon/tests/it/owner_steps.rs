@@ -50,14 +50,17 @@ fn world(script_steps: Vec<Value>) -> (Scratch, Arc<Daemon>) {
     );
     let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
     d.store
-        .put_node(&mason_store::NodeRow {
-            nid: "n1".into(),
-            name: "marmot".into(),
-            host: "127.0.0.1".into(),
-            port: 1,
-            fingerprint: "f".into(),
-            paired_at: 1,
-        })
+        .put_node(
+            &mason_store::NodeRow {
+                nid: "n1".into(),
+                name: "marmot".into(),
+                host: "127.0.0.1".into(),
+                port: 1,
+                fingerprint: "f".into(),
+                paired_at: 1,
+            },
+            false,
+        )
         .unwrap();
     (s, d)
 }

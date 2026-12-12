@@ -123,16 +123,18 @@ pub fn world_full(
 /// that a batch is assembled and holds it while the base is moved. It runs in no other
 /// checkout (not a task's own worktree, nor a detached one MASON makes).
 pub fn world_assembled(extra: &dyn Fn(&Scratch) -> String, hook: &str, test_cmd: &str) -> W {
+    world_assembled_in("window = \"1s\"\n", extra, hook, test_cmd)
+}
+
+/// `world_assembled` with the landing config given.
+pub fn world_assembled_in(
+    landing_toml: &str,
+    extra: &dyn Fn(&Scratch) -> String,
+    hook: &str,
+    test_cmd: &str,
+) -> W {
     let hook = format!("case \"$(git rev-parse --abbrev-ref HEAD)\" in mason/int/*) {hook};; esac");
-    world_full_window(
-        "window = \"1s\"\n",
-        extra,
-        &[],
-        test_cmd,
-        true,
-        true,
-        Some(&hook),
-    )
+    world_full_window(landing_toml, extra, &[], test_cmd, true, true, Some(&hook))
 }
 
 /// A world whose landing queue forms a batch as soon as no other task is moving (#731), the

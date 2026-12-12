@@ -9,9 +9,10 @@
 //! owner said `--no-review`, [`REVIEW`]) and lands by the project's landing mode. What it records
 //! is kept as the task's overrides: who submitted it and from which branch.
 //!
-//! A branch that changes a protected path (`.github/workflows/**` included) waits for the owner
-//! before its test step ([`crate::selfguard::gate_submitted`]); once approved, a remote run uses
-//! the workflows the branch itself changed ([`workflows_from_branch`], decision 2019).
+//! A branch that changes a protected path (`.github/workflows/**` included) passes
+//! [`crate::selfguard::gate_submitted`] before its test step: it waits for the owner only under
+//! `[self] holds = "owner"`. Once a person approved it, a remote run uses the workflows the
+//! branch itself changed ([`workflows_from_branch`], decision 2019); without that, the base's.
 
 use crate::daemon::{now_ms, Daemon};
 use mason_core::*;
@@ -65,8 +66,12 @@ pub fn workflows_from_branch(d: &Daemon, task: u64) -> bool {
                 .hold(task)
                 .ok()
                 .flatten()
-                .is_some_and(|h| h.approved_by.is_some()))
+                .is_some_and(|h| h.approved_by.as_deref().is_some_and(|by| by != REVIEWED)))
 }
+
+/// Who approves a hold that `holds = "review"` let through without a person
+/// ([`crate::selfguard`]): not an approval that lets a branch's own workflows run.
+pub const REVIEWED: &str = "review";
 
 /// Is `branch` the name MASON gives a task's own branch in `project` (`mason/<project>/t<N>`)?
 pub fn is_task_branch(project: &str, branch: &str) -> bool {

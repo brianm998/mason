@@ -169,7 +169,7 @@ pub fn remote_cfg(d: &Daemon, project: &str) -> Option<RemoteCfg> {
 /// told the project.
 pub fn project_of(d: &Daemon, cwd: &Path) -> Option<String> {
     let key = |p: &Path| -> Option<PathBuf> {
-        let o = Command::new(git::program())
+        let o = git::command_in(p)
             .args(["rev-parse", "--git-common-dir"])
             .current_dir(p)
             .output()
@@ -968,7 +968,7 @@ pub fn run_json(spec: &RunSpec) -> String {
 
 fn git_in(cwd: &Path, index: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
     use std::io::Write;
-    let mut cmd = Command::new(git::program());
+    let mut cmd = git::command_in(cwd);
     cmd.args(["-c", "user.name=MASON", "-c", "user.email=mason@localhost"])
         .args(["-c", "commit.gpgsign=false"])
         .args(args)

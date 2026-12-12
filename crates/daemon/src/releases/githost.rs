@@ -96,7 +96,7 @@ impl GitHost {
                 .map_or(0, |d| d.as_nanos())
         ));
         let plumb = |args: &[&str], input: Option<&str>| -> Result<String, String> {
-            let mut c = git::command();
+            let mut c = git::command_in(self.dir());
             c.current_dir(self.dir())
                 .args(["-c", "user.name=MASON", "-c", "user.email=mason@localhost"])
                 .args(args)
@@ -262,20 +262,23 @@ impl Host for GitHost {
         build: u64,
         tag: &str,
         base_sha: &str,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         if train.branch_model == BranchModel::ReleaseBranch {
             return Err("release-branch trains are not bumped by the runner yet".into());
         }
         let head = self.remote_head()?;
         if head != base_sha {
             // A re-run after a crash finds its own bump already landed.
-            return self.find_bump(base_sha, &head, tag).ok_or_else(|| {
-                format!(
-                    "the base moved from {} to {} since the gate: a landing got there first",
-                    &base_sha[..base_sha.len().min(10)],
-                    &head[..head.len().min(10)]
-                )
-            });
+            return self
+                .find_bump(base_sha, &head, tag)
+                .map(Some)
+                .ok_or_else(|| {
+                    format!(
+                        "the base moved from {} to {} since the gate: a landing got there first",
+                        &base_sha[..base_sha.len().min(10)],
+                        &head[..head.len().min(10)]
+                    )
+                });
         }
         let (vrules, brules) = Self::rules(train);
         let mut files: BTreeMap<String, String> = BTreeMap::new();
@@ -301,14 +304,15 @@ impl Host for GitHost {
         // What did not change is not committed.
         changed.retain(|k, v| self.show_at(base_sha, k).as_deref() != Some(v.as_str()));
         if changed.is_empty() {
-            return Err("the version and build files already hold these values".into());
+            // Nothing to commit: the build is tagged on the base itself.
+            return Ok(None);
         }
         let msg = format!(
             "Release {tag}\n\nVersion {version}, build {build}. By MASON's release runner."
         );
         let commit = self.commit_files(base_sha, &changed, &msg)?;
         self.land(&commit, base_sha)?;
-        Ok(commit)
+        Ok(Some(commit))
     }
 
     fn landed_since(&self, sha: &str) -> Result<Option<u64>, String> {

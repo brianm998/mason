@@ -23,8 +23,8 @@ for _ in $(seq 1 100); do
 done
 "${m[@]}" status >/dev/null 2>&1 || { echo "masond never answered" >&2; exit 1; }
 port=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["port"])' "$d/daemon.json")
-refuse() { curl -s -X POST "http://127.0.0.1:$port/debug/store-writes?refuse=$1" >/dev/null; }
-alerts_json() { curl -s "http://127.0.0.1:$port/alerts"; }
+refuse() { curl -H "x-mason-secret: $(cat "$d/owner.secret")" -s -X POST "http://127.0.0.1:$port/debug/store-writes?refuse=$1" >/dev/null; }
+alerts_json() { curl -H "x-mason-secret: $(cat "$d/owner.secret")" -s "http://127.0.0.1:$port/alerts"; }
 
 echo "== 1. writes refused: the disk alert is still shown, with a note"
 refuse 1
