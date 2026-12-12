@@ -775,6 +775,8 @@ mod tests {
             reuse_green: false,
             reuse_full_hours: 24,
             hold_back_ignore: Vec::new(),
+            ssh_command: None,
+            credential_helper: None,
             card_rewriter: None,
             overlay_text: String::new(),
             services: Default::default(),

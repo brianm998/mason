@@ -733,7 +733,7 @@ fn run_hosted_resuming(
                     &env,
                     nid,
                     &mut refused,
-                    place.map(|(_, s)| s),
+                    place,
                 )?
             }
             crate::remote::Executor::Local => None,
@@ -764,7 +764,7 @@ fn run_hosted_resuming(
                     &env,
                     &room.nid,
                     &mut refused,
-                    place.map(|(_, s)| s),
+                    place,
                 )? {
                     return Ok(ran);
                 }
@@ -958,7 +958,7 @@ fn off_machine_until_placed(
             )?,
             rm::Executor::Node { nid, .. } => run_on_node(
                 d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env, nid,
-                refused, suite,
+                refused, place,
             )?,
             rm::Executor::Local => None,
         };
@@ -980,7 +980,7 @@ fn off_machine_until_placed(
             if let Some(room) = crate::nodes::best_room(d, project, suite) {
                 ran = run_on_node(
                     d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env,
-                    &room.nid, refused, suite,
+                    &room.nid, refused, place,
                 )?;
             }
         }
@@ -1228,7 +1228,7 @@ fn run_on_node(
     env: &[(String, String)],
     nid: &str,
     refused: &mut Option<String>,
-    placed: Option<&Suite>,
+    place: Option<(Option<TaskId>, &Suite)>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let Some(base_ref) = rm::base_ref_of(d, project) else {
@@ -1241,7 +1241,7 @@ fn run_on_node(
     );
     // A rerun watches no suite: it is still that suite's, for what a node needs to run it.
     if spec.suite.is_empty() {
-        spec.suite = placed.map(|s| s.name.clone()).unwrap_or_default();
+        spec.suite = place.map(|(_, s)| s.name.clone()).unwrap_or_default();
     }
     let stop = || match check() {
         Stop::No => None,
@@ -1270,16 +1270,56 @@ fn run_on_node(
             suite_counts(d, run, &name, l);
         }
     };
-    match crate::node_exec::execute(
-        d,
-        Some(nid),
-        &spec,
-        cwd,
-        &base_ref,
-        log_dir,
-        &stop,
-        &mut on_output,
-    ) {
+    // A task's test step of a suite with shards is split as its checks are: the shards the node
+    // has no room for go to GitHub (#2429). The suite decides it, not the node.
+    let outcome = match place.filter(|(t, _)| t.is_some()) {
+        Some((task, suite)) => {
+            let guard = check.clone();
+            let cs = crate::hostedcheck::CheckSpec {
+                id_prefix: id.to_string(),
+                log_dir: log_dir.to_path_buf(),
+                cmd: cmd.to_string(),
+                build: build.map(str::to_string),
+                cwd: cwd.to_path_buf(),
+                env: env.to_vec(),
+                limit,
+                tree: crate::hostedcheck::tree_key(cwd),
+                stop: Some(Arc::new(move || match guard() {
+                    Stop::No => None,
+                    _ => Some("the step's run ended".to_string()),
+                })),
+                holds: Default::default(),
+                label: format!(
+                    "{} {id}",
+                    task.map_or_else(String::new, |t| format!("#{}", t.0))
+                ),
+                place: Some((task, Box::new(suite.clone()))),
+                global: false,
+            };
+            crate::hostedcheck::execute_on_node(
+                d,
+                &cs,
+                project,
+                &spec,
+                nid,
+                &base_ref,
+                &stop,
+                &mut on_output,
+            )
+            .0
+        }
+        None => crate::node_exec::execute(
+            d,
+            Some(nid),
+            &spec,
+            cwd,
+            &base_ref,
+            log_dir,
+            &stop,
+            &mut on_output,
+        ),
+    };
+    match outcome {
         Ok(rm::Outcome::Done(f)) => {
             let ran = remote_ran(f, watch);
             if let (Some(r), Some(w), true) = (run, watch, build.is_some() && ran.code == 0) {
@@ -2536,6 +2576,43 @@ pub(crate) fn exit_only_paths_command(command: &str, paths: &[String]) -> String
         "MASON_EXIT_ONLY='{}' {command}",
         list.replace('\'', "'\\''")
     )
+}
+
+/// The exit scripts a landing batch runs (decision 2200): the union of what its members add or
+/// edit (`own`, from the batch's diff) and what was red for a member in its last round (`red`),
+/// as sorted paths, each once. The coverage map is not read: the nightly run has the whole set.
+pub fn landing_exit_scripts(own: &[String], red: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = own.iter().chain(red.iter()).cloned().collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The note a landing batch records for an exit suite that has no script to run.
+pub const LANDING_NO_EXIT: &str = "no exit scripts in the batch";
+
+/// `suite` (an exit tier suite running the changed-exit-scripts runner) narrowed to `list`
+/// (decision 2200): its command and shard command get `MASON_EXIT_ONLY`. An empty list is `Err`
+/// with the note to record and runs nothing: an empty `MASON_EXIT_ONLY` must never mean "every
+/// script". The copy is marked narrowed, so it records no evidence.
+pub fn narrow_exit_for_landing(suite: &Suite, list: &[String]) -> Result<(Suite, String), String> {
+    if list.is_empty() {
+        return Err(format!("{}: {BATCH_NOT_RUN}{LANDING_NO_EXIT}", suite.name));
+    }
+    let mut s = suite.clone();
+    s.command = exit_only_paths_command(&suite.command, list);
+    s.shard_command = suite
+        .shard_command
+        .as_deref()
+        .map(|sc| exit_only_paths_command(sc, list));
+    s.min_tests = 1;
+    s.narrowed = true;
+    let note = format!(
+        "{}: narrowed to the batch's own {} script(s); the nightly full run has the rest",
+        suite.name,
+        list.len()
+    );
+    Ok((s, note))
 }
 
 /// The exit scripts a task's test step runs (decision 1762), as paths: the ones its change adds or
@@ -12710,5 +12787,62 @@ mod executed_proof_tests {
             "{:?}",
             j.verdict
         );
+    }
+}
+
+#[cfg(test)]
+mod landing_exit_tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn exit_suite() -> Suite {
+        let mut s = Suite::new(
+            "exit-scripts-landing",
+            "bash scripts/run-changed-exit-scripts.sh",
+            mason_testing::ParserKind::Regex,
+        );
+        s.min_tests = 3;
+        s
+    }
+
+    #[test]
+    fn an_empty_union_runs_nothing_and_says_so() {
+        assert!(landing_exit_scripts(&[], &[]).is_empty());
+        let why = narrow_exit_for_landing(&exit_suite(), &[]).unwrap_err();
+        assert!(
+            why.contains("not run: no exit scripts in the batch"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn two_members_editing_one_script_name_it_once() {
+        let own = v(&[
+            "scripts/exit/s2.sh",
+            "scripts/exit/s1.sh",
+            "scripts/exit/s2.sh",
+        ]);
+        let red = v(&["scripts/exit/s1.sh", "scripts/exit/s9.sh"]);
+        assert_eq!(
+            landing_exit_scripts(&own, &red),
+            v(&[
+                "scripts/exit/s1.sh",
+                "scripts/exit/s2.sh",
+                "scripts/exit/s9.sh"
+            ])
+        );
+    }
+
+    #[test]
+    fn the_narrowed_suite_names_its_scripts_and_records_no_evidence() {
+        let (s, _) = narrow_exit_for_landing(&exit_suite(), &v(&["scripts/exit/s1.sh"])).unwrap();
+        assert!(s
+            .command
+            .starts_with("MASON_EXIT_ONLY='scripts/exit/s1.sh' "));
+        assert!(s.narrowed);
+        assert_eq!(s.min_tests, 1);
     }
 }

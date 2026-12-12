@@ -388,8 +388,9 @@ pub trait GitHostAdapter: Send + Sync {
     fn capabilities(&self) -> HostCaps;
     fn open_pr(&self, base: &str, head: &str, title: &str, body: &str) -> Result<PrRef, ApiError>;
     fn pr_status(&self, number: u64) -> Result<PrStatus, ApiError>;
-    /// Merge once checks and review allow. Refused (`Invalid`) otherwise.
-    fn merge_pr(&self, number: u64) -> Result<(), ApiError>;
+    /// Merge once checks and review allow. Refused (`Invalid`) otherwise, and when the PR's head
+    /// is no longer `sha`: only the verified commit may land.
+    fn merge_pr(&self, number: u64, sha: &str) -> Result<(), ApiError>;
     /// Hand the PR to the host's own merge queue.
     fn enqueue(&self, number: u64) -> Result<(), ApiError>;
     fn close_pr(&self, number: u64) -> Result<(), ApiError>;
@@ -902,7 +903,7 @@ mod create_repo_tests {
         fn pr_status(&self, _: u64) -> Result<PrStatus, ApiError> {
             unreachable!()
         }
-        fn merge_pr(&self, _: u64) -> Result<(), ApiError> {
+        fn merge_pr(&self, _: u64, _: &str) -> Result<(), ApiError> {
             unreachable!()
         }
         fn enqueue(&self, _: u64) -> Result<(), ApiError> {

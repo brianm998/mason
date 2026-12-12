@@ -10,6 +10,8 @@ use std::time::Duration;
 
 pub struct Daemon {
     pub port: u16,
+    /// The loopback owner secret (`owner.secret` beside `daemon.json`).
+    secret: String,
     data_dir: std::path::PathBuf,
 }
 
@@ -47,8 +49,20 @@ pub fn find(data_dir: &Path) -> Result<Daemon, CallError> {
             info.display()
         )));
     }
+    let secret_file = data_dir.join("owner.secret");
+    let secret = std::fs::read_to_string(&secret_file)
+        .map_err(|e| {
+            CallError::Io(format!(
+                "cannot read the owner secret {}: {e}. The running masond may be older than the \
+                 secret: restart it.",
+                secret_file.display()
+            ))
+        })?
+        .trim()
+        .to_string();
     Ok(Daemon {
         port: v["port"].as_u64().unwrap_or(0) as u16,
+        secret,
         data_dir: data_dir.to_path_buf(),
     })
 }
@@ -63,27 +77,33 @@ fn client_name(task: Option<&str>) -> String {
 }
 
 impl Daemon {
+    /// A client socket to this daemon, carrying the owner secret.
+    pub fn connect(
+        &self,
+        enc: mason_protocol::Encoding,
+    ) -> Result<mason_protocol::client::Client, String> {
+        mason_protocol::client::Client::connect_with(self.port, enc, &self.secret)
+    }
+
     /// One call, over the same WebSocket protocol the monitors use (Part 16):
     /// connect, say hello asking for no views, send the command, read its
     /// result. Everything a monitor can do goes through here.
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, CallError> {
         use mason_protocol::{command, Command, Encoding, Raw};
-        let mut c = match mason_protocol::client::Client::connect(self.port, Encoding::Json) {
+        let mut c = match self.connect(Encoding::Json) {
             Ok(c) => c,
             Err(first) => {
                 // The daemon may have restarted between reading daemon.json and
                 // connecting: read it again, once, and try the new address.
                 std::thread::sleep(Duration::from_millis(200));
                 let again = find(&self.data_dir)?;
-                mason_protocol::client::Client::connect(again.port, Encoding::Json).map_err(
-                    |second| {
-                        CallError::NotRunning(if again.port == self.port {
-                            first
-                        } else {
-                            second
-                        })
-                    },
-                )?
+                again.connect(Encoding::Json).map_err(|second| {
+                    CallError::NotRunning(if again.port == self.port {
+                        first
+                    } else {
+                        second
+                    })
+                })?
             }
         };
         c.named(&client_name(std::env::var("MASON_TASK").ok().as_deref()));
@@ -120,6 +140,24 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_reads_the_owner_secret_and_says_so_when_it_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        std::fs::write(
+            dir.path().join("daemon.json"),
+            format!(r#"{{"pid":{pid},"port":4000}}"#),
+        )
+        .unwrap();
+        match find(dir.path()) {
+            Err(CallError::Io(m)) => assert!(m.contains("owner.secret"), "{m}"),
+            _ => panic!("a missing secret must be an error"),
+        }
+        std::fs::write(dir.path().join("owner.secret"), "abc\n").unwrap();
+        let d = find(dir.path()).ok().unwrap();
+        assert_eq!((d.port, d.secret.as_str()), (4000, "abc"));
+    }
 
     #[test]
     fn a_tasks_step_names_its_task() {

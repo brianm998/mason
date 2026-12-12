@@ -160,6 +160,16 @@ fn run_group(template: &str, g: &str, both: &dyn Fn(&str, &str) -> String) -> St
     }
 }
 
+/// What a narrowing gives: the narrowing, its notes, the deferred picks, each binary's pick, and
+/// the libtest filters the pick names apart from the smoke set (#2374).
+type Narrowed5 = (
+    Narrow,
+    Vec<String>,
+    Vec<String>,
+    Vec<crate::affected::BinPick>,
+    Vec<String>,
+);
+
 /// The packages of a plain whole-package group (`-p a`, `--package a -p b`, `--package=a`): one
 /// that names packages and nothing else, no target, kind flag or filter. `None` for any other.
 pub fn plain_packages(group: &str) -> Option<Vec<String>> {
@@ -383,12 +393,8 @@ pub fn narrow_with(
     fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
     narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
-        .map(|(n, notes, deferred, _)| (n, notes, deferred))
+        .map(|(n, notes, deferred, _, _)| (n, notes, deferred))
 }
-
-/// A pick: what to run, the notes on it, the impact picks deferred to landing, and the libtest
-/// filters it names apart from the smoke set.
-pub type Picked = (Narrow, Vec<String>, Vec<String>, Vec<String>);
 
 /// [`narrow_with`] that also returns the libtest filters the pick names, apart from the smoke set.
 /// Empty when any picked group runs a whole target or package, since the names of what runs are
@@ -401,8 +407,27 @@ pub fn narrow_with_selected(
     named: &str,
     budget: Option<&crate::affected::Budget>,
     fine: bool,
-) -> Result<Picked, String> {
+) -> Result<(Narrow, Vec<String>, Vec<String>, Vec<String>), String> {
     narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
+        .map(|(n, notes, deferred, _, selected)| (n, notes, deferred, selected))
+}
+
+/// [`narrow_with`] with how each test binary was decided (`mason check --explain`, the replay):
+/// the narrowing and its [`crate::affected::BinPick`]s. `old_rev` names the tree the paths are
+/// compared with (the merge base with `origin/develop` when `None`).
+#[allow(clippy::too_many_arguments)]
+pub fn narrow_explained(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+    budget: Option<&crate::affected::Budget>,
+    fine: bool,
+    old_rev: Option<&str>,
+) -> Result<(Narrow, Vec<crate::affected::BinPick>), String> {
+    narrow_with_old(wt, paths, tests, smoke, named, budget, fine, old_rev)
+        .map(|(n, _, _, bins, _)| (n, bins))
 }
 
 /// [`narrow_noted`] with the text each path is compared with taken from `old_rev`, not from the
@@ -418,7 +443,7 @@ pub fn narrow_against(
     old_rev: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
     narrow_with_old(wt, paths, tests, smoke, named, None, false, Some(old_rev))
-        .map(|(n, notes, _, _)| (n, notes))
+        .map(|(n, notes, _, _, _)| (n, notes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,10 +456,10 @@ fn narrow_with_old(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
     old_rev: Option<&str>,
-) -> Result<Picked, String> {
+) -> Result<Narrowed5, String> {
     if !tests {
         return changed_packages(wt, paths)
-            .map(|p| (Narrow::Packages(p), vec![], vec![], vec![]))
+            .map(|p| (Narrow::Packages(p), vec![], vec![], vec![], vec![]))
             .ok_or_else(|| "no packages found for your changes".to_string());
     }
     // No path left for this suite (docs and client files only) runs the smoke set alone.
@@ -499,10 +524,20 @@ fn narrow_with_old(
         }
     }
     let mut notes: Vec<String> = groups.values().flat_map(|g| g.notes.clone()).collect();
-    let bins: Vec<crate::affected::BinPick> =
+    let mut bins: Vec<crate::affected::BinPick> =
         groups.values().flat_map(|g| g.picks.clone()).collect();
     if !bins.is_empty() {
         notes.insert(0, crate::affected::summary(&bins));
+    }
+    // A package run whole for its manifest or build script has no binary pick: say it too.
+    for (name, g) in &groups {
+        if let (true, Some(why)) = (g.whole, &g.whole_why) {
+            bins.push(crate::affected::BinPick {
+                id: format!("{name} (package)"),
+                whole: Some(why.clone()),
+                ..Default::default()
+            });
+        }
     }
     let deferred: Vec<String> = groups.values().flat_map(|g| g.deferred.clone()).collect();
     let mut runs = crate::affected::render(&groups);
@@ -510,7 +545,7 @@ fn narrow_with_old(
     if runs.is_empty() {
         return Err("no test target reads what changed".to_string());
     }
-    Ok((Narrow::Targets(runs), notes, deferred, selected))
+    Ok((Narrow::Targets(runs), notes, deferred, bins, selected))
 }
 
 /// What `run_check unit` runs (a suite whose `check` is `unit`): the library unit tests of the

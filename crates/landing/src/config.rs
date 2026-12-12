@@ -160,6 +160,9 @@ pub struct LandingConfig {
     /// light-tier session, gated by the marker check and the dropped-line audit, before the task
     /// is deferred or sent back to development. A `resolver` command takes precedence.
     pub agent_resolver: bool,
+    /// `append_only = [paths]` (task 2373): files that may only grow. A change must keep the
+    /// base's lines first and unchanged (comments and blank lines aside), or it is sent back.
+    pub append_only: Vec<String>,
     /// `json_union = [globs]` (#1550): conflicted JSON files matching one are merged key-wise
     /// before the resolver runs, when no key was changed differently on both sides.
     pub json_union: Vec<String>,
@@ -232,6 +235,7 @@ impl Default for LandingConfig {
             ],
             resolver: None,
             agent_resolver: false,
+            append_only: vec![],
             json_union: vec![],
             resolve: Default::default(),
             max_fold: 3,
@@ -326,6 +330,7 @@ pub const TOP: &[&str] = &[
     "on_red",
     "resolver",
     "agent_resolver",
+    "append_only",
     "json_union",
     "resolve",
     "max_fold",
@@ -430,6 +435,14 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "agent_resolver" => match v.as_bool() {
                 Some(b) => c.agent_resolver = b,
                 None => p.push("agent_resolver: must be true or false".into()),
+            },
+            "append_only" => match v.as_array().map(|a| {
+                a.iter()
+                    .map(|x| x.as_str().filter(|s| !s.trim().is_empty()))
+                    .collect::<Option<Vec<_>>>()
+            }) {
+                Some(Some(g)) => c.append_only = g.into_iter().map(String::from).collect(),
+                _ => p.push("append_only: must be a list of file paths".into()),
             },
             "json_union" => match v.as_array().map(|a| {
                 a.iter()

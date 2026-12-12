@@ -6,7 +6,7 @@
 //!
 //! Real git, real suites, the real coordinator. Nothing here asserts a duration.
 
-mod support;
+use crate::support;
 use mason_core::*;
 use support::lw::*;
 use support::*;

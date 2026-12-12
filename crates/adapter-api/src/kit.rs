@@ -45,8 +45,10 @@ pub fn host_kit(h: &dyn GitHostAdapter, s: &HostScenario) -> Vec<String> {
     if pr.number == 0 {
         p.push("a PR has a number".into());
     }
+    let mut head = String::new();
     match h.pr_status(pr.number) {
         Ok(st) => {
+            head = st.head.clone();
             if st.state != PrState::Open {
                 p.push(format!("a new PR is open, not {:?}", st.state));
             }
@@ -64,14 +66,14 @@ pub fn host_kit(h: &dyn GitHostAdapter, s: &HostScenario) -> Vec<String> {
     } else if h.enqueue(pr.number).is_ok() {
         p.push("a host that declares no merge queue must refuse to enqueue".into());
     }
-    if let Err(e) = h.merge_pr(pr.number) {
+    if let Err(e) = h.merge_pr(pr.number, &head) {
         p.push(format!("a green, reviewed PR must merge: {e}"));
     }
     match h.pr_status(pr.number) {
         Ok(st) if st.state == PrState::Merged => {}
         other => p.push(format!("after a merge the PR is Merged, got {other:?}")),
     }
-    if h.merge_pr(pr.number).is_ok() {
+    if h.merge_pr(pr.number, &head).is_ok() {
         p.push("merging a merged PR twice must be refused".into());
     }
     p
@@ -160,7 +162,7 @@ pub fn plain_host_kit(h: &dyn GitHostAdapter) -> Vec<String> {
             "the status of a PR on a plain host must be NotFound, got {other:?}"
         )),
     }
-    if h.merge_pr(1).is_ok() {
+    if h.merge_pr(1, "0").is_ok() {
         p.push("a plain host must refuse to merge a PR".into());
     }
     if h.enqueue(1).is_ok() {

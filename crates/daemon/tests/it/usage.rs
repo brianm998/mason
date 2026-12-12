@@ -13,7 +13,6 @@ use mason_daemon::views::Ctx;
 use mason_daemon::Daemon;
 use mason_protocol::UsageView;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
 use std::sync::Arc;
 use support::*;
 
@@ -63,15 +62,12 @@ fn serve(d: &Arc<Daemon>) -> u16 {
             .map(|p| port = p as u16)
             .is_some()
     });
+    support::remember_secret(port, d);
     port
 }
 
 fn get(port: u16, path: &str) -> Value {
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    write!(s, "GET {path} HTTP/1.0\r\nHost: x\r\n\r\n").unwrap();
-    let mut body = String::new();
-    s.read_to_string(&mut body).unwrap();
-    serde_json::from_str(body.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    serde_json::from_str(&support::http_get(port, path)).unwrap()
 }
 
 fn account<'a>(v: &'a UsageView, name: &str) -> &'a mason_protocol::ProviderStatus {

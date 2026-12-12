@@ -529,6 +529,9 @@ pub struct BinPick {
     pub whole: Option<String>,
     /// Tests by cause; a test can have several.
     pub causes: Vec<(String, usize)>,
+    /// Each picked test with the causes that picked it (empty when the binary runs whole or the
+    /// map does not list its tests): what `mason check --explain` and the replay report.
+    pub tests: Vec<(String, Vec<String>)>,
     /// Set when the filter list was folded to module prefixes to fit: (prefixes, extra tests).
     pub folded: Option<(usize, usize)>,
 }
@@ -1208,6 +1211,22 @@ pub fn select_with(
             picked: n_picked,
             whole: None,
             causes,
+            tests: all_tests
+                .iter()
+                .filter(|t| a.names.iter().any(|n| picks(n, t)))
+                .map(|t| {
+                    let mut why: Vec<String> = a
+                        .why
+                        .iter()
+                        .filter(|(_, fs)| fs.iter().any(|f| picks(f, t)))
+                        .map(|(c, _)| c.clone())
+                        .collect();
+                    if why.is_empty() {
+                        why.push("the map's impact picks".to_string());
+                    }
+                    (t.to_string(), why)
+                })
+                .collect(),
             folded: None,
         };
         let mut names = if filter_chars(&a.names) > MAX_FILTER_CHARS {
@@ -1240,6 +1259,7 @@ pub fn select_with(
                     }
                 }
             }
+            pick.tests.clear();
             pick.whole = Some(match (&a.whole_why, a.whole) {
                 (Some(w), true) => w.clone(),
                 _ if too_long => "too many of its tests are picked to list".to_string(),

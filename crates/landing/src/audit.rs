@@ -237,11 +237,12 @@ fn diff_text(repo: &Path, range: &str) -> Result<String, GitError> {
         "--no-color",
         "--no-renames",
         "--no-ext-diff",
+        "--no-textconv",
         range,
     ];
     // Not `git::run`, which trims: a first or last line must match exactly.
     let out = proc::output(
-        crate::git::command().args(args).current_dir(repo),
+        crate::git::command_in(repo).args(args).current_dir(repo),
         crate::git::default_deadline(),
     );
     match out {
@@ -266,7 +267,7 @@ fn failed(args: &[&str], stderr: String) -> GitError {
 fn file_at(repo: &Path, rev: &str, file: &str) -> Option<String> {
     let spec = format!("{rev}:{file}");
     let o = proc::output(
-        crate::git::command()
+        crate::git::command_in(repo)
             .args(["show", &spec])
             .current_dir(repo),
         crate::git::default_deadline(),
