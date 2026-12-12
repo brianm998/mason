@@ -164,6 +164,7 @@ fn junit(text: &str) -> Vec<Case> {
             name: full,
             status,
             ms: None,
+            credited: false,
         });
         rest = next;
     }
@@ -205,6 +206,7 @@ fn tap_line(r: &Regex, l: &str) -> Option<Case> {
             name,
             status,
             ms: None,
+            credited: false,
         })
     }
 }
@@ -389,6 +391,7 @@ fn playwright(text: &str) -> Result<Vec<Case>, String> {
                 name,
                 status,
                 ms: None,
+                credited: false,
             });
         }
         for child in suite["suites"].as_array().into_iter().flatten() {
@@ -434,6 +437,7 @@ fn cucumber(text: &str) -> Result<Vec<Case>, String> {
                 name,
                 status,
                 ms: None,
+                credited: false,
             });
         }
     }
@@ -446,6 +450,7 @@ fn cucumber(text: &str) -> Result<Vec<Case>, String> {
 pub(crate) struct RegexPair {
     pass: Option<Regex>,
     fail: Option<Regex>,
+    credit: Option<Regex>,
 }
 
 /// The time libtest's `--report-time` appends to a result line: `test a::b ... ok <0.120s>`
@@ -465,10 +470,11 @@ fn regex_pair(suite: &Suite) -> Result<RegexPair, String> {
     };
     let pass = compile(&suite.pass_regex, "pass_regex")?;
     let fail = compile(&suite.fail_regex, "fail_regex")?;
+    let credit = compile(&suite.credit_regex, "credit_regex")?;
     if pass.is_none() && fail.is_none() {
         return Err("the regex parser needs pass_regex or fail_regex".into());
     }
-    Ok(RegexPair { pass, fail })
+    Ok(RegexPair { pass, fail, credit })
 }
 
 /// The location a compiler-style diagnostic names: `path:line:col: error: ...`
@@ -505,6 +511,7 @@ fn regex_line(r: &RegexPair, l: &str) -> Option<Case> {
         .map_or_else(|| l.trim().to_string(), |m| m.as_str().to_string());
     let mut case = Case::pass(name);
     case.ms = duration_ms(l);
+    case.credited = r.credit.as_ref().is_some_and(|c| c.is_match(l));
     Some(case)
 }
 
