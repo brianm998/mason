@@ -6377,7 +6377,13 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     };
     let lock = d.repo_lock(c.project_id);
 
-    let sels = plan(&c.project, &c.def, &c.step, &c.branch);
+    let mut sels = plan(&c.project, &c.def, &c.step, &c.branch);
+    // A suite red for this task in its last landing runs again, even where narrowing would
+    // leave it out.
+    crate::batch_jobs::force_red_suites(
+        &mut sels,
+        &d.store.task_step_reds(c.task.0).unwrap_or_default(),
+    );
     // One sub-count per selected suite, each with the total it is expected to reach.
     let subs: Vec<SubProgress> = sels
         .iter()
@@ -10675,6 +10681,12 @@ pub fn run_over(
             end: End::Ran { res, full },
         }
     };
+    // Two suites side by side would both read the batch's runner units as held and run on the
+    // same ones, and the first to end would free them under the other: give them back now, so
+    // each suite that goes to GitHub asks for its own at the batch's landing rank.
+    if concurrent.iter().filter(|c| **c).count() > 1 {
+        who.cover.release_units();
+    }
     let mut prepared: Vec<Option<Prepared>> = suites.iter().map(|_| None).collect();
     std::thread::scope(|sc| {
         let handles: Vec<_> = suites
