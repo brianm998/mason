@@ -25,7 +25,7 @@ for b in masond step-host mason-mcp fake-claude; do
   ! command -v codesign >/dev/null || codesign -s - -f target/release/$b
 done
 if [ -f crash ]; then
-  printf '#!/bin/sh\n[ "$1" = selftest ] && exec "%s/masond" "$@"\nexit 1\n' "$BINDIR" > target/release/masond
+  printf '#!/bin/sh\n[ "$1" = selftest ] && exec "%s/masond" "$@"\n[ "$1" = compat ] && exec "%s/masond" "$@"\nexit 1\n' "$BINDIR" "$BINDIR" > target/release/masond
   chmod +x target/release/masond
 fi
 if [ -f selftest-fails ]; then
@@ -555,6 +555,10 @@ fn post(s: &Scratch, path: &str, body: &str) -> (String, String) {
     let out = Command::new("curl")
         .args(["-s", "-w", "\n%{http_code}", "-X", "POST"])
         .args(["-H", "content-type: application/json"])
+        .args([
+            "-H",
+            &format!("x-mason-secret: {}", owner_secret_in(&s.data_dir)),
+        ])
         .args(["-d", body])
         .arg(format!("http://127.0.0.1:{port}{path}"))
         .output()

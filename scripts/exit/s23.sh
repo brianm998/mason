@@ -14,6 +14,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s23.XXXXXX); daemon=""; pids=()
+export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() {
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   for p in "${pids[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done
@@ -148,9 +149,9 @@ wait_for 10 "the ack to be listed" bash -c "'$bin/mason' --data-dir '$root/d' --
 sleep 7  # negative check: no reminder after the ack (reminder after = 4s)
 eq "webhooks after ack" "$(count "$root/f/webhook.jsonl")" 3
 m alerts | grep -q "(acknowledged)" || fail "an acknowledged alert is still listed"
-if python3 - "$port" <<'PY'
+if python3 - "$port" "$root/d" <<'PY'
 import json, sys, urllib.request
-r = urllib.request.Request("http://127.0.0.1:%s/alerts/paused::all/ack" % sys.argv[1], data=json.dumps({"as": "somebody-else"}).encode(), headers={"Content-Type": "application/json"})
+r = urllib.request.Request("http://127.0.0.1:%s/alerts/paused::all/ack" % sys.argv[1], data=json.dumps({"as": "somebody-else"}).encode(), headers={"Content-Type": "application/json", "x-mason-secret": open(sys.argv[2] + "/owner.secret").read().strip()})
 try:
     urllib.request.urlopen(r)
 except urllib.error.HTTPError as e:

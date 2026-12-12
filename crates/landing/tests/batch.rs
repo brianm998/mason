@@ -887,3 +887,85 @@ fn the_resolver_command_sees_only_the_allowed_environment() {
     assert!(env.contains("MASON_TASK=2") && env.contains("MASON_CONFLICT_FILES=shared.txt"));
     assert!(env.contains("GIT_TERMINAL_PROMPT=0"));
 }
+
+#[test]
+fn a_commit_made_during_reverify_is_not_promoted() {
+    let fx = Fx::new();
+    let ts = [fx.branch("t1", "a.txt", "a\n")];
+    let b = fx.batch(None, true);
+    let a = b.assemble(&ts, &nop).unwrap();
+    land_elsewhere(&fx, "z.txt");
+    let before = fx.origin_main();
+    let wt = fx.int_wt.clone();
+    let f = b
+        .finish(
+            &a,
+            &mut |_| {
+                write_commit(&wt, "sneaky.txt", "x\n");
+                true
+            },
+            &nop,
+        )
+        .unwrap()
+        .unwrap();
+    let Finish::Tampered {
+        expected,
+        found,
+        dirty,
+    } = f
+    else {
+        panic!("{f:?}")
+    };
+    assert_ne!(expected, found);
+    assert!(dirty.is_empty());
+    assert_eq!(fx.origin_main(), before);
+}
+
+#[test]
+fn a_tracked_file_changed_during_reverify_is_not_promoted() {
+    let fx = Fx::new();
+    let ts = [fx.branch("t1", "a.txt", "a\n")];
+    let b = fx.batch(None, true);
+    let a = b.assemble(&ts, &nop).unwrap();
+    land_elsewhere(&fx, "z.txt");
+    let before = fx.origin_main();
+    let wt = fx.int_wt.clone();
+    let f = b
+        .finish(
+            &a,
+            &mut |_| {
+                std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
+                true
+            },
+            &nop,
+        )
+        .unwrap()
+        .unwrap();
+    let Finish::Tampered {
+        expected,
+        found,
+        dirty,
+    } = f
+    else {
+        panic!("{f:?}")
+    };
+    assert_eq!(expected, found);
+    assert!(dirty.iter().any(|l| l.contains("a.txt")), "{dirty:?}");
+    assert_eq!(fx.origin_main(), before);
+}
+
+#[test]
+fn a_clean_fold_and_reverify_promotes_the_post_fold_merge_commit() {
+    let fx = Fx::new();
+    let ts = [fx.branch("t1", "a.txt", "a\n")];
+    let b = fx.batch(None, true);
+    let a = b.assemble(&ts, &nop).unwrap();
+    land_elsewhere(&fx, "z.txt");
+    let f = b.finish(&a, &mut |_| true, &nop).unwrap().unwrap();
+    let Finish::Promoted { commit, folds } = f else {
+        panic!("{f:?}")
+    };
+    assert_eq!(folds, 1);
+    assert_ne!(commit, a.head);
+    assert_eq!(fx.origin_main(), commit);
+}

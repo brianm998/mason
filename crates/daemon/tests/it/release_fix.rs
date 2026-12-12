@@ -108,8 +108,8 @@ impl Host for Stub {
         _b: u64,
         _tag: &str,
         _base: &str,
-    ) -> Result<String, String> {
-        Ok("bump".into())
+    ) -> Result<Option<String>, String> {
+        Ok(Some("bump".into()))
     }
     fn revert_bump(&self, _c: &str) -> Result<(), String> {
         Ok(())

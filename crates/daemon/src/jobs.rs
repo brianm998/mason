@@ -946,8 +946,9 @@ fn execute(c: &Ctx, step: State) {
         return;
     }
     // A branch handed over with `mason task submit` that changes a protected path (a workflow
-    // included) waits for the owner before its tests run, holding nothing while it waits: the
-    // tests then run the workflows the branch changed (decision 2019).
+    // included) is judged before its tests run; under `[self] holds = "owner"` it waits for the
+    // owner, holding nothing while it waits, and the tests then run the workflows the branch
+    // changed (decision 2019).
     if c.step.kind == StepType::Test && crate::submit::is_submitted(&c.d, c.task.0) {
         match crate::selfguard::gate_submitted(c) {
             crate::selfguard::Gate::Gone => return,

@@ -18,7 +18,7 @@ owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 port() { sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json"; }
 http() {  # WHO PATH JSON -> prints the status code
-  curl -s -o "$root/last.json" -w '%{http_code}' -X POST "http://127.0.0.1:$(port)$2" \
+  curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s -o "$root/last.json" -w '%{http_code}' -X POST "http://127.0.0.1:$(port)$2" \
     -H 'content-type: application/json' -H "x-mason-as: $1" -d "$3"
 }
 field() {  # JSON-FILE PYTHON-EXPR over `j`
