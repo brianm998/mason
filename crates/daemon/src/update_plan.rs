@@ -47,6 +47,9 @@ impl Priority {
 pub const DEFAULT_NORMAL_MAX_WAIT_S: u64 = 4 * 3600;
 /// A takeover that would interrupt this many things or fewer counts as cheap.
 pub const DEFAULT_COST_MAX: u32 = 0;
+/// Seconds after a takeover during which the new daemon is still recovering its test steps,
+/// checks and batches, so a zero cost means "not resumed yet", not "nothing to interrupt".
+pub const DEFAULT_SETTLE_S: u64 = 900;
 pub const DEFAULT_OFFPEAK: &str = "01:00-06:00";
 
 /// Paths that decide a change's weight; entries are `dir/` prefixes, `*suffix` endings or
@@ -55,6 +58,8 @@ pub fn default_none() -> Vec<String> {
     [
         "docs/",
         "clients/",
+        // Exit scripts run from the task's worktree, never from the runtime.
+        "scripts/exit/",
         ".github/",
         "*.md",
         "LICENSE",
@@ -77,6 +82,8 @@ pub struct AutoCfg {
     /// so masond starts none of its own until the owner turns this on.
     pub enabled: bool,
     pub normal_max_wait_s: u64,
+    /// After a takeover, how long a zero cost does not count as "nothing to interrupt".
+    pub settle_s: u64,
     /// The least gap after a takeover before an urgent update goes (`urgent_min_gap_s`); `None`
     /// uses `min_gap_s`, 0 goes at once.
     pub urgent_min_gap_s: Option<u64>,
@@ -94,6 +101,7 @@ impl Default for AutoCfg {
         AutoCfg {
             enabled: false,
             normal_max_wait_s: DEFAULT_NORMAL_MAX_WAIT_S,
+            settle_s: DEFAULT_SETTLE_S,
             urgent_min_gap_s: None,
             offpeak: parse_window(DEFAULT_OFFPEAK),
             cost_max: DEFAULT_COST_MAX,
@@ -127,6 +135,9 @@ impl AutoCfg {
         }
         if let Some(n) = int("normal_max_wait_s") {
             c.normal_max_wait_s = n;
+        }
+        if let Some(n) = int("settle_s") {
+            c.settle_s = n;
         }
         if let Some(n) = int("urgent_min_gap_s") {
             c.urgent_min_gap_s = Some(n);
@@ -487,7 +498,12 @@ fn gap_wait(cfg: &AutoCfg, i: &DecideInput) -> Option<Verdict> {
     };
     let last = i.last_takeover_ms?;
     let end = last.saturating_add(gap_s.saturating_mul(1000));
-    if gap_s == 0 || i.now_ms >= end || (i.cost.total() == 0 && !i.cost.exclusive) {
+    if gap_s == 0 || i.now_ms >= end {
+        return None;
+    }
+    // Right after a takeover nothing has resumed yet, so a zero cost proves nothing.
+    let settled = i.now_ms >= last.saturating_add(cfg.settle_s.saturating_mul(1000));
+    if settled && i.cost.total() == 0 && !i.cost.exclusive {
         return None;
     }
     let ago_min = i.now_ms.saturating_sub(last) / 60_000;
@@ -498,6 +514,12 @@ fn gap_wait(cfg: &AutoCfg, i: &DecideInput) -> Option<Verdict> {
         ),
         latest_ms: end,
     })
+}
+
+/// Inside the settle time after a takeover, recovered work has not restarted.
+fn in_settle(cfg: &AutoCfg, i: &DecideInput) -> bool {
+    i.last_takeover_ms
+        .is_some_and(|l| i.now_ms < l.saturating_add(cfg.settle_s.saturating_mul(1000)))
 }
 
 pub fn decide(cfg: &AutoCfg, i: &DecideInput) -> Verdict {
@@ -515,7 +537,7 @@ pub fn decide(cfg: &AutoCfg, i: &DecideInput) -> Verdict {
         },
         Priority::Normal => {
             let latest = i.since_ms.saturating_add(cfg.normal_max_wait_s * 1000);
-            if i.cost.total() <= cfg.cost_max {
+            if i.cost.total() <= cfg.cost_max && !in_settle(cfg, i) {
                 Verdict::Go("a takeover interrupts nothing".into())
             } else if i.now_ms >= latest {
                 Verdict::Go("the longest wait is over".into())
@@ -530,7 +552,7 @@ pub fn decide(cfg: &AutoCfg, i: &DecideInput) -> Verdict {
             let window = cfg.offpeak;
             if window.is_some_and(|w| in_window(w, i.minute)) {
                 Verdict::Go("the off-peak window".into())
-            } else if i.quiet && i.cost.total() == 0 {
+            } else if i.quiet && i.cost.total() == 0 && !in_settle(cfg, i) {
                 Verdict::Go("a quiet machine".into())
             } else {
                 let latest_ms = window.map_or(0, |w| {
@@ -1838,6 +1860,34 @@ mod tests {
         // Past the gap, as before.
         let i = gap_input(Priority::Normal, Cost::default(), 121);
         assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+    }
+
+    #[test]
+    fn zero_cost_right_after_a_takeover_still_waits_for_the_gap() {
+        let c = AutoCfg::default();
+        // 2 min after the takeover, nothing resumed yet: cost 0 proves nothing.
+        let i = gap_input(Priority::Normal, Cost::default(), 2);
+        assert!(
+            matches!(decide(&c, &i), Verdict::Wait { latest_ms, .. } if latest_ms == 100_000_000 + 118 * 60_000)
+        );
+        // Off-peak window and a quiet machine wait too.
+        let i = DecideInput {
+            minute: 2 * 60,
+            quiet: true,
+            ..gap_input(Priority::OffPeak, Cost::default(), 2)
+        };
+        assert!(matches!(decide(&c, &i), Verdict::Wait { .. }));
+        // Past the settle time with cost 0: as today.
+        let i = gap_input(Priority::Normal, Cost::default(), 16);
+        assert!(matches!(decide(&c, &i), Verdict::Go(_)));
+    }
+
+    #[test]
+    fn a_range_changing_only_exit_scripts_weighs_nothing() {
+        let r = Rules::resolve(&AutoCfg::default(), None);
+        let f = |p: &str| vec![p.to_string()];
+        assert_eq!(classify_paths(&f("scripts/exit/s1.sh"), &r), Priority::None);
+        assert_eq!(classify_paths(&f("scripts/run.sh"), &r), Priority::OffPeak);
     }
 
     #[test]
