@@ -5026,7 +5026,7 @@ fn hostname() -> String {
         .unwrap_or_default()
 }
 
-/// Use a key for the project's remote: write the repository's `core.sshCommand`, unlock the key
+/// Use a key for the project's remote: write the project's `ssh_command` in its registration file, unlock the key
 /// (a dialog on this host), probe. A probe that gets through lifts the hold. No passphrase is
 /// ever a field of this request.
 async fn ssh_key_choose(

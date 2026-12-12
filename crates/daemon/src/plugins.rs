@@ -100,7 +100,7 @@ impl Scan {
 
 fn blob(repo: &Path, object: &str) -> Option<Vec<u8>> {
     let out = mason_landing::proc::output(
-        mason_landing::git::command()
+        mason_landing::git::command_in(repo)
             .args(["cat-file", "blob", object])
             .current_dir(repo),
         mason_landing::git::default_deadline(),
@@ -116,7 +116,7 @@ pub fn scan_commit(repo: &Path, commit: &str) -> Scan {
         extensions: vec![],
     };
     let Ok(out) = mason_landing::proc::output(
-        mason_landing::git::command()
+        mason_landing::git::command_in(repo)
             .args([
                 "ls-tree",
                 "-r",

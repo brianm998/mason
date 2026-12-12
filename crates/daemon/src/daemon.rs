@@ -383,10 +383,11 @@ impl Daemon {
             crate::config::load_targets(&cfg.config_dir)?,
             &cfg.data_dir.join("locks"),
         )?;
-        let registry = projects
+        let registry: BTreeMap<ProjectId, &'static ProjectCfg> = projects
             .into_iter()
             .map(|(k, v)| (k, &*Box::leak(Box::new(v))))
             .collect();
+        crate::ssh_keys::apply_registrations(&cfg.data_dir, registry.values().copied());
         let d = Arc::new(Daemon {
             store,
             registry: std::sync::RwLock::new(registry),
@@ -792,6 +793,15 @@ impl Daemon {
                     self.landing().clear(pid, "tracker");
                 }
             }
+            if changed
+                .iter()
+                .any(|k| k == "ssh_command" || k == "credential_helper")
+            {
+                crate::ssh_keys::apply_registrations(
+                    &self.cfg.data_dir,
+                    self.projects().values().copied(),
+                );
+            }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
         }
         self.poke();
@@ -832,6 +842,7 @@ impl Daemon {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(pid, leaked);
+        crate::ssh_keys::apply_registrations(&self.cfg.data_dir, self.projects().values().copied());
         self.load_definition_of(pid, leaked);
         tracing::info!(project = name, "project registered while running");
         Ok((pid, true))

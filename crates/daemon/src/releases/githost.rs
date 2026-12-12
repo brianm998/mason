@@ -96,7 +96,7 @@ impl GitHost {
                 .map_or(0, |d| d.as_nanos())
         ));
         let plumb = |args: &[&str], input: Option<&str>| -> Result<String, String> {
-            let mut c = git::command();
+            let mut c = git::command_in(self.dir());
             c.current_dir(self.dir())
                 .args(["-c", "user.name=MASON", "-c", "user.email=mason@localhost"])
                 .args(args)

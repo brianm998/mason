@@ -16,7 +16,6 @@ use crate::node_run::{base64_decode, valid_sha, BASE_FAILED, BASE_NOT_SENT};
 use crate::remote::{Fail, Finished, Outcome, RunSpec, StopWhy};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -364,9 +363,8 @@ pub fn plain_relative(p: &str) -> Option<PathBuf> {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let o = Command::new(mason_landing::git::program())
+    let o = mason_landing::git::command_in(cwd)
         .args(args)
-        .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
