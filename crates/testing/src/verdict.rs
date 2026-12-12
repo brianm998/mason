@@ -7,6 +7,7 @@
 //! command's own exit status agrees. Red is classified before anyone is
 //! blamed. The closing verdict of a task ranks worst-first.
 
+use crate::basered::normalise;
 use crate::model::Signature;
 use crate::results::Results;
 use regex::Regex;
@@ -80,6 +81,9 @@ pub enum RedClass {
         tests: Vec<String>,
         excused: Vec<String>,
         flaky: Vec<String>,
+        /// Tests that also fail at the base, but not the way the base fails them: `(test, error
+        /// at the base, error here)`. They are in `tests`; this says why they were not excused.
+        changed: Vec<(String, String, String)>,
     },
 }
 
@@ -92,8 +96,12 @@ pub struct Inputs<'a> {
     /// What still failed on an immediate rerun of the failing tests, if one
     /// was done.
     pub rerun_failing: Option<&'a [String]>,
-    /// What fails at the merge base, if it was checked.
-    pub baseline_failing: Option<&'a [String]>,
+    /// What fails at the merge base, if it was checked: each test with its first error (empty
+    /// when none was recorded; such a test matches by name).
+    pub baseline_failing: Option<&'a [(String, String)]>,
+    /// How each failing test failed here: `(test, first error)`. A test with no entry has no
+    /// error read.
+    pub failing_errors: &'a [(String, String)],
     /// Failures excused by an unexpired quarantine.
     pub quarantined: &'a [String],
 }
@@ -113,6 +121,7 @@ pub fn classify(i: &Inputs) -> RedClass {
     let mut left: Vec<String> = i.failing.to_vec();
     let mut excused: Vec<String> = vec![];
     let mut flaky: Vec<String> = vec![];
+    let mut changed: Vec<(String, String, String)> = vec![];
 
     let (q, rest): (Vec<_>, Vec<_>) = left
         .iter()
@@ -139,7 +148,29 @@ pub fn classify(i: &Inputs) -> RedClass {
     }
 
     if let Some(base) = i.baseline_failing {
-        let (old, new): (Vec<_>, Vec<_>) = left.iter().cloned().partition(|t| base.contains(t));
+        let mut old: Vec<String> = vec![];
+        let mut new: Vec<String> = vec![];
+        for t in &left {
+            let here = i
+                .failing_errors
+                .iter()
+                .find(|(n, _)| n == t)
+                .map_or("", |(_, e)| e.as_str());
+            match base.iter().find(|(n, _)| n == t) {
+                None => new.push(t.clone()),
+                // Nothing recorded at the base: by name, until the entry is renewed with an error.
+                Some((_, e)) if e.is_empty() => old.push(t.clone()),
+                Some((_, e)) => {
+                    let (b, h) = (normalise(e), normalise(here));
+                    if !b.is_empty() && b == h {
+                        old.push(t.clone());
+                    } else {
+                        changed.push((t.clone(), e.clone(), here.to_string()));
+                        new.push(t.clone());
+                    }
+                }
+            }
+        }
         if !old.is_empty() {
             if new.is_empty() {
                 return RedClass::Baseline { tests: old };
@@ -153,6 +184,7 @@ pub fn classify(i: &Inputs) -> RedClass {
         tests: left,
         excused,
         flaky,
+        changed,
     }
 }
 
@@ -323,6 +355,68 @@ mod tests {
         ));
     }
 
+    fn pairs(n: &[String]) -> Vec<(String, String)> {
+        n.iter().map(|t| (t.clone(), String::new())).collect()
+    }
+
+    fn with_errors<'a>(
+        failing: &'a [String],
+        errors: &'a [(String, String)],
+        base: &'a [(String, String)],
+    ) -> Inputs<'a> {
+        Inputs {
+            failing,
+            output: "",
+            signatures: &[],
+            rerun_failing: None,
+            baseline_failing: Some(base),
+            failing_errors: errors,
+            quarantined: &[],
+        }
+    }
+
+    fn e(t: &str, m: &str) -> (String, String) {
+        (t.to_string(), m.to_string())
+    }
+
+    #[test]
+    fn a_base_red_excuses_only_the_same_error() {
+        let f = names(&["a"]);
+        // Same name, same error up to digits and paths: baseline.
+        let base = [e("a", "assertion failed at /x/y.rs:12: left == 3")];
+        let here = [e("a", "assertion failed at /other/z.rs:99: left == 7")];
+        assert_eq!(
+            classify(&with_errors(&f, &here, &base)),
+            RedClass::Baseline { tests: f.clone() }
+        );
+        // Same name, another message: the change's own, with both errors quoted.
+        let here = [e("a", "index out of bounds")];
+        assert_eq!(
+            classify(&with_errors(&f, &here, &base)),
+            RedClass::Product {
+                tests: f.clone(),
+                excused: vec![],
+                flaky: vec![],
+                changed: vec![(
+                    "a".into(),
+                    "assertion failed at /x/y.rs:12: left == 3".into(),
+                    "index out of bounds".into()
+                )],
+            }
+        );
+        // No error read here, but one on record: not excused.
+        assert!(matches!(
+            classify(&with_errors(&f, &[], &base)),
+            RedClass::Product { .. }
+        ));
+        // Nothing recorded at the base: by name.
+        let base = [e("a", "")];
+        assert_eq!(
+            classify(&with_errors(&f, &here, &base)),
+            RedClass::Baseline { tests: f.clone() }
+        );
+    }
+
     fn sig() -> Vec<Signature> {
         vec![Signature {
             name: "no-device".into(),
@@ -336,10 +430,11 @@ mod tests {
         output: &'a str,
         sigs: &'a [Signature],
         rerun: Option<&'a [String]>,
-        base: Option<&'a [String]>,
+        base: Option<&'a [(String, String)]>,
         q: &'a [String],
     ) -> Inputs<'a> {
         Inputs {
+            failing_errors: &[],
             failing,
             output,
             signatures: sigs,
@@ -371,17 +466,18 @@ mod tests {
         );
         // Both still fail, and both fail at the base: baseline.
         assert_eq!(
-            classify(&inputs(&f, "", &[], Some(&f), Some(&f), &[])),
+            classify(&inputs(&f, "", &[], Some(&f), Some(&pairs(&f)), &[])),
             RedClass::Baseline { tests: f.clone() }
         );
         // Both still fail and only one is old: the task owns the other.
         let base = names(&["a"]);
         assert_eq!(
-            classify(&inputs(&f, "", &[], Some(&f), Some(&base), &[])),
+            classify(&inputs(&f, "", &[], Some(&f), Some(&pairs(&base)), &[])),
             RedClass::Product {
                 tests: names(&["b"]),
                 excused: names(&["a"]),
-                flaky: vec![]
+                flaky: vec![],
+                changed: vec![]
             }
         );
         // One flaked, one is real: product, naming only the real one.
@@ -391,7 +487,8 @@ mod tests {
             RedClass::Product {
                 tests: names(&["b"]),
                 excused: vec![],
-                flaky: names(&["a"])
+                flaky: names(&["a"]),
+                changed: vec![]
             }
         );
         // No rerun, no baseline: product.
@@ -400,7 +497,8 @@ mod tests {
             RedClass::Product {
                 tests: f.clone(),
                 excused: vec![],
-                flaky: vec![]
+                flaky: vec![],
+                changed: vec![]
             }
         );
     }
@@ -419,7 +517,8 @@ mod tests {
             RedClass::Product {
                 tests: names(&["b"]),
                 excused: names(&["a"]),
-                flaky: vec![]
+                flaky: vec![],
+                changed: vec![]
             }
         );
     }

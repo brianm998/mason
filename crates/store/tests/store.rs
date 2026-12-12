@@ -1255,6 +1255,68 @@ fn the_first_landing_submission_of_a_run_is_remembered() {
 }
 
 #[test]
+fn a_base_red_entry_keeps_its_error_and_expires_once() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    // First sighting: error, project and a real expiry.
+    assert!(s
+        .ledger_seen_red_with("unit", "a::b", "base", "b1", 10, "boom 1", "proj", 1_000)
+        .unwrap());
+    // A later sighting refreshes last-seen only: the expiry is not pushed out, and an error
+    // already recorded is kept.
+    assert!(!s
+        .ledger_seen_red_with("unit", "a::b", "base", "b2", 900, "other", "proj", 99_000)
+        .unwrap());
+    let r = &s.ledger().unwrap()[0];
+    assert_eq!(
+        (r.first_error.as_str(), r.project.as_str()),
+        ("boom 1", "proj")
+    );
+    assert_eq!((r.expires_at, r.last_seen_ms), (1_000, 900));
+    // Unexpired it is read for excusing; at its expiry it is not.
+    assert_eq!(
+        s.ledger_base_reds("unit", 999).unwrap(),
+        vec![("a::b".to_string(), "boom 1".to_string())]
+    );
+    assert!(s.ledger_base_reds("unit", 1_000).unwrap().is_empty());
+    // An entry recorded with no error gets one from a later sighting.
+    s.ledger_seen_red("unit", "c::d", "base", "b1", 5).unwrap();
+    s.ledger_seen_red_with("unit", "c::d", "base", "b2", 6, "late", "proj", 1)
+        .unwrap();
+    let c = s
+        .ledger()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.test == "c::d")
+        .unwrap();
+    assert_eq!(c.first_error, "late");
+    // Only the base source excuses; an owner quarantine is not in this read.
+    s.put_quarantine("unit", "own", "brian", i64::MAX as u64, "x", 1)
+        .unwrap();
+    assert!(!s
+        .ledger_base_reds("unit", 1)
+        .unwrap()
+        .iter()
+        .any(|(t, _)| t == "own"));
+}
+
+#[test]
+fn the_known_red_freeze_never_replaces_another_sources() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    s.set_ci_freeze("proj", "ci red", None, 1).unwrap();
+    s.set_known_red_freeze("proj", "too many", None, 2).unwrap();
+    let f = &s.freezes().unwrap()[0];
+    assert_eq!((f.source.as_str(), f.reason.as_str()), ("ci", "ci red"));
+    assert!(!s.clear_known_red_freeze("proj").unwrap());
+    s.clear_ci_freeze("proj").unwrap();
+    s.set_known_red_freeze("proj", "too many", Some(7), 3)
+        .unwrap();
+    assert_eq!(s.freezes().unwrap()[0].source, "known-red-ceiling");
+    assert!(s.clear_known_red_freeze("proj").unwrap());
+}
+
+#[test]
 fn the_ledger_adds_one_entry_per_test_and_lifts_only_what_passed() {
     let (_d, p) = db();
     let s = Store::open(&p).unwrap();
