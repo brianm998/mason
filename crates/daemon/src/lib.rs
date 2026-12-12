@@ -104,6 +104,7 @@ pub mod llmpolicy;
 pub mod localmodel;
 pub mod logfmt;
 pub mod longwait;
+pub mod loopback;
 pub mod markers;
 pub mod modelbench;
 pub mod monitor_inplace;

@@ -200,12 +200,28 @@ fn settle(c: &mut Client, screen: &mut Screen, after: u64, demo: bool) -> String
     }
 }
 
+/// `--data-dir D`: where the daemon's `owner.secret` is. Without it no secret is sent, which only
+/// a `--demo` daemon accepts.
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn connect(port: u16, enc: Encoding) -> Result<Client, String> {
+    let secret = match DATA_DIR.get() {
+        Some(d) => std::fs::read_to_string(d.join("owner.secret"))
+            .map_err(|e| format!("cannot read the owner secret in {}: {e}", d.display()))?,
+        None => String::new(),
+    };
+    Client::connect_with(port, enc, &secret)
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         die("usage: conformance features|tokens|mascot|expected|check ...");
     }
     let cmd = args.remove(0);
+    if let Some(dir) = opt(&mut args, "--data-dir") {
+        let _ = DATA_DIR.set(PathBuf::from(dir));
+    }
     match cmd.as_str() {
         "features" => {
             let file = args
@@ -314,7 +330,7 @@ fn main() {
             std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&e.to_string()));
             let actor = opt(&mut args, "--actor").unwrap_or_else(default_actor);
             let now_only = flag(&mut args, "--now");
-            let mut c = Client::connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+            let mut c = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
             c.acting_as(&actor);
             let welcome = c.hello(0, false).unwrap_or_else(|e| die(&e));
             let owner = welcome.owner;
@@ -392,7 +408,7 @@ fn main() {
             let step = opt(&mut args, "--step").unwrap_or_default();
             let out = PathBuf::from(opt(&mut args, "--out").unwrap_or_else(|| die("--out DIR")));
             std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&e.to_string()));
-            let mut c = Client::connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+            let mut c = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
             c.hello(0, false).unwrap_or_else(|e| die(&e));
             c.subscribe_editor(&[ViewKind::Editor], &project, 0, &step)
                 .unwrap_or_else(|e| die(&e));
@@ -426,7 +442,7 @@ fn main() {
                 .unwrap_or_else(|| die("--port P"));
             let out = PathBuf::from(opt(&mut args, "--out").unwrap_or_else(|| die("--out DIR")));
             std::fs::create_dir_all(&out).unwrap_or_else(|e| die(&e.to_string()));
-            let mut c = Client::connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+            let mut c = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
             c.hello(0, false).unwrap_or_else(|e| die(&e));
             c.subscribe(&[ViewKind::Usage], "", 0)
                 .unwrap_or_else(|e| die(&e));
@@ -548,7 +564,7 @@ fn drain(c: &mut Client, quiet: Duration) -> Vec<ServerMessage> {
 /// sequence number: exactly the missed events arrive, and no others.
 fn resume(args: &mut Vec<String>) {
     let port = port_of(args);
-    let mut a = Client::connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+    let mut a = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
     let w = a.hello(0, false).unwrap_or_else(|e| die(&e));
     println!(
         "first connection: {:?}",
@@ -567,13 +583,13 @@ fn resume(args: &mut Vec<String>) {
     );
     drop(a);
     // While it is away, three more steps.
-    let mut b = Client::connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+    let mut b = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
     b.hello(0, true).unwrap_or_else(|e| die(&e));
     for _ in 0..3 {
         step(&mut b);
     }
     b.close();
-    let mut c = Client::connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+    let mut c = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
     let welcome = c.hello(last, false).unwrap_or_else(|e| die(&e));
     let got = drain(&mut c, Duration::from_millis(500));
     let missed = events(&got);
@@ -597,7 +613,7 @@ fn resume(args: &mut Vec<String>) {
     println!("only what was missed arrived, in order, with nothing it already had");
     // Up to date: nothing is replayed.
     drop(c);
-    let mut d = Client::connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+    let mut d = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
     let wd = d.hello(welcome.seq, false).unwrap_or_else(|e| die(&e));
     let extra = drain(&mut d, Duration::from_millis(400));
     if wd.resume != ResumeKind::UpToDate as i32 || !extra.is_empty() {
@@ -614,7 +630,7 @@ fn runner_limit(args: &mut Vec<String>) {
     let port = port_of(args);
     let set = opt(args, "--set");
     let actor = opt(args, "--as").unwrap_or_default();
-    let mut c = Client::connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+    let mut c = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
     c.hello(0, false).unwrap_or_else(|e| die(&e));
     if let Some(set) = set {
         let (pool, units) = set
@@ -680,9 +696,9 @@ fn latency(args: &mut Vec<String>) {
     let limit: u128 = opt(args, "--limit-ms")
         .and_then(|v| v.parse().ok())
         .unwrap_or(250);
-    let mut driver = Client::connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+    let mut driver = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
     driver.hello(0, true).unwrap_or_else(|e| die(&e));
-    let mut watcher = Client::connect(port, Encoding::Protobuf).unwrap_or_else(|e| die(&e));
+    let mut watcher = connect(port, Encoding::Protobuf).unwrap_or_else(|e| die(&e));
     watcher.hello(0, false).unwrap_or_else(|e| die(&e));
     drain(&mut watcher, Duration::from_millis(300));
     let mut times = vec![];

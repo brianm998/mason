@@ -5,6 +5,14 @@
 import base64, json, os, socket, struct, sys, time
 
 
+def secret_header():
+    """The owner-secret header, when MASON_OWNER_SECRET_FILE names the daemon's owner.secret."""
+    f = os.environ.get("MASON_OWNER_SECRET_FILE")
+    if not f or not os.path.exists(f):
+        return ""
+    return "x-mason-secret: " + open(f).read().strip() + "\r\n"
+
+
 class Ws:
     def __init__(self, port):
         self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -12,7 +20,7 @@ class Ws:
         self.s.sendall(
             (
                 f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
-                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{secret_header()}\r\n"
             ).encode()
         )
         buf = b""

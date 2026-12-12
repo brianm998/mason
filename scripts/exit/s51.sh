@@ -15,6 +15,7 @@ cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s51 needs python3 (its WebSocket client)" >&2; exit 1; }
 DEFAULT=7423
 root=$(mktemp -d /tmp/mason-s51.XXXXXX); daemon=""; daemon2=""; client=""; holder=""
+export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() {
   for p in "$client" "$holder"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
   for p in "$daemon" "$daemon2"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done

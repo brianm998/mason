@@ -33,7 +33,7 @@ echo "== 2. a client claiming over HTTP is handed the disk announcement"
 port=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["port"])' "$d/daemon.json")
 found=""
 for _ in $(seq 1 100); do
-  r=$(curl -s -X POST "http://127.0.0.1:$port/announce/claim" -H 'content-type: application/json' \
+  r=$(curl -H "x-mason-secret: $(cat "$d/owner.secret")" -s -X POST "http://127.0.0.1:$port/announce/claim" -H 'content-type: application/json' \
       -d '{"client":"s102","muted":false}')
   if python3 -I -c '
 import json,sys

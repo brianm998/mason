@@ -7230,6 +7230,7 @@ pub async fn serve_until(
 ) -> std::io::Result<()> {
     ensure_single(&d.cfg)?;
     let info = d.cfg.info_path();
+    let secret = crate::loopback::load_or_create(&d.cfg.data_dir)?;
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", d.cfg.port)).await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -7267,7 +7268,16 @@ pub async fn serve_until(
     tokio::spawn(crate::watchdog::run(d.clone()));
     tracing::info!(port, "masond listening on loopback");
     let again = d.clone();
-    axum::serve(listener, router(d))
+    let guard = Arc::new(crate::loopback::Guard {
+        secret: (!d.demo).then_some(secret),
+        port,
+        path: crate::loopback::secret_path(&d.cfg.data_dir),
+    });
+    let app = router(d).layer(axum::middleware::from_fn_with_state(
+        guard,
+        crate::loopback::guard,
+    ));
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown.await;
             again.shut_down();

@@ -11,7 +11,14 @@ import okhttp3.WebSocketListener
  * What `daemon.json` says about the running daemon. `pid` and `startedMs` are null
  * when the port was given by hand (`--port`), so there is nothing to watch.
  */
-data class DaemonInfo(val port: Int, val pid: Long? = null, val startedMs: Long? = null, val host: String? = null) {
+data class DaemonInfo(
+    val port: Int,
+    val pid: Long? = null,
+    val startedMs: Long? = null,
+    val host: String? = null,
+    /** The loopback owner secret (`owner.secret` beside `daemon.json`), sent as `x-mason-secret`; null for a remote or hand-given port. */
+    val secret: String? = null,
+) {
     /** A different daemon (or a restarted one) than [old]. */
     fun replaces(old: DaemonInfo): Boolean =
         port != old.port ||
@@ -75,9 +82,14 @@ fun interface SocketFactory {
 class OkHttpSocketFactory : SocketFactory {
     private val http = OkHttpClient()
 
-    override fun open(port: Int, events: SocketEvents): MonitorSocket {
+    override fun open(port: Int, events: SocketEvents): MonitorSocket = open(DaemonInfo(port), events)
+
+    // OkHttp sets no `Origin` on a WebSocket request, which the daemon would refuse (not run here).
+    override fun open(info: DaemonInfo, events: SocketEvents): MonitorSocket {
+        val req = Request.Builder().url("ws://127.0.0.1:${info.port}/ws")
+        info.secret?.let { req.header("x-mason-secret", it) }
         val ws = http.newWebSocket(
-            Request.Builder().url("ws://127.0.0.1:$port/ws").build(),
+            req.build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) = events.onOpen()
                 override fun onMessage(webSocket: WebSocket, text: String) = events.onMessage(text)

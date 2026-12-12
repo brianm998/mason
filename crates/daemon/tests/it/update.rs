@@ -555,6 +555,10 @@ fn post(s: &Scratch, path: &str, body: &str) -> (String, String) {
     let out = Command::new("curl")
         .args(["-s", "-w", "\n%{http_code}", "-X", "POST"])
         .args(["-H", "content-type: application/json"])
+        .args([
+            "-H",
+            &format!("x-mason-secret: {}", owner_secret_in(&s.data_dir)),
+        ])
         .args(["-d", body])
         .arg(format!("http://127.0.0.1:{port}{path}"))
         .output()

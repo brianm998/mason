@@ -39,6 +39,7 @@ fn serve(d: &Arc<mason_daemon::Daemon>) -> u16 {
             .map(|p| port = p as u16)
             .is_some()
     });
+    support::remember_secret(port, d);
     port
 }
 
@@ -85,11 +86,11 @@ fn with_actor(mut c: Command, who: &str) -> Command {
 fn the_welcome_says_whether_the_connection_is_the_owner() {
     let (w, _t) = held_world();
     let port = serve(&w.d);
-    let mut a = Client::connect(port, Encoding::Json).unwrap();
+    let mut a = support::connect(port, Encoding::Json).unwrap();
     assert!(as_owner(&mut a, &owner(&w)));
-    let mut b = Client::connect(port, Encoding::Protobuf).unwrap();
+    let mut b = support::connect(port, Encoding::Protobuf).unwrap();
     assert!(!as_owner(&mut b, "mallory"));
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     assert!(!as_owner(&mut c, ""), "nobody is not the owner");
 }
 
@@ -127,7 +128,7 @@ fn a_hold_shows_what_it_waits_on_and_counts_as_needing_the_owner() {
 fn approving_sends_the_diff_shown_and_a_different_one_is_refused() {
     let (w, t) = held_world();
     let port = serve(&w.d);
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     let who = owner(&w);
     assert!(as_owner(&mut c, &who));
     let hash = w.d.store.hold(t.0).unwrap().unwrap().diff_hash;
@@ -161,7 +162,7 @@ fn approving_sends_the_diff_shown_and_a_different_one_is_refused() {
 fn rejecting_a_hold_cancels_the_task_with_the_reason() {
     let (w, t) = held_world();
     let port = serve(&w.d);
-    let mut c = Client::connect(port, Encoding::Json).unwrap();
+    let mut c = support::connect(port, Encoding::Json).unwrap();
     let who = owner(&w);
     let reject = |actor: &str| Command {
         id: String::new(),
