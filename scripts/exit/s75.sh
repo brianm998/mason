@@ -30,7 +30,6 @@ m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() {
   echo "FAILED: $*" >&2; set +e; m task list >&2 2>&1; m alerts >&2 2>&1
   for n in $(m task list 2>/dev/null | sed -nE 's/^#([0-9]+) .*/\1/p'); do echo "-- task show $n" >&2; m task show "$n" >&2 2>&1; done
-  echo "-- develop runs" >&2; cat /tmp/s75-develop.log >&2 2>&1
   git -C "$root/repo" worktree list >&2 2>&1
   for w in $(git -C "$root/repo" worktree list --porcelain | sed -n 's/^worktree //p'); do [ -d "$w" ] || continue; echo "-- git in $w" >&2; git -C "$w" reflog -12 --format="%h %gd %gs %ci" >&2 2>&1; git -C "$w" status --short >&2 2>&1; done
   tail -60 "$root/masond.log" >&2; exit 1
@@ -77,7 +76,7 @@ start = "develop"
 [step.develop]
 type = "command"
 category = "developing"
-command = "echo \"$PWD $PPID $(ps -o args= -p $PPID | cut -c1-200) task=$MASON_TASK\" >> /tmp/s75-develop.log; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
+command = "[ -n \"$MASON_TASK\" ] || exit 0; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
 next = "test"
 
 [step.test]
