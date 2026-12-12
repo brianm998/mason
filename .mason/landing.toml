@@ -33,6 +33,11 @@ request_full_test = false
 # dropped-line audit or is thrown away.
 agent_resolver = true
 
+# Files that may only grow (task 2373): a change keeps the base's lines first and unchanged, so
+# one change cannot rewrite an old migration step and its hash together. Checked for each task
+# before it joins the queue and for the assembled batch before promotion.
+append_only = ["crates/store/migrations.lock"]
+
 # What proves a change before it reaches `develop`: the `batch` tier's `cargo-workspace` and the
 # `clients` tier's `swift-clients` and `compose-clients` (below), each over the batch's union and
 # only when the impact map picks it for the union's paths (`cargo-workspace` for a crate, the

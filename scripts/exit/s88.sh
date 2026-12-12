@@ -63,7 +63,7 @@ m task add "will fail" --project mason --explored --body "x" >/dev/null
 wait_for 60 "the failed task's alert" has_alert "Task #0 failed"
 # Both locks, as a hung fetch holds them: since s81 the fetch has its own lock, and the
 # repository lock alone no longer stalls the definitions pass.
-curl -fsS -X POST "http://127.0.0.1:$port/debug/hold-repo-lock?ms=12000&fetch=1" >/dev/null || fail "no debug route"
+curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -fsS -X POST "http://127.0.0.1:$port/debug/hold-repo-lock?ms=12000&fetch=1" >/dev/null || fail "no debug route"
 sleep 1
 has_alert "Task #0 failed" || fail "the failed task's alert went while the lock was held"
 echo "   mason alerts shows: $(m alerts | grep 'Task #0 failed')"

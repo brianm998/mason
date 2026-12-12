@@ -3,7 +3,8 @@
 //! A push the host refuses for credentials is not the change's fault, and every other task of the
 //! batch would meet the same wall. So landing is held for the project, an alert says which account
 //! the host saw, and the owner picks the SSH key (from the monitor or `mason ssh-key`). Choosing
-//! writes the repository's `core.sshCommand`, unlocks the key if it has a passphrase, and probes
+//! writes the project's `ssh_command` into its registration file (never the repository's
+//! `.git/config`, which an agent can write), unlocks the key if it has a passphrase, and probes
 //! the remote; only a probe that gets through lifts the hold.
 //!
 //! The passphrase never passes through MASON: `ssh-add` asks for it through `SSH_ASKPASS`, a
@@ -95,7 +96,7 @@ pub fn alert_text(d: &Daemon, project: &str, seen_as: Option<&str>, landing_held
 
 /// The `push-auth:<project>` alerts that are true now: a hold, with what the host said.
 pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
-    let mut out = vec![];
+    let mut out = upgrade_alerts(d);
     for p in d.store.pauses(now_ms()).unwrap_or_default() {
         if p.mode != "landing" || p.owner != PAUSE_OWNER {
             continue;
@@ -108,6 +109,82 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         ));
     }
     out
+}
+
+/// Put `ssh_command` into the project's registration file (`toml_edit`, so comments survive;
+/// a temporary file and a rename) and apply it with a reload.
+fn write_ssh_command(d: &Arc<Daemon>, project: &str, command: &str) -> Result<(), String> {
+    let file = d
+        .cfg
+        .config_dir
+        .join("projects")
+        .join(format!("{project}.toml"));
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    doc["ssh_command"] = toml_edit::value(command);
+    let tmp = file.with_extension("toml.tmp");
+    std::fs::write(&tmp, doc.to_string()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &file).map_err(|e| format!("{}: {e}", file.display()))?;
+    d.reload_registration(project).map_err(|e| e.join("; "))?;
+    Ok(())
+}
+
+/// Hand the registrations' git settings to the landing crate: each project's `ssh_command`, and
+/// the daemon-owned global git config (with the one `credential_helper` a registration names,
+/// for an https remote). Called at start and after a registration changes.
+pub fn apply_registrations<'a>(
+    data_dir: &Path,
+    projects: impl Iterator<Item = &'a crate::config::ProjectCfg>,
+) {
+    let mut helper: Option<String> = None;
+    for p in projects {
+        git::set_ssh_command(&p.path, p.ssh_command.clone());
+        if helper.is_none() {
+            helper = p.credential_helper.clone();
+        }
+    }
+    let file = data_dir.join("git").join("gitconfig");
+    match git::write_global_config(&file, helper.as_deref()) {
+        Ok(()) => git::set_global_config(Some(file)),
+        Err(e) => tracing::warn!(error = %e, "cannot write the global git config"),
+    }
+}
+
+/// `core.sshCommand` in the repository's own config, read from the file (no git, no code run).
+fn repo_ssh_command(repo: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(repo.join(".git").join("config")).ok()?;
+    text.lines().find_map(|l| {
+        let (k, v) = l.trim().split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("sshcommand")
+            .then(|| v.trim().to_string())
+    })
+}
+
+/// Projects whose repository has a `core.sshCommand` and whose registration has no
+/// `ssh_command`: the daemon no longer reads the repository's, and does not adopt it, since an
+/// agent could have written it.
+pub fn upgrade_alerts(d: &Daemon) -> Vec<(String, String, String)> {
+    d.projects()
+        .values()
+        .filter(|p| p.ssh_command.is_none())
+        .filter_map(|p| {
+            let v = repo_ssh_command(&p.path)?;
+            Some((
+                format!("ssh-command:{}", p.id),
+                "needs_you".to_string(),
+                format!(
+                    "{}: the repository's .git/config has `core.sshCommand = {v}`, which MASON no \
+                     longer uses (an agent can write that file). To keep using that key run \
+                     `mason ssh-key use <path-to-key>`, or set `ssh_command` in the project's \
+                     registration file",
+                    p.id
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// The URL of `remote` in the repository at `path` (`remote` may already be a URL).
@@ -489,16 +566,7 @@ pub fn choose_in(
         })
         .ok_or_else(|| format!("{path} is not one of the keys in {}", ssh_dir.display()))?;
     let key_path = key.path.clone().unwrap_or(wanted);
-    git::run(
-        repo,
-        &[
-            "config",
-            "--local",
-            "core.sshCommand",
-            &ssh_command(&key_path),
-        ],
-    )
-    .map_err(|e| e.to_string())?;
+    write_ssh_command(d, project, &ssh_command(&key_path))?;
     let mut unlocked = false;
     if !key.in_agent && is_encrypted(&key_path) {
         unlock(&key_path, askpass)?;

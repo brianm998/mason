@@ -1886,3 +1886,37 @@ fn create_repo_on_the_fake_host_makes_a_bare_repository() {
         ErrorKind::Invalid
     );
 }
+
+#[test]
+fn merge_pr_sends_the_sha_to_merge() {
+    let g = gh("merge_sha.json");
+    g.gh.merge_pr(7, "abc123").unwrap();
+    let reqs = g.http.requests();
+    let body = reqs
+        .iter()
+        .find(|r| r.url.ends_with("/pulls/7/merge"))
+        .and_then(|r| r.body.clone())
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["sha"], "abc123");
+    assert_eq!(v["merge_method"], "merge");
+}
+
+#[test]
+fn the_fake_host_refuses_to_merge_a_stale_sha() {
+    let (_d, bare, root) = fake_world();
+    let host = FakeHost {
+        dir: root.join("state"),
+        remote: bare,
+        checks_cmd: None,
+        require_approval: false,
+        merge_queue: false,
+    };
+    let pr = host.open_pr("develop", "feature", "t", "b").unwrap();
+    let head = host.pr_status(pr.number).unwrap().head;
+    let e = host.merge_pr(pr.number, "0000").unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert_eq!(host.pr_status(pr.number).unwrap().state, PrState::Open);
+    host.merge_pr(pr.number, &head).unwrap();
+    assert_eq!(host.pr_status(pr.number).unwrap().state, PrState::Merged);
+}

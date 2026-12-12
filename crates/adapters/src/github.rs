@@ -568,11 +568,11 @@ impl GitHostAdapter for GitHub {
         })
     }
 
-    fn merge_pr(&self, number: u64) -> Result<(), ApiError> {
+    fn merge_pr(&self, number: u64, sha: &str) -> Result<(), ApiError> {
         self.send(
             Request::post(
                 &self.url(&format!("/pulls/{number}/merge")),
-                &Self::body(json!({"merge_method": "merge"})),
+                &Self::body(json!({"merge_method": "merge", "sha": sha})),
             )
             .method("PUT"),
         )

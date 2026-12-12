@@ -4,7 +4,7 @@
 //! the same tests raise one `circling:<task>` alert; a different set raises none; a green run
 //! clears it. The runs are written to the record the way `run_check` writes them.
 
-mod support;
+use crate::support;
 use mason_core::*;
 use mason_daemon::attention::alerts_now;
 use serde_json::json;

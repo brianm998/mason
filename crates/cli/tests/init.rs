@@ -121,16 +121,25 @@ impl Fixture {
             &self.repo,
             &["remote", "add", "origin", "https://github.com/o/r.git"],
         );
-        git(
-            &self.repo,
-            &[
-                "config",
-                &format!("url.{}.pushInsteadOf", bare.display()),
-                "https://github.com/o/r.git",
-            ],
+        // The rewrite lives in a global config the run is pointed at: git run by MASON
+        // refuses a repository whose own config has `url.*` keys.
+        let rewrite = format!(
+            "[url \"{}\"]\n\tpushInsteadOf = https://github.com/o/r.git\n",
+            bare.display()
         );
-        git(&self.repo, &["push", "-q", "origin", "main"]);
+        std::fs::write(self.rewrite_config(), rewrite).unwrap();
+        let cfg = self.rewrite_config();
+        let st = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", &cfg)
+            .args(["push", "-q", "origin", "main"])
+            .current_dir(&self.repo)
+            .status()
+            .unwrap();
+        assert!(st.success());
         bare
+    }
+    fn rewrite_config(&self) -> PathBuf {
+        self._dir.path().join("rewrite.gitconfig")
     }
     fn overlay(&self) -> PathBuf {
         self.config.join("projects/my-repo.toml")
@@ -753,7 +762,13 @@ fn with(extra: &[&str]) -> Vec<String> {
 fn run_init(f: &Fixture, extra: &[&str], env: &[(&str, &str)]) -> Output {
     let args = with(extra);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    f.mason_env(&refs, env)
+    let cfg = f.rewrite_config();
+    let cfg = cfg.to_string_lossy().to_string();
+    let mut env = env.to_vec();
+    if f.rewrite_config().exists() {
+        env.push(("GIT_CONFIG_GLOBAL", &cfg));
+    }
+    f.mason_env(&refs, &env)
 }
 
 fn rev(dir: &Path, r: &str) -> String {

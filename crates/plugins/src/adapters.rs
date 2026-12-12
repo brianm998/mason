@@ -452,9 +452,9 @@ impl GitHostAdapter for PluginHost {
             jobs: vec![],
         })
     }
-    fn merge_pr(&self, number: u64) -> Result<(), ApiError> {
+    fn merge_pr(&self, number: u64, sha: &str) -> Result<(), ApiError> {
         self.link
-            .call("host.merge_pr", json!({"number": number}))
+            .call("host.merge_pr", json!({"number": number, "sha": sha}))
             .map(|_| ())
     }
     fn enqueue(&self, number: u64) -> Result<(), ApiError> {

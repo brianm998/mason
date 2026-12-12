@@ -1934,6 +1934,13 @@ pub struct ProjectCfg {
     /// Globs of shared files that are expected to change often; they never hold a task back
     /// (`hold_back_ignore`) (s398).
     pub hold_back_ignore: Vec<String>,
+    /// The ssh command network git runs for this project (`ssh_command`), for example
+    /// `ssh -i ~/.ssh/key -o IdentitiesOnly=yes`. It lives here and not in `.git/config`
+    /// because an agent can write there. None: the daemon's own `GIT_SSH_COMMAND`, else `ssh`.
+    pub ssh_command: Option<String>,
+    /// The git credential helper for an https remote (`credential_helper`, for example
+    /// `osxkeychain`), written into the daemon-owned global git config. Registration only.
+    pub credential_helper: Option<String>,
     /// A cheap command that rewrites a decision card that does not fit: it reads
     /// `{"card": ..., "problems": [...]}` on stdin and prints a card as JSON.
     /// Optional; without it (or if it fails) a deterministic fallback is used.
@@ -3666,6 +3673,8 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .get("pace_urgent")
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
+        ssh_command: s("ssh_command").filter(|v| !v.trim().is_empty()),
+        credential_helper: s("credential_helper").filter(|v| !v.trim().is_empty()),
         hold_back_ignore: doc
             .get("hold_back_ignore")
             .and_then(|v| v.as_array())
