@@ -27,7 +27,6 @@ class TaskGraphGeometryTest {
         val paths = TaskGraphGeometry.of(v).edges(v)
         assertEquals(listOf("blocker", "hold"), paths.map { it.kind })
         assertEquals(listOf(false, true), paths.map { it.isHold })
-        assertEquals(listOf(false, true), TaskGraphStrip.of(v, 200.0).segments(v).map { it.isHold })
     }
 
     @Test fun pageRoundTripsThroughItsAddress() {
@@ -149,20 +148,14 @@ class TaskGraphGeometryTest {
         assertTrue(g.separatorX(1) > g.cardRect(0, 0).maxX)
     }
 
-    @Test fun stripScalesToWidth() {
+    @Test fun miniGraphUsesXsCardsAndFitsTwoLanesInItsFixedHeight() {
         val v = fixture()
-        for (w in listOf(160.0, 600.0)) {
-            val s = TaskGraphStrip.of(v, w)
-            val r0 = s.rect(0, 0)
-            val r3 = s.rect(3, 1)
-            assertTrue(r3.maxX <= w)
-            assertTrue(r0.minX >= 0)
-            assertTrue(r0.minX < r3.minX)
-            assertTrue(r0.minY < r3.minY)
-            assertTrue(r3.maxY <= TaskGraphStrip.HEIGHT)
-            assertEquals(2, s.segments(v).size)
-        }
-        assertTrue(TaskGraphStrip.of(v, 600.0).rect(3, 0).minX > TaskGraphStrip.of(v, 160.0).rect(3, 0).minX)
+        val g = TaskGraphGeometry.of(v, 0.75, false, 1.0, TaskCardSize.XS)
+        assertEquals(TaskCardSize.XS.width, g.cardWidth)
+        assertEquals(TaskCardSize.XS.height, g.cardHeight)
+        for (n in v.nodes) assertTrue(g.cardRect(n).maxY <= 180.0)
+        assertEquals(listOf(false, true), g.edges(v.copy(edges = listOf(GraphEdge(from = 1, to = 3), GraphEdge(from = 1, to = 2, kind = "hold")))).map { it.isHold })
+        assertTrue(g.slotOffset(3) > g.slotOffset(0))
     }
 
     @Test fun statusMapsToTone() {
