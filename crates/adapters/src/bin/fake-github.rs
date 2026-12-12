@@ -46,6 +46,11 @@
 //!   answers one completed run of workflow `CI`: run N, failed, when SHA (in the bare repository
 //!   named in `origin-path`) holds PATH, else run M, green. Its jobs are `jobs-N.json`.
 //!
+//! - `ci-runs.json` (an array of runs): `GET .../actions/runs?head_sha=SHA` answers with them, as
+//!   they stand (a run's `head_branch` of `@ci` becomes the `mason/ci/**` branch of the bare
+//!   repository in `origin-path` that points at SHA), so a test edits the file to let a workflow
+//!   show up or finish. Their jobs are `jobs-N.json`; a job's `workflow_id`/`path` come from the run.
+//!
 //! A comment is appended to `comments.log`; closing an issue (`PATCH`) marks it
 //! closed in `issues.json`. Every request is appended to `requests.log`.
 
@@ -157,6 +162,11 @@ fn commit_holds(dir: &Path, sha: &str, path: &str) -> bool {
 
 /// The `mason/run/**` branch of the repository in `origin-path` that points at `sha`.
 fn run_branch(dir: &Path, sha: &str) -> Option<String> {
+    branch_at(dir, sha, "refs/heads/mason/run")
+}
+
+/// The branch under `prefix` of the repository in `origin-path` that points at `sha`.
+fn branch_at(dir: &Path, sha: &str, prefix: &str) -> Option<String> {
     let bare = std::fs::read_to_string(dir.join("origin-path")).ok()?;
     let o = std::process::Command::new("git")
         .args([
@@ -165,7 +175,7 @@ fn run_branch(dir: &Path, sha: &str) -> Option<String> {
             "--points-at",
             sha,
         ])
-        .arg("refs/heads/mason/run")
+        .arg(prefix)
         .current_dir(bare.trim())
         .output()
         .ok()?;
@@ -314,6 +324,30 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
             reply(&mut out, "200 OK", &[], "{}");
         }
         ("GET", ["repos", _, _, "actions", "runs"])
+            if target.contains("head_sha=") && dir.join("ci-runs.json").exists() =>
+        {
+            let sha = target
+                .split("head_sha=")
+                .nth(1)
+                .and_then(|r| r.split('&').next())
+                .unwrap_or("");
+            let branch = branch_at(dir, sha, "refs/heads/mason/ci");
+            let mut runs = read_json(&dir.join("ci-runs.json"), json!([]));
+            for r in runs.as_array_mut().into_iter().flatten() {
+                if r["head_branch"] == "@ci" {
+                    r["head_branch"] = json!(branch);
+                }
+                r["head_sha"] = json!(sha);
+            }
+            let n = runs.as_array().map_or(0, Vec::len);
+            reply(
+                &mut out,
+                "200 OK",
+                &[],
+                &json!({"total_count": n, "workflow_runs": runs}).to_string(),
+            );
+        }
+        ("GET", ["repos", _, _, "actions", "runs"])
             if target.contains("head_sha=") && dir.join("ci-red.json").exists() =>
         {
             let sha = target
@@ -325,6 +359,7 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
             let red = commit_holds(dir, sha, cfg["marker"].as_str().unwrap_or_default());
             let id = cfg[if red { "red" } else { "green" }].as_u64().unwrap_or(0);
             let run = json!({"id": id, "name": "CI", "status": "completed",
+                "head_branch": branch_at(dir, sha, "refs/heads/mason/ci"),
                 "conclusion": if red { "failure" } else { "success" }, "head_sha": sha,
                 "event": "push", "html_url": format!("https://github.com/o/r/actions/runs/{id}"),
                 "created_at": "2026-11-29T10:00:00Z"});

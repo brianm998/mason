@@ -2835,6 +2835,18 @@ public nonisolated struct Mason_V1_HeaderView: @unchecked Sendable {
     set {_uniqueStorage()._candidates = newValue}
   }
 
+  /// Known-red debt (#2387): unexpired base-red ledger entries (of the filtered project, or all),
+  /// and the ceiling they may reach before landing freezes. Additive.
+  public var knownRed: UInt32 {
+    get {_storage._knownRed}
+    set {_uniqueStorage()._knownRed = newValue}
+  }
+
+  public var knownRedMax: UInt32 {
+    get {_storage._knownRedMax}
+    set {_uniqueStorage()._knownRedMax = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -11801,7 +11813,7 @@ nonisolated extension Mason_V1_Banner: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".HeaderView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}attention\0\u{1}counts\0\u{1}banners\0\u{1}projects\0\u{1}status\0\u{3}self_project\0\u{3}pending_issues\0\u{1}update\0\u{1}project\0\u{3}open_owner_sessions\0\u{3}active_sessions\0\u{3}project_placements\0\u{1}candidates\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}attention\0\u{1}counts\0\u{1}banners\0\u{1}projects\0\u{1}status\0\u{3}self_project\0\u{3}pending_issues\0\u{1}update\0\u{1}project\0\u{3}open_owner_sessions\0\u{3}active_sessions\0\u{3}project_placements\0\u{1}candidates\0\u{3}known_red\0\u{3}known_red_max\0")
 
   fileprivate class _StorageClass {
     var _attention: UInt32 = 0
@@ -11817,6 +11829,8 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
     var _activeSessions: [Mason_V1_ActiveSession] = []
     var _projectPlacements: [Mason_V1_ProjectPlacement] = []
     var _candidates: [Mason_V1_IntakeCandidate] = []
+    var _knownRed: UInt32 = 0
+    var _knownRedMax: UInt32 = 0
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -11840,6 +11854,8 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
       _activeSessions = source._activeSessions
       _projectPlacements = source._projectPlacements
       _candidates = source._candidates
+      _knownRed = source._knownRed
+      _knownRedMax = source._knownRedMax
     }
   }
 
@@ -11871,6 +11887,8 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
         case 11: try { try decoder.decodeRepeatedMessageField(value: &_storage._activeSessions) }()
         case 12: try { try decoder.decodeRepeatedMessageField(value: &_storage._projectPlacements) }()
         case 13: try { try decoder.decodeRepeatedMessageField(value: &_storage._candidates) }()
+        case 14: try { try decoder.decodeSingularUInt32Field(value: &_storage._knownRed) }()
+        case 15: try { try decoder.decodeSingularUInt32Field(value: &_storage._knownRedMax) }()
         default: break
         }
       }
@@ -11922,6 +11940,12 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
       if !_storage._candidates.isEmpty {
         try visitor.visitRepeatedMessageField(value: _storage._candidates, fieldNumber: 13)
       }
+      if _storage._knownRed != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._knownRed, fieldNumber: 14)
+      }
+      if _storage._knownRedMax != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._knownRedMax, fieldNumber: 15)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -11944,6 +11968,8 @@ nonisolated extension Mason_V1_HeaderView: SwiftProtobuf.Message, SwiftProtobuf.
         if _storage._activeSessions != rhs_storage._activeSessions {return false}
         if _storage._projectPlacements != rhs_storage._projectPlacements {return false}
         if _storage._candidates != rhs_storage._candidates {return false}
+        if _storage._knownRed != rhs_storage._knownRed {return false}
+        if _storage._knownRedMax != rhs_storage._knownRedMax {return false}
         return true
       }
       if !storagesAreEqual {return false}

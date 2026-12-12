@@ -958,6 +958,10 @@ message HeaderView {
   // Open issues MASON did not take that the owner may want to look at: the intake candidates
   // of every project (or the filtered one), oldest number first (R1). Additive.
   repeated IntakeCandidate candidates = 13;
+  // Known-red debt (#2387): unexpired base-red ledger entries (of the filtered project, or all),
+  // and the ceiling they may reach before landing freezes. Additive.
+  uint32 known_red = 14;
+  uint32 known_red_max = 15;
 }
 
 // One open owner session in the sidebar's Active sessions panel.

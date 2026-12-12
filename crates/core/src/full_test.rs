@@ -159,7 +159,57 @@ pub fn red_signatures(log: &str) -> Vec<String> {
     v.retain(|s| !s.is_empty());
     v.sort();
     v.dedup();
+    if v.is_empty() {
+        v.push(format!("shard red: {}", red_reason(log)));
+    }
     v
+}
+
+/// Why a red job's log names no failing test or script: cut off by the time limit (the host
+/// reports a cancel, so the runner never printed a `FAILED:` line), a script that was not run
+/// for lack of time, an empty log, or nothing recognisable. Names the script the log stopped in.
+pub fn red_reason(log: &str) -> String {
+    let mut heading: Option<String> = None;
+    let mut cancelled = false;
+    let mut out_of_time: Option<String> = None;
+    let mut last = String::new();
+    for raw in log.lines() {
+        let l = crate::ci_watch::clean_line(raw);
+        let l = l.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("== scripts/exit/") {
+            heading = Some(rest.trim_end_matches(".sh").trim().to_string());
+        }
+        if l.contains("The operation was canceled.") {
+            cancelled = true;
+        }
+        if l.contains("(not run: out of time") && out_of_time.is_none() {
+            out_of_time = Some(
+                l.split_whitespace()
+                    .skip_while(|w| *w != "FAIL")
+                    .nth(1)
+                    .unwrap_or("a script")
+                    .to_string(),
+            );
+        }
+        last = l.to_string();
+    }
+    if cancelled {
+        return match heading {
+            Some(h) => format!("cancelled (time limit or runner) in {h}"),
+            None => "cancelled (time limit or runner)".to_string(),
+        };
+    }
+    if let Some(id) = out_of_time {
+        return format!("{id} not run: out of time");
+    }
+    if last.is_empty() {
+        return "no log".to_string();
+    }
+    let cut: String = last.chars().take(120).collect();
+    format!("no failing script named; last output: {cut}")
 }
 
 fn word(s: &str, extra: char) -> bool {
@@ -518,6 +568,30 @@ mod tests {
             None,
         );
         assert!(red_groups(&[hostile], &["a".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn a_red_log_with_no_named_failure_gets_one_reason() {
+        let cancelled = "2026-12-11T10:28:22.4Z == scripts/exit/s1779.sh\n\
+                         2026-12-11T10:31:02.3Z ##[error]The operation was canceled.\n";
+        let v = red_signatures(cancelled);
+        assert_eq!(v.len(), 1);
+        assert!(
+            v[0].starts_with("shard red: ") && v[0].contains("s1779"),
+            "{v:?}"
+        );
+        let oot = "== scripts/exit/s2.sh\nFAIL s3 (not run: out of time; run again)\n";
+        let v = red_signatures(oot);
+        assert_eq!(v, ["shard red: s3 not run: out of time"]);
+        assert_eq!(red_signatures(""), ["shard red: no log"]);
+        let named = red_signatures("FAILED: scripts/exit/s486.sh (exit 1)");
+        assert_eq!(named, ["scripts/exit/s486.sh"]);
+    }
+
+    #[test]
+    fn the_fallback_reason_is_never_a_rerun_target() {
+        let j = red_job("x", &["shard red: no log"], None);
+        assert!(red_groups(&[j], &["a".to_string()]).is_empty());
     }
 
     #[test]

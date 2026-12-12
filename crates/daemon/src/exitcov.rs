@@ -1027,6 +1027,7 @@ pub fn decide(
             "--no-renames",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             base,
             head,
         ],
@@ -1125,7 +1126,7 @@ pub fn check_words(sel: &Selection) -> String {
 /// Runs `git` in `cwd`, no index of its own.
 pub fn git_in_dir(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
     use std::io::Write;
-    let mut c = std::process::Command::new(mason_landing::git::program());
+    let mut c = mason_landing::git::command_in(cwd);
     c.args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1233,11 +1234,42 @@ pub fn provide_in(
     }
 }
 
+/// Serial seconds a selection of scripts takes by `weights` (the shard planner's rule: 60 s for
+/// a script with no weight). Used to refuse a run that cannot finish in its budget (#2398).
+pub fn estimate_serial_s<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    weights: &BTreeMap<String, u64>,
+) -> u64 {
+    ids.into_iter()
+        .map(|i| weights.get(i).copied().unwrap_or(60))
+        .sum()
+}
+
+/// Does the selection fit `budget_s` seconds when run serially?
+pub fn fits<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    weights: &BTreeMap<String, u64>,
+    budget_s: u64,
+) -> bool {
+    estimate_serial_s(ids, weights) <= budget_s
+}
+
 // ---- tests ---------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimate_marks_a_thousand_scripts_too_large_and_three_fitting() {
+        let mut w = BTreeMap::new();
+        w.insert("s1".to_string(), 10);
+        w.insert("s2".to_string(), 20);
+        let ids: Vec<String> = (0..1000).map(|i| format!("s{i}")).collect();
+        assert!(!fits(ids.iter().map(String::as_str), &w, 1800));
+        assert_eq!(estimate_serial_s(["s1", "s2", "s9"], &w), 90);
+        assert!(fits(["s1", "s2", "s9"], &w, 1800));
+    }
 
     fn entry(h: u64, fns: &[&str], files: &[&str], reads: &[&str]) -> Entry {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect();

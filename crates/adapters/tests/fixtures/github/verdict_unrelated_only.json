@@ -1,0 +1,35 @@
+[
+ {
+  "method": "GET",
+  "url": "/actions/runs?head_sha=aaa111",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "workflow_runs": [
+     {
+      "id": 5,
+      "name": "lint.yml",
+      "path": ".github/workflows/lint.yml",
+      "workflow_id": 5,
+      "head_branch": "mason/ci/x-b1",
+      "status": "completed",
+      "conclusion": "success"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/commits/aaa111/status",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "state": "pending",
+    "statuses": []
+   }
+  }
+ }
+]

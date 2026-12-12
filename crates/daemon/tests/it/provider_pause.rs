@@ -11,11 +11,12 @@ use mason_daemon::views::Ctx;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 
-fn http_post(port: u16, path: &str, body: &str) -> String {
+fn http_post(sc: &Scratch, port: u16, path: &str, body: &str) -> String {
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(
         s,
-        "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-mason-secret: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        owner_secret_in(&sc.data_dir),
         body.len()
     )
     .unwrap();
@@ -65,15 +66,16 @@ fn the_cli_and_http_pause_and_resume_a_provider() {
             .unwrap();
     let port = info["port"].as_u64().unwrap() as u16;
     let r = http_post(
+        &s,
         port,
         "/providers/claude/pause",
         &json!({"reason": "http"}).to_string(),
     );
     assert!(r.starts_with("HTTP/1.1 200"), "{r}");
     assert_eq!(usage_of(&s, "claude")["availability"], "paused");
-    let r = http_post(port, "/providers/claude/resume", "{}");
+    let r = http_post(&s, port, "/providers/claude/resume", "{}");
     assert!(r.contains("\"resumed\":true"), "{r}");
-    let r = http_post(port, "/providers/nope/pause", "{}");
+    let r = http_post(&s, port, "/providers/nope/pause", "{}");
     assert!(r.starts_with("HTTP/1.1 400"), "{r}");
 }
 

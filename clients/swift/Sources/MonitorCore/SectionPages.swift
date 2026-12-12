@@ -22,6 +22,10 @@ extension MonitorModel {
     /// The task rows behind a stage's tile and on its page, in the sidebar's order.
     public func sectionRows(_ name: String) -> [TaskRow] { tileSections(name).flatMap(\.rows) }
 
+    /// The questions on the Needs you page: the home's attention items, in the daemon's order.
+    /// A task drops out once the daemon stops listing it (answered).
+    public var needsYouItems: [Mason_V1_AttentionItem] { home?.attention ?? [] }
+
     /// The count for a capped section page's header ("500 of 2000", as in the sidebar), else nil.
     public func sectionCountText(_ name: String) -> String? {
         guard let s = sectionSidebar(name), isCapped(s) else { return nil }

@@ -25,8 +25,8 @@ use crate::jobs::Ctx;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapter_api::service::{
-    BuildSystemAdapter, CheckCounts, Checks, CiJobCounts, CiRunJobs, CiState, GitHostAdapter,
-    Observed, PollEvent, Poller, PrState, Review,
+    BuildSystemAdapter, CheckCounts, Checks, CiJobCounts, CiRunJobs, CiState, CiVerdict,
+    GitHostAdapter, Observed, PollEvent, Poller, PrState, Review,
 };
 use mason_core::progress::{Change, Figure};
 use mason_core::*;
@@ -813,6 +813,9 @@ pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
     if let Some(v) = check_dropped(c) {
         return Some(v);
     }
+    if let Some(v) = check_append_only(c) {
+        return Some(v);
+    }
     let paths = crate::suites::changed_paths(&c.project.path, &c.project.base_ref(), &c.branch)
         .unwrap_or_default();
     let def = d.current_def(pid);
@@ -1252,6 +1255,66 @@ fn check_dropped(c: &Ctx) -> Option<Verdict> {
         reason: audit::reason(&dropped),
         feedback: audit::feedback_with(&dropped, &pairs),
     })
+}
+
+/// The first way `new_rev` breaks an `append_only` file against `old_rev`, as `(path, what)`.
+pub fn append_only_violation(
+    repo: &Path,
+    paths: &[String],
+    old_rev: &str,
+    new_rev: &str,
+) -> Result<Option<(String, String)>, git::GitError> {
+    let read = |rev: &str, path: &str| -> Result<String, git::GitError> {
+        // A file absent at that revision reads as empty.
+        let spec = format!("{rev}:{path}");
+        if git::ok(repo, &["cat-file", "-e", &spec]) {
+            git::run(repo, &["show", &spec])
+        } else {
+            Ok(String::new())
+        }
+    };
+    for path in paths {
+        let (old, new) = (read(old_rev, path)?, read(new_rev, path)?);
+        if old == new {
+            continue;
+        }
+        if let Some(what) = mason_landing::appendonly::first_violation(&old, &new) {
+            return Ok(Some((path.clone(), what)));
+        }
+    }
+    Ok(None)
+}
+
+fn append_only_feedback(path: &str, what: &str) -> String {
+    format!(
+        "`{path}` may only grow: the lines the base has must stay first and unchanged. In your change, {what}. Restore the base's lines and add yours after them."
+    )
+}
+
+/// A task that rewrites an `append_only` file (the migration lock) goes back with the first
+/// differing line, before it joins the queue (task 2373).
+fn check_append_only(c: &Ctx) -> Option<Verdict> {
+    let cfg = load_config(&c.d, c.project_id).ok()?;
+    if cfg.append_only.is_empty() {
+        return None;
+    }
+    let (repo, base_ref) = (&c.project.path, c.project.base_ref());
+    let read = crate::jobs::wait_out_environment(
+        c,
+        "checking the task's append-only files against the base",
+        || {
+            let mb = git::run(repo, &["merge-base", &base_ref, &c.branch])?;
+            append_only_violation(repo, &cfg.append_only, mb.trim(), &c.branch)
+        },
+    );
+    match read {
+        Err(why) => Some(Verdict::Failed(why)),
+        Ok(None) => None,
+        Ok(Some((path, what))) => Some(Verdict::SentBack {
+            reason: format!("rewrites the append-only file {path}: {what}"),
+            feedback: append_only_feedback(&path, &what),
+        }),
+    }
 }
 
 fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
@@ -2000,6 +2063,26 @@ impl Chase {
             at_ms: now_ms,
         }
     }
+}
+
+/// The note of a batch that was not promoted because the worktree changed after the verdict.
+fn tampered_note(expected: &str, found: &str, dirty: &[String]) -> String {
+    let mut parts = vec![];
+    if expected != found {
+        parts.push(format!(
+            "HEAD is {found}, not the verified {expected} (an extra commit was made in the integration worktree)"
+        ));
+    }
+    if !dirty.is_empty() {
+        parts.push(format!(
+            "uncommitted changes in the integration worktree: {}",
+            dirty.join(", ")
+        ));
+    }
+    format!(
+        "nothing landed: after verification {}; a suite or script changed the tree, so nobody is blamed automatically",
+        parts.join("; ")
+    )
 }
 
 fn base_busy_note(max_fold: u32) -> String {
@@ -3154,6 +3237,28 @@ impl Runner {
             if active.is_empty() {
                 break Ok(());
             }
+            // The assembled batch must keep an append-only file's base lines too (task 2373).
+            if !self.cfg.append_only.is_empty() {
+                if let Ok(Some((path, what))) =
+                    append_only_violation(&p.path, &self.cfg.append_only, &asm.base_tip, &asm.head)
+                {
+                    for t in &active {
+                        parked.push(Parked {
+                            task: t.id,
+                            reason: format!(
+                                "the batch rewrites the append-only file {path}: {what}"
+                            ),
+                            feedback: append_only_feedback(&path, &what),
+                            conflict: false,
+                        });
+                    }
+                    for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
+                        deliver(d, TaskId(pk.task), pk.verdict());
+                    }
+                    active.clear();
+                    break Ok(());
+                }
+            }
 
             // Every task in the batch had its test step skipped by the owner: when the base
             // moves, the batch is rebuilt but not re-tested (s429). Its tests were never run
@@ -3511,6 +3616,27 @@ impl Runner {
                     && vr.failing.is_empty()
                     && !vr.unfinished.is_empty()
                     && vr.failed.iter().all(|n| vr.unfinished.contains_key(n));
+                // A runner that stopped itself ("not run: out of time") proved nothing about the
+                // tasks: it is not a red to rerun, blame or bisect (#2398).
+                let not_run_only = !floor
+                    && not_run_only(&vr.failing)
+                    && vr.failed.iter().all(|n| vr.failing.contains_key(n));
+                if not_run_only {
+                    let names: Vec<&String> = vr.failing.values().flatten().collect();
+                    let n = names.len();
+                    let why = format!(
+                        "batch #{batch_id}: {} did not finish: {n} script(s) were not run (out of time), so no task is blamed and the batch is held; the selection is owed to the nightly full run",
+                        vr.failed.iter().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                    self.d.landing.raise(
+                        self.pid,
+                        "timeout",
+                        "landing",
+                        &format!("{}: {why}", self.project().id),
+                    );
+                    self.d.poke();
+                    break 'outer Err(why);
+                }
                 // A lint red (or a red only in the fmt/SPDX gate tests) names its files:
                 // the tasks whose diff touches one are sent back, the rest stay (s691).
                 if let Some(files) = self.lint_blame_files(
@@ -4459,6 +4585,14 @@ impl Runner {
                     base_busy = Some(base_busy_note(self.cfg.max_fold));
                     break Err(base_busy_note(self.cfg.max_fold));
                 }
+                Ok(Ok(Finish::Tampered {
+                    expected,
+                    found,
+                    dirty,
+                })) => {
+                    // A suite did it, not necessarily a task: nobody is blamed, the owner sees it.
+                    break Err(tampered_note(&expected, &found, &dirty));
+                }
                 Ok(Ok(Finish::LocalBaseCheckedOut(path))) => {
                     break Err(format!(
                     "the base branch is checked out at {}; use a remote, or the local-only mode",
@@ -5223,6 +5357,9 @@ impl Runner {
         if self.superseded().is_some() {
             return green();
         }
+        // The commit this verification judges: what CI and the pull request are given, whatever
+        // a suite does to the worktree afterwards (#2375).
+        let head0 = git::rev_parse(wt, "HEAD").ok();
         // The lint tier runs first (s691): it takes seconds and names the files, where a red
         // found after the batch suite cost 15-25 min and then a bisect of the whole suite.
         // A half of a split of a CI red is judged by the CI jobs that were red, and nothing else:
@@ -5287,9 +5424,15 @@ impl Runner {
         }
         r.notes.extend(l.notes);
         let outside = if self.cfg.mode.uses_candidate_ref() {
-            self.ci_verify(wt)
+            head0
+                .as_deref()
+                .ok_or_else(|| "the worktree has no HEAD".to_string())
+                .and_then(|h| self.ci_verify(wt, h))
         } else if self.cfg.mode.uses_pr() {
-            self.pr_verify(wt)
+            head0
+                .as_deref()
+                .ok_or_else(|| "the worktree has no HEAD".to_string())
+                .and_then(|h| self.pr_verify(wt, h))
         } else {
             // No suites for the batch and no CI: nothing has built what is about to land.
             if self.cfg.batch_suites().is_none() || land_now {
@@ -6867,10 +7010,25 @@ impl Runner {
 
     /// Push the worktree's HEAD to a branch of its own on the remote (never
     /// forced) and remember it, so that a crash cannot leave it behind unseen.
-    fn push_candidate(&self, wt: &Path, kind: &str, name: &str) -> Result<(String, u64), String> {
+    ///
+    /// The commit is the one the caller verified, not whatever `HEAD` is now: if a suite moved
+    /// `HEAD`, the push is refused rather than testing (and merging) an unverified commit.
+    fn push_candidate(
+        &self,
+        wt: &Path,
+        sha: &str,
+        kind: &str,
+        name: &str,
+    ) -> Result<(String, u64), String> {
         let remote = self.remote()?;
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
-        let sha = git::rev_parse(wt, "HEAD").map_err(|e| e.to_string())?;
+        let now_head = git::rev_parse(wt, "HEAD").map_err(|e| e.to_string())?;
+        if now_head != sha {
+            return Err(format!(
+                "the worktree's HEAD moved from {sha} to {now_head} while the batch was verified: nothing was pushed"
+            ));
+        }
+        let sha = sha.to_string();
         let id = self
             .d
             .store
@@ -7234,7 +7392,7 @@ impl Runner {
     /// A run that got no runner for `stuck_after_s` is cancelled and the same commit is pushed
     /// and triggered under the next `<n>`, once per batch (s1470, decision 1460). `timeout_s`
     /// counts from the first push.
-    fn ci_verify(&self, wt: &Path) -> Result<(bool, Vec<String>, Vec<String>), String> {
+    fn ci_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
         let (ci, cfg) = self.ci.clone().ok_or("the project has no [ci] section")?;
         self.real_ci_red
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -7246,7 +7404,14 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let (sha, mut ref_id) = self.push_candidate(wt, "ci", &name)?;
+        // What the configured workflow and required jobs must show, and the newest run already on
+        // the ref (read before the push, so only this push's runs count).
+        let rule = ci_rule(&cfg);
+        let mut floor = ci
+            .runs_floor(&name)
+            .map_err(|e| format!("CI: could not read the runs on {name}: {}", e.detail))?;
+        let unverified_key = self.alert_key("ci-unverified");
+        let (sha, mut ref_id) = self.push_candidate(wt, head, "ci", &name)?;
         let started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
         match &focus {
@@ -7282,7 +7447,25 @@ impl Runner {
                     return Ok(Some(CiState::Green));
                 }
                 let (state, detail) = match &focus {
-                    None => ci.status_detail(&run)?,
+                    None => match ci.verdict(&run, &name, floor, &rule)? {
+                        CiVerdict::State(CiState::Pending) => {
+                            // The jobs by state are for the display and the stall watch only.
+                            let detail = ci.status_detail(&run).map(|d| d.1).unwrap_or_default();
+                            (CiState::Pending, detail)
+                        }
+                        CiVerdict::State(done) => (done, vec![]),
+                        CiVerdict::NotVerified(why) => {
+                            let text = format!(
+                                "{}: batch {batch}: CI on {name} could not be verified: {why}; no task is blamed and the batch waits",
+                                self.project().id
+                            );
+                            self.d
+                                .landing
+                                .raise(self.pid, &unverified_key, "landing", &text);
+                            self.d.poke();
+                            not_verified_state(&why)
+                        }
+                    },
                     Some(f) => focus_state(ci.focus_verdict(&run, &name, f)?, f),
                 };
                 if focus.is_some() && state != CiState::Pending {
@@ -7336,8 +7519,9 @@ impl Runner {
             let cancelled = self.cancel_ci(&run, &name);
             ci.disown(&run, &name);
             let next = next_name();
+            floor = ci.runs_floor(&next).unwrap_or(0);
             // A push that fails ends the batch; the old ref is left to the cleanup below.
-            match self.push_candidate(wt, "ci", &next) {
+            match self.push_candidate(wt, head, "ci", &next) {
                 Ok((_, id)) => {
                     self.drop_candidate(&name, ref_id);
                     let note = match no_jobs.borrow_mut().take() {
@@ -7369,7 +7553,10 @@ impl Runner {
             .landing
             .clear(self.pid, &self.alert_key("ci-stuck-outside"));
         match &r {
-            Ok(CiState::Green) => self.d.landing.ci.finish(batch, "green"),
+            Ok(CiState::Green) => {
+                self.d.landing.clear(self.pid, &unverified_key);
+                self.d.landing.ci.finish(batch, "green")
+            }
             Ok(CiState::Red { .. }) => self.d.landing.ci.finish(batch, "red"),
             _ => {}
         }
@@ -7561,7 +7748,7 @@ impl Runner {
 
     /// The pull-request modes: push a branch, open a PR from it, wait for its checks.
     /// Red closes the PR; green keeps it (in `self.pr`) for the merge.
-    fn pr_verify(&self, wt: &Path) -> Result<(bool, Vec<String>, Vec<String>), String> {
+    fn pr_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
         let host = self
             .host
             .clone()
@@ -7577,7 +7764,7 @@ impl Runner {
         let poll = self.project().services.ci.as_ref().map_or(20, |c| c.poll_s);
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
         let name = format!("mason/pr/{}-b{batch}-{}", self.project().id, self.next_n());
-        let (_sha, ref_id) = self.push_candidate(wt, "pr", &name)?;
+        let (_sha, ref_id) = self.push_candidate(wt, head, "pr", &name)?;
         let started = Instant::now();
         let ids = self
             .fps
@@ -7783,50 +7970,42 @@ impl Runner {
                 self.nap(poll);
                 continue;
             }
-            match host.merge_pr(open.number) {
+            // Only the verified commit may merge: the PR's head must still be ours, and the base
+            // tip must already be in it (otherwise the host's own merge commit, base + PR, would
+            // land without ever being tested).
+            if st.head != last_head {
+                return Ok(PrEnd::Closed("the pull request's head moved".into()));
+            }
+            let remote = self.remote()?;
+            let _ = self.retried(|| git::run(&self.project().path, &["fetch", "--prune", &remote]));
+            let tip = git::rev_parse(&self.project().path, &base_ref).map_err(|e| e.to_string())?;
+            if !git::is_ancestor(int_wt, &tip, &last_head) {
+                if let Some(end) =
+                    self.fold_pr(int_wt, &base_ref, &open.branch, &mut last_head, &mut folds)?
+                {
+                    return Ok(end);
+                }
+                self.nap(poll);
+                continue;
+            }
+            match host.merge_pr(open.number, &last_head) {
                 Ok(()) => continue, // read Merged on the next look
                 Err(e) if e.permanent() => {
                     // Refused. Did the base move under us? Then fold it in and let checks run again.
-                    let remote = self.remote()?;
                     let _ = self
                         .retried(|| git::run(&self.project().path, &["fetch", "--prune", &remote]));
                     let tip = git::rev_parse(&self.project().path, &base_ref)
                         .map_err(|e| e.to_string())?;
-                    if git::is_ancestor(int_wt, &tip, "HEAD") {
+                    if git::is_ancestor(int_wt, &tip, &last_head) {
                         return Err(format!(
                             "the host refused to merge pull request #{}: {}",
                             open.number, e.detail
                         ));
                     }
-                    folds += 1;
-                    if folds > self.cfg.max_fold {
-                        return Ok(PrEnd::BaseKeptMoving);
-                    }
-                    if let git::CatchUp::Conflict(_) = git::catch_up_with(
-                        int_wt,
-                        &base_ref,
-                        &self.cfg.json_union,
-                        &self.cfg.resolve,
-                    )
-                    .map_err(|e| e.to_string())?
+                    if let Some(end) =
+                        self.fold_pr(int_wt, &base_ref, &open.branch, &mut last_head, &mut folds)?
                     {
-                        return Ok(PrEnd::Conflict);
-                    }
-                    let head = git::rev_parse(int_wt, "HEAD").map_err(|e| e.to_string())?;
-                    if head != last_head {
-                        self.over_network(|| {
-                            git::run(
-                                int_wt,
-                                &[
-                                    "push",
-                                    "--porcelain",
-                                    &remote,
-                                    &format!("{head}:refs/heads/{}", open.branch),
-                                ],
-                            )
-                        })
-                        .map_err(|e| format!("could not update {}: {e}", open.branch))?;
-                        last_head = head;
+                        return Ok(end);
                     }
                     self.nap(poll);
                 }
@@ -7842,6 +8021,46 @@ impl Runner {
                 }
             }
         }
+    }
+
+    /// Fold the base's new tip into the PR's branch and push it (a plain push: the PR's own
+    /// branch only grows); the checks then run again. `Some` ends the batch.
+    fn fold_pr(
+        &self,
+        int_wt: &Path,
+        base_ref: &str,
+        branch: &str,
+        last_head: &mut String,
+        folds: &mut u32,
+    ) -> Result<Option<PrEnd>, String> {
+        let remote = self.remote()?;
+        *folds += 1;
+        if *folds > self.cfg.max_fold {
+            return Ok(Some(PrEnd::BaseKeptMoving));
+        }
+        if let git::CatchUp::Conflict(_) =
+            git::catch_up_with(int_wt, base_ref, &self.cfg.json_union, &self.cfg.resolve)
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(Some(PrEnd::Conflict));
+        }
+        let head = git::rev_parse(int_wt, "HEAD").map_err(|e| e.to_string())?;
+        if head != *last_head {
+            self.over_network(|| {
+                git::run(
+                    int_wt,
+                    &[
+                        "push",
+                        "--porcelain",
+                        &remote,
+                        &format!("{head}:refs/heads/{branch}"),
+                    ],
+                )
+            })
+            .map_err(|e| format!("could not update {branch}: {e}"))?;
+            *last_head = head;
+        }
+        Ok(None)
     }
 
     /// Take down whatever the batch put on the outside: close its PR, delete its refs.
@@ -9866,6 +10085,38 @@ fn focus_state(
     }
 }
 
+/// What a landing's CI has to show, from `[ci]`.
+fn ci_rule(c: &crate::config::CiCfg) -> mason_adapter_api::service::CiRule {
+    mason_adapter_api::service::CiRule {
+        workflow: match &c.kind {
+            crate::config::CiKind::GithubActions { workflow, .. } => workflow.clone(),
+            _ => None,
+        },
+        required: c.required.clone(),
+    }
+}
+
+/// "Nothing was verified" as the state the CI wait reads: a red whose only job is infrastructure
+/// (`infra` set), so `ci_verify` holds the batch and blames no task, as for a focused job that
+/// gave no answer.
+fn not_verified_state(why: &str) -> (CiState, Vec<mason_adapter_api::service::CiRunJobs>) {
+    let text = format!("not verified: {why}");
+    (
+        CiState::Red {
+            failed: vec!["CI".into()],
+            summary: text.clone(),
+            jobs: vec![mason_adapter_api::service::JobFailure {
+                workflow: String::new(),
+                job: "CI".into(),
+                infra: Some(text),
+                log: None,
+                url: None,
+            }],
+        },
+        vec![],
+    )
+}
+
 fn judges(c: &crate::config::CiCfg) -> bool {
     c.infra_judge || !matches!(c.kind, crate::config::CiKind::GithubActions { .. })
 }
@@ -10223,9 +10474,36 @@ mod outage_tests {
     }
 }
 
+/// Is every failing name a script the runner never started (`(not run: ...)` or `NOT RUN`)?
+/// Such a red proves nothing about any task (#2398).
+fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bool {
+    !failing.is_empty()
+        && failing
+            .values()
+            .all(|t| !t.is_empty() && t.iter().all(|n| !crate::exhausted::ran(n)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_run_only_needs_every_name_unstarted() {
+        let mut f = std::collections::BTreeMap::new();
+        f.insert(
+            "exit-scripts-landing".to_string(),
+            vec![
+                "s1 (not run: out of time; run the check again to continue)".to_string(),
+                "NOT RUN s2 (killed)".to_string(),
+            ],
+        );
+        assert!(not_run_only(&f));
+        f.get_mut("exit-scripts-landing")
+            .unwrap()
+            .push("s3".to_string());
+        assert!(!not_run_only(&f));
+        assert!(!not_run_only(&Default::default()));
+    }
 
     fn red_with(notes: &[&str], failing: &[&str]) -> crate::suites::OverRun {
         let mut r = crate::suites::OverRun {

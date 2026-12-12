@@ -40,6 +40,10 @@ pub struct Pick {
     pub paths: Vec<(String, String)>,
     /// What the coverage narrowing runs inside the suite, when the suite narrows by the change.
     pub coverage: Option<String>,
+    /// The test-level pick inside the suite ([`crate::narrowing::explain_json`]): per binary,
+    /// whole with the reason or the picked tests with theirs. `None` when the suite does not
+    /// narrow by tests.
+    pub tests: Option<Value>,
 }
 
 /// The test step of `def`, when it runs suites.
@@ -117,6 +121,7 @@ pub fn select(
             why,
             paths: by,
             coverage: None,
+            tests: None,
         });
     }
     Ok(out)
@@ -151,6 +156,7 @@ pub fn picks_json(picks: &[Pick]) -> Value {
                     "why": p.why,
                     "paths": p.paths.iter().map(|(path, glob)| json!({"path": path, "glob": glob})).collect::<Vec<_>>(),
                     "coverage": p.coverage,
+                    "tests": p.tests,
                 })
             })
             .collect(),
@@ -239,7 +245,16 @@ pub fn resolve(d: &Daemon, r: &Request) -> Result<Resolved, String> {
     if let Some(p) = &paths {
         for pick in picks.iter_mut().filter(|p| p.selected) {
             if let Some(s) = def.testing.suite(&pick.suite) {
-                pick.coverage = narrowed(d, &project, &def, s, &wt, p).map(|n| n.note);
+                match narrowed_explained(d, &project, &def, s, &wt, p, None) {
+                    Ok(n) => {
+                        pick.tests = Some(crate::narrowing::explain_json(&n.bins));
+                        pick.coverage = Some(n.note);
+                    }
+                    Err(Some(why)) => {
+                        pick.tests = Some(crate::narrowing::whole_json(&why));
+                    }
+                    Err(None) => {}
+                }
             }
         }
     }
@@ -272,6 +287,8 @@ pub fn explain_json(r: &Resolved) -> Value {
 pub struct Narrowed {
     pub suite: Suite,
     pub note: String,
+    /// How each test binary was decided.
+    pub bins: Vec<crate::affected::BinPick>,
 }
 
 /// The narrowing of a `narrow_packages` suite with a `dev_command` for a change to `paths`: the
@@ -285,10 +302,27 @@ pub fn narrowed(
     wt: &Path,
     paths: &[String],
 ) -> Option<Narrowed> {
+    narrowed_explained(d, project, def, suite, wt, paths, None).ok()
+}
+
+/// [`narrowed`] with how each test binary was decided, and why it gave nothing: `Err(Some(why))`
+/// when the suite runs whole for a reason the selector gave, `Err(None)` when it does not narrow.
+/// `old_rev` names the tree the paths are compared with (the merge base by default): the replay
+/// of a landed task passes its merge base. This is the one path both the test step's narrowing
+/// and `mason check --explain` and `mason narrowing replay` take.
+pub fn narrowed_explained(
+    d: &Daemon,
+    project: &crate::config::ProjectCfg,
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    paths: &[String],
+    old_rev: Option<&str>,
+) -> Result<Narrowed, Option<String>> {
     if !suite.narrow_packages {
-        return None;
+        return Err(None);
     }
-    let dc = suite.dev_command.as_ref()?;
+    let dc = suite.dev_command.as_ref().ok_or(None)?;
     let (paths, _) = crate::suites::split_for_suite(def, suite, paths);
     let named = [
         Some(suite.command.as_str()),
@@ -310,9 +344,17 @@ pub fn narrowed(
     });
     let tests = crate::scope::wants_tests(dc);
     let own_only = tests && crate::scope::only_new_own_files_in(wt, &paths);
-    let (n, _, _) =
-        crate::scope::narrow_with(wt, &paths, tests, !own_only, &named, budget.as_ref(), true)
-            .ok()?;
+    let (n, bins) = crate::scope::narrow_explained(
+        wt,
+        &paths,
+        tests,
+        !own_only,
+        &named,
+        budget.as_ref(),
+        true,
+        old_rev,
+    )
+    .map_err(Some)?;
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     s.build = suite
@@ -321,9 +363,10 @@ pub fn narrowed(
         .map(|b| crate::scope::expand(b, &n, true));
     s.min_tests = 1;
     s.narrowed = true;
-    Some(Narrowed {
+    Ok(Narrowed {
         note: format!("coverage: narrowed to {}", n.describe()),
         suite: s,
+        bins,
     })
 }
 

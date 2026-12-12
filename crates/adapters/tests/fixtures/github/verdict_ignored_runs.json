@@ -1,0 +1,44 @@
+[
+ {
+  "method": "GET",
+  "url": "/actions/runs?head_sha=aaa111",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "workflow_runs": [
+     {
+      "id": 40,
+      "name": "ci.yml",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 40,
+      "head_branch": "main",
+      "status": "completed",
+      "conclusion": "success"
+     },
+     {
+      "id": 3,
+      "name": "ci.yml",
+      "path": ".github/workflows/ci.yml",
+      "workflow_id": 3,
+      "head_branch": "mason/ci/x-b1",
+      "status": "completed",
+      "conclusion": "failure"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/commits/aaa111/status",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "state": "pending",
+    "statuses": []
+   }
+  }
+ }
+]

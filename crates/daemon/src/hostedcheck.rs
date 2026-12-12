@@ -1171,7 +1171,6 @@ fn node_check(
     let kept = with_kept_passes(spec, &mut rs);
     // A suite with shards is one job per shard on the node, as it is one runner per shard on
     // GitHub (#1252).
-    let split = node_split_plan(d, spec, &project, &rs, &nid);
     let note: Mutex<Option<String>> = Mutex::new(None);
     let stop = || {
         let asked = cancel_requests()
@@ -1196,74 +1195,16 @@ fn node_check(
     if grant.give_runners() {
         tracing::info!(check = %id, node = %nid, "the check runs on a node: its GitHub runner units go back");
     }
-    let ways = split.as_ref().map_or(1, |(jobs, _)| jobs.len() as u32);
-    // One limit for the whole split check (#2031), counted from here.
-    let budget = crate::node_split::Budget::new(spec.limit);
-    let github = split
-        .as_ref()
-        .and_then(|_| github_for_split(d, spec, &project));
-    let outcome = match (&split, github) {
-        (Some((jobs, width)), Some(runs_on)) => {
-            let plan = crate::node_split::plan(jobs.len() as u32, *width, true);
-            tracing::info!(check = %id, node = %nid, node_shards = ?plan.node, github_shards = ?plan.github, "a split check: the shards the node has no room for go to GitHub");
-            let feed = std::cell::RefCell::new(feed);
-            let rounds = std::sync::atomic::AtomicU32::new(0);
-            crate::node_split::run_planned(
-                &plan,
-                &format!("node {nid}"),
-                &|shards: &[u32]| {
-                    let mine: Vec<rm::RunSpec> = shards
-                        .iter()
-                        .map(|n| jobs[*n as usize - 1].clone())
-                        .collect();
-                    crate::node_split::execute_split(
-                        d,
-                        &nid,
-                        &mine,
-                        *width,
-                        &spec.cwd,
-                        &base_ref,
-                        &spec.log_dir,
-                        &budget,
-                        true,
-                        &stop,
-                        &mut |_, b| {
-                            let mut f = feed.borrow_mut();
-                            f(b)
-                        },
-                    )
-                },
-                &|shards: &[u32], halted: &(dyn Fn() -> bool + Sync)| {
-                    let round = rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    github_shards(d, spec, id, &runs_on, shards, &budget, halted, round)
-                },
-            )
-        }
-        (Some((jobs, width)), None) => crate::node_split::execute_split(
-            d,
-            &nid,
-            jobs,
-            *width,
-            &spec.cwd,
-            &base_ref,
-            &spec.log_dir,
-            &budget,
-            false,
-            &stop,
-            &mut |_, b| feed(b),
-        )
-        .map(|r| r.outcome),
-        (None, _) => crate::node_exec::execute(
-            d,
-            Some(&nid),
-            &rs,
-            &spec.cwd,
-            &base_ref,
-            &spec.log_dir,
-            &stop,
-            &mut |_, b| feed(b),
-        ),
-    };
+    let (outcome, ways) = execute_on_node(
+        d,
+        spec,
+        &project,
+        &rs,
+        &nid,
+        &base_ref,
+        &stop,
+        &mut |_, b| feed(b),
+    );
     Some(match outcome {
         Err(rm::Fail::Environmental(why)) => {
             // Jobs of it still out are cancelled: the check is run somewhere else.
@@ -1326,6 +1267,95 @@ fn node_check(
             })
         }
     })
+}
+
+/// A run on node `nid`, split into one job per shard when it is the suite's own sharded command
+/// (the shards the node has no room for go to GitHub, #2031), else one job. Also how many jobs it
+/// was split into (1 when not split). A check (`node_check`) and a task's test step
+/// (`suites::run_on_node`) both run through it, so both split alike (#2429).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_on_node(
+    d: &Arc<Daemon>,
+    spec: &CheckSpec,
+    project: &str,
+    rs: &crate::remote::RunSpec,
+    nid: &str,
+    base_ref: &str,
+    stop: &(dyn Fn() -> Option<crate::remote::StopWhy> + Sync),
+    live: &mut dyn FnMut(u64, &[u8]),
+) -> (Result<crate::remote::Outcome, crate::remote::Fail>, u32) {
+    use crate::remote as rm;
+    let id = rs.id.as_str();
+    let split = node_split_plan(d, spec, project, rs, nid);
+    let ways = split.as_ref().map_or(1, |(jobs, _)| jobs.len() as u32);
+    // One limit for the whole split check (#2031), counted from here.
+    let budget = crate::node_split::Budget::new(spec.limit);
+    let github = split
+        .as_ref()
+        .and_then(|_| github_for_split(d, spec, project));
+    let outcome = match (&split, github) {
+        (Some((jobs, width)), Some(runs_on)) => {
+            let plan = crate::node_split::plan(jobs.len() as u32, *width, true);
+            tracing::info!(check = %id, node = %nid, node_shards = ?plan.node, github_shards = ?plan.github, "a split check: the shards the node has no room for go to GitHub");
+            let feed = std::cell::RefCell::new(live);
+            let rounds = std::sync::atomic::AtomicU32::new(0);
+            crate::node_split::run_planned(
+                &plan,
+                &format!("node {nid}"),
+                &|shards: &[u32]| {
+                    let mine: Vec<rm::RunSpec> = shards
+                        .iter()
+                        .map(|n| jobs[*n as usize - 1].clone())
+                        .collect();
+                    crate::node_split::execute_split(
+                        d,
+                        nid,
+                        &mine,
+                        *width,
+                        &spec.cwd,
+                        base_ref,
+                        &spec.log_dir,
+                        &budget,
+                        true,
+                        stop,
+                        &mut |n, b| {
+                            let mut f = feed.borrow_mut();
+                            f(n, b)
+                        },
+                    )
+                },
+                &|shards: &[u32], halted: &(dyn Fn() -> bool + Sync)| {
+                    let round = rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    github_shards(d, spec, id, &runs_on, shards, &budget, halted, round)
+                },
+            )
+        }
+        (Some((jobs, width)), None) => crate::node_split::execute_split(
+            d,
+            nid,
+            jobs,
+            *width,
+            &spec.cwd,
+            base_ref,
+            &spec.log_dir,
+            &budget,
+            false,
+            stop,
+            live,
+        )
+        .map(|r| r.outcome),
+        (None, _) => crate::node_exec::execute(
+            d,
+            Some(nid),
+            rs,
+            &spec.cwd,
+            base_ref,
+            &spec.log_dir,
+            stop,
+            live,
+        ),
+    };
+    (outcome, ways)
 }
 
 /// The runner label when a check split between a node and GitHub may send shards to GitHub

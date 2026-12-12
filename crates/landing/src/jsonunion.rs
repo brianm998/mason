@@ -276,7 +276,7 @@ pub fn glob_match(pat: &str, path: &str) -> bool {
 
 /// A staged version of a file during a conflicted merge, byte for byte (`None` if absent).
 fn stage(wt: &Path, n: u8, path: &str) -> Option<String> {
-    let mut cmd = git::command();
+    let mut cmd = git::command_in(wt);
     cmd.args(["show", &format!(":{n}:{path}")]).current_dir(wt);
     let o = crate::proc::output(&mut cmd, git::default_deadline()).ok()?;
     if !o.status.success() {

@@ -18,6 +18,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 command -v python3 >/dev/null || { echo "s24 needs python3 (its fake phone)" >&2; exit 1; }
 root=$(mktemp -d /tmp/mason-s24.XXXXXX); daemon=""
+export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 cargo build -q --workspace --bins

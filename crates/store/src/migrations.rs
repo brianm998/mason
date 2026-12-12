@@ -1378,6 +1378,19 @@ const STEPS: &[&str] = &[
     "ALTER TABLE debts ADD COLUMN red_tests TEXT NOT NULL DEFAULT '';
      ALTER TABLE debts ADD COLUMN red_streak INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE debts ADD COLUMN stuck_at INTEGER NOT NULL DEFAULT 0;",
+    // The event kinds ever appended (#2376), newline-separated, so a loader can tell whether a
+    // runtime can read this database without opening it. Filled once from the log here; `persist`
+    // adds a kind when it is new.
+    "INSERT OR REPLACE INTO meta(key, value)
+         SELECT 'kinds', COALESCE(group_concat(kind, char(10)), '')
+         FROM (SELECT DISTINCT kind FROM events ORDER BY kind);",
+    // The known-red ledger keeps how a base-red test failed (`first_error`, normalised by the
+    // caller), the project it was seen in (empty on older entries) and a real expiry (#2387): base entries used to expire never (`i64::MAX`). The
+    // ones already there get 14 days from this migration. Additive.
+    "ALTER TABLE quarantine ADD COLUMN first_error TEXT NOT NULL DEFAULT '';
+     ALTER TABLE quarantine ADD COLUMN project TEXT NOT NULL DEFAULT '';
+     UPDATE quarantine SET expires_at = CAST(strftime('%s','now') AS INTEGER) * 1000 + 1209600000
+         WHERE source = 'base' AND expires_at = 9223372036854775807;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

@@ -222,7 +222,7 @@ fn conflicts_with_base(project: &ProjectCfg, task: TaskId) -> Result<bool, Strin
     if !mason_landing::git::branch_exists(&project.path, &branch) {
         return Ok(false);
     }
-    let out = mason_landing::git::command()
+    let out = mason_landing::git::command_in(&project.path)
         .arg("-C")
         .arg(&project.path)
         .args(["merge-tree", "--write-tree", &project.base_ref(), &branch])

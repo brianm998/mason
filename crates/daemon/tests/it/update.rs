@@ -25,7 +25,7 @@ for b in masond step-host mason-mcp fake-claude; do
   ! command -v codesign >/dev/null || codesign -s - -f target/release/$b
 done
 if [ -f crash ]; then
-  printf '#!/bin/sh\n[ "$1" = selftest ] && exec "%s/masond" "$@"\nexit 1\n' "$BINDIR" > target/release/masond
+  printf '#!/bin/sh\n[ "$1" = selftest ] && exec "%s/masond" "$@"\n[ "$1" = compat ] && exec "%s/masond" "$@"\nexit 1\n' "$BINDIR" "$BINDIR" > target/release/masond
   chmod +x target/release/masond
 fi
 if [ -f selftest-fails ]; then
@@ -555,6 +555,10 @@ fn post(s: &Scratch, path: &str, body: &str) -> (String, String) {
     let out = Command::new("curl")
         .args(["-s", "-w", "\n%{http_code}", "-X", "POST"])
         .args(["-H", "content-type: application/json"])
+        .args([
+            "-H",
+            &format!("x-mason-secret: {}", owner_secret_in(&s.data_dir)),
+        ])
         .args(["-d", body])
         .arg(format!("http://127.0.0.1:{port}{path}"))
         .output()
@@ -662,6 +666,9 @@ fn write_auto(s: &Scratch, auto_table: &str) {
 pub(crate) fn write_auto_gap(s: &Scratch, auto_table: &str, min_gap_s: u64) {
     let p = s.config_dir.join("update.toml");
     let t = std::fs::read_to_string(&p).unwrap();
+    // These tests take over right after their first takeover; the settle time has its own
+    // `decide()` tests, so it is 0 here.
+    let auto_table = auto_table.replacen("[auto]\n", "[auto]\nsettle_s = 0\n", 1);
     std::fs::write(
         &p,
         format!("check_interval_s = 1\nupdate_wait_max_s = 0\nmin_gap_s = {min_gap_s}\n{t}\n{auto_table}"),
