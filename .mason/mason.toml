@@ -269,7 +269,7 @@ uses = {}
 # over the union. `guards` reads the whole tree (SPDX headers, workflow YAML); `exit-guards` reads
 # scripts/exit/ only (about 50 s for ~900 scripts), so only an exit-script change selects it.
 [suite.guards]
-command = '''if { bash scripts/check-spdx.sh && bash scripts/check-workflows.sh; } 2>&1; then echo "test guards_clean ... ok"; else echo "test guards_clean ... FAILED"; exit 1; fi'''
+command = '''if { bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh"; } 2>&1; then echo "test guards_clean ... ok"; else echo "test guards_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -278,7 +278,7 @@ level = "unit"
 uses = {}
 
 [suite.exit-guards]
-command = '''if { bash scripts/check-exit-guards.sh && bash scripts/check-exit-portability.sh; } 2>&1; then echo "test exit_guards_clean ... ok"; else echo "test exit_guards_clean ... FAILED"; exit 1; fi'''
+command = '''if { bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh"; } 2>&1; then echo "test exit_guards_clean ... ok"; else echo "test exit_guards_clean ... FAILED"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -321,7 +321,7 @@ uses = { compile = 1 }
 # lint errors and five unformatted files landed in two days because neither the batch's tests nor
 # the rebuild of a skipped batch ran them (s521).
 [suite.lint]
-command = "bash scripts/check-spdx.sh && bash scripts/check-workflows.sh && bash scripts/check-exit-guards.sh && bash scripts/check-exit-portability.sh && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml"
+command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml'''
 parser = "regex"
 pass_regex = '^$'
 fail_regex = '^error'
