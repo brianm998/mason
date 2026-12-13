@@ -682,11 +682,19 @@ pub(crate) fn launch_process(
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let tail = Arc::new(Mutex::new(String::new()));
+    // The first host refusal anywhere on stderr (the tail below keeps only the last 2000 chars).
+    let stderr_refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let stderr_done = Arc::new(AtomicBool::new(false));
     {
         let tail = tail.clone();
+        let (stderr_refusal, stderr_done) = (stderr_refusal.clone(), stderr_done.clone());
         thread::spawn(move || {
             let mut s = String::new();
             let _ = stderr.read_to_string(&mut s);
+            if dialect == Dialect::Codex {
+                *stderr_refusal.lock().unwrap_or_else(|e| e.into_inner()) =
+                    crate::codex::host_refusal_in(&s);
+            }
             let keep: String = s
                 .chars()
                 .rev()
@@ -696,6 +704,7 @@ pub(crate) fn launch_process(
                 .rev()
                 .collect();
             *tail.lock().unwrap_or_else(|e| e.into_inner()) = keep;
+            stderr_done.store(true, Ordering::SeqCst);
         });
     }
     let (tx, rx) = channel();
@@ -742,6 +751,7 @@ pub(crate) fn launch_process(
             timed_out.clone(),
             done.clone(),
         );
+        let (stderr_refusal, stderr_done) = (stderr_refusal.clone(), stderr_done.clone());
         thread::spawn(move || {
             let mut st = ParseState::new(dialect);
             for line in BufReader::new(stdout).lines() {
@@ -763,7 +773,19 @@ pub(crate) fn launch_process(
             let status = child.wait();
             done.store(true, Ordering::SeqCst);
             let _ = signal_group(pid, Signal::Kill); // stragglers
-            std::thread::sleep(Duration::from_millis(20)); // let the stderr reader finish
+                                                     // Let the stderr reader finish (the group is killed, so its pipe is closed), but
+                                                     // never wait on it for long.
+            std::thread::sleep(Duration::from_millis(20));
+            let wait_end = Instant::now() + Duration::from_secs(2);
+            while !stderr_done.load(Ordering::SeqCst) && Instant::now() < wait_end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if st.refusal.is_none() {
+                st.refusal = stderr_refusal
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+            }
             let detail = tail
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -860,6 +882,8 @@ pub struct ParseState {
     pub result: Option<ResultInfo>,
     /// The latest usage snapshot the stream gave, for classifying a failed result.
     pub usage: Option<UsageSnapshot>,
+    /// A refusal of the host's making seen on stderr or in command output (Codex only).
+    pub refusal: Option<String>,
     /// From the stream's own `apiKeySource`: a key means pay-per-token.
     pub billing: BillingKind,
     /// Figures of the messages this invocation has finished.
@@ -1653,6 +1677,17 @@ pub fn final_outcome(
     exit_code: Option<i32>,
     stderr: &str,
 ) -> Outcome {
+    if let Some(line) = st.refusal.clone().or_else(|| {
+        (st.dialect == Dialect::Codex)
+            .then(|| crate::codex::host_refusal_in(stderr))
+            .flatten()
+    }) {
+        return Outcome::HostRefusal {
+            detail: format!(
+                "{line}. Fix the host: the worktree path must have no symlink component"
+            ),
+        };
+    }
     let Some(r) = &st.result else {
         let detail = match exit_code {
             Some(c) => format!(

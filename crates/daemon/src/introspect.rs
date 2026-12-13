@@ -195,9 +195,6 @@ pub struct Runtime {
     pub(crate) triggers: Mutex<BTreeMap<String, (String, bool)>>,
     /// The one-line outlook of each release schedule, by row name (task 1699).
     pub(crate) outlooks: Mutex<BTreeMap<String, String>>,
-    /// The full test a batch last asked each schedule for, by row name (s1471). In memory: after
-    /// a restart the record of full tests still keeps a tested tip from a second run.
-    pub(crate) asked: Mutex<BTreeMap<String, crate::ci_schedule::Asked>>,
 }
 
 // ---- the tick ----------------------------------------------------------------------------
@@ -261,6 +258,7 @@ pub fn tick(d: &Arc<Daemon>) {
         jobs.push(("introspect".into(), Job::Cycle, true));
     }
     crate::review::tick(d, now);
+    crate::whole_every::tick(d);
     for p in d.projects().values() {
         for spec in p.schedules() {
             let name = crate::schedule::row_name(&p.id, &spec.name);
@@ -280,17 +278,11 @@ pub fn tick(d: &Arc<Daemon>) {
                 .and_then(|c| c.when_quiet)
                 .or_else(|| spec.cmd.as_ref().and_then(|c| c.when_quiet))
                 .is_some_and(|dur| look_quiet(d, &p.id, &name, dur, now));
-            // A batch's request that has not been answered yet (s1471).
-            let asked = crate::ci_schedule::request_waits(d, &name);
             if quiet_fires && !is_due {
                 set_trigger(d, &name, mason_core::full_test::QUIET);
-            } else if asked && !is_due {
-                set_trigger(d, &name, mason_core::full_test::BATCH);
             }
-            if is_due || quiet_fires || asked {
-                // Asking again for a batch is not the schedule's own run.
-                let own = is_due || quiet_fires;
-                jobs.push((name, Job::Schedule(p.id.clone(), spec.name.clone()), own));
+            if is_due || quiet_fires {
+                jobs.push((name, Job::Schedule(p.id.clone(), spec.name.clone()), true));
             }
         }
     }
@@ -317,8 +309,7 @@ fn spawn_job(d: &Arc<Daemon>, name: String, job: Job) {
         .name(format!("job-{name}"))
         .spawn(move || {
             let _caller = mason_adapter_api::github_budget::as_caller("schedule");
-            let said = run_job(&d2, &name, &job);
-            crate::ci_schedule::request_answered(&d2, &name, &said);
+            let _said = run_job(&d2, &name, &job);
             d2.intro
                 .running
                 .lock()
@@ -336,27 +327,6 @@ pub(crate) fn set_trigger(d: &Daemon, name: &str, trigger: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(name.to_string(), (trigger.into(), false));
-}
-
-/// Is the job `name` running in this daemon now?
-pub(crate) fn job_runs(d: &Daemon, name: &str) -> bool {
-    d.intro
-        .running
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(name)
-}
-
-/// Start a project's schedule now for a batch's request (s1471), not forced, without waiting for
-/// it. When the job is already running nothing starts: the next tick asks again.
-pub(crate) fn start_requested(d: &Arc<Daemon>, project: &str, schedule: &str) {
-    let name = crate::schedule::row_name(project, schedule);
-    if !claim(d, &name) {
-        return;
-    }
-    set_trigger(d, &name, mason_core::full_test::BATCH);
-    let job = Job::Schedule(project.to_string(), schedule.to_string());
-    spawn_job(d, name, job);
 }
 
 /// Does the project have work in the pipeline? Tasks waiting for the owner do not count.
@@ -391,7 +361,7 @@ enum Job {
     Schedule(String, String),
 }
 
-fn claim(d: &Daemon, name: &str) -> bool {
+pub(crate) fn claim(d: &Daemon, name: &str) -> bool {
     d.intro
         .running
         .lock()

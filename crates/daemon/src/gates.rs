@@ -10,6 +10,7 @@
 
 use mason_landing::git;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -94,8 +95,16 @@ fn blob(repo: &Path, id: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(unix)]
 fn set_mode(p: &Path, mode: u32) -> std::io::Result<()> {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(p: &Path, mode: u32) -> std::io::Result<()> {
+    let mut perm = std::fs::metadata(p)?.permissions();
+    perm.set_readonly(mode & 0o200 == 0);
+    std::fs::set_permissions(p, perm)
 }
 
 /// Make a tree writable again and remove it (the copies are read-only).
@@ -106,6 +115,8 @@ pub fn remove_tree(p: &Path) {
             for e in rd.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
                     open_up(&e.path());
+                } else {
+                    let _ = set_mode(&e.path(), 0o644);
                 }
             }
         }
@@ -370,10 +381,14 @@ mod tests {
             got.into_iter().collect::<Vec<_>>(),
             vec![COMPLETE.to_string(), "scripts/a.sh".to_string()]
         );
+        #[cfg(unix)]
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir.join("scripts/a.sh")), 0o555);
-        assert_eq!(mode(&dir.join("scripts")), 0o555);
-        assert_eq!(mode(&dir), 0o555);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&dir.join("scripts/a.sh")), 0o555);
+            assert_eq!(mode(&dir.join("scripts")), 0o555);
+            assert_eq!(mode(&dir), 0o555);
+        }
         remove_tree(root.path());
     }
 
@@ -382,14 +397,18 @@ mod tests {
         let (t, sha) = repo();
         let root = tempfile::tempdir().unwrap();
         let a = materialise(t.path(), root.path(), "p", &sha, &globs()).unwrap();
+        #[cfg(unix)]
         let ino = std::fs::metadata(a.join("scripts/a.sh")).unwrap();
         let b = materialise(t.path(), root.path(), "p", &sha, &globs()).unwrap();
         assert_eq!(a, b);
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(
-            ino.ino(),
-            std::fs::metadata(b.join("scripts/a.sh")).unwrap().ino()
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                ino.ino(),
+                std::fs::metadata(b.join("scripts/a.sh")).unwrap().ino()
+            );
+        }
         remove_tree(root.path());
     }
 
