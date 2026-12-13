@@ -377,6 +377,13 @@ struct Ran {
     step: Option<StepFacts>,
 }
 
+/// Whether the command ended by itself. A run cut off at the runner's limit, stopped at our time
+/// limit or killed by the stall watcher did not reach most of its tests, so its named failures
+/// never make it pass (decision 2437).
+fn run_finished(ran: &Ran) -> bool {
+    !ran.timed_out && ran.stalled.is_none() && !ran.step.as_ref().is_some_and(|s| s.cut)
+}
+
 /// How a runner's command ended, as `result.json` and the run's limits say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StepFacts {
@@ -4171,6 +4178,7 @@ fn run_suite(
                     baseline_failing: None,
                     failing_errors: &[],
                     quarantined: &[],
+                    finished: run_finished(&ran),
                 }) {
                     env_down(who, def, suite, cwd, dev.as_ref());
                     environmental(format!("matches `{signature}`"), advice, on_wait);
@@ -4321,6 +4329,9 @@ fn run_suite(
                     baseline_failing: base.as_deref(),
                     failing_errors: &errors,
                     quarantined: &quarantined,
+                    // A run cut off never reached most of its tests: what it named as red being
+                    // base-red, quarantined or flaky does not make it pass (decision 2437).
+                    finished: run_finished(&ran),
                 });
                 // What failed at the base goes into the ledger, with one fix task each.
                 let known_red: Vec<String> = match &class {
@@ -11402,6 +11413,24 @@ mod remote_tests {
         for want in ["code 137", "signal 9", "run 900 s", "phase run"] {
             assert!(why.contains(want), "{want}: {why}");
         }
+    }
+
+    #[test]
+    fn a_run_cut_off_by_the_runner_or_stalled_is_not_a_finished_run() {
+        // The shape a bounded split's cut wave returns: timed out, with the shards it had.
+        let mut f = finished("", -1);
+        f.timed_out = true;
+        f.parts = vec![part(1, 1, 101, "test a::b ... FAILED\n")];
+        assert!(!run_finished(&remote_ran(f, None)));
+        // A cut run with no shard parts, as one runner's job cut at its limit.
+        let mut f = finished("test a::b ... FAILED\n", -1);
+        f.timed_out = true;
+        assert!(!run_finished(&remote_ran(f, None)));
+        let mut stalled = local("", 0);
+        stalled.stalled = Some("stalled: no output or CPU for 30 min".into());
+        assert!(!run_finished(&stalled));
+        assert!(run_finished(&remote("test a ... ok\n", 0)));
+        assert!(run_finished(&local("", 1)));
     }
 
     #[test]
