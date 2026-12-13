@@ -998,6 +998,11 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
     );
     std::env::set_var("MASON_NODE_POLL_MS", "50");
     std::env::set_var("MASON_NO_MDNS", "1");
+    // The node reads the machine's memory pressure and swap; a busy runner must not make it
+    // refuse a suite, which in global `remote` mode then runs here (the project has no
+    // `[remote_runs]`), as `working_pair_scripted` does for its node.
+    std::env::set_var("MASON_TEST_MEM_PRESSURE", "1");
+    std::env::set_var("MASON_TEST_SWAP_USED_MB", "0");
     let _one_at_a_time = worlds();
     let marks = tempfile::tempdir().unwrap();
     let ran = marks.path().join("ran-on-node");
@@ -1011,11 +1016,24 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
     );
     // Admission reads the real host (CPU from other work, free disk, swap). A busy shared runner
     // would refuse a suite, which then runs here and leaves no marker, so turn those checks off.
-    let (sb, _rt) = node_for_with(
+    let (sb, rt) = node_for_with(
         &w,
         "[nodes.default]\nmax_other_cpu_pct = 100\nmin_disk_free_gb = 0\nmin_other_disk_free_gb = 0\nmax_swap_used_gb = 0\nmax_jobs = 8\n",
     );
     set_mode(&w.d);
+    // Until the node has taken those settings and said so, the coordinator may see a single unit
+    // of it (a node that refuses still counts as one), and the second suite, finding no node with
+    // room, would run here. Start the tasks only once the node has room for both suites.
+    let project = w.d.projects().values().next().unwrap().id.clone();
+    support::wait_for("the node to have room for both suites", 60, || {
+        rt.block_on(nodes::poll_once(&w.d));
+        nodes::rooms_with_notes(&w.d, &project, None)
+            .rooms
+            .iter()
+            .map(|r| r.free)
+            .sum::<u32>()
+            >= 2
+    });
 
     let t1 = w.task("one", &[("a/x1.txt", "1")]);
     let t2 = w.task("two", &[("b/x2.txt", "1")]);
@@ -1027,12 +1045,14 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
     assert!(
         text.lines().any(|l| l == "alpha"),
         "suite alpha did not run on the node (it ran on the coordinator or not at all); \
-         suites that ran on the node: {text:?}"
+         suites that ran on the node: {text:?}\n{}",
+        batch_logs(&w)
     );
     assert!(
         text.lines().any(|l| l == "beta"),
         "suite beta did not run on the node (it ran on the coordinator or not at all); \
-         suites that ran on the node: {text:?}"
+         suites that ran on the node: {text:?}\n{}",
+        batch_logs(&w)
     );
     // The node has no way to push: no remote in its mirror or its slots.
     let node_dir = sb.data_dir.join("node");
@@ -1122,6 +1142,29 @@ fn a_bisect_of_a_suite_on_a_node_builds_nothing_on_the_coordinator() {
         !text.is_empty() && text.lines().all(|l| l != "node="),
         "every build was on the node: {text:?}"
     );
+}
+
+/// Every batch log of `w`'s project with the first lines of each, for a failure message: where
+/// each suite ran and why.
+fn batch_logs(w: &support::lw::W) -> String {
+    let dir = w.d.cfg.task_dir(0).parent().unwrap().join("batches");
+    let mut out = format!("batches: {:?}\n", w.d.store.batches(Some("scratch"), 10));
+    let mut batches: Vec<_> = std::fs::read_dir(&dir)
+        .map(|r| r.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    batches.sort();
+    for b in batches {
+        let mut logs: Vec<_> = std::fs::read_dir(&b)
+            .map(|r| r.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        logs.sort();
+        for l in logs {
+            let body = std::fs::read_to_string(&l).unwrap_or_default();
+            let head: Vec<&str> = body.lines().take(12).collect();
+            out.push_str(&format!("== {}\n{}\n", l.display(), head.join("\n")));
+        }
+    }
+    out
 }
 
 /// A node paired with the coordinator of `w`, accepting work. Both returned values must outlive
