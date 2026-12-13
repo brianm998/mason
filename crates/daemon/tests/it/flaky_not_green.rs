@@ -101,7 +101,7 @@ fn sent_back(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> bool {
 /// counted in `$RUNS`, failing `own_mod::racy` on the runs in `fail_on`.
 fn racy(fail_on: &str) -> String {
     format!(
-        "n=$(wc -l < $RUNS)\necho '1..2'\necho 'ok 1 - other::stable'\n\
+        "n=$(wc -l < $RUNS | tr -d ' ')\necho '1..2'\necho 'ok 1 - other::stable'\n\
          for k in {fail_on}; do if [ \"$n\" = \"$k\" ]; then echo 'not ok 2 - own_mod::racy'; exit 1; fi; done\n\
          echo 'ok 2 - own_mod::racy'\n"
     )
