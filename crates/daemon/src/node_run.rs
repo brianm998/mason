@@ -397,6 +397,30 @@ impl Jobs {
         }
     }
 
+    /// The process groups of the running step hosts and their commands: pids and groups of
+    /// every host in the hosts directory whose host process is alive.
+    pub fn host_groups(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(self.hosts_dir()) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            let Ok(i) = mason_step_host::registry::HostInfo::read(&e.path()) else {
+                continue;
+            };
+            if !mason_step_host::registry::pid_alive(i.host_pid) {
+                continue;
+            }
+            for pid in [i.host_pid, i.child_pid] {
+                out.push(pid);
+                if let Some(g) = mason_step_host::registry::proc_pgid(pid) {
+                    out.push(g);
+                }
+            }
+        }
+        out
+    }
+
     pub fn leftovers_stopped(&self) -> u64 {
         self.leftovers.load(Ordering::SeqCst)
     }
@@ -854,6 +878,11 @@ impl Jobs {
                         roots.push(crate::node_builddirs::cache_root(Path::new(&home)).join(name));
                     }
                     let n = crate::node_mem::stop_leftovers(&roots);
+                    jobs.leftovers.fetch_add(n as u64, Ordering::SeqCst);
+                    // Orphans of earlier runs (parent 1, in no running host's group, older
+                    // than this job): the host groups of every running job are kept.
+                    let older = now_ms().saturating_sub(j.started_ms) / 1000;
+                    let n = crate::node_mem::stop_orphans(&jobs.host_groups(), older);
                     jobs.leftovers.fetch_add(n as u64, Ordering::SeqCst);
                     jobs.free_slot(&j);
                 }
