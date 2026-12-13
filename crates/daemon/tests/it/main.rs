@@ -275,6 +275,7 @@ mod second_stage;
 mod selected_means_executed;
 mod selfguard;
 mod serving;
+mod session_sources;
 mod settings;
 mod single;
 mod skills;
