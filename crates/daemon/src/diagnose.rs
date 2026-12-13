@@ -1823,6 +1823,7 @@ mod tests {
         // 2026-11-14: the monitor kept speaking diagnoses of tasks that had been retried,
         // landed or canceled since (#197, #211, #213...) (s359).
         let mut t = Task {
+            approved_text: None,
             id: TaskId(197),
             project: ProjectId(1),
             title: String::new(),

@@ -32,6 +32,7 @@ fn issue(author: &str, body: &str) -> Item {
         body: body.into(),
         priority: "normal".into(),
         author: author.into(),
+        labels: vec!["mason".into()],
         open: true,
         ..Default::default()
     }

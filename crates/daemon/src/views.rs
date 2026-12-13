@@ -3812,6 +3812,7 @@ mod section_order_tests {
 
     fn task(id: u64, at: u64, activity: Activity) -> Task {
         Task {
+            approved_text: None,
             id: TaskId(id),
             project: ProjectId(1),
             title: String::new(),

@@ -1030,6 +1030,7 @@ mod tests {
 
     fn task(trust: TrustSource, state: State, started: bool, at: u64) -> Task {
         let mut t = Task {
+            approved_text: None,
             id: TaskId(0),
             project: ProjectId(0),
             title: String::new(),
