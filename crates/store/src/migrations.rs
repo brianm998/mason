@@ -1418,6 +1418,14 @@ const STEPS: &[&str] = &[
     // A self-change hold names the commit it was judged at (#2381): an approval is for one head
     // and one diff. Rows from before are empty and match no head. Additive.
     "ALTER TABLE self_holds ADD COLUMN head TEXT NOT NULL DEFAULT '';",
+    // World snapshots (task 2402): a cache of a replay, keyed by the sequence number it
+    // includes and the hash of the reducer sources that made it. Never the truth.
+    "CREATE TABLE world_snapshots (
+        seq INTEGER NOT NULL,
+        reducer_hash TEXT NOT NULL,
+        body BLOB NOT NULL,
+        PRIMARY KEY (seq, reducer_hash)
+    );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

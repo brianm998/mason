@@ -390,6 +390,9 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "pid": std::process::id(),
                 "uptime_s": d2.started.elapsed().as_secs(),
                 "seq": d2.store.last_seq().unwrap_or(0),
+                // Events the start-up reduced to rebuild the world: the tail after a world
+                // snapshot, or the whole log when there was none to use.
+                "replayed_events": d2.store.replayed_events(),
                 "git_spawns": mason_landing::git::spawns_per_minute()
                     .into_iter()
                     .take(8)
