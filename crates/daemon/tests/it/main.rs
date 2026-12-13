@@ -191,6 +191,7 @@ mod owner_session;
 mod owner_steps;
 mod owner_wait;
 mod pacing;
+mod pair_backoff;
 mod pair_request;
 mod panics;
 mod pause_banners;
