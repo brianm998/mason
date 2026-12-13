@@ -474,9 +474,9 @@ pub fn steps_run_note(
             None => ("not reported".to_string(), String::new()),
             Some(x) => {
                 let status = x["status"].as_str().unwrap_or_default();
-                if !["done", "skipped", "changed"].contains(&status) {
+                if !["done", "skipped", "changed", "pending"].contains(&status) {
                     return Err(format!(
-                        "steps_run.steps[{i}].status: {status:?} is not done, skipped or changed"
+                        "steps_run.steps[{i}].status: {status:?} is not done, skipped, changed or pending"
                     ));
                 }
                 let note = x["note"].as_str().unwrap_or_default().trim().to_string();
@@ -485,6 +485,12 @@ pub fn steps_run_note(
                         "steps_run.steps[{i}].note: at most {NOTE_MAX} characters"
                     ));
                 }
+                // `pending`: the owner sent the answer without ticking this step.
+                let status = if status == "pending" {
+                    "not ticked by the owner"
+                } else {
+                    status
+                };
                 (status.to_string(), note)
             }
         };

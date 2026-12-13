@@ -143,7 +143,7 @@ pub fn answer_with(
 
 /// [`answer_with`] that also says what the owner did with the picked option's owner steps
 /// (task 1622): `steps_run` is `{version, session?, steps: [{status, note?}]}`, where a status is
-/// `done`, `skipped` or `changed`. The note for the waiting agent lists them.
+/// `done`, `skipped`, `changed` or `pending` (not ticked). The note for the waiting agent lists them.
 pub fn answer_with_steps(
     d: &Arc<Daemon>,
     task: TaskId,
