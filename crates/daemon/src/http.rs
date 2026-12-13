@@ -390,6 +390,11 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "pid": std::process::id(),
                 "uptime_s": d2.started.elapsed().as_secs(),
                 "seq": d2.store.last_seq().unwrap_or(0),
+                "git_spawns": mason_landing::git::spawns_per_minute()
+                    .into_iter()
+                    .take(8)
+                    .map(|(at, n)| json!({"at": at, "per_minute": n}))
+                    .collect::<Vec<_>>(),
                 "tasks": counts,
                 "jobs": d2.job_count(),
                 "max_concurrent": d2.cfg.max_concurrent,
@@ -6745,9 +6750,11 @@ pub fn render_logs(d: &Daemon, task: u64) -> String {
             "=== step run {run} ({kind}{again}) [{}] ===\n",
             h.info.id
         ));
-        let raw =
-            String::from_utf8_lossy(&std::fs::read(h.info.dir.join("journal")).unwrap_or_default())
-                .to_string();
+        // Served redacted, whether the host is live or archived (task 2415).
+        let raw = mason_core::redact::secrets(&String::from_utf8_lossy(
+            &std::fs::read(h.info.dir.join("journal")).unwrap_or_default(),
+        ))
+        .0;
         out.push_str(&if kind != "agent" {
             raw
         } else {

@@ -134,6 +134,50 @@ pub struct Tier {
     /// `narrow = true` on the `batch` tier (s804): the batch runs each suite's narrowed selection
     /// over its union, not the whole suite, while the scheduled full test backs it.
     pub narrow: bool,
+    /// `whole_every` on the `batch` tier (#2388): force a whole-suite batch every N landings or
+    /// after `max_age`, whichever comes first.
+    pub whole_every: Option<WholeEvery>,
+}
+
+/// The rule that forces a whole-suite batch (#2388).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WholeEvery {
+    /// Landings since the last whole run that make one due. At least 1.
+    pub landings: u32,
+    /// Age of the last whole run that makes one due. At least one hour.
+    pub max_age: Duration,
+}
+
+impl Default for WholeEvery {
+    fn default() -> Self {
+        WholeEvery {
+            landings: 10,
+            max_age: Duration::from_secs(24 * 3600),
+        }
+    }
+}
+
+/// Is a whole-suite batch due (#2388)? `landings_since` batches have landed since the last whole
+/// run, which started at `last_whole_ms` (`None`: none on record, so only the count decides). `now_ms`
+/// is passed in; nothing here reads the clock.
+pub fn whole_due(
+    landings_since: u32,
+    last_whole_ms: Option<u64>,
+    now_ms: u64,
+    rule: &WholeEvery,
+) -> Option<String> {
+    if landings_since >= rule.landings {
+        return Some(format!(
+            "{landings_since} landings since the last whole run"
+        ));
+    }
+    // With none on record there is no age to count from; the landing count decides.
+    let last = last_whole_ms?;
+    let age = now_ms.saturating_sub(last);
+    if age >= rule.max_age.as_millis() as u64 {
+        return Some(format!("{} h since the last whole run", age / 3_600_000));
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,6 +331,11 @@ impl LandingConfig {
     /// tree, whatever the impact map says, unless the union is docs only.
     pub fn exit_suites(&self) -> Option<&[String]> {
         self.tier("exit").map(|t| t.suites.as_slice())
+    }
+
+    /// The batch tier's `whole_every` rule (#2388), when it narrows and sets one.
+    pub fn whole_every(&self) -> Option<WholeEvery> {
+        self.tier("batch").and_then(|t| t.whole_every)
     }
 
     /// Does the batch tier narrow (s804)?
@@ -505,6 +554,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             on_red: None,
                             place: None,
                             narrow: false,
+                            whole_every: None,
                         };
                         for (tk, tv) in t.iter() {
                             match tk {
@@ -527,6 +577,41 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                     None => {
                                         p.push(format!("tier[{i}].narrow: must be true or false"))
                                     }
+                                },
+                                "whole_every" => match tv.as_table_like() {
+                                    Some(wt) => {
+                                        let mut w = WholeEvery::default();
+                                        for (wk, wv) in wt.iter() {
+                                            match wk {
+                                                "landings" => match wv.as_integer() {
+                                                    Some(n) if (1..=10_000).contains(&n) => {
+                                                        w.landings = n as u32
+                                                    }
+                                                    _ => p.push(format!(
+                                                        "tier[{i}].whole_every.landings: must be a whole number from 1 to 10000"
+                                                    )),
+                                                },
+                                                "max_age" => match wv
+                                                    .as_str()
+                                                    .and_then(parse_duration)
+                                                {
+                                                    Some(d) if d >= Duration::from_secs(3600) => {
+                                                        w.max_age = d
+                                                    }
+                                                    _ => p.push(format!(
+                                                        "tier[{i}].whole_every.max_age: must be a duration of at least 1h, like \"24h\""
+                                                    )),
+                                                },
+                                                other => p.push(format!(
+                                                    "tier[{i}].whole_every: unknown key `{other}`; the keys are landings and max_age"
+                                                )),
+                                            }
+                                        }
+                                        tier.whole_every = Some(w);
+                                    }
+                                    None => p.push(format!(
+                                        "tier[{i}].whole_every: must be a table with landings and max_age"
+                                    )),
                                 },
                                 "where" => match tv.as_str() {
                                     Some(w @ ("local" | "remote" | "github")) => {
@@ -646,6 +731,16 @@ pub fn validate(c: &LandingConfig) -> Vec<String> {
     for t in c.tiers.iter().filter(|t| t.narrow && t.name != "batch") {
         p.push(format!(
             "tier `{}`.narrow: only the `batch` tier can narrow",
+            t.name
+        ));
+    }
+    for t in c
+        .tiers
+        .iter()
+        .filter(|t| t.whole_every.is_some() && t.name != "batch")
+    {
+        p.push(format!(
+            "tier `{}`.whole_every: only the `batch` tier can force a whole run",
             t.name
         ));
     }
@@ -1157,5 +1252,54 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
             parse_duration("18446744073709551615s"),
             Some(Duration::from_secs(u64::MAX))
         );
+    }
+
+    #[test]
+    fn whole_every_parses_with_defaults_and_rejects_short_ages() {
+        let c = parse("[[tier]]\nname = \"batch\"\nsuites = [\"a\"]\nwhole_every = {}\n").unwrap();
+        assert_eq!(c.whole_every(), Some(WholeEvery::default()));
+        let c = parse(
+            "[[tier]]\nname = \"batch\"\nsuites = [\"a\"]\nwhole_every = { landings = 2, max_age = \"6h\" }\n",
+        )
+        .unwrap();
+        let w = c.whole_every().unwrap();
+        assert_eq!(w.landings, 2);
+        assert_eq!(w.max_age, Duration::from_secs(6 * 3600));
+        assert!(
+            parse("[[tier]]\nname = \"batch\"\nwhole_every = { max_age = \"30m\" }\n").is_err()
+        );
+        assert!(parse("[[tier]]\nname = \"batch\"\nwhole_every = { landings = 0 }\n").is_err());
+        assert!(parse("[[tier]]\nname = \"batch\"\nwhole_every = { x = 1 }\n").is_err());
+        assert_eq!(
+            parse("[[tier]]\nname = \"batch\"\n").unwrap().whole_every(),
+            None
+        );
+    }
+
+    #[test]
+    fn whole_due_by_count_by_age_or_not() {
+        let r = WholeEvery {
+            landings: 3,
+            max_age: Duration::from_secs(3600),
+        };
+        let hour = 3_600_000u64;
+        // (landings since, last whole, now, due?)
+        let table: [(u32, Option<u64>, u64, bool); 8] = [
+            (3, Some(100), 101, true),
+            (9, Some(100), 101, true),
+            (2, Some(100), 100 + hour, true),
+            (2, Some(100), 100 + hour - 1, false),
+            (0, Some(100), 100, false),
+            (0, None, 100, false),
+            (3, None, 100, true),
+            (0, Some(500), 100, false),
+        ];
+        for (n, last, now, due) in table {
+            assert_eq!(
+                whole_due(n, last, now, &r).is_some(),
+                due,
+                "{n} {last:?} {now}"
+            );
+        }
     }
 }
