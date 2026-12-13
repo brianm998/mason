@@ -64,9 +64,9 @@ fn a_batch_is_unfinished_until_its_tasks_have_their_verdicts() {
         &[],
         &[("MASON_TEST_HOLD_BEFORE_FINISH", gate.to_str().unwrap())],
     );
-    let started = Instant::now();
+    let up_end = Instant::now() + Duration::from_secs(240);
     while !s.mason(&["status", "--json"]).status.success() {
-        assert!(started.elapsed() < Duration::from_secs(240), "no answer");
+        assert!(Instant::now() < up_end, "no answer");
         std::thread::sleep(Duration::from_millis(50));
     }
     s.mason_ok(&["task", "add", "one", "--body", "Do it.", "--explored"]);
