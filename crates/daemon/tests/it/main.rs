@@ -50,6 +50,7 @@ mod ci_fetch;
 mod ci_infra;
 mod ci_jobs_pay;
 mod ci_lookup;
+mod ci_network;
 mod ci_required;
 mod ci_schedule;
 mod ci_stuck;
