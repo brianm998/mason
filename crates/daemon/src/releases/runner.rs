@@ -53,6 +53,11 @@ pub trait Host: Send + Sync {
     /// `None`: the remote cannot be read.
     fn remote_sha(&self) -> Result<Option<String>, String>;
     fn ci(&self, sha: &str) -> Result<Ci, String>;
+    /// The CI of the sha with the reason and the runs judged (task 2594). The default is `ci`
+    /// without a reason.
+    fn ci_reading(&self, sha: &str) -> Result<super::ci_read::CiReading, String> {
+        self.ci(sha).map(super::ci_read::CiReading::plain)
+    }
     /// The first secret the train lists that is missing (#1694's check), as text.
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
     /// The version and build rules' answer for the train, from the facts of the repository.
@@ -760,15 +765,25 @@ impl Runner {
             })
             .map(|x| x.build);
         let local_sha = self.host.local_sha().map_err(before)?;
+        let base_red = self.host.base_red().map_err(before)?;
+        let remote_sha = self.host.remote_sha().map_err(before)?;
+        let reading = self.host.ci_reading(&local_sha).map_err(before)?;
         let facts = GateFacts {
-            base_red: self.host.base_red().map_err(before)?,
-            remote_sha: self.host.remote_sha().map_err(before)?,
-            ci: self.host.ci(&local_sha).map_err(before)?,
+            base_red,
+            remote_sha,
+            ci: reading.ci.clone(),
             local_sha,
             running,
             ci_override: job.ci_override.clone(),
         };
-        let log = gate(&facts).map_err(|g| before(g.to_string()))?;
+        let log = gate(&facts).map_err(|g| {
+            let more = if g.gate == mason_releases::release_run::Gate::CiNotGreen {
+                super::ci_read::suffix(&reading)
+            } else {
+                String::new()
+            };
+            before(format!("{g}{more}"))
+        })?;
         for line in log {
             self.emit(EventKind::ReleaseNotesDrafted {
                 project: r.project,

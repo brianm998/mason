@@ -86,7 +86,7 @@ pub struct Daemon {
     pub(crate) file_held: Mutex<HashMap<TaskId, Instant>>,
     /// The files each in-flight task's branch changes, as last read from git, and when
     /// (`file_hold::BRANCH_FILES_FOR`): every queued task asks about every in-flight one.
-    pub(crate) branch_files: Mutex<HashMap<TaskId, (Instant, Vec<String>)>>,
+    pub(crate) branch_files: Mutex<HashMap<TaskId, crate::file_hold::BranchFiles>>,
     /// The projects whose agent CLI cannot be started (see `agentbin`).
     pub(crate) agent_holds: crate::agentbin::Holds,
     /// What the extensions' notices last said (see `notices`).

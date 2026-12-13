@@ -416,6 +416,7 @@ fn fetch_key(cwd: &Path) -> PathBuf {
 
 /// Run `git` in `cwd` under the default deadline (longer for a clone).
 /// Never prompts; commits and merges carry a fixed identity.
+#[track_caller]
 pub fn run(cwd: &Path, args: &[&str]) -> Result<String, GitError> {
     let d = if subcommand(args) == Some("clone") {
         default_deadline().max(CLONE_DEADLINE)
@@ -544,8 +545,52 @@ fn shows_diffs(sub: Option<&str>) -> bool {
     )
 }
 
+type SpawnLog = std::collections::HashMap<(&'static str, u32), Vec<std::time::Instant>>;
+static SPAWNS: std::sync::Mutex<Option<SpawnLog>> = std::sync::Mutex::new(None);
+
+fn count_spawn(at: &'static std::panic::Location<'static>) {
+    SPAWN_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::Instant::now();
+    let mut g = SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let v = g
+        .get_or_insert_with(Default::default)
+        .entry((at.file(), at.line()))
+        .or_default();
+    v.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+    v.push(now);
+}
+
+/// Git processes started in the last minute by call site (`file:line`), most first. A
+/// regression that spawns git in a loop shows here (`mason status`).
+pub fn spawns_per_minute() -> Vec<(String, usize)> {
+    let now = std::time::Instant::now();
+    let g = SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(String, usize)> = g
+        .iter()
+        .flatten()
+        .map(|((f, l), v)| {
+            let n = v
+                .iter()
+                .filter(|t| now.duration_since(**t) < Duration::from_secs(60))
+                .count();
+            (format!("{f}:{l}"), n)
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    out
+}
+
+/// Total git processes started since the process began.
+pub fn spawn_total() -> u64 {
+    SPAWN_TOTAL.load(Ordering::Relaxed)
+}
+static SPAWN_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 /// Like [`run`], with a deadline of the caller's choosing.
+#[track_caller]
 pub fn run_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<String, GitError> {
+    count_spawn(std::panic::Location::caller());
     let err = |code, stderr: String, timed_out| GitError {
         args: args.iter().map(|s| s.to_string()).collect(),
         code,

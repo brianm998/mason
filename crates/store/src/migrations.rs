@@ -1415,6 +1415,9 @@ const STEPS: &[&str] = &[
          why       TEXT NOT NULL DEFAULT '',
          at_ms     INTEGER NOT NULL
      );",
+    // A self-change hold names the commit it was judged at (#2381): an approval is for one head
+    // and one diff. Rows from before are empty and match no head. Additive.
+    "ALTER TABLE self_holds ADD COLUMN head TEXT NOT NULL DEFAULT '';",
     // The owner's reason for starting a release build though CI was not green (#2548), kept so a
     // retry can reuse it. Additive.
     "ALTER TABLE releases ADD COLUMN ci_override TEXT NOT NULL DEFAULT '';",

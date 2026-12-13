@@ -10,6 +10,7 @@
 //! fails before upload. That is a compare-and-swap beside the landing queue, not a task in it:
 //! routing the bump through `landing.rs` (protected) waits for the owner (decision 1791).
 
+use super::ci_read::CiReading;
 use super::runner::Host;
 use super::version::{gather, Repo};
 use mason_core::ProjectId;
@@ -28,6 +29,11 @@ use std::sync::Arc;
 pub trait Judge: Send + Sync {
     fn base_red(&self) -> Result<bool, String>;
     fn ci(&self, sha: &str) -> Result<Ci, String>;
+    /// The CI of the sha with the reason and the runs judged. The default is `ci` without a
+    /// reason.
+    fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
+        self.ci(sha).map(CiReading::plain)
+    }
     /// The first secret the train lists that is missing, as text (`secrets::gate`).
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
 }
@@ -236,6 +242,10 @@ impl Host for GitHost {
 
     fn ci(&self, sha: &str) -> Result<Ci, String> {
         self.judge.ci(sha)
+    }
+
+    fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
+        self.judge.ci_reading(sha)
     }
 
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String> {
