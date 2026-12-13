@@ -235,6 +235,14 @@ impl CoverageMap {
             .map(|i| self.sym(*i))
     }
 
+    /// The keys of every function some test of the map ran (`file::name`).
+    pub fn fn_keys(&self) -> impl Iterator<Item = &str> {
+        self.syms
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.contains("::"))
+    }
+
     /// The paths test `key` opened.
     pub fn reads_of<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> + 'a {
         self.tests
