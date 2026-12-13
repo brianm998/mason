@@ -2134,6 +2134,18 @@ mod tests {
             fx.lines(&["crates/leaf/src/lib.rs"], Some(&map)),
             LEAF_WHOLE
         );
+        // The new module's own file adds nothing beyond the package.
+        fx.edit(
+            "crates/leaf/src/fresh.rs",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn fresh_works() {}\n}\n",
+        );
+        assert_eq!(
+            fx.lines(
+                &["crates/leaf/src/lib.rs", "crates/leaf/src/fresh.rs"],
+                Some(&map)
+            ),
+            LEAF_WHOLE
+        );
         // A `#[cfg]` changed on a `mod` line does the same.
         let mut fx = Fx::new();
         fx.edit(
