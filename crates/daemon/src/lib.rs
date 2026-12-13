@@ -79,6 +79,7 @@ pub mod filtercheck;
 pub mod fixsync;
 pub mod gates;
 pub mod gha_hop;
+pub mod github_links;
 pub mod greenreuse;
 pub mod hangs;
 pub mod health;

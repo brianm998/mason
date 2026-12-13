@@ -712,6 +712,10 @@ message TaskRow {
   // One badge when the task looks wrong (quiet, long wait, slow, circling, needs you, held),
   // decided by the daemon (#2206). Unset when nothing is wrong. Additive.
   TaskBadge badge = 36;
+  // The live GitHub runs of the task's current step (agent check, test step, debt payment) and
+  // of its landing batch: the job's page, else the run's, else the Actions list of its branch,
+  // else the runners page while it waits for a runner unit. Additive.
+  repeated CiLink active_github = 37;
 }
 
 // The task health badge (#2206): the one thing that is not right with a task, and what.
@@ -1429,6 +1433,8 @@ message GithubJob {
   string conclusion = 3;
   // The step it is on now ("Set up job", "run").
   string step = 4;
+  // The job's page on GitHub (http or https); empty when not known.
+  string url = 5;
 }
 
 // One run on GitHub: what owns it, where it stands and its jobs.
@@ -1808,7 +1814,9 @@ message DiagnosisRunning {
 message CiLink {
   string label = 1;
   string url = 2;
-  // "pull_request", "check" or "run".
+  // "pull_request", "check" or "run"; for a live GitHub piece also "job" (one job's page),
+  // "actions" (the Actions list of a branch, before the run exists) or "runners" (the
+  // repository's runners page, while a run waits for a runner unit).
   string kind = 3;
 }
 
@@ -1917,6 +1925,11 @@ message BatchLine {
   // Milliseconds since the batch's runs last reported anything (a count, a message, output or
   // an answered poll); 0 when the phase has no run to watch.
   uint64 last_progress_ms = 21;
+  // Every live GitHub piece of the batch (suites, CI, PR, the post-land tier, a debt payment),
+  // each with a label naming what it is.
+  repeated CiLink github_links = 22;
+  // The pull request's address in a PR-mode batch; empty otherwise.
+  string pr_url = 23;
 }
 
 // One suite of a landing batch in flight.
@@ -1932,6 +1945,10 @@ message BatchSuiteProgress {
   // Tests in all, 0 when unknown; `total_expected` when it is an expectation, not a report.
   uint64 total = 5;
   bool total_expected = 6;
+  // For a suite on GitHub: the page that shows it (the job, the run, the Actions list of its
+  // branch, or the runners page) and what that page is ("waiting for a runner unit (3/4)").
+  string url = 7;
+  string url_label = 8;
 }
 
 // A task's standing within its batch: "verifying", "parked by blame", "landed", ...
@@ -1959,6 +1976,9 @@ message BatchCi {
   // queued, running, green or red.
   string state = 4;
   repeated WorkflowJobs workflows = 5;
+  // What `url` is: "run", "job", "actions" (the branch's list, before the run is found) or
+  // "runners". Empty from an older daemon.
+  string url_kind = 6;
 }
 
 // A project whose post-land tier went red: only the fix may land.
@@ -2117,6 +2137,8 @@ message BatchDetail {
   // Members' history: each task with its standing and title.
   repeated BatchMemberDetail members = 11;
   bool found = 12;
+  // The batch's live GitHub links, as in BatchLine.
+  repeated CiLink github_links = 13;
 }
 
 message BatchMemberDetail {

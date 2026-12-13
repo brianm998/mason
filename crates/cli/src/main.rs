@@ -3725,6 +3725,14 @@ fn main() {
                         );
                     }
                 }
+                // Every live GitHub piece of the batch, each with its link (#2663).
+                for l in b["github_links"].as_array().into_iter().flatten() {
+                    println!(
+                        "    GitHub {}: {}",
+                        l["label"].as_str().unwrap_or("?"),
+                        l["url"].as_str().unwrap_or("")
+                    );
+                }
                 if b["ci"].is_object() {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -4344,6 +4352,13 @@ fn main() {
                     }
                     if let Some(l) = hosts::running_line(&t["running_on"]) {
                         println!("  {l}");
+                    }
+                    for l in t["active_github"].as_array().into_iter().flatten() {
+                        println!(
+                            "  github    {}: {}",
+                            l["label"].as_str().unwrap_or("?"),
+                            l["url"].as_str().unwrap_or("")
+                        );
                     }
                     for p in t["places"].as_array().into_iter().flatten() {
                         println!(

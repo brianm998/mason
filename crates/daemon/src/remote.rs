@@ -2943,6 +2943,7 @@ pub fn job_view(jobs: &[mason_adapters::github::ActionJob]) -> Vec<crate::remote
                 step: at.map(|i| j.steps[i].name.clone()).unwrap_or_default(),
                 step_index: at.map_or(0, |i| i as u32 + 1),
                 steps_total: j.steps.len() as u32,
+                url: crate::batch_ci::safe_url(&j.html_url),
             }
         })
         .collect()
@@ -4150,6 +4151,12 @@ pub fn run_stage(record: &Path) -> Option<(String, String, Option<u64>)> {
         "queued"
     };
     Some((stage.into(), s.url, s.picked_ms))
+}
+
+/// The run's GitHub address (empty until GitHub has made it) and the ref it went out on.
+pub fn record_url_ref(record: &Path) -> Option<(String, String)> {
+    let s = State::load(record)?;
+    Some((s.url, s.ref_name))
 }
 
 /// Has the run behind this record ended? A missing record is a run that was abandoned or
@@ -9371,6 +9378,7 @@ mod tests {
             completed_at: None,
             conclusion: None,
             labels: vec![],
+            html_url: String::new(),
             steps: steps
                 .iter()
                 .map(|(n, st, at)| mason_adapters::github::ActionStep {
