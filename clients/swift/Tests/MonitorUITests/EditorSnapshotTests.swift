@@ -96,6 +96,7 @@ final class EditorSnapshotTests: XCTestCase {
         let blank = render(model)
         XCTAssertFalse(blank.isEmpty)
         let e0 = try XCTUnwrap(model.editor)
+        XCTAssertEqual(EditorActions.unappliedBanner(dirty: e0.dirty), "Draft is the base")
 
         // Add a step from the palette.
         EditorActions.insertStep(model, e0, type: "test", categories: ["testing"], fields: ["suite": "unit"], extends: false)
@@ -104,6 +105,7 @@ final class EditorSnapshotTests: XCTestCase {
         XCTAssertEqual(daemon.ops.last?["after"] as? String, "develop")
         XCTAssertEqual(daemon.ops.last?["category"] as? String, "testing")
         XCTAssertEqual(daemon.draft.steps.map(\.name), ["develop", "test-1"])
+        XCTAssertTrue(EditorActions.unappliedBanner(dirty: try XCTUnwrap(model.editor).dirty).hasPrefix("Unapplied changes"))
         let added = render(model)
         XCTAssertNotEqual(added, blank, "the new step is drawn")
 

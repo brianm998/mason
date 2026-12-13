@@ -77,7 +77,17 @@ impl Harness for CodexHarness {
                 {"call": {"tool": "submit_plan", "args": valid_plan()}}]),
             Scenario::NoResult => json!([{"say": "I am not sure what to do"}]),
             Scenario::Timeout | Scenario::Hang => json!([{"sleep_ms": 60000}]),
-            Scenario::UsageLimit => json!([{"replay": fixture("usage_limit.jsonl")}]),
+            Scenario::UsageLimit => {
+                // The CLI's session file for the fixture's thread says both windows are used.
+                let d = self.dir.path().join("codex-home/sessions/2026/12/12");
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(
+                    d.join("rollout-2026-12-12T10-00-00-0199-codex-thread-3.jsonl"),
+                    r#"{"timestamp":"2026-12-12T10:00:01.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":100.0,"window_minutes":300,"resets_at":1797000000},"secondary":{"used_percent":60.0,"window_minutes":10080,"resets_at":1797600000},"rate_limit_reached_type":"primary"}}}"#,
+                )
+                .unwrap();
+                json!([{"replay": fixture("usage_limit.jsonl")}])
+            }
             Scenario::ProviderDown => json!([{"replay": fixture("provider_down.jsonl")}]),
             Scenario::Crash => json!([{"stderr": "segfault"}, {"exit": 139}]),
             // Codex declares no plan_reports (no capture of its plan updates), so
@@ -98,6 +108,10 @@ impl Harness for CodexHarness {
         spec.env = vec![
             ("FAKE_CODEX_SCRIPT".into(), script.display().to_string()),
             ("OPENAI_BASE_URL".into(), "http://127.0.0.1:9".into()),
+            (
+                "CODEX_HOME".into(),
+                self.dir.path().join("codex-home").display().to_string(),
+            ),
         ];
         spec.run_key = Some(format!("k{n}"));
         spec

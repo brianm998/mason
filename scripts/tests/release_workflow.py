@@ -222,7 +222,7 @@ def check(path):
                 p.append(f"{jn}: the install.sh step does not install minisign")
             if "MASON_MINISIGN_PUBKEY" not in run:
                 p.append(f"{jn}: the install.sh step does not set MASON_MINISIGN_PUBKEY")
-            if not re.search(r"minisign -G -E\b.*-W", run) or "minisign -S" not in run:
+            if not re.search(r"minisign -G\b(?![^\n]*-E\b)[^\n]*-W", run) or "minisign -S" not in run:
                 p.append(f"{jn}: the install.sh step does not sign SHA256SUMS with a throwaway key")
             if "SHA256SUMS.minisig" not in run or "then" not in run.split("install.sh", 1)[1]:
                 p.append(f"{jn}: the install.sh step has no refusal check without the signature")
