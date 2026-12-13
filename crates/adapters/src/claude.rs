@@ -13,7 +13,7 @@ use mason_adapter_api::editcheck::{EditCheck, Policy as EditPolicy};
 use mason_adapter_api::{
     netguard, AdapterError, AgentAdapter, AgentCaps, AgentEvent, BillingKind, Blocked, BlockedWhy,
     Canceller, Outcome, Overage, OverageState, PlanItem, PlanStatus, SessionHandle, SessionSpec,
-    TokenReport, UsageModel, UsageSnapshot, Window, WindowSpec, WindowState,
+    StepKind, TokenReport, UsageModel, UsageSnapshot, Window, WindowSpec, WindowState,
 };
 use mason_platform::process::{signal_group, spawn_group, Signal};
 use serde_json::{json, Value};
