@@ -389,3 +389,42 @@ fn release_build_assets_match_the_draft() {
         .downloads
         .is_none());
 }
+
+#[test]
+fn releases_view_without_setup_carries_project_downloads() {
+    let w = tracked_world();
+    seed_tracked(&w.d);
+    let n = numbers(&w.d, "scratch").unwrap();
+    let route = get(&w.d, "/releases/downloads?project=scratch");
+    let total: u64 = route["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| u(&r["total"]))
+        .sum();
+    // A GitHub repo and no trains: the view carries the project-wide totals.
+    let snap = ProjectSnap {
+        downloads: Some(n.clone()),
+        ..Default::default()
+    };
+    let v = releases_view(&mem_world(), "scratch", Some(snap));
+    assert!(v.trains.is_empty());
+    let d = v.downloads.unwrap();
+    assert_eq!(d.total, total);
+    assert_eq!(d.daily_30.len(), 30);
+    // No GitHub repo: unset.
+    let v = releases_view(&mem_world(), "scratch", Some(ProjectSnap::default()));
+    assert!(v.downloads.is_none());
+    assert!(releases_view(&mem_world(), "scratch", None)
+        .downloads
+        .is_none());
+    // With trains the view carries none of its own.
+    let snap = ProjectSnap {
+        trains: [("scratch".to_string(), Snap::default())].into(),
+        downloads: Some(n),
+        ..Default::default()
+    };
+    assert!(releases_view(&mem_world(), "scratch", Some(snap))
+        .downloads
+        .is_none());
+}

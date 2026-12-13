@@ -94,6 +94,7 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
                     TextButton(onClick = { model.openReleaseSetupChat(project) }, modifier = Modifier.testTag(Releases.setupOpenId(project))) { Text("Open chat") }
                 }
             }
+            DownloadsLine(model, project, t, readOnly)
             return@Column
         }
         Releases.buildingLine(t)?.let { Text(it, style = theme.body(), modifier = Modifier.testTag("releases:building:$project")) }
@@ -117,20 +118,7 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             Releases.publicText(t), style = theme.body(),
             modifier = (if (pub != null && pub.id != 0L) Modifier.clickable { model.go(Page.Release(pub.id)) } else Modifier).testTag("releases:public:$project"),
         )
-        ReleaseDownloads.line(t)?.let { text ->
-            val d = t.downloads!!
-            val asOf = ReleaseDownloads.asOfText(d)
-            // No TooltipArea here: the as-of time rides on the line's accessibility description instead.
-            TextButton(
-                onClick = { model.go(Page.Downloads) }, enabled = ReleaseDownloads.DOWNLOADS_OPEN_ENABLED,
-                modifier = Modifier.testTag(ReleaseDownloads.lineId(project)).semantics { contentDescription = "$text, $asOf" },
-            ) { Text(text, style = theme.body()) }
-            Text(asOf, style = theme.small(color = theme.muted), modifier = Modifier.testTag("releases:downloads-asof:$project"))
-            ReleaseDownloads.trackingLine(d)?.let {
-                Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag(ReleaseDownloads.trackingId(project)))
-            }
-            if (!readOnly && d.total > 0) DownloadsSparkline(d.daily_30, Modifier.testTag(ReleaseDownloads.sparkId(project)))
-        }
+        DownloadsLine(model, project, t, readOnly)
         val drafts = t.drafts
         if (drafts != null && drafts.count > 0) {
             Text(
@@ -152,6 +140,26 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             if (!r.enabled && r.reason.isNotEmpty()) Text(r.reason, style = theme.small(color = theme.muted))
             else ReleaseDialog.disabledReason(model.canAct)?.let { Text(it, style = theme.small(color = theme.muted)) }
         }
+    }
+}
+
+/** The downloads line, tracking text and sparkline; nothing when the train has no downloads. A project with a GitHub repo and no release setup shows it too (#2483). */
+@Composable
+internal fun DownloadsLine(model: MonitorModel, project: String, t: TrainReleases, readOnly: Boolean) {
+    val theme = LocalTheme.current
+    ReleaseDownloads.line(t)?.let { text ->
+        val d = t.downloads!!
+        val asOf = ReleaseDownloads.asOfText(d)
+        // No TooltipArea here: the as-of time rides on the line's accessibility description instead.
+        TextButton(
+            onClick = { model.go(Page.Downloads) }, enabled = ReleaseDownloads.DOWNLOADS_OPEN_ENABLED,
+            modifier = Modifier.testTag(ReleaseDownloads.lineId(project)).semantics { contentDescription = "$text, $asOf" },
+        ) { Text(text, style = theme.body()) }
+        Text(asOf, style = theme.small(color = theme.muted), modifier = Modifier.testTag("releases:downloads-asof:$project"))
+        ReleaseDownloads.trackingLine(d)?.let {
+            Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag(ReleaseDownloads.trackingId(project)))
+        }
+        if (!readOnly && d.total > 0) DownloadsSparkline(d.daily_30, Modifier.testTag(ReleaseDownloads.sparkId(project)))
     }
 }
 
