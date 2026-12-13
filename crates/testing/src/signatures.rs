@@ -62,6 +62,7 @@ mod tests {
             output,
             signatures: &sigs,
             rerun_failing: None,
+            own_selected: &[],
             baseline_failing: None,
             failing_errors: &[],
             quarantined: &[],

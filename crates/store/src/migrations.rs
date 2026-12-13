@@ -1399,6 +1399,9 @@ const STEPS: &[&str] = &[
          at         INTEGER NOT NULL,
          expires_at INTEGER
      );",
+    // (#2390) A flake seen on the change's own test: recorded, but it never counts toward an
+    // automatic quarantine. Additive.
+    "ALTER TABLE flaky ADD COLUMN own INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

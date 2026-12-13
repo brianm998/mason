@@ -104,6 +104,10 @@ pub struct Inputs<'a> {
     pub failing_errors: &'a [(String, String)],
     /// Failures excused by an unexpired quarantine.
     pub quarantined: &'a [String],
+    /// Tests of the change's own that are not yet shown stable (#2390): one that failed and
+    /// then passed the single immediate rerun is not `Flaky` but stays failing, for the caller
+    /// to repeat. The caller leaves a test out once it passed every repetition.
+    pub own_selected: &'a [String],
 }
 
 /// Classify a red, in the order that avoids blaming the task for what is not
@@ -136,8 +140,10 @@ pub fn classify(i: &Inputs) -> RedClass {
     }
 
     if let Some(again) = i.rerun_failing {
-        let (still, passed): (Vec<_>, Vec<_>) =
-            left.iter().cloned().partition(|t| again.contains(t));
+        let (still, passed): (Vec<_>, Vec<_>) = left
+            .iter()
+            .cloned()
+            .partition(|t| again.contains(t) || i.own_selected.contains(t));
         if !passed.is_empty() {
             if still.is_empty() {
                 return RedClass::Flaky { tests: passed };
@@ -404,6 +410,7 @@ mod tests {
             baseline_failing: Some(base),
             failing_errors: errors,
             quarantined: &[],
+            own_selected: &[],
         }
     }
 
@@ -473,7 +480,33 @@ mod tests {
             rerun_failing: rerun,
             baseline_failing: base,
             quarantined: q,
+            own_selected: &[],
         }
+    }
+
+    #[test]
+    fn an_own_test_that_passed_one_rerun_is_not_flaky() {
+        let f = names(&["mine", "theirs"]);
+        let again = names(&[]);
+        let own = names(&["mine"]);
+        // Both passed the rerun: the unrelated one is flaky, the change's own one stays red.
+        let mut i = inputs(&f, "", &[], Some(&again), None, &[]);
+        i.own_selected = &own;
+        match classify(&i) {
+            RedClass::Product { tests, flaky, .. } => {
+                assert_eq!(tests, names(&["mine"]));
+                assert_eq!(flaky, names(&["theirs"]));
+            }
+            c => panic!("{c:?}"),
+        }
+        // Only the own test failed: not Flaky either.
+        let only = names(&["mine"]);
+        let mut i = inputs(&only, "", &[], Some(&again), None, &[]);
+        i.own_selected = &own;
+        assert!(matches!(classify(&i), RedClass::Product { .. }));
+        // Without the own list it is flaky, as before.
+        let i = inputs(&only, "", &[], Some(&again), None, &[]);
+        assert!(matches!(classify(&i), RedClass::Flaky { .. }));
     }
 
     #[test]

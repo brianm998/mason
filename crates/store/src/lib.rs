@@ -3767,14 +3767,16 @@ impl Store {
         })
     }
 
-    /// `(suite, test, task, at_ms)` for every flake since `since_ms`.
+    /// `(suite, test, task, at_ms)` for every flake since `since_ms` that was not on the
+    /// recording task's own test: the rows an automatic quarantine counts (#2390).
     pub fn flaky_tasks_since(
         &self,
         since_ms: u64,
     ) -> Result<Vec<(String, String, u64, u64)>, StoreError> {
         self.read(move |c| {
-            let mut st =
-                c.prepare("SELECT suite, test, task, at FROM flaky WHERE at >= ?1 ORDER BY id")?;
+            let mut st = c.prepare(
+                "SELECT suite, test, task, at FROM flaky WHERE at >= ?1 AND own = 0 ORDER BY id",
+            )?;
             let rows = st.query_map(params![since_ms as i64], |r| {
                 Ok((
                     r.get(0)?,
@@ -3787,18 +3789,36 @@ impl Store {
         })
     }
 
+    /// `(suite, test, at_ms)` of every flake since `since_ms` that was on the recording task's
+    /// own test (#2390). They are never counted; the earliest one of a test says it was the
+    /// change that made it flaky.
+    pub fn own_flaky_since(&self, since_ms: u64) -> Result<Vec<(String, String, u64)>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT suite, test, at FROM flaky WHERE at >= ?1 AND own = 1 ORDER BY id",
+            )?;
+            let rows = st.query_map(params![since_ms as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Record a flake. `own`: the test belongs to the recording task's change (it added,
+    /// changed or selected it): such a row never counts toward an automatic quarantine (#2390).
     pub fn record_flaky(
         &self,
         suite: &str,
         test: &str,
         task: u64,
         now_ms: u64,
+        own: bool,
     ) -> Result<(), StoreError> {
         let (s, t) = (suite.to_string(), test.to_string());
         self.write(move |c| {
             c.execute(
-                "INSERT INTO flaky(at, suite, test, task) VALUES (?1,?2,?3,?4)",
-                params![now_ms as i64, s, t, task as i64],
+                "INSERT INTO flaky(at, suite, test, task, own) VALUES (?1,?2,?3,?4,?5)",
+                params![now_ms as i64, s, t, task as i64, own as i64],
             )
             .map(|_| ())
         })

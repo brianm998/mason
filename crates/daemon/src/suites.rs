@@ -1878,6 +1878,10 @@ struct Who {
     /// What a landing batch's lease holds of this machine for the suite now running (s911,
     /// s943); nothing for a task's or a debt's run.
     cover: Cover,
+    /// The files a task's change adds or edits (empty for a landing batch, a debt or a base
+    /// run): a failing test that belongs to them is the change's own and must pass repeated
+    /// reruns, not one, to count as flaky (#2390).
+    own_files: Vec<String>,
 }
 
 /// What the caller holds of this machine for a run, so that `run_hosted_resuming` takes only
@@ -3682,6 +3686,7 @@ fn run_suite(
     let mut recovered: Option<Recovered> = None;
     let mut remote_env_fails = 0u32;
     let mut network_reds = 0usize;
+    let mut base_unknown_reds = 0usize;
     let mut waiting = false;
     // The lease whose runner units a run gives back when GitHub fails it, and asks for again at
     // its place in line (#822). It holds what was asked again until this function returns.
@@ -4003,6 +4008,7 @@ fn run_suite(
                     baseline_failing: None,
                     failing_errors: &[],
                     quarantined: &[],
+                    own_selected: &[],
                 }) {
                     env_down(who, def, suite, cwd, dev.as_ref());
                     environmental(format!("matches `{signature}`"), advice, on_wait);
@@ -4044,6 +4050,67 @@ fn run_suite(
                     note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                     r
                 };
+                // A failing test of the change's own that passed the one rerun is run again
+                // `OWN_RERUNS` times: it is flaky only if it passed them all, else it is the
+                // change's (#2390). A landing batch, a debt and a base run have no own files.
+                let own_failing: Vec<String> = if who.own_files.is_empty() || rerun.is_none() {
+                    vec![]
+                } else {
+                    let base_names = d
+                        .store
+                        .baseline(&tree.base, &suite.name)
+                        .ok()
+                        .flatten()
+                        .map(|b| b.1);
+                    gates::own_failing(failures, &who.own_files, base_names.as_deref())
+                };
+                let mut own_selected: Vec<String> = vec![];
+                let mut own_note = String::new();
+                {
+                    let own_passed: Vec<String> = rerun.as_ref().map_or(vec![], |again| {
+                        own_failing
+                            .iter()
+                            .filter(|t| !again.contains(t))
+                            .cloned()
+                            .collect()
+                    });
+                    if !own_passed.is_empty() {
+                        let mut failed = vec![0usize; own_passed.len()];
+                        let mut done = 0usize;
+                        for k in 0..gates::OWN_RERUNS {
+                            let from = now_ms();
+                            let r = rerun_failing(
+                                who,
+                                suite,
+                                cwd,
+                                &own_passed,
+                                attempt + 1 + k as u32,
+                                dev.as_ref(),
+                            );
+                            note_phase(who, &suite.name, "rerun", from, now_ms(), None);
+                            let Some(still) = r else { break };
+                            done += 1;
+                            for (i, t) in own_passed.iter().enumerate() {
+                                if still.contains(t) {
+                                    failed[i] += 1;
+                                }
+                            }
+                            if failed.iter().all(|f| *f > 0) {
+                                break;
+                            }
+                        }
+                        for (i, t) in own_passed.iter().enumerate() {
+                            if failed[i] > 0 || done < gates::OWN_RERUNS {
+                                own_selected.push(t.clone());
+                                own_note.push_str(&format!(
+                                    " `{t}` is this change's own test: it failed, passed one rerun, then failed {} of {done} further reruns (it counts as flaky only if it passes {} in a row).",
+                                    failed[i],
+                                    gates::OWN_RERUNS
+                                ));
+                            }
+                        }
+                    }
+                }
                 // Baseline only when something still fails after a rerun.
                 let persistent: Vec<String> = match &rerun {
                     Some(again) => failures
@@ -4153,6 +4220,7 @@ fn run_suite(
                     baseline_failing: base.as_deref(),
                     failing_errors: &errors,
                     quarantined: &quarantined,
+                    own_selected: &own_selected,
                 });
                 // What failed at the base goes into the ledger, with one fix task each.
                 let known_red: Vec<String> = match &class {
@@ -4196,6 +4264,7 @@ fn run_suite(
                                 t,
                                 who.task.map_or(0, |t| t.0 .0),
                                 now_ms(),
+                                own_failing.contains(t),
                             );
                         }
                         // Three tasks in a week make it a quarantine and a task (s253).
@@ -4272,21 +4341,36 @@ fn run_suite(
                             };
                         }
                         // develop's answer is unknown (the run on it did not finish twice):
-                        // the round is not the task's to answer for (#494).
+                        // that is the machine's, not an answer. The whole attempt is run again a
+                        // bounded number of times; then the step fails outside the code, and is
+                        // retried. It is never excused (#2390).
                         if tests.iter().any(|t| unknown_at_base.contains(t)) {
                             env_down(who, def, suite, cwd, dev.as_ref());
+                            let line = format!(
+                                "{BASE_UNKNOWN_MARK}`{}` failed and the run of those tests on develop ({}) did not finish twice",
+                                tests.join("`, `"),
+                                &tree.base[..tree.base.len().min(10)]
+                            );
+                            if base_unknown_reds < BASE_UNKNOWN_RERUNS {
+                                base_unknown_reds += 1;
+                                tracing::warn!(suite = %suite.name, %line, "base unknown: running it again");
+                                if let Some(run) = who.run() {
+                                    let note = format!(
+                                        "{}: {line}; running it again ({base_unknown_reds} of {BASE_UNKNOWN_RERUNS})",
+                                        suite.name
+                                    );
+                                    d.progress_report(run, |p, now| p.set_message(&note, now));
+                                }
+                                attempt += 1;
+                                std::thread::sleep(d.cfg.env_retry);
+                                continue;
+                            }
                             if waiting {
                                 on_wait(None);
                             }
-                            return SuiteRun::Done {
-                                outcome: SuiteOutcome::Excused,
-                                results: None,
-                                notes: vec![format!(
-                                    "{}: red on `{}`, but the run of those tests on develop ({}) did not finish twice, so this round is not counted against the task",
-                                    suite.name,
-                                    tests.join("`, `"),
-                                    &tree.base[..tree.base.len().min(10)]
-                                )],
+                            return SuiteRun::Network {
+                                line,
+                                feedback: out(""),
                             };
                         }
                         let mut extra = format!("`{}` is red ({why}).", suite.name);
@@ -4317,6 +4401,7 @@ fn run_suite(
                                 flaky.join(", ")
                             ));
                         }
+                        extra.push_str(&own_note);
                         if let Some(n) = &reuse_note {
                             extra.push_str(&format!(" {n}."));
                         }
@@ -4735,6 +4820,7 @@ pub fn run_alone(
         reuse: None,
         fail_first: false,
         stop: None,
+        own_files: vec![],
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
@@ -6189,6 +6275,11 @@ fn held_env(c: &Ctx, held: &Needs) -> Vec<(String, String)> {
 /// How often a suite that is red only for want of the network is run again.
 const NETWORK_RERUNS: usize = 2;
 
+/// How many times a suite is run again when the run of its failing tests at the base did not
+/// finish (#2390). The line of a `SuiteRun::Network` that starts with the mark is that case.
+const BASE_UNKNOWN_RERUNS: usize = 2;
+const BASE_UNKNOWN_MARK: &str = "base unknown: ";
+
 /// The log line that makes a red the network's: the command ran to its own end, failed, no
 /// test is reported failing, and the end of its log says the network was not there.
 fn network_red(failures: &[String], results: &Results, ran: &Ran, output: &str) -> Option<String> {
@@ -6361,6 +6452,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         reuse: None,
         fail_first: false,
         stop: None,
+        own_files: vec![],
         cover: Cover::default(),
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
@@ -6375,6 +6467,9 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         tree: tree_hash,
         base: base.clone(),
     };
+    who.own_files = git::run(&c.wt, &["diff", "--name-only", &format!("{base}..HEAD")])
+        .map(|o| o.lines().map(str::to_string).collect())
+        .unwrap_or_default();
     let lock = d.repo_lock(c.project_id);
 
     let mut sels = plan(&c.project, &c.def, &c.step, &c.branch);
@@ -7042,6 +7137,13 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                     t,
                                     who.task.map_or(0, |t| t.0 .0),
                                     now_ms(),
+                                    !who.own_files.is_empty()
+                                        && !gates::own_failing(
+                                            std::slice::from_ref(t),
+                                            &who.own_files,
+                                            None,
+                                        )
+                                        .is_empty(),
                                 );
                             }
                             notes.push(format!(
@@ -7753,7 +7855,9 @@ fn repeat_new(
         }
         let names: Vec<String> = verdict.flaky.iter().map(|(t, _)| t.clone()).collect();
         for t in &names {
-            let _ = c.d.store.record_flaky(&suite.name, t, c.task.0, now_ms());
+            let _ =
+                c.d.store
+                    .record_flaky(&suite.name, t, c.task.0, now_ms(), true);
         }
         crate::autoquarantine::consider(&c.d, c.project_id, &suite.name, &names);
         match mode {
@@ -9342,6 +9446,7 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         reuse: None,
         fail_first: false,
         stop: Some(yield_flag.clone()),
+        own_files: vec![],
         cover: Cover {
             giver: _lease.as_ref().map(|l| l.giver()),
             runners: _lease.as_ref().and_then(|l| l.granted_runners()),
@@ -9673,6 +9778,7 @@ pub fn run_whole(
         reuse: None,
         fail_first: false,
         stop: None,
+        own_files: vec![],
         cover: Cover::default(),
     };
     let tree_hash = git::run(&wt, &["rev-parse", "HEAD^{tree}"])
@@ -10206,6 +10312,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         reuse: None,
         fail_first: false,
         stop: Some(yield_flag.clone()),
+        own_files: vec![],
         cover: Cover {
             giver: _lease.as_ref().map(|l| l.giver()),
             runners: _lease.as_ref().and_then(|l| l.granted_runners()),
@@ -10399,6 +10506,12 @@ fn timeout_names(feedback: &str) -> Option<Vec<String>> {
 }
 
 fn network_reason(suite: &str, line: &str) -> String {
+    if let Some(rest) = line.strip_prefix(BASE_UNKNOWN_MARK) {
+        return format!(
+            "suite `{suite}` is red and develop's answer for it is unknown, in {} runs: {rest}",
+            BASE_UNKNOWN_RERUNS + 1,
+        );
+    }
     format!(
         "suite `{suite}` {} in {} runs and no test failed: {line}",
         crate::net::SUITE_REASON,
@@ -10582,6 +10695,7 @@ pub fn run_over(
         reuse: None,
         fail_first: false,
         stop: None,
+        own_files: vec![],
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);

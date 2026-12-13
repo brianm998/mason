@@ -9027,7 +9027,7 @@ fn record_flaky(c: &Ctx, tests: &[String], except: &[String]) {
     for t in tests.iter().filter(|t| !except.contains(t)) {
         let _ =
             c.d.store
-                .record_flaky(&c.step.name, t, c.task.0, crate::daemon::now_ms());
+                .record_flaky(&c.step.name, t, c.task.0, crate::daemon::now_ms(), false);
     }
     let flaked: Vec<String> = tests
         .iter()
