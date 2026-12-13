@@ -694,6 +694,8 @@ fn run_hosted_resuming(
     // Why a node cannot be sent the run at all (not a loss that a wait mends).
     let mut refused: Option<String> = None;
     if exec.is_off_machine() {
+        // The base's gate scripts travel in the snapshot (#2380).
+        let env = crate::gates::remote_env(d, project, &env);
         let build = place.and_then(|(_, s)| s.build.as_deref());
         let ran = match &exec {
             crate::remote::Executor::GitHub { runs_on } => run_remote(
@@ -1509,6 +1511,14 @@ fn run_hosted_once(
     if !dir.join("host.kv").exists() {
         // The changed-exit-scripts runner is given the scripts the coverage map selects.
         let mut env = env;
+        // The gate scripts the command names come from the base commit, not this tree (#2380).
+        if !env.iter().any(|(k, _)| k == crate::gates::ENV) {
+            if let Some(g) =
+                crate::remote::project_of(d, cwd).and_then(|p| crate::gates::env_for(d, &p, cwd))
+            {
+                env.push(g);
+            }
+        }
         crate::exitcov::provide(cmd, cwd, id, &mut env);
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
@@ -2381,9 +2391,9 @@ pub(crate) fn with_cargo_only_for(cmd: &str, only: Option<&str>) -> String {
         "mason_wrap_log=$(mktemp); mason_wrap_rc=$(mktemp); echo 1 > \"$mason_wrap_rc\"; \
          {{ {{ {cmd}\n}}; echo $? > \"$mason_wrap_rc\"; }} | tee \"$mason_wrap_log\"; \
          mason_wrap_co=$(cat \"$mason_wrap_rc\"); \
-         if [ -f scripts/cargo-only.sh ]; then \
+         if [ -f \"${{MASON_GATES:-.}}/scripts/cargo-only.sh\" ]; then \
          {only}MASON_CARGO_ONLY_RUN_LOG=\"$mason_wrap_log\" MASON_CARGO_ONLY_CARGO_ARGS=\"{args}\" \
-         bash scripts/cargo-only.sh run || mason_wrap_co=$?; fi; \
+         bash \"${{MASON_GATES:-.}}/scripts/cargo-only.sh\" run || mason_wrap_co=$?; fi; \
          rm -f \"$mason_wrap_log\" \"$mason_wrap_rc\"; exit $mason_wrap_co"
     )
 }
@@ -12702,7 +12712,10 @@ mod debt_units_tests {
             c.contains("{ cargo test -p x -- --report-time mod::\n}"),
             "{c}"
         );
-        assert!(c.contains("bash scripts/cargo-only.sh run"), "{c}");
+        assert!(
+            c.contains("bash \"${MASON_GATES:-.}/scripts/cargo-only.sh\" run"),
+            "{c}"
+        );
         assert!(c.ends_with("exit $mason_wrap_co"), "{c}");
         assert!(!c.contains("MASON_EXIT_ONLY"), "{c}");
     }
@@ -12743,6 +12756,19 @@ mod debt_units_tests {
         assert_eq!(
             exit_only_paths_command("bash r.sh", &[]),
             "MASON_EXIT_ONLY='scripts/exit/(none)' bash r.sh"
+        );
+    }
+
+    #[test]
+    fn the_cargo_only_helper_is_run_from_the_gate_directory() {
+        let c = with_cargo_only_for("cargo test", None);
+        assert!(
+            c.contains("bash \"${MASON_GATES:-.}/scripts/cargo-only.sh\" run"),
+            "{c}"
+        );
+        assert!(
+            c.contains("[ -f \"${MASON_GATES:-.}/scripts/cargo-only.sh\" ]"),
+            "{c}"
         );
     }
 

@@ -100,6 +100,7 @@ mod follow_up_filing;
 mod forced_whole_batch;
 mod foreign_instructions;
 mod gates;
+mod gates_from_base;
 mod gha_hop;
 mod ghost_batch;
 mod git_hygiene;

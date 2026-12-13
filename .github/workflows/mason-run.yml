@@ -157,6 +157,8 @@ jobs:
           export MASON_TEST_WORLDS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
           # The environment MASON sets for the command.
           eval "$(jq -r '.env | to_entries[] | "export \(.key)=\(.value | @sh)"' .mason/run.json)"
+          # The base's gate scripts are in the snapshot, under a path relative to the checkout (#2380).
+          case "${MASON_GATES:-}" in /*|"") ;; *) export MASON_GATES="$PWD/$MASON_GATES" ;; esac
           build="$(jq -r '.build // empty' .mason/run.json)"
           command="$(jq -r '.command' .mason/run.json)"
           if [ "$(jq -r '(.shards // 1) > 1' .mason/run.json)" = true ]; then
