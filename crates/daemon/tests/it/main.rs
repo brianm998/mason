@@ -220,6 +220,7 @@ mod protocol;
 mod provider_api;
 mod provider_fields;
 mod provider_move;
+mod paused_relaunch;
 mod provider_pause;
 mod provider_reload;
 mod provider_stats;
