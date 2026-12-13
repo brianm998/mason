@@ -13,7 +13,8 @@
 //!   `AKIA`, `AIza`, `ya29.`, `eyJ` for a JWT, `sk-`, ...);
 //! - opaque runs: base64 (with `+`, `/`, `=`), base64url, and 32+ letters and digits in a row.
 //!
-//! Over-redaction is accepted: a 40-digit commit hash goes with the opaque runs. A leak is not.
+//! Over-redaction is accepted (a 32-digit hex run goes). A git object name of 40 or 64 hex
+//! digits stays, since feedback names commits by it. A leak is not accepted.
 
 /// What a redacted secret becomes.
 pub const MARKER: &str = "[secret]";
@@ -309,6 +310,12 @@ fn is_key(core: &str) -> bool {
     {
         return true;
     }
+    // A git object name (40 hex digits, or 64 for SHA-256) is how a revert, a batch or a
+    // failing commit is named in feedback: it stays.
+    if matches!(core.len(), 40 | 64) && core.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return false;
+    }
     // One unbroken run of letters and digits (a UUID or a dotted version never has one).
     if core.split(['-', '.']).any(|p| {
         p.len() >= 32
@@ -494,8 +501,13 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_hash_may_go() {
-        // Documented over-redaction: a 40-character hash looks like a key.
+    fn a_git_object_name_stays_and_other_hex_runs_go() {
+        let sha = "0123456789abcdef".repeat(2) + "01234567";
+        assert_eq!(
+            secrets(&format!("revert {sha}")),
+            (format!("revert {sha}"), 0)
+        );
+        // Documented over-redaction: any other long run looks like a key.
         let (out, _) = secrets(&"0123456789abcdef".repeat(2));
         assert_eq!(out, MARKER);
     }

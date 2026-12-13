@@ -21,6 +21,9 @@ store, so every caller is covered).
   rule needs a letter and a digit and excludes `_` (a long snake_case test name stays), and
   `*_tokens` names (usage counts) and source-looking values (`x::y`, `f(x)`) are not taken as
   secrets.
+- A 40- or 64-digit lowercase hex run (a git object name) is kept: revert and failing-commit
+  feedback names commits by it, and a test (ci_watch) found it redacted. A hex secret of exactly
+  that length is therefore not caught by the opaque rule.
 - A journal that cannot be redacted stays in `h/` and is retried, rather than archived raw.
 
 ## Not decided
