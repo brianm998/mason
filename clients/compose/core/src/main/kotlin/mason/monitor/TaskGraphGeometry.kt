@@ -64,11 +64,6 @@ data class GraphEdgePath(
     val isHold: Boolean get() = kind == "hold"
 }
 
-/** A strip segment: destructures as (from, to); [kind] as in [GraphEdgePath]. */
-data class GraphStripSegment(val from: GPoint, val to: GPoint, val kind: String = "") {
-    val isHold: Boolean get() = kind == "hold"
-}
-
 /** How much text a card of a given size holds: title lines, then status text lines, then a project line. */
 data class GraphCardText(val titleLines: Int, val statusLines: Int, val projectLine: Boolean)
 
@@ -313,50 +308,6 @@ data class TaskGraphGeometry(
             val a = rects[e.from] ?: return@mapNotNull null
             val b = rects[e.to] ?: return@mapNotNull null
             edge(a, b, e.arc).copy(kind = e.kind)
-        }
-    }
-}
-
-/** The condensed strip on Home: every card a small rect, scaled to a width and a fixed short height. */
-data class TaskGraphStrip(val slotCount: Int, val laneCount: Int, val width: Double) {
-    companion object {
-        const val HEIGHT = 48.0
-        const val MAX_NODE_WIDTH = 14.0
-        const val MAX_NODE_HEIGHT = 10.0
-        const val PAD = 3.0
-
-        fun of(view: TaskGraphView, width: Double): TaskGraphStrip {
-            val g = TaskGraphGeometry.of(view)
-            return TaskGraphStrip(g.slotCount, g.laneCount, width)
-        }
-    }
-
-    val nodeWidth: Double
-        get() = if (slotCount == 0) MAX_NODE_WIDTH
-        else min(MAX_NODE_WIDTH, max(2.0, (width - 2 * PAD) / slotCount - 1))
-    val nodeHeight: Double
-        get() = if (laneCount == 0) MAX_NODE_HEIGHT
-        else min(MAX_NODE_HEIGHT, max(2.0, (HEIGHT - 2 * PAD) / laneCount - 2))
-
-    fun rect(slot: Int, lane: Int): GRect {
-        val w = nodeWidth
-        val h = nodeHeight
-        val spanX = max(width - 2 * PAD - w, 0.0)
-        val spanY = max(HEIGHT - 2 * PAD - h, 0.0)
-        val x = if (slotCount <= 1) PAD + spanX / 2 else PAD + spanX * slot / (slotCount - 1)
-        val y = if (laneCount <= 1) PAD + spanY / 2 else PAD + spanY * lane / (laneCount - 1)
-        return GRect(x, y, w, h)
-    }
-
-    fun rect(n: GraphNode) = rect(n.slot, n.lane)
-
-    /** Thin edges: a segment between the two rects' centres (an arc is a straight segment here). */
-    fun segments(view: TaskGraphView): List<GraphStripSegment> {
-        val rects = view.nodes.associate { it.id to rect(it) }
-        return view.edges.mapNotNull { e ->
-            val a = rects[e.from] ?: return@mapNotNull null
-            val b = rects[e.to] ?: return@mapNotNull null
-            GraphStripSegment(GPoint(a.midX, a.midY), GPoint(b.midX, b.midY), e.kind)
         }
     }
 }

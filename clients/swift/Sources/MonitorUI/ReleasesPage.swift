@@ -79,6 +79,7 @@ struct ReleasesCard: View {
                 Text(Releases.statusText(train.setup)).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("releases:setup:\(project)")
                 if train.setup == .setupSettingUp { settingUp }
+                downloads
             } else {
                 if let b = Releases.buildingLine(train) {
                     Text(b).font(theme.body(.semibold)).accessibilityIdentifier("releases:building:\(project)")

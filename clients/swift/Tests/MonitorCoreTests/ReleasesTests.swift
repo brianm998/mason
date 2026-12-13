@@ -187,4 +187,14 @@ final class ReleasesTests: XCTestCase {
         XCTAssertEqual(Page.releases.url.absoluteString, "mason://releases")
         XCTAssertEqual(Page.from(url: Page.releases.url), .releases)
     }
+
+    func testNotSetUpProjectShowsDownloadsOnlyWithARepo() {
+        var v = Mason_V1_ReleasesView()
+        v.project = "app"; v.setup = .setupNone
+        XCTAssertNil(ReleaseDownloads.line(Releases.trains(v)[0]))
+        v.downloads = .with { $0.total = 7; $0.last7D = 2; $0.last30D = 5 }
+        let t = Releases.trains(v)[0]
+        XCTAssertEqual(ReleaseDownloads.line(t), "7 downloads · 2 last 7 days · 5 last 30 days")
+        XCTAssertTrue(ReleaseDownloads.downloadsOpenEnabled)
+    }
 }

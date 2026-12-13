@@ -1391,6 +1391,51 @@ pub fn pass_needed_env(
     }
 }
 
+/// What a line of the job's output starts with when it names a variable the node withheld.
+pub const WITHHELD_PREFIX: &str = "node: this node sets ";
+
+/// Lines to append to a failed job's output, one per node variable the job did not get and whose
+/// name the output mentions: the job failed for a missing tool (a `*-MISSING` marker line, exit 127
+/// or "SDK location not found"), and the node has the variable. `node_vars` are the names of the
+/// variables the node daemon has set (not empty), `job_vars` those the job got. Names only, never
+/// values. Pure.
+pub fn withheld_env_lines(
+    code: i32,
+    signal: i32,
+    output: &str,
+    node_vars: &[String],
+    job_vars: &[String],
+) -> Vec<String> {
+    if code == 0 && signal == 0 {
+        return vec![];
+    }
+    let sdk = output.contains("SDK location not found");
+    if !(sdk || code == 127 || crate::node_exec::missing_marker_line(output).is_some()) {
+        return vec![];
+    }
+    let mentioned = |name: &str| {
+        output.match_indices(name).any(|(i, _)| {
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            !word(output[..i].chars().next_back()) && !word(output[i + name.len()..].chars().next())
+        })
+    };
+    let mut names: Vec<&String> = node_vars
+        .iter()
+        .filter(|n| n.len() >= 4 && !n.starts_with("MASON_") && !job_vars.contains(n))
+        .filter(|n| mentioned(n) || (sdk && n.starts_with("ANDROID_")))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|n| {
+            format!(
+                "{WITHHELD_PREFIX}{n}, but the job did not get it; add \"env:{n}\" to the suite's needs"
+            )
+        })
+        .collect()
+}
+
 /// The shims a node puts first on `PATH`: nothing a job does may appear on the screen. `caffeinate`
 /// loses its `-u` (which wakes the display) and `xcodebuild` refuses a test run that selects a UI
 /// test bundle (the "Automation Running" overlay).
@@ -1552,14 +1597,21 @@ pub fn job_env(
         "RUSTUP_HOME",
         "DEVELOPER_DIR",
         "JAVA_HOME",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
     ] {
-        if let Some(v) = base(k) {
+        if let Some(v) = base(k).filter(|v| !v.is_empty()) {
             put(k, v);
         }
     }
     for (k, v) in &job.env {
         if k.starts_with("MASON_") && !DROP.contains(&k.as_str()) {
-            put(k, v.clone());
+            // The base's gate scripts are in the snapshot (#2380): a relative path is the slot's.
+            if k == crate::gates::ENV && !v.starts_with('/') {
+                put(k, slot.join(v).to_string_lossy().into_owned());
+            } else {
+                put(k, v.clone());
+            }
         }
     }
     put("MASON_WORKTREE", slot.to_string_lossy().into_owned());
@@ -1916,6 +1968,24 @@ fn drive(jobs: &Arc<Jobs>, d: &Arc<Daemon>, h: &Arc<Handle>) {
     let mut all = std::fs::read(jdir.join("prepare.log")).unwrap_or_default();
     all.extend(std::fs::read(jdir.join("build.log")).unwrap_or_default());
     all.extend(std::fs::read(jdir.join("run.log")).unwrap_or_default());
+    if !cancelled && (code != 0 || signal != 0) {
+        let node_vars: Vec<String> = std::env::vars()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, _)| k)
+            .collect();
+        let job_vars: Vec<String> = env.iter().map(|(k, _)| k.clone()).collect();
+        let text = String::from_utf8_lossy(&all).into_owned();
+        let lines = withheld_env_lines(code, signal, &text, &node_vars, &job_vars);
+        if !lines.is_empty() {
+            if !all.ends_with(b"\n") && !all.is_empty() {
+                all.push(b'\n');
+            }
+            for l in lines {
+                all.extend(l.into_bytes());
+                all.push(b'\n');
+            }
+        }
+    }
     let _ = std::fs::write(jdir.join("output.log"), all);
     finish(jobs, h, |j| {
         j.code = code;
@@ -2456,6 +2526,54 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some("node")
         );
+        // The Android SDK variables are passed like JAVA_HOME; empty or unset ones are not.
+        let android = |k: &str| match k {
+            "ANDROID_HOME" => Some("/sdk".to_string()),
+            "ANDROID_SDK_ROOT" => Some("/sdk2".to_string()),
+            "MASON_TASK_X" => Some("no".to_string()),
+            _ => base(k),
+        };
+        let env = job_env(&job, Path::new("/n/s"), Path::new("/n/shims"), &android);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("ANDROID_HOME"), Some("/sdk"));
+        assert_eq!(get("ANDROID_SDK_ROOT"), Some("/sdk2"));
+        assert_eq!(get("MASON_TASK_X"), None);
+        let empty = |k: &str| match k {
+            "ANDROID_HOME" | "ANDROID_SDK_ROOT" => Some(String::new()),
+            _ => base(k),
+        };
+        let env = job_env(&job, Path::new("/n/s"), Path::new("/n/shims"), &empty);
+        assert!(env.iter().all(|(n, _)| !n.starts_with("ANDROID_")));
+        let env = job_env(&job, Path::new("/n/s"), Path::new("/n/shims"), &base);
+        assert!(env.iter().all(|(n, _)| !n.starts_with("ANDROID_")));
+    }
+
+    #[test]
+    fn withheld_env_lines_name_the_variable() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let node = s(&["HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "SECRET_TOKEN"]);
+        let job = s(&["HOME"]);
+        let l = withheld_env_lines(1, 0, "ANDROID-SDK-MISSING: set ANDROID_HOME\n", &node, &job);
+        assert_eq!(
+            l,
+            vec![
+                "node: this node sets ANDROID_HOME, but the job did not get it; add \"env:ANDROID_HOME\" to the suite's needs"
+            ]
+        );
+        let l = withheld_env_lines(1, 0, "SDK location not found.\n", &node, &job);
+        assert_eq!(l.len(), 2);
+        assert!(l[0].contains("ANDROID_HOME") && l[1].contains("ANDROID_SDK_ROOT"));
+        // A variable the job got is not named; nor is one the output does not mention.
+        let got = s(&["HOME", "ANDROID_HOME"]);
+        let l = withheld_env_lines(1, 0, "ANDROID-SDK-MISSING: set ANDROID_HOME\n", &node, &got);
+        assert!(l.is_empty());
+        assert!(withheld_env_lines(127, 0, "x: command not found\n", &node, &job).is_empty());
+        // A green job gives nothing, nor does an ordinary red.
+        assert!(withheld_env_lines(0, 0, "SDK location not found.\n", &node, &job).is_empty());
+        assert!(withheld_env_lines(1, 0, "FAILED ANDROID_HOME\n", &node, &job).is_empty());
+        // Values never appear.
+        let l = withheld_env_lines(1, 0, "SDK location not found.\n", &node, &job);
+        assert!(l.iter().all(|x| !x.contains("/sdk")));
     }
 
     #[test]
