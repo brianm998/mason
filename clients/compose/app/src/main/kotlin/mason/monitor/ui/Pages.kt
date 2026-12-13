@@ -214,14 +214,7 @@ fun HomePage(model: MonitorModel) {
         val attention = h?.attention.orEmpty()
         if (attention.isNotEmpty()) {
             Section("Needs you") {
-                attention.forEach { a ->
-                    val t = a.task ?: return@forEach
-                    Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-                        Link("${t.project} ${t.key}: ${t.title}", theme.body(FontWeight.SemiBold)) { model.go(Page.Task(t.id)) }
-                        a.card?.let { DecisionCardView(model, t.id, it) }
-                        a.approval?.let { ApprovalView(model, t.id, it) }
-                    }
-                }
+                NeedsYouQuestions(model, attention)
             }
         }
         PlacementControl(model, PlacementScope.Global)
@@ -1266,6 +1259,7 @@ fun SectionPage(model: MonitorModel, name: String) {
                 }
                 SessionStepper(model)
             }
+            "needs_attention" -> NeedsYouList(model)
             "cpu" -> CpuSection(model)
             "disk" -> DiskSection(model)
             "github" -> {
@@ -1282,6 +1276,34 @@ fun SectionPage(model: MonitorModel, name: String) {
                 Section("Landing") { Text("This page is not built yet.", style = theme.body(color = theme.muted)) }
             } else StageRows(model, name)
         }
+    }
+}
+
+/** The questions of the Needs you tasks, one block each: the task link, then its decision card or approval inline. */
+@Composable
+fun NeedsYouQuestions(model: MonitorModel, items: List<AttentionItem>) {
+    val theme = LocalTheme.current
+    items.forEach { a ->
+        val t = a.task ?: return@forEach
+        Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("needs-you:${t.id}")) {
+            Link("${t.project} ${t.key}: ${t.title}", theme.body(FontWeight.SemiBold)) { model.go(Page.Task(t.id)) }
+            a.card?.let { DecisionCardView(model, t.id, it) }
+            a.approval?.let { ApprovalView(model, t.id, it) }
+        }
+    }
+}
+
+/** The Needs you page: the questions as a plain vertical list in attention order, no tiles and no size controls. */
+@Composable
+fun NeedsYouList(model: MonitorModel) {
+    val theme = LocalTheme.current
+    val items = model.home?.attention.orEmpty()
+    Section(SectionPages.title("needs_attention"), "needs_attention") {
+        model.sectionCountText("needs_attention")?.let {
+            Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("section-count:needs_attention"))
+        }
+        if (items.isEmpty()) Text("Nothing here.", style = theme.body(color = theme.muted))
+        Column(verticalArrangement = Arrangement.spacedBy(theme.spacingLarge)) { NeedsYouQuestions(model, items) }
     }
 }
 
