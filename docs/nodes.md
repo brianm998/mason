@@ -729,6 +729,13 @@ needs = ["xcodegen"]
 - `env:NAME` is a variable that must be set, and not empty, in the node daemon's environment (for
   a LaunchDaemon, its plist's `EnvironmentVariables`, or whatever its start script exports). The
   node passes its value to the jobs.
+- A node always passes these toolchain variables when it has them set: `HOME`, `USER`, `LOGNAME`,
+  `SHELL`, `TMPDIR`, `LANG`, `CARGO_HOME`, `RUSTUP_HOME`, `DEVELOPER_DIR`, `JAVA_HOME`,
+  `ANDROID_HOME` and `ANDROID_SDK_ROOT`. Any other variable reaches a job only through `env:NAME`.
+- When a job fails for a missing tool (a `*-MISSING` line, exit 127 or "SDK location not found")
+  and the node has a variable the job did not get whose name the output mentions, the node adds a
+  line `node: this node sets NAME, but the job did not get it; add "env:NAME" to the suite's
+  needs` to the output, and the failure reason carries it. Only names are printed, never values.
 - `mason definition check` refuses any other form.
 - The coordinator asks each node about the needs the current definitions name. A node is sent a
   suite only if it reports every one of them; a node on an older runtime reports none, so it takes

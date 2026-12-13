@@ -23,7 +23,7 @@ VERSION_PATHS := clients/swift scripts/bundle-monitor.sh
 REPO          := $(shell git rev-parse --show-toplevel 2>/dev/null)
 BUILD_SHA     ?= $(if $(REPO),$(shell cd "$(REPO)" && git diff --quiet HEAD -- $(VERSION_PATHS) && git rev-list -1 HEAD -- $(VERSION_PATHS)))
 
-.PHONY: build run clean version ios ios-test
+.PHONY: build run clean version ios ios-release ios-test
 
 # The universal iOS app: XcodeGen makes ios/MasonIOS.xcodeproj from ios/project.yml, then
 # the project is built unsigned for the simulator. Extra build settings (the bundle id and
@@ -35,6 +35,14 @@ ios:
 	cd ios && xcodegen generate --spec project.yml
 	xcodebuild build -project ios/MasonIOS.xcodeproj -scheme MasonIOS \
 	  -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build \
+	  CODE_SIGNING_ALLOWED=NO $(IOS_SETTINGS)
+
+# The same app as a Release build (what the TestFlight archive compiles), unsigned, for generic iOS.
+ios-release:
+	@command -v xcodegen >/dev/null 2>&1 || { echo "make ios-release: XcodeGen is not installed; run: brew install xcodegen" >&2; exit 1; }
+	cd ios && xcodegen generate --spec project.yml
+	xcodebuild build -project ios/MasonIOS.xcodeproj -scheme MasonIOS -configuration Release \
+	  -destination 'generic/platform=iOS' -derivedDataPath ios/build-release \
 	  CODE_SIGNING_ALLOWED=NO $(IOS_SETTINGS)
 
 # The iOS unit tests (MasonIOSTests) on an iOS Simulator. CI only (ios.yml): it never runs on the

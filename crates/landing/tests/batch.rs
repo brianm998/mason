@@ -77,6 +77,7 @@ impl Fx {
             json_union: &[],
             known: &NO_KNOWN,
             agent: None,
+            check: None,
             max_fold: 3,
             push_backoff: &[],
         }
@@ -775,6 +776,118 @@ fn moves_that_touch_the_batchs_files_still_give_up_after_max_fold() {
     );
 }
 
+/// Two tasks that conflict in `shared.txt`, and one more file the first task may not conflict in.
+fn scoped(fx: &Fx, cmd: &str) -> mason_landing::batch::Assembled {
+    let t1 = fx.branch("t1", "shared.txt", "from one\n");
+    let t2 = fx.branch("t2", "shared.txt", "from two\n");
+    let b = fx.batch(Some(cmd), true);
+    b.assemble(&[t1, t2], &nop).unwrap()
+}
+
+fn assert_set_aside(fx: &Fx, a: &mason_landing::batch::Assembled) {
+    assert_eq!(a.merged, [1]);
+    assert!(a.resolved.is_empty());
+    assert_eq!(a.deferred.len() + a.ejected.len(), 1);
+    assert_eq!(a.outside.len(), 1);
+    assert_eq!(sh(&fx.int_wt, &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_to_string(fx.int_wt.join("shared.txt")).unwrap(),
+        "from one\n"
+    );
+    assert!(!fx.int_wt.join("stray.txt").exists());
+}
+
+#[test]
+fn a_resolver_that_edits_an_unconflicted_file_is_refused() {
+    let fx = Fx::new();
+    let a = scoped(
+        &fx,
+        "printf 'both\\n' > shared.txt; printf 'x\\n' > stray.txt; git add stray.txt",
+    );
+    assert_set_aside(&fx, &a);
+    assert!(a.outside[0].what.contains("stray.txt"), "{:?}", a.outside);
+}
+
+#[test]
+fn a_resolver_that_adds_a_new_file_is_refused() {
+    let fx = Fx::new();
+    let a = scoped(
+        &fx,
+        "printf 'both\\n' > shared.txt; printf 'x\\n' > stray.txt",
+    );
+    assert_set_aside(&fx, &a);
+}
+
+#[test]
+fn a_resolver_that_commits_twice_is_refused() {
+    let fx = Fx::new();
+    let a = scoped(
+        &fx,
+        "printf 'both\\n' > shared.txt && git add shared.txt \
+         && git -c user.name=t -c user.email=t@t commit -q --no-edit \
+         && printf 'again\\n' > shared.txt \
+         && git -c user.name=t -c user.email=t@t commit -q -a -m again",
+    );
+    assert_eq!(a.merged, [1]);
+    assert!(a.resolved.is_empty());
+    assert_eq!(a.outside.len(), 1);
+    assert_eq!(sh(&fx.int_wt, &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_to_string(fx.int_wt.join("shared.txt")).unwrap(),
+        "from one\n"
+    );
+}
+
+#[test]
+fn a_resolver_that_touches_only_the_conflicted_file_is_merged() {
+    let fx = Fx::new();
+    let a = scoped(&fx, "printf 'both\\n' > shared.txt");
+    assert_eq!(a.merged, [1, 2]);
+    assert_eq!(a.resolved, [2]);
+    assert!(a.outside.is_empty() && a.held.is_empty());
+}
+
+#[test]
+fn the_check_hook_can_hold_a_resolution() {
+    let fx = Fx::new();
+    let t1 = fx.branch("t1", "shared.txt", "from one\n");
+    let t2 = fx.branch("t2", "shared.txt", "from two\n");
+    let seen = std::sync::Mutex::new(vec![]);
+    let hook = |task: u64, files: &[String], diff: &str| -> Result<(), String> {
+        seen.lock()
+            .unwrap()
+            .push((task, files.to_vec(), diff.to_string()));
+        Err("no".to_string())
+    };
+    let b = Batch {
+        check: Some(&hook),
+        ..fx.batch(Some("printf 'both\\n' > shared.txt"), true)
+    };
+    let a = b.assemble(&[t1, t2], &nop).unwrap();
+    assert_eq!(a.merged, [1]);
+    assert_eq!(a.held.len(), 1);
+    assert_eq!(a.held[0].id, 2);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].0, 2);
+    assert_eq!(seen[0].1, ["shared.txt"]);
+    assert!(seen[0].2.contains("+both"), "{}", seen[0].2);
+    assert_eq!(sh(&fx.int_wt, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn the_resolver_command_sees_only_the_allowed_environment() {
+    let fx = Fx::new();
+    std::env::set_var("MASON_TEST_SECRET_2393", "token");
+    let out = fx.root.join("env.txt");
+    let cmd = format!("env > '{}'; printf 'both\\n' > shared.txt", out.display());
+    let a = scoped(&fx, &cmd);
+    assert_eq!(a.merged, [1, 2]);
+    let env = std::fs::read_to_string(&out).unwrap();
+    assert!(!env.contains("MASON_TEST_SECRET_2393"), "{env}");
+    assert!(env.contains("MASON_TASK=2") && env.contains("MASON_CONFLICT_FILES=shared.txt"));
+    assert!(env.contains("GIT_TERMINAL_PROMPT=0"));
+}
+
 #[test]
 fn a_commit_made_during_reverify_is_not_promoted() {
     let fx = Fx::new();
@@ -855,4 +968,40 @@ fn a_clean_fold_and_reverify_promotes_the_post_fold_merge_commit() {
     assert_eq!(folds, 1);
     assert_ne!(commit, a.head);
     assert_eq!(fx.origin_main(), commit);
+}
+
+fn lock_path(wt: &Path) -> PathBuf {
+    wt.join(sh(wt, &["rev-parse", "--git-path", "index.lock"]))
+}
+
+#[test]
+fn a_stale_index_lock_is_cleared_by_recreating_the_worktree() {
+    let fx = Fx::new();
+    let t1 = fx.branch("t1", "a.txt", "a\n");
+    let t2 = fx.branch("t2", "b.txt", "b\n");
+    let b = fx.batch(None, true);
+    b.assemble(std::slice::from_ref(&t1), &nop).unwrap();
+    let lock = lock_path(&fx.int_wt);
+    std::fs::write(&lock, "").unwrap();
+    let a = b.assemble(&[t1, t2], &nop).unwrap();
+    assert_eq!(a.merged, [1, 2]);
+    assert!(!lock_path(&fx.int_wt).exists());
+    assert_eq!(a.notes.len(), 1);
+}
+
+#[test]
+fn a_lock_left_by_a_killed_resolver_does_not_fail_the_next_merge() {
+    let fx = Fx::new();
+    let t1 = fx.branch("t1", "shared.txt", "from one\n");
+    let t2 = fx.branch("t2", "shared.txt", "from two\n");
+    let t3 = fx.branch("t3", "c.txt", "c\n");
+    std::env::set_var("MASON_RESOLVER_TIMEOUT_SECS", "1");
+    let b = fx.batch(
+        Some("touch \"$(git rev-parse --git-path index.lock)\"; sleep 600"),
+        true,
+    );
+    let r = b.assemble(&[t1, t2, t3], &nop);
+    std::env::remove_var("MASON_RESOLVER_TIMEOUT_SECS");
+    let a = r.unwrap();
+    assert!(a.merged.contains(&3), "{a:?}");
 }

@@ -51,8 +51,9 @@ fn the_task_the_failure_names_is_tried_alone_and_nothing_else_is_run() {
         w.landed(a) && w.landed(c) && w.landed(d)
     });
     wait_for("the culprit to go back", 60, || w.sent_back(bad).is_some());
-    // One run of the search: the suspect alone. Nobody was bisected.
-    assert_eq!(split_runs(&w), vec![vec![bad.0]]);
+    // The suspect alone, then the base alone to show the red is not the base's. Nobody was
+    // bisected.
+    assert_eq!(split_runs(&w), vec![vec![bad.0], vec![]]);
     assert!(
         batch_notes(&w)
             .iter()

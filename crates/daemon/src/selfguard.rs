@@ -6,12 +6,13 @@
 //! - **Holds.** Before a self-change joins the landing queue, the running
 //!   version's compiled rules (`protect`) look at its diff. If it touches a gate,
 //!   guard, budget, verdict or trust file, or weakens one anywhere (a removed
-//!   assertion, a raised limit, a broadened skip), the task waits for the owner only
-//!   when the project has `holds = "owner"`, and the approval is for that exact diff.
-//!   Under the default `holds = "review"` a protected-only change lands without a wait and
-//!   a weakening one goes back to the agent. In owner mode the owner can approve a task's
-//!   protected-only change in advance (`mason task approve-protected`); that never covers
-//!   a weakening finding or an unreadable change.
+//!   assertion, a raised limit, a broadened skip), the task waits for the owner
+//!   (the default, `holds = "owner"`), and the approval is for that exact diff at that exact
+//!   commit (its head SHA, resolved once by the landing job and carried to the pin). Under an
+//!   explicit `holds = "review"` a protected-only change lands without a wait and a weakening
+//!   one goes back to the agent. The owner can approve a task's protected-only change in
+//!   advance (`mason task approve-protected`); that never covers a weakening finding or an
+//!   unreadable change. An unreadable change waits for the owner whatever `holds` says.
 //! - **Limits.** Open self-tasks (not those held behind a blocker, nor proposed ones), tasks per week and agent steps per period are
 //!   capped for the work MASON starts for itself (agent proposals, self-filed fixes,
 //!   outside issues); filing past a cap is refused with the number and the limit.
@@ -76,23 +77,47 @@ pub fn scan_base(repo: &std::path::Path, base_ref: &str, base: &str) -> String {
     base_ref.to_string()
 }
 
-/// The change `branch` adds to `base_ref` (or the local `base` if that is ahead):
+/// The change `head` (a commit, or a branch) adds to `base_ref` (or the local `base` if that is ahead):
 /// only what the branch did since the merge-base, so files that came in by merging
 /// the base into the branch do not count.
 pub fn change_in(
     repo: &std::path::Path,
     base_ref: &str,
     base: &str,
-    branch: &str,
+    head: &str,
 ) -> Result<Change, String> {
+    if head.is_empty() {
+        return Err("no commit to read".into());
+    }
     let from = scan_base(repo, base_ref, base);
-    let range = format!("{from}...{branch}");
+    let range = format!("{from}...{head}");
     let names = git::run(
         repo,
         &["diff", "--name-status", "-z", "--no-renames", &range],
     )
     .map_err(|e| e.to_string())?;
-    let diff = git::run(repo, &["diff", "-U0", "--no-color", &range]).map_err(|e| e.to_string())?;
+    // Fixed flags: no rename folding, binary files read as text, no external diff or
+    // textconv driver, and a/ b/ prefixes whatever the repository config says.
+    let diff = git::run(
+        repo,
+        &[
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-renames",
+            "--text",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &range,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
     let mut files = vec![];
     let mut it = names.split('\0').filter(|x| !x.is_empty());
     while let (Some(status), Some(path)) = (it.next(), it.next()) {
@@ -104,8 +129,8 @@ pub fn change_in(
     Ok(Change { files, diff, range })
 }
 
-pub fn change_of(p: &ProjectCfg, branch: &str) -> Result<Change, String> {
-    change_in(&p.path, &p.base_ref(), &p.base, branch)
+pub fn change_of(p: &ProjectCfg, head: &str) -> Result<Change, String> {
+    change_in(&p.path, &p.base_ref(), &p.base, head)
 }
 
 /// What `submit_change` says about a change before the test step: the weakening findings
@@ -133,12 +158,22 @@ pub fn submission_hash(
 }
 
 /// Is there an owner-approved hold for exactly this diff hash? That is the owner's waiver.
+/// Used where no head is known (the submission scan); the gate uses [`waiver_covers_at`].
 pub fn waiver_covers(d: &Daemon, task: TaskId, hash: &str) -> bool {
     d.store
         .hold(task.0)
         .ok()
         .flatten()
         .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash)
+}
+
+/// The owner's waiver for this diff hash at exactly this head commit.
+pub fn waiver_covers_at(d: &Daemon, task: TaskId, head: &str, hash: &str) -> bool {
+    d.store
+        .hold(task.0)
+        .ok()
+        .flatten()
+        .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash && h.head == head)
 }
 
 /// The owner waives the weakening findings of a task's branch as it stands now: an approved
@@ -172,7 +207,9 @@ pub fn waive_weakening(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<Strin
     if p.self_cfg.is_none() {
         return Err((409, "this project has no self-change rules to waive".into()));
     }
-    let (found, _) = submission_scan(&p.path, &p.base_ref(), &p.base, &p.branch(task.0))
+    let head = git::rev_parse(&p.path, &p.branch(task.0))
+        .map_err(|e| (409, format!("cannot read the branch: {e}")))?;
+    let (found, _) = submission_scan(&p.path, &p.base_ref(), &p.base, &head)
         .map_err(|e| (409, format!("cannot read the branch: {e}")))?;
     if found.is_empty() {
         return Err((
@@ -183,12 +220,11 @@ pub fn waive_weakening(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<Strin
             ),
         ));
     }
-    let hash = submission_hash(&p.path, &p.base_ref(), &p.base, &p.branch(task.0))
-        .map_err(|e| (409, e))?;
+    let hash = submission_hash(&p.path, &p.base_ref(), &p.base, &head).map_err(|e| (409, e))?;
     let list: Vec<String> = found.iter().map(describe_finding).collect();
     let why = format!("owner waived: {}", list.join("; "));
     d.store
-        .put_hold(task.0, &hash, &why, now_ms())
+        .put_hold(task.0, &head, &hash, &why, now_ms())
         .map_err(|e| (500, e.to_string()))?;
     d.store
         .approve_hold(task.0, who, now_ms())
@@ -200,7 +236,7 @@ pub fn waive_weakening(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<Strin
 }
 
 /// The owner turns "approve protected file changes" on or off for a task (task 1714).
-/// Returns what the flag does: under `holds = "review"` nothing, because nothing waits.
+/// Returns what the flag does: under an explicit `holds = "review"` nothing, because nothing waits.
 pub fn set_protected_approval(
     d: &Arc<Daemon>,
     task: TaskId,
@@ -255,7 +291,7 @@ pub fn set_protected_approval(
         if submitted || cfg.is_some_and(|c| c.holds == crate::config::Holds::Owner) {
             "in effect: holds = owner"
         } else {
-            "none: holds = review"
+            "none: holds = review (set explicitly)"
         },
     )
 }
@@ -397,23 +433,38 @@ pub fn describe_finding(f: &protect::Finding) -> String {
     }
 }
 
-/// Run by the landing job before the task joins the queue.
-pub fn gate(c: &Ctx) -> Gate {
+/// Starts the reason of a hold put by landing on a conflict resolution (task 2393).
+pub const RESOLUTION_HOLD: &str = "conflict resolution: ";
+
+/// A task landing held for its conflict resolution waits here for the owner's approval of the
+/// diff that was held. `Gone` when the task left meanwhile; `Go` when there is nothing to wait for.
+pub fn wait_for_resolution_hold(c: &Ctx, head: &str) -> Gate {
+    match c.d.store.hold(c.task.0).ok().flatten() {
+        Some(h) if h.approved_by.is_none() && h.reasons.starts_with(RESOLUTION_HOLD) => {
+            wait_for_owner(c, head, &h.reasons, &h.diff_hash, false)
+        }
+        _ => Gate::Go,
+    }
+}
+
+/// Run by the landing job before the task joins the queue. `head` is the commit the landing
+/// job resolved once; the diff, the hold and the pin all use it.
+pub fn gate(c: &Ctx, head: &str) -> Gate {
     let Some(cfg) = c.project.self_cfg.clone() else {
         return Gate::Go;
     };
-    gate_with(c, cfg)
+    gate_with(c, cfg, head)
 }
 
 /// The gate for a branch handed over with `mason task submit` (task 2202), run before its test
 /// step in any project, `[self]` or not. It follows the project's `[self] holds`, and a project
-/// without a `[self]` section judges as under the default `holds = "review"`: a protected-only
+/// without a `[self]` section judges as under `holds = "review"`: a protected-only
 /// change goes on to its tests without a wait, and a weakening one goes back. Only under
 /// `holds = "owner"` does a protected path (`.github/workflows/**` and the rest of
 /// [`protect::PROTECTED`], plus the project's `[self] protect` globs) wait for the owner.
 /// A hold approved by "review" never lets the branch's own workflows run in its checks
 /// ([`crate::submit::workflows_from_branch`]): that still takes a person's approval (decision 2019).
-pub fn gate_submitted(c: &Ctx) -> Gate {
+pub fn gate_submitted(c: &Ctx, head: &str) -> Gate {
     let cfg = c.project.self_cfg.clone().unwrap_or(SelfCfg {
         protect: vec![],
         max_open: 0,
@@ -423,25 +474,28 @@ pub fn gate_submitted(c: &Ctx) -> Gate {
         cooldown_h: 0,
         holds: crate::config::Holds::Review,
     });
-    gate_with(c, cfg)
+    gate_with(c, cfg, head)
 }
 
-fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
+fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str) -> Gate {
     let d = &c.d;
     let owner_decides = cfg.holds == crate::config::Holds::Owner;
-    let ch = match change_of(&c.project, &c.branch) {
+    let ch = match change_of(&c.project, head) {
         Ok(x) => x,
         Err(e) => {
-            if !owner_decides {
-                // It cannot be judged here; landing reads the change again and its tests
-                // still have to pass.
-                return Gate::Go;
-            }
-            // If it cannot be read it cannot be vouched for: it waits like a flagged change.
+            // If it cannot be read it cannot be vouched for: it waits for the owner whatever
+            // `holds` says. The hold key names the state, so an approval covers this one only
+            // (never the bare constant, which would cover every later unreadable state).
+            let key = if head.is_empty() {
+                format!("unreadable:{}:{}", c.branch, now_ms())
+            } else {
+                format!("unreadable:{head}")
+            };
             return wait_for_owner(
                 c,
+                head,
                 &format!("its change could not be read ({e})"),
-                "unreadable",
+                &key,
                 false,
             );
         }
@@ -455,10 +509,7 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
     let mut why = found.short(&cmd);
     // A change to a prompt links the latest eval of its head, if there is one (task 1139).
     let paths: Vec<String> = ch.files.iter().map(|f| f.path.clone()).collect();
-    if let Some(note) = git::rev_parse(&c.project.path, &c.branch)
-        .ok()
-        .and_then(|sha| crate::prompts_eval::approval_note(&d.cfg.data_dir, &paths, &sha))
-    {
+    if let Some(note) = crate::prompts_eval::approval_note(&d.cfg.data_dir, &paths, head) {
         why = format!("{why}; {note}");
     }
     // An approval for protected changes only follows the protected hunks, so a rebase or a review
@@ -469,6 +520,12 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
     } else {
         protect::diff_hash(&ch.diff)
     };
+    // An approval of the protected hunks alone (#2495) is for those hunks, wherever the branch
+    // now stands: it follows a rebase to the head this gate judged. Any other hold is for one
+    // head and one diff.
+    if hash.starts_with("p:") {
+        let _ = d.store.rebind_hold_head(c.task.0, &hash, head);
+    }
     if owner_decides {
         // An approval that no longer matches says what moved, instead of asking cold.
         if let Ok(Some(old)) = d.store.hold(c.task.0) {
@@ -484,7 +541,10 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
         let coverable = found.weakening.is_empty();
         if coverable {
             if let Ok(Some(by)) = d.store.protected_approval(c.task.0) {
-                if d.store.put_hold(c.task.0, &hash, &why, now_ms()).is_ok() {
+                if d.store
+                    .put_hold(c.task.0, head, &hash, &why, now_ms())
+                    .is_ok()
+                {
                     let _ = d
                         .store
                         .approve_hold(c.task.0, &format!("{by} (in advance)"), now_ms());
@@ -493,7 +553,10 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
             }
             expire_standing_approvals(d, now_ms());
             if let Some(by) = standing_by(d, c.project_id, now_ms()) {
-                if d.store.put_hold(c.task.0, &hash, &why, now_ms()).is_ok() {
+                if d.store
+                    .put_hold(c.task.0, head, &hash, &why, now_ms())
+                    .is_ok()
+                {
                     let _ = d
                         .store
                         .approve_hold(c.task.0, &standing_label(&by), now_ms());
@@ -501,9 +564,9 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
                 return Gate::Go;
             }
         }
-        return wait_for_owner(c, &why, &hash, coverable);
+        return wait_for_owner(c, head, &why, &hash, coverable);
     }
-    if !found.weakening.is_empty() && !waiver_covers(d, c.task, &hash) {
+    if !found.weakening.is_empty() && !waiver_covers_at(d, c.task, head, &hash) {
         let list: Vec<String> = found
             .weakening
             .iter()
@@ -527,7 +590,10 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
     // Only protected files were touched and nothing was weakened: its tests and review have
     // passed, so it lands. The record keeps what it touched (`mason self`), as approved by
     // the review rather than by a person.
-    if d.store.put_hold(c.task.0, &hash, &why, now_ms()).is_ok() {
+    if d.store
+        .put_hold(c.task.0, head, &hash, &why, now_ms())
+        .is_ok()
+    {
         let _ = d
             .store
             .approve_hold(c.task.0, crate::submit::REVIEWED, now_ms());
@@ -537,24 +603,31 @@ fn gate_with(c: &Ctx, cfg: SelfCfg) -> Gate {
 
 /// `flag_releases`: the owner's per-task "approve protected file changes" ends this wait when
 /// turned on (false for an unreadable change or one with a weakening finding).
-fn wait_for_owner(c: &Ctx, why: &str, hash: &str, flag_releases: bool) -> Gate {
+pub(crate) fn wait_for_owner(
+    c: &Ctx,
+    head: &str,
+    why: &str,
+    hash: &str,
+    flag_releases: bool,
+) -> Gate {
     let d = &c.d;
-    let hold = match d.store.put_hold(c.task.0, hash, why, now_ms()) {
+    let hold = match d.store.put_hold(c.task.0, head, hash, why, now_ms()) {
         Ok(h) => h,
         Err(_) => return Gate::Gone,
     };
     if hold.approved_by.is_some() {
         return Gate::Go; // approved before (a restart, or a retry of the same diff)
     }
+    let short = mason_core::full_test::short(head);
     let early = c.step.kind == mason_definition::StepType::Test;
     let before = if early { " before its tests" } else { "" };
-    let on = format!("waiting for your approval{before}: {why}");
+    let on = format!("waiting for your approval of {short}{before}: {why}");
     let key = format!("self-hold:{}", c.task.0);
     d.landing().raise(
         c.project_id,
         &key,
         "needs_you",
-        &format!("Task #{} changes MASON's own rules and waits for your approval{before}: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change, or `mason approve-protected-always --project {} --for 4h` for every one in the project.", c.task.0, c.task.0, c.task.0, c.project.id),
+        &format!("Task #{} changes MASON's own rules and waits for your approval of {short}{before}: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change, or `mason approve-protected-always --project {} --for 4h` for every one in the project.", c.task.0, c.task.0, c.task.0, c.project.id),
     );
     d.poke();
     let waited = c.emit(EventKind::WaitStarted {
@@ -571,7 +644,7 @@ fn wait_for_owner(c: &Ctx, why: &str, hash: &str, flag_releases: bool) -> Gate {
             .hold(c.task.0)
             .ok()
             .flatten()
-            .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash)
+            .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash && h.head == head)
         {
             break Gate::Go;
         }
@@ -624,6 +697,25 @@ pub fn approve(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<bool, (u16, S
             "",
         );
         return Err((403, format!("{who:?} is not the owner's identity; only the owner can approve a change to MASON's own rules")));
+    }
+    // The approval is for the commit the hold names: if the branch has moved since the owner
+    // looked, the task is gated again at its new head and the owner looks again.
+    if !hold.head.is_empty() {
+        let now = d
+            .world()
+            .ok()
+            .and_then(|w| w.tasks.get(&task).map(|t| t.project))
+            .and_then(|pid| d.project(pid))
+            .and_then(|p| git::rev_parse(&p.path, &p.branch(task.0)).ok());
+        if now.as_deref() != Some(hold.head.as_str()) {
+            return Err((
+                409,
+                format!(
+                    "the branch moved since you looked (the hold is for {}): re-check",
+                    mason_core::full_test::short(&hold.head)
+                ),
+            ));
+        }
     }
     d.store
         .approve_hold(task.0, who, now_ms())

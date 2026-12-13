@@ -1014,6 +1014,7 @@ pub fn end_name(end: &StepEnd) -> String {
         StepEnd::Failed(FailReason::NoResult { .. }) => "no_submission".into(),
         StepEnd::Failed(FailReason::Timeout) => "deadline".into(),
         StepEnd::Failed(FailReason::Crash { detail }) => format!("crash: {detail}"),
+        StepEnd::Failed(FailReason::HostRefusal { detail }) => format!("host_refusal: {detail}"),
         StepEnd::Failed(FailReason::HostLost { detail }) => format!("host_lost: {detail}"),
     }
 }
@@ -1698,6 +1699,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
             )
         })
         .chain(crate::diagcause::alerts(d))
+        .chain(crate::deferred::alerts(d))
         .chain(no_verdict_alert(
             &d.store.diagnoses(None).unwrap_or_default(),
         ))

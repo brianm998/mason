@@ -14,13 +14,18 @@ use support::*;
 const MATRIX: &str = "#[test]\nfn pairs() {\n    assert_eq!(a, 1);\n    assert_eq!(b, 2);\n}\n";
 const WS: &str = "const RESUME_LIMIT: u64 = 2000;\nfn f() {}\n";
 
-/// The Stage 17 behavior: a flagged change waits for the owner.
+/// The default (#2381, no `holds` key): a flagged change waits for the owner.
 fn self_world(extra: &str) -> W {
-    review_world(&format!("holds = \"owner\"\n{extra}"))
+    world_of(extra)
 }
 
-/// The default: nobody waits; weakening goes back to development, the rest lands.
+/// An explicit `holds = "review"`: nobody waits; weakening goes back to development, the rest
+/// lands.
 fn review_world(extra: &str) -> W {
+    world_of(&format!("holds = \"review\"\n{extra}"))
+}
+
+fn world_of(extra: &str) -> W {
     let extra = extra.to_string();
     world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
@@ -143,7 +148,7 @@ fn a_held_task_is_in_the_needs_you_section_and_its_tile() {
 }
 
 #[test]
-fn by_default_a_change_to_a_gate_lands_without_waiting_for_anyone() {
+fn under_an_explicit_review_a_change_to_a_gate_lands_without_waiting_for_anyone() {
     let w = review_world("");
     let t = w.task(
         "edit a verdict",
@@ -161,7 +166,8 @@ fn by_default_a_change_to_a_gate_lands_without_waiting_for_anyone() {
 }
 
 #[test]
-fn by_default_a_change_that_weakens_a_check_goes_back_to_development_with_the_finding() {
+fn under_an_explicit_review_a_change_that_weakens_a_check_goes_back_to_development_with_the_finding(
+) {
     let w = review_world("");
     let t = w.task(
         "tidy a test",
@@ -607,6 +613,39 @@ mod scan {
                 .unwrap()
                 .added
         );
+    }
+
+    #[test]
+    fn a_renamed_test_file_reports_the_old_path_as_removed() {
+        let (_t, w) = repo();
+        commit(&w, "crates/x/tests/it.rs", "#[test]\nfn a() {}\n");
+        git(&w, &["push", "-q", "origin", "develop"]);
+        git(&w, &["checkout", "-q", "-b", "task"]);
+        git(&w, &["mv", "crates/x/tests/it.rs", "crates/x/skipped.rs"]);
+        git(&w, &["commit", "-q", "-m", "rename"]);
+        let c = change_in(&w, "origin/develop", "develop", "task").unwrap();
+        let f = mason_daemon::protect::scan_diff(&c.diff);
+        assert!(
+            f.iter()
+                .any(|f| f.kind == "removed-test-file" && f.file == "crates/x/tests/it.rs"),
+            "{f:?}\n{}",
+            c.diff
+        );
+    }
+
+    #[test]
+    fn repository_config_cannot_change_prefixes_or_rewrite_lines() {
+        let (_t, w) = repo();
+        git(&w, &["config", "diff.noprefix", "true"]);
+        git(&w, &["config", "diff.x.textconv", "echo converted"]);
+        put(&w, ".gitattributes", "*.txt diff=x\n");
+        commit(&w, "a.txt", "one\n");
+        git(&w, &["push", "-q", "origin", "develop"]);
+        git(&w, &["checkout", "-q", "-b", "task"]);
+        commit(&w, "a.txt", "two\n");
+        let c = change_in(&w, "origin/develop", "develop", "task").unwrap();
+        assert!(c.diff.contains("--- a/a.txt\n+++ b/a.txt"), "{}", c.diff);
+        assert!(c.diff.contains("-one\n+two"), "{}", c.diff);
     }
 
     #[test]

@@ -556,6 +556,9 @@ pub struct Testing {
     pub bindings: Vec<Binding>,
     pub impact: ImpactMap,
     pub signatures: Vec<Signature>,
+    /// Globs of the gate files (`[testing] gates`): the scripts the suite commands run. They run
+    /// from a read-only copy of the base commit, not the task's worktree (#2380).
+    pub gates: Vec<String>,
 }
 
 impl Testing {

@@ -93,6 +93,24 @@ pub struct ExploreClose {
     pub at_ms: u64,
 }
 
+/// A deferred answer to a failed task's diagnosis card (#2518).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredRow {
+    pub task: u64,
+    pub blocker: u64,
+    /// The picked option's index on the card.
+    pub option: usize,
+    /// The card's hash when it was picked.
+    pub hash: String,
+    pub diagnosis: u64,
+    pub who: String,
+    pub context: String,
+    /// `waiting`, or `ended` (see `why`).
+    pub status: String,
+    pub why: String,
+    pub at_ms: u64,
+}
+
 /// A diagnosis of a failed task (s250).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiagnosisRow {
@@ -504,6 +522,8 @@ fn standing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingApproval> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldRow {
     pub task: u64,
+    /// The commit the hold was judged at; empty on a row from before holds named one.
+    pub head: String,
     pub diff_hash: String,
     pub reasons: String,
     pub at: u64,
@@ -3647,6 +3667,75 @@ impl Store {
         })
     }
 
+    /// Keep a deferred answer to a task's card (replacing an earlier one).
+    pub fn set_deferred_answer(&self, r: &DeferredRow) -> Result<(), StoreError> {
+        let r = r.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO deferred_answers(task, blocker, option, hash, diagnosis, who, context, status, why, at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    r.task as i64,
+                    r.blocker as i64,
+                    r.option as i64,
+                    r.hash,
+                    r.diagnosis as i64,
+                    r.who,
+                    r.context,
+                    r.status,
+                    r.why,
+                    r.at_ms as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Every deferred answer, oldest first.
+    pub fn deferred_answers(&self) -> Result<Vec<DeferredRow>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT task, blocker, option, hash, diagnosis, who, context, status, why, at_ms FROM deferred_answers ORDER BY at_ms, task",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok(DeferredRow {
+                    task: r.get::<_, i64>(0)? as u64,
+                    blocker: r.get::<_, i64>(1)? as u64,
+                    option: r.get::<_, i64>(2)? as usize,
+                    hash: r.get(3)?,
+                    diagnosis: r.get::<_, i64>(4)? as u64,
+                    who: r.get(5)?,
+                    context: r.get(6)?,
+                    status: r.get(7)?,
+                    why: r.get(8)?,
+                    at_ms: r.get::<_, i64>(9)? as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The wait ran out: it stays, marked `ended` with why, until the owner answers or drops it.
+    pub fn end_deferred_answer(&self, task: u64, why: &str) -> Result<(), StoreError> {
+        let why = why.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE deferred_answers SET status = 'ended', why = ?2 WHERE task = ?1",
+                params![task as i64, why],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn clear_deferred_answer(&self, task: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM deferred_answers WHERE task = ?1",
+                params![task as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// Replace the arguments a diagnosis keeps (a cause's list of tasks grows while it is open).
     pub fn set_diagnosis_args(&self, id: u64, args: &str) -> Result<(), StoreError> {
         let args = args.to_string();
@@ -4937,30 +5026,54 @@ impl Store {
         })
     }
 
-    /// Record that a task's change needs approval. A hold for the same diff keeps its
-    /// approval; a different diff starts over, because an approval is for one diff.
+    /// Record that a task's change needs approval. A hold for the same head and the same diff
+    /// keeps its approval; a different diff or a different head starts over, because an
+    /// approval is for one commit and one diff.
     pub fn put_hold(
         &self,
         task: u64,
+        head: &str,
         diff_hash: &str,
         reasons: &str,
         now_ms: u64,
     ) -> Result<HoldRow, StoreError> {
-        let (h, r) = (diff_hash.to_string(), reasons.to_string());
+        let (h, r, hd) = (diff_hash.to_string(), reasons.to_string(), head.to_string());
         self.write(move |c| {
             let same: bool = c
-                .query_row("SELECT diff_hash = ?2 FROM self_holds WHERE task = ?1", params![task as i64, h], |x| x.get(0))
+                .query_row(
+                    "SELECT diff_hash = ?2 AND head = ?3 FROM self_holds WHERE task = ?1",
+                    params![task as i64, h, hd],
+                    |x| x.get(0),
+                )
                 .optional()?
                 .unwrap_or(false);
             if !same {
                 c.execute(
-                    "INSERT OR REPLACE INTO self_holds(task, diff_hash, reasons, at) VALUES (?1,?2,?3,?4)",
-                    params![task as i64, h, r, now_ms as i64],
+                    "INSERT OR REPLACE INTO self_holds(task, diff_hash, reasons, at, head) VALUES (?1,?2,?3,?4,?5)",
+                    params![task as i64, h, r, now_ms as i64, hd],
                 )?;
             }
             Ok(())
         })?;
         Ok(self.hold(task)?.expect("just written"))
+    }
+
+    /// Move a hold for exactly this diff hash to a new head, keeping its approval. Only for a
+    /// hold whose hash stands for content rather than a commit (the protected hunks, #2495).
+    pub fn rebind_hold_head(
+        &self,
+        task: u64,
+        diff_hash: &str,
+        head: &str,
+    ) -> Result<(), StoreError> {
+        let (h, hd) = (diff_hash.to_string(), head.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE self_holds SET head = ?3 WHERE task = ?1 AND diff_hash = ?2",
+                params![task as i64, h, hd],
+            )
+            .map(|_| ())
+        })
     }
 
     /// Turn the owner's "approve protected file changes" for a task on or off (task 1714).
@@ -5071,7 +5184,7 @@ impl Store {
     pub fn hold(&self, task: u64) -> Result<Option<HoldRow>, StoreError> {
         self.read(move |c| {
             c.query_row(
-                "SELECT task, diff_hash, reasons, at, approved_by, approved_at FROM self_holds WHERE task = ?1",
+                "SELECT task, diff_hash, reasons, at, approved_by, approved_at, head FROM self_holds WHERE task = ?1",
                 params![task as i64],
                 |r| {
                     Ok(HoldRow {
@@ -5081,6 +5194,7 @@ impl Store {
                         at: r.get::<_, i64>(3)? as u64,
                         approved_by: r.get(4)?,
                         approved_at: r.get::<_, Option<i64>>(5)?.map(|x| x as u64),
+                        head: r.get(6)?,
                     })
                 },
             )
@@ -5090,7 +5204,7 @@ impl Store {
 
     pub fn holds(&self) -> Result<Vec<HoldRow>, StoreError> {
         self.read(move |c| {
-            let mut st = c.prepare("SELECT task, diff_hash, reasons, at, approved_by, approved_at FROM self_holds ORDER BY task")?;
+            let mut st = c.prepare("SELECT task, diff_hash, reasons, at, approved_by, approved_at, head FROM self_holds ORDER BY task")?;
             let rows = st.query_map([], |r| {
                 Ok(HoldRow {
                     task: r.get::<_, i64>(0)? as u64,
@@ -5099,6 +5213,7 @@ impl Store {
                     at: r.get::<_, i64>(3)? as u64,
                     approved_by: r.get(4)?,
                     approved_at: r.get::<_, Option<i64>>(5)?.map(|x| x as u64),
+                    head: r.get(6)?,
                 })
             })?;
             rows.collect()

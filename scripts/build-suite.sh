@@ -4,9 +4,11 @@
 # same packages. No test is run. Arguments are cargo's package flags (`--workspace`, or
 # `-p a -p b`). Two result lines, `test build_clean ... ok|FAILED` and `test clippy_clean ...
 # ok|FAILED`, with the first errors printed before a failure.
-cd "$(dirname "$0")/.." || exit 1
+# The repository is the working directory's, not the script's: a gate script runs from a read-only
+# copy of the base commit (MASON_GATES, #2380).
+cd "$(git rev-parse --show-toplevel)" || exit 1
 # shellcheck source=scripts/lib-target-dir.sh
-. scripts/lib-target-dir.sh
+. "${MASON_GATES:-.}/scripts/lib-target-dir.sh"
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 rc=0

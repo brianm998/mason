@@ -612,9 +612,33 @@ pub struct CiProgress {
     pub workflows: Vec<CiWorkflowJobs>,
 }
 
+/// One workflow run of a commit, as the release gate reads it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommitRun {
+    /// The workflow's name (`CI`).
+    pub workflow: String,
+    /// The workflow's file (`.github/workflows/ci.yml`), when the system has one.
+    pub path: String,
+    /// `push`, `workflow_dispatch`, ...
+    pub event: String,
+    /// `queued`, `in_progress` or `completed`.
+    pub status: String,
+    /// `success`, `failure`, `skipped`, ... once completed.
+    pub conclusion: Option<String>,
+    pub url: String,
+}
+
 pub trait BuildSystemAdapter: Send + Sync {
     fn name(&self) -> &'static str;
     fn capabilities(&self) -> BuildCaps;
+    /// Every run of the commit `sha`, whatever started it (the release gate's input). A system
+    /// that cannot list a commit's runs refuses.
+    fn commit_runs(&self, _sha: &str) -> Result<Vec<CommitRun>, ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this CI system cannot list the runs of a commit",
+        ))
+    }
     /// Start CI on `git_ref` at `sha`. Returns the run's id.
     fn trigger(&self, git_ref: &str, sha: &str) -> Result<String, ApiError>;
     fn status(&self, run: &str) -> Result<CiState, ApiError>;

@@ -17,7 +17,7 @@ use support::*;
 const SPLIT: &str = "[proposals.introspection]\nlow_small = \"queued\"\n";
 const LANDING: &str = "mode = \"direct\"\nwindow = \"0s\"\n";
 /// The project is MASON's own, so the review is filed in it.
-const OWN: &str = "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n";
+const OWN: &str = "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n";
 
 /// A world whose project is MASON's own, with nothing claimed: the tests play the agent.
 fn review_world() -> W {
