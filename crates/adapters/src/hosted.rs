@@ -381,6 +381,7 @@ pub fn attach_as(
     }
 
     let accepted = spec.accepted.clone();
+    let codex_home = crate::codex::home_from(&spec.env);
     {
         let progress = spec.progress.clone();
         let on_tokens = spec.on_tokens.clone();
@@ -392,8 +393,10 @@ pub fn attach_as(
             idled.clone(),
         );
         thread::spawn(move || {
+            let mut st = ParseState::new(dialect);
+            st.codex_home = codex_home;
             let mut feed = Feed {
-                st: ParseState::new(dialect),
+                st,
                 partial: vec![],
                 stderr: String::new(),
                 tx: tx.clone(),

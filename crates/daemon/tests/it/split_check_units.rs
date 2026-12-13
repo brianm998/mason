@@ -23,6 +23,8 @@ fn finished(shards: &[u32]) -> Finished {
         stop: None,
         ran_ms: Some(1000),
         phase: None,
+        run_s: None,
+        timeout_min: None,
         ran_on: String::new(),
         parts: shards
             .iter()
