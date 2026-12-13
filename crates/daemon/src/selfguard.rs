@@ -92,7 +92,28 @@ pub fn change_in(
         &["diff", "--name-status", "-z", "--no-renames", &range],
     )
     .map_err(|e| e.to_string())?;
-    let diff = git::run(repo, &["diff", "-U0", "--no-color", &range]).map_err(|e| e.to_string())?;
+    // Fixed flags: no rename folding, binary files read as text, no external diff or
+    // textconv driver, and a/ b/ prefixes whatever the repository config says.
+    let diff = git::run(
+        repo,
+        &[
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-renames",
+            "--text",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &range,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
     let mut files = vec![];
     let mut it = names.split('\0').filter(|x| !x.is_empty());
     while let (Some(status), Some(path)) = (it.next(), it.next()) {
