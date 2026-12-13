@@ -1341,6 +1341,25 @@ pub struct Rooms {
 /// times for the suite are clearly worse than GitHub's (`[nodes] slower_max`). The run-time rule
 /// applies only to a suite that may also run on GitHub, and only with history for both hosts.
 pub fn rooms_with_notes(d: &Daemon, project: &str, suite: Option<&mason_testing::Suite>) -> Rooms {
+    rooms_inner(d, project, suite, false)
+}
+
+/// The nodes that cover `suite` and are usable but have every unit held (`free` is 0): where a
+/// landing batch's request may queue at its own rank, ahead of the work that holds them.
+pub fn rooms_with_full(
+    d: &Daemon,
+    project: &str,
+    suite: Option<&mason_testing::Suite>,
+) -> Vec<crate::place::NodeRoom> {
+    rooms_inner(d, project, suite, true).rooms
+}
+
+fn rooms_inner(
+    d: &Daemon,
+    project: &str,
+    suite: Option<&mason_testing::Suite>,
+    only_full: bool,
+) -> Rooms {
     let cfg = d.nodes.cfg(&d.cfg.config_dir);
     let remote = d
         .project_id_by_name(project)
@@ -1398,7 +1417,7 @@ pub fn rooms_with_notes(d: &Daemon, project: &str, suite: Option<&mason_testing:
                 Some(l) => l.saturating_sub(d.broker.used(&name)),
                 None => 0,
             };
-            if free == 0 {
+            if (free == 0) != only_full || (only_full && d.broker.limit(&name).is_none()) {
                 return None;
             }
             Some(crate::place::NodeRoom {

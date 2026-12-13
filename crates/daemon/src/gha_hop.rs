@@ -31,10 +31,23 @@ pub fn sweep(d: &Arc<Daemon>) -> usize {
     let mut moved = 0;
     for c in cands {
         let t = &c.target;
-        let room = crate::place::hop_room(d, &t.project, t.task.map(|x| x.0), &t.suite, &|nid| {
-            promised.get(nid).copied().unwrap_or(0)
-                + d.broker.waiting_for(&crate::nodes::resource(nid))
-        });
+        // Only what ranks ahead of the request counts against a node's units: a lower-ranked
+        // waiter never delays it, and a landing batch ranks ahead of every task's work.
+        let landing = c.rank.is_landing();
+        let room = crate::place::hop_room(
+            d,
+            &t.project,
+            t.task.map(|x| x.0),
+            &t.suite,
+            &|nid| {
+                promised.get(nid).copied().unwrap_or(0)
+                    + d.broker
+                        .waiting_ahead_of(&crate::nodes::resource(nid), c.rank)
+            },
+            // A landing batch takes a node whose units are all held by other work too: it is
+            // granted the next one that frees, before it waits for a GitHub runner.
+            &|nid| landing && d.broker.held_below_landing(&crate::nodes::resource(nid)),
+        );
         let Some(room) = room else {
             continue;
         };

@@ -588,6 +588,8 @@ pub struct HopCandidate {
     pub target: HopTarget,
     /// When the request began to wait, in ms.
     pub since_ms: u64,
+    /// The request's rank: a landing batch's ranks first in every pool's line, a node's too.
+    pub rank: Rank,
 }
 
 /// A waiting request MASON closed with its lost session: its place, for the same command asked
@@ -3139,6 +3141,7 @@ impl Broker {
                     id: r.id,
                     target: t.clone(),
                     since_ms: r.since,
+                    rank: r.rank,
                 })
             })
             .collect()
@@ -3153,6 +3156,28 @@ impl Broker {
             .iter()
             .filter(|r| r.needs.amounts.get(resource).is_some_and(|n| *n > 0))
             .count() as u32
+    }
+
+    /// How many requests wait for units of `resource` and rank ahead of `rank`: what a request of
+    /// that rank would really queue behind there (a lower-ranked waiter never delays it).
+    pub fn waiting_ahead_of(&self, resource: &str, rank: Rank) -> u32 {
+        let st = lock(&self.st);
+        st.ledger
+            .snapshot()
+            .waiting
+            .iter()
+            .filter(|r| r.rank < rank && r.needs.amounts.get(resource).is_some_and(|n| *n > 0))
+            .count() as u32
+    }
+
+    /// Does anything that is not a landing batch's work hold a unit of `resource`? A landing
+    /// request queued for it is granted the next unit such a holder frees, ahead of every lower
+    /// rank that waits.
+    pub fn held_below_landing(&self, resource: &str) -> bool {
+        let st = lock(&self.st);
+        st.ledger.snapshot().holders.iter().any(|h| {
+            h.needs.amounts.get(resource).is_some_and(|n| *n > 0) && gha_kind(&h.label) != "landing"
+        })
     }
 
     /// Change a waiting request for runner units into one for `units` (a node's), keeping its
@@ -4663,6 +4688,30 @@ impl Broker {
         }
     }
 
+    /// Who holds a node's units and what waits for them, in line order, with each one's kind
+    /// (`landing`, `check`, `test step`, `debt`): the node pool's order is the rank's, as the
+    /// GitHub pool's is.
+    fn node_pool_view(snap: &mason_scheduler::Snapshot, name: &str, now: u64) -> serde_json::Value {
+        let uses = |n: &Needs| n.amounts.get(name).is_some_and(|u| *u > 0);
+        serde_json::json!({
+            "holders": snap.holders.iter().filter(|h| uses(&h.needs)).map(|h| {
+                serde_json::json!({
+                    "label": mason_scheduler::label_parts(&h.label).0,
+                    "kind": gha_kind(&h.label),
+                    "held_ms": now.saturating_sub(h.since),
+                })
+            }).collect::<Vec<_>>(),
+            "waiting": snap.waiting.iter().filter(|r| uses(&r.needs)).enumerate().map(|(i, r)| {
+                serde_json::json!({
+                    "position": i + 1,
+                    "label": mason_scheduler::label_parts(&r.label).0,
+                    "kind": if r.rank.is_landing() { "landing" } else { gha_kind(&r.label) },
+                    "waited_ms": now.saturating_sub(r.since),
+                })
+            }).collect::<Vec<_>>(),
+        })
+    }
+
     /// Everything, for `mason resources` and the monitors.
     pub fn snapshot(&self) -> serde_json::Value {
         use serde_json::json;
@@ -4701,12 +4750,16 @@ impl Broker {
                 } else {
                     vec![]
                 };
+                let node = name
+                    .starts_with("node:")
+                    .then(|| Self::node_pool_view(&snap, name, now));
                 json!({
                     "name": name,
                     "kind": kind(c.kind),
                     "limit": c.units,
                     "used": snap.used.get(name).copied().unwrap_or(0),
                     "slots": slots,
+                    "node": node,
                 })
             })
             .collect();
