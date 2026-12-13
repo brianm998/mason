@@ -22,6 +22,7 @@ mod auto_quarantine;
 mod auto_retry;
 mod auto_retry_outside_landing;
 mod availability;
+mod backup_prune;
 mod base_check_narrow;
 mod base_probe_placement;
 mod base_red;
