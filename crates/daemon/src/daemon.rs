@@ -56,6 +56,8 @@ pub struct Daemon {
     pub(crate) owner_tick_at: Mutex<HashMap<TaskId, u64>>,
     /// A fixed "now" in ms for tests (0: the real clock); see [`Daemon::clock_ms`].
     clock_override_ms: AtomicU64,
+    /// The clock events are stamped from (task 2406).
+    pub clock: crate::clock::Clock,
     pub disk_sizes: Arc<crate::disk::Sizes>,
     /// The measured sizes of the pipeline's worktrees (s1145).
     pub worktree_sizes: crate::worktrees::Sizes,
@@ -286,6 +288,7 @@ impl Daemon {
 
         // Give each configured project a stable numeric id, registering new ones.
         let world = store.world().map_err(|e| e.to_string())?;
+        let clock = crate::clock::Clock::new(now_ms(), world.now.0);
         let mut next = world
             .projects
             .keys()
@@ -306,7 +309,7 @@ impl Daemon {
                     next += 1;
                     store
                         .append(Event {
-                            at: Timestamp(now_ms()),
+                            at: Timestamp(clock.stamp()),
                             kind: EventKind::ProjectRegistered {
                                 project: id,
                                 name: p.id.clone(),
@@ -441,6 +444,7 @@ impl Daemon {
             owner_close_grace_ms: rcfg.owner_close_grace_s.saturating_mul(1000),
             owner_tick_at: Mutex::default(),
             clock_override_ms: AtomicU64::new(0),
+            clock,
             disk_sizes: Default::default(),
             worktree_sizes: Default::default(),
             worst_stall_ms: AtomicU64::new(0),
@@ -528,6 +532,8 @@ impl Daemon {
             }
             d.recover();
             crate::update::reached(crate::update::Milestone::Recovered);
+            // Posts a restart cut off (task 2406).
+            crate::announce::start_pass(&d);
             // Recovered steps have been started; a takeover that led here is over (#2087).
             let _ = std::fs::remove_file(
                 d.cfg
@@ -1026,7 +1032,7 @@ impl Daemon {
         let appended = {
             let _g = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
             match self.store.append(Event {
-                at: Timestamp(now_ms()),
+                at: Timestamp(self.clock.stamp()),
                 kind,
             }) {
                 Ok(a) => {
@@ -1097,7 +1103,7 @@ impl Daemon {
                 _ => return false,
             }
             match self.store.append(Event {
-                at: Timestamp(now_ms()),
+                at: Timestamp(self.clock.stamp()),
                 kind,
             }) {
                 Ok(a) => {
