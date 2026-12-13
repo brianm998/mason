@@ -99,6 +99,7 @@ mod fetch_stall;
 mod filer_storm;
 mod flaky_probation;
 mod follow_up_filing;
+mod forced_whole_batch;
 mod foreign_instructions;
 mod gates;
 mod gates_from_base;
