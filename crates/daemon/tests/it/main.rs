@@ -48,6 +48,7 @@ mod chat_provider;
 mod check_filters;
 mod ci_cancel;
 mod ci_fetch;
+mod ci_held;
 mod ci_infra;
 mod ci_jobs_pay;
 mod ci_lookup;

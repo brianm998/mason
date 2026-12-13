@@ -124,11 +124,7 @@ fn live(d: &Daemon, w: &World, task: TaskId) -> Option<String> {
         .open_run(task)
         .and_then(|r| w.step_runs.get(&r))
         .map(|r| r.started_at.0);
-    let progress = d
-        .progress_of_task(task)
-        .iter()
-        .map(|p| p.updated_at_ms)
-        .max();
+    let progress = d.progress_of_task(task).iter().map(|p| p.alive_ms()).max();
     let output = hosts
         .iter()
         .filter_map(|h| {

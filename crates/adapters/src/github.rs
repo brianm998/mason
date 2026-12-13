@@ -1538,7 +1538,7 @@ impl BuildSystemAdapter for GitHub {
     }
 
     fn status(&self, run: &str) -> Result<CiState, ApiError> {
-        self.status_detail(run).map(|(s, _)| s)
+        self.status_read(run, false).map(|(s, _)| s)
     }
 
     /// The runs are found by their commit (`run`), or by the branch when there is none, and
@@ -1655,88 +1655,93 @@ impl BuildSystemAdapter for GitHub {
         floor: u64,
         rule: &CiRule,
     ) -> Result<CiVerdict, ApiError> {
+        self.verdict_held(run, git_ref, floor, rule).map(|v| v.0)
+    }
+
+    /// The verdict, and when it is Pending although every run of the commit on the ref is
+    /// over, why (#2611). Reporting only: the verdict is the one `verdict` gives.
+    fn verdict_held(
+        &self,
+        run: &str,
+        git_ref: &str,
+        floor: u64,
+        rule: &CiRule,
+    ) -> Result<(CiVerdict, Option<CiHeld>), ApiError> {
         let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
         let all = self.paged(
             &format!("/actions/runs?head_sha={run}&per_page=100"),
             "workflow_runs",
         )?;
-        let runs: Vec<Value> = self
+        let on_ref: Vec<Value> = self
             .owned(run, all)
             .into_iter()
-            .filter(|r| r["head_branch"].as_str() == Some(branch) && self.counts(branch, r, floor))
+            .filter(|r| r["head_branch"].as_str() == Some(branch))
+            .collect();
+        let runs: Vec<Value> = on_ref
+            .iter()
+            .filter(|r| self.counts(branch, r, floor))
+            .cloned()
             .collect();
         let status = self.commit_status(run)?;
         let failed = status.failed();
         if !failed.is_empty() {
-            return Ok(CiVerdict::State(CiState::Red {
-                summary: format!("commit status {} failed", failed.join(", ")),
-                failed,
-                jobs: vec![],
-            }));
+            return Ok((
+                CiVerdict::State(CiState::Red {
+                    summary: format!("commit status {} failed", failed.join(", ")),
+                    failed,
+                    jobs: vec![],
+                }),
+                None,
+            ));
         }
+        let pending = CiVerdict::State(CiState::Pending);
         if runs.is_empty() {
-            return Ok(CiVerdict::State(CiState::Pending)); // not started yet
+            // Runs that are all over but none above the floor: the wait is on a run that
+            // may never come.
+            let held = (!on_ref.is_empty() && on_ref.iter().all(|r| r["status"] == "completed"))
+                .then(|| {
+                    let newest = on_ref
+                        .iter()
+                        .max_by_key(|r| r["id"].as_u64().unwrap_or(0))
+                        .unwrap_or(&on_ref[0]);
+                    held_of(
+                        newest,
+                        format!(
+                            "no run of the commit on the ref is above the floor (run id {floor}), so none counts"
+                        ),
+                    )
+                });
+            return Ok((pending, held)); // not started yet
         }
         if runs.iter().any(|r| r["status"] != "completed") {
             let mut read = std::collections::HashMap::new();
             return self
                 .pending_or_red_early(&runs, &mut read)
-                .map(CiVerdict::State);
+                .map(|s| (CiVerdict::State(s), None));
         }
         let state = self.finished(&runs)?;
         if state != CiState::Green {
-            return Ok(CiVerdict::State(state));
+            return Ok((CiVerdict::State(state), None));
         }
-        self.rule_met(&runs, &status, rule)
+        let (v, why) = self.rule_met(&runs, &status, rule)?;
+        let held = match (&v, why) {
+            (CiVerdict::State(CiState::Pending), Some(why)) => {
+                let newest = runs
+                    .iter()
+                    .max_by_key(|r| r["id"].as_u64().unwrap_or(0))
+                    .unwrap_or(&runs[0]);
+                Some(held_of(newest, why))
+            }
+            _ => None,
+        };
+        Ok((v, held))
     }
 
     /// While a run is unfinished the jobs of every run of the commit are read (one request
     /// each, no logs) and told apart by state, one entry per workflow run. A failed read of
     /// the jobs only leaves the detail out; the verdict never depends on it.
     fn status_detail(&self, run: &str) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
-        let v = self.json(Request::get(
-            &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
-        ))?;
-        let runs = v["workflow_runs"].as_array().cloned().unwrap_or_default();
-        let runs = self.owned(run, runs);
-        if runs.is_empty() {
-            return Ok((CiState::Pending, vec![])); // not started yet
-        }
-        if runs.iter().any(|r| r["status"] != "completed") {
-            let mut read = std::collections::HashMap::new();
-            let state = self.pending_or_red_early(&runs, &mut read)?;
-            if state != CiState::Pending {
-                return Ok((state, vec![]));
-            }
-            *self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReadRuns {
-                sha: run.to_string(),
-                at: std::time::Instant::now(),
-                runs: runs.clone(),
-                jobs: read.clone(),
-            });
-            let mut detail = vec![];
-            for r in &runs {
-                let Some(id) = r["id"].as_u64() else { continue };
-                let mut jobs = CiJobCounts::default();
-                for j in read
-                    .get(&id)
-                    .into_iter()
-                    .flat_map(|v| v["jobs"].as_array().into_iter().flatten())
-                {
-                    jobs.add(
-                        j["name"].as_str().unwrap_or("?"),
-                        j["status"].as_str().unwrap_or_default(),
-                        j["conclusion"].as_str(),
-                    );
-                }
-                detail.push(CiRunJobs {
-                    workflow: self.workflow_name(r),
-                    jobs,
-                });
-            }
-            return Ok((state, detail));
-        }
-        self.finished(&runs).map(|s| (s, vec![]))
+        self.status_read(run, true)
     }
 
     /// The named jobs of the runs of this commit on this branch (decision 1329). Red as soon
@@ -1958,33 +1963,141 @@ impl BuildSystemAdapter for GitHub {
     }
 }
 
+/// What `verdict_held` says of the run that is over: its conclusion, id and page.
+fn held_of(r: &Value, why: String) -> CiHeld {
+    CiHeld {
+        conclusion: r["conclusion"].as_str().unwrap_or("unknown").to_string(),
+        run: r["id"].as_u64().map(|i| i.to_string()).unwrap_or_default(),
+        why,
+    }
+}
+
 impl GitHub {
+    /// `status_detail`; `finished_jobs` asks for the jobs of runs that are all over too (one
+    /// more read per run), which only a display wants.
+    fn status_read(
+        &self,
+        run: &str,
+        finished_jobs: bool,
+    ) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
+        let v = self.json(Request::get(
+            &self.url(&format!("/actions/runs?head_sha={run}&per_page=20")),
+        ))?;
+        let runs = v["workflow_runs"].as_array().cloned().unwrap_or_default();
+        let runs = self.owned(run, runs);
+        if runs.is_empty() {
+            return Ok((CiState::Pending, vec![])); // not started yet
+        }
+        if runs.iter().any(|r| r["status"] != "completed") {
+            let mut read = std::collections::HashMap::new();
+            let state = self.pending_or_red_early(&runs, &mut read)?;
+            if state != CiState::Pending {
+                return Ok((state, vec![]));
+            }
+            // A run that is already over is counted too (as finished), not left at 0; its jobs
+            // are kept with the rest for `progress`. A failed read leaves it out.
+            for r in runs
+                .iter()
+                .filter(|r| finished_jobs && r["status"] == "completed")
+            {
+                let Some(id) = r["id"].as_u64() else { continue };
+                if let Ok(v) = self.json(Request::get(&self.url(&format!(
+                    "/actions/runs/{id}/jobs?filter=latest&per_page=100"
+                )))) {
+                    read.insert(id, v);
+                }
+            }
+            *self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReadRuns {
+                sha: run.to_string(),
+                at: std::time::Instant::now(),
+                runs: runs.clone(),
+                jobs: read.clone(),
+            });
+            let mut detail = vec![];
+            for r in &runs {
+                let Some(id) = r["id"].as_u64() else { continue };
+                let mut jobs = CiJobCounts::default();
+                for j in read
+                    .get(&id)
+                    .into_iter()
+                    .flat_map(|v| v["jobs"].as_array().into_iter().flatten())
+                {
+                    jobs.add(
+                        j["name"].as_str().unwrap_or("?"),
+                        j["status"].as_str().unwrap_or_default(),
+                        j["conclusion"].as_str(),
+                    );
+                }
+                detail.push(CiRunJobs {
+                    workflow: self.workflow_name(r),
+                    jobs,
+                });
+            }
+            return Ok((state, detail));
+        }
+        // Every run is over: the state, and each run's jobs as finished, so a display is
+        // never left on a job that has ended (#2611). A failed read leaves the detail out.
+        let state = self.finished(&runs)?;
+        if !finished_jobs || matches!(state, CiState::Red { .. }) {
+            return Ok((state, vec![]));
+        }
+        let mut detail = vec![];
+        for r in &runs {
+            let Some(id) = r["id"].as_u64() else { continue };
+            let Ok(listed) = self.paged(
+                &format!("/actions/runs/{id}/jobs?filter=latest&per_page=100"),
+                "jobs",
+            ) else {
+                continue;
+            };
+            let mut jobs = CiJobCounts::default();
+            for j in &listed {
+                jobs.add(
+                    j["name"].as_str().unwrap_or("?"),
+                    j["status"].as_str().unwrap_or("completed"),
+                    j["conclusion"].as_str(),
+                );
+            }
+            detail.push(CiRunJobs {
+                workflow: self.workflow_name(r),
+                jobs,
+            });
+        }
+        Ok((state, detail))
+    }
+
     /// Every kept run is over and none failed: is what the rule asks for there?
     fn rule_met(
         &self,
         runs: &[Value],
         status: &CommitStatus,
         rule: &CiRule,
-    ) -> Result<CiVerdict, ApiError> {
-        let pending = || Ok(CiVerdict::State(CiState::Pending));
+    ) -> Result<(CiVerdict, Option<String>), ApiError> {
+        let pending = |why: String| Ok((CiVerdict::State(CiState::Pending), Some(why)));
         let ours: Vec<&Value> = runs
             .iter()
             .filter(|r| rule.workflow.as_deref().is_none_or(|w| is_workflow(r, w)))
             .collect();
         if ours.is_empty() {
             // The configured workflow is not listed (yet): another workflow's end proves nothing.
-            return pending();
+            return pending(format!(
+                "the configured workflow {} is not among the runs that finished",
+                rule.workflow.as_deref().unwrap_or("?")
+            ));
         }
         if rule.workflow.is_none() && rule.required.is_empty() {
             // Nothing is named: every run that finished must not all have been skipped.
             let any = runs
                 .iter()
                 .any(|r| matches!(r["conclusion"].as_str(), Some("success" | "neutral")));
-            return Ok(if any {
-                CiVerdict::State(CiState::Green)
-            } else {
-                CiVerdict::NotVerified("every workflow run was skipped: nothing ran".into())
-            });
+            return Ok((
+                if any {
+                    CiVerdict::State(CiState::Green)
+                } else {
+                    CiVerdict::NotVerified("every workflow run was skipped: nothing ran".into())
+                },
+                None,
+            ));
         }
         // `(workflow name, workflow file, job name, conclusion, in the configured workflow)`
         let mut jobs: Vec<(String, String, String, String, bool)> = vec![];
@@ -2024,19 +2137,25 @@ impl GitHub {
                 continue;
             }
             if !hit.is_empty() && hit.iter().all(|j| j.3 == "skipped") {
-                return Ok(CiVerdict::NotVerified(format!(
-                    "the required check {want} was skipped: it did not run"
-                )));
+                return Ok((
+                    CiVerdict::NotVerified(format!(
+                        "the required check {want} was skipped: it did not run"
+                    )),
+                    None,
+                ));
             }
-            return pending(); // not listed yet
+            return pending(format!("the required job {want} was not found in the runs"));
         }
         if !jobs.iter().any(|j| j.4 && j.3 == "success") {
             let what = rule.workflow.as_deref().unwrap_or("CI");
-            return Ok(CiVerdict::NotVerified(format!(
-                "{what} finished but none of its jobs passed (all skipped): nothing was verified"
-            )));
+            return Ok((
+                CiVerdict::NotVerified(format!(
+                    "{what} finished but none of its jobs passed (all skipped): nothing was verified"
+                )),
+                None,
+            ));
         }
-        Ok(CiVerdict::State(CiState::Green))
+        Ok((CiVerdict::State(CiState::Green), None))
     }
 
     /// The verdict of runs that have all finished.

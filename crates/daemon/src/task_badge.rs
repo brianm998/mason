@@ -117,8 +117,9 @@ fn inputs(
             .rev()
             .find(|p| p.step == t.step);
         if let Some(p) = &live {
-            if p.updated_at_ms > 0 {
-                let stale = mason_core::progress::is_stale(now, p.updated_at_ms, p.stale_after_ms);
+            // A task waiting in the landing queue has nothing to say until a batch takes it.
+            if p.alive_ms() > 0 && d.landing.queue_place(t.id).is_none() {
+                let stale = mason_core::progress::is_stale(now, p.alive_ms(), p.stale_after_ms);
                 let samples = if stale && p.stale_after_ms != mason_core::progress::DEFAULT_STALE_MS
                 {
                     d.store
@@ -142,7 +143,7 @@ fn inputs(
                     x.as_millis() as u64
                 });
                 i.quiet = Some(Quiet {
-                    updated_at_ms: p.updated_at_ms,
+                    updated_at_ms: p.alive_ms(),
                     stale_after_ms: p.stale_after_ms,
                     samples,
                     doing: if t.state == State::Developing {

@@ -306,7 +306,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             let silent = d
                 .progress_of_task(t.id)
                 .iter()
-                .map(|p| p.updated_at_ms)
+                .map(|p| p.alive_ms())
                 .max()
                 .map_or(in_state, |at| now.saturating_sub(at));
             // A wait on a live GitHub run posts no progress.
