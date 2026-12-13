@@ -1273,7 +1273,7 @@ mod tests {
         );
     }
 
-    fn task(trust: TrustSource, state: State, started: bool, at: u64) -> Task {
+    pub(super) fn task(trust: TrustSource, state: State, started: bool, at: u64) -> Task {
         let mut t = Task {
             id: TaskId(0),
             project: ProjectId(0),
@@ -1410,7 +1410,7 @@ mod nightly_hold_tests {
         }
     }
     fn task(p: Priority) -> Task {
-        let mut t = Task::default();
+        let mut t = super::tests::task(TrustSource::Owner, State::Queued, false, 0);
         t.priority = p;
         t
     }
