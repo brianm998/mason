@@ -951,17 +951,20 @@ fn execute(c: &Ctx, step: State) {
     // changed (decision 2019).
     // In a `holds = "owner"` project every task gets the same early gate (#2495); landing keeps
     // its own as the last check and passes at once with a matching approval.
+    // The head is resolved here, once, and the gate judges that commit (#2381).
+    let gate_head =
+        || mason_landing::git::rev_parse(&c.project.path, &c.branch).unwrap_or_default();
     let early = if c.step.kind != StepType::Test {
         None
     } else if crate::submit::is_submitted(&c.d, c.task.0) {
-        Some(crate::selfguard::gate_submitted(c))
+        Some(crate::selfguard::gate_submitted(c, &gate_head()))
     } else if c
         .project
         .self_cfg
         .as_ref()
         .is_some_and(|s| s.holds == crate::config::Holds::Owner)
     {
-        Some(crate::selfguard::gate(c))
+        Some(crate::selfguard::gate(c, &gate_head()))
     } else {
         None
     };
@@ -9614,7 +9617,12 @@ fn land_job(c: &Ctx) {
     // MASON's own repository: a change that weakens a check goes back to development, and
     // one that touches its gates is recorded (`[self] holds = "owner"` makes either wait for
     // the owner), by the running version's rules, before it may join the queue.
-    match crate::selfguard::gate(c) {
+    // One commit from the gate to the pin: the branch is resolved once, here (#2381).
+    let head = match mason_landing::git::rev_parse(&c.project.path, &c.branch) {
+        Ok(h) => h,
+        Err(e) => return c.fail(format!("cannot resolve branch {}: {e}", c.branch)),
+    };
+    match crate::selfguard::gate(c, &head) {
         crate::selfguard::Gate::Gone => return,
         crate::selfguard::Gate::SentBack { reason, feedback } => {
             return c.conclude(Outcome::Red, reason, Some(feedback))
@@ -9630,13 +9638,20 @@ fn land_job(c: &Ctx) {
     }
     // Landing is batched per project: join the queue and wait for the verdict.
     let verdict = loop {
-        let Some(v) = crate::landing::submit_and_wait(c) else {
+        let Some(v) = crate::landing::submit_and_wait(c, &head) else {
             return; // approved, rejected, cancelled or retried while waiting
         };
         if matches!(v, crate::landing::Verdict::Held) {
             // The host refused the push's credentials: landing is held for the project. The task
             // stays here, and joins the queue again once the owner has chosen a key.
             if wait_while_paused(c).is_err() {
+                return;
+            }
+            // Or the batch held its conflict resolution for the owner (task 2393).
+            if matches!(
+                crate::selfguard::wait_for_resolution_hold(c, &head),
+                crate::selfguard::Gate::Gone
+            ) {
                 return;
             }
             continue;

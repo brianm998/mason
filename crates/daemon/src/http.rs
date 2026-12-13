@@ -3534,6 +3534,8 @@ async fn update_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "current": rt.current(),
                 "previous": rt.previous(),
                 "bad": rt.bad(),
+                "rollback_rule": rt.rollback_rule(),
+                "last_milestone": d2.cfg.runtime_sha.as_deref().and_then(|s| crate::update::last_milestone(&crate::update::Boots::new(&rt).all(), s)),
                 "alert": rt.alert(),
                 "channel": crate::update::UpdateCfg::load(&d2.cfg.config_dir).ok().map(|c| c.channel.name()),
                 "held_since_ms": held.map(|h| h.0), "next_window_ms": held.map(|h| h.1),
@@ -3745,7 +3747,7 @@ async fn self_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .holds()
                 .unwrap_or_default()
                 .iter()
-                .map(|h| json!({"task": h.task, "reasons": h.reasons, "since": h.at, "approved_by": h.approved_by}))
+                .map(|h| json!({"task": h.task, "head": h.head, "reasons": h.reasons, "since": h.at, "approved_by": h.approved_by}))
                 .collect();
             let now = now_ms();
             let standing: Vec<Value> = d2
@@ -4390,11 +4392,45 @@ async fn answer_task(
         v @ Value::Object(_) => Some(v.clone()),
         _ => return Err(fail(StatusCode::BAD_REQUEST, "steps_run is an object")),
     };
+    let after = match &b["after"] {
+        Value::Null => None,
+        v => Some(
+            v.as_u64()
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "after is a task number"))?,
+        ),
+    };
+    let cancel_wait = b["cancel_wait"].as_bool().unwrap_or(false);
+    if after.is_some() && cancel_wait {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "give after or cancel_wait, not both",
+        ));
+    }
+    if after.is_some() && steps_run.is_some() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "steps_run is for an answer given now, not a deferred one",
+        ));
+    }
     let d2 = d.clone();
     let r = d
         .pool
         .run(move || {
             let context = context.as_deref();
+            if cancel_wait {
+                return crate::deferred::cancel_wait(&d2, TaskId(id), &who);
+            }
+            if let Some(blocker) = after {
+                return crate::deferred::answer_later(
+                    &d2,
+                    TaskId(id),
+                    &answer,
+                    &hash,
+                    &who,
+                    context,
+                    blocker,
+                );
+            }
             crate::attention::answer_with_steps(
                 &d2,
                 TaskId(id),
