@@ -709,7 +709,7 @@ struct DecisionCardView: View {
 }
 
 /// The owner's "approve protected file changes" for one task (#1714): on, a protected-only
-/// change lands without waiting for the owner; a weakening or unreadable one still waits.
+/// change lands without waiting for the owner; a weakening (advisory scan) or unreadable one still waits.
 struct ProtectedApprovalToggle: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
@@ -725,12 +725,101 @@ struct ProtectedApprovalToggle: View {
     }
 }
 
+/// "Always allow" with its duration menu on the change-approval card (#2497); where the wait
+/// cannot be covered, the sentence that says why. Pressing it asks; nothing is granted before the
+/// confirmation.
+struct StandingOffer: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let task: UInt64
+    let project: String
+    let approval: Mason_V1_Approval
+    @Binding var duration: StandingDuration
+
+    var body: some View {
+        if let why = StandingRules.whyNot(approval) {
+            Text("Always allow is not offered: \(why).")
+                .font(theme.small()).foregroundStyle(theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("detail:\(task):always-allow-why")
+        } else {
+            HStack(spacing: theme.spacing) {
+                Button("Always allow") { model.askStandingApproval(project, duration: duration) }
+                    .accessibilityIdentifier("detail:\(task):always-allow")
+                Picker("For", selection: $duration) {
+                    ForEach(StandingDuration.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.menu).fixedSize()
+                .accessibilityIdentifier("detail:\(task):always-allow-duration")
+            }
+            .standingConfirmation(model: model)
+        }
+    }
+}
+
+extension View {
+    /// The confirmation dialog of Always allow; its text names the project, the time and where to undo.
+    func standingConfirmation(model: MonitorModel) -> some View {
+        alert(model.standingAsk?.confirmText(nowMs: model.daemonNow()) ?? "",
+              isPresented: Binding(get: { model.standingAsk != nil },
+                                   set: { if !$0 { model.cancelStandingApproval() } })) {
+            Button("Always allow") { model.confirmStandingApproval() }
+            Button("Cancel", role: .cancel) { model.cancelStandingApproval() }
+        }
+    }
+}
+
+/// The confirmation as a plain view, for offscreen renders (an alert does not render there).
+struct StandingConfirmCard: View {
+    @Environment(\.theme) var theme
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacingLarge) {
+            Text(text).font(theme.body()).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("standing:confirm:text")
+            HStack {
+                Spacer()
+                Button("Cancel") {}
+                Button("Always allow") {}
+            }
+        }
+        .padding(theme.spacingLarge)
+        .frame(width: 380)
+        .background(RoundedRectangle(cornerRadius: theme.radius).fill(Color.gray.opacity(0.15)))
+    }
+}
+
+/// One Settings > Approvals row (#2497): the project, who set the standing approval, how long is
+/// left, and Turn off (no confirmation).
+struct StandingRow: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let grant: StandingApproval
+    var nowMs: UInt64
+
+    var body: some View {
+        HStack(spacing: theme.spacing) {
+            Text(grant.project).font(theme.body(.semibold))
+            Text("set by \(grant.by), \(grant.remaining(nowMs: nowMs))").font(theme.body()).foregroundStyle(theme.muted)
+            Spacer(minLength: 0)
+            if model.canGrantStanding {
+                Button("Turn off") { model.clearStandingApproval(grant.project) }
+                    .accessibilityIdentifier("settings:approvals:\(grant.project):off")
+            }
+        }
+    }
+}
+
 /// What a task waiting for the owner's approval waits on, in full, with Approve and Reject.
 struct ApprovalView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let task: UInt64
     let approval: Mason_V1_Approval
+    /// The task's project, for Always allow (#2497); empty hides it.
+    var project = ""
+    @State private var standingDuration = StandingDuration.default
     @State private var reason = ""
     @State private var rejecting = false
     @State private var priority = MonitorModel.defaultApprovalPriority
@@ -780,6 +869,10 @@ struct ApprovalView: View {
                         .buttonStyle(.plain)
                         .disabled(model.isBusy(task: task))
                         .accessibilityIdentifier("approval:\(task):reject")
+                }
+                if approval.kind == "hold", !project.isEmpty {
+                    StandingOffer(model: model, task: task, project: project, approval: approval,
+                                  duration: $standingDuration)
                 }
                 if rejecting {
                     HStack(alignment: .top) {
