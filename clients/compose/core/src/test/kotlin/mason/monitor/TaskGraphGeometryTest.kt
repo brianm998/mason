@@ -156,6 +156,11 @@ class TaskGraphGeometryTest {
         for (n in v.nodes) assertTrue(g.cardRect(n).maxY <= 180.0)
         assertEquals(listOf(false, true), g.edges(v.copy(edges = listOf(GraphEdge(from = 1, to = 3), GraphEdge(from = 1, to = 2, kind = "hold")))).map { it.isHold })
         assertTrue(g.slotOffset(3) > g.slotOffset(0))
+        assertTrue(g.cardRect(3, 0).minX > g.cardRect(0, 0).minX)
+        assertTrue(g.cardRect(3, 1).minY > g.cardRect(3, 0).minY)
+        assertTrue(g.cardRect(0, 0).minX >= 0)
+        assertEquals(2, g.edges(v).size)
+        assertTrue(g.canvasHeight > 0)
     }
 
     @Test fun statusMapsToTone() {
