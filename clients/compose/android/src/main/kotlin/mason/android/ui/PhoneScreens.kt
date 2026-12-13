@@ -129,7 +129,7 @@ private fun Heading(text: String) = Text(text, Modifier.padding(start = 16.dp, t
 private fun HomePage(model: MonitorModel, open: (Page) -> Unit) {
     val home = model.home
     Text(home?.status ?: model.header?.status.orEmpty(), Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
-    GraphStrip(model) { open(Page.Graph) }
+    MiniTaskGraph(model, open)
     if (home == null) return
     home.queue_hold?.let { h ->
         Text(h.summary, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
