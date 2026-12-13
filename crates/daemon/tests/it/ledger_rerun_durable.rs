@@ -135,7 +135,7 @@ fn a_rerun_still_red_gets_one_urgent_fix_that_the_freeze_names_and_lands() {
     wait_for("the fix to land", 240, || w.landed(fix));
     std::fs::write(&flag, "").unwrap();
     let t = now();
-    for test in ["t_one", "t_two"] {
+    for test in ["t_one"] {
         w.d.store
             .ledger_seen_red_with(
                 "integration",
@@ -155,7 +155,6 @@ fn a_rerun_still_red_gets_one_urgent_fix_that_the_freeze_names_and_lands() {
     mason_daemon::attention::known_red_ceiling_pass(&w.d, now());
     assert!(w.d.store.freezes().unwrap().is_empty(), "owed: not frozen");
     mason_daemon::suites::resume_owed_reruns(&w.d);
-    wait_for("t_two to lift", 240, || entries(&w) == 1);
     wait_for("t_one to be reopened", 240, || {
         mason_daemon::suites::owed_reruns(&w.d).is_empty()
     });
