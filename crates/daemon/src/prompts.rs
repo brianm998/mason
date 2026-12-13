@@ -958,12 +958,12 @@ mod tests {
             fence: fx(),
         };
         assert_sealed(
-            &from_pack("Pack: {task} {plan} {feedback}", &vars),
+            &from_pack("Pack:\n{task}\n{plan}\n{feedback}", &vars),
             3,
             &markers,
         );
         // The feedback is appended, the plan only where the pack places it.
-        assert_sealed(&from_pack("Pack: {task}", &vars), 2, &markers);
+        assert_sealed(&from_pack("Pack:\n{task}", &vars), 2, &markers);
     }
 
     #[test]
