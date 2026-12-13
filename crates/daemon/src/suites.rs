@@ -1472,7 +1472,13 @@ pub(crate) fn shard_lists(
         .unwrap_or_default();
     let mut names: std::collections::BTreeSet<String> = weights.keys().cloned().collect();
     names.extend(d.store.passing_names(&suite.name).unwrap_or_default());
-    crate::shards::assign(&names, &weights, shards)
+    // A test that was running far past its time at a cut-off has a shard of its own, so a real
+    // hang costs one shard (decision 2463).
+    names.extend(suite.isolate.iter().cloned());
+    crate::cutrerun::isolate(
+        crate::shards::assign(&names, &weights, shards),
+        &suite.isolate,
+    )
 }
 
 /// `suite`'s `dev_shard_command` filled in with the pick `n`, when one runner's share of it can be
@@ -1551,6 +1557,45 @@ pub fn dev_shard_noted(
         _ => None,
     };
     (cmd, note)
+}
+
+/// The rerun of a cut-off landing batch's suite (decision 2463): `picked`, the suite as the
+/// batch ran it, over `rest` alone (the groups that had not finished), split as any landing pick
+/// is. `hang`: tests that were running far past their recorded time at the kill; they run in a
+/// shard of their own, and a pick with some is split even when it would not be for its size.
+pub fn narrow_for_cut_rest(
+    suite: &Suite,
+    picked: &Suite,
+    rest: &[String],
+    hang: &[String],
+    medians: Option<&std::collections::BTreeMap<String, u64>>,
+) -> Result<Suite, String> {
+    let dc = suite
+        .dev_command
+        .as_ref()
+        .ok_or_else(|| "it has no dev_command".to_string())?;
+    if rest.is_empty() {
+        return Err("nothing is left to run".into());
+    }
+    let n = crate::scope::Narrow::Targets(rest.to_vec());
+    let mut s = picked.clone();
+    s.command = crate::scope::expand(dc, &n, false);
+    let (mut shard, _) = dev_shard_noted(suite, &n, medians, true);
+    if shard.is_none() && !hang.is_empty() {
+        shard = suite
+            .dev_shard_command
+            .as_deref()
+            .map(|t| crate::scope::expand(t, &n, false));
+    }
+    cap_landing_shards(&mut s, shard.is_some());
+    s.dev_shard_command = shard;
+    if let Some(db) = &suite.dev_build {
+        s.build = Some(crate::scope::expand(db, &n, true));
+    }
+    s.min_tests = 1;
+    s.narrowed = true;
+    s.isolate = hang.to_vec();
+    Ok(s)
 }
 
 /// A landing batch's narrowed run that is split takes at most [`crate::shard_width::LANDING_MAX_SHARDS`]
@@ -4492,6 +4537,12 @@ fn run_suite(
                             };
                         }
                         let mut extra = format!("`{}` is red ({why}).", suite.name);
+                        if why == RAN_OUT_OF_TIME {
+                            let _ = std::fs::write(
+                                cut_log_path(&who.log_dir, &who.id_prefix, &suite.name),
+                                &j.output,
+                            );
+                        }
                         if why == RAN_OUT_OF_TIME && tests.is_empty() {
                             let still = still_running(&j.output);
                             if !still.is_empty() {
@@ -4967,6 +5018,7 @@ pub fn run_alone(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        cut_logs: Default::default(),
         passed: Default::default(),
     };
     let mut ran_before = false;
@@ -10699,6 +10751,11 @@ fn split_unrun_names(failing: &[String]) -> (Vec<String>, Vec<String>) {
         .partition(|n| crate::exhausted::ran(n))
 }
 
+/// Where the whole log of a suite's cut-off run is kept for the rerun (decision 2463).
+pub fn cut_log_path(log_dir: &Path, id_prefix: &str, suite: &str) -> PathBuf {
+    log_dir.join(format!("{id_prefix}-cut-{suite}.log"))
+}
+
 /// Whether a red suite's feedback is a timeout's: its run was stopped at its time limit.
 fn ran_out_of_time(feedback: &str) -> bool {
     feedback
@@ -10753,6 +10810,9 @@ pub struct OverRun {
     /// Every suite stopped at its time limit, whether it named failing tests or not: its run
     /// did not reach the tests after the kill (#2262).
     pub timed_out: std::collections::BTreeSet<String>,
+    /// For each suite stopped at its time limit: the whole log of the cut-off run, which the
+    /// rerun reads to leave out what finished (decision 2463).
+    pub cut_logs: std::collections::BTreeMap<String, PathBuf>,
     /// For each suite that ran green over the tree (proven or reused): the tests that passed. A
     /// forced whole batch lifts known-red entries by it once the batch has landed (#2388).
     pub passed: std::collections::BTreeMap<String, Vec<String>>,
@@ -10922,6 +10982,7 @@ pub fn run_over(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        cut_logs: Default::default(),
         passed: Default::default(),
     };
     // The suites of one round that run off this Mac (GitHub or a node) and take nothing of the
@@ -11142,6 +11203,10 @@ pub fn run_over(
                 out.failed.insert(name.clone());
                 if ran_out_of_time(&feedback) {
                     out.timed_out.insert(name.clone());
+                    let log = cut_log_path(&who.log_dir, &who.id_prefix, name);
+                    if log.exists() {
+                        out.cut_logs.insert(name.clone(), log);
+                    }
                 }
                 // Scripts that never started are no failure: red only for those that ran.
                 let (ran, not_run) = split_unrun_names(&failing);
@@ -12870,6 +12935,29 @@ mod narrowed_shard_tests {
                 .into(),
         );
         s
+    }
+
+    #[test]
+    fn the_rerun_of_a_cut_off_pick_runs_the_rest_and_a_named_hang_forces_a_split_of_its_own() {
+        let mut base = gated_suite();
+        base.dev_command = Some("cargo test {tests_for_change}".into());
+        let mut picked = base.clone();
+        picked.narrowed = true;
+        picked.command = "cargo test -p a --lib".into();
+        let rest = vec!["-p a --lib -- one::".to_string()];
+        // A small filtered pick with no recorded time stays on one runner.
+        let s = narrow_for_cut_rest(&base, &picked, &rest, &[], None).unwrap();
+        assert_eq!(s.command, "cargo test -p a --lib -- one::");
+        assert!(s.narrowed && s.dev_shard_command.is_none() && s.isolate.is_empty());
+        // With a hang named it is split, and the hang is set apart.
+        let hang = vec!["one::slow".to_string()];
+        let s = narrow_for_cut_rest(&base, &picked, &rest, &hang, None).unwrap();
+        assert!(s
+            .dev_shard_command
+            .as_deref()
+            .is_some_and(|c| c.contains("test-shard.py") && c.contains("-p a --lib")));
+        assert_eq!((s.isolate.clone(), s.shards), (hang, 4));
+        assert!(narrow_for_cut_rest(&base, &picked, &[], &[], None).is_err());
     }
 
     #[test]

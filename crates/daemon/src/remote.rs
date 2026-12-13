@@ -1885,6 +1885,17 @@ fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> Vec<u8> {
                     .output()
                 {
                     if o.status.success() {
+                        // A shard of a split run says whether it ended on its own: a result
+                        // in its artifact means it ran everything it was given.
+                        if !st.shards.is_empty() {
+                            let ended = Command::new(unzip_program())
+                                .args(["-p"])
+                                .arg(&zip)
+                                .arg("result.json")
+                                .output()
+                                .is_ok_and(|r| r.status.success());
+                            out.extend(crate::cutrerun::shard_heading(*k, ended).into_bytes());
+                        }
                         out.extend(o.stdout);
                     }
                 }
@@ -2872,17 +2883,22 @@ fn poll(
         if !cut.is_empty() {
             let jobs = fresh_jobs(site, run.id)?;
             if hit_step_limit(&jobs, st.picked_ms, now, limit) {
+                // The shards that ended on their own are part of what the cut-off run did: the
+                // rerun leaves out what they and the cut ones finished (decision 2463).
                 let mut out = vec![];
+                for a in &got {
+                    out.extend(crate::cutrerun::shard_heading(a.shard, true).into_bytes());
+                    out.extend(a.output.clone());
+                }
                 for (k, o) in cut {
-                    out.extend(format!("--- shard {k} ---\n").into_bytes());
+                    out.extend(crate::cutrerun::shard_heading(k, false).into_bytes());
                     out.extend(o);
                 }
                 return Ok(Step::Cut(out));
             }
-            return Ok(Step::Fail(format!(
-                "run {}: shard {}: {NO_RESULT_JSON}",
-                run.url, cut[0].0
-            )));
+            // A runner that was lost or shut down part way (not at the step limit) left output
+            // and no result: that shard is a missing one, run again by itself (decision 2463).
+            absent.extend(cut.iter().map(|(k, _)| *k));
         }
         if !absent.is_empty() && *misses < 2 {
             *misses += 1;
@@ -3113,6 +3129,26 @@ pub(crate) fn is_run_job(name: &str) -> bool {
     name == RUN_JOB || name.strip_prefix("run (").is_some_and(|r| r.ends_with(')'))
 }
 
+/// A cut-off run's answer with the shards kept from earlier waves and attempts put in front of
+/// its output as shards that ended on their own, so what they finished is not lost with the cut
+/// wave (decision 2463).
+fn with_kept(kept: &[Part], mut f: Finished) -> Finished {
+    if kept.is_empty() {
+        return f;
+    }
+    let mut out = String::new();
+    for p in kept {
+        out.push_str(&crate::cutrerun::shard_heading(p.shard, true));
+        out.push_str(&p.output);
+        if !p.output.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(&f.output);
+    f.output = out;
+    f
+}
+
 /// [`execute`] for a run split into shards (#701). The shards that got a result are kept; a
 /// shard that never got a runner or was cancelled before it ran is made again by itself, up to
 /// twice, and the merged result is returned. A run that is not sharded is just [`execute`].
@@ -3183,7 +3219,7 @@ pub fn execute_sharded(
                 stopped => return Ok(stopped),
             };
             if f.timed_out {
-                return Ok(Outcome::Done(f));
+                return Ok(Outcome::Done(with_kept(&kept, f)));
             }
             kept.retain(|k| !f.parts.iter().any(|p| p.shard == k.shard));
             kept.extend(f.parts.iter().cloned());
@@ -3229,7 +3265,7 @@ pub fn execute_sharded(
             return Ok(Outcome::Done(f));
         }
         if f.timed_out {
-            return Ok(Outcome::Done(f));
+            return Ok(Outcome::Done(with_kept(&kept, f)));
         }
         kept.retain(|k| !f.parts.iter().any(|p| p.shard == k.shard));
         kept.extend(f.parts.iter().cloned());
@@ -9882,6 +9918,11 @@ mod tests {
         /// The wave (0-based) whose run never ends by itself: it completes once cancelled.
         hang_wave: Option<usize>,
         cancels: Mutex<u32>,
+        /// Shards whose first-run artifact is a cut-off one (output, no `result.json`).
+        cut_zips: std::collections::BTreeMap<u32, PathBuf>,
+        /// The jobs ran for longer than the step limit allows (a cut-off at GitHub's limit); else
+        /// a runner that was shut down part way.
+        at_limit: bool,
     }
 
     impl ShardGh {
@@ -9952,9 +9993,14 @@ mod tests {
             if u.contains("/actions/runs/77/jobs") {
                 // Only a run that is still out has jobs worth reading: one a runner took.
                 let status = run(&self.branch())["status"].clone();
+                let ended = if self.at_limit && !self.branch().contains("-s1") {
+                    serde_json::json!("2026-11-20T11:00:06Z")
+                } else {
+                    serde_json::Value::Null
+                };
                 return ok(serde_json::json!({"jobs": [{"id": 9000, "name": "run (1)",
                     "status": status, "started_at": "2026-11-20T10:00:06Z",
-                    "completed_at": null}]}));
+                    "completed_at": ended}]}));
             }
             if u.contains("/actions/runs/77/artifacts") {
                 let rerun = self.branch().contains("-s1");
@@ -9973,7 +10019,11 @@ mod tests {
 
         fn download(&self, r: &Request, dest: &Path) -> Result<Response, Transport> {
             let k: u32 = r.url.rsplit('/').next().unwrap().parse().unwrap();
-            std::fs::copy(&self.zips[&k], dest).map_err(|e| Transport(e.to_string()))?;
+            let from = match self.cut_zips.get(&k) {
+                Some(z) if !self.branch().contains("-s1") => z,
+                _ => &self.zips[&k],
+            };
+            std::fs::copy(from, dest).map_err(|e| Transport(e.to_string()))?;
             Ok(Response {
                 status: 200,
                 headers: vec![],
@@ -10015,13 +10065,32 @@ mod tests {
         width: u32,
         hang_wave: Option<usize>,
     ) -> (Finished, Arc<ShardGh>, Repo) {
+        run_shards_full(outputs, lost, width, hang_wave, &[], false)
+    }
+
+    /// [`run_shards_hanging`] where the first run of the shards in `cut` (with the output given
+    /// for them) left no `result.json`; `at_limit`: its job ran past the step limit.
+    fn run_shards_full(
+        outputs: &[(&str, i32)],
+        lost: Vec<u32>,
+        width: u32,
+        hang_wave: Option<usize>,
+        cut: &[u32],
+        at_limit: bool,
+    ) -> (Finished, Arc<ShardGh>, Repo) {
         let r = repo();
         token();
         let mut zips = std::collections::BTreeMap::new();
+        let mut cut_zips = std::collections::BTreeMap::new();
         for (i, (out, code)) in outputs.iter().enumerate() {
             let d = r._t.path().join(format!("shard{}", i + 1));
             std::fs::create_dir_all(&d).unwrap();
             zips.insert(i as u32 + 1, artifact(&d, out, *code, None));
+            if cut.contains(&(i as u32 + 1)) {
+                let c = r._t.path().join(format!("cut{}", i + 1));
+                std::fs::create_dir_all(&c).unwrap();
+                cut_zips.insert(i as u32 + 1, cut_artifact(&c, out));
+            }
         }
         let gh = Arc::new(ShardGh {
             bare: r.bare.clone(),
@@ -10030,6 +10099,8 @@ mod tests {
             shas: Mutex::new(vec![]),
             hang_wave,
             cancels: Mutex::new(0),
+            cut_zips,
+            at_limit,
         });
         let site = Site {
             cwd: r.wt.clone(),
@@ -10208,6 +10279,65 @@ mod tests {
         let (f, _, _) = run_three([(A, 0), ("test c ... FAILED\n", 101), (D, 0)], vec![]);
         assert_eq!(f.code, 101);
         assert!(f.output.contains("test c ... FAILED") && f.output.contains("test d ... ok"));
+    }
+
+    #[test]
+    fn a_shard_cut_off_at_the_step_limit_keeps_the_finished_shards_output_under_its_heading() {
+        let (f, _, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], true);
+        assert!(f.timed_out, "{f:?}");
+        assert!(
+            f.output
+                .contains("--- shard 1 (finished) ---\ntest a ... ok"),
+            "{}",
+            f.output
+        );
+        assert!(
+            f.output.contains("--- shard 2 ---\ntest c ... ok"),
+            "{}",
+            f.output
+        );
+        assert!(
+            f.output.contains("--- shard 3 (finished) ---"),
+            "{}",
+            f.output
+        );
+    }
+
+    #[test]
+    fn a_shard_with_output_and_no_result_before_the_limit_is_made_again_alone() {
+        // A runner shut down part way: its upload has output and no result. Not a cut-off, not a
+        // red: that shard runs again by itself and the others are kept.
+        let (f, gh, _) = run_shards_full(&[(A, 0), (C, 0), (D, 0)], vec![], 0, None, &[2], false);
+        assert!(!f.timed_out);
+        assert_eq!((f.code, f.missing.len(), f.parts.len()), (0, 0, 3));
+        assert_eq!(f.output, format!("{A}{C}{D}"));
+        assert_eq!(
+            gh.shas.lock().unwrap().len(),
+            2,
+            "a second run for shard 2 only"
+        );
+    }
+
+    #[test]
+    fn a_wave_cut_off_keeps_the_earlier_waves_finished_shards_in_its_output() {
+        let (f, _, _) = run_shards_hanging(
+            &[(A, 0), (C, 0), (D, 0), ("test e ... ok\n", 0)],
+            vec![],
+            2,
+            Some(1),
+        );
+        assert!(f.timed_out, "{f:?}");
+        assert!(
+            f.output
+                .contains("--- shard 1 (finished) ---\ntest a ... ok"),
+            "{}",
+            f.output
+        );
+        assert!(
+            f.output.contains("--- shard 2 (finished) ---"),
+            "{}",
+            f.output
+        );
     }
 
     #[test]
@@ -10991,6 +11121,8 @@ mod tests {
             shas: Mutex::new(vec![]),
             hang_wave: None,
             cancels: Mutex::new(0),
+            cut_zips: Default::default(),
+            at_limit: false,
         });
         let mut s = site(
             &r,
