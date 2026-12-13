@@ -637,7 +637,6 @@ mod scan {
     fn repository_config_cannot_change_prefixes_or_rewrite_lines() {
         let (_t, w) = repo();
         git(&w, &["config", "diff.noprefix", "true"]);
-        git(&w, &["config", "diff.x.textconv", "echo converted"]);
         put(&w, ".gitattributes", "*.txt diff=x\n");
         commit(&w, "a.txt", "one\n");
         git(&w, &["push", "-q", "origin", "develop"]);
@@ -646,6 +645,17 @@ mod scan {
         let c = change_in(&w, "origin/develop", "develop", "task").unwrap();
         assert!(c.diff.contains("--- a/a.txt\n+++ b/a.txt"), "{}", c.diff);
         assert!(c.diff.contains("-one\n+two"), "{}", c.diff);
+
+        // A code-running key in the local config is refused, never run.
+        let (_t2, w2) = repo();
+        git(&w2, &["config", "diff.x.textconv", "echo converted"]);
+        put(&w2, ".gitattributes", "*.txt diff=x\n");
+        commit(&w2, "a.txt", "one\n");
+        git(&w2, &["push", "-q", "origin", "develop"]);
+        git(&w2, &["checkout", "-q", "-b", "task"]);
+        commit(&w2, "a.txt", "two\n");
+        let e = change_in(&w2, "origin/develop", "develop", "task").unwrap_err();
+        assert!(e.contains("diff.x.textconv"), "{e}");
     }
 
     #[test]
