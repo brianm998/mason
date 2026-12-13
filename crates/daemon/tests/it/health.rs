@@ -42,7 +42,7 @@ pub(crate) fn world(
 ) -> (Scratch, Arc<Daemon>, mason_core::TaskId, tempfile::TempDir) {
     world_with(
         health_turns,
-        "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
+        "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
     )
 }
 
@@ -296,7 +296,7 @@ fn fix_world(change: &str) -> (Scratch, Arc<Daemon>, tempfile::TempDir) {
     s.write_project(
         "scratch",
         "test -f hello.txt",
-        "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
+        "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
     );
     let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
     (s, d, g)
@@ -520,7 +520,7 @@ fn a_timed_out_question_is_not_asked_again_and_the_prompt_names_it() {
         "needs_owner": {"question": "Cancel the slow one?", "recommendation": "Cancel it"}}));
     let (_s, d, t, _g) = world_cfg(
         json!([ask.clone(), ask]),
-        "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
+        "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
         |c| c.health.needs_owner_ttl_m = 0,
     );
     let now = later();
@@ -545,7 +545,7 @@ fn a_timed_out_question_is_not_asked_again_and_the_prompt_names_it() {
 fn a_health_proposal_passes_the_weekly_self_task_cap_once() {
     let (_s, d, _t, _g) = world_with(
         json!([submit(json!({"summary": "x", "false_alarm": {"why": "w"}}))]),
-        "[self]\nmax_open = 50\nper_week = 1\nmax_steps = 500\n",
+        "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 1\nmax_steps = 500\n",
     );
     let pid = d.project_id_by_name("scratch").unwrap();
     let id = d.project(pid).unwrap().id.clone();
@@ -657,7 +657,7 @@ fn a_failed_update_is_logged_with_its_target_and_error_and_its_recovery_with_the
 fn a_health_proposal_refused_by_the_cap_is_held_and_counted_once_per_title() {
     let (_s, d, _t, _g) = world_cfg(
         json!([submit(json!({"summary": "x", "false_alarm": {"why": "w"}}))]),
-        "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
+        "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
         |c| c.health.health_proposals_per_week = 0,
     );
     let pid = d.project_id_by_name("scratch").unwrap();
