@@ -19,6 +19,7 @@
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason task open <id> [--anyway]
+//! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
 //! mason pause [--project P] [--mode all|claims|landing] --for 2h | mason resume [--project P] [--mode M] | mason pause list
 //! mason ssh-key list | use <path> [--project P]
 //! mason alerts [--all] | mason metrics [--days N]
@@ -122,6 +123,10 @@ mason: command-line client for the MASON pipeline
                                       step, is reviewed and lands like any task (--no-review: owner only)
   mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
                                       advance (holds = owner), or stop doing so
+  mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
+                                      owner only: standing approval of protected file changes in the
+                                      project for 1h to 168h (or until turned off); never covers a
+                                      weakening finding or an unreadable change, and releases waiting tasks
   mason task waive-weakening <id>           owner only: accept the branch's weakening findings for
                                       its current diff (a later commit needs a new waiver)
   mason task split <id> [--edit | --file F]   show the parts of a refine brief's split; --edit opens
@@ -1975,6 +1980,35 @@ fn main() {
                 }
                 other => die(&format!("unknown config command {other:?}\n\n{HELP}")),
             }
+        }
+        "approve-protected-always" => {
+            // Owner only: allow protected-file changes in a project for a while (#2496).
+            let project = project_of(&mut a);
+            let off = a.flag("--off");
+            let until_off = a.flag("--until-off");
+            let status = a.flag("--status");
+            let hours = a
+                .opt("--for")
+                .map(|v| standing_hours(&v).unwrap_or_else(|e| die(&e)));
+            finish(&a);
+            let path = format!("/projects/{project}/standing-approval");
+            let modes = [off, until_off, status, hours.is_some()];
+            if modes.iter().filter(|m| **m).count() != 1 {
+                die("approve-protected-always takes one of --for 4h, --until-off, --off or --status");
+            }
+            let r = if status {
+                or_die(d.call("GET", &path, None))
+            } else if off {
+                act_as_owner();
+                or_die(d.call("DELETE", &path, None))
+            } else {
+                act_as_owner();
+                or_die(d.call("POST", &path, Some(&json!({"hours": hours}))))
+            };
+            if json_out {
+                return println!("{r:#}");
+            }
+            println!("{}", standing_text(&project, &r, now_ms()));
         }
         "pause" => match a.pos().as_deref() {
             Some("list") => {
@@ -6520,6 +6554,36 @@ fn github_line(r: &Value) -> Option<String> {
 
 /// Name this user as the actor for an owner-only act, unless `--as` or the
 /// environment already named one.
+/// `--for 4h` as whole hours, 1 to 168 (the daemon limits it again).
+fn standing_hours(v: &str) -> Result<u64, String> {
+    let secs = mason_definition::model::parse_duration(v)
+        .map(|d| d.as_secs())
+        .ok_or_else(|| format!("--for {v:?}: say a length such as 4h"))?;
+    if secs % 3600 != 0 || !(1..=168).contains(&(secs / 3600)) {
+        return Err(
+            "--for wants whole hours from 1h to 168h (7 days); use --until-off for no end".into(),
+        );
+    }
+    Ok(secs / 3600)
+}
+
+/// One line for a project's standing approval as the daemon returns it.
+fn standing_text(project: &str, r: &Value, now: u64) -> String {
+    if r["on"].as_bool() != Some(true) {
+        return format!("{project}: no standing approval; protected-file changes ask the owner");
+    }
+    let by = r["by"].as_str().unwrap_or("?");
+    match r["expires_at"].as_u64() {
+        Some(e) => format!(
+            "{project}: protected-file changes are allowed, set by {by}, ends {}",
+            ago_until(e, now)
+        ),
+        None => format!(
+            "{project}: protected-file changes are allowed, set by {by}, until you turn it off (`mason approve-protected-always --off`)"
+        ),
+    }
+}
+
 fn act_as_owner() {
     if std::env::var("MASON_AS").is_err() {
         if let Ok(u) = std::env::var("USER") {

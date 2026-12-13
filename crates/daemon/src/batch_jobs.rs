@@ -14,6 +14,7 @@ use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::service::JobVerdict;
 use mason_core::TaskId;
 use mason_landing::git;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,6 +43,50 @@ pub fn record(dir: &Path, jobs: &[String]) {
     } else {
         let _ = std::fs::create_dir_all(dir);
         let _ = std::fs::write(dir.join(FILE), format!("{}\n", jobs.join("\n")));
+    }
+}
+
+/// The suites and tests a landing round was red in, as the rows the test step reads: every
+/// failed suite with the tests of it that failed (none when the red named no test: the suite
+/// then runs whole). Suites and tests only; sorted by suite.
+pub fn landing_reds(
+    failed: &BTreeSet<String>,
+    failing: &BTreeMap<String, Vec<String>>,
+) -> Vec<(String, Vec<String>)> {
+    let suites: BTreeSet<&String> = failed.iter().chain(failing.keys()).collect();
+    suites
+        .into_iter()
+        .map(|s| (s.clone(), failing.get(s).cloned().unwrap_or_default()))
+        .collect()
+}
+
+/// Landing sends `task` back for a red (not a conflict, not a reviewer's request): keep the red
+/// set `R` for the task's next test step. The step runs its own narrowed pick plus these tests
+/// (the store's red-since-green rows, which the narrowing already carries, #1289), so the task
+/// cannot come back with the same red. The rows go when the next test step is green, and with
+/// the task when it lands or is canceled. `failed` and `failing` are the round's
+/// `OverRun::failed` and `OverRun::failing`.
+pub fn record_landing_red(
+    d: &Daemon,
+    task: TaskId,
+    failed: &BTreeSet<String>,
+    failing: &BTreeMap<String, Vec<String>>,
+) {
+    for (suite, tests) in landing_reds(failed, failing) {
+        if let Err(e) = d.store.put_task_step_red(task.0, &suite, &tests) {
+            tracing::warn!(task = task.0, %suite, "the landing red could not be kept: {e}");
+        }
+    }
+}
+
+/// Select every suite the task has a recorded red in, whatever the impact map says about its
+/// change: a red suite has to run again to come back green. The test step calls it on its plan.
+pub fn force_red_suites(sels: &mut [crate::suites::Sel], reds: &[(String, Vec<String>)]) {
+    for s in sels.iter_mut().filter(|s| !s.selected) {
+        if reds.iter().any(|(r, _)| *r == s.suite.name) {
+            s.selected = true;
+            s.why = "it was red when the task was last sent back".into();
+        }
     }
 }
 
@@ -208,5 +253,40 @@ mod tests {
         record(&dir, &[]);
         assert!(owed(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_landing_red_keeps_each_failed_suite_with_the_tests_that_named_it() {
+        let failed: BTreeSet<String> = ["cargo".to_string(), "exit".to_string()].into();
+        let failing: BTreeMap<String, Vec<String>> =
+            [("cargo".to_string(), vec!["a::b".to_string()])].into();
+        assert_eq!(
+            landing_reds(&failed, &failing),
+            vec![
+                ("cargo".to_string(), vec!["a::b".to_string()]),
+                ("exit".to_string(), vec![]),
+            ]
+        );
+        assert!(landing_reds(&BTreeSet::new(), &BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_suite_the_task_was_sent_back_red_in_is_selected_whatever_the_impact_map_says() {
+        use crate::suites::Sel;
+        use mason_testing::{ParserKind, Suite};
+        let sel = |name: &str, selected: bool| Sel {
+            suite: Suite::new(name, "x", ParserKind::Tap),
+            selected,
+            why: "the impact map does not select it".into(),
+        };
+        let mut sels = vec![sel("cargo", false), sel("exit", false), sel("lint", true)];
+        force_red_suites(
+            &mut sels,
+            &[("cargo".to_string(), vec!["a::b".to_string()])],
+        );
+        let on: Vec<bool> = sels.iter().map(|s| s.selected).collect();
+        assert_eq!(on, vec![true, false, true]);
+        assert!(sels[0].why.contains("sent back"));
+        assert!(sels[1].why.contains("impact map"));
     }
 }

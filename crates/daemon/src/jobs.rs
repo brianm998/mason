@@ -6813,6 +6813,11 @@ fn agent_job(c: &Ctx) {
         }
         _ => prompt,
     };
+    let prompt = if matches!(kind, StepKind::Develop | StepKind::Explore) {
+        format!("{prompt}\n\n{}", crate::cifiles::LOOKUP_HINT)
+    } else {
+        prompt
+    };
 
     // The numbers MASON reserved for this task (a task claimed before numbers existed gets
     // them now), stated as facts in every explore and develop prompt. A review is told the
@@ -9826,6 +9831,10 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
     // The CI files fetched for it go with the task (task 1466).
     if landed || t.state == State::Canceled {
         crate::cifiles::remove(&d.task_dir(task));
+    }
+    // So do the reds a landing round left for its next test step.
+    if landed || t.state == State::Canceled {
+        let _ = d.store.clear_task_step_reds(task.0);
     }
     {
         let lock = d.repo_lock(t.project);

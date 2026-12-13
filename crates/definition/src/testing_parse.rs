@@ -225,6 +225,20 @@ fn narrow(
 pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
     let mut t = Testing::default();
 
+    if let Some(v) = doc.get("testing") {
+        match v.as_table_like() {
+            Some(tbl) => {
+                for (k, v) in tbl.iter() {
+                    match k {
+                        "gates" => t.gates = strings(v, "testing.gates", out),
+                        other => out.push(unknown_key("testing", other, &["gates"])),
+                    }
+                }
+            }
+            None => out.push(Problem::new("testing", "must be a table, [testing]")),
+        }
+    }
+
     for (name, item) in tables(doc, "suite", out) {
         let base = format!("suite.{name}");
         let Some(tbl) = item.as_table_like() else {
