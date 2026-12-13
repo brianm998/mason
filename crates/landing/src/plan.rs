@@ -1474,7 +1474,7 @@ mod tests {
     fn the_suspect_red_alone_is_all_that_runs() {
         let (f, log) = subs(&[1, 2, 3, 4], &[3], &[], false, false, Some(3));
         assert_eq!(f.pin, Pin::Groups(vec![vec![3]]));
-        assert_eq!(log, vec!["probe [3]"]);
+        assert_eq!(log, vec!["probe [3]", "probe []"]);
     }
 
     #[test]
