@@ -212,6 +212,10 @@ pub struct Finished {
     /// Which part of a run with a build ended it when it did not pass: "build" or "run" (from
     /// `result.json`; `None` when the runner did not say, and for sharded runs).
     pub phase: Option<String>,
+    /// The run step's own time in s, from `result.json` (`None` for a cut or sharded run).
+    pub run_s: Option<u64>,
+    /// The run step's `timeout-minutes` on GitHub, when the run went through it.
+    pub timeout_min: Option<u64>,
     /// "ran on GitHub (ubuntu-latest), run <url>, picked up after 6 s".
     pub ran_on: String,
     /// A sharded run's shards (#701), in shard order; `output` and `code` are their merge.
@@ -1358,6 +1362,10 @@ struct State {
     ran_ms: Option<u64>,
     /// Where the run ended ("build" or "run"), empty when not said.
     phase: String,
+    /// The run step's time in s, from `result.json`.
+    run_s: Option<u64>,
+    /// The run step's `timeout-minutes`.
+    timeout_min: Option<u64>,
     /// The shards of the run, 1-based; empty for a run that is not sharded.
     shards: Vec<u32>,
     /// What each collected shard sent besides its output (`<id>.shard-<k>.log`), so a daemon
@@ -1394,6 +1402,8 @@ impl State {
                 ("timed_out", (self.timed_out as u8).to_string()),
                 ("ran_ms", opt(self.ran_ms)),
                 ("phase", self.phase.clone()),
+                ("run_s", opt(self.run_s)),
+                ("timeout_min", opt(self.timeout_min)),
                 (
                     "parts",
                     self.parts
@@ -1447,6 +1457,8 @@ impl State {
             timed_out: flag("timed_out"),
             ran_ms: n("ran_ms"),
             phase: s("phase"),
+            run_s: n("run_s"),
+            timeout_min: n("timeout_min"),
             shards: s("shards")
                 .split(',')
                 .filter_map(|v| v.parse().ok())
@@ -2028,6 +2040,8 @@ fn finished_from(st: &State, log: &Path) -> Finished {
         stop: None,
         ran_ms: st.ran_ms,
         phase: Some(st.phase.clone()).filter(|p| !p.is_empty()),
+        run_s: st.run_s,
+        timeout_min: st.timeout_min,
         ran_on: st.where_text(),
         parts,
         missing: vec![],
@@ -2255,6 +2269,7 @@ pub fn execute(
                     "(the run was cancelled after its limit of {} s on the runner)",
                     spec.limit.as_secs()
                 );
+                st.timeout_min = Some(step_timeout_min(spec.limit));
                 return Ok(record_cut(site, &mut st, &log, &rec, &kept, &note));
             }
         } else if github_budget::wait_s().is_some() {
@@ -2422,6 +2437,8 @@ pub fn execute(
                         stop: None,
                         ran_ms,
                         phase: None,
+                        run_s: None,
+                        timeout_min: Some(step_timeout_min(spec.limit)),
                         ran_on,
                         parts,
                         missing,
@@ -2438,6 +2455,7 @@ pub fn execute(
                 st.code = code;
                 st.signal = signal;
                 st.ran_ms = ran_ms;
+                st.timeout_min = Some(step_timeout_min(spec.limit));
                 st.collected = true;
                 st.save(&rec);
                 delete_ref(site, &mut st, &rec);
@@ -2464,6 +2482,8 @@ pub fn execute(
                 st.signal = a.signal;
                 st.ran_ms = Some((a.build_s + a.run_s) * 1000);
                 st.phase = a.phase.clone().unwrap_or_default();
+                st.run_s = Some(a.run_s);
+                st.timeout_min = Some(step_timeout_min(spec.limit));
                 st.collected = true;
                 st.save(&rec);
                 delete_ref(site, &mut st, &rec);
