@@ -1288,16 +1288,16 @@ fn a_develop_run_that_is_killed_does_not_count_the_round_against_the_task() {
     );
     let d = start(&s);
     let t = file_it(&d, "Killed at develop");
-    wait_state(&d, t, State::Landed, 90);
-    // No trip back to development: the round was not the task's.
-    assert_eq!(steps_run(&d, t), vec!["develop", "test", "land"]);
-    let (v, note) = closing(&d, t);
-    assert_eq!(v, "unverified", "{note}");
-    assert!(note.contains("not counted against the task"), "{note}");
-    // Tried twice, each time with only the failing test.
+    // develop's answer never came: the round is run again twice, and then the step fails outside
+    // the code. It is never excused and never lands (#2390).
+    wait_state(&d, t, State::Failed, 90);
+    assert_eq!(steps_run(&d, t), vec!["develop", "test"]);
+    assert_eq!(task_of(&d, t).failure_class, Some(FailClass::Outside));
+    assert!(d.store.closing(t.0).unwrap().is_none());
+    // Three attempts, each trying the base twice with only the failing test.
     let seen = std::fs::read_to_string(&rec).unwrap();
     let lines: Vec<&str> = seen.lines().collect();
-    assert_eq!(lines, vec!["mine", "mine"], "{seen}");
+    assert_eq!(lines, vec!["mine"; 6], "{seen}");
 }
 
 #[test]
