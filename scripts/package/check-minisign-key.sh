@@ -42,5 +42,19 @@ if [ "${1:-}" = --sign ]; then
   echo probe > "$d/f"
   printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -s "$d/k" -m "$d/f" -x "$d/f.sig" >/dev/null 2>"$d/err" \
     || fail "test signing failed (wrong MINISIGN_PASSWORD or unusable key): $(head -c 200 "$d/err")"
+  # The secret's key id is encrypted in the key file, so read it from the signature it made and
+  # compare it with the pinned public key (the release verify step fails on a mismatch).
+  pinfile="${PINNED_PUBKEY_FILE:-$(dirname "$0")/../install.sh}"
+  pin=$(sed -n 's/^PINNED_PUBKEY="\(.*\)"$/\1/p' "$pinfile" 2>/dev/null | head -n 1)
+  if printf '%s' "$pin" | grep -Eq '^RW[A-Za-z0-9+/]{54}$'; then
+    b64hex() { { base64 -d 2>/dev/null || base64 -D 2>/dev/null; } | od -An -v -tx1 | tr -d ' \n'; }
+    revid() { printf '%s' "$1" | fold -w2 | sed '1!G;h;$!d' | tr -d '\n' | tr a-f A-F; }
+    pinhex=$(printf '%s' "$pin" | b64hex)
+    sighex=$(sed -n 2p "$d/f.sig" | b64hex)
+    pinid=$(revid "${pinhex:4:16}")
+    sigid=$(revid "${sighex:4:16}")
+    [ -n "$sigid" ] && [ "$sigid" != "$pinid" ] \
+      && fail "key id $sigid does not match PINNED_PUBKEY key id $pinid (scripts/install.sh): set the secret that pairs with the pin, or pin the matching public key"
+  fi
 fi
 echo "MINISIGN_SECRET_KEY: shape ok"
