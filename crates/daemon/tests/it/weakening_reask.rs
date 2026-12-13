@@ -29,12 +29,23 @@ fn a_weakening_question_after_a_further_commit_reaches_the_owner() {
     let script = json!({"steps": {"explore": [explore_turn()],
         "develop": [[ask()], [{"sh": TASK_SCRIPT_COMMIT}, ask()], [{"sh": TASK_SCRIPT_COMMIT}, ask()]]}});
     let s = Scratch::new("test -f hello.txt", script);
-    s.write_project("scratch", "test -f hello.txt", "[self]\nholds = \"owner\"\n");
+    s.write_project(
+        "scratch",
+        "test -f hello.txt",
+        "[self]\nholds = \"owner\"\n",
+    );
     let d = s.start_with(|c| {
         c.owner_names = vec!["brian".to_string()];
         c.reload_interval = Duration::from_millis(100);
     });
-    let t = file_task_as(&d, "Weakens", "Please do it.", true, TrustSource::Owner, false);
+    let t = file_task_as(
+        &d,
+        "Weakens",
+        "Please do it.",
+        true,
+        TrustSource::Owner,
+        false,
+    );
     wait_state(&d, t, State::NeedsAttention, 60);
     let (_, h) = attention::card_of(&d, &task_of(&d, t)).unwrap();
     attention::answer(&d, t, "1", &h, "brian").unwrap();
