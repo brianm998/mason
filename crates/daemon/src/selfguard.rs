@@ -75,7 +75,7 @@ pub fn nightly_hold(
         (nightly[0], jobs)
     } else {
         match counted {
-            Some(r) if r.verdict == "red" => (**r, r.red.len()),
+            Some(r) if r.verdict == "red" => (*r, r.red.len()),
             _ => return None,
         }
     };
