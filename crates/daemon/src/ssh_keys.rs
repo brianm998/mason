@@ -97,6 +97,7 @@ pub fn alert_text(d: &Daemon, project: &str, seen_as: Option<&str>, landing_held
 /// The `push-auth:<project>` alerts that are true now: a hold, with what the host said.
 pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let mut out = upgrade_alerts(d);
+    out.extend(crate::https_credentials::alerts());
     for p in d.store.pauses(now_ms()).unwrap_or_default() {
         if p.mode != "landing" || p.owner != PAUSE_OWNER {
             continue;

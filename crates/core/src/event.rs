@@ -292,6 +292,14 @@ pub enum EventKind {
         incoming: u32,
         log_path: String,
     },
+    /// The owner's reason for starting a build though CI was not green (#2548), recorded right
+    /// after `ReleaseBuildCreated` so a retry can reuse it.
+    ReleaseCiOverrideRecorded {
+        project: ProjectId,
+        train: String,
+        build: u64,
+        reason: String,
+    },
     ReleaseStepStarted {
         project: ProjectId,
         train: String,

@@ -1224,9 +1224,17 @@ async fn releases_retry(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Res {
     owner_only(&d, &who_of(&headers), "retry a release build")?;
-    release_cmd(d, move |d| crate::releases::commands::retry(d, &id)).await
+    // An optional `{ci_override}` body; an empty or unreadable one means none.
+    let why = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v["ci_override"].as_str().map(String::from));
+    release_cmd(d, move |d| {
+        crate::releases::commands::retry(d, &id, why.as_deref())
+    })
+    .await
 }
 
 /// `POST /releases/{id}/notes-edit` `{text}`: the owner's own words for a build's notes.

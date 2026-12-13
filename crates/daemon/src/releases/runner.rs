@@ -429,6 +429,19 @@ impl Runner {
             incoming: 0,
             log_path: String::new(),
         })?;
+        if let Some(reason) = job
+            .ci_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+        {
+            self.emit(EventKind::ReleaseCiOverrideRecorded {
+                project: job.project,
+                train: job.train.name.clone(),
+                build,
+                reason: reason.to_string(),
+            })?;
+        }
         let d = self.drive_to(job, build, verdict.err(), pause)?;
         Ok((build, version, tag, d))
     }

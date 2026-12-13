@@ -71,6 +71,7 @@ pub fn record_json(w: &World, r: &BuildRecord) -> Value {
         "landed": r.landed,
         "incoming": r.incoming,
         "log_path": r.log_path,
+        "ci_override": r.ci_override,
         "created_at": r.created_at.0,
         "steps": steps,
         "runs": r.runs.iter().map(|x| json!({

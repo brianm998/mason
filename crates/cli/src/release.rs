@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const COMMANDS: &str =
-    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json] | notes show <id|tag> [--ids] [--json] | notes edit <id|tag> (--text TEXT | --file PATH) | notes regenerate <id|tag> [--force] | setup start <project> | setup open <project>";
+    "mason release list [--project P] [--train T] [--json] | show <id | project/train --last> [--json] | secrets <project> [--json] | version <project> [--train T] [--check X.Y.Z] [--json] | downloads <project> [--train T] [--by day|week|month] [--release TAG] [--all] [--json] | start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run] [--json] | cancel <id|tag> | retry <id|tag> [--ci-override REASON] | watch <id|tag> [--json] | clear-failed <project> [--train T] | last-attempt <project> [--train T] [--json] | plan create <project> <task>... [--train T] [--version X.Y.Z] [--start | --ask] [--ci-override REASON] | plan add <plan> <task>... | plan drop <plan> <task>... | plan show [<plan> | <project> [--train T]] [--json] | plan cancel <plan> | plan answer <plan> drop|wait|build | cleanup <project> [--train T] [--yes] [--json] | notes show <id|tag> [--ids] [--json] | notes edit <id|tag> (--text TEXT | --file PATH) | notes regenerate <id|tag> [--force] | setup start <project> | setup open <project>";
 
 pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
     let sub = a
@@ -304,8 +304,18 @@ fn act(what: &str, a: &mut Args, d: &Daemon, json_out: bool) {
     let id = a
         .pos()
         .unwrap_or_else(|| die(&format!("which build? mason release {what} <id | tag>")));
+    let ci = if what == "retry" {
+        a.opt("--ci-override")
+    } else {
+        None
+    };
     finish(a);
-    let r = or_die(d.call("POST", &format!("/releases/{}/{what}", enc(&id)), None));
+    let body = ci.map(|c| json!({ "ci_override": c }));
+    let r = or_die(d.call(
+        "POST",
+        &format!("/releases/{}/{what}", enc(&id)),
+        body.as_ref(),
+    ));
     if json_out {
         println!("{r:#}");
     } else {
@@ -832,6 +842,9 @@ pub fn format_record(r: &Value) -> String {
         r["incoming"],
         s(&r["log_path"])
     ));
+    if let Some(why) = r["ci_override"].as_str().filter(|x| !x.is_empty()) {
+        o.push_str(&format!("  CI override: {why}\n"));
+    }
     for st in r["steps"].as_array().into_iter().flatten() {
         let took = st["duration_ms"]
             .as_u64()

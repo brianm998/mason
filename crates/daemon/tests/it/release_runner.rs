@@ -427,6 +427,43 @@ fn an_override_builds_on_red_ci_and_logs_why() {
 }
 
 #[test]
+fn a_retry_keeps_the_ci_reason_the_build_was_started_with() {
+    let rig = Rig::new();
+    *rig.stub.ci.lock().unwrap() = Ci::Red;
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let mut job = rig.job();
+    job.ci_override = Some("flaky lint job".into());
+    rig.runner.start(&job).unwrap();
+    // The record shows the reason, as `mason release show` prints it.
+    let first = rig.records().pop().unwrap();
+    assert_eq!(first.ci_override, "flaky lint job");
+
+    // A retry that carries the recorded reason passes the gate.
+    rig.fake.script(Scenario::Ready);
+    let mut again = rig.job();
+    again.ci_override = Some(first.ci_override.clone()).filter(|x| !x.is_empty());
+    let fin = rig.runner.retry(&again, 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let second = rig.records().pop().unwrap();
+    assert_eq!((second.build, second.ci_override.as_str()), (2, "flaky lint job"));
+}
+
+#[test]
+fn a_build_started_without_a_reason_records_none_and_its_retry_is_still_refused() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(rig.records()[0].ci_override, "");
+    *rig.stub.ci.lock().unwrap() = Ci::Red;
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    let r = rig.records().pop().unwrap();
+    assert_eq!(Rig::step_state(&r, "gate"), Some(ReleaseStepState::Failed));
+    let gate = r.steps.iter().find(|s| s.name == "gate").unwrap();
+    assert!(gate.reason.contains("ci-not-green"), "{}", gate.reason);
+}
+
+#[test]
 fn a_ready_build_bumps_pushes_and_leaves_a_draft_made_before_the_tag() {
     let rig = Rig::new();
     rig.fake.script(Scenario::Ready);

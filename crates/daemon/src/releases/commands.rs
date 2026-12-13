@@ -597,25 +597,29 @@ pub fn cancel(d: &Arc<Daemon>, id: &str) -> Out {
     }))
 }
 
+/// The job for an existing build: it keeps the owner's CI reason the build was started with.
 fn job_of(c: &Ctx, r: &BuildRecord, trigger: &str) -> Job {
     Job {
         project: r.project,
         train: c.train.clone(),
         trigger: trigger.into(),
         version: None,
-        ci_override: None,
+        ci_override: Some(r.ci_override.clone()).filter(|x| !x.is_empty()),
     }
 }
 
 /// Run a failed build again: its failed jobs into the kept tag and draft, or a new build of the
 /// same version with the next build number.
-pub fn retry(d: &Arc<Daemon>, id: &str) -> Out {
+pub fn retry(d: &Arc<Daemon>, id: &str, ci_override: Option<&str>) -> Out {
     let w = world(d)?;
     let r = find(&w, id)?;
     let c = ctx(d, r.project, Some(&r.train))?;
     let key = (r.project.0, r.train.clone());
     d.release_cmds.forget(&key);
-    let job = job_of(&c, &r, "retry");
+    let mut job = job_of(&c, &r, "retry");
+    if let Some(why) = ci_override.map(str::trim).filter(|x| !x.is_empty()) {
+        job.ci_override = Some(why.to_string());
+    }
     let guard = c.runner.lock(&job).map_err(|_| {
         d.release_cmds
             .refused(&key, "retry", "build in progress".into(), Some(r.build))

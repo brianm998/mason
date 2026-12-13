@@ -535,6 +535,7 @@ impl Daemon {
             crate::landing::abandon_left_behind(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
+            crate::https_credentials::spawn_refresh(&d);
             d.spawn_compile_watch();
             d.spawn_red_watch();
             crate::notices::spawn(&d);
@@ -810,6 +811,7 @@ impl Daemon {
                     &self.cfg.data_dir,
                     self.projects().values().copied(),
                 );
+                crate::https_credentials::spawn_refresh(self);
             }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
         }
@@ -852,6 +854,7 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .insert(pid, leaked);
         crate::ssh_keys::apply_registrations(&self.cfg.data_dir, self.projects().values().copied());
+        crate::https_credentials::spawn_refresh(self);
         self.load_definition_of(pid, leaked);
         tracing::info!(project = name, "project registered while running");
         Ok((pid, true))
