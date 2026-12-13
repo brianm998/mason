@@ -5313,6 +5313,7 @@ impl HoldGuard {
                 task,
                 suite: spec.suite.clone(),
                 project: spec.project.clone(),
+                ..Default::default()
             },
         );
         HoldGuard {
@@ -9373,6 +9374,8 @@ mod tests {
             task: 4,
             suite: "unit".into(),
             project: "p".into(),
+            // The record has no runner yet.
+            queued: true,
         };
         write_hold(&holds, "a", &h);
         assert_eq!(running_holds(&holds), vec![h]);
