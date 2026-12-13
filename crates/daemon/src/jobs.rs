@@ -7001,6 +7001,27 @@ fn agent_job(c: &Ctx) {
 
 /// Conclude the step with how its session ended.
 fn conclude_session(c: &Ctx, kind: StepKind, done: Session, dir: &Path) {
+    // Stopped at the task's budget: not a failure. The session's tokens are recorded; the task
+    // waits on the budget card. A review cannot ask, so its step ends and the next
+    // question-capable start is held.
+    if let Some(hit) = done.budget {
+        if !matches!(
+            done.report.end,
+            StepEnd::Accepted { .. } | StepEnd::Asked { .. }
+        ) && !crate::task_budget::hold_after_stop(c, hit)
+        {
+            return c.fail(format!(
+                "stopped: the task's budget was reached ({}: {} of {})",
+                hit.0, hit.1, hit.2
+            ));
+        }
+        if !matches!(
+            done.report.end,
+            StepEnd::Accepted { .. } | StepEnd::Asked { .. }
+        ) {
+            return;
+        }
+    }
     match done.timeout {
         Some(note) => {
             if kind == StepKind::Develop {
@@ -7034,6 +7055,8 @@ struct SessionInput<'a> {
 struct Session {
     report: StepReport,
     timeout: Option<String>,
+    /// The session was stopped at a task-budget limit (task 2416).
+    budget: Option<crate::task_budget::Hit>,
 }
 
 /// The name of a session's socket and hosts: one per step run, and one more for a second
@@ -7546,12 +7569,19 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             }
         }));
     }
-    if !c.alt {
-        let (d, run) = (c.d.clone(), c.run);
+    // The task's budget, enforced while the session runs (task 2416): alt sessions count too.
+    let budget_guard = crate::task_budget::Guard::for_task(&c.d, c.task);
+    {
+        let (d, run, alt) = (c.d.clone(), c.run, c.alt);
+        let guard = budget_guard.clone();
         let api = c.d.accounts.iter().any(|a| {
             a.name == c.project.account && matches!(a.billing, crate::providers::Billing::Api)
         });
         spec.on_tokens = Some(Arc::new(move |stream, t| {
+            guard.watch(&d, stream, t);
+            if alt {
+                return;
+            }
             d.progress_tokens(
                 run,
                 stream,
@@ -7651,7 +7681,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             runner.run(spec.clone(), &contract)
         }
     };
-    let Some(mut report) = settle_all(c, &runner, first, &spec, &contract, &rec) else {
+    let Some(mut report) = settle_all(c, &runner, first, &spec, &contract, &rec, &budget_guard)
+    else {
         if c.agent_wait.load(Ordering::SeqCst) {
             keep_note();
             contract.shutdown();
@@ -7665,7 +7696,10 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // after a timeout (more model would not be more time), a hold (a wait) or a
     // question (the owner's turn). An empty ladder never retries.
     let mut tries = 0;
-    while tries < agent.max_retries && worth_a_stronger_model(&report.end) {
+    while tries < agent.max_retries
+        && budget_guard.tripped().is_none()
+        && worth_a_stronger_model(&report.end)
+    {
         let Some(next) = mason_definition::builtin::next_up(&agent.ladder, spec.model.as_deref())
         else {
             break;
@@ -7681,7 +7715,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         }
         rec.write(c, "retry", &spec);
         let again = runner.run(spec.clone(), &contract);
-        let Some(r) = settle_all(c, &runner, again, &spec, &contract, &rec) else {
+        let Some(r) = settle_all(c, &runner, again, &spec, &contract, &rec, &budget_guard) else {
             if c.agent_wait.load(Ordering::SeqCst) {
                 keep_note();
                 contract.shutdown();
@@ -7726,11 +7760,13 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         return Some(Session {
             report,
             timeout: Some(note),
+            budget: None,
         });
     }
     Some(Session {
         report,
         timeout: None,
+        budget: budget_guard.tripped(),
     })
 }
 
@@ -8046,6 +8082,7 @@ fn settle_all(
     spec: &SessionSpec,
     contract: &ContractHandle,
     rec: &LaunchRec,
+    budget: &crate::task_budget::Guard,
 ) -> Option<StepReport> {
     use crate::hostloss as hl;
     let root = c.d.cfg.hosts_dir();
@@ -8077,6 +8114,11 @@ fn settle_all(
     // What a lost session's commands were waiting on, for the note that continues it.
     let mut queued_note: Option<String> = None;
     loop {
+        // Stopped at the task's budget (task 2416): the loss is the stop's, not a failure to
+        // restart from.
+        if budget.tripped().is_some() {
+            return Some(report);
+        }
         // The CLI never ran (s1287): not an attempt, not a failure, nothing to retry. The
         // project is held, and the step waits for it (`run_inner`).
         if let Some(said) = crate::agentbin::could_not_start(&report.end) {

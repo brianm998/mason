@@ -5,12 +5,21 @@
 //! monthly and per API-billed account. This one is provider-neutral: every recorded session of
 //! the task counts (`usage_runs`), whatever its step, account or adapter.
 //!
-//! Before an agent session of an exploring, developing, testing or landing step starts, the
-//! task's recorded sessions and tokens are compared with `[task_budget]` in `daemon.toml`
-//! (each limit doubled once per raise the owner made). At a limit no session starts: the task
-//! waits on a decision card (raise this task's limit, or cancel) like any question. A session
-//! already running finishes. Review steps are not held: a review cannot ask a question, so the
-//! next develop session catches the loop one session later.
+//! Enforced in three places (task 2416):
+//!
+//! - Before an agent session of an exploring, developing, testing or landing step starts, the
+//!   task's recorded sessions and tokens are compared with `[task_budget]` in `daemon.toml`
+//!   (each limit doubled once per raise the owner made). At a limit no session starts: the task
+//!   waits on a decision card (raise this task's limit, or cancel) like any question. A review
+//!   step's start is not held: a review cannot ask a question.
+//! - While a session runs, a [`Guard`] sits in its token sink. It adds the figures recorded at
+//!   the session's start to the live cumulative ones; at a limit it stops the session's host
+//!   once. The run ends with the budget outcome, not a failure: the task goes on the card
+//!   (or, for a review, fails the step, and the next question-capable start is held).
+//! - The side sessions a task causes (triage, review validation, plan critic, refine) check the
+//!   budget before they start and take their documented fallback at a limit (triage escalates,
+//!   validation counts as not run, the critic is skipped, refine leaves the task as it is); each
+//!   has the sink guard, and each records its tokens under the task.
 //!
 //! Nothing is estimated: an adapter that reports no cache figures counts input + output; a
 //! figure it does not report counts 0.
@@ -76,7 +85,7 @@ pub fn limits(cfg: &TaskBudgetCfg, raises: u32) -> TaskBudgetCfg {
 }
 
 /// The first limit `used` has reached: its name, the figure and the limit.
-pub fn reached(used: &Used, lim: &TaskBudgetCfg) -> Option<(&'static str, u64, u64)> {
+pub fn reached(used: &Used, lim: &TaskBudgetCfg) -> Option<Hit> {
     [
         ("sessions", used.sessions, lim.max_sessions),
         ("fresh tokens", used.fresh, lim.max_fresh_tokens),
@@ -168,21 +177,112 @@ fn card(task: u64, rows: &[UsageRun], used: &Used, hit: (&str, u64, u64)) -> Car
     }
 }
 
+/// A limit reached: its name, the figure and the limit.
+pub type Hit = (&'static str, u64, u64);
+
+/// The categories a question can be asked from.
+fn can_ask(state: State) -> bool {
+    matches!(
+        state,
+        State::Exploring | State::Developing | State::Testing | State::Landing
+    )
+}
+
+/// The limit the task's recorded sessions have reached, if any.
+pub fn over(d: &Daemon, task: TaskId) -> Option<Hit> {
+    let (used, lim, _) = status(d, task);
+    reached(&used, &lim)
+}
+
+/// What a running session's token sink watches: the task's recorded use when the session
+/// started plus the session's live cumulative figures (per stream, replaced, never added).
+pub struct Guard {
+    base: Used,
+    lim: TaskBudgetCfg,
+    live: std::sync::Mutex<BTreeMap<String, (u64, u64)>>,
+    tripped: std::sync::Mutex<Option<Hit>>,
+}
+
+impl Guard {
+    pub fn new(base: Used, lim: TaskBudgetCfg) -> Guard {
+        Guard {
+            base,
+            lim,
+            live: Default::default(),
+            tripped: Default::default(),
+        }
+    }
+
+    /// The guard of a session of `task` starting now.
+    pub fn for_task(d: &Daemon, task: TaskId) -> Arc<Guard> {
+        let (used, lim, _) = status(d, task);
+        Arc::new(Guard::new(used, lim))
+    }
+
+    /// A cumulative update from `stream`. `Some` only the first time a limit is reached.
+    pub fn observe(&self, stream: &str, t: &mason_adapter_api::TokenReport) -> Option<Hit> {
+        let fresh = t.input.unwrap_or(0) + t.cache_create.unwrap_or(0) + t.output.unwrap_or(0);
+        let total = fresh + t.cache_read.unwrap_or(0);
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.insert(stream.to_string(), (fresh, total));
+        // A session already recorded counts as a session; the running one is not added, so one
+        // that started under the limit is not stopped for being the last allowed.
+        let now = Used {
+            sessions: self.base.sessions,
+            fresh: self.base.fresh + live.values().map(|v| v.0).sum::<u64>(),
+            total: self.base.total + live.values().map(|v| v.1).sum::<u64>(),
+        };
+        drop(live);
+        let hit = reached(&now, &self.lim)?;
+        let mut tr = self.tripped.lock().unwrap_or_else(|e| e.into_inner());
+        if tr.is_some() {
+            return None;
+        }
+        *tr = Some(hit);
+        Some(hit)
+    }
+
+    /// The limit this session crossed, once it has.
+    pub fn tripped(&self) -> Option<Hit> {
+        *self.tripped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Feed an update; on the first crossing stop the session's host.
+    pub fn watch(&self, d: &Daemon, stream: &str, t: &mason_adapter_api::TokenReport) {
+        if let Some(h) = self.observe(stream, t) {
+            tracing::warn!(
+                stream,
+                "the task budget is reached ({}: {} of {}); stopping the session",
+                h.0,
+                h.1,
+                h.2
+            );
+            d.stop_hosts(stream);
+        }
+    }
+}
+
 /// Before an agent session of this step starts: hold the task for the owner when it is at a
 /// limit. `true`: it was held, start nothing.
 pub fn hold_if_over(c: &Ctx) -> bool {
-    // The only categories a question can be asked from.
-    if !matches!(
-        c.state,
-        State::Exploring | State::Developing | State::Testing | State::Landing
-    ) {
+    if !can_ask(c.state) {
         return false;
     }
+    hold(c, None)
+}
+
+/// A session was stopped at `hit`: hold the task on the card when it can ask. `false` for a
+/// review step (it cannot); the caller ends the step.
+pub fn hold_after_stop(c: &Ctx, hit: Hit) -> bool {
+    can_ask(c.state) && hold(c, Some(hit))
+}
+
+fn hold(c: &Ctx, forced: Option<Hit>) -> bool {
     let rows = c.d.store.usage_runs_of_task(c.task.0).unwrap_or_default();
     let mut rec = record(&c.d, c.task);
     let used = Used::of(&rows);
     let lim = limits(&c.d.cfg.task_budget, rec.raises);
-    let Some(hit) = reached(&used, &lim) else {
+    let Some(hit) = reached(&used, &lim).or(forced) else {
         return false;
     };
     let text = card(c.task.0, &rows, &used, hit).to_text();
@@ -341,5 +441,81 @@ mod tests {
             total: 99,
         };
         assert_eq!(reached(&u, &cfg), None);
+    }
+
+    fn tok(i: u64, o: u64, cr: u64) -> mason_adapter_api::TokenReport {
+        mason_adapter_api::TokenReport {
+            input: Some(i),
+            output: Some(o),
+            cache_read: Some(cr),
+            cache_create: None,
+            cost_usd: None,
+        }
+    }
+
+    fn lim(s: u64, f: u64, t: u64) -> TaskBudgetCfg {
+        TaskBudgetCfg {
+            max_sessions: s,
+            max_fresh_tokens: f,
+            max_total_tokens: t,
+        }
+    }
+
+    #[test]
+    fn the_guard_trips_once_when_recorded_plus_live_crosses() {
+        let base = Used {
+            sessions: 1,
+            fresh: 60,
+            total: 60,
+        };
+        let g = Guard::new(base, lim(0, 100, 0));
+        assert_eq!(g.observe("h", &tok(20, 10, 0)), None);
+        assert_eq!(
+            g.observe("h", &tok(30, 10, 0)),
+            Some(("fresh tokens", 100, 100))
+        );
+        assert_eq!(g.observe("h", &tok(50, 10, 0)), None);
+        assert_eq!(g.tripped().map(|h| h.0), Some("fresh tokens"));
+    }
+
+    #[test]
+    fn a_limit_of_zero_never_trips() {
+        let g = Guard::new(Used::default(), lim(0, 0, 0));
+        assert_eq!(g.observe("h", &tok(u64::MAX / 4, 5, 5)), None);
+        assert_eq!(g.tripped(), None);
+    }
+
+    #[test]
+    fn each_limit_trips_on_its_own() {
+        let base = Used {
+            sessions: 3,
+            fresh: 0,
+            total: 0,
+        };
+        let g = Guard::new(base, lim(3, 0, 0));
+        assert_eq!(g.observe("h", &tok(1, 1, 0)).map(|h| h.0), Some("sessions"));
+        let g = Guard::new(Used::default(), lim(0, 50, 0));
+        assert_eq!(
+            g.observe("h", &tok(30, 30, 0)).map(|h| h.0),
+            Some("fresh tokens")
+        );
+        // Cache reads count only toward the total.
+        let g = Guard::new(Used::default(), lim(0, 0, 100));
+        assert_eq!(g.observe("h", &tok(10, 10, 50)), None);
+        assert_eq!(
+            g.observe("h", &tok(10, 10, 90)).map(|h| h.0),
+            Some("total tokens")
+        );
+    }
+
+    #[test]
+    fn live_figures_are_replaced_per_stream_not_added() {
+        let g = Guard::new(Used::default(), lim(0, 100, 0));
+        assert_eq!(g.observe("h", &tok(40, 0, 0)), None);
+        assert_eq!(g.observe("h", &tok(45, 0, 0)), None);
+        assert_eq!(
+            g.observe("h2", &tok(50, 0, 0)).map(|h| h.0),
+            Some("fresh tokens")
+        );
     }
 }

@@ -280,6 +280,13 @@ fn prompt(s: &Session, card: &Card, failure: bool) -> String {
 /// Run the session; its `submit_triage` arguments, or why there are none.
 fn ask_session(d: &Arc<Daemon>, s: &Session, text: &str, n: usize) -> Result<Value, String> {
     let c = &s.c;
+    // The task's budget (task 2416): at a limit no triage session starts; the card is escalated.
+    if let Some(h) = crate::task_budget::over(d, c.task) {
+        return Err(format!(
+            "the task's budget is reached ({}: {} of {}), so no triage session started",
+            h.0, h.1, h.2
+        ));
+    }
     // A task that has not made its worktree yet is read at the base.
     let _ = crate::worktrees::restore(d, c.task);
     let checkout = crate::diagnose::BaseCheckout {
@@ -310,6 +317,11 @@ fn ask_session(d: &Arc<Daemon>, s: &Session, text: &str, n: usize) -> Result<Val
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(900));
     spec.run_key = Some(key);
+    let guard = crate::task_budget::Guard::for_task(d, c.task);
+    {
+        let d2 = d.clone();
+        spec.on_tokens = Some(Arc::new(move |stream, t| guard.watch(&d2, stream, t)));
+    }
     let Ok(slot) = crate::jobs::acquire_llm(c) else {
         contract.shutdown();
         return Err("no session slot was free".into());

@@ -186,6 +186,14 @@ pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
     if idx.is_empty() {
         return Outcome::Stands;
     }
+    // The task's budget (task 2416): at a limit the validation is not run.
+    if crate::task_budget::over(&c.d, c.task).is_some() {
+        tracing::info!(
+            task = c.task.0,
+            "the task budget is reached; the validation did not run"
+        );
+        return Outcome::Stands;
+    }
     let diff = crate::jobs::review_diff_block(&c.wt, &c.project.base_ref());
     let text = prompt(c, plan, submission, &diff);
     let contract = ContractHandle::with_validator(
@@ -210,6 +218,13 @@ pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(600));
     spec.run_key = Some(key);
+    let guard = crate::task_budget::Guard::for_task(&c.d, c.task);
+    {
+        let d = c.d.clone();
+        spec.on_tokens = Some(std::sync::Arc::new(move |stream, t| {
+            guard.watch(&d, stream, t)
+        }));
+    }
     // The review session is over: its slot goes back, and the validation waits for one like any
     // agent session.
     c.release_lease();
