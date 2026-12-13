@@ -71,6 +71,8 @@ fn run(files: &[(&str, &str)]) -> (String, String, String, Vec<(String, u32)>) {
     let mut all: Vec<(&str, &str)> = vec![(".mason/mason.toml", DEF)];
     all.extend_from_slice(files);
     s.push_files(&all, "project setup");
+    // The task edits a `.mason` prompt file; this test is about prompts, not the hold (task 2396).
+    s.write_project("scratch", "false", "protect_minimal = false\n");
     let d = s.start();
     let t = file_task(&d, "Needs a security review");
     wait_state(&d, t, State::Landed, 600);

@@ -487,17 +487,12 @@ fn minimal_cfg() -> SelfCfg {
 /// A hold approved by "review" never lets the branch's own workflows run in its checks
 /// ([`crate::submit::workflows_from_branch`]): that still takes a person's approval (decision 2019).
 pub fn gate_submitted(c: &Ctx, head: &str) -> Gate {
-    if let Some(cfg) = c.project.self_cfg.clone() {
-        return gate_with(c, cfg, head, protect::ProtectSet::Full);
-    }
-    if c.project.protect_minimal {
-        // Another project: the minimal set waits for the owner (task 2396), as ordinary tasks do.
-        return gate_with(c, minimal_cfg(), head, protect::ProtectSet::Minimal);
-    }
-    let cfg = SelfCfg {
+    // Unchanged by task 2396: the owner amended decision 2019 so that a project without `[self]`
+    // judges a submitted branch as `holds = "review"` with the full list.
+    let cfg = c.project.self_cfg.clone().unwrap_or(SelfCfg {
         holds: crate::config::Holds::Review,
         ..minimal_cfg()
-    };
+    });
     gate_with(c, cfg, head, protect::ProtectSet::Full)
 }
 
