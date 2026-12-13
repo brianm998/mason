@@ -87,7 +87,7 @@ fn assert_sealed(prompt: &str, blocks: usize, markers: &[&str]) {
             .position(|l| l.contains(m))
             .unwrap_or_else(|| panic!("no {m}: {prompt}"));
         // Inside some block: the last begin line before it has no close between.
-        let begin = (0..at)
+        let begin = (0..=at)
             .rev()
             .find(|&i| lines[i].starts_with("=== BEGIN "))
             .unwrap_or_else(|| panic!("{m} before any fence: {prompt}"));

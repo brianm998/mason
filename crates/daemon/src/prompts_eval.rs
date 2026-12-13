@@ -1333,7 +1333,7 @@ mod tests {
             seen[0]
         );
         assert!(
-            seen[1].starts_with("CANDIDATE PACK === TASK #7"),
+            seen[1].starts_with("CANDIDATE PACK === BEGIN TASK #7"),
             "{}",
             seen[1]
         );

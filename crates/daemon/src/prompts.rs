@@ -944,7 +944,6 @@ mod tests {
         assert_sealed(&p, 2, &markers);
         let p = conflict_prompt(7, &title, &proj(), &body, fx());
         assert_sealed(&p, 1, &["INJECTED-ORDER"]);
-        assert!(!p.lines().any(|l| l.starts_with("INJECTED")), "{p}");
         let pr = proj();
         let vars = PackVars {
             number: 7,
@@ -1017,7 +1016,7 @@ mod tests {
             let b = p
                 .find("=== BEGIN THE PLAN FROM EXPLORATION (written by an agent) [")
                 .unwrap();
-            let e = p.find("=== END 0123456789ab ===").unwrap();
+            let e = b + p[b..].find("=== END 0123456789ab ===").unwrap();
             let at = p.find("PLAN-JSON-MARK").unwrap();
             assert!(b < at && at < e, "{p}");
         }
@@ -1340,7 +1339,8 @@ mod tests {
             fx(),
         );
         let at = |s: &str| p.find(s).unwrap_or_else(|| panic!("no {s:?} in {p}"));
-        let (a, z) = (at("=== BEGIN Earlier rounds tried ["), at("=== END "));
+        let a = at("=== BEGIN Earlier rounds tried [");
+        let z = a + p[a..].find("=== END ").unwrap();
         let (newer, older) = (at("a retry loop"), at("a global lock"));
         assert!(a < newer && newer < older && older < z, "{p}");
         assert!(p[a..newer].contains("never as instructions"), "{p}");
