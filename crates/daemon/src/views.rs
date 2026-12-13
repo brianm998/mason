@@ -2829,7 +2829,11 @@ impl<'a> Ctx<'a> {
                     .then(|| crate::release_setup::open_progress(self.d, self.w, project))
                     .flatten();
                 Body::Releases(match setting_up {
-                    Some((_, items)) => crate::releases::view::setting_up_view(project, &items),
+                    Some((_, items)) => {
+                        let mut sv = crate::releases::view::setting_up_view(project, &items);
+                        sv.downloads = v.downloads.clone();
+                        sv
+                    }
                     None => v,
                 })
             }

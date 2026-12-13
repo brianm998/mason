@@ -709,7 +709,7 @@ struct DecisionCardView: View {
 }
 
 /// The owner's "approve protected file changes" for one task (#1714): on, a protected-only
-/// change lands without waiting for the owner; a weakening or unreadable one still waits.
+/// change lands without waiting for the owner; a weakening (advisory scan) or unreadable one still waits.
 struct ProtectedApprovalToggle: View {
     @Environment(\.theme) var theme
     let model: MonitorModel

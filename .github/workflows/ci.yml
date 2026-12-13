@@ -81,6 +81,25 @@ jobs:
       - run: cargo build --workspace --all-targets
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test -p mason-platform -p mason-step-host -p mason-adapters
+      # masond --demo must start and answer on Windows (#2552: /dev/urandom failed it).
+      - name: masond --demo smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MASON_DATA_DIR = Join-Path $env:RUNNER_TEMP 'mason-data-smoke'
+          New-Item -ItemType Directory -Force $env:MASON_DATA_DIR | Out-Null
+          $p = Start-Process "target\debug\masond.exe" -ArgumentList '--demo','--data-dir',"`"$env:MASON_DATA_DIR`"" -PassThru `
+            -RedirectStandardOutput "$env:RUNNER_TEMP\masond.log" -RedirectStandardError "$env:RUNNER_TEMP\masond.err"
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              & "target\debug\mason.exe" status *> $null
+              if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+              Start-Sleep -Seconds 1
+            }
+            if (-not $ok) { Get-Content "$env:RUNNER_TEMP\masond.*" -ErrorAction SilentlyContinue; throw 'mason status never succeeded' }
+            & "target\debug\mason.exe" status
+          } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
 
   dco:
     if: github.event_name == 'pull_request'

@@ -89,6 +89,7 @@ pub fn card_of(d: &Daemon, t: &Task) -> Option<(Card, String)> {
 pub fn card_json_for(d: &Daemon, task: TaskId, card: &Card, hash: &str) -> Value {
     let mut v = card_json(card, hash);
     crate::ownersteps::overlay(d, task, hash, &mut v);
+    crate::deferred::overlay(d, task, hash, &mut v);
     v
 }
 
@@ -292,6 +293,10 @@ fn answer_by(
             waiver_failed(d, task, code, &why);
         }
     }
+    if r.is_ok() && actor == Actor::Owner {
+        // A new owner answer replaces a deferred one (#2518).
+        crate::deferred::clear(d, task.0);
+    }
     if r.is_ok() {
         // The question is settled: a chat about its steps has nothing left to advise on.
         crate::ownersteps::end_for_task(d, task);
@@ -341,6 +346,12 @@ fn answer_inner(
         return Err((
             403,
             format!("{who:?} is not the owner's identity; only the owner's answer counts"),
+        ));
+    }
+    if actor != Actor::Owner && crate::deferred::waiting(d, task.0) {
+        return Err((
+            403,
+            "the owner's deferred answer waits for another task; neither triage nor the clock answers this card".into(),
         ));
     }
     if hash != current {

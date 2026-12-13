@@ -1183,6 +1183,14 @@ ios = "done"
 android = "todo"
 android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
 
+[feature.release-downloads-unconfigured]
+description = "The downloads line on the Releases page of a project with a GitHub repo and no release setup (ReleasesView.downloads); its click opens the Downloads page"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
+
 [feature.task-graph-page]
 description = "The task dependency graph page: cards laid out left to right by pipeline place, blocker arrows, green/yellow/red by status (ViewKind TASK_GRAPH)"
 swift = "done"
@@ -1207,12 +1215,11 @@ android = "todo"
 android_reason = "The phone graph still draws its own card and scale; it moves to the shared card in a later task"
 
 [feature.task-graph-home-strip]
-description = "A scrollable miniature of the task graph on Home (same zones, headings, cards, edges, hold dashes and badges as the full page, at the smallest card size, in a fixed-height two-way scroll view that opens on the first running card); its '>' opens the full graph page. Android still draws the old condensed strip"
+description = "A scrollable miniature of the task graph on Home (same zones, headings, cards, edges, hold dashes and badges as the full page, at the smallest card size, in a fixed-height two-way scroll view that opens on the first running card); its '>' opens the full graph page"
 swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
-platform_reason = "Swift, iOS and Compose desktop first; Android follows in its own task"
 
 [feature.task-health-badge]
 description = "A badge on a task card's top-right corner (graph card, sidebar row) when the daemon finds the task is not right: needs you, circling, quiet, waiting too long, slow, or held (TaskRow.badge and GraphNode.badge)"
