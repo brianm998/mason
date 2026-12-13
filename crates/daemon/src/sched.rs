@@ -6937,13 +6937,15 @@ pub(crate) mod tests {
         let landing = queue_ranked(&b, 9, true, &gha(1));
         assert!(!held(&b, landing), "the cap is full of the queued run");
         // The waiting one is not promoted while a landing waits for the pool.
-        lock(&b.st).ledger.release(
-            lock(&b.st)
+        {
+            let mut st = lock(&b.st);
+            let id = st
                 .meta
                 .iter()
                 .find_map(|(id, m)| matches!(m, Meta::Remote { .. }).then_some(*id))
-                .unwrap(),
-        );
+                .unwrap();
+            st.ledger.release(id);
+        }
         lock(&b.st).meta.clear();
         b.probe_remote_for_test();
         drop(b.pass(lock(&b.st)));
