@@ -1287,6 +1287,7 @@ fn run_slowdown(
         });
     let contract =
         ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+    contract.set_task_less();
     crate::statetools::attach(&contract, d);
     let sock = format!("slow{}-{now}", f.id);
     if contract

@@ -416,19 +416,30 @@ pub fn build_card_with(
         why: truncate(a["summary"].as_str().unwrap_or("").trim(), WHY_MAX),
         options: opts
             .iter()
-            .map(|o| CardOption {
-                label: format!(
-                    "{}{}",
-                    truncate(o["label"].as_str().unwrap_or("").trim(), OPTION_MAX),
-                    dup_mark(o, open)
-                ),
-                recommended: o["recommended"].as_bool() == Some(true),
-                owner_steps: o["owner_steps"]
+            .map(|o| {
+                let owner_steps: Vec<mason_adapter_api::card::OwnerStep> = o["owner_steps"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(mason_adapter_api::card::OwnerStep::from_json)
-                    .collect(),
+                    .collect();
+                let names: Vec<String> = match o["actions"].as_array() {
+                    Some(l) => l
+                        .iter()
+                        .filter_map(|a| a["action"].as_str().map(String::from))
+                        .collect(),
+                    None => o["action"].as_str().map(String::from).into_iter().collect(),
+                };
+                CardOption {
+                    label: format!(
+                        "{}{}",
+                        truncate(o["label"].as_str().unwrap_or("").trim(), OPTION_MAX),
+                        dup_mark(o, open)
+                    ),
+                    recommended: o["recommended"].as_bool() == Some(true),
+                    who: mason_adapter_api::card::option_who(!owner_steps.is_empty(), &names),
+                    owner_steps,
+                }
             })
             .collect(),
         evidence: a["evidence_lines"]
@@ -633,7 +644,12 @@ plan missed or got something wrong), `misread_task` (the task was misunderstood)
 outside service), `pipeline_defect` (MASON itself) or `other` (say what in `cause_note`). The \
 first four are the task's own work; for any other the recommended option must hold a fix-later \
 action (`file_task`, or `wait_for` on an open task) and a fix-now action (`land_now`, `retry`, \
-`wait_for` or `open_session`).";
+`wait_for` or `open_session`). Say who acts: an option the owner acts on (it has \
+`owner_steps` or an `open_session` action) starts its label with \"You \", lists in \
+`owner_steps` what the owner does (work by hand counts as owner work, not only commands: leave \
+`run` empty and say in `why` and `expect` what to do and how to tell it is done) and also holds a \
+`retry`, `explore`, `close`, `cancel` or `wait_for` that MASON applies when the owner presses \
+Done; a label MASON carries out alone never starts with \"You\".";
 
 /// The prompt: what the agent is shown. Pure over its inputs.
 #[allow(clippy::too_many_arguments)]
@@ -2181,6 +2197,39 @@ mod tests {
                    opt("Retry with the fixture", "retry", json!({"note": "restore it", "step": "develop"})),
                    opt("Re-scope", "explore", json!({"reason": "drop the fixture"})),
                    opt("Cancel", "cancel", json!({}))]})
+    }
+
+    #[test]
+    fn the_card_says_who_acts_on_each_option() {
+        let step =
+            json!([{"host": "any", "run": "", "why": "label by hand", "expect": "labelled"}]);
+        let retry = json!({"action": "retry", "note": "again"});
+        let ticket = json!({"action": "file_task", "project": "mason", "title": "t", "body": "b"});
+        let open = json!({"action": "open_session", "where": "task", "brief": "b"});
+        let a = json!({"summary": "s", "options": [
+            {"label": "You label the trails; then MASON retries", "recommended": true,
+             "owner_steps": step, "actions": [retry.clone()]},
+            {"label": "You look while MASON files the ticket", "recommended": false,
+             "owner_steps": step, "actions": [ticket, open, retry.clone()]},
+            {"label": "Run it again", "recommended": false, "action": "retry", "note": "n"}]});
+        let c = build_card(1, 2, &a).unwrap();
+        let who: Vec<&str> = (0..3)
+            .map(|i| c["options"][i]["who"].as_str().unwrap())
+            .collect();
+        assert_eq!(who, ["owner", "both", "mason"]);
+        let parsed = mason_adapter_api::card::Card::from_json(&c).unwrap();
+        assert_eq!(parsed.options[1].who, mason_adapter_api::card::Who::Both);
+    }
+
+    #[test]
+    fn every_prompt_says_hand_work_is_owner_work() {
+        for text in [
+            CAUSE_ASK.to_string(),
+            crate::diagslow::prompt("k", "why", "facts"),
+        ] {
+            assert!(text.contains("work by hand counts as owner work"), "{text}");
+            assert!(text.contains("starts its label with"), "{text}");
+        }
     }
 
     #[test]
