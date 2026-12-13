@@ -10031,7 +10031,7 @@ fn owe_scopes(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String], reaso
 
 /// The `~ledger` re-runs this process started: the fix task and when (ms). A re-run that is
 /// still running is not started twice, and one that settled nothing waits an hour.
-static LEDGER_RERUNS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+static LEDGER_RERUNS: Mutex<Vec<(usize, u64, u64, bool)>> = Mutex::new(Vec::new());
 
 const LEDGER_RETRY_MS: u64 = 3_600_000;
 
@@ -10068,16 +10068,18 @@ pub fn owed_reruns(d: &Daemon) -> Vec<(u64, String, String)> {
 /// Start the re-run of `task`'s ledger entries on its own thread, unless one is running or (when
 /// not `fresh`) one was tried within the last hour. Whether a thread was started.
 fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> bool {
+    // One daemon's record: several run in one process in tests.
+    let me = Arc::as_ptr(d) as usize;
     {
         let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
-        if let Some(r) = l.iter().find(|r| r.0 == task.0) {
-            if r.2 || (!fresh && now.saturating_sub(r.1) < LEDGER_RETRY_MS) {
+        if let Some(r) = l.iter().find(|r| r.0 == me && r.1 == task.0) {
+            if r.3 || (!fresh && now.saturating_sub(r.2) < LEDGER_RETRY_MS) {
                 return false;
             }
         }
-        l.retain(|r| r.0 != task.0);
-        l.push((task.0, now, true));
+        l.retain(|r| !(r.0 == me && r.1 == task.0));
+        l.push((me, task.0, now, true));
     }
     let d2 = d.clone();
     let started = std::thread::Builder::new()
@@ -10088,9 +10090,9 @@ fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> bool {
                 Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
             }
             let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(r) = l.iter_mut().find(|r| r.0 == task.0) {
-                r.1 = now_ms();
-                r.2 = false;
+            if let Some(r) = l.iter_mut().find(|r| r.0 == me && r.1 == task.0) {
+                r.2 = now_ms();
+                r.3 = false;
             }
         })
         .is_ok();
@@ -10098,7 +10100,7 @@ fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> bool {
         LEDGER_RERUNS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|r| r.0 != task.0);
+            .retain(|r| !(r.0 == me && r.1 == task.0));
     }
     started
 }

@@ -62,8 +62,9 @@ fn entries(w: &W) -> usize {
 fn a_rerun_lost_before_it_ran_is_started_again_once_and_lifts_the_entry() {
     let (w, fix) = owed_world(TOML, &["t_one"]);
     assert_eq!(mason_daemon::suites::owed_reruns(&w.d).len(), 1);
+    // The live sweep may have started it already: either way it runs once.
     let started = mason_daemon::suites::resume_owed_reruns(&w.d);
-    assert_eq!(started, vec![fix.0]);
+    assert!(started.is_empty() || started == vec![fix.0], "{started:?}");
     // One re-run at a time: a second sweep while it runs, or right after, starts nothing.
     assert!(mason_daemon::suites::resume_owed_reruns(&w.d).is_empty());
     wait_for("the entry to be lifted", 240, || entries(&w) == 0);
