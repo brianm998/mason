@@ -622,8 +622,7 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.needs-you-question-list]
 description = "The Needs you page lists the questions inline, each with its options, instead of a tile grid"
 swift = "done"
-compose = "todo"
-platform_reason = "Staged: the Swift monitor lands the list first and the Compose task lands it next"
+compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
