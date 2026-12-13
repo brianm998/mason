@@ -108,6 +108,7 @@ pub fn executor_for(
         Kind::Suite => "suite",
         Kind::Check => "check",
     };
+    crate::nodes::await_first_poll(d);
     Executor::of_place(crate::place::place_of(
         d,
         project,
@@ -4075,6 +4076,9 @@ pub struct RemoteHold {
     /// The suite it runs, and its project (#1155); empty in a hold written before they were kept.
     pub suite: String,
     pub project: String,
+    /// GitHub has not started the run: no runner has picked it up (#2520). Read from the record
+    /// when the hold is listed; not kept in the hold file.
+    pub queued: bool,
 }
 
 /// The URL of the run behind `record` (empty until GitHub has made it) and its runner label.
@@ -4158,6 +4162,11 @@ pub fn record_ended(record: &Path) -> bool {
     State::load(record).is_none_or(|s| s.collected || s.released)
 }
 
+/// Whether the run behind `record` is out but no runner has picked it up (#2520).
+pub fn record_queued(record: &Path) -> bool {
+    State::load(record).is_some_and(|s| s.picked_ms.is_none() && !s.completed)
+}
+
 /// The holds of runs whose record says they are still out. A hold whose record does not exist
 /// yet is a run still being pushed (the hold is written first): it is listed while it is younger
 /// than the orphan window, and never deleted here; [`reap_hold_etag`] removes it once it is older.
@@ -4200,7 +4209,10 @@ pub fn running_holds_at(dir: &Path, now_ms: u64) -> Vec<RemoteHold> {
                     Some((k.to_string(), v.parse().ok()?))
                 })
                 .collect();
+            let queued =
+                State::load(&record).is_some_and(|s| s.picked_ms.is_none() && !s.completed);
             Some(RemoteHold {
+                queued,
                 key: kv.get("key")?.clone(),
                 label: kv.get("label").cloned().unwrap_or_default(),
                 units,
@@ -4803,10 +4815,24 @@ pub fn holder_views(d: &Daemon) -> Vec<serde_json::Value> {
         .map(|h| (h.key.clone(), h.record.clone()))
         .collect();
     let gone = unwanted(&pairs, &|t| open.get(&t).copied());
+    let waiting: Vec<PathBuf> = d
+        .broker
+        .adopt_waiting()
+        .into_iter()
+        .map(|h| h.record)
+        .collect();
     holds
         .iter()
         .map(|h| {
+            let state = if waiting.contains(&h.record) {
+                "waiting"
+            } else if h.queued {
+                "queued"
+            } else {
+                "running"
+            };
             serde_json::json!({
+                "state": state,
                 "label": h.label,
                 "kind": h.kind,
                 "task": (h.task != 0).then_some(h.task),
@@ -5287,6 +5313,7 @@ impl HoldGuard {
                 task,
                 suite: spec.suite.clone(),
                 project: spec.project.clone(),
+                ..Default::default()
             },
         );
         HoldGuard {
@@ -9347,6 +9374,8 @@ mod tests {
             task: 4,
             suite: "unit".into(),
             project: "p".into(),
+            // The record has no runner yet.
+            queued: true,
         };
         write_hold(&holds, "a", &h);
         assert_eq!(running_holds(&holds), vec![h]);

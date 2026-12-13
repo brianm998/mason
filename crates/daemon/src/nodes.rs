@@ -292,6 +292,33 @@ pub struct Nodes {
     inner: Mutex<Inner>,
     /// What building and sending a runtime to a node go through; tests stand in for it.
     io: Mutex<Option<Arc<dyn crate::node_fleet::FleetIo>>>,
+    /// The first poll of the paired nodes since the start has finished (#2520).
+    polled: std::sync::atomic::AtomicBool,
+}
+
+/// How long after a start a suite waits for the first node poll before it is placed without
+/// one.
+const FIRST_POLL_BOUND_MS: u64 = 30_000;
+
+/// Whether a suite placed now should wait for the first node poll: nodes are paired, none has
+/// been polled since the start, and `since_start_ms` is under the bound. Pure.
+pub fn must_wait_for_first_poll(paired: usize, polled: bool, since_start_ms: u64) -> bool {
+    paired > 0 && !polled && since_start_ms < FIRST_POLL_BOUND_MS
+}
+
+/// Hold a suite about to be placed until the first poll of the nodes after a start has answered
+/// (or the bound passed), so it is offered to a node that is merely not polled yet instead of
+/// going to GitHub (#2520).
+pub fn await_first_poll(d: &Daemon) {
+    loop {
+        let polled = d.nodes.polled.load(std::sync::atomic::Ordering::SeqCst);
+        // Before the first poll the cached list is empty: ask the store.
+        let paired = if polled { 0 } else { self::paired(d).len() };
+        if !must_wait_for_first_poll(paired, polled, now_ms().saturating_sub(d.started_ms)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// How long a node is not sent a suite after a run of it found a tool missing there.
@@ -349,6 +376,7 @@ impl Nodes {
         Nodes {
             inner: Mutex::new(Inner::default()),
             io: Mutex::new(None),
+            polled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -769,6 +797,9 @@ pub async fn poll_once(d: &Arc<Daemon>) {
             maybe_reconnect(d, &cfg, r, now_ms());
         }
     }
+    d.nodes
+        .polled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     // A unit a node freed may take a step that waits for a GitHub runner (#1956).
     crate::gha_hop::sweep(d);
     push_runtimes(d, &cfg);
@@ -2077,6 +2108,14 @@ pub async fn settings(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_suite_waits_for_the_first_poll_only_with_nodes_paired_and_inside_the_bound() {
+        assert!(must_wait_for_first_poll(1, false, 0));
+        assert!(!must_wait_for_first_poll(0, false, 0), "no nodes");
+        assert!(!must_wait_for_first_poll(1, true, 0), "polled");
+        assert!(!must_wait_for_first_poll(1, false, FIRST_POLL_BOUND_MS));
+    }
+
     use super::*;
 
     fn rec(nid: &str, name: &str, fp: &str) -> Discovered {

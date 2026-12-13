@@ -648,6 +648,9 @@ struct State {
     /// Adopted remote runs a newer check took over (#1253): no longer counted, but their hold,
     /// record and ref remain until the reaper has judged them.
     taken_over: Vec<(String, std::path::PathBuf)>,
+    /// Holds of a start whose run GitHub still has queued and whose units would put a pool over
+    /// its cap: shown as waiting, not counted, until they fit or start (#2520).
+    adopt_waiting: Vec<crate::remote::RemoteHold>,
     by_task: HashMap<TaskId, u64>,
     /// The task a `mason run` lease was opened for, when it names one.
     lease_tasks: HashMap<u64, TaskId>,
@@ -1302,6 +1305,7 @@ impl Broker {
                 ledger,
                 meta: HashMap::new(),
                 taken_over: Vec::new(),
+                adopt_waiting: Vec::new(),
                 by_task: HashMap::new(),
                 fixed,
                 pools,
@@ -1626,6 +1630,9 @@ impl Broker {
             crate::ci_schedule::full_start_deferred(total, limit, st.gha_full_share, task_waiting);
         serde_json::json!({
             "mason": used,
+            "mason_queued": st.meta.values().filter(|m| matches!(m,
+                Meta::Remote { record, .. } if crate::remote::record_queued(record))).count(),
+            "adopt_waiting": st.adopt_waiting.len(),
             "full_deferred": deferred,
             "other": st.other.gha_running,
             "other_queued": st.other.gha_queued,
@@ -2680,33 +2687,95 @@ impl Broker {
     pub fn adopt_remote(&self, holds: &[crate::remote::RemoteHold]) {
         let mut st = lock(&self.st);
         let now = crate::daemon::now_ms();
-        for h in holds {
-            let mut amounts: BTreeMap<String, u32> = h
-                .units
-                .iter()
-                .filter(|(k, n)| **n > 0 && st.pools.contains(*k))
-                .map(|(k, n)| (k.clone(), *n))
-                .collect();
-            if amounts.is_empty() {
+        // Runs GitHub is running are out whatever the cap says: counted first. A run still
+        // queued there is counted only while its units fit the pool; the rest wait (#2520).
+        let mut order: Vec<&crate::remote::RemoteHold> = holds.iter().collect();
+        order.sort_by_key(|h| h.queued);
+        for h in order {
+            if h.queued && Self::over_cap(&st, h) {
+                st.adopt_waiting.push(h.clone());
                 continue;
             }
-            Self::count_against_debt_cap(&mut st, &h.kind, &mut amounts);
-            let id = st.ledger.adopt(
-                Needs {
-                    exclusive: false,
-                    amounts,
-                    flex: false,
-                },
-                &format!("{} (from before the restart)", h.label),
-                now,
-            );
-            st.meta.insert(
-                id,
-                Meta::Remote {
-                    key: h.key.clone(),
-                    record: h.record.clone(),
-                },
-            );
+            Self::adopt_hold(&mut st, h, now, "from before the restart");
+        }
+    }
+
+    /// Whether counting `h`'s units would put a pool over its limit.
+    fn over_cap(st: &State, h: &crate::remote::RemoteHold) -> bool {
+        let used = st.ledger.snapshot().used;
+        h.units.iter().any(|(k, n)| {
+            *n > 0
+                && st.pools.contains(k)
+                && st
+                    .ledger
+                    .capacity(k)
+                    .is_some_and(|c| used.get(k).copied().unwrap_or(0).saturating_add(*n) > c.units)
+        })
+    }
+
+    fn adopt_hold(st: &mut State, h: &crate::remote::RemoteHold, now: u64, why: &str) {
+        let mut amounts: BTreeMap<String, u32> = h
+            .units
+            .iter()
+            .filter(|(k, n)| **n > 0 && st.pools.contains(*k))
+            .map(|(k, n)| (k.clone(), *n))
+            .collect();
+        if amounts.is_empty() {
+            return;
+        }
+        Self::count_against_debt_cap(st, &h.kind, &mut amounts);
+        let id = st.ledger.adopt(
+            Needs {
+                exclusive: false,
+                amounts,
+                flex: false,
+            },
+            &format!("{} ({why})", h.label),
+            now,
+        );
+        st.meta.insert(
+            id,
+            Meta::Remote {
+                key: h.key.clone(),
+                record: h.record.clone(),
+            },
+        );
+    }
+
+    /// The adopted runs still queued at GitHub and not counted, for `mason resources`.
+    pub fn adopt_waiting(&self) -> Vec<crate::remote::RemoteHold> {
+        lock(&self.st).adopt_waiting.clone()
+    }
+
+    /// Count the waiting adopted runs that have started at GitHub, or that now fit the pool;
+    /// forget those whose run ended. A queued run is not counted while a landing request waits
+    /// for the same pool, so the landing is not held behind runs that have not started.
+    fn promote_adopt_waiting(st: &mut State) {
+        if st.adopt_waiting.is_empty() {
+            return;
+        }
+        let now = crate::daemon::now_ms();
+        let landing_pools: BTreeSet<String> = st
+            .ledger
+            .snapshot()
+            .waiting
+            .iter()
+            .filter(|r| r.rank.is_landing())
+            .flat_map(|r| r.needs.amounts.keys().cloned())
+            .collect();
+        let waiting = std::mem::take(&mut st.adopt_waiting);
+        for h in waiting {
+            if crate::remote::record_ended(&h.record) {
+                continue;
+            }
+            let queued = crate::remote::record_queued(&h.record);
+            let blocked = queued
+                && (Self::over_cap(st, &h) || h.units.keys().any(|k| landing_pools.contains(k)));
+            if blocked {
+                st.adopt_waiting.push(h);
+            } else {
+                Self::adopt_hold(st, &h, now, "from before the restart");
+            }
         }
     }
 
@@ -2720,7 +2789,7 @@ impl Broker {
             .meta
             .values()
             .any(|m| matches!(m, Meta::Remote { record, .. } if *record == h.record));
-        if counted {
+        if counted || st.adopt_waiting.iter().any(|w| w.record == h.record) {
             return false;
         }
         let mut amounts: BTreeMap<String, u32> = h
@@ -2793,13 +2862,19 @@ impl Broker {
 
     /// The (key, record) of each adopted remote run still counted as held.
     pub fn adopted_remote(&self) -> Vec<(String, std::path::PathBuf)> {
-        lock(&self.st)
-            .meta
+        let st = lock(&self.st);
+        // The waiting ones too: the reaper judges them like the counted ones (#2520).
+        st.meta
             .values()
             .filter_map(|m| match m {
                 Meta::Remote { key, record } => Some((key.clone(), record.clone())),
                 _ => None,
             })
+            .chain(
+                st.adopt_waiting
+                    .iter()
+                    .map(|h| (h.key.clone(), h.record.clone())),
+            )
             .collect()
     }
 
@@ -2870,7 +2945,9 @@ impl Broker {
             st.ledger.release(*id);
             st.meta.remove(id);
         }
-        !ended.is_empty()
+        let before = st.adopt_waiting.len();
+        Self::promote_adopt_waiting(st);
+        !ended.is_empty() || st.adopt_waiting.len() != before
     }
 
     /// Give back the slots of a host whose command ended (or whose host is gone).
@@ -6780,6 +6857,104 @@ pub(crate) mod tests {
         drop(b.pass(lock(&b.st)));
         assert!(held(&b, lint), "the landing lint takes the unit that freed");
         assert!(!held(&b, debt), "the debt payment waits");
+    }
+
+    /// A hold of `n` gha units whose record says GitHub has (or has not) picked the run up.
+    fn restart_hold(
+        dir: &std::path::Path,
+        name: &str,
+        n: u32,
+        queued: bool,
+    ) -> crate::remote::RemoteHold {
+        let record = dir.join(format!("{name}.remote"));
+        let mut kv = vec![("sha", "abc".to_string()), ("collected", "0".to_string())];
+        if !queued {
+            kv.push(("picked_ms", "5".to_string()));
+        }
+        mason_step_host::registry::write_kv(&record, &kv).unwrap();
+        crate::remote::RemoteHold {
+            key: name.into(),
+            label: name.into(),
+            units: gha(n),
+            record,
+            queued,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn adopted_queued_runs_beyond_the_cap_wait_and_running_ones_are_counted_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 4, 1, 0);
+        let holds = [
+            restart_hold(dir.path(), "q1", 3, true),
+            restart_hold(dir.path(), "r1", 3, false),
+            restart_hold(dir.path(), "q2", 2, true),
+        ];
+        assert!(crate::remote::record_queued(&holds[0].record));
+        assert!(!crate::remote::record_queued(&holds[1].record));
+        b.adopt_remote(&holds);
+        // The running run is counted; q1 (3) does not fit with it; q2 (2) does not either.
+        assert_eq!(b.used(GHA), 3);
+        let waiting: Vec<String> = b.adopt_waiting().into_iter().map(|h| h.key).collect();
+        assert_eq!(waiting, vec!["q1", "q2"]);
+        // The reaper still sees the waiting ones.
+        assert_eq!(b.adopted_remote().len(), 3);
+        // The reconcile does not count them behind the cap's back.
+        assert!(!b.adopt_out_remote(&holds[0]));
+        // The running one ends: the first waiting run now fits, the second still does not.
+        mason_step_host::registry::write_kv(
+            &holds[1].record,
+            &[("sha", "abc".to_string()), ("collected", "1".to_string())],
+        )
+        .unwrap();
+        b.probe_remote_for_test();
+        assert_eq!(b.used(GHA), 3);
+        assert_eq!(b.adopt_waiting().len(), 1);
+    }
+
+    #[test]
+    fn running_adopted_runs_over_the_cap_are_all_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 4, 1, 0);
+        b.adopt_remote(&[
+            restart_hold(dir.path(), "a", 3, false),
+            restart_hold(dir.path(), "b", 3, false),
+        ]);
+        assert_eq!(b.used(GHA), 6);
+        assert!(b.adopt_waiting().is_empty());
+    }
+
+    #[test]
+    fn a_landing_request_is_not_held_behind_adopted_queued_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 4, 1, 0);
+        let big = restart_hold(dir.path(), "q1", 4, true);
+        let small = restart_hold(dir.path(), "q2", 1, true);
+        b.adopt_remote(std::slice::from_ref(&big));
+        assert_eq!(b.used(GHA), 4, "fits the cap, so counted");
+        lock(&b.st).adopt_waiting.push(small);
+        let landing = queue_ranked(&b, 9, true, &gha(1));
+        assert!(!held(&b, landing), "the cap is full of the queued run");
+        // The waiting one is not promoted while a landing waits for the pool.
+        {
+            let mut st = lock(&b.st);
+            let id = st
+                .meta
+                .iter()
+                .find_map(|(id, m)| matches!(m, Meta::Remote { .. }).then_some(*id))
+                .unwrap();
+            st.ledger.release(id);
+        }
+        lock(&b.st).meta.clear();
+        b.probe_remote_for_test();
+        drop(b.pass(lock(&b.st)));
+        assert!(held(&b, landing));
+        assert_eq!(
+            b.adopt_waiting().len(),
+            1,
+            "still waiting behind the landing"
+        );
     }
 
     #[test]
