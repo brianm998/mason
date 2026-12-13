@@ -76,6 +76,7 @@ pub mod exitcov_job;
 pub mod fdlimit;
 pub mod file_hold;
 pub mod filtercheck;
+mod fixagent;
 pub mod fixsync;
 pub mod gates;
 pub mod gha_hop;

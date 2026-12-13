@@ -3505,6 +3505,7 @@ fn member_standing(phase: &str, task: u64, landed: &[u64], parked: &[u64]) -> St
             "merged" => "integrating",
             "verifying" => "verifying",
             "red" => "verifying, red batch",
+            "fixing" => "fixing forward",
             "promoting" => "pushing",
             "landed" => "landed",
             _ => "forming",
@@ -3655,6 +3656,7 @@ fn batch_phase(phase: &str) -> (u32, &'static str) {
     match phase {
         "merged" => (1, "integrating"),
         "verifying" | "red" => (2, "running suites"),
+        "fixing" => (3, "fixing forward"),
         "promoting" => (3, "pushing"),
         "landed" => (LANDING_PHASES, "landed"),
         _ => (0, "forming"),

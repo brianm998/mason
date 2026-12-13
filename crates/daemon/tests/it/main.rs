@@ -142,6 +142,7 @@ mod landing_drain_line;
 mod landing_exit_own;
 mod landing_exit_tier;
 mod landing_fast_sendback;
+mod landing_fix_rung;
 mod landing_floor;
 mod landing_forget_red;
 mod landing_freeze_card;

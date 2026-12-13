@@ -9804,9 +9804,17 @@ fn land_job(c: &Ctx) {
         break v;
     };
     match verdict {
-        crate::landing::Verdict::Landed => {
+        crate::landing::Verdict::Landed | crate::landing::Verdict::FixedForward(_) => {
             c.d.crash.point("land_before_event");
-            c.green();
+            if let crate::landing::Verdict::FixedForward(head) = verdict {
+                c.conclude(
+                    Outcome::Green,
+                    format!("batch was fixed forward by commit {head}"),
+                    None,
+                );
+            } else {
+                c.green();
+            }
             c.d.crash.point("land_after_event");
             cleanup(&c.d, c.task, true);
             // The base branch just moved, perhaps including this project's own definition.
