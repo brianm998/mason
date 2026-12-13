@@ -677,7 +677,8 @@ impl Batch<'_> {
                 self.push_backoff,
             ) {
                 Ok(()) => {
-                    crate::promote::sync_after_promote(self.repo, self.remote, self.base);
+                    // DIAG
+                    let _ = (self.repo, self.remote, self.base);
                     point("batch_after_promote");
                     return Ok(Ok(Finish::Promoted { commit, folds }));
                 }
