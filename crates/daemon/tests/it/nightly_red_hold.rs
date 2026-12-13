@@ -9,7 +9,6 @@ use crate::support;
 use mason_core::*;
 use mason_daemon::selfguard;
 use support::lw::*;
-use support::*;
 
 fn pid(w: &W) -> ProjectId {
     w.d.project_id_by_name("scratch").unwrap()
