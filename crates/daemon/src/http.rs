@@ -6328,6 +6328,7 @@ async fn resources(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 g.insert("runs".into(), crate::remote::holder_views(&d2).into());
             }
             if let Some(o) = v.as_object_mut() {
+                o.insert("nodes".into(), crate::nodes::count_views(&d2).into());
                 o.insert(
                     "github_api".into(),
                     mason_adapter_api::github_budget::snapshot(),

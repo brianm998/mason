@@ -59,7 +59,7 @@ pub(crate) fn suite(runs_on: Option<&str>) -> Arc<Suite> {
 }
 
 /// The step's request for a runner unit, on a thread; the lease comes back when granted.
-fn ask(
+pub(crate) fn ask(
     d: &Arc<Daemon>,
     task: u64,
     suite: Arc<Suite>,
