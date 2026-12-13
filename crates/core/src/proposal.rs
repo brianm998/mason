@@ -383,7 +383,8 @@ pub fn route(
 /// project, and anything that looks like a secret. Whole lines carrying a client's
 /// code (fenced blocks) are dropped. Returns the text and how many things went.
 pub fn redact(text: &str, client_names: &[String], client_roots: &[String]) -> (String, usize) {
-    let mut n = 0;
+    // Secrets first, with the shared redactor: a key block spans lines.
+    let (text, mut n) = crate::redact::secrets(text);
     let mut out = String::new();
     let mut fenced = false;
     for line in text.lines() {
@@ -614,5 +615,20 @@ mod tests {
         );
         assert!(!r.contains("Pay.swift") && !r.contains("chargeCard"), "{r}");
         assert!(r.contains("[client-path]") && r.contains("[code]"), "{r}");
+    }
+
+    #[test]
+    fn redaction_takes_url_credentials_and_key_blocks() {
+        let cred = ["fake-tok", "en-123"].concat();
+        let head = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+        let foot = ["-----END ", "PRIVATE KEY-----"].concat();
+        let text =
+            format!("clone https://u:{cred}@example.invalid/r.git\n{head}\nabcd\n{foot}\nok");
+        let (r, n) = redact(&text, &[], &[]);
+        assert!(
+            !r.contains(&cred) && !r.contains("abcd") && r.ends_with("ok"),
+            "{r}"
+        );
+        assert!(n >= 2);
     }
 }

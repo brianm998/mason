@@ -49,11 +49,22 @@ impl SpawnOptions {
     }
 }
 
-/// Whether a variable's value must stay off the host's command line.
-fn is_secret(name: &str) -> bool {
-    ["_TOKEN", "_API_KEY", "_SECRET"]
-        .iter()
-        .any(|end| name.ends_with(end))
+/// The arguments that hand `env` to the host. `ps` shows every user a process's arguments but not
+/// its environment, so every value travels in the host's environment and only names are
+/// arguments. A name that cannot be an environment variable's is refused.
+fn env_args(env: &[(String, String)]) -> io::Result<Vec<std::ffi::OsString>> {
+    let mut out = vec![];
+    for (k, _) in env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{k:?} cannot be the name of an environment variable"),
+            ));
+        }
+        out.push("--env-pass".into());
+        out.push(k.into());
+    }
+    Ok(out)
 }
 
 type Seen = Mutex<HashMap<PathBuf, (Option<i32>, u64)>>;
@@ -261,14 +272,9 @@ pub fn spawn_host_within(o: &SpawnOptions, limit: Duration) -> io::Result<HostIn
     if let Some(p) = &o.stdin {
         cmd.arg("--stdin").arg(p);
     }
+    cmd.args(env_args(&o.env)?);
     for (k, v) in &o.env {
-        // `ps` shows every user a process's arguments but not its environment, so a
-        // secret travels in the host's environment and only its name is an argument.
-        if is_secret(k) {
-            cmd.env(k, v).arg("--env-pass").arg(k);
-        } else {
-            cmd.arg("--env").arg(format!("{k}={v}"));
-        }
+        cmd.env(k, v);
     }
     cmd.arg("--").args(&o.cmd);
     let made = !dir.exists();
@@ -359,4 +365,34 @@ pub fn spawn_host_within(o: &SpawnOptions, limit: Duration) -> io::Result<HostIn
         }
     });
     result
+}
+
+#[cfg(test)]
+mod env_arg_tests {
+    use super::env_args;
+
+    #[test]
+    fn no_value_reaches_the_command_line() {
+        let env = vec![
+            ("AWS_SECRET_ACCESS_KEY".to_string(), "v1".to_string()),
+            ("PLAIN".to_string(), "v2".to_string()),
+        ];
+        let args: Vec<String> = env_args(&env)
+            .unwrap()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            ["--env-pass", "AWS_SECRET_ACCESS_KEY", "--env-pass", "PLAIN"]
+        );
+        assert!(!args.iter().any(|a| a.contains("v1") || a.contains("v2")));
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_an_env_name_is_refused() {
+        for bad in ["A=B", "", "A\0B"] {
+            assert!(env_args(&[(bad.to_string(), "x".into())]).is_err());
+        }
+    }
 }
