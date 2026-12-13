@@ -280,6 +280,7 @@ mod script_release;
 mod second_stage;
 mod selected_means_executed;
 mod selfguard;
+mod selfguard_sha;
 mod serving;
 mod settings;
 mod single;
