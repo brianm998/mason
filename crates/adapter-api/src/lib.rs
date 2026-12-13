@@ -501,6 +501,12 @@ impl From<netguard::NetError> for AdapterError {
 pub trait AgentAdapter: Send + Sync {
     fn name(&self) -> &'static str;
     fn capabilities(&self) -> AgentCaps;
+    /// The instruction files the CLI reads itself in a session of `step`. Default: all of
+    /// `capabilities().reads_instructions`. An adapter that keeps a step from reading the
+    /// worktree's files returns fewer, so the daemon puts the base commit's copy in the prompt.
+    fn reads_instructions_for(&self, _step: StepKind) -> Vec<String> {
+        self.capabilities().reads_instructions
+    }
     /// The measures this adapter can report for `billing`. Default: none.
     fn usage_model(&self, _billing: BillingKind) -> UsageModel {
         UsageModel::default()

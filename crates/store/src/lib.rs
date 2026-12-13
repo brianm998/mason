@@ -522,6 +522,8 @@ fn standing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingApproval> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldRow {
     pub task: u64,
+    /// The commit the hold was judged at; empty on a row from before holds named one.
+    pub head: String,
     pub diff_hash: String,
     pub reasons: String,
     pub at: u64,
@@ -5004,30 +5006,54 @@ impl Store {
         })
     }
 
-    /// Record that a task's change needs approval. A hold for the same diff keeps its
-    /// approval; a different diff starts over, because an approval is for one diff.
+    /// Record that a task's change needs approval. A hold for the same head and the same diff
+    /// keeps its approval; a different diff or a different head starts over, because an
+    /// approval is for one commit and one diff.
     pub fn put_hold(
         &self,
         task: u64,
+        head: &str,
         diff_hash: &str,
         reasons: &str,
         now_ms: u64,
     ) -> Result<HoldRow, StoreError> {
-        let (h, r) = (diff_hash.to_string(), reasons.to_string());
+        let (h, r, hd) = (diff_hash.to_string(), reasons.to_string(), head.to_string());
         self.write(move |c| {
             let same: bool = c
-                .query_row("SELECT diff_hash = ?2 FROM self_holds WHERE task = ?1", params![task as i64, h], |x| x.get(0))
+                .query_row(
+                    "SELECT diff_hash = ?2 AND head = ?3 FROM self_holds WHERE task = ?1",
+                    params![task as i64, h, hd],
+                    |x| x.get(0),
+                )
                 .optional()?
                 .unwrap_or(false);
             if !same {
                 c.execute(
-                    "INSERT OR REPLACE INTO self_holds(task, diff_hash, reasons, at) VALUES (?1,?2,?3,?4)",
-                    params![task as i64, h, r, now_ms as i64],
+                    "INSERT OR REPLACE INTO self_holds(task, diff_hash, reasons, at, head) VALUES (?1,?2,?3,?4,?5)",
+                    params![task as i64, h, r, now_ms as i64, hd],
                 )?;
             }
             Ok(())
         })?;
         Ok(self.hold(task)?.expect("just written"))
+    }
+
+    /// Move a hold for exactly this diff hash to a new head, keeping its approval. Only for a
+    /// hold whose hash stands for content rather than a commit (the protected hunks, #2495).
+    pub fn rebind_hold_head(
+        &self,
+        task: u64,
+        diff_hash: &str,
+        head: &str,
+    ) -> Result<(), StoreError> {
+        let (h, hd) = (diff_hash.to_string(), head.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE self_holds SET head = ?3 WHERE task = ?1 AND diff_hash = ?2",
+                params![task as i64, h, hd],
+            )
+            .map(|_| ())
+        })
     }
 
     /// Turn the owner's "approve protected file changes" for a task on or off (task 1714).
@@ -5138,7 +5164,7 @@ impl Store {
     pub fn hold(&self, task: u64) -> Result<Option<HoldRow>, StoreError> {
         self.read(move |c| {
             c.query_row(
-                "SELECT task, diff_hash, reasons, at, approved_by, approved_at FROM self_holds WHERE task = ?1",
+                "SELECT task, diff_hash, reasons, at, approved_by, approved_at, head FROM self_holds WHERE task = ?1",
                 params![task as i64],
                 |r| {
                     Ok(HoldRow {
@@ -5148,6 +5174,7 @@ impl Store {
                         at: r.get::<_, i64>(3)? as u64,
                         approved_by: r.get(4)?,
                         approved_at: r.get::<_, Option<i64>>(5)?.map(|x| x as u64),
+                        head: r.get(6)?,
                     })
                 },
             )
@@ -5157,7 +5184,7 @@ impl Store {
 
     pub fn holds(&self) -> Result<Vec<HoldRow>, StoreError> {
         self.read(move |c| {
-            let mut st = c.prepare("SELECT task, diff_hash, reasons, at, approved_by, approved_at FROM self_holds ORDER BY task")?;
+            let mut st = c.prepare("SELECT task, diff_hash, reasons, at, approved_by, approved_at, head FROM self_holds ORDER BY task")?;
             let rows = st.query_map([], |r| {
                 Ok(HoldRow {
                     task: r.get::<_, i64>(0)? as u64,
@@ -5166,6 +5193,7 @@ impl Store {
                     at: r.get::<_, i64>(3)? as u64,
                     approved_by: r.get(4)?,
                     approved_at: r.get::<_, Option<i64>>(5)?.map(|x| x as u64),
+                    head: r.get(6)?,
                 })
             })?;
             rows.collect()

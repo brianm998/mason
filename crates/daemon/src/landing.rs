@@ -798,9 +798,14 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
 
 /// Join the project's queue and wait for the verdict. `None`: the task left the
 /// step (cancelled, retried) while waiting.
-pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
+pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     let d = &c.d;
     let pid = c.project_id;
+    // The commit the self-guard judged is the one that is pinned: a branch that moved since
+    // (anyone who can write the shared `.git` can move it) is gated again, not landed (#2381).
+    if let Some(v) = check_head_unmoved(c, head) {
+        return Some(v);
+    }
     // Numbered files must carry the task's own reserved numbers. Checked before the task
     // joins the queue, so a wrong number is sent back with the number to use, instead of
     // surfacing later as a fold conflict.
@@ -836,8 +841,7 @@ pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
         task: c.task,
         run: c.run,
         branch: c.branch.clone(),
-        head: mason_landing::git::rev_parse(&c.project.path, &c.branch)
-            .unwrap_or_else(|_| c.branch.clone()),
+        head: head.to_string(),
         rank: rank_of(priority, c.task),
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
         footprint: Footprint {
@@ -879,6 +883,33 @@ pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
             return None;
         }
     }
+}
+
+/// The reason a step ends red when its branch moved after the self-guard approved `head`.
+pub fn moved_after_gate(head: &str) -> String {
+    format!(
+        "the branch moved after the self-guard approved {}",
+        mason_core::full_test::short(head)
+    )
+}
+
+/// A task's branch must still be at the commit gated. Landing used to re-resolve the branch name
+/// and pin whatever it pointed at (#2381). (The tree of that commit is not compared with the last
+/// green test tree: the batch tests the merged tree, and a rebased head lands by design, #2495.)
+fn check_head_unmoved(c: &Ctx, head: &str) -> Option<Verdict> {
+    let repo = &c.project.path;
+    if mason_landing::git::rev_parse(repo, &c.branch)
+        .ok()
+        .as_deref()
+        != Some(head)
+    {
+        let reason = moved_after_gate(head);
+        return Some(Verdict::SentBack {
+            feedback: format!("{reason}. Submit it again; it will be gated again at its new head."),
+            reason,
+        });
+    }
+    None
 }
 
 /// The landing queue's clock, in seconds. It starts far from zero so that a task first
@@ -3201,7 +3232,17 @@ impl Runner {
                 crate::selfguard::RESOLUTION_HOLD,
                 found.short(&format!("mason task show {task}"))
             );
-            let _ = d.store.put_hold(task, &hash, &why, now_ms());
+            // A conflict resolution exists only inside the batch, so it has no branch head of
+            // its own: keep the head of the task's current hold, else name the resolution.
+            let head = d
+                .store
+                .hold(task)
+                .ok()
+                .flatten()
+                .map(|h| h.head)
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| format!("resolution:{hash}"));
+            let _ = d.store.put_hold(task, &head, &hash, &why, now_ms());
             Err(why)
         };
         let batch = Batch {
@@ -3341,6 +3382,36 @@ impl Runner {
                 self.say(&format!("batch #{batch_id}: {note}"));
                 if active.is_empty() {
                     break Ok(());
+                }
+            }
+            // MASON's own repository: the head the self-guard approved is the one merged. A
+            // branch that moved since the task joined the queue is not merged; its step ends red
+            // and the task is gated again at its new head (#2381).
+            if crate::selfguard::is_self(self.project()) {
+                let p = self.project();
+                let moved: Vec<(u64, String)> = active
+                    .iter()
+                    .filter_map(|t| {
+                        let now = git::rev_parse(&p.path, &t.branch).ok();
+                        (now.as_deref() != Some(t.head.as_str())).then(|| (t.id, t.head.clone()))
+                    })
+                    .collect();
+                if !moved.is_empty() {
+                    for (id, head) in &moved {
+                        parked.push(Parked {
+                            task: *id,
+                            reason: moved_after_gate(head),
+                            feedback: format!(
+                                "{} Submit it again; it will be gated again at its new head.",
+                                moved_after_gate(head)
+                            ),
+                            conflict: false,
+                        });
+                    }
+                    active.retain(|t| !moved.iter().any(|(id, _)| *id == t.id));
+                    if active.is_empty() {
+                        break Ok(());
+                    }
                 }
             }
             if rounds > 1 && self.yield_now() {
