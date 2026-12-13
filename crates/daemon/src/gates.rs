@@ -10,6 +10,7 @@
 
 use mason_landing::git;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -94,8 +95,17 @@ fn blob(repo: &Path, id: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(unix)]
 fn set_mode(p: &Path, mode: u32) -> std::io::Result<()> {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+}
+
+/// Other targets have no mode bits: read-only when no write bit is set.
+#[cfg(not(unix))]
+fn set_mode(p: &Path, mode: u32) -> std::io::Result<()> {
+    let mut perm = std::fs::metadata(p)?.permissions();
+    perm.set_readonly(mode & 0o222 == 0);
+    std::fs::set_permissions(p, perm)
 }
 
 /// Make a tree writable again and remove it (the copies are read-only).
@@ -370,13 +380,22 @@ mod tests {
             got.into_iter().collect::<Vec<_>>(),
             vec![COMPLETE.to_string(), "scripts/a.sh".to_string()]
         );
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir.join("scripts/a.sh")), 0o555);
-        assert_eq!(mode(&dir.join("scripts")), 0o555);
-        assert_eq!(mode(&dir), 0o555);
+        #[cfg(unix)]
+        {
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir.join("scripts/a.sh")), 0o555);
+            assert_eq!(mode(&dir.join("scripts")), 0o555);
+            assert_eq!(mode(&dir), 0o555);
+        }
+        #[cfg(not(unix))]
+        assert!(std::fs::metadata(dir.join("scripts/a.sh"))
+            .unwrap()
+            .permissions()
+            .readonly());
         remove_tree(root.path());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_second_call_reuses_the_directory() {
         let (t, sha) = repo();
