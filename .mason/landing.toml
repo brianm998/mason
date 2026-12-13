@@ -79,7 +79,7 @@ name   = "exit"
 suites = ["exit-scripts-landing"]
 
 [on_red]
-ladder = ["rerun-failed", "blame-by-impact", "bisect"]
+ladder = ["rerun-failed", "fix", "blame-by-impact", "bisect"]
 
 # A red the ladder could not pin goes to a light LLM session before every task is sent back; it may
 # name one task (or an interacting pair). It names none: every task goes back as before (#2100).

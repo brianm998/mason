@@ -331,6 +331,14 @@ min_tests = 1
 # names this level, so only the landing tier runs it.
 level = "landing"
 
+# Optional mechanical repair for the lint suite. Only the landing fix rung invokes it.
+[suite.lint-fix]
+command = "cargo fmt --all && cargo clippy --fix --allow-dirty --workspace --all-targets && echo 'lint fix complete'"
+parser = "regex"
+pass_regex = '^lint fix complete$'
+min_tests = 1
+level = "landing"
+
 # The exit scripts the batch's members add or edit, plus those red for a member in its last round,
 # run once over the merged tree (the `exit` tier of .mason/landing.toml, s669; decision 2200). The
 # daemon gives the list as MASON_EXIT_ONLY and runs nothing when it is empty; the coverage map is
