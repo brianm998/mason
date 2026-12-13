@@ -1141,6 +1141,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.control-pending]
+description = "Every control whose effect masond reports (provider pause and resume, order, policy, routing, add, move; node switches; schedule run; settings) is disabled and says what is happening (Resuming…, Saving…, Working on it…) from the frame it is pressed until the answer and the view showing the change arrive, or the daemon refuses (the reason shows next to the control), the connection drops or 30 s pass"
+swift = "done"
+ios = "done"
+compose = "todo"
+android = "todo"
+platform_reason = "Compose gets the same change in a follow-up task; iOS shares the Swift MonitorCore and MonitorUI code"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no providers screen yet"
+
 [feature.llm-routing]
 description = "The LLM Providers header shows \"Routing: <mode>\" (Preferred always, Preferred normally, Preferred, Balanced) with hover help on how the mode interacts with fiscal restraint, and owners who can act pick another mode from a menu; the policy help names the routing mode"
 swift = "done"

@@ -59,20 +59,25 @@ struct ProvidersHeader: View {
                 Text("Drag cards to change their priority").font(theme.small()).foregroundStyle(theme.muted)
                     .wraps().accessibilityIdentifier("providers:drag-hint")
             }
+            if let l = model.pendingLabel(kind: "providers", name: "order") {
+                Text(l).font(theme.small()).foregroundStyle(theme.muted).accessibilityIdentifier("providers:order-pending")
+            }
             Spacer(minLength: theme.spacing)
             if !model.providerPolicy.isEmpty {
                 let other = ProviderCards.otherPolicy(model.providerPolicy)
                 Text("Policy: \(ProviderCards.policyName(model.providerPolicy))").font(theme.body()).wraps()
                     .help(help(for: model.providerPolicy)).accessibilityIdentifier("providers:policy")
                 if model.canAct {
-                    Button("Switch to \(ProviderCards.policyName(other).lowercased())") {
+                    let policyPending = model.pendingLabel(kind: "setting", name: "policy")
+                    Button(policyPending ?? "Switch to \(ProviderCards.policyName(other).lowercased())") {
                         model.setProviderPolicy(other)
-                    }.help(help(for: other)).accessibilityIdentifier("providers:policy-switch")
+                    }.disabled(policyPending != nil).help(help(for: other)).accessibilityIdentifier("providers:policy-switch")
                 }
             }
             if !model.providerRouting.isEmpty { ProvidersRoutingControl(model: model) }
             if model.canAct {
                 Button { model.openAddProvider() } label: { Image(systemName: "plus") }
+                    .disabled(model.isPending(kind: "providers", name: "add"))
                     .accessibilityLabel("Add provider").accessibilityIdentifier("providers:add")
             }
         }
@@ -92,8 +97,11 @@ struct ProvidersRoutingControl: View {
                 Picker("Routing", selection: Binding(get: { model.providerRouting }, set: { model.setProviderRouting($0) })) {
                     ForEach(ProviderCards.routingModes, id: \.id) { m in Text(m.name).tag(m.id) }
                 }
-                .labelsHidden().fixedSize()
+                .labelsHidden().fixedSize().disabled(model.isPending(kind: "setting", name: "routing"))
                 .help(ProviderCards.routingHelp(model.providerRouting)).accessibilityIdentifier("providers:routing-picker")
+                if let l = model.pendingLabel(kind: "setting", name: "routing") {
+                    Text(l).font(theme.small()).foregroundStyle(theme.muted)
+                }
             }
         }
     }
@@ -114,7 +122,9 @@ struct ProviderWaitView: View {
             }
             Spacer()
             if canMove && model.canAct {
-                Button("Move to another provider") { model.moveToAnotherProvider(task: wait.task) }
+                let movePending = model.pendingLabel(kind: "provider-move", name: String(wait.task))
+                Button(movePending ?? "Move to another provider") { model.moveToAnotherProvider(task: wait.task) }
+                    .disabled(movePending != nil)
                     .accessibilityIdentifier("providers:move:\(wait.task)")
             }
         }
@@ -280,7 +290,7 @@ struct ProviderCardsLayout: View {
         let wasCancelled = cancelled
         cancelled = false
         finish()
-        guard !wasCancelled, let to, model.canAct else { return }
+        guard !wasCancelled, let to, model.canAct, !model.isPending(kind: "providers", name: "order") else { return }
         let order = base
         let next = ProviderCards.move(order, from: from, to: to)
         if next != order {
@@ -527,9 +537,16 @@ struct ProviderCardView: View {
                 .layoutPriority(1)
                 Spacer(minLength: 0)
                 if model.canAct {
-                    Button(card.paused ? "Resume" : "Pause") {
-                        if card.paused { model.resumeProvider(card.name) } else { model.pauseProvider(card.name) }
-                    }.fixedSize().accessibilityIdentifier("providers:pause:\(card.name)")
+                    let pendingLabel = model.pendingLabel(kind: "provider", name: card.name)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Button(pendingLabel ?? (card.paused ? "Resume" : "Pause")) {
+                            if card.paused { model.resumeProvider(card.name) } else { model.pauseProvider(card.name) }
+                        }.fixedSize().disabled(pendingLabel != nil).accessibilityIdentifier("providers:pause:\(card.name)")
+                        if let why = model.namedError(kind: "provider", name: card.name) {
+                            Text(why).font(theme.small()).foregroundStyle(theme.attention).wraps()
+                                .accessibilityIdentifier("providers:pause-error:\(card.name)")
+                        }
+                    }
                 }
             }
             Text(card.availabilityText).font(theme.body()).wraps()
@@ -639,10 +656,11 @@ struct AddProviderContent: View {
             HStack {
                 Button("Cancel") { model.closeAddProvider() }
                 Spacer()
-                Button("Test") { model.submitAddProvider(thenTest: true) }.disabled(!form.canSubmit)
+                let addPending = model.isPending(kind: "providers", name: "add")
+                Button(addPending ? "Adding…" : "Test") { model.submitAddProvider(thenTest: true) }.disabled(!form.canSubmit || addPending)
                     .accessibilityIdentifier("add-provider:test")
                 Button("Save") { if form.added { model.closeAddProvider() } else { model.submitAddProvider(thenTest: false) } }
-                    .disabled(!form.canSubmit && !form.added).accessibilityIdentifier("add-provider:save")
+                    .disabled((!form.canSubmit && !form.added) || addPending).accessibilityIdentifier("add-provider:save")
             }
             Text("Test adds the account first, then runs a short smoke test on it.").font(theme.small()).foregroundStyle(theme.muted)
         }

@@ -155,7 +155,9 @@ struct ScheduleRow: View {
                 .onSubmit { model.changeProjectSetting(SettingsPayload.schedule(name: job.name, every: every)) }
                 .frame(width: 90)
                 .accessibilityIdentifier("settings:every:\(job.name)")
-            Button("Run now") { model.runSchedule(job.name) }
+            let runLabel = model.pendingLabel(path: "/schedules/run")
+            Button(runLabel ?? "Run now") { model.runSchedule(job.name) }
+                .disabled(runLabel != nil)
                 .accessibilityIdentifier("settings:run:\(job.name)")
         }
         .onAppear { every = job.every }
