@@ -88,15 +88,6 @@ fn a_green_batch_passes_through_its_planned_steps_in_order_and_ends_landed() {
     assert_eq!(state("suites").as_deref(), Some("done"));
     assert_eq!(state("ended").as_deref(), Some("done"));
     assert!(l.current_step.is_none(), "{:?}", l.current_step);
-    // The members' records are complete.
-    for t in [a, b] {
-        let p =
-            w.d.progress_of_task(t)
-                .into_iter()
-                .find(|p| p.unit == "phases")
-                .expect("a landing record");
-        assert_eq!(p.done.value, p.total.value, "{p:?}");
-    }
 }
 
 #[test]

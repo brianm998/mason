@@ -897,6 +897,7 @@ s261.sh	cargo-manifest	-p mason-platform --lib -- descendants pid_one reused_pid
 s262.sh	cargo-manifest	-p mason-daemon --lib -- a_check_ranks_by_its_tasks_start_not_by_how_far_along_the_task_is	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s263.sh	e2e	-p mason-daemon --test it -- a_skip_ends_the_wait_for_a_build_slot_and_takes_no_slot	-	n	n	-	-
 s264.sh	e2e	-p mason-daemon --test scheduling -- skipping_the_test_step_ends_a_waiting_run_check_and_runs_nothing	-	n	n	-	-
+s2645.sh	e2e	-	step [0-9]+ of [0-9]+: lint \(round 1\), [0-9]+ min ;; step 3 of 5: lint ;; step 4 of 5: suites (round 1) ;; ended: landed	y	n	-	-
 s265.sh	cargo-manifest	-p mason-platform -- wait_until replacing_a_missing_program ;; -p mason-daemon --lib -- update::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s266.sh	cargo-manifest	-p mason-platform shell:: ;; -p mason-pipeline doctor_reports_the_shell	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s267.sh	cargo-manifest	-p mason-pipeline task_ ;; -p mason-daemon windows_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
