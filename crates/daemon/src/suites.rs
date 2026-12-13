@@ -3658,6 +3658,11 @@ fn run_on_base(
             return None;
         }
         let j = judge_ran_with(suite, &ran, &wt, who.plugin_parser(suite).as_deref());
+        // A base run that could not reach the network says nothing about the base.
+        if network_failed_run(&ran, &j.output).is_some() {
+            who.d.net.note(now_ms(), who.task.map_or(0, |t| t.0 .0));
+            return None;
+        }
         let failed = j.results.failed_names();
         Some((
             failure_errors(&j.results, &j.output, &failed),
@@ -4197,6 +4202,24 @@ fn run_suite(
                 }
             }
             Verdict::Red { failures, why } => {
+                // The network was not there: whatever "failed" says nothing about the change or
+                // the base, so nothing is rerun, excused, recorded as known red or filed. This
+                // holds when scripts are named failing (an exit-scripts run that could not
+                // start them) and for results handed in after the outage (decision 2461).
+                if let Some(line) = network_failed_run(&ran, &j.output) {
+                    env_down(who, def, suite, cwd, dev.as_ref());
+                    if network_again(who, &suite.name, &mut network_reds, &line) {
+                        attempt += 1;
+                        continue;
+                    }
+                    if waiting {
+                        on_wait(None);
+                    }
+                    return SuiteRun::Network {
+                        line,
+                        feedback: out(""),
+                    };
+                }
                 // A red target is never reused on these inputs, even if a rerun is green (s707).
                 if let Some(plan) = &who.reuse {
                     plan.record_red(
@@ -4691,7 +4714,7 @@ fn record_known_red(
     ran_on: Option<&str>,
     errors: &[(String, String)],
 ) -> String {
-    if tests.is_empty() {
+    if tests.is_empty() || crate::net::tool_failure(output).is_some() {
         return String::new();
     }
     let Some(pid) = who.d.project_id_by_name(&who.project) else {
@@ -6396,6 +6419,14 @@ fn network_red(failures: &[String], results: &Results, ran: &Ran, output: &str) 
         && (ran.code != 0 || ran.signal != 0);
     proves_nothing
         .then(|| crate::net::log_failure(output))
+        .flatten()
+}
+
+/// The network's line when a run that failed on its own says (by cargo's, git's or ssh's own
+/// error in its output, wherever the run happened or was judged) that the network was not there, whatever tests it names failing.
+fn network_failed_run(ran: &Ran, output: &str) -> Option<String> {
+    (!ran.timed_out && ran.stalled.is_none())
+        .then(|| crate::net::tool_failure(output))
         .flatten()
 }
 
