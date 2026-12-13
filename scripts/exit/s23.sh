@@ -149,8 +149,9 @@ wait_for 10 "the ack to be listed" bash -c "'$bin/mason' --data-dir '$root/d' --
 sleep 7  # negative check: no reminder after the ack (reminder after = 4s)
 eq "webhooks after ack" "$(count "$root/f/webhook.jsonl")" 3
 m alerts | grep -q "(acknowledged)" || fail "an acknowledged alert is still listed"
-# (A name sent as "as" is no longer authority: the daemon derives who is calling from the
-# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
+if MASON_RUN_TOKEN=r999999.00 m alerts ack paused::all >/dev/null 2>&1; then fail "a non-owner credential could acknowledge"; fi
+if MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" m alerts ack paused::all >/dev/null 2>&1; then fail "a non-owner credential could acknowledge"; fi
+m alerts | grep -q "(acknowledged)" || fail "a refused ack changed the alert"
 m resume --mode all >/dev/null
 wait_for 10 "the alert to clear" cleared
 m pause --mode all --for 1h >/dev/null

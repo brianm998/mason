@@ -166,8 +166,9 @@ m task show "$t0" | grep 'needs approval' | head -1
 echo "   (the plugin did not run; no approval is on record)"
 
 echo "== 2. only the owner may approve; a stranger is refused and nothing changes"
-# (A name given with --as/MASON_AS is no longer authority: the daemon derives who is calling from the
-# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
+if out=$(MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" m extension approve migration-check 2>&1); then echo "a non-owner credential approved an extension" >&2; exit 1; fi
+echo "   $out"
+if out=$(MASON_RUN_TOKEN=r999999.00 m extension approve migration-check 2>&1); then echo "a non-owner credential approved an extension" >&2; exit 1; fi
 [ ! -e "$root/c/trust/web.toml" ]
 m extension list | grep -q '^migration-check  unapproved'
 

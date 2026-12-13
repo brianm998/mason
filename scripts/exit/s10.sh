@@ -139,8 +139,10 @@ m alerts | head -3
 echo "== 2. a stale answer is refused, and so is one from someone else"
 msg=$(refused m task answer "$q" 1 --card 0000000000000000)
 echo "$msg"; echo "$msg" | grep -q stale
-# (A name given with --as/MASON_AS is no longer authority: the daemon derives who is calling from the
-# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
+# A credential that is not the owner's (a run token no live run holds) is refused, whatever name it claims.
+msg=$(refused env MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" task answer "$q" 1)
+echo "$msg"
+[ "$(m task show "$q" --json | jq_state)" = needs_attention ]
 [ "$(m task show "$q" --json | jq_state)" = needs_attention ]
 msg=$(refused m task answer "$q" 9)
 echo "$msg"; echo "$msg" | grep -q "no option 9"

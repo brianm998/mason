@@ -178,6 +178,9 @@ fn rejecting_a_hold_cancels_the_task_with_the_reason() {
         reason: String::new(),
     };
     assert!(as_owner(&mut c, &who));
+    // A credential that is not the owner's (a run token no live run holds) is refused at the
+    // door, whatever name it writes; nothing is canceled.
+    assert!(Client::connect_with_token(port, Encoding::Json, "r999999.00").is_err());
     assert_ne!(task_of(&w.d, t).state, State::Canceled);
     let (r, _) = c.command(reject(&who), Duration::from_secs(5)).unwrap();
     assert!(r.ok, "{r:?}");

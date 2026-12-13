@@ -62,6 +62,11 @@ api() {  # WHO METHOD PATH [BODY]: prints the status code, body in $root/out
     ${4:+--data "$4"} "http://127.0.0.1:$port$3"
 }
 
+agent_api() {  # METHOD PATH [BODY]: as api, with a run token no live run holds in place of the secret
+  curl -H "x-mason-run-token: r999999.00" -s -o "$root/out" -w '%{http_code}' -X "$1" -H "x-mason-as: $owner" -H 'content-type: application/json' \
+    ${3:+--data "$3"} "http://127.0.0.1:$port$2"
+}
+
 echo "== pair the node"
 code=$(mn node pair-code --json)
 cf() { echo "$code" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
@@ -74,8 +79,7 @@ end=$((SECONDS + 90))
 until api "$owner" GET "/sessions/$id" >/dev/null && [ "$(js "d['session']['turns']")" -ge 1 ] && [ "$(js "d['session']['state']")" = open ]; do
   [ $SECONDS -lt $end ] || fail "the first turn did not finish"; sleep 0.3
 done
-# (A name sent in x-mason-as is no longer authority: the daemon derives who is calling from the
-# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
+[ "$(agent_api POST "/newproject/$id/assess" '{}')" = 401 ] || fail "a non-owner credential asked for the assessment"
 [ "$(api "$owner" POST "/newproject/$id/assess" '{}')" = 200 ] || fail "assess: $(cat "$root/out")"
 
 echo "== the stored inventory names both machines and git was found on each"

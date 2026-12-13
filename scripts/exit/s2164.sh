@@ -60,6 +60,10 @@ api() {  # WHO METHOD PATH [BODY]: prints the status code, body in $root/out
   curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s -o "$root/out" -w '%{http_code}' -X "$2" -H "x-mason-as: $1" -H 'content-type: application/json' \
     ${4:+--data "$4"} "http://127.0.0.1:$port$3"
 }
+agent_api() {  # METHOD PATH [BODY]: as api, with a run token no live run holds in place of the secret
+  curl -H "x-mason-run-token: r999999.00" -s -o "$root/out" -w '%{http_code}' -X "$1" -H "x-mason-as: $owner" -H 'content-type: application/json' \
+    ${3:+--data "$3"} "http://127.0.0.1:$port$2"
+}
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || fail "masond exited"; sleep 0.1; done
 turns_ge() { api "$owner" GET "/sessions/$id" >/dev/null; [ "$(js "d['session']['turns']")" -ge "$1" ] && [ "$(js "d['session']['state']")" = open ]; }
 wait_turns() {
@@ -67,9 +71,10 @@ wait_turns() {
   until turns_ge "$1"; do [ $SECONDS -lt $end ] || fail "turn $1 did not finish"; sleep 0.3; done
 }
 
-echo "== the owner opens a session"
-# (A name sent in x-mason-as is no longer authority: the daemon derives who is calling from the
-# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
+echo "== a non-owner credential is refused; the owner opens a session"
+# (A name sent in x-mason-as is no longer authority: decision 2272. A run token no live run holds is
+# the credential of a non-owner, and is refused, whatever name it writes.)
+[ "$(agent_api POST /newproject '{}')" = 401 ] || fail "a non-owner credential opened a session"
 [ "$(api "$owner" POST /newproject '{}')" = 200 ] || fail "open: $(cat "$root/out")"
 id=$(js "d['session']['id']")
 [ "$(js "d['session']['kind']")" = newproject ] || fail "wrong kind: $(cat "$root/out")"

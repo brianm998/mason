@@ -182,10 +182,11 @@ show_has "$t602" "from GitHub"
 echo "   released, kept through two polls, back after GitHub changed the relationship"
 
 echo "== 4. a non-owner is refused"
-# (A name given with --as/MASON_AS is no longer authority: the daemon derives who is calling from the
-# credential, decision 2272. Refusal of an agent and of a device is tested in it/principals.rs.)
+refuses "a non-owner unblock" env MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" task unblock "$t602" --all >/dev/null
+refuses "a non-owner block" env MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" task block "$t602" --after "$p1" >/dev/null
+refuses "a non-owner revive" env MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" task revive "$x" >/dev/null
 [ "$(blockers_of "$t602")" = "$t601" ] || fail "a refused command changed the blockers"
-echo "   (a name claimed with MASON_AS decides nothing: decision 2272)"
+echo "   unblock, block and revive refused for a non-owner credential; nothing changed"
 
 trap - EXIT; cleanup
 echo "s75 OK"
