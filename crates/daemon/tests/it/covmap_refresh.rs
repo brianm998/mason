@@ -20,12 +20,8 @@ fn set(v: &[&str]) -> BTreeSet<String> {
 
 /// A map of `text`: `t::uses_run` ran `run`, `t::uses_other` ran `other`.
 fn map_of(text: &str, commit: &str, made_at: u64) -> CoverageMap {
-    let mut m = CoverageMap {
-        commit: commit.into(),
-        made_at,
-        version: FORMAT,
-        ..Default::default()
-    };
+    let mut m = CoverageMap::new(commit, made_at);
+    m.version = FORMAT;
     m.bins
         .insert("c/it".into(), "crates/c/tests/it/main.rs".into());
     m.file_hashes.insert(FILE.into(), residue_hash(text));
