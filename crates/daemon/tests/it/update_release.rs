@@ -24,7 +24,7 @@ fn run(dir: &Path, prog: &str, args: &[&str]) {
 
 /// Publish release `ver`. `for_this_platform` false lists only another platform's tarball;
 /// `lie` writes a SHA256SUMS that does not match the tarball.
-fn publish(s: &Scratch, ver: &str, for_this_platform: bool, lie: bool) {
+pub(crate) fn publish(s: &Scratch, ver: &str, for_this_platform: bool, lie: bool) {
     let root = s.root.path().join("fake-release");
     let assets = root.join("assets");
     let _ = std::fs::remove_dir_all(&root);
@@ -82,7 +82,7 @@ fn publish(s: &Scratch, ver: &str, for_this_platform: bool, lie: bool) {
     .unwrap();
 }
 
-fn have_minisign() -> bool {
+pub(crate) fn have_minisign() -> bool {
     let ok = Command::new("minisign").arg("-v").output().is_ok();
     if !ok {
         eprintln!("minisign is not installed: signature test skipped");
@@ -91,7 +91,7 @@ fn have_minisign() -> bool {
 }
 
 /// Make a throwaway key pair in `dir` (never committed); returns the public key text.
-fn make_key(dir: &Path) -> String {
+pub(crate) fn make_key(dir: &Path) -> String {
     let (sk, pk) = (dir.join("k.key"), dir.join("k.pub"));
     run(
         dir,
@@ -111,7 +111,7 @@ fn make_key(dir: &Path) -> String {
 }
 
 /// Sign the published SHA256SUMS with `key_dir`'s key and list the signature in the release.
-fn sign_release(s: &Scratch, key_dir: &Path, tamper: bool) {
+pub(crate) fn sign_release(s: &Scratch, key_dir: &Path, tamper: bool) {
     let root = s.root.path().join("fake-release");
     let assets = root.join("assets");
     let sums = assets.join("SHA256SUMS");
@@ -144,7 +144,7 @@ fn sign_release(s: &Scratch, key_dir: &Path, tamper: bool) {
 }
 
 /// Run `mason update --check` against a daemon that pins `key`.
-fn check_with_key(s: &Scratch, key: &str) -> (bool, String) {
+pub(crate) fn check_with_key(s: &Scratch, key: &str) -> (bool, String) {
     let mut m = s.masond(
         &["--managed", "--healthy-after-ms", "1500"],
         &[("MASON_MINISIGN_PUBKEY", key)],

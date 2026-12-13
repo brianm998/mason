@@ -796,16 +796,18 @@ fn a_daemon_change_waits_for_a_check_without_a_call_id_and_an_urgent_one_does_no
         "{v:#}"
     );
 
-    // An urgent one replaces it, keeps the priority and goes without waiting for the check.
+    // A commit message saying `Update-Urgent:` no longer makes an update urgent (#2417): it
+    // replaces the waiting one, stays normal and does not take over while the check runs.
     let urgent = push(
         &s,
         &[("crates/daemon/src/y.rs", "// y")],
         "fix the updater\n\nUpdate-Urgent: checks never returned",
     );
     assert_ne!(normal, urgent);
-    wait_status(&s, "the urgent build to take over", 600, |v| {
-        v["running"] == urgent.as_str()
+    let v = wait_status(&s, "the newer build to replace the waiting one", 600, |v| {
+        v["latest"] == urgent.as_str() && plan_text(v).contains("would start over")
     });
+    assert_eq!(v["running"], src.shas[0].as_str(), "{v:#}");
     assert!(!gate.path().join("release").exists());
     std::fs::write(gate.path().join("release"), "").unwrap();
     drop(m.child.kill());

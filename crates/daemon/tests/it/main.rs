@@ -332,6 +332,7 @@ mod triage_settles;
 mod unused_keys;
 mod update;
 mod update_finished_build;
+mod release_trust;
 mod update_gap;
 mod update_release;
 mod usage;

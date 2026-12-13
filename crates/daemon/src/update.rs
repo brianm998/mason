@@ -198,7 +198,11 @@ impl UpdateCfg {
             },
             sign_identity: s("sign_identity").filter(|v| !v.trim().is_empty()),
             app_dir: s("app_dir").filter(|v| !v.trim().is_empty()),
-            release_api: s("release_api").unwrap_or_else(|| crate::release::DEFAULT_API.into()),
+            release_api: {
+                let api = s("release_api").unwrap_or_else(|| crate::release::DEFAULT_API.into());
+                crate::release::scheme_of(&api).map_err(|e| format!("update.toml: {e}"))?;
+                api
+            },
             download_page: s("download_page")
                 .unwrap_or_else(|| crate::release::DEFAULT_PAGE.into()),
             auto: crate::update_plan::AutoCfg::from_doc(&doc),
@@ -998,18 +1002,6 @@ fn gap_decision_unfloored(i: &GapInput) -> Gap {
     Gap::Wait { next_ms }
 }
 
-/// The commits `running..target` carry an `Update-Urgent:` line in their messages.
-pub fn is_urgent(mirror: &Path, running: Option<&str>, target: &str) -> bool {
-    let Some(running) = running else { return false };
-    let range = format!("{running}..{target}");
-    git::run(mirror, &["log", "--format=%B", &range])
-        .map(|t| {
-            t.lines()
-                .any(|l| l.trim_start().starts_with("Update-Urgent:"))
-        })
-        .unwrap_or(false)
-}
-
 /// Where the daemon stands for the gap: last takeover from the boot log, tasks, a quiet moment.
 fn gap_input(d: &Daemon, cfg: &UpdateCfg, urgent: bool) -> GapInput {
     let rt = Runtimes::new(&d.cfg.data_dir);
@@ -1774,8 +1766,10 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
                 return Err(format!("already running {target}"));
             }
             if req.auto && !req.planned && !req.check_only && !req.rollback {
-                let urgent = is_urgent(&rt.mirror(), running.as_deref(), &target);
-                match gap_decision(&gap_input(d, &cfg, urgent)) {
+                // No commit message makes an update urgent (#2417): agent commits land in
+                // this range. Urgency comes from the owner and the daemon's own facts, via
+                // the planner, which sends a planned update.
+                match gap_decision(&gap_input(d, &cfg, false)) {
                     Gap::Take(why) => {
                         *d.update_held.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         tracing::info!("self-update goes now: {why}");
@@ -1942,17 +1936,17 @@ fn prepare_release(
             &format!("downloading and verifying release {target} into runtimes/{target}/"),
         );
         let partial = rt.root.join(format!("{target}.partial"));
-        let key = rel::trusted_key(
-            std::env::var("MASON_MINISIGN_PUBKEY").ok().as_deref(),
-            rel::PINNED_PUBKEY,
-        )?;
-        if key.is_none() {
+        let env_key = std::env::var("MASON_MINISIGN_PUBKEY").ok();
+        if env_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+            && !cfg.release_api.starts_with("file://")
+        {
             say(
                 d,
                 "building",
-                "no signing key is pinned: the release signature is NOT checked, only its checksum",
+                "MASON_MINISIGN_PUBKEY is ignored: it counts only for a file:// release_api",
             );
         }
+        let key = rel::trusted_key(env_key.as_deref(), rel::PINNED_PUBKEY, &cfg.release_api)?;
         let got = rel::fetch_and_unpack(
             &cfg.release_api,
             &found,
@@ -4542,18 +4536,19 @@ mod tests {
     }
 
     #[test]
+    fn an_http_release_api_does_not_load() {
+        let base = "repo = \"/x\"\n";
+        let e = UpdateCfg::parse(&format!("{base}release_api = \"http://x/api\"\n")).unwrap_err();
+        assert!(e.contains("https"), "{e}");
+        assert!(UpdateCfg::parse(&format!("{base}release_api = \"https://x/api\"\n")).is_ok());
+    }
+
+    #[test]
     fn update_wait_max_defaults_to_half_an_hour_and_reads_from_update_toml() {
         let base = "repo = \"/x\"\n";
         let c = UpdateCfg::parse(base).unwrap();
         assert_eq!(c.update_wait_max_s, 1800);
         let c = UpdateCfg::parse(&format!("{base}update_wait_max_s = 60\n")).unwrap();
         assert_eq!(c.update_wait_max_s, 60);
-    }
-
-    #[test]
-    fn an_urgent_marker_in_a_commit_message_is_found() {
-        let (_t, rt, _cfg, shas) = source();
-        assert!(!is_urgent(&rt.mirror(), Some(&shas[0]), &shas[1]));
-        assert!(!is_urgent(&rt.mirror(), None, &shas[1]));
     }
 }
