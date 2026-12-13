@@ -4566,15 +4566,20 @@ fn record_known_red(
     }
 }
 
-/// Lift ledger entries for tests this run executed and passed. Only a run on the base
-/// branch calls this; a run that did not execute a test never lifts it.
-fn lift_proven(d: &Daemon, suite: &str, results: &Results) {
-    let passed: Vec<String> = results
+/// The names of the tests a run executed and passed.
+fn passed_names(results: &Results) -> Vec<String> {
+    results
         .cases
         .iter()
         .filter(|c| c.status == mason_testing::Status::Pass)
         .map(|c| c.name.clone())
-        .collect();
+        .collect()
+}
+
+/// Lift ledger entries for tests this run executed and passed. Only a run on the base
+/// branch calls this; a run that did not execute a test never lifts it.
+fn lift_proven(d: &Daemon, suite: &str, results: &Results) {
+    let passed = passed_names(results);
     if passed.is_empty() {
         return;
     }
@@ -4784,6 +4789,7 @@ pub fn run_alone(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        passed: Default::default(),
     };
     let mut ran_before = false;
     for (name, tests) in failing {
@@ -8181,7 +8187,7 @@ fn debt_landed(
     } else {
         row.landed.clone()
     };
-    if !git::is_ancestor(&p.path, &landed, tip) {
+    if !is_anc(&p.path, &landed, tip) {
         return None;
     }
     if row.landed.is_empty() {
@@ -8196,10 +8202,68 @@ fn test_leaf(test: &str) -> &str {
     t.rsplit('.').next().unwrap_or(t).trim()
 }
 
+/// Answers of settlement's git questions, kept by commit: a commit's ancestry and the diff of
+/// a merge never change, so a pass that finds nothing new starts no git. Only full 40-digit
+/// commit names are kept (a ref name moves). No verdict changes: only how often git is asked.
+static SETTLE_MEMO: std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>> =
+    std::sync::Mutex::new(None);
+
+fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `f()`, kept under `key` when `shas` are all full commit names.
+fn memo(key: String, shas: &[&str], f: impl FnOnce() -> Option<String>) -> Option<String> {
+    let keep = shas.iter().all(|s| is_sha(s));
+    let lock = || SETTLE_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if keep {
+        if let Some(v) = lock().get_or_insert_with(Default::default).get(&key) {
+            return v.clone();
+        }
+    }
+    let v = f();
+    if keep {
+        let mut g = lock();
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() > 20_000 {
+            m.clear();
+        }
+        m.insert(key, v.clone());
+    }
+    v
+}
+
+/// The base's tip commit, read from the ref files when they allow it, else by git.
+fn base_tip(p: &crate::config::ProjectCfg) -> Option<String> {
+    crate::file_hold::read_ref(&p.path, &p.base_ref()).or_else(|| {
+        git::run(&p.path, &["rev-parse", &p.base_ref()])
+            .ok()
+            .map(|t| t.trim().to_string())
+    })
+}
+
+/// `git merge-base --is-ancestor`, kept by commit.
+fn is_anc(repo: &std::path::Path, a: &str, b: &str) -> bool {
+    memo(
+        format!("anc\0{}\0{a}\0{b}", repo.display()),
+        &[a, b],
+        || git::is_ancestor(repo, a, b).then(String::new),
+    )
+    .is_some()
+}
+
 /// The commit on the base's first-parent line that holds the task's commit `landed`: a merge
 /// (its first parent is the base before the task) or the task's own commit when fast-forwarded.
 /// `None` when the history cannot be read.
 fn task_entry(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
+    memo(
+        format!("entry\0{}\0{landed}\0{tip}", p.path.display()),
+        &[landed, tip],
+        || task_entry_git(p, landed, tip),
+    )
+}
+
+fn task_entry_git(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
     if landed == tip {
         return Some(landed.to_string());
     }
@@ -8225,11 +8289,17 @@ fn task_entry(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<
 /// The files the debt's own task changed, one path per line; `None` when they cannot be read.
 fn task_files(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
     let entry = task_entry(p, landed, tip)?;
-    git::run(
-        &p.path,
-        &["diff", "--name-only", &format!("{entry}^1"), &entry],
+    memo(
+        format!("files\0{}\0{entry}", p.path.display()),
+        &[&entry],
+        || {
+            git::run(
+                &p.path,
+                &["diff", "--name-only", &format!("{entry}^1"), &entry],
+            )
+            .ok()
+        },
     )
-    .ok()
 }
 
 /// Whether the debt's own task added or changed one of these tests: a line its diff against
@@ -8243,7 +8313,11 @@ fn task_touched(
     let Some(entry) = task_entry(p, landed, tip) else {
         return skipped.first().cloned();
     };
-    let Ok(diff) = git::run(&p.path, &["diff", "-U0", &format!("{entry}^1"), &entry]) else {
+    let Some(diff) = memo(
+        format!("diff0\0{}\0{entry}", p.path.display()),
+        &[&entry],
+        || git::run(&p.path, &["diff", "-U0", &format!("{entry}^1"), &entry]).ok(),
+    ) else {
         return skipped.first().cloned();
     };
     let changed: Vec<&str> = diff
@@ -8280,7 +8354,7 @@ fn suite_proof(
         .unwrap_or_default();
     if let Some((base, _)) = greens
         .iter()
-        .find(|(base, _)| git::is_ancestor(&p.path, landed, base))
+        .find(|(base, _)| is_anc(&p.path, landed, base))
     {
         return Some(format!(
             "{suite} green on {} at {} since",
@@ -8293,7 +8367,7 @@ fn suite_proof(
         .suite_skip_green_bases(&row.project, suite)
         .unwrap_or_default();
     for (base, skipped) in skips {
-        if !git::is_ancestor(&p.path, landed, &base) {
+        if !is_anc(&p.path, landed, &base) {
             continue;
         }
         if task_touched(p, landed, tip, &skipped).is_some() {
@@ -8446,7 +8520,7 @@ fn red_excuse(
     tip: &str,
 ) -> Option<String> {
     let (base, tests, _) = d.store.suite_red(&row.project, suite).ok()??;
-    if tests.is_empty() || !git::is_ancestor(&p.path, landed, &base) {
+    if tests.is_empty() || !is_anc(&p.path, landed, &base) {
         return None;
     }
     let known = crate::knownred::known_for(&d.store, suite);
@@ -8555,7 +8629,7 @@ fn moot_reason(
     if !canceled {
         return None;
     }
-    let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).ok()?;
+    let tip = base_tip(p)?;
     if debt_landed(d, p, row, tip.trim()).is_some() {
         return None;
     }
@@ -8603,10 +8677,9 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
         if suites.is_empty() {
             continue;
         }
-        let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
+        let Some(tip) = base_tip(&p) else {
             continue;
         };
-        let tip = tip.trim().to_string();
         let Some(landed) = debt_landed(d, &p, &row, &tip) else {
             continue;
         };
@@ -8896,10 +8969,9 @@ fn next_pick(d: &Arc<Daemon>, ran: &[(String, String, String)]) -> Option<Result
         let Some(p) = d.project(pid).cloned() else {
             continue;
         };
-        let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
+        let Some(tip) = base_tip(&p) else {
             continue;
         };
-        let tip = tip.trim().to_string();
         let Some(landed) = debt_landed(d, &p, &row, &tip) else {
             continue;
         };
@@ -9569,6 +9641,7 @@ fn hold_below_all(
     def: &Definition,
     project: &str,
     label: &str,
+    normal_rank: bool,
     alive: &dyn Fn() -> bool,
 ) -> Result<Option<crate::sched::Lease>, String> {
     let Some(step) = def
@@ -9592,7 +9665,12 @@ fn hold_below_all(
                 .declare(name, def.resources.get(name).copied().unwrap_or(1));
         }
     }
-    let rank = mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false);
+    // A forced whole run (#2388) waits at the rank of a landing, so it cannot be starved.
+    let rank = if normal_rank {
+        mason_scheduler::Rank::new(false, 0, 2, now_ms(), 0, false)
+    } else {
+        mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false)
+    };
     d.broker
         .acquire_beside(TaskId(0), label, rank, needs, alive, &mut |_| {})
         .map(Some)
@@ -9613,6 +9691,20 @@ pub fn run_whole(
     names: &[String],
     at: &str,
     force: bool,
+    alive: &dyn Fn() -> bool,
+) -> Result<Whole, String> {
+    run_whole_ranked(d, pid, names, at, force, false, alive)
+}
+
+/// [`run_whole`] with the rank it waits at: `normal_rank` holds its slots at a landing's rank
+/// instead of below every task (#2388).
+pub fn run_whole_ranked(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    names: &[String],
+    at: &str,
+    force: bool,
+    normal_rank: bool,
     alive: &dyn Fn() -> bool,
 ) -> Result<Whole, String> {
     let p = d.project(pid).ok_or("its project is gone")?.clone();
@@ -9645,7 +9737,7 @@ pub fn run_whole(
             }
         }
     };
-    let _lease = hold_below_all(d, &def, &p.id, "scheduled full test", alive)?;
+    let _lease = hold_below_all(d, &def, &p.id, "scheduled full test", normal_rank, alive)?;
     // The commit the caller decided on; nothing is fetched here, so the record and the run agree.
     let tip = git::run(&p.path, &["rev-parse", &format!("{at}^{{commit}}")])
         .map_err(|e| e.to_string())?
@@ -10473,6 +10565,9 @@ pub struct OverRun {
     /// Every suite stopped at its time limit, whether it named failing tests or not: its run
     /// did not reach the tests after the kill (#2262).
     pub timed_out: std::collections::BTreeSet<String>,
+    /// For each suite that ran green over the tree (proven or reused): the tests that passed. A
+    /// forced whole batch lifts known-red entries by it once the batch has landed (#2388).
+    pub passed: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 static LAST_FULL: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
@@ -10639,6 +10734,7 @@ pub fn run_over(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        passed: Default::default(),
     };
     // The suites of one round that run off this Mac (GitHub or a node) and take nothing of the
     // batch's lease run side by side, each asking for its own runner units at the batch's landing
@@ -10819,14 +10915,20 @@ pub fn run_over(
         match res {
             SuiteRun::Done {
                 outcome:
-                    SuiteOutcome::Proven
+                    outcome @ (SuiteOutcome::Proven
                     | SuiteOutcome::Reused
                     | SuiteOutcome::Flaky
                     | SuiteOutcome::Excused
-                    | SuiteOutcome::NotSelected,
+                    | SuiteOutcome::NotSelected),
                 notes,
-                ..
-            } => out.notes.push(notes.join("; ")),
+                results,
+            } => {
+                if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                    let names = results.as_ref().map_or_else(Vec::new, passed_names);
+                    out.passed.insert(name.clone(), names);
+                }
+                out.notes.push(notes.join("; "))
+            }
             SuiteRun::Done {
                 outcome: SuiteOutcome::Skipped,
                 notes,
