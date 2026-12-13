@@ -551,7 +551,7 @@ pub fn is_locked(ok: bool, out: &str) -> bool {
 }
 
 /// A program run for [`read_signing`]: whether it succeeded and what it printed.
-pub type RunSecurity = dyn Fn(&str, &[&str]) -> Result<(bool, String), String>;
+pub type RunSecurity<'a> = dyn Fn(&str, &[&str]) -> Result<(bool, String), String> + 'a;
 
 /// The keychain password file as found: what the node may use.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -605,7 +605,7 @@ pub struct UnlockInfo {
 /// daemon starts itself, with no shell), then set to no timeout and no lock on sleep, and looked
 /// at again.
 pub fn read_signing(
-    run: &RunSecurity,
+    run: &RunSecurity<'_>,
     user: String,
     host: String,
     info: &UnlockInfo,
@@ -620,7 +620,7 @@ pub fn read_signing(
         PassFile::Refused(w) => format!("refused: {w}"),
         PassFile::Ready(_) => "ready".to_string(),
     };
-    let keychains = parse_keychains(&list)
+    let keychains: Vec<Keychain> = parse_keychains(&list)
         .into_iter()
         .map(|path| {
             let p = path.display().to_string();
@@ -668,7 +668,7 @@ pub fn read_signing(
         .flatten()
         .map(|(_, t)| t.trim().to_string())
         .unwrap_or_default();
-    let any_locked = keychains.iter().any(|k: &Keychain| k.locked);
+    let any_locked = keychains.iter().any(|k| k.locked);
     Some(Signing {
         user,
         host,
@@ -1657,10 +1657,10 @@ mod tests {
     const PW: &str = "s3cret-pw";
 
     /// A fake `security` whose keychain unlocks only with `-p PW`; records every call.
-    fn fake_security(
-        locked: &std::cell::Cell<bool>,
-        calls: &std::cell::RefCell<Vec<String>>,
-    ) -> impl Fn(&str, &[&str]) -> Result<(bool, String), String> + '_ {
+    fn fake_security<'a>(
+        locked: &'a std::cell::Cell<bool>,
+        calls: &'a std::cell::RefCell<Vec<String>>,
+    ) -> impl Fn(&str, &[&str]) -> Result<(bool, String), String> + 'a {
         move |cmd, args| {
             calls.borrow_mut().push(format!("{cmd} {}", args.join(" ")));
             Ok(match args.first().copied() {
