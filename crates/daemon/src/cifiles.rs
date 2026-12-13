@@ -258,7 +258,11 @@ pub fn job_log(s: &Site, task_dir: &Path, run: u64, job: u64) -> Result<Fetched,
             return Err(refused(&what, &e));
         }
     }
-    let n = scrub_file(&s.gh, &tmp)?;
+    let mut n = scrub_file(&s.gh, &tmp)?;
+    // What the build printed: keys and credentials go too (task 2415).
+    if crate::redactfile::file(&tmp).map_err(|e| format!("{what}: cannot redact it: {e}"))? > 0 {
+        n = fs::metadata(&tmp).map_or(n, |m| m.len());
+    }
     clear(&dest);
     fs::rename(&tmp, &dest).map_err(|e| format!("{what}: cannot keep it: {e}"))?;
     Ok(Fetched {
