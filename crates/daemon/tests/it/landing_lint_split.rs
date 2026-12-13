@@ -61,10 +61,12 @@ fn a_lint_only_red_is_split_with_lint_alone_and_the_rest_land_after_their_own_su
     let alpha = c.iter().filter(|n| *n == "alpha").count();
     // The whole batch, the split's subsets, and the survivors' own verification each ran lint.
     assert!(lint >= 3, "{c:?}");
-    // The test suite ran once: the survivors' verification. The split ran none (#2039).
-    assert_eq!(alpha, 1, "the split ran the test suite: {c:?}");
-    // A lint-only green is not the full verification an early landing needs.
-    assert!(!notes(&w).iter().any(|n| n.contains("landed early")));
+    // The split ran lint alone (#2039): the test suite ran only in the finish of each sub-batch
+    // that was green on lint ({one, bad} splits again, so {three, four} and {one} finish: two),
+    // as the red round never got as far as the suites.
+    assert_eq!(alpha, 2, "the split ran the test suite: {c:?}");
+    // A green sub-batch lands early with its own finish.
+    assert!(notes(&w).iter().any(|n| n.contains("landed early")));
 }
 
 #[test]

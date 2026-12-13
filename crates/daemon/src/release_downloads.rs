@@ -87,7 +87,10 @@ pub fn release_repos(d: &Daemon) -> Vec<Target> {
         {
             add(&p.id, api, repo, token);
         }
-        if let Some(HostCfg::Github { api, repo, token }) = &s.host {
+        if let Some(HostCfg::Github {
+            api, repo, token, ..
+        }) = &s.host
+        {
             add(&p.id, api, repo, token);
         }
     }

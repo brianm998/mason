@@ -160,12 +160,14 @@ fn run_group(template: &str, g: &str, both: &dyn Fn(&str, &str) -> String) -> St
     }
 }
 
-/// What a narrowing gives: the narrowing, its notes, the deferred picks, each binary's pick.
-type Narrowed4 = (
+/// What a narrowing gives: the narrowing, its notes, the deferred picks, each binary's pick, and
+/// the libtest filters the pick names apart from the smoke set (#2374).
+type Narrowed5 = (
     Narrow,
     Vec<String>,
     Vec<String>,
     Vec<crate::affected::BinPick>,
+    Vec<String>,
 );
 
 /// The packages of a plain whole-package group (`-p a`, `--package a -p b`, `--package=a`): one
@@ -391,7 +393,26 @@ pub fn narrow_with(
     fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
     narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
-        .map(|(n, notes, deferred, _)| (n, notes, deferred))
+        .map(|(n, notes, deferred, _, _)| (n, notes, deferred))
+}
+
+/// A narrowing, its notes, its deferred groups and the selected libtest filters.
+pub type NarrowSelected = (Narrow, Vec<String>, Vec<String>, Vec<String>);
+
+/// [`narrow_with`] that also returns the libtest filters the pick names, apart from the smoke set.
+/// Empty when any picked group runs a whole target or package, since the names of what runs are
+/// then not known (#2374).
+pub fn narrow_with_selected(
+    wt: &Path,
+    paths: &[String],
+    tests: bool,
+    smoke: bool,
+    named: &str,
+    budget: Option<&crate::affected::Budget>,
+    fine: bool,
+) -> Result<NarrowSelected, String> {
+    narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
+        .map(|(n, notes, deferred, _, selected)| (n, notes, deferred, selected))
 }
 
 /// [`narrow_with`] with how each test binary was decided (`mason check --explain`, the replay):
@@ -409,7 +430,7 @@ pub fn narrow_explained(
     old_rev: Option<&str>,
 ) -> Result<(Narrow, Vec<crate::affected::BinPick>), String> {
     narrow_with_old(wt, paths, tests, smoke, named, budget, fine, old_rev)
-        .map(|(n, _, _, bins)| (n, bins))
+        .map(|(n, _, _, bins, _)| (n, bins))
 }
 
 /// [`narrow_noted`] with the text each path is compared with taken from `old_rev`, not from the
@@ -425,7 +446,7 @@ pub fn narrow_against(
     old_rev: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
     narrow_with_old(wt, paths, tests, smoke, named, None, false, Some(old_rev))
-        .map(|(n, notes, _, _)| (n, notes))
+        .map(|(n, notes, _, _, _)| (n, notes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -438,10 +459,10 @@ fn narrow_with_old(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
     old_rev: Option<&str>,
-) -> Result<Narrowed4, String> {
+) -> Result<Narrowed5, String> {
     if !tests {
         return changed_packages(wt, paths)
-            .map(|p| (Narrow::Packages(p), vec![], vec![], vec![]))
+            .map(|p| (Narrow::Packages(p), vec![], vec![], vec![], vec![]))
             .ok_or_else(|| "no packages found for your changes".to_string());
     }
     // No path left for this suite (docs and client files only) runs the smoke set alone.
@@ -498,6 +519,7 @@ fn narrow_with_old(
         crate::affected::Pick::Some(g) => g,
         crate::affected::Pick::All { because } => return Err(because),
     };
+    let selected = crate::affected::selected_filters(&groups);
     let mut raw = vec![];
     if smoke {
         if let Ok(text) = std::fs::read_to_string(wt.join(SMOKE_FILE)) {
@@ -526,7 +548,7 @@ fn narrow_with_old(
     if runs.is_empty() {
         return Err("no test target reads what changed".to_string());
     }
-    Ok((Narrow::Targets(runs), notes, deferred, bins))
+    Ok((Narrow::Targets(runs), notes, deferred, bins, selected))
 }
 
 /// What `run_check unit` runs (a suite whose `check` is `unit`): the library unit tests of the
@@ -757,6 +779,56 @@ mod tests {
         }
     }
 
+    /// For `scripts/exit/s703.sh`: a coverage map of the fixture workspace at `origin/develop`
+    /// (the base the pick compares with) in which only `m1::one` of the `a/it` target runs
+    /// `shapes::area`, installed as the daemon's map. The fixture has no real coverage run.
+    fn probe_map(root: &Path) {
+        use crate::covtext::{fn_hashes, residue_hash};
+        use std::collections::BTreeSet;
+        let git = |args: &[&str]| mason_landing::git::run(root, args).unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut map = crate::covmap::CoverageMap::new("probe", now);
+        map.bins
+            .insert("a/it".into(), "crates/a/tests/it/main.rs".into());
+        let base_text = |f: &str| git(&["show", &format!("origin/develop:{f}")]);
+        for f in git(&["ls-tree", "-r", "--name-only", "origin/develop"]).lines() {
+            if f.ends_with(".rs") {
+                map.file_hashes
+                    .insert(f.to_string(), residue_hash(&base_text(f)));
+            }
+        }
+        let tests = [
+            (
+                "m1::one",
+                vec![
+                    "crates/a/tests/it/m1.rs::one",
+                    "crates/a/src/shapes.rs::area",
+                ],
+            ),
+            ("m1::two", vec!["crates/a/tests/it/m1.rs::two"]),
+            ("m2::one", vec!["crates/a/tests/it/m2.rs::one"]),
+            ("m2::two", vec!["crates/a/tests/it/m2.rs::two"]),
+            ("m3::one", vec!["crates/a/tests/it/m3.rs::one"]),
+            ("m3::two", vec!["crates/a/tests/it/m3.rs::two"]),
+        ];
+        for (name, fns) in tests {
+            let fns: BTreeSet<String> = fns.iter().map(|s| s.to_string()).collect();
+            for k in &fns {
+                let (file, f) = k.rsplit_once("::").unwrap_or((k, ""));
+                if let Some(h) = fn_hashes(&base_text(file)).get(f) {
+                    map.fn_hashes.insert(k.clone(), *h);
+                }
+            }
+            map.insert_test("a/it", name, &fns, &BTreeSet::new());
+        }
+        let dir = root.join(".probe-map");
+        std::fs::create_dir_all(&dir).expect("map dir");
+        std::fs::write(crate::covmap::file_in(&dir), map.encode()).expect("write map");
+        crate::covmap::set_dir(dir);
+    }
+
     /// The entry point `scripts/exit/s665.sh` drives: with `MASON_NARROW_PROBE_ROOT` set it
     /// narrows `MASON_NARROW_PROBE_PATHS` (space separated) in that workspace as the test step
     /// does and prints one `NARROW: ...` line. Without it, nothing happens.
@@ -770,6 +842,9 @@ mod tests {
         };
         let paths: Vec<String> = paths.split_whitespace().map(String::from).collect();
         let named = std::env::var("MASON_NARROW_PROBE_NAMED").unwrap_or_default();
+        if std::env::var("MASON_NARROW_PROBE_COVERED").is_ok() {
+            probe_map(Path::new(&root));
+        }
         match narrow_for(Path::new(&root), &paths, true, false, &named) {
             Ok(n) => println!("NARROW: {}", n.describe()),
             Err(why) => println!("NARROW: runs whole because {why}"),

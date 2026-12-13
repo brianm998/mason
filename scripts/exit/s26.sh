@@ -5,7 +5,7 @@
 #  1. The five templates exist, are MIT, and each mason.toml passes `mason definition check`.
 #  2. scripts/install.sh against a local fake release: a good checksum installs, a bad one
 #     installs nothing and says so, a clashing `mason` (Dart's) is named with how to resolve
-#     it, and signing is reported as not verified.
+#     it, and the signature step runs (with a stand-in minisign; the real check is s274).
 #  3. Sample Rust, Python and Swift repositories, one passing test each. For each template on
 #     each repository: `mason init --workflow T --yes` writes the setup branch (suites run once,
 #     baseline recorded, Filing notes, the starting-point sentence), the branch is merged and
@@ -60,31 +60,37 @@ esac
 tar -czf "$rel/mason-9.9.9-$tgt.tar.gz" -C "$rel/pkg" .
 sha=$( (sha256sum "$rel/mason-9.9.9-$tgt.tar.gz" 2>/dev/null || shasum -a 256 "$rel/mason-9.9.9-$tgt.tar.gz") | cut -d' ' -f1)
 echo "$sha  mason-9.9.9-$tgt.tar.gz" > "$rel/SHA256SUMS"
-inst() { bash scripts/install.sh --version 9.9.9 --base-url "file://$rel" --prefix "$1"; }
+# install.sh pins the owner's minisign key (#2248), so it refuses a release without a signature
+# and without minisign. This script is about the checksum, the clash and the tampering, so the
+# release carries a placeholder signature and a stand-in `minisign` that accepts it; that the
+# signature itself is really checked (good, bad, wrong key, unsigned) is s274, with real minisign.
+mkdir -p "$root/shim"; echo placeholder > "$rel/SHA256SUMS.minisig"
+printf '#!/bin/sh\nexit 0\n' > "$root/shim/minisign"; chmod +x "$root/shim/minisign"
+inst() { PATH="$root/shim:$PATH" bash scripts/install.sh --version 9.9.9 --base-url "file://$rel" --prefix "$1"; }
 mkdir -p "$root/clash"; printf '#!/bin/sh\necho "Bricks, templates for Dart: mason_cli 0.1"\n' > "$root/clash/mason"; chmod +x "$root/clash/mason"
 # good checksum, clashing mason first on PATH
 out=$(PATH="$root/clash:$PATH" inst "$root/p1" 2>&1) || { echo "$out" >&2; fail "install with a good checksum failed"; }
 echo "$out" | sed 's/^/  /'
 for b in mason masond step-host mason-mcp; do [ -x "$root/p1/bin/$b" ] || fail "$b was not installed"; done
-echo "$out" | grep -q 'checksum ok' || fail "no checksum confirmation"
-echo "$out" | grep -q 'signature NOT verified' || fail "signing was not reported as unverified"
-echo "$out" | grep -q 'different `mason` is first on your PATH' || fail "the clashing mason was not reported"
-echo "$out" | grep -q 'Bricks, templates for Dart' || fail "the clash did not say what the other mason is"
-echo "$out" | grep -q 'dart pub global deactivate mason_cli' || fail "the clash did not say how to resolve it"
+grep -q 'checksum ok' <<< "$out" || fail "no checksum confirmation"
+grep -q 'signature ok (minisign)' <<< "$out" || fail "the signature step did not run"
+grep -q 'different `mason` is first on your PATH' <<< "$out" || fail "the clashing mason was not reported"
+grep -q 'Bricks, templates for Dart' <<< "$out" || fail "the clash did not say what the other mason is"
+grep -q 'dart pub global deactivate mason_cli' <<< "$out" || fail "the clash did not say how to resolve it"
 # no clash: the installed one is first
 out=$(PATH="$root/p1/bin:$PATH" inst "$root/p1" 2>&1) || fail "reinstall failed"
-echo "$out" | grep -q 'the one just installed' || fail "the installed mason was not recognised: $out"
+grep -q 'the one just installed' <<< "$out" || fail "the installed mason was not recognised: $out"
 # a tampered archive installs nothing
 cp "$rel/mason-9.9.9-$tgt.tar.gz" "$root/orig.tgz"; echo junk >> "$rel/mason-9.9.9-$tgt.tar.gz"
 if out=$(inst "$root/p2" 2>&1); then fail "a tampered archive was installed"; fi
-echo "$out" | grep -q 'CHECKSUM MISMATCH' || fail "no mismatch message: $out"
+grep -q 'CHECKSUM MISMATCH' <<< "$out" || fail "no mismatch message: $out"
 [ ! -e "$root/p2/bin/mason" ] || fail "something was installed after a checksum failure"
 cp "$root/orig.tgz" "$rel/mason-9.9.9-$tgt.tar.gz"
 # a release with no checksum file is refused
 mv "$rel/SHA256SUMS" "$rel/SHA256SUMS.off"
 if inst "$root/p3" >/dev/null 2>&1; then fail "installed with no SHA256SUMS"; fi
 mv "$rel/SHA256SUMS.off" "$rel/SHA256SUMS"
-echo "PASS: checksum verified, tampering and a missing checksum refused, clash named with its fix, signing said to be unverified"
+echo "PASS: checksum verified, tampering and a missing checksum refused, clash named with its fix, the signature step run"
 
 echo "== 3. init for each template on Rust, Python and Swift samples, then a landed task"
 samples="$root/samples"; mkdir -p "$samples"
@@ -142,11 +148,11 @@ SH
   echo '{"steps": {"develop": ['"$turn,$turn,$turn"'], "review": ['"$rev,$rev,$rev"']}}' > "$p/script.json"
 
   out=$(m init --workflow "$t" --yes --no-prove --landing direct --agent-bin "$bin/fake-claude" --id sample 2>&1) || { echo "$out" >&2; fail "init failed for $t on $lang"; }
-  echo "$out" | grep -qF 'This is only a starting point. You can change anything, any time, in the monitor or in `.mason/`.' || fail "the starting-point sentence is missing ($t, $lang)"
-  echo "$out" | grep -q "$lang: 1 test(s) found, 1 passed, 0 failed" || { echo "$out" >&2; fail "the $lang suite was not run once and parsed ($t)"; }
+  grep -qF 'This is only a starting point. You can change anything, any time, in the monitor or in `.mason/`.' <<< "$out" || fail "the starting-point sentence is missing ($t, $lang)"
+  grep -q "$lang: 1 test(s) found, 1 passed, 0 failed" <<< "$out" || { echo "$out" >&2; fail "the $lang suite was not run once and parsed ($t)"; }
   br=$(git -C "$p/repo" show mason/setup:.mason/baselines.toml) || fail "no baseline on the setup branch"
-  echo "$br" | grep -q "executed = 1" && echo "$br" | grep -q "green = true" || fail "baseline not recorded: $br"
-  echo "$br" | grep -q '^seconds = ' || fail "typical time not recorded"
+  grep -q "executed = 1" <<< "$br" && grep -q "green = true" <<< "$br" || fail "baseline not recorded: $br"
+  grep -q '^seconds = ' <<< "$br" || fail "typical time not recorded"
   git -C "$p/repo" show mason/setup:AGENTS.md | grep -q 'explored: true' || fail "no Filing notes on the setup branch"
   [ ! -e "$p/repo/.mason" ] || fail "init touched the working tree"
   # The owner reviews and merges the branch, pushes it, and goes back to their own work.

@@ -60,7 +60,7 @@ when = ["development", "test_step"]
 "#;
 
 /// One line per run with the scripts it was told to run. Like the real runner it skips a script
-/// that does not exist on the tree and prints `PASS none` when it has nothing to run. While a file
+/// that does not exist on the tree and prints `NONE` when it has nothing to run. While a file
 /// `red` exists, a script that carries the edit `edited` fails; the base has no such edit.
 const RUNNER: &str = r#"#!/bin/sh
 echo "only=${MASON_EXIT_ONLY:-unset}" >> "$1/runs"
@@ -71,7 +71,7 @@ for s in $MASON_EXIT_ONLY; do
   if [ -e "$1/red" ] && grep -q edited "$s"; then echo "FAIL $(basename "$s" .sh)"; rc=1
   else echo "PASS $(basename "$s" .sh)"; fi
 done
-[ "$n" = 0 ] && echo "PASS none"
+[ "$n" = 0 ] && echo "NONE"
 exit $rc
 "#;
 
@@ -155,12 +155,13 @@ fn a_test_step_runs_only_the_script_its_change_adds_and_records_no_green_of_the_
 }
 
 #[test]
-fn a_test_step_with_no_exit_script_of_its_own_runs_none_and_is_green() {
+fn a_test_step_with_no_exit_script_of_its_own_is_not_selected_and_the_task_lands() {
+    // #2374 replaces the assertion that the runner was told `(none)` and its `PASS none` was
+    // green: an empty list is now "not run" (`NotSelected`), the runner is not started, and the
+    // task still lands.
     let fx = start(&["echo hello > hello.txt"], false);
-    let runs = fx.runs_when(1);
-    assert_eq!(runs, ["only=scripts/exit/(none)"], "{runs:?}");
-    // The runner's `PASS none` answers the suite: the task goes on to land.
     wait_state(&fx.d, fx.t, State::Landed, 240);
+    assert!(fx.runs().is_empty(), "{:?}", fx.runs());
 }
 
 #[test]

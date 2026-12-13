@@ -1,0 +1,39 @@
+2026-12-11T10:25:03.3154838Z .
+2026-12-11T10:25:03.3156321Z test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1462 filtered out; finished in 8.21s
+2026-12-11T10:25:03.3176752Z 
+2026-12-11T10:25:03.3247434Z s1715: 73 s
+2026-12-11T10:25:03.3281240Z == scripts/exit/s1733.sh
+2026-12-11T10:26:07.3407338Z 
+2026-12-11T10:26:07.3408083Z running 2 tests
+2026-12-11T10:26:07.3411994Z ..
+2026-12-11T10:26:07.3412363Z test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1864 filtered out; finished in 0.00s
+2026-12-11T10:26:07.3412872Z 
+2026-12-11T10:27:12.6284628Z 
+2026-12-11T10:27:12.6285174Z running 1 test
+2026-12-11T10:28:12.6294504Z test provider_stats::two_accounts_show_their_own_measured_figures has been running for over 60 seconds
+2026-12-11T10:28:17.7992518Z .
+2026-12-11T10:28:17.7993736Z test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1462 filtered out; finished in 65.17s
+2026-12-11T10:28:17.8021640Z 
+2026-12-11T10:28:17.8761486Z 
+2026-12-11T10:28:17.8761909Z running 2 tests
+2026-12-11T10:28:17.9531774Z ..
+2026-12-11T10:28:17.9532277Z test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+2026-12-11T10:28:17.9532599Z 
+2026-12-11T10:28:17.9570447Z OK s1733
+2026-12-11T10:28:17.9584105Z s1733: 194 s
+2026-12-11T10:28:17.9619099Z == scripts/exit/s1751.sh
+2026-12-11T10:28:22.4905402Z the clients are in parity
+2026-12-11T10:28:22.4910013Z s1751 passed
+2026-12-11T10:28:22.4923619Z s1751: 5 s
+2026-12-11T10:28:22.4958491Z == scripts/exit/s1779.sh
+2026-12-11T10:29:32.1234361Z 
+2026-12-11T10:29:32.1234917Z running 1 test
+2026-12-11T10:29:40.5109474Z .
+2026-12-11T10:29:40.5110010Z test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1462 filtered out; finished in 8.39s
+2026-12-11T10:29:40.5110347Z 
+2026-12-11T10:30:50.6379610Z 
+2026-12-11T10:30:50.6380252Z running 1 test
+2026-12-11T10:30:59.0101616Z .
+2026-12-11T10:30:59.0102105Z test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1462 filtered out; finished in 8.37s
+2026-12-11T10:30:59.0102380Z 
+2026-12-11T10:31:02.3904165Z ##[error]The operation was canceled.

@@ -542,6 +542,24 @@ pub enum CiState {
     },
 }
 
+/// What a landing's CI must show before it counts as verified (`[ci] workflow`, `[ci] required`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CiRule {
+    /// The workflow (file name or id) that must have run to its end.
+    pub workflow: Option<String>,
+    /// `<workflow name or file>/<job name>` (or a bare job name, or a commit status context):
+    /// each must be present and have succeeded.
+    pub required: Vec<String>,
+}
+
+/// The CI's answer for a landing: a verdict, or "nothing was verified" (a workflow whose jobs all
+/// skipped, a required check that never reported). The second is not red: no task is blamed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CiVerdict {
+    State(CiState),
+    NotVerified(String),
+}
+
 /// What a CI run says about some named jobs of it (decision 1329).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobVerdict {
@@ -688,6 +706,19 @@ pub trait BuildSystemAdapter: Send + Sync {
     /// tip that has runs of its own. The default is `status`.
     fn status_own(&self, run: &str, _git_ref: &str, _floor: u64) -> Result<CiState, ApiError> {
         self.status(run)
+    }
+    /// The verdict a landing waits on: like `status_own`, but green only when `rule` is met
+    /// (the configured workflow has run to its end, every required check passed, something
+    /// passed at all). Missing pieces are pending. The default is `status_own`, the rule
+    /// ignored, for systems that have no workflows or checks to name.
+    fn verdict(
+        &self,
+        run: &str,
+        git_ref: &str,
+        floor: u64,
+        _rule: &CiRule,
+    ) -> Result<CiVerdict, ApiError> {
+        self.status_own(run, git_ref, floor).map(CiVerdict::State)
     }
     /// Job counts per workflow, for display. Systems that cannot say answer empty.
     fn progress(&self, _run: &str) -> Result<CiProgress, ApiError> {

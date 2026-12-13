@@ -524,6 +524,28 @@ fn saturated_pool(x: &Facts, l: &Limits, slow: &[&(u64, String, u64)]) -> bool {
         })
 }
 
+/// The first symptom that makes a high load reading worth a finding (stage s2397, decision 2172).
+fn load_symptom(x: &Facts, l: &Limits) -> Option<String> {
+    if x.queued > 0
+        && x.free_slots
+        && x.running == 0
+        && !x.paused
+        && x.queued_oldest_ms > l.queue_idle_ms
+    {
+        return Some("work is queued, slots are free and nothing started".into());
+    }
+    if x.slot_waits.iter().any(|(_, _, ms)| *ms > l.slot_wait_ms) {
+        return Some("tasks wait long for a slot".into());
+    }
+    if x.cpu_gate_held_ms >= l.cpu_gate_ms {
+        return Some("the CPU gate has held work back".into());
+    }
+    if x.late_loops >= l.late_loops {
+        return Some("the event loop woke late repeatedly".into());
+    }
+    None
+}
+
 pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     let mut out = vec![];
     // stuck
@@ -829,18 +851,22 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     }
     // An assumed-busy reading is a placeholder, not a measurement: no finding.
     if let Some(p) = x.load_pct.filter(|p| !x.load_assumed && *p >= l.load_pct) {
-        let summary = format!("the machine is at {p}% load");
-        let evidence = match x.load_source {
-            Some(src) => vec![format!("CPU reading from {src}")],
-            None => vec![],
-        };
-        out.push(f(
-            "overloaded:load".into(),
-            "overloaded",
-            Severity::Warn,
-            summary,
-            evidence,
-        ));
+        // A high reading alone is expected during batches (stage s2397, decision 2172).
+        if let Some(sym) = load_symptom(x, l) {
+            let summary = format!("the machine is at {p}% load");
+            let mut evidence = match x.load_source {
+                Some(src) => vec![format!("CPU reading from {src}")],
+                None => vec![],
+            };
+            evidence.push(format!("with {sym}"));
+            out.push(f(
+                "overloaded:load".into(),
+                "overloaded",
+                Severity::Warn,
+                summary,
+                evidence,
+            ));
+        }
     }
     if x.stall_ms >= l.stall_ms {
         out.push(f(
@@ -1111,6 +1137,7 @@ mod tests {
         let x = Facts {
             load_pct: Some(99),
             load_source: Some("loadavg"),
+            slot_waits: vec![(3, "compile".into(), H)],
             ..Default::default()
         };
         let out = judge(&x, &l());
@@ -2065,9 +2092,71 @@ mod tests {
             load_pct: Some(100),
             load_assumed: false,
             load_source: Some("mach"),
+            slot_waits: vec![(3, "compile".into(), H)],
             ..Default::default()
         };
-        assert_eq!(keys(&judge(&x, &l())), ["overloaded:load"]);
+        assert_eq!(
+            keys(&judge(&x, &l())),
+            ["overloaded:load", "overloaded:slots"]
+        );
+    }
+
+    #[test]
+    fn loadavg_alone_is_not_a_finding() {
+        let x = Facts {
+            load_pct: Some(100),
+            load_source: Some("loadavg"),
+            ..Default::default()
+        };
+        assert!(judge(&x, &l()).is_empty());
+    }
+
+    #[test]
+    fn each_symptom_with_load_raises_it() {
+        let base = || Facts {
+            load_pct: Some(100),
+            load_source: Some("loadavg"),
+            ..Default::default()
+        };
+        let cases = [
+            Facts {
+                slot_waits: vec![(3, "compile".into(), H)],
+                ..base()
+            },
+            Facts {
+                cpu_gate_held_ms: H,
+                ..base()
+            },
+            Facts {
+                late_loops: 3,
+                ..base()
+            },
+            Facts {
+                queued: 2,
+                free_slots: true,
+                running: 0,
+                queued_oldest_ms: H,
+                ..base()
+            },
+        ];
+        for x in cases {
+            let v = judge(&x, &l());
+            let f = v.iter().find(|f| f.key == "overloaded:load").unwrap();
+            assert!(f.evidence.iter().any(|e| e.contains("loadavg")));
+            assert!(f.evidence.iter().any(|e| e.starts_with("with ")));
+        }
+    }
+
+    #[test]
+    fn a_small_symptom_is_not_one() {
+        let x = Facts {
+            load_pct: Some(100),
+            load_source: Some("loadavg"),
+            slot_waits: vec![(3, "compile".into(), 1_000)],
+            late_loops: 1,
+            ..Default::default()
+        };
+        assert!(!keys(&judge(&x, &l())).contains(&"overloaded:load".to_string()));
     }
 
     #[test]
@@ -2145,15 +2234,16 @@ mod tests {
         let x = Facts {
             stall_ms: 9_000,
             load_pct: Some(99),
+            slot_waits: vec![(3, "compile".into(), H)],
             ..Default::default()
         };
         let all = judge(&x, &l());
         let handled = vec![("overloaded:disk".to_string(), 1_000)];
         let c = l().cooldown_ms;
         let fresh_now = fresh(&all, &handled, 2_000, c);
-        assert_eq!(keys(&fresh_now), ["overloaded:load"]);
+        assert_eq!(keys(&fresh_now), ["overloaded:load", "overloaded:slots"]);
         // After the cooldown the same finding is raised again.
-        assert_eq!(fresh(&all, &handled, 1_000 + c, c).len(), 2);
+        assert_eq!(fresh(&all, &handled, 1_000 + c, c).len(), 3);
     }
 
     #[test]

@@ -32,6 +32,12 @@ public struct PendingCommand: Equatable, Sendable {
     /// The task's state and allowed actions when the command was sent.
     let baseline: String
     var viewsSeen = 0
+    /// For an answer, the text sent ("1", "2", ...), so the card can tell which option row is pending.
+    public var answerText = ""
+
+    /// How long a command may go without any result before it is given up as lost.
+    public static let answerTimeout: TimeInterval = 30
+    public static let timeoutMessage = "No answer from masond in 30 s; press again to resend"
 
     /// What the control says while this is pending.
     public var label: String {
@@ -39,6 +45,21 @@ public struct PendingCommand: Equatable, Sendable {
         case .sending: return Self.verbs(action).now
         case .accepted: return Self.verbs(action).done + ", waiting for the pipeline…"
         case .notSent: return "Not sent: reconnecting"
+        }
+    }
+
+    /// Where a refused command's reason is drawn: the decision card for an answer, the task page's
+    /// action error for the rest, the landing page's result line for batch keys. Every action
+    /// `describe` returns must have an entry (a test enumerates them).
+    public static func refusalShownAt(action: String) -> String? {
+        switch action {
+        case "answer": return "decision card"
+        case "land_now_batch": return "landing page"
+        case "approve", "reject", "retry", "cancel", "explore_anyway", "diagnose", "skip_test",
+             "skip_all_tests", "land_now", "force", "unblock", "block", "revive", "defer", "undefer",
+             "set_placement":
+            return "task page"
+        default: return nil
         }
     }
 
@@ -118,6 +139,22 @@ extension MonitorModel {
     /// The daemon's refusal of the last command about this task, shown beside its controls.
     public func actionError(task: UInt64) -> String? { actionErrors[task] }
 
+    /// What the decision card shows as a refusal: this task's error, else the last result.
+    public func cardRefusal(task: UInt64) -> String? { actionErrors[task] ?? lastResult }
+
+    /// A command that has had no result for `answerTimeout` is lost: say so and free the control.
+    /// `.accepted` and `.notSent` entries are left alone.
+    func expireUnanswered(now: Date) {
+        for (id, p) in pending where p.stage == .sending && now.timeIntervalSince(p.sent) >= PendingCommand.answerTimeout {
+            pending[id] = nil
+            if p.task & (1 << 62) != 0 {
+                lastResult = PendingCommand.timeoutMessage
+            } else {
+                actionErrors[p.task] = PendingCommand.timeoutMessage
+            }
+        }
+    }
+
     /// The sidebar's row for a task, so its page can be drawn before masond sends the task view.
     public func sidebarRow(_ task: UInt64) -> TaskRow? {
         for s in liveSidebar?.sections ?? [] {
@@ -137,11 +174,16 @@ extension MonitorModel {
     /// Records the command as pending. False when one for the same control is already in flight.
     func beginPending(_ c: inout Mason_V1_Command) -> Bool {
         guard c.id.isEmpty, let (action, task) = PendingCommand.describe(c) else { return true }
-        if pending.values.contains(where: { $0.task == task }) { return false }
+        if let other = pending.values.first(where: { $0.task == task }) {
+            let msg = "Still waiting for \(other.label) on this task"
+            if task & (1 << 62) != 0 { lastResult = msg } else { actionErrors[task] = msg }
+            return false
+        }
         nextActionId += 1
         c.id = "act:\(action):\(task):\(nextActionId)"
         actionErrors[task] = nil
         pending[c.id] = PendingCommand(id: c.id, action: action, task: task, sent: Date(), baseline: signature(task: task))
+        if case .answer(let a)? = c.body { pending[c.id]?.answerText = a.answer }
         return true
     }
 
