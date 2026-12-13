@@ -2164,6 +2164,18 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_use_line_runs_the_package_whole() {
+        let mut fx = Fx::new();
+        fx.base
+            .insert("crates/leaf/src/lib.rs".into(), "use a::X;\n".into());
+        fx.files
+            .insert("crates/leaf/src/lib.rs".into(), "use b::X;\n".into());
+        let map = fx.map();
+        let r = fx.lines(&["crates/leaf/src/lib.rs"], Some(&map));
+        assert_eq!(r, LEAF_WHOLE);
+    }
+
+    #[test]
     fn a_new_source_file_runs_its_package_whole() {
         let mut fx = Fx::new();
         let map = fx.map();
