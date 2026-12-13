@@ -1317,6 +1317,8 @@ final class MonitorCoreTests: XCTestCase {
         var inbox: [String] = []
         var waiter: CheckedContinuation<String, Error>?
         var closed = false
+        var refusalCode: Int?
+        var refusal: Int? { refusalCode }
         func open(port: UInt16) { self.port = port }
         func send(_ text: String) async throws {
             if closed { throw URLError(.networkConnectionLost) }
@@ -1494,6 +1496,33 @@ final class MonitorCoreTests: XCTestCase {
         XCTAssertTrue(model.reconnecting)
         XCTAssertNil(model.lastResult, "no error is shown")
         c.stop()
+    }
+
+    func testARefusedUpgradeSaysTheMonitorIsTooOldNotDaemonDown() async throws {
+        let model = MonitorModel()
+        let sockets = Box<[FakeSocket]>([])
+        let c = connection(model, info: { DaemonInfo(port: 7423, pid: 1, startedMs: 10) }, sockets: sockets)
+        c.start()
+        await waitUntil("the first socket") { sockets.value.count >= 1 }
+        sockets.value[0].refusalCode = 401
+        sockets.value[0].close()
+        await waitUntil("refused") { model.refusedStatus == 401 }
+        XCTAssertFalse(model.reconnecting)
+        XCTAssertFalse(model.daemonDown)
+        model.announcer.check(now: Date().addingTimeInterval(daemonDownAfter * 10))
+        XCTAssertFalse(model.announcer.daemonDown, "a refusal does not count toward daemon down")
+        let rows = model.allNotificationRows()
+        XCTAssertTrue(rows.contains { $0.text.contains("too old") && $0.text.contains("update the monitor") })
+        XCTAssertFalse(rows.contains { $0.text.contains("Daemon down") || $0.text.contains("reconnecting") })
+        c.stop()
+    }
+
+    func testNoAnswerAtAllIsStillDaemonDown() {
+        let model = MonitorModel()
+        model.disconnected(now: Date().addingTimeInterval(-60))
+        model.announcer.check(now: Date())
+        XCTAssertTrue(model.announcer.daemonDown)
+        XCTAssertNil(model.refusedStatus)
     }
 
     func testNoDaemonJsonYetKeepsRetrying() async throws {

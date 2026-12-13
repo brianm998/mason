@@ -245,7 +245,7 @@ pub fn wait_text(d: &Daemon, needs: &Needs, scheduler_text: &str) -> String {
             }
         }
     }
-    scheduler_text.to_string()
+    crate::nodewait::annotate_wait(scheduler_text, &crate::nodewait::idle_tasks())
 }
 
 /// Start reading devices, if any project wants them.

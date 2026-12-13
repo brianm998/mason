@@ -97,6 +97,7 @@ pub fn alert_text(d: &Daemon, project: &str, seen_as: Option<&str>, landing_held
 /// The `push-auth:<project>` alerts that are true now: a hold, with what the host said.
 pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let mut out = upgrade_alerts(d);
+    out.extend(credential_alerts(d));
     for p in d.store.pauses(now_ms()).unwrap_or_default() {
         if p.mode != "landing" || p.owner != PAUSE_OWNER {
             continue;
@@ -131,25 +132,150 @@ fn write_ssh_command(d: &Arc<Daemon>, project: &str, command: &str) -> Result<()
     Ok(())
 }
 
+/// What is wrong with a project's https credentials, per project, as of the last start or
+/// registration reload (the probe runs a helper, so it is not repeated with every alert pass).
+/// The text never holds what a helper answered.
+static CREDENTIALS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn credentials_map<T>(f: impl FnOnce(&mut HashMap<String, String>) -> T) -> T {
+    f(CREDENTIALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default))
+}
+
+pub fn credentials_alert_key(project: &str) -> String {
+    format!("git-credentials:{project}")
+}
+
+/// The `url` of remote `remote` in the repository's own `.git/config`, read from the file (no git
+/// run, no config command). `remote` may already be a URL.
+pub fn repo_remote_url(repo: &Path, remote: &str) -> Option<String> {
+    if remote.contains("://") {
+        return Some(remote.to_string());
+    }
+    let text = std::fs::read_to_string(repo.join(".git").join("config")).ok()?;
+    let mut inside = false;
+    for l in text.lines() {
+        let l = l.trim();
+        if l.starts_with('[') {
+            let head = l.trim_start_matches('[').split(']').next().unwrap_or("");
+            let mut it = head.splitn(2, char::is_whitespace);
+            let sect = it.next().unwrap_or("");
+            let name = it.next().unwrap_or("").trim().trim_matches('"');
+            inside = sect.eq_ignore_ascii_case("remote") && name == remote;
+        } else if inside {
+            if let Some((k, v)) = l.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("url") {
+                    return Some(v.trim().trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The line to add to the registration: the `gh` form when `gh` is on PATH.
+pub fn credential_advice(project: &str) -> String {
+    let gh = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join("gh"))
+            .find(|f| f.is_file())
+    });
+    let line = match gh {
+        Some(g) => format!(
+            "credential_helper = \"!{} auth git-credential\"",
+            g.display()
+        ),
+        None if cfg!(target_os = "macos") => "credential_helper = \"osxkeychain\"".to_string(),
+        None => "credential_helper = \"store\"".to_string(),
+    };
+    format!(
+        "add `{line}` to ~/.config/mason/projects/{project}.toml and run `mason project reload --project {project}`"
+    )
+}
+
+/// What is wrong with `p`'s credentials, if it has an http(s) remote. Needs the daemon's global
+/// git config to be in place already when `probe` is set.
+fn credential_problem(p: &crate::config::ProjectCfg, probe: bool) -> Option<String> {
+    let remote = p.remote.as_deref()?;
+    let url = repo_remote_url(&p.path, remote)?;
+    let origin = git::credential_origin(&url)?;
+    let shown = {
+        // No user part in anything shown.
+        let rest = url.split_once("://").map_or(url.as_str(), |x| x.1);
+        let rest = rest
+            .rsplit_once('@')
+            .filter(|(a, _)| !a.contains('/'))
+            .map_or(rest, |x| x.1);
+        format!("{}://{rest}", url.split("://").next().unwrap_or("https"))
+    };
+    match p.credential_helper.as_deref().filter(|h| !h.trim().is_empty()) {
+        None => Some(format!(
+            "{}: the remote {shown} is http(s) and the registration names no `credential_helper`, so MASON's git has no credentials and every push will fail (could not read Username). {}",
+            p.id,
+            credential_advice(&p.id)
+        )),
+        Some(_) if probe && !git::credential_available(&origin) => Some(format!(
+            "{}: the registration's `credential_helper` gives no password for {origin}, so pushes will fail. Check the helper (for `gh`: `gh auth status`), then run `mason project reload --project {}`",
+            p.id, p.id
+        )),
+        Some(_) => None,
+    }
+}
+
 /// Hand the registrations' git settings to the landing crate: each project's `ssh_command`, and
-/// the daemon-owned global git config (with the one `credential_helper` a registration names,
-/// for an https remote). Called at start and after a registration changes.
+/// the daemon-owned global git config (with each project's `credential_helper`, scoped to its
+/// own remote's host). Called at start and after a registration changes. Also looks again at
+/// each https project's credentials (`git-credentials:<project>` alerts).
 pub fn apply_registrations<'a>(
     data_dir: &Path,
     projects: impl Iterator<Item = &'a crate::config::ProjectCfg>,
 ) {
-    let mut helper: Option<String> = None;
-    for p in projects {
+    let mut helpers: Vec<(String, String)> = vec![];
+    let projects: Vec<&crate::config::ProjectCfg> = projects.collect();
+    for p in &projects {
         git::set_ssh_command(&p.path, p.ssh_command.clone());
-        if helper.is_none() {
-            helper = p.credential_helper.clone();
+        if let (Some(h), Some(r)) = (p.credential_helper.clone(), p.remote.as_deref()) {
+            if let Some(url) = repo_remote_url(&p.path, r) {
+                helpers.push((url, h));
+            }
         }
     }
     let file = data_dir.join("git").join("gitconfig");
-    match git::write_global_config(&file, helper.as_deref()) {
+    match git::write_global_config(&file, &helpers) {
         Ok(()) => git::set_global_config(Some(file)),
         Err(e) => tracing::warn!(error = %e, "cannot write the global git config"),
     }
+    for p in projects {
+        let problem = credential_problem(p, true);
+        credentials_map(|m| match problem {
+            Some(t) => {
+                m.insert(p.id.clone(), t);
+            }
+            None => {
+                m.remove(&p.id);
+            }
+        });
+    }
+}
+
+/// What is wrong with `project`'s credentials as of the last look, if anything.
+pub fn credential_problem_of(project: &str) -> Option<String> {
+    credentials_map(|m| m.get(project).cloned())
+}
+
+/// The `git-credentials:<project>` alerts that are true now.
+pub fn credential_alerts(d: &Daemon) -> Vec<(String, String, String)> {
+    let known: Vec<String> = d.projects().values().map(|p| p.id.clone()).collect();
+    let mut out: Vec<_> = credentials_map(|m| {
+        m.iter()
+            .filter(|(k, _)| known.contains(k))
+            .map(|(k, v)| (credentials_alert_key(k), "needs_you".to_string(), v.clone()))
+            .collect()
+    });
+    out.sort();
+    out
 }
 
 /// `core.sshCommand` in the repository's own config, read from the file (no git, no code run).
