@@ -48,6 +48,8 @@ git -C "$root/alpha" -c user.name=t -c user.email=t@t commit -q -m "release trai
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 
+# The accounting snapshot is recomputed on events: filing a task is one.
+m task add "Held" --project beta --body "x" --proposed >/dev/null
 # The snapshot is worked out on a refresh thread: wait for alpha's train to appear.
 ok=""
 for _ in $(seq 1 60); do
