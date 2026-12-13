@@ -195,7 +195,9 @@ impl DirTarget {
     }
 }
 
-/// The modules of a directory target: the `mod name;` lines of its `main.rs` that have a file
+/// The modules of a directory target. When its `main.rs` has a generated module list
+/// ([`mason_modlist::GENERATED_MARKER`]) they are the `.rs` files of its directory, by the rule the
+/// generator uses; otherwise they are the `mod name;` lines of its `main.rs` that have a file
 /// beside it and carry no `#[path]` (an included shared harness is not a module). `None` for a
 /// single-file target or one with no such module.
 fn dir_target(
@@ -205,37 +207,50 @@ fn dir_target(
 ) -> Option<DirTarget> {
     let dir = t.src.strip_suffix("/main.rs")?;
     let main = read(&t.src)?;
-    let mut mods = vec![];
-    let mut prev_path = false;
-    for line in main.lines() {
-        let l = line.trim();
-        let has_path = l.contains("#[path");
-        let decl = l
-            .strip_prefix("pub(crate) ")
-            .or_else(|| l.strip_prefix("pub "))
-            .unwrap_or(l);
-        let decl = decl.rsplit("] ").next().unwrap_or(decl);
-        if let Some(name) = decl
-            .strip_prefix("mod ")
-            .and_then(|r| r.strip_suffix(';'))
-            .map(str::trim)
-        {
-            let own = format!("{dir}/{name}.rs");
-            let sub = format!("{dir}/{name}/");
-            let mine: Vec<&String> = files
-                .iter()
-                .filter(|f| **f == own || (f.starts_with(&sub) && f.ends_with(".rs")))
-                .collect();
-            if !has_path && !prev_path && !mine.is_empty() {
-                let text = mine
-                    .iter()
-                    .map(|f| read(f).unwrap_or_default())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                mods.push((name.to_string(), text));
+    let mut names: Vec<String> = vec![];
+    if main.contains(mason_modlist::GENERATED_MARKER) {
+        let prefix = format!("{dir}/");
+        names = mason_modlist::test_modules_of(
+            files.iter().filter_map(|f| f.strip_prefix(&prefix)),
+        );
+    } else {
+        let mut prev_path = false;
+        for line in main.lines() {
+            let l = line.trim();
+            let has_path = l.contains("#[path");
+            let decl = l
+                .strip_prefix("pub(crate) ")
+                .or_else(|| l.strip_prefix("pub "))
+                .unwrap_or(l);
+            let decl = decl.rsplit("] ").next().unwrap_or(decl);
+            if let Some(name) = decl
+                .strip_prefix("mod ")
+                .and_then(|r| r.strip_suffix(';'))
+                .map(str::trim)
+            {
+                if !has_path && !prev_path {
+                    names.push(name.to_string());
+                }
             }
+            prev_path = l.starts_with("#[path") && !l.contains(';');
         }
-        prev_path = l.starts_with("#[path") && !l.contains(';');
+    }
+    let mut mods = vec![];
+    for name in names {
+        let own = format!("{dir}/{name}.rs");
+        let sub = format!("{dir}/{name}/");
+        let mine: Vec<&String> = files
+            .iter()
+            .filter(|f| **f == own || (f.starts_with(&sub) && f.ends_with(".rs")))
+            .collect();
+        if !mine.is_empty() {
+            let text = mine
+                .iter()
+                .map(|f| read(f).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n");
+            mods.push((name, text));
+        }
     }
     (!mods.is_empty()).then(|| DirTarget {
         dir: dir.to_string(),
@@ -2629,6 +2644,44 @@ mod tests {
             "{r:?}"
         );
         assert!(!r.iter().any(|l| l.contains("b::two")), "{r:?}");
+    }
+
+    #[test]
+    fn a_generated_module_list_maps_each_file_of_the_directory_to_its_module() {
+        let mut fx = with_dir();
+        let main = "crates/top/tests/it/main.rs";
+        let gen = "//! Tests.\n\nmason_it_modules::it_modules!();\n";
+        fx.base.insert(main.into(), gen.into());
+        fx.files.insert(main.into(), gen.into());
+        let t = fx.pkgs[1].tests.last().unwrap().clone();
+        let files: Vec<String> = fx.files.keys().cloned().collect();
+        let read = |p: &str| fx.files.get(p).cloned();
+        let names: Vec<String> = module_texts(&t, &files, &read)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        // No `mod` line anywhere in `main.rs`: the modules are the files beside it.
+        assert_eq!(names, ["a", "b"]);
+        // A new file is a module with no other edit.
+        let new = "crates/top/tests/it/c.rs";
+        fx.files.insert(new.into(), "#[test]\nfn three() {}\n".into());
+        let files: Vec<String> = fx.files.keys().cloned().collect();
+        let read = |p: &str| fx.files.get(p).cloned();
+        let names: Vec<String> = module_texts(&t, &files, &read)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        // A changed `a.rs` selects module `a` only, not the binary whole.
+        let map = with_dir_map(&fx);
+        fx.edit(
+            "crates/top/tests/it/a.rs",
+            "#[test]\nfn one() {\n    leaf::shapes::area();\n    let _x = 1;\n}\n",
+        );
+        let r = fx.lines(&["crates/top/tests/it/a.rs"], Some(&map));
+        assert!(r.iter().all(|l| !l.ends_with("--test it")), "{r:?}");
+        assert!(r.iter().all(|l| !l.contains("b::")), "{r:?}");
+        assert!(r.iter().any(|l| l.contains("a::")), "{r:?}");
     }
 
     /// The version 1 file: the `it` target only, per module.

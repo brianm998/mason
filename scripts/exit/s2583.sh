@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# s2583 exit test: the daemon's module lists are generated from the directories, and the lists
+# the compiled `it` binary and `mason_daemon` hold equal the files.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+cargo test -p mason-modlist
+cargo test -p mason-daemon --test it module_list::
+cargo test -p mason-daemon --test fold_recheck_beats --no-run
+# No hand-kept `mod` line is left in either list.
+if grep -Eq '^(pub )?mod [a-z0-9_]+;' crates/daemon/src/lib.rs; then
+  echo "FAIL: crates/daemon/src/lib.rs has a hand-written mod line" >&2
+  exit 1
+fi
+extra=$(grep -E '^mod [a-z0-9_]+;' crates/daemon/tests/it/main.rs | grep -v '^mod support;' || true)
+if [ -n "$extra" ]; then
+  echo "FAIL: crates/daemon/tests/it/main.rs has hand-written mod lines: $extra" >&2
+  exit 1
+fi
+echo "s2583 ok"

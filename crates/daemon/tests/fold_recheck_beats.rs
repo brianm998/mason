@@ -5,5 +5,5 @@
 
 mod support;
 
-#[path = "it/fold_recheck_beats.rs"]
+#[path = "fold_recheck_beats/body.rs"]
 mod fold_recheck_beats;

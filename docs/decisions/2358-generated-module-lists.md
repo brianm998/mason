@@ -1,0 +1,16 @@
+# 2358: Generate the daemon's module lists from the directories
+
+Status: accepted (task 2418).
+
+`crates/daemon/src/lib.rs` and `crates/daemon/tests/it/main.rs` held one hand-written `mod` line
+per file and were the most-edited files of the repository, so every batch conflicted on them, and
+a file with no line was silently never compiled. Both lists are now generated: `lib.rs` by the
+daemon's `build.rs`, `tests/it/main.rs` by the build script of a new crate, `mason-it-modules`.
+The rule (every `src/*.rs` but `lib.rs`/`main.rs` and every `src/<dir>/mod.rs`; every
+`tests/it/*.rs` but `main.rs`) lives in `mason-modlist`, which the build scripts and
+`affected::dir_target` share. The generated file defines a macro that expands to the `mod` items,
+so the files are found next to `lib.rs`/`main.rs` and a file's own submodules keep their place
+(`#[path]` would make `jobs.rs` look for its children beside itself). `it` has its own crate
+because a daemon build script that watches `tests/it` reruns on every test edit and cargo then
+rebuilds the daemon library. Rejected: a proc macro (a new file would not rebuild the target).
+`fold_recheck_beats.rs` moved out of `tests/it/` so the rule needs no exclusion list.
