@@ -944,7 +944,7 @@ Each claim has its own line in the "Enforced by" column: the path of the code or
 | | Optional OS sandbox. | `crates/adapters/src/sandbox.rs` (optional; off unless a project turns it on) |
 | A malicious PR to the pipeline itself | Fork PRs run CI with no secrets, using `pull_request` rather than `pull_request_target`. | `.github/workflows/ci.yml` |
 | | Hosted runners only, never self-hosted runners for outside PRs. | **not yet true**: `.github/workflows/ci.yml` runs on hosted images, but no check stops a workflow from naming a self-hosted runner |
-| | An owner reviews CI, gate and installer changes. | `crates/daemon/src/protect.rs` (a change to `.github/**`, gate scripts and installers holds for the owner) |
+| | An owner reviews CI, gate and installer changes. | `crates/daemon/src/protect.rs` (a change to the `.github` workflows, gate scripts and installers holds for the owner) |
 | A malicious PR to a client project | The pipeline ignores outside PRs and issues until the owner labels them. | `crates/daemon/src/intake.rs` |
 | | `.mason/` and extensions run only from the base branch, and only after hash approval. | `crates/daemon/src/protect.rs` |
 | Secrets in logs or tickets | Secrets are held as references. | **not yet true**: provider credentials are read from environment files; no check keeps them out of stored text beyond the redactor below |

@@ -815,8 +815,8 @@ fn picks(f: &str, t: &str) -> bool {
 ///
 /// `files` is every tracked path, `read` gives a file's text by its workspace-relative path and
 /// `old` the text it had at the diff base. Nothing here looks at names or words in any source:
-/// the landing batch runs the whole workspace, so what this leaves out still runs before
-/// anything reaches `develop`.
+/// the landing batch keeps this selection past a red (`narrow_past_red`), so what it leaves
+/// out is run by the nightly full test, the backstop.
 pub fn select(
     pkgs: &[Pkg],
     changed: &[String],
