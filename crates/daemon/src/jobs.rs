@@ -6816,6 +6816,11 @@ fn agent_job(c: &Ctx) {
         }
         _ => prompt,
     };
+    let prompt = if matches!(kind, StepKind::Develop | StepKind::Explore) {
+        format!("{prompt}\n\n{}", crate::cifiles::LOOKUP_HINT)
+    } else {
+        prompt
+    };
 
     // The numbers MASON reserved for this task (a task claimed before numbers existed gets
     // them now), stated as facts in every explore and develop prompt. A review is told the

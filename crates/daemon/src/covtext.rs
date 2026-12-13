@@ -427,6 +427,239 @@ pub fn residue_only_new_items(old: &str, new: &str) -> bool {
     !added.is_empty() && added.values().all(|u| plain_new_item(u))
 }
 
+/// What a change outside the functions of one file comes to, item by item (decision 2292).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ItemsChange {
+    /// The items whose text differs (or that came or went), as `kind name`: `struct Config`.
+    pub items: Vec<String>,
+    /// The words code must contain to reach a changed item: its name (old and new), and for a
+    /// struct or enum the names of the fields and variants on the lines that differ.
+    pub words: BTreeSet<String>,
+}
+
+/// The residue change when it can be told per item, else why the whole file counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResidueChange {
+    Items(ItemsChange),
+    WholeFile(String),
+}
+
+/// Attributes a changed type may carry and still be judged by its name: a derive of these adds
+/// nothing a function not naming the type could reach.
+const QUIET_DERIVES: &[&str] = &["Debug", "Clone", "Copy", "Default", "PartialEq", "Eq"];
+
+const ITEM_KEYWORDS: &[&str] = &["struct", "enum", "union", "const", "static", "type"];
+
+fn ident_at_start(l: &str) -> Option<&str> {
+    let end = l
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(l.len());
+    (end > 0).then(|| &l[..end])
+}
+
+fn strip_vis(l: &str) -> &str {
+    let mut h = l.trim_start();
+    if let Some(r) = h.strip_prefix("pub") {
+        if r.is_empty() || r.starts_with(char::is_whitespace) || r.starts_with('(') {
+            h = r.trim_start();
+            if h.starts_with('(') {
+                h = h.split_once(')').map_or("", |(_, r)| r.trim_start());
+            }
+        }
+    }
+    h
+}
+
+/// The kind and name of a residue item from its head line: `struct Config`, `const N`. `None` for
+/// everything else (`impl`, `trait`, `macro_rules!`, `extern`, a bare macro call, ...).
+fn item_name(head: &str) -> Option<(&'static str, String)> {
+    let h = strip_vis(head);
+    let word = ident_at_start(h)?;
+    let kind = ITEM_KEYWORDS.iter().find(|k| **k == word)?;
+    let rest = h[word.len()..].trim_start();
+    let rest = rest.strip_prefix("mut ").map_or(rest, str::trim_start);
+    let name = ident_at_start(rest)?;
+    if name == "_" {
+        return None;
+    }
+    Some((kind, name.to_string()))
+}
+
+/// The residue split into named items. `Err` says why it cannot be: an item it cannot name keeps
+/// its text as an `other` entry, kept in order.
+type NamedItems = (BTreeMap<String, Vec<String>>, Vec<Vec<String>>);
+
+fn residue_items(text: &str) -> Result<NamedItems, String> {
+    let units = residue_units(text);
+    let mut groups: Vec<(usize, Vec<String>)> = vec![];
+    for (l, it) in units {
+        match groups.last_mut() {
+            Some((i, g)) if *i == it => g.push(l),
+            _ => groups.push((it, vec![l])),
+        }
+    }
+    let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut other = vec![];
+    for (_, g) in groups {
+        let head = g.iter().find(|l| !is_attr(l));
+        match head.and_then(|h| item_name(h)) {
+            Some((kind, name)) => {
+                let key = format!("{kind} {name}");
+                if named.insert(key.clone(), g).is_some() {
+                    return Err(format!("`{key}` is defined more than once in the file"));
+                }
+            }
+            None => other.push(g),
+        }
+    }
+    Ok((named, other))
+}
+
+fn attrs_of(lines: &[String]) -> Vec<&str> {
+    lines
+        .iter()
+        .map(String::as_str)
+        .take_while(|l| is_attr(l))
+        .collect()
+}
+
+/// Is every attribute of the item one that adds no behaviour beyond the item's own text?
+fn quiet_attrs(attrs: &[&str]) -> bool {
+    attrs.iter().all(|a| {
+        let Some(inner) = a.strip_prefix("#[") else {
+            return false;
+        };
+        let name = inner.split(['(', ']', '=']).next().unwrap_or("").trim();
+        match name {
+            "derive" => inner
+                .split_once('(')
+                .map_or("", |(_, r)| r)
+                .split(')')
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .map(|d| d.trim().rsplit("::").next().unwrap_or("").trim())
+                .filter(|d| !d.is_empty())
+                .all(|d| QUIET_DERIVES.contains(&d)),
+            "doc" | "allow" | "warn" | "must_use" | "deprecated" => true,
+            _ => false,
+        }
+    })
+}
+
+/// Compare what `old` and `new` hold outside their functions item by item. A struct, enum, union,
+/// const, static or type alias that changed, came or went is an item; the words reaching it are
+/// its name and the names of the fields or variants that differ. Anything else that changed (an
+/// `impl` header, a trait, a `macro_rules!`, an item that cannot be named, a changed attribute
+/// other than a quiet derive, a tuple struct) makes the whole file count, with the reason.
+pub fn residue_change(old: &str, new: &str) -> ResidueChange {
+    let whole = |why: &str| ResidueChange::WholeFile(why.to_string());
+    let ((on, oo), (nn, no)) = match (residue_items(old), residue_items(new)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return ResidueChange::WholeFile(e),
+    };
+    if oo != no {
+        return whole("an impl, trait, macro or unnamed item changed");
+    }
+    let mut out = ItemsChange::default();
+    let keys: BTreeSet<&String> = on.keys().chain(nn.keys()).collect();
+    for k in keys {
+        let (o, n) = (on.get(k), nn.get(k));
+        if o == n {
+            continue;
+        }
+        let empty = vec![];
+        let (ol, nl) = (o.unwrap_or(&empty), n.unwrap_or(&empty));
+        let (oa, na) = (attrs_of(ol), attrs_of(nl));
+        if (o.is_some() && !quiet_attrs(&oa)) || (n.is_some() && !quiet_attrs(&na)) {
+            return ResidueChange::WholeFile(format!(
+                "`{k}` has an attribute that can change behaviour"
+            ));
+        }
+        let (kind, name) = k.split_once(' ').unwrap_or(("", k));
+        out.items.push(k.clone());
+        out.words.insert(name.to_string());
+        if matches!(kind, "struct" | "enum" | "union") {
+            let body = |l: &[String]| -> Vec<String> {
+                l.iter().filter(|x| !is_attr(x)).cloned().collect()
+            };
+            let (ob, nb) = (body(ol), body(nl));
+            let tuple = |b: &[String]| {
+                b.first()
+                    .is_some_and(|h| h.split(['{', ';']).next().unwrap_or("").contains('('))
+            };
+            if tuple(&ob) || tuple(&nb) {
+                return ResidueChange::WholeFile(format!("`{k}` is a tuple struct"));
+            }
+            let (os, ns): (BTreeSet<&String>, BTreeSet<&String>) =
+                (ob.iter().collect(), nb.iter().collect());
+            for l in os.symmetric_difference(&ns) {
+                let l = strip_vis(l);
+                if let Some(w) = ident_at_start(l) {
+                    if !ITEM_KEYWORDS.contains(&w) {
+                        out.words.insert(w.to_string());
+                    }
+                }
+            }
+        }
+    }
+    ResidueChange::Items(out)
+}
+
+/// The identifiers each function of `text` names, by bare name (functions of one name pool
+/// theirs), with those of the headers of the blocks around it (an `impl Config {` names `Config`
+/// for the methods in it). Comments do not count; string contents do (a word in a string widens a
+/// pick, never narrows it).
+pub fn fn_mentions(text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let code = code_lines(text);
+    let masked = masked_lines(text);
+    let idents = |l: &str, into: &mut BTreeSet<String>| {
+        let mut cur = String::new();
+        for c in l.chars().chain(std::iter::once(' ')) {
+            if c.is_alphanumeric() || c == '_' {
+                cur.push(c);
+            } else if !cur.is_empty() {
+                into.insert(std::mem::take(&mut cur));
+            }
+        }
+    };
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, a, _, z) in spans_with_attrs(text, &code) {
+        let set = out.entry(name).or_default();
+        for l in &code[a as usize - 1..(z as usize).min(code.len())] {
+            idents(l, set);
+        }
+        // The blocks around it: walk up, matching braces, to each line that opens one.
+        let mut bal = 0i32;
+        let mut i = a as usize - 1;
+        while i > 0 {
+            i -= 1;
+            let m = &masked[i];
+            for ch in m.chars().rev() {
+                match ch {
+                    '}' => bal += 1,
+                    '{' if bal > 0 => bal -= 1,
+                    '{' => {
+                        let mut h = i;
+                        idents(&code[h], set);
+                        while h > 0 {
+                            let p = &masked[h - 1];
+                            if p.is_empty() || p.ends_with([';', '{', '}']) || is_attr(p) {
+                                break;
+                            }
+                            h -= 1;
+                            idents(&code[h], set);
+                        }
+                        bal = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The names of the functions of `text` that are tests: an attribute above them ends in `test`
 /// (`#[test]`, `#[tokio::test]`, `#[tokio::test(flavor = "x")]`).
 pub fn test_fns(text: &str) -> BTreeSet<String> {
@@ -459,6 +692,9 @@ pub struct Change {
     pub residue: bool,
     /// The residue differs only by whole new plain items ([`residue_only_new_items`]).
     pub residue_new_items: bool,
+    /// For a residue change: what it comes to item by item, or why the whole file counts
+    /// ([`residue_change`]).
+    pub residue_items: Option<ResidueChange>,
     /// There was no old text: the file is new.
     pub is_new: bool,
     /// There is no new text: the file is gone.
@@ -494,6 +730,9 @@ pub fn compare(old: Option<&str>, new: Option<&str>) -> Change {
     c.residue = matches!((old, new), (Some(o), Some(n)) if residue_hash(o) != residue_hash(n));
     c.residue_new_items =
         c.residue && matches!((old, new), (Some(o), Some(n)) if residue_only_new_items(o, n));
+    if let (true, Some(o), Some(n)) = (c.residue, old, new) {
+        c.residue_items = Some(residue_change(o, n));
+    }
     if let Some(t) = new {
         c.tests = test_fns(t).intersection(&c.fns).cloned().collect();
     }
@@ -640,5 +879,73 @@ mod tests {
             compare(Some(a), Some(b)).fns,
             BTreeSet::from(["new".to_string()])
         );
+    }
+
+    fn items(old: &str, new: &str) -> ItemsChange {
+        match residue_change(old, new) {
+            ResidueChange::Items(i) => i,
+            ResidueChange::WholeFile(w) => panic!("whole file: {w}"),
+        }
+    }
+
+    fn whole(old: &str, new: &str) -> String {
+        match residue_change(old, new) {
+            ResidueChange::WholeFile(w) => w,
+            ResidueChange::Items(i) => panic!("items: {i:?}"),
+        }
+    }
+
+    const CFG: &str = "pub struct Config {\n    pub a: u32,\n}\npub const N: u32 = 1;\nfn f() {}\n";
+
+    #[test]
+    fn a_changed_struct_field_is_one_item_named_with_its_field() {
+        let new = CFG.replace("pub a: u32,", "pub a: u32,\n    pub extra: bool,");
+        let i = items(CFG, &new);
+        assert_eq!(i.items, vec!["struct Config".to_string()]);
+        assert_eq!(
+            i.words,
+            BTreeSet::from(["Config".to_string(), "extra".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_renamed_const_names_the_old_and_the_new() {
+        let new = CFG.replace("pub const N:", "pub const M:");
+        let i = items(CFG, &new);
+        assert_eq!(i.items, vec!["const M".to_string(), "const N".to_string()]);
+        assert_eq!(i.words, BTreeSet::from(["M".to_string(), "N".to_string()]));
+    }
+
+    #[test]
+    fn impl_headers_traits_macros_and_risky_attributes_make_the_file_count() {
+        let a = "struct X;\nimpl Tr for X {\n    fn f(&self) {}\n}\n";
+        let b = a.replace("impl Tr for X", "impl Other for X");
+        assert!(whole(a, &b).contains("impl"));
+        let t = "trait T {\n    fn a();\n}\n";
+        assert!(whole(t, &t.replace("fn a();", "fn a(); fn b();")).contains("trait"));
+        let m = "macro_rules! m {\n    () => { 1 };\n}\n";
+        assert!(whole(m, &m.replace('1', "2")).contains("macro"));
+        let d = "#[derive(Debug)]\nstruct S {\n    a: u32,\n}\n";
+        let e = "#[derive(Debug, Serialize)]\nstruct S {\n    a: u32,\n}\n";
+        assert!(whole(d, e).contains("attribute"));
+        let q = "struct P(u32);\n";
+        assert!(whole(q, "struct P(u64);\n").contains("tuple"));
+    }
+
+    #[test]
+    fn compare_carries_the_item_change() {
+        let new = CFG.replace("pub a: u32,", "pub a: u64,");
+        let c = compare(Some(CFG), Some(&new));
+        assert!(c.residue);
+        assert!(matches!(c.residue_items, Some(ResidueChange::Items(_))));
+        assert!(compare(Some(CFG), Some(CFG)).residue_items.is_none());
+    }
+
+    #[test]
+    fn mentions_include_the_block_headers_around_a_method() {
+        let t = "struct Config {\n    a: u32,\n}\nimpl Config {\n    fn get(&self) -> u32 {\n        self.a\n    }\n}\nfn free() {\n    other();\n}\n";
+        let m = fn_mentions(t);
+        assert!(m["get"].contains("Config") && m["get"].contains("a"));
+        assert!(m["free"].contains("other") && !m["free"].contains("Config"));
     }
 }

@@ -474,6 +474,32 @@ pub struct HeldProposal {
     pub last_at: u64,
 }
 
+/// The owner's standing approval of protected-file changes in one project (#2496).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandingApproval {
+    pub project: u64,
+    pub by: String,
+    pub at: u64,
+    /// `None`: until the owner turns it off.
+    pub expires_at: Option<u64>,
+}
+
+impl StandingApproval {
+    /// Is it in force at `now_ms`? An expired grant counts as none.
+    pub fn live_at(&self, now_ms: u64) -> bool {
+        self.expires_at.is_none_or(|e| now_ms < e)
+    }
+}
+
+fn standing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingApproval> {
+    Ok(StandingApproval {
+        project: r.get::<_, i64>(0)? as u64,
+        by: r.get(1)?,
+        at: r.get::<_, i64>(2)? as u64,
+        expires_at: r.get::<_, Option<i64>>(3)?.map(|e| e as u64),
+    })
+}
+
 /// A self-change waiting for (or given) the owner's approval.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoldRow {
@@ -4978,6 +5004,73 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()
+        })
+    }
+
+    /// Turn on the owner's standing approval of protected-file changes for a project (#2496).
+    /// `expires_at` is a wall-clock time in ms, or `None` until the owner turns it off. A new
+    /// grant replaces the one there.
+    pub fn set_standing_approval(
+        &self,
+        project: u64,
+        who: &str,
+        now_ms: u64,
+        expires_at: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let w = who.to_string();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO standing_approvals(project, by, at, expires_at) VALUES (?1,?2,?3,?4)",
+                params![project as i64, w, now_ms as i64, expires_at.map(|e| e as i64)],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Remove a project's standing approval; true if there was a row.
+    pub fn clear_standing_approval(&self, project: u64) -> Result<bool, StoreError> {
+        self.write(move |c| {
+            Ok(c.execute(
+                "DELETE FROM standing_approvals WHERE project = ?1",
+                params![project as i64],
+            )? > 0)
+        })
+    }
+
+    /// The project's standing approval as stored, expired or not.
+    pub fn standing_approval_row(
+        &self,
+        project: u64,
+    ) -> Result<Option<StandingApproval>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT project, by, at, expires_at FROM standing_approvals WHERE project = ?1",
+                params![project as i64],
+                standing_row,
+            )
+            .optional()
+        })
+    }
+
+    /// The project's standing approval if it is live at `now_ms`: an expired one counts as none.
+    pub fn standing_approval(
+        &self,
+        project: u64,
+        now_ms: u64,
+    ) -> Result<Option<StandingApproval>, StoreError> {
+        Ok(self
+            .standing_approval_row(project)?
+            .filter(|s| s.live_at(now_ms)))
+    }
+
+    /// Every stored standing approval, expired or not.
+    pub fn standing_approvals(&self) -> Result<Vec<StandingApproval>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT project, by, at, expires_at FROM standing_approvals ORDER BY project",
+            )?;
+            let rows = st.query_map([], standing_row)?;
+            rows.collect()
         })
     }
 
