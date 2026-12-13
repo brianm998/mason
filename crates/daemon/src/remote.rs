@@ -9887,6 +9887,9 @@ mod tests {
         zips: std::collections::BTreeMap<u32, PathBuf>,
         lost: Vec<u32>,
         shas: Mutex<Vec<String>>,
+        /// The wave (0-based) whose run never ends by itself: it completes once cancelled.
+        hang_wave: Option<usize>,
+        cancels: Mutex<u32>,
     }
 
     impl ShardGh {
@@ -9910,11 +9913,24 @@ mod tests {
         fn send(&self, r: &Request) -> Result<Response, Transport> {
             let u = r.url.as_str();
             let run = |branch: &str| {
-                serde_json::json!({"id": 77, "status": "completed", "conclusion": "success",
+                let hung = self
+                    .hang_wave
+                    .is_some_and(|w| self.shas.lock().unwrap().len() == w + 1)
+                    && *self.cancels.lock().unwrap() == 0;
+                let status = if hung { "in_progress" } else { "completed" };
+                serde_json::json!({"id": 77, "status": status, "conclusion": "success",
                     "head_branch": branch, "event": "push",
                     "html_url": "https://github.com/o/r/actions/runs/77",
                     "created_at": "2026-11-20T10:00:00Z"})
             };
+            if r.method == "POST" && u.ends_with("/cancel") {
+                *self.cancels.lock().unwrap() += 1;
+                return Ok(Response {
+                    status: 202,
+                    headers: vec![],
+                    body: "{}".into(),
+                });
+            }
             if r.method == "POST" && u.ends_with("/dispatches") {
                 return Ok(Response {
                     status: 204,
@@ -9930,14 +9946,23 @@ mod tests {
                     .split('&')
                     .next()
                     .unwrap();
-                let mut shas = self.shas.lock().unwrap();
-                if !shas.iter().any(|s| s == sha) {
-                    shas.push(sha.to_string());
+                {
+                    let mut shas = self.shas.lock().unwrap();
+                    if !shas.iter().any(|s| s == sha) {
+                        shas.push(sha.to_string());
+                    }
                 }
                 return ok(serde_json::json!({"workflow_runs": [run(&self.branch())]}));
             }
             if u.ends_with("/actions/runs/77") {
                 return ok(run(&self.branch()));
+            }
+            if u.contains("/actions/runs/77/jobs") {
+                // Only a run that is still out has jobs worth reading: one a runner took.
+                let status = run(&self.branch())["status"].clone();
+                return ok(serde_json::json!({"jobs": [{"id": 9000, "name": "run (1)",
+                    "status": status, "started_at": "2026-11-20T10:00:06Z",
+                    "completed_at": null}]}));
             }
             if u.contains("/actions/runs/77/artifacts") {
                 let rerun = self.branch().contains("-s1");
@@ -9988,6 +10013,16 @@ mod tests {
         lost: Vec<u32>,
         width: u32,
     ) -> (Finished, Arc<ShardGh>, Repo) {
+        run_shards_hanging(outputs, lost, width, None)
+    }
+
+    /// [`run_shards`] where the run of wave `hang_wave` (0-based) never ends until cancelled.
+    fn run_shards_hanging(
+        outputs: &[(&str, i32)],
+        lost: Vec<u32>,
+        width: u32,
+        hang_wave: Option<usize>,
+    ) -> (Finished, Arc<ShardGh>, Repo) {
         let r = repo();
         token();
         let mut zips = std::collections::BTreeMap::new();
@@ -10001,6 +10036,8 @@ mod tests {
             zips,
             lost,
             shas: Mutex::new(vec![]),
+            hang_wave,
+            cancels: Mutex::new(0),
         });
         let site = Site {
             cwd: r.wt.clone(),
@@ -10095,6 +10132,21 @@ mod tests {
         assert_eq!(shas.len(), 2, "{shas:?}");
         assert_eq!(matrix_of(&gh, &r, &shas[0]), serde_json::json!([1, 2]));
         assert_eq!(matrix_of(&gh, &r, &shas[1]), serde_json::json!([3, 4]));
+    }
+
+    #[test]
+    fn a_wave_cut_off_at_its_limit_ends_the_whole_split_as_timed_out() {
+        // Wave two of two never ends: it is cancelled at its limit, no later wave or rerun
+        // follows, and the answer says it was cut off (decision 2437).
+        let (f, gh, _) = run_shards_hanging(
+            &[(A, 0), (C, 0), (D, 0), ("test e ... ok\n", 0)],
+            vec![],
+            2,
+            Some(1),
+        );
+        assert!(f.timed_out, "{f:?}");
+        assert_eq!(*gh.cancels.lock().unwrap(), 1);
+        assert_eq!(gh.shas.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -10945,6 +10997,8 @@ mod tests {
             zips,
             lost: vec![],
             shas: Mutex::new(vec![]),
+            hang_wave: None,
+            cancels: Mutex::new(0),
         });
         let mut s = site(
             &r,
