@@ -401,6 +401,31 @@ pub struct BatchRow {
     pub base_tip: String,
 }
 
+/// One entry of a batch into a landing step (`mason_core::landing_step`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchStepRow {
+    pub batch: u64,
+    /// The step's stable id: `forming`, `merging`, `lint`, ... `ended`.
+    pub step: String,
+    pub round: u64,
+    pub entered_at: u64,
+    /// `None` while the step is open.
+    pub left_at: Option<u64>,
+    /// `done`, `failed`, `interrupted`, `skipped`; for `ended`, how the batch ended.
+    pub outcome: String,
+}
+
+fn batch_step_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BatchStepRow> {
+    Ok(BatchStepRow {
+        batch: r.get::<_, i64>(0)? as u64,
+        step: r.get(1)?,
+        round: r.get::<_, i64>(2)? as u64,
+        entered_at: r.get::<_, i64>(3)? as u64,
+        left_at: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+        outcome: r.get(5)?,
+    })
+}
+
 /// What a batch in its first verification kept so a restarted daemon can reopen it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeRow {
@@ -4235,6 +4260,149 @@ impl Store {
         })
     }
 
+    // ---- landing steps (#2657) ----
+
+    /// Enter a landing step. The caller ends the one before it with [`Store::end_batch_step`].
+    pub fn add_batch_step(
+        &self,
+        batch: u64,
+        step: &str,
+        round: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let s = step.to_string();
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO batch_steps(batch, step, round, entered_at) VALUES (?1,?2,?3,?4)",
+                params![batch as i64, s, round as i64, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// End the batch's open step (there is at most one) with `outcome`. Returns the step that
+    /// was open and its round.
+    pub fn end_batch_step(
+        &self,
+        batch: u64,
+        outcome: &str,
+        now_ms: u64,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let o = outcome.to_string();
+        self.write(move |c| {
+            let open: Option<(String, i64)> = c
+                .query_row(
+                    "SELECT step, round FROM batch_steps WHERE batch=?1 AND left_at IS NULL
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![batch as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            c.execute(
+                "UPDATE batch_steps SET left_at=?3, outcome=?2 WHERE batch=?1 AND left_at IS NULL",
+                params![batch as i64, o, now_ms as i64],
+            )?;
+            Ok(open.map(|(s, r)| (s, r as u64)))
+        })
+    }
+
+    /// Record which of the batch's optional steps do not apply: `skipped` entries replace any
+    /// earlier ones, so a later round decides again.
+    pub fn set_batch_plan(
+        &self,
+        batch: u64,
+        round: u64,
+        skipped: &[&str],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let sk: Vec<String> = skipped.iter().map(|s| s.to_string()).collect();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM batch_steps WHERE batch=?1 AND outcome='skipped'",
+                params![batch as i64],
+            )?;
+            for s in sk {
+                c.execute(
+                    "INSERT INTO batch_steps(batch, step, round, entered_at, left_at, outcome)
+                     VALUES (?1,?2,?3,?4,?4,'skipped')",
+                    params![batch as i64, s, round as i64, now_ms as i64],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Every step entry of one batch, in the order they were made.
+    pub fn batch_steps(&self, batch: u64) -> Result<Vec<BatchStepRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT batch, step, round, entered_at, left_at, outcome FROM batch_steps
+                 WHERE batch = ?1 ORDER BY rowid",
+            )?;
+            let rows = st.query_map(params![batch as i64], batch_step_row)?;
+            rows.collect()
+        })
+    }
+
+    /// Every step entry of the project's newest `limit` batches, oldest first within a batch.
+    pub fn project_batch_steps(
+        &self,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<BatchStepRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT batch, step, round, entered_at, left_at, outcome FROM batch_steps
+                 WHERE batch IN (SELECT id FROM batches WHERE project = ?1 ORDER BY id DESC LIMIT ?2)
+                 ORDER BY batch, rowid",
+            )?;
+            let rows = st.query_map(params![p, limit], batch_step_row)?;
+            rows.collect()
+        })
+    }
+
+    /// The batches with a step open: a batch in its post-land tier has a finished row but is
+    /// still live.
+    pub fn batches_with_open_step(&self) -> Result<Vec<u64>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT batch FROM batch_steps WHERE left_at IS NULL ORDER BY batch",
+            )?;
+            let rows = st.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+            rows.collect()
+        })
+    }
+
+    /// The daemon left these batches: end their open step as interrupted and, for a batch that
+    /// is not coming back, enter `ended` with `ending`.
+    fn close_steps_in(
+        c: &rusqlite::Connection,
+        batch: u64,
+        ending: Option<&str>,
+        now_ms: u64,
+    ) -> rusqlite::Result<()> {
+        c.execute(
+            "UPDATE batch_steps SET left_at=?2, outcome='interrupted' WHERE batch=?1 AND left_at IS NULL",
+            params![batch as i64, now_ms as i64],
+        )?;
+        if let Some(e) = ending {
+            let has: i64 = c.query_row(
+                "SELECT COUNT(*) FROM batch_steps WHERE batch=?1 AND step='ended'",
+                params![batch as i64],
+                |r| r.get(0),
+            )?;
+            if has == 0 {
+                c.execute(
+                    "INSERT INTO batch_steps(batch, step, round, entered_at, left_at, outcome)
+                     VALUES (?1,'ended',(SELECT COALESCE(MAX(round),0) FROM batch_steps WHERE batch=?1),?2,?2,?3)",
+                    params![batch as i64, now_ms as i64, e],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Newest first.
     pub fn batches(&self, project: Option<&str>, limit: u32) -> Result<Vec<BatchRow>, StoreError> {
         let p = project.map(String::from);
@@ -4513,6 +4681,9 @@ impl Store {
                  WHERE project=?1 AND finished_at IS NULL",
                 params![p, now_ms as i64],
             )?;
+            for id in &ids {
+                Self::close_steps_in(c, *id, Some("abandoned"), now_ms)?;
+            }
             Ok(ids)
         })
     }
@@ -4571,11 +4742,14 @@ impl Store {
     pub fn abandon_batch(&self, id: u64, note: &str, now_ms: u64) -> Result<(), StoreError> {
         let n = note.to_string();
         self.write(move |c| {
-            c.execute(
+            let n = c.execute(
                 "UPDATE batches SET phase='abandoned', note=?2, finished_at=?3 WHERE id=?1 AND finished_at IS NULL",
                 params![id as i64, n, now_ms as i64],
-            )
-            .map(|_| ())
+            )?;
+            if n > 0 {
+                Self::close_steps_in(c, id, Some("abandoned"), now_ms)?;
+            }
+            Ok(())
         })
     }
 

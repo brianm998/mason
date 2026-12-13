@@ -345,7 +345,9 @@ fn a_pr_wait_shows_the_hosts_checks_and_the_batch_phases_on_each_member() {
     for t in [a, b] {
         let p = seen(t).unwrap();
         assert_eq!(p.unit, "phases", "{p:?}");
-        assert_eq!(p.total.value, 4, "{p:?}");
+        // The total is the batch's own steps (forming, merging, what its suites plan,
+        // promoting), not a fixed four (#2657).
+        assert!(p.total.value >= 3, "{p:?}");
         // The message is whatever the batch said last: its phase, or (each poll of the host's
         // checks) the check that is running. Which one a read catches depends on timing.
         assert!(

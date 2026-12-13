@@ -3490,7 +3490,30 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .iter()
                 .map(|b| {
                     let (lines, warning) = suites.remove(&b.id).unwrap_or_default();
+                    // The canonical landing step the batch is in, and every step it plans or
+                    // has entered (#2657).
+                    let entries = crate::landing::step_entries(
+                        &d2.store.batch_steps(b.id).unwrap_or_default(),
+                    );
+                    let (cur, steps) = crate::views::step_report(&entries);
+                    let step_line = mason_core::landing_step::line(&entries);
+                    let step = cur.map(|c| json!({
+                        "id": c.id, "name": c.name, "index": c.index, "total": c.total,
+                        "round": c.round, "entered_ms": c.entered_ms,
+                    }));
+                    let ended = entries
+                        .iter()
+                        .find(|e| e.step == mason_core::landing_step::StepId::Ended)
+                        .map(|e| e.outcome.clone());
+                    let steps: Vec<Value> = steps
+                        .iter()
+                        .map(|x| json!({
+                            "id": x.id, "name": x.name, "state": x.state, "round": x.round,
+                            "entered_ms": x.entered_ms, "left_ms": x.left_ms, "outcome": x.outcome,
+                        }))
+                        .collect();
                     json!({
+                        "step": step, "step_line": step_line, "steps": steps, "ended": ended,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,
