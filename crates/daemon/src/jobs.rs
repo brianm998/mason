@@ -9643,6 +9643,13 @@ fn land_job(c: &Ctx) {
             if wait_while_paused(c).is_err() {
                 return;
             }
+            // Or the batch held its conflict resolution for the owner (task 2393).
+            if matches!(
+                crate::selfguard::wait_for_resolution_hold(c),
+                crate::selfguard::Gate::Gone
+            ) {
+                return;
+            }
             continue;
         }
         break v;

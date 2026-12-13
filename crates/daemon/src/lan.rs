@@ -100,9 +100,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+    // The system generator through ring: `/dev/urandom` does not exist on Windows, where
+    // opening it failed masond's start with os error 3 (#2552).
+    use ring::rand::SecureRandom;
     let mut buf = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    ring::rand::SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| std::io::Error::other("the system random generator failed"))?;
     Ok(buf)
 }
 

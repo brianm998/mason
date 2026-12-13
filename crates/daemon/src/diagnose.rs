@@ -1699,6 +1699,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
             )
         })
         .chain(crate::diagcause::alerts(d))
+        .chain(crate::deferred::alerts(d))
         .chain(no_verdict_alert(
             &d.store.diagnoses(None).unwrap_or_default(),
         ))

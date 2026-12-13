@@ -4,13 +4,18 @@ description: Pin Xcode, install XcodeGen and cache XcodeGen and SwiftPM for the 
 runs:
   using: composite
   steps:
-    # One Xcode, installed on the macos-15 runner image; fails loudly if the image drops it.
+    # One Xcode for ios.yml and ios-testflight.yml: the newest Xcode 26.x on the macos-26 runner
+    # image. Xcode 16.4 (macos-15) segfaulted in SILGen on the Release build (docs/decisions/2300).
+    # Fails loudly if the image has none.
     - name: Select Xcode
       shell: bash
       run: |
         set -euo pipefail
-        xcode=/Applications/Xcode_16.4.app
-        test -d "$xcode" || { echo "$xcode is not on this runner image" >&2; ls /Applications | grep -i xcode >&2 || true; exit 1; }
+        xcode=""
+        for d in /Applications/Xcode_26*.app; do
+          if [ -d "$d" ]; then xcode="$d"; fi
+        done
+        test -n "$xcode" || { echo "no Xcode 26.x on this runner image" >&2; ls /Applications | grep -i xcode >&2 || true; exit 1; }
         sudo xcode-select -s "$xcode/Contents/Developer"
         xcodebuild -version
     - name: Cache XcodeGen

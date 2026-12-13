@@ -1758,7 +1758,10 @@ fn context_runs_apply_on_the_step_before_and_merge_a_replayed_session() {
     let (_d, p) = db();
     {
         let mut c = Connection::open(&p).unwrap();
-        migrations::migrate_to(&mut c, migrations::SCHEMA_VERSION - 1).unwrap();
+        // The step before the one that creates `context_runs`, wherever later steps are appended.
+        let before = migrations::step_containing("CREATE TABLE context_runs")
+            .expect("the context_runs step exists");
+        migrations::migrate_to(&mut c, before).unwrap();
     }
     let s = Store::open(&p).unwrap();
     let row = |session: &str, peak_used, final_used, compactions, at_ms| ContextRun {

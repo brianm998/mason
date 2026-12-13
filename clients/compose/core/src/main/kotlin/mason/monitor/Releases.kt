@@ -21,9 +21,14 @@ object Releases {
 
     /** The trains to draw: the view's own, or one stand-in train carrying the project's setup state when the view has none. */
     fun trains(v: ReleasesView): List<TrainReleases> {
-        if (v.trains.isNotEmpty()) return v.trains
+        // A project with a GitHub repo and no (finished) release setup still shows its downloads (#2483).
+        val d = v.downloads
+        if (v.trains.isNotEmpty()) {
+            if (d == null) return v.trains
+            return v.trains.map { if (it.setup != SetupState.SETUP_CONFIGURED && it.downloads == null) it.copy(downloads = d) else it }
+        }
         if (v.setup == SetupState.SETUP_CONFIGURED || v.setup == SetupState.SETUP_UNSPECIFIED) return emptyList()
-        return listOf(TrainReleases(name = v.project, setup = v.setup, problem = v.problem))
+        return listOf(TrainReleases(name = v.project, setup = v.setup, problem = v.problem, downloads = d))
     }
 
     /** "1.0.0 (b1)". */
