@@ -1009,7 +1009,12 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
         "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\", \"beta\"]\n",
         &[("checks.sh", &checks)],
     );
-    let (sb, _rt) = node_for(&w);
+    // Admission reads the real host (CPU from other work, free disk, swap). A busy shared runner
+    // would refuse a suite, which then runs here and leaves no marker, so turn those checks off.
+    let (sb, _rt) = node_for_with(
+        &w,
+        "[nodes.default]\nmax_other_cpu_pct = 100\nmin_disk_free_gb = 0\nmin_other_disk_free_gb = 0\nmax_swap_used_gb = 0\nmax_jobs = 8\n",
+    );
     set_mode(&w.d);
 
     let t1 = w.task("one", &[("a/x1.txt", "1")]);
@@ -1021,11 +1026,13 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
     let text = std::fs::read_to_string(&ran).unwrap_or_default();
     assert!(
         text.lines().any(|l| l == "alpha"),
-        "ran on the node: {text:?}"
+        "suite alpha did not run on the node (it ran on the coordinator or not at all); \
+         suites that ran on the node: {text:?}"
     );
     assert!(
         text.lines().any(|l| l == "beta"),
-        "ran on the node: {text:?}"
+        "suite beta did not run on the node (it ran on the coordinator or not at all); \
+         suites that ran on the node: {text:?}"
     );
     // The node has no way to push: no remote in its mirror or its slots.
     let node_dir = sb.data_dir.join("node");
@@ -1120,6 +1127,12 @@ fn a_bisect_of_a_suite_on_a_node_builds_nothing_on_the_coordinator() {
 /// A node paired with the coordinator of `w`, accepting work. Both returned values must outlive
 /// the runs: the node's directories and the runtime its listener is on.
 fn node_for(w: &support::lw::W) -> (Scratch, tokio::runtime::Runtime) {
+    node_for_with(w, "")
+}
+
+/// `node_for` with `extra` appended to the coordinator's `daemon.toml`. The coordinator sends the
+/// node its settings, so a `[nodes.default]` table here is what the node admits work by.
+fn node_for_with(w: &support::lw::W, extra: &str) -> (Scratch, tokio::runtime::Runtime) {
     // The node: its own data and configuration, serving on loopback.
     let sb = Scratch::new("true", json!({"steps": {}}));
     let b = sb.start_with(|c| {
@@ -1131,7 +1144,7 @@ fn node_for(w: &support::lw::W) -> (Scratch, tokio::runtime::Runtime) {
     let port = rt.block_on(node_serve::start(b.clone())).unwrap();
     std::fs::write(
         w.s.config_dir.join("daemon.toml"),
-        "[nodes]\nenabled = true\n",
+        format!("[nodes]\nenabled = true\n{extra}"),
     )
     .unwrap();
     let v = rt

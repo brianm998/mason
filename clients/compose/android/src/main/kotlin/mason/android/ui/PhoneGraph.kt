@@ -38,6 +38,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.first
+import mason.monitor.TaskCardSize
 import androidx.compose.ui.unit.sp
 import mason.monitor.*
 import mason.v1.GraphNode
@@ -181,32 +183,13 @@ private fun GraphControls(model: MonitorModel) {
     }
 }
 
-/** The full page: controls, then the graph scrolling sideways (the screen scrolls it down): zone headings, edges in one layer, cards on top. */
+/** The graph itself: zone headings, edges in one layer, cards on top; shared by the page and Home's miniature. */
 @Composable
-fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
-    val g = model.taskGraph
+private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, onOpen: (Page) -> Unit, modifier: Modifier, tag: String = "graph:canvas") {
     val density = LocalDensity.current.density
-    val scroll = remember { ScrollState(0) }
-    val vertical = model.graphVertical
-    val scale = model.graphScale
-    var placed by remember { mutableStateOf(false) }
-    LaunchedEffect(g != null, vertical) {
-        if (g == null) return@LaunchedEffect
-        // Vertical starts at the top (Queued); the page's own scroll handles the rest.
-        if (vertical || placed) return@LaunchedEffect
-        placed = true
-        val slot = g.openingSlot() ?: return@LaunchedEffect
-        scroll.scrollTo((TaskGraphGeometry.of(g, scale, false).slotOffset(slot) * density).toInt())
-    }
-    if (g == null || g.nodes.isEmpty()) {
-        Text("Nothing to show", Modifier.padding(16.dp).testTag("graph:empty"), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        return
-    }
-    val geo = remember(g, scale, vertical) { TaskGraphGeometry.of(g, scale, vertical) }
     val edge = edgeColor()
     val sep = MaterialTheme.colorScheme.outlineVariant
-    GraphControls(model)
-    Box(Modifier.horizontalScroll(scroll).size(geo.canvasWidth.dp, geo.canvasHeight.dp).testTag("graph:canvas")) {
+    Box(modifier.size(geo.canvasWidth.dp, geo.canvasHeight.dp).testTag(tag)) {
         g.zones.forEachIndexed { i, z ->
             val r = geo.zoneRect(z.first_slot, z.last_slot)
             Text("${z.title} ${z.count}", Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp),
@@ -242,42 +225,71 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
             Box(Modifier.offset(r.minX.dp, r.minY.dp)) { Card(n, geo, onOpen) }
         }
     }
+}
+
+/** The full page: controls, then the graph scrolling sideways (the screen scrolls it down): zone headings, edges in one layer, cards on top. */
+@Composable
+fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
+    val g = model.taskGraph
+    val density = LocalDensity.current.density
+    val scroll = remember { ScrollState(0) }
+    val vertical = model.graphVertical
+    val scale = model.graphScale
+    var placed by remember { mutableStateOf(false) }
+    LaunchedEffect(g != null, vertical) {
+        if (g == null) return@LaunchedEffect
+        // Vertical starts at the top (Queued); the page's own scroll handles the rest.
+        if (vertical || placed) return@LaunchedEffect
+        placed = true
+        val slot = g.openingSlot() ?: return@LaunchedEffect
+        scroll.scrollTo((TaskGraphGeometry.of(g, scale, false).slotOffset(slot) * density).toInt())
+    }
+    if (g == null || g.nodes.isEmpty()) {
+        Text("Nothing to show", Modifier.padding(16.dp).testTag("graph:empty"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+    val geo = remember(g, scale, vertical) { TaskGraphGeometry.of(g, scale, vertical) }
+    GraphControls(model)
+    GraphCanvas(g, geo, onOpen, Modifier.horizontalScroll(scroll))
     if (g.hidden_history > 0) {
         Text("${g.hidden_history} older landed or failed tasks not shown", Modifier.padding(16.dp).testTag("graph:hidden"),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
-/** The condensed graph under Home's status line; it reads only the graph. */
+/** The height of Home's mini graph in dp: two xs lanes, the heading row and the scroll margin (the same 180 as the desktop monitors). */
+const val MINI_GRAPH_HEIGHT = 180
+
+/**
+ * Home's miniature of the task graph: the real graph at card size XS, always horizontal, in a fixed-height
+ * two-way scroll area that opens on the first running card. A tap on a card opens the task; the arrow
+ * beside it opens the full page, so touch scrolling never does.
+ */
 @Composable
-fun GraphStrip(model: MonitorModel, open: () -> Unit) {
+fun MiniTaskGraph(model: MonitorModel, onOpen: (Page) -> Unit) {
     val g = model.taskGraph
     val density = LocalDensity.current.density
-    val edge = edgeColor().copy(alpha = 0.6f)
-    Row(Modifier.fillMaxWidth().clickable(onClick = open).padding(horizontal = 16.dp, vertical = 4.dp)
-        .testTag("home:graph-strip"), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+    val horizontal = remember { ScrollState(0) }
+    val down = remember { ScrollState(0) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         if (g == null || g.nodes.isEmpty()) {
-            Text("Task graph: nothing to show", Modifier.weight(1f).heightIn(min = TaskGraphStrip.HEIGHT.dp),
+            Text("Task graph: nothing to show", Modifier.weight(1f).testTag("home:graph-strip"),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
-            Canvas(Modifier.weight(1f).height(TaskGraphStrip.HEIGHT.dp)
-                .semantics { contentDescription = "Task graph, ${g.nodes.size} tasks" }) {
-                val s = TaskGraphStrip.of(g, size.width.toDouble() / density)
-                for (seg in s.segments(g)) {
-                    val a = seg.from
-                    val b = seg.to
-                    drawLine(edge, Offset(a.x.toFloat() * density, a.y.toFloat() * density),
-                        Offset(b.x.toFloat() * density, b.y.toFloat() * density), strokeWidth = density,
-                        pathEffect = if (seg.isHold) PathEffect.dashPathEffect(floatArrayOf(2f * density, 2f * density)) else null)
-                }
-                for (n in g.nodes) {
-                    val r = s.rect(n)
-                    drawRoundRect(tone(n.status), Offset(r.x.toFloat() * density, r.y.toFloat() * density),
-                        Size(r.width.toFloat() * density, r.height.toFloat() * density), CornerRadius(2f * density))
-                }
+            val geo = remember(g) { TaskGraphGeometry.of(g, 0.75, false, 1.0, TaskCardSize.XS) }
+            LaunchedEffect(g.openingSlot()) {
+                val slot = g.openingSlot() ?: return@LaunchedEffect
+                val x = geo.slotOffset(slot) * density
+                snapshotFlow { horizontal.maxValue }.first { it > 0 || x <= 0 }
+                horizontal.scrollTo(x.toInt())
+            }
+            Box(Modifier.weight(1f).height(MINI_GRAPH_HEIGHT.dp).verticalScroll(down).horizontalScroll(horizontal)
+                .testTag("home:graph-strip")) {
+                GraphCanvas(g, geo, onOpen, Modifier, "home:graph-canvas")
             }
         }
-        Text("›", Modifier.padding(start = 8.dp).semantics { contentDescription = "Open task graph" },
-            style = MaterialTheme.typography.titleLarge)
+        IconButton({ onOpen(Page.Graph) }, Modifier.testTag("home:graph-open")) {
+            Text("\u203A", Modifier.semantics { contentDescription = "Open task graph" }, style = MaterialTheme.typography.titleLarge)
+        }
     }
 }

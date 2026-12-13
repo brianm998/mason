@@ -292,6 +292,8 @@ pub fn downloads_view(d: &Daemon, project: &str, by: &str, other: bool) -> pb::D
 /// What the Releases card and the Release page need, worked out on the refresh thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Numbers {
+    /// Every release of the project together (the not-set-up Releases page's line).
+    pub project: TrainNumbers,
     /// Per train.
     pub trains: std::collections::BTreeMap<String, TrainNumbers>,
     /// Per release tag.
@@ -333,7 +335,23 @@ pub fn numbers(d: &Daemon, project: &str) -> Option<Numbers> {
     let as_of = l.as_of.unwrap_or(0);
     let tracking = l.report.tracking_since.unwrap_or(0);
     let since = daily_30_since(as_of);
+    // The project line counts what the Downloads page lists by default: CI data and prebuilt
+    // libraries ("other") are left out.
     let mut out = Numbers::default();
+    let mine = Query {
+        since,
+        ..Default::default()
+    };
+    if let Ok(one) = load_report(d, project, &mine) {
+        out.project = TrainNumbers {
+            total: one.report.releases.iter().map(|r| r.total).sum(),
+            last_7d: one.report.releases.iter().map(|r| r.last_7d).sum(),
+            last_30d: one.report.releases.iter().map(|r| r.last_30d).sum(),
+            daily_30: daily_30(&one.report.buckets, as_of),
+            as_of,
+            tracking_since: tracking,
+        };
+    }
     // Per tag: the day buckets of that release alone.
     for rel in &l.report.releases {
         let q = Query {
