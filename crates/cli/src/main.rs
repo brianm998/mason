@@ -3942,6 +3942,13 @@ fn main() {
                     counts.join(", ")
                 }
             );
+            for g in s["git_spawns"].as_array().into_iter().flatten().take(3) {
+                println!(
+                    "git spawns/min: {} {}",
+                    g["per_minute"].as_u64().unwrap_or(0),
+                    g["at"].as_str().unwrap_or("?")
+                );
+            }
             if let Some(l) = s["update_wait"].as_str() {
                 println!("update: {l}");
             }
