@@ -7,7 +7,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 grep -q '^Summary: ' docs/stages/s2514.md
 python3 -I scripts/tests/release_workflow.py
-n=$(grep -c 'minisign -G -E' .github/workflows/release.yml)
+n=$(grep -c 'minisign -G -f -W' .github/workflows/release.yml)
 [ "$n" -eq 2 ] || { echo "FAIL: $n throwaway-key generations, want 2" >&2; exit 1; }
 n=$(grep -c 'export MASON_MINISIGN_PUBKEY' .github/workflows/release.yml)
 [ "$n" -eq 2 ] || { echo "FAIL: $n MASON_MINISIGN_PUBKEY exports, want 2" >&2; exit 1; }
