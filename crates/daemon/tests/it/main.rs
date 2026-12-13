@@ -118,6 +118,7 @@ mod introspection_policy;
 mod keychain_alert;
 mod known_red_debt;
 mod known_red_output;
+mod ladder_base_first;
 mod lan_doctor;
 mod landed;
 mod landing;

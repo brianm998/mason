@@ -9084,6 +9084,23 @@ impl Runner {
             // The verdict is kept (here and in `batch_runs`): a restart from now on replays it.
             self.point("batch_split_verdict");
         };
+        // The failing tests each red run named, by subset, so a run alone can be compared with
+        // the base's (#2397). A run read from an earlier result names none.
+        let names: std::cell::RefCell<HashMap<Vec<u64>, std::collections::BTreeSet<String>>> =
+            Default::default();
+        // Every failing test a subset showed is failing on the base too: the base is run (a run
+        // already made is reused) and its named failures compared. Names missing on either side
+        // prove nothing, and the answer is no.
+        let mut shares = |sub: &[u64], red: &mut dyn FnMut(&[u64]) -> bool| -> bool {
+            let _ = red(&[]);
+            let mut k = sub.to_vec();
+            k.sort_unstable();
+            let n = names.borrow();
+            match (n.get(&Vec::<u64>::new()), n.get(&k)) {
+                (Some(b), Some(s)) => !b.is_empty() && !s.is_empty() && s.is_subset(b),
+                _ => false,
+            }
+        };
         // Run prepared subsets, the first here and the others each on a thread of its own, and
         // keep their verdicts. `true`: red.
         let run_sets = |preps: Vec<Prep>, sets: &[Vec<u64>]| -> Vec<bool> {
@@ -9120,6 +9137,15 @@ impl Runner {
                         keep(sub, !r.green, split_why(!r.green, "run", Some(&r.notes)));
                         if !r.green {
                             note_red(&mut runs.borrow_mut(), sub, r.notes.clone());
+                            let mut k = sub.clone();
+                            k.sort_unstable();
+                            names.borrow_mut().insert(
+                                k,
+                                r.failing
+                                    .iter()
+                                    .flat_map(|(s, ts)| ts.iter().map(move |t| format!("{s}::{t}")))
+                                    .collect(),
+                            );
                         }
                         out.push(!r.green);
                     }
@@ -9382,15 +9408,55 @@ impl Runner {
         // lands while it goes on.
         let mut red = red;
         let mut red_pair = red_pair;
-        let found = plan::pin_early_guessed(
-            &ids,
-            guess,
-            &mut red,
-            side_by_side.then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
-            &mut |_| {},
-            // Only a run of the failing tests alone shows the same red on the base.
-            alone.is_some(),
-        );
+        // Nothing lands early on this path: the sub-batch search above is the one that does.
+        let mut passed = |_: &[u64]| {};
+        let found = if let [one] = ids[..] {
+            // One task blamed by impact: it is run before it is parked (#2397).
+            plan::pin_single(one, &mut red, &mut shares)
+        } else {
+            plan::pin_early_checked(
+                &ids,
+                guess,
+                &mut red,
+                side_by_side
+                    .then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
+                &mut passed,
+                // Only a run of the failing tests alone shows the same red on the base.
+                alone.is_some(),
+                &mut shares,
+            )
+        };
+        // After an early landing the base has moved under the search, and the verdict that a
+        // group is red together may be from before the move: it is blamed only when it is
+        // still red on the base as it is now. One that is not stays for the next round.
+        let found = match found {
+            plan::Pin::Groups(mut g) if !gone.borrow().is_empty() => {
+                // The base is asked once before a group is blamed on it (#2397): only a run of
+                // the failing tests alone shows the same red there.
+                if alone.is_some() && g.iter().any(|g| g.len() > 1) && red(&[]) {
+                    return (plan::Pin::Base, runs.into_inner());
+                }
+                g.retain(|g| g.len() == 1 || red(g));
+                plan::Pin::Groups(g)
+            }
+            f => f,
+        };
+        // An update is waiting and the search reached its answer (#2014): what remains after
+        // the blamed tasks lands now when the split's own runs proved exactly it green over this
+        // base; otherwise the batch yields with the verdicts kept.
+        if self.yield_now() && !self.pin_cut.load(std::sync::atomic::Ordering::SeqCst) {
+            if let plan::Pin::Groups(g) = &found {
+                let blamed: Vec<u64> = g.iter().flatten().copied().collect();
+                let rest: Vec<u64> = ids
+                    .iter()
+                    .copied()
+                    .filter(|i| !blamed.contains(i))
+                    .collect();
+                if !rest.is_empty() {
+                    passed(&rest);
+                }
+            }
+        }
         (found, runs.into_inner())
     }
 

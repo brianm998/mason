@@ -428,12 +428,57 @@ pub fn pin_early_guessed(
     passed: &mut dyn FnMut(&[u64]),
     base_first: bool,
 ) -> Pin {
+    pin_early_checked(ids, suspect, red, pair, passed, base_first, &mut |_, _| {
+        false
+    })
+}
+
+/// What a run alone proves, given a way to ask the base: `shares(subset, red)` is true when every
+/// failing test the subset showed is also failing on the base (it may call `red(&[])` to learn
+/// the base's). Unknown names on either side must answer false.
+pub type SharesFn<'a> = &'a mut dyn FnMut(&[u64], &mut dyn FnMut(&[u64]) -> bool) -> bool;
+
+/// [`pin_early_guessed`] that asks the base before it blames the suspect (#2397).
+///
+/// With `base_first` (the failing tests are rerun by name, so a red base is the same red) and
+/// more than one task, `red(&[])` is asked before the suspect; a red base is [`Pin::Base`] and no
+/// task is run. Without `base_first` (whole suites rerun) a red suspect is asked
+/// `shares(&[s], red)` next: when all its failures are the base's, the red is the base's
+/// ([`Pin::Base`]) and the suspect is not blamed.
+pub fn pin_early_checked(
+    ids: &[u64],
+    suspect: Option<u64>,
+    red: &mut dyn FnMut(&[u64]) -> bool,
+    pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+    base_first: bool,
+    shares: SharesFn,
+) -> Pin {
+    let mut base_asked = false;
     if let Some(s) = suspect.filter(|s| ids.len() > 1 && ids.contains(s)) {
+        if base_first {
+            base_asked = true;
+            if red(&[]) {
+                return Pin::Base;
+            }
+        }
         if red(&[s]) {
+            if !base_first && shares(&[s], red) {
+                return Pin::Base;
+            }
             return Pin::Groups(vec![vec![s]]);
         }
     }
-    pin_with(ids, red, pair, passed, base_first)
+    pin_with_base(ids, red, pair, passed, base_first, base_asked)
+}
+
+/// One task blamed by impact, with nothing else to split: it is run before it is blamed. Green
+/// alone, or red only with the base's own failures, it is cleared (no group).
+pub fn pin_single(id: u64, red: &mut dyn FnMut(&[u64]) -> bool, shares: SharesFn) -> Pin {
+    if !red(&[id]) || shares(&[id], red) {
+        return Pin::Groups(vec![]);
+    }
+    Pin::Groups(vec![vec![id]])
 }
 
 /// How the finish of a sub-batch that was green on the red tests (R) ended.
@@ -681,16 +726,27 @@ type PairFn<'a> = &'a mut dyn FnMut(&[u64], &[u64]) -> (bool, bool);
 fn pin_with(
     ids: &[u64],
     red: &mut dyn FnMut(&[u64]) -> bool,
+    pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+    base_first: bool,
+) -> Pin {
+    pin_with_base(ids, red, pair, passed, base_first, false)
+}
+
+fn pin_with_base(
+    ids: &[u64],
+    red: &mut dyn FnMut(&[u64]) -> bool,
     mut pair: Option<PairFn>,
     passed: &mut dyn FnMut(&[u64]),
     base_first: bool,
+    base_asked: bool,
 ) -> Pin {
     // A batch of several is red as a whole: ask the base alone first. `red` narrows to the
     // failing tests the batch showed, so a red here is the same red on the base, and splitting
     // would only find every task "guilty" of it (batch #1010 took 155 minutes to say so).
     // A green base leaves the search as it was: each task red alone with a red of its own
     // (2026-11-18) is still blamed.
-    if base_first && ids.len() > 1 && red(&[]) {
+    if base_first && !base_asked && ids.len() > 1 && red(&[]) {
         return Pin::Base;
     }
     let mut groups: Vec<Vec<u64>> = vec![];
@@ -1546,5 +1602,105 @@ mod tests {
             let fb = Footprint { files: b, suites: a };
             prop_assert_eq!(fa.overlaps(&fb), fb.overlaps(&fa));
         }
+    }
+
+    #[test]
+    fn a_red_base_is_asked_before_the_suspect_and_parks_nobody() {
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_early_checked(
+            &[1, 2, 3],
+            Some(2),
+            &mut |s| {
+                asked.push(s.to_vec());
+                true
+            },
+            None,
+            &mut |_| {},
+            true,
+            &mut |_, _| false,
+        );
+        assert_eq!(found, Pin::Base);
+        assert_eq!(asked, vec![Vec::<u64>::new()]);
+    }
+
+    #[test]
+    fn a_green_base_leaves_the_suspect_answers_as_they_were() {
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_early_checked(
+            &[1, 2, 3, 4],
+            Some(3),
+            &mut |s| {
+                asked.push(s.to_vec());
+                s.contains(&3)
+            },
+            None,
+            &mut |_| {},
+            true,
+            &mut |_, _| false,
+        );
+        assert_eq!(found, Pin::Groups(vec![vec![3]]));
+        assert_eq!(asked, vec![vec![], vec![3]]);
+        // Green alone: the pair is found, and the base is not asked a second time.
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_early_checked(
+            &[1, 2, 3, 4],
+            Some(3),
+            &mut |s| {
+                asked.push(s.to_vec());
+                s.contains(&3) && s.contains(&2)
+            },
+            None,
+            &mut |_| {},
+            true,
+            &mut |_, _| false,
+        );
+        assert_eq!(found, Pin::Groups(vec![vec![2, 3]]));
+        assert_eq!(asked.iter().filter(|a| a.is_empty()).count(), 1);
+    }
+
+    #[test]
+    fn without_base_first_a_suspect_whose_failures_the_base_shares_is_not_blamed() {
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let mut shares_asked = 0;
+        let found = pin_early_checked(
+            &[1, 2, 3],
+            Some(2),
+            &mut |s| {
+                asked.push(s.to_vec());
+                s.contains(&2)
+            },
+            None,
+            &mut |_| {},
+            false,
+            &mut |sub, red| {
+                shares_asked += 1;
+                assert_eq!(sub, &[2]);
+                // The hook asks the base itself.
+                let _ = red(&[]);
+                true
+            },
+        );
+        assert_eq!(shares_asked, 1);
+        assert_eq!(found, Pin::Base);
+        assert_eq!(asked, vec![vec![2], vec![]]);
+    }
+
+    #[test]
+    fn a_single_blamed_task_is_run_before_it_is_blamed() {
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_single(
+            7,
+            &mut |s| {
+                asked.push(s.to_vec());
+                false
+            },
+            &mut |_, _| false,
+        );
+        assert_eq!(found, Pin::Groups(vec![]));
+        assert_eq!(asked, vec![vec![7]]);
+        let found = pin_single(7, &mut |_| true, &mut |_, _| false);
+        assert_eq!(found, Pin::Groups(vec![vec![7]]));
+        let found = pin_single(7, &mut |_| true, &mut |_, _| true);
+        assert_eq!(found, Pin::Groups(vec![]));
     }
 }
