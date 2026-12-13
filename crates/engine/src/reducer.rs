@@ -116,6 +116,15 @@ fn file_task(
         refine: None,
         split_into: vec![],
         started_at: None,
+        // A split files tasks outside the single writer below, so the first mark is made here.
+        state_log: vec![StateMark {
+            state: if proposed {
+                State::Proposed
+            } else {
+                State::Queued
+            },
+            at: w.now,
+        }],
     };
     w.tasks.insert(id, task);
     fx.push(Effect::TaskCreated { task: id });
@@ -256,6 +265,12 @@ pub fn reduce_in_place(
         if let Some(t) = w.tasks.get_mut(&id) {
             if state_before != Some(t.state) {
                 t.state_entered_at = now;
+                if t.state_log.last().map(|m| m.state) != Some(t.state) {
+                    t.state_log.push(StateMark {
+                        state: t.state,
+                        at: now,
+                    });
+                }
             }
             touched.tasks.push(id);
         }

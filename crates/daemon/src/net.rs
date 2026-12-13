@@ -27,7 +27,12 @@ const UNREACHABLE: [&str; 10] = [
 
 /// A connection git or curl lost part way. Worded by git and curl, so a log saying one of them
 /// is about a fetch or a push.
-const CUT_OFF: [&str; 3] = ["rpc failed", "early eof", "the remote end hung up"];
+const CUT_OFF: [&str; 4] = [
+    "rpc failed",
+    "early eof",
+    "the remote end hung up",
+    "empty reply from server",
+];
 
 /// Said by git and ssh, and also by many programs and tests about connections of their own:
 /// matched in the error of a git call, never in a suite's log.
@@ -190,6 +195,8 @@ mod tests {
             "fatal: the remote end hung up unexpectedly",
             "git push timed out: no answer within 300s",
             "The requested URL returned error: 503",
+            "curl: (52) Empty reply from server",
+            "curl: (6) name lookup timed out",
         ] {
             assert!(is_network(e), "{e}");
             assert!(is_transient(e), "{e}");

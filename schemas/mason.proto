@@ -74,6 +74,9 @@ enum ViewKind {
   // The landed tasks per project, grouped by release, newest first.
   // `Subscribe.project` and `Subscribe.projects` pick the projects.
   LANDED = 14;
+  // Each selected task's state history over `Subscribe.timeline_span_ms`, for the timeline page.
+  // `Subscribe.project` and `Subscribe.projects` pick the tasks.
+  TIMELINE = 15;
 }
 
 // Which views to keep sending. Replaces any earlier subscription.
@@ -104,6 +107,8 @@ message Subscribe {
   string downloads_by = 11;
   // DOWNLOADS also lists the releases that are no train's or version's (CI data). Additive (D4).
   bool downloads_other = 12;
+  // The span for TIMELINE, in ms (0: 24 hours; at most 7 days). Additive (#2620).
+  uint64 timeline_span_ms = 13;
 }
 
 message Ping {
@@ -164,6 +169,8 @@ message Command {
     Raw raw = 30;
     // The release runner's owner commands (#1698). Owner only.
     ReleaseCommand release = 31;
+    // Change the priority of a task that has not landed or been canceled (#2585). Owner only.
+    SetTaskPriority set_task_priority = 32;
   }
   // Who is acting and, optionally, why (recorded with overrides).
   string actor = 40;
@@ -245,6 +252,12 @@ message DebtListRequest {
 message ApproveTask {
   uint64 task = 1;
   // urgent, high, normal or low; empty keeps the task's own priority.
+  string priority = 2;
+}
+
+message SetTaskPriority {
+  uint64 task = 1;
+  // urgent, high, normal or low.
   string priority = 2;
 }
 
@@ -510,6 +523,7 @@ message View {
     Downloads downloads = 12;
     TaskGraphView task_graph = 13;
     LandedView landed = 14;
+    TimelineView timeline = 15;
   }
 }
 
@@ -1212,6 +1226,38 @@ message LandedCard {
   string priority = 6;
 }
 
+// The state history of the selected tasks over a window, for the timeline page.
+message TimelineView {
+  string project = 1;
+  // The window is [from_ms, now_ms].
+  uint64 from_ms = 2;
+  uint64 now_ms = 3;
+  // By first span start inside the window, then id. Clients pack the rows themselves.
+  repeated TimelineTask tasks = 4;
+  // Tasks left out by the cap of 300 (the ones whose last state change is oldest).
+  uint32 hidden = 5;
+}
+
+message TimelineTask {
+  uint64 id = 1;
+  // `#<id>`.
+  string key = 2;
+  string title = 3;
+  string project = 4;
+  string priority = 5;
+  // Consecutive, oldest first, unclipped.
+  repeated TimelineSpan spans = 6;
+}
+
+message TimelineSpan {
+  // queued, exploring, developing, testing, review, landing, needs_attention, failed,
+  // proposed, deferred, landed or canceled.
+  string state = 1;
+  uint64 start_ms = 2;
+  // 0 for the present state: clients extend it to `now_ms`.
+  uint64 end_ms = 3;
+}
+
 // One thing an option needs the owner to do on a machine (task 1622). MASON never runs it.
 message OwnerStep {
   // `coordinator`, `any` or a registered node's name.
@@ -1744,6 +1790,9 @@ message TaskDetailView {
   // For an owner-action task whose every item is done by a tick and that closes after a short
   // wait: when (epoch ms) it closes unless the owner undoes a tick. 0 otherwise (#2328). Additive.
   uint64 owner_action_closes_at_ms = 33;
+  // The daemon would accept a priority change now: false once the task landed (it keeps the
+  // priority it had) and for a canceled task (#2585). Additive; an older daemon sends false.
+  bool can_set_priority = 34;
 }
 
 // One item of an owner-action task's checklist (#2249). Names only: an item never carries a
@@ -2556,6 +2605,10 @@ message ReleasesView {
   string problem = 4;
   // The project's downloads, for a project with no trains; unset when it has no GitHub repo.
   DownloadsSummary downloads = 5;
+  // One entry per registered, unpaused project (decision 2381), filled when the subscription
+  // names no project or several; each is the view that project alone would get. Empty for a
+  // subscription naming exactly one project.
+  repeated ReleasesView projects = 6;
 }
 
 message ReleaseStepView {
