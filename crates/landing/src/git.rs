@@ -153,16 +153,29 @@ pub fn set_global_config(path: Option<PathBuf>) {
 /// (no `core.hooksPath` here: `-c` carries it, and `GIT_CONFIG_GLOBAL` reaches the receiving
 /// repository of a local-path remote, whose own hooks must keep running) no `ext::`
 /// transport, and nothing from the owner's `~/.gitconfig`. `credential_helper` is the one
-/// helper the registrations asked for (an https remote's).
-pub fn write_global_config(path: &Path, credential_helper: Option<&str>) -> std::io::Result<()> {
+/// helper per remote the registrations asked for: `helpers` is `(remote URL, helper)`, and each
+/// helper is written under `credential.<origin>.helper` for that URL's scheme and host (what git
+/// matches a credential on), so a project that names none gets none, never another project's.
+pub fn write_global_config(path: &Path, helpers: &[(String, String)]) -> std::io::Result<()> {
     let mut s = String::from(
         "# Written by masond at start; edits are lost.\n\
          [user]\n\tname = MASON\n\temail = mason@localhost\n\
          [core]\n\tfsmonitor = false\n\
          [protocol \"ext\"]\n\tallow = never\n",
     );
-    if let Some(h) = credential_helper.filter(|h| !h.trim().is_empty()) {
-        s.push_str(&format!("[credential]\n\thelper = {h}\n"));
+    let mut seen: Vec<(String, String)> = vec![];
+    for (url, h) in helpers {
+        let (h, Some(origin)) = (h.trim(), credential_origin(url)) else {
+            continue;
+        };
+        if h.is_empty()
+            || h.contains(['\n', '\r'])
+            || seen.contains(&(origin.clone(), h.to_string()))
+        {
+            continue;
+        }
+        s.push_str(&format!("[credential \"{origin}\"]\n\thelper = {h}\n"));
+        seen.push((origin, h.to_string()));
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -170,6 +183,78 @@ pub fn write_global_config(path: &Path, credential_helper: Option<&str>) -> std:
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, s)?;
     std::fs::rename(&tmp, path)
+}
+
+/// `scheme://host[:port]` of an http(s) remote URL (no user, no path): the scope a credential is
+/// looked up under. `None` for anything else (ssh, a path).
+pub fn credential_origin(url: &str) -> Option<String> {
+    let u = url.trim();
+    let (scheme, rest) = u.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    if host.is_empty() || host.contains(['"', '\\', ' ']) {
+        return None;
+    }
+    Some(format!("{scheme}://{}", host.to_ascii_lowercase()))
+}
+
+/// Does the daemon's own git config (and its credential helpers) give a password for `origin`
+/// without asking? Runs `git credential fill` with prompts off. Only whether a password came
+/// back is returned: the answer is never kept, logged or put in an error.
+pub fn credential_available(origin: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+    let Some((scheme, host)) = origin.split_once("://") else {
+        return false;
+    };
+    let mut c = command();
+    c.args(["credential", "fill"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = c.spawn() else {
+        return false;
+    };
+    if let Some(mut i) = child.stdin.take() {
+        let _ = i.write_all(format!("protocol={scheme}\nhost={host}\n\n").as_bytes());
+    }
+    // A helper that never answers must not hold the daemon: a watchdog kills it.
+    let pid = child.id();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = done.clone();
+    std::thread::spawn(move || {
+        for _ in 0..200 {
+            if flag.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !flag.load(Ordering::SeqCst) {
+            #[cfg(unix)]
+            {
+                let _ = Command::new("/bin/kill")
+                    .arg("-9")
+                    .arg(pid.to_string())
+                    .status();
+            }
+            let _ = pid;
+        }
+    });
+    let out = child.wait_with_output();
+    done.store(true, Ordering::SeqCst);
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.strip_prefix("password=").is_some_and(|p| !p.is_empty())),
+        _ => false,
+    }
 }
 
 /// The settings every MASON git call carries, beating anything in `.git/config`.
@@ -348,6 +433,9 @@ pub fn auth_failure(stderr: &str) -> Option<AuthFailure> {
     }
     let l = stderr.to_ascii_lowercase();
     if l.contains("permission denied (publickey")
+        || l.contains("could not read username")
+        || l.contains("could not read password")
+        || l.contains("terminal prompts disabled")
         || (l.contains("the requested url returned error: 403"))
         || l.contains("authentication failed")
     {
@@ -944,6 +1032,50 @@ mod auth_tests {
             "fatal: unable to access 'https://x/y.git/': The requested URL returned error: 403"
         )
         .is_some());
+        assert!(auth_failure(
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+        )
+        .is_some());
+        assert!(
+            auth_failure("fatal: could not read Password for 'https://x@h': No such device")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn scopes_a_credential_to_the_origin() {
+        assert_eq!(
+            credential_origin("https://user@GitHub.com/o/r.git").as_deref(),
+            Some("https://github.com")
+        );
+        assert_eq!(credential_origin("git@github.com:o/r.git"), None);
+        assert_eq!(credential_origin("/tmp/repo"), None);
+    }
+
+    #[test]
+    fn writes_one_helper_per_origin() {
+        let dir = std::env::temp_dir().join(format!("mason-gc-{}", std::process::id()));
+        let f = dir.join("gitconfig");
+        write_global_config(
+            &f,
+            &[
+                ("https://a.example/o/r.git".into(), "!h-a".into()),
+                ("https://b.example/o/r.git".into(), "!h-b".into()),
+                ("https://a.example/o/s.git".into(), "!h-a".into()),
+            ],
+        )
+        .unwrap();
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            t.contains("[credential \"https://a.example\"]\n\thelper = !h-a\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("[credential \"https://b.example\"]\n\thelper = !h-b\n"),
+            "{t}"
+        );
+        assert_eq!(t.matches("!h-a").count(), 1, "{t}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

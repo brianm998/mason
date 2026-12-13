@@ -550,6 +550,17 @@ fn ago_until(ms: u64, now: u64) -> String {
     }
 }
 
+/// How long a task stayed in a state: `42s`, `5m 03s`, `2h 10m`, `3d 4h`.
+fn state_span(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {:02}s", s / 60, s % 60),
+        3600..=86_399 => format!("{}h {:02}m", s / 3600, s / 60 % 60),
+        _ => format!("{}d {}h", s / 86_400, s / 3600 % 24),
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4420,6 +4431,17 @@ fn main() {
                     }
                     if let Some(l) = t["landed"].as_str() {
                         println!("  landed    {l}");
+                    }
+                    if let Some(states) = t["states"].as_array().filter(|s| !s.is_empty()) {
+                        println!("  states:");
+                        for s in states {
+                            println!(
+                                "    {}  {:<16} {}",
+                                local_clock(s["at"].as_u64().unwrap_or(0)),
+                                s["state"].as_str().unwrap_or("?"),
+                                state_span(s["ms"].as_u64().unwrap_or(0))
+                            );
+                        }
                     }
                     println!(
                         "  filed     {}",
