@@ -9,7 +9,6 @@
 
 use crate::git;
 use std::path::Path;
-use std::process::Command;
 
 /// What the gate says about a resolution it will not commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,10 +32,8 @@ impl Refusal {
 
 /// The tree git merges on its own (conflicted files hold markers), or `None` if it cannot say.
 fn clean_tree(wt: &Path, before: &str, theirs: &str) -> Option<String> {
-    let out = Command::new(git::program())
+    let out = git::command_in(wt)
         .args(["merge-tree", "--write-tree", before, theirs])
-        .current_dir(wt)
-        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .ok()?;
     // Exit 1 means conflicts; the tree is still the first line.
