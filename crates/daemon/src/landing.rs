@@ -3232,7 +3232,17 @@ impl Runner {
                 crate::selfguard::RESOLUTION_HOLD,
                 found.short(&format!("mason task show {task}"))
             );
-            let _ = d.store.put_hold(task, &hash, &why, now_ms());
+            // A conflict resolution exists only inside the batch, so it has no branch head of
+            // its own: keep the head of the task's current hold, else name the resolution.
+            let head = d
+                .store
+                .hold(task)
+                .ok()
+                .flatten()
+                .map(|h| h.head)
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| format!("resolution:{hash}"));
+            let _ = d.store.put_hold(task, &head, &hash, &why, now_ms());
             Err(why)
         };
         let batch = Batch {
