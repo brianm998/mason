@@ -1091,15 +1091,14 @@ pub fn sync_with_rule(
         }
         if row.open && !it.open {
             // Closed there: the task stops, unless it is already over.
-            let live = d
-                .world()
-                .ok()
-                .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| (t.state, t.trust == TrustSource::Outside && t.approved)));
+            let live = d.world().ok().and_then(|w| {
+                w.tasks
+                    .get(&TaskId(row.task))
+                    .map(|t| (t.state, t.trust == TrustSource::Outside && t.approved))
+            });
             // An approved outsider's close never cancels: the owner is alerted (see below).
             if let Some((s, held)) = live {
-                if !held
-                    && !matches!(s, State::Landed | State::Canceled | State::Failed)
-                {
+                if !held && !matches!(s, State::Landed | State::Canceled | State::Failed) {
                     let _ = d.emit(EventKind::Canceled {
                         task: TaskId(row.task),
                         delete_branch: false,
@@ -1108,14 +1107,13 @@ pub fn sync_with_rule(
             }
             // Every child of a split that has not landed stops the same way.
             for k in splits.get(&it.number).into_iter().flatten() {
-                let st = d
-                    .world()
-                    .ok()
-                    .and_then(|w| w.tasks.get(&TaskId(*k)).map(|t| (t.state, t.trust == TrustSource::Outside && t.approved)));
+                let st = d.world().ok().and_then(|w| {
+                    w.tasks
+                        .get(&TaskId(*k))
+                        .map(|t| (t.state, t.trust == TrustSource::Outside && t.approved))
+                });
                 if let Some((s, held)) = st {
-                    if !held
-                        && !matches!(s, State::Landed | State::Canceled | State::Failed)
-                    {
+                    if !held && !matches!(s, State::Landed | State::Canceled | State::Failed) {
                         let _ = d.emit(EventKind::Canceled {
                             task: TaskId(*k),
                             delete_branch: false,

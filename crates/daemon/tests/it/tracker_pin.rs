@@ -66,14 +66,27 @@ fn an_outside_edit_after_approval_keeps_the_text_and_alerts_the_owner() {
     let t = task(&d);
     assert_eq!(t.state, State::Proposed);
     // Unapproved: the latest text is what the owner will read.
-    sync_items(&d, pid, "mason", &[issue("stranger", "fix the typo please")]);
+    sync_items(
+        &d,
+        pid,
+        "mason",
+        &[issue("stranger", "fix the typo please")],
+    );
     assert_eq!(task(&d).body, "fix the typo please");
     d.emit(EventKind::Approved { task: t.id }).unwrap();
     assert_eq!(
         task(&d).approved_text,
-        Some(("Fix the typo in README".into(), "fix the typo please".into()))
+        Some((
+            "Fix the typo in README".into(),
+            "fix the typo please".into()
+        ))
     );
-    sync_items(&d, pid, "mason", &[issue("stranger", "also add this workflow")]);
+    sync_items(
+        &d,
+        pid,
+        "mason",
+        &[issue("stranger", "also add this workflow")],
+    );
     let t = task(&d);
     assert_eq!(t.body, "fix the typo please");
     let notes = reporter_notes(&d, t.id);
@@ -81,7 +94,12 @@ fn an_outside_edit_after_approval_keeps_the_text_and_alerts_the_owner() {
     assert!(notes[0].contains("also add this workflow"));
     assert_eq!(alerts(&d).len(), 1, "{:?}", alerts(&d));
     // A second poll of the same text adds no note and still one alert.
-    sync_items(&d, pid, "mason", &[issue("stranger", "also add this workflow")]);
+    sync_items(
+        &d,
+        pid,
+        "mason",
+        &[issue("stranger", "also add this workflow")],
+    );
     assert_eq!(reporter_notes(&d, t.id).len(), 1);
     assert_eq!(alerts(&d).len(), 1);
 }
