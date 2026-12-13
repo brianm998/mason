@@ -624,7 +624,7 @@ The monitor has an "Improve the pipeline" box and the CLI has a matching command
 
 ### Protection against weakening its own gates
 
-Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose.
+Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose (unless the project sets `holds = "review"`).
 
 - The running version's copy of the rule set does this check, so a change can't switch off the check on itself.
 - A scan also flags semantic weakening in the diff, such as removed assertions, raised limits or a broadened skip, even outside the protected files.

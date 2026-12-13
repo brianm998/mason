@@ -1,0 +1,19 @@
+[
+ {
+  "method": "GET",
+  "url": "/actions/runs?head_sha=abc&per_page=100",
+  "response": {
+   "status": 200,
+   "body": {
+    "total_count": 2,
+    "workflow_runs": [
+     {"id": 1, "name": "CI", "event": "push", "status": "completed", "conclusion": "success",
+      "path": ".github/workflows/ci.yml", "html_url": "https://github.com/o/r/actions/runs/1"},
+     {"id": 2, "name": "Release", "event": "workflow_dispatch", "status": "in_progress",
+      "conclusion": null, "path": ".github/workflows/release.yml",
+      "html_url": "https://github.com/o/r/actions/runs/2"}
+    ]
+   }
+  }
+ }
+]
