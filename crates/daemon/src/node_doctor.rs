@@ -565,6 +565,7 @@ pub enum PassFile {
 
 /// Read the password file at `path` as the process whose effective uid is `uid`: only a regular
 /// file of mode 0600 owned by `uid` is used. Never follows a symlink.
+#[cfg(unix)]
 pub fn read_pass_file(path: &Path, uid: u32) -> PassFile {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let md = match std::fs::symlink_metadata(path) {
@@ -589,6 +590,12 @@ pub fn read_pass_file(path: &Path, uid: u32) -> PassFile {
         },
         Err(e) => PassFile::Refused(format!("cannot read it: {}", e.kind())),
     }
+}
+
+/// Off Unix there is no mode or owner to check, so the password file is never used.
+#[cfg(not(unix))]
+pub fn read_pass_file(_path: &Path, _uid: u32) -> PassFile {
+    PassFile::Refused("only used on Unix".into())
 }
 
 /// What the node knows about unlocking, besides `security`: the password file and its place.
@@ -692,6 +699,12 @@ fn effective_uid() -> u32 {
     }
     // SAFETY: `geteuid` takes no arguments, cannot fail and touches no memory.
     unsafe { geteuid() }
+}
+
+/// Off Unix there is no uid; the password file is not read there anyway.
+#[cfg(not(unix))]
+fn effective_uid() -> u32 {
+    0
 }
 
 /// The node's signing state now: `MASON_NODE_SIGNING` or `MASON_NODE_SIGNING_FILE` (a test's, in
@@ -1726,6 +1739,7 @@ mod tests {
         assert_eq!(s.locked_since, 1_000);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_password_file_must_be_0600_and_the_node_users() {
         use std::os::unix::fs::PermissionsExt;
