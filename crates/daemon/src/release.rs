@@ -127,8 +127,10 @@ pub fn scheme_of(url: &str) -> Result<&'static str, String> {
     if url.starts_with("https://") {
         Ok("https")
     } else if url.starts_with("http://") {
-        Err("release_api must be https (http:// is refused); file:// is for local test releases"
-            .into())
+        Err(
+            "release_api must be https (http:// is refused); file:// is for local test releases"
+                .into(),
+        )
     } else if url.starts_with("file://") {
         Ok("file")
     } else {

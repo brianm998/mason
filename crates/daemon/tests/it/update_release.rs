@@ -231,7 +231,7 @@ fn start_signed(s: &Scratch) -> Option<Masond> {
     Some(m)
 }
 
-fn said(o: &std::process::Output) -> String {
+pub(crate) fn said(o: &std::process::Output) -> String {
     format!(
         "{}{}",
         String::from_utf8_lossy(&o.stdout),

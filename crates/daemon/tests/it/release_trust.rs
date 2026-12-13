@@ -7,7 +7,7 @@
 //! `Update-Urgent:` commit does not skip the gap is in update.rs and update_gap.rs.)
 
 use crate::support::*;
-use crate::update_release::{check_with_key, have_minisign, make_key, publish, sign_release};
+use crate::update_release::{check_with_key, have_minisign, make_key, publish, said, sign_release};
 use serde_json::json;
 
 #[test]
