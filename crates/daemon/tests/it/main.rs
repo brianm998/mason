@@ -107,6 +107,7 @@ mod health;
 mod health_family;
 mod history_cap;
 mod host_loss;
+mod host_refusal;
 mod hostarchive;
 mod hosted_check;
 mod idle;
