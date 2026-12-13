@@ -278,6 +278,9 @@ pub fn format_start(r: &Value) -> String {
                 ));
             }
         }
+        for c in r["ci_runs"].as_array().into_iter().flatten() {
+            o.push_str(&format!("  CI run judged: {}\n", s(c)));
+        }
         for w in r["would_run"].as_array().into_iter().flatten() {
             o.push_str(&format!("  would run: {}\n", s(w)));
         }
