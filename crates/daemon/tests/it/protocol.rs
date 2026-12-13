@@ -917,9 +917,9 @@ fn demo_usage_has_accounts_in_several_states() {
     assert!(api.windows.is_empty());
     let sp = api.spend.as_ref().unwrap();
     assert!(sp.has_spend && sp.has_budget && sp.month_usd > 3.0);
-    // Codex reports nothing, so it shows nothing.
+    // Codex has no reading in the demo: its windows are listed as not reported (decision 2378).
     let codex = by("codex");
-    assert!(!codex.has_snapshot && codex.windows.is_empty());
+    assert!(!codex.has_snapshot && codex.windows.iter().all(|w| !w.reported));
     assert!(codex.tokens_week.as_ref().unwrap().by_model.is_empty());
     // The top bar: every main window per account, 5-hour then weekly.
     let five = u

@@ -354,20 +354,23 @@ fn failure(msg: &str) -> ResultInfo {
     }
 }
 
-/// A limit message is the only usage signal this CLI gives (ADR 0043): no
-/// window, no utilization, only that work was refused and the text it came with.
+/// A limit message: the session file's reading when there is one (the window the CLI says is
+/// full), otherwise only that work was refused and the text it came with (ADR 0043). The
+/// message is kept as the reason when the file names none.
 fn limit_snapshot(st: &mut ParseState, msg: &str) -> Option<AgentEvent> {
     if failure(msg).api_error_status != Some(429) {
         return None;
     }
-    let snap = UsageSnapshot {
-        blocked: Some(Blocked {
-            why: BlockedWhy::Unreported(clip(msg, 300)),
-            until: None,
-        }),
+    let mut snap = session_snapshot(st).unwrap_or_else(|| UsageSnapshot {
         session_id: st.session_id.clone(),
         ..Default::default()
-    };
+    });
+    if snap.blocked.is_none() {
+        snap.blocked = Some(Blocked {
+            why: BlockedWhy::Unreported(clip(msg, 300)),
+            until: None,
+        });
+    }
     if st.usage.as_ref() == Some(&snap) {
         return None;
     }
@@ -530,11 +533,15 @@ fn last_snapshot(file: &std::path::Path, thread: Option<&str>) -> Option<UsageSn
 
 /// The usage reading for the stream's thread from its session file, when there is one and it
 /// differs from the last one sent. Never an error.
-fn session_usage(st: &mut ParseState) -> Option<AgentEvent> {
+fn session_snapshot(st: &ParseState) -> Option<UsageSnapshot> {
     let thread = st.session_id.clone()?;
     let home = st.codex_home.clone().or_else(default_home)?;
     let file = session_file(&home.join("sessions"), &thread)?;
-    let snap = last_snapshot(&file, Some(&thread))?;
+    last_snapshot(&file, Some(&thread))
+}
+
+fn session_usage(st: &mut ParseState) -> Option<AgentEvent> {
+    let snap = session_snapshot(st)?;
     if st.usage.as_ref() == Some(&snap) {
         return None;
     }
