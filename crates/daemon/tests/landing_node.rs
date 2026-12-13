@@ -72,6 +72,10 @@ fn env() {
     );
     std::env::set_var("MASON_NODE_POLL_MS", "50");
     std::env::set_var("MASON_NO_MDNS", "1");
+    // The node here is in-process and would judge the host's own swap and memory pressure, and
+    // refuse the job on a busy Mac. Pin both readings (1 = normal pressure).
+    std::env::set_var("MASON_TEST_SWAP_USED_MB", "0");
+    std::env::set_var("MASON_TEST_MEM_PRESSURE", "1");
 }
 
 fn remote_mode(w: &support::lw::W) {
@@ -113,7 +117,18 @@ fn a_lint_tier_sent_remote_runs_on_the_node_and_the_note_names_it() {
     remote_mode(&w);
 
     let t = w.task("clean", &[("x/ok.txt", "1")]);
-    support::wait_for("the batch to land", 240, || w.landed(t));
+    support::wait_for_reporting(
+        "the batch to land",
+        240,
+        || w.landed(t),
+        || {
+            format!(
+                "batch notes:\n{}\n{}",
+                notes(&w),
+                support::describe_task(&w.d, t)
+            )
+        },
+    );
     let why = notes(&w);
     assert!(
         why.contains("lint: clean (on node b,"),
@@ -140,7 +155,18 @@ fn a_lint_tier_left_local_still_runs_here_whatever_the_project_mode() {
     remote_mode(&w);
 
     let t = w.task("clean", &[("x/ok.txt", "1")]);
-    support::wait_for("the batch to land", 240, || w.landed(t));
+    support::wait_for_reporting(
+        "the batch to land",
+        240,
+        || w.landed(t),
+        || {
+            format!(
+                "batch notes:\n{}\n{}",
+                notes(&w),
+                support::describe_task(&w.d, t)
+            )
+        },
+    );
     let why = notes(&w);
     assert!(why.contains("lint: clean (on this Mac,"), "{why}");
     let text = std::fs::read_to_string(&ran).unwrap_or_default();
@@ -166,7 +192,18 @@ fn a_build_floor_sent_remote_builds_on_the_node_and_the_note_names_it() {
     remote_mode(&w);
 
     let t = w.task("fine", &[("a/ok.txt", "1")]);
-    support::wait_for("the batch to land", 240, || w.landed(t));
+    support::wait_for_reporting(
+        "the batch to land",
+        240,
+        || w.landed(t),
+        || {
+            format!(
+                "batch notes:\n{}\n{}",
+                notes(&w),
+                support::describe_task(&w.d, t)
+            )
+        },
+    );
     let why = notes(&w);
     assert!(
         why.contains("builds (on node b,"),

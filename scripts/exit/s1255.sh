@@ -28,7 +28,7 @@ start() {
   until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 }
 port() { python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['port'])" "$root/d/daemon.json"; }
-conf() { cargo run -q -p mason-conformance -- runner-limit --port "$(port)" "$@"; }
+conf() { cargo run -q -p mason-conformance -- runner-limit --port "$(port)" --data-dir "$root/d" "$@"; }
 view_limit() { conf | awk '$1=="gha" {print $2}'; }
 cli_limit() { m resources --json | python3 -I -c "
 import json,sys

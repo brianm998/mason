@@ -70,7 +70,7 @@ start = "develop"
 [step.develop]
 type = "command"
 category = "developing"
-command = "while [ -e HOLDFILE ]; do sleep 0.2; done; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
+command = "case $(git symbolic-ref -q --short HEAD) in mason/int/*|'') exit 0;; esac; while [ -e HOLDFILE ]; do sleep 0.2; done; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
 next = "test"
 
 [step.test]
@@ -97,6 +97,7 @@ path = "$root/repo"
 base = "main"
 remote = "origin"
 test = "true"
+claude_bin = "$PWD/$bin/fake-claude"
 
 [self]
 max_open = 1
@@ -105,6 +106,7 @@ max_steps = 1
 
 [tracker]
 kind = "github"
+refine = "off"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
 token = "env:FAKE_GITHUB_TOKEN"
@@ -115,12 +117,14 @@ path = "$root/repo2"
 base = "main"
 remote = "origin"
 test = "true"
+claude_bin = "$PWD/$bin/fake-claude"
 
 [self]
 max_open = 1
 
 [tracker]
 kind = "github"
+refine = "off"
 api = "http://127.0.0.1:$port2"
 repo = "o/r2"
 token = "env:FAKE_GITHUB_TOKEN"
