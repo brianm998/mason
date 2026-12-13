@@ -7900,12 +7900,7 @@ impl Runner {
                     poller.observe(now, Observed::Unchanged);
                     self.nap(poll_s);
                 }
-                Err(e) => match {
-                    if crate::net::is_network(&e.detail) {
-                        self.d.net.note(now_ms(), 0);
-                    }
-                    poller.observe(now, Observed::Failed(e))
-                } {
+                Err(e) => match self.observe_failed(&mut poller, now, e) {
                     PollEvent::Stopped { why } => {
                         let text = format!("{}: {what}: {why}", self.project().id);
                         self.d.landing.raise(self.pid, &key, "landing", &text);
@@ -7925,6 +7920,19 @@ impl Runner {
                 },
             }
         }
+    }
+
+    /// [`Poller::observe`] of a failed read; a network error is noted in the outage record.
+    fn observe_failed(
+        &self,
+        poller: &mut Poller,
+        now: u64,
+        e: mason_adapter_api::service::ApiError,
+    ) -> PollEvent {
+        if crate::net::is_network(&e.detail) {
+            self.d.net.note(now_ms(), 0);
+        }
+        poller.observe(now, Observed::Failed(e))
     }
 
     /// Record one look at a pending run and raise or clear the "CI has not changed" alert.
