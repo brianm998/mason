@@ -73,20 +73,54 @@ pub fn is_transient(e: &str) -> bool {
     !refused(e) && (is_network(e) || e.to_ascii_lowercase().contains("remote rejected"))
 }
 
-/// The line at the end of a suite's log that says the suite could not reach the network, if one
-/// does. Narrower than [`is_network`]: "timed out" and "connection reset" are things a test
-/// says about the product.
+/// Said by cargo, git and ssh themselves when a fetch fails, on a line of its own, near the
+/// line that names the cause ("Could not resolve host"). A test's own message never has them.
+const TOOL_FAILED: [&str; 9] = [
+    "unable to update registry",
+    "failed to download",
+    "download of config.json failed",
+    "curl failed",
+    "fatal: unable to access",
+    "spurious network error",
+    "failed to fetch into",
+    "could not read from remote repository",
+    "ssh: could not resolve",
+];
+
+/// The line of a suite's log that says it could not reach the network, if one does: one at the
+/// end of the log, or one that [`tool_failure`] finds. Narrower than [`is_network`]: "timed out"
+/// and "connection reset" are things a test says about the product.
 pub fn log_failure(output: &str) -> Option<String> {
     let lines: Vec<&str> = output.lines().collect();
     let tail = &lines[lines.len().saturating_sub(LOG_TAIL)..];
     if tail.iter().any(|l| refused(l)) {
         return None;
     }
-    tail.iter().rev().find_map(|line| {
+    tail.iter()
+        .rev()
+        .find_map(|l| cause(l))
+        .or_else(|| tool_failure(output))
+}
+
+fn cause(line: &str) -> Option<String> {
+    let l = line.to_ascii_lowercase();
+    (UNREACHABLE.iter().chain(&CUT_OFF).any(|m| l.contains(m)) || server_error(&l))
+        .then(|| line.trim().chars().take(200).collect())
+}
+
+/// The cause line of a failure that cargo, git or ssh themselves report, wherever it is in the
+/// log: an exit-scripts run's DNS lines sit far above its last forty `FAIL sNNN (not run: ...)`
+/// lines. A test that merely mentions a host never says what the tools say, so this is safe to
+/// ask of a run that names failing tests.
+pub fn tool_failure(output: &str) -> Option<String> {
+    let by_tool = output.lines().any(|line| {
         let l = line.to_ascii_lowercase();
-        (UNREACHABLE.iter().chain(&CUT_OFF).any(|m| l.contains(m)) || server_error(&l))
-            .then(|| line.trim().chars().take(200).collect())
-    })
+        TOOL_FAILED.iter().any(|m| l.contains(m))
+    });
+    if !by_tool || output.lines().any(refused) {
+        return None;
+    }
+    output.lines().rev().find_map(cause)
 }
 
 /// Said by an agent CLI that could not reach its API: Node's error codes and the CLI's own
@@ -259,6 +293,31 @@ mod tests {
         assert_eq!(log_failure(&early), None);
         assert_eq!(
             log_failure("Could not resolve host: x\nPermission denied (publickey).\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cargo_registry_failure_is_found_far_above_the_end_of_an_exit_scripts_log() {
+        let cargo = "error: failed to get `base64` as a dependency of package `mason-adapter-api v0.1.0`\n\nCaused by:\n  unable to update registry `crates-io`\n\nCaused by:\n  download of config.json failed\n\nCaused by:\n  curl failed\n\nCaused by:\n  [6] Couldn't resolve host name (Could not resolve host: index.crates.io)\n";
+        assert!(log_failure(cargo).unwrap().contains("index.crates.io"));
+        let mut log = format!("    | {}", cargo.replace('\n', "\n    | "));
+        for i in 0..60 {
+            log.push_str(&format!("FAIL s{i} (not run: out of time)\n"));
+        }
+        let line = log_failure(&log).unwrap();
+        assert!(line.contains("Could not resolve host"), "{line}");
+        // Without a failure the tool reports itself, a mention in the middle is not one.
+        let mut mention = String::from("test x: Could not resolve host: example.test\n");
+        for i in 0..60 {
+            mention.push_str(&format!("FAIL s{i}\n"));
+        }
+        assert_eq!(log_failure(&mention), None);
+        assert_eq!(tool_failure(&mention), None);
+        assert!(tool_failure(&log).is_some());
+        // A failing test that names a host, at the end of the log, is not the tools' failure.
+        assert_eq!(
+            tool_failure("not ok 1 - a: Could not resolve host: x\n"),
             None
         );
     }
