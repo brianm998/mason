@@ -962,7 +962,8 @@ mod tests {
             3,
             &markers,
         );
-        assert_sealed(&from_pack("Pack: {task}", &vars), 3, &markers);
+        // The feedback is appended, the plan only where the pack places it.
+        assert_sealed(&from_pack("Pack: {task}", &vars), 2, &markers);
     }
 
     #[test]
