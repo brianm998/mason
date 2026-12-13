@@ -3267,7 +3267,12 @@ impl Runner {
                 }
             };
             let asm = match asm {
-                Ok(a) => a,
+                Ok(a) => {
+                    for n in &a.notes {
+                        let _ = d.store.append_batch_note(batch_id, n);
+                    }
+                    a
+                }
                 // A fetch that fails decides nothing (decision 0105): the batch waits for the
                 // remote and assembles again, and its tasks stay in landing meanwhile. Waiting
                 // is not a round.

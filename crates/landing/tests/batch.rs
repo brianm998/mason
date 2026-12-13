@@ -856,3 +856,39 @@ fn a_clean_fold_and_reverify_promotes_the_post_fold_merge_commit() {
     assert_ne!(commit, a.head);
     assert_eq!(fx.origin_main(), commit);
 }
+
+fn lock_path(wt: &Path) -> PathBuf {
+    PathBuf::from(sh(wt, &["rev-parse", "--absolute-git-path", "index.lock"]))
+}
+
+#[test]
+fn a_stale_index_lock_is_cleared_by_recreating_the_worktree() {
+    let fx = Fx::new();
+    let t1 = fx.branch("t1", "a.txt", "a\n");
+    let t2 = fx.branch("t2", "b.txt", "b\n");
+    let b = fx.batch(None, true);
+    b.assemble(std::slice::from_ref(&t1), &nop).unwrap();
+    let lock = lock_path(&fx.int_wt);
+    std::fs::write(&lock, "").unwrap();
+    let a = b.assemble(&[t1, t2], &nop).unwrap();
+    assert_eq!(a.merged, [1, 2]);
+    assert!(!lock_path(&fx.int_wt).exists());
+    assert_eq!(a.notes.len(), 1);
+}
+
+#[test]
+fn a_lock_left_by_a_killed_resolver_does_not_fail_the_next_merge() {
+    let fx = Fx::new();
+    let t1 = fx.branch("t1", "shared.txt", "from one\n");
+    let t2 = fx.branch("t2", "shared.txt", "from two\n");
+    let t3 = fx.branch("t3", "c.txt", "c\n");
+    std::env::set_var("MASON_RESOLVER_TIMEOUT_SECS", "1");
+    let b = fx.batch(
+        Some("touch \"$(git rev-parse --absolute-git-path index.lock)\"; sleep 600"),
+        true,
+    );
+    let r = b.assemble(&[t1, t2, t3], &nop);
+    std::env::remove_var("MASON_RESOLVER_TIMEOUT_SECS");
+    let a = r.unwrap();
+    assert!(a.merged.contains(&3), "{a:?}");
+}
