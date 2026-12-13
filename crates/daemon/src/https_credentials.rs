@@ -126,7 +126,15 @@ pub fn helper_works(helper: Option<&str>, url: &str) -> bool {
     };
     let dir = std::env::temp_dir().join(format!("mason-cred-{}-{n}", std::process::id()));
     let file = dir.join("gitconfig");
-    let ok = git::write_global_config(&file, helper).is_ok() && fill_works(&file, url);
+    let ok = git::write_global_config(
+        &file,
+        &helper
+            .map(|h| (url.to_string(), h.to_string()))
+            .into_iter()
+            .collect::<Vec<_>>(),
+    )
+    .is_ok()
+        && fill_works(&file, url);
     let _ = std::fs::remove_dir_all(&dir);
     ok
 }
@@ -299,7 +307,7 @@ mod tests {
         std::fs::write(&user, format!("[credential]\n\thelper = {good}\n")).unwrap();
         let cfg = d.path().join("gitconfig");
 
-        git::write_global_config(&cfg, Some(&silent)).unwrap();
+        git::write_global_config(&cfg, &[(url.to_string(), silent.clone())]).unwrap();
         let probes = [Probe {
             project: "p",
             url,
@@ -311,7 +319,7 @@ mod tests {
         assert!(alerts[0].2.contains(&silent), "{}", alerts[0].2);
         assert!(alerts[0].2.contains(&good), "{}", alerts[0].2);
 
-        git::write_global_config(&cfg, Some(&good)).unwrap();
+        git::write_global_config(&cfg, &[(url.to_string(), good.clone())]).unwrap();
         let probes = [Probe {
             project: "p",
             url,
