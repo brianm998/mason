@@ -126,6 +126,42 @@ fn the_test_step_has_a_fast_fmt_suite_that_holds_no_slot() {
     );
 }
 
+#[test]
+fn the_test_step_runs_the_client_conformance_check_and_features_toml_selects_it() {
+    // #2346: a `[feature.*]` table without a `platform_reason` is caught in the task's own test
+    // step, and no cargo test reads clients/features.toml, so it does not select the cargo suite.
+    let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
+    let step = text.split("[step.test]").nth(1).unwrap();
+    let step = step.split("\n[suite.").next().unwrap();
+    assert!(
+        step.contains("\"client-conformance\""),
+        "step.test lists it"
+    );
+    let suite = text
+        .split("[suite.client-conformance]")
+        .nth(1)
+        .expect("a client-conformance suite");
+    let suite = suite.split("\n[").next().unwrap();
+    assert!(suite.contains("mason-conformance -- features clients/features.toml"));
+    assert!(suite.contains("mason-conformance -- tokens --check"));
+    assert!(suite.contains("mason-conformance -- mascot --check"));
+    assert!(suite.contains("level = \"unit\""));
+    let impact = |path: &str| {
+        text.lines()
+            .find(|l| l.starts_with(&format!("\"{path}\" =")))
+            .unwrap_or_else(|| panic!("an impact line for {path}"))
+            .to_string()
+    };
+    let features = impact("clients/features.toml");
+    assert!(features.contains("\"client-conformance\""), "{features}");
+    assert!(!features.contains("\"cargo-workspace\""), "{features}");
+    for path in ["clients/tokens.toml", "clients/mascot.toml"] {
+        let line = impact(path);
+        assert!(line.contains("\"client-conformance\""), "{line}");
+    }
+    assert!(impact("crates/conformance/**").contains("\"client-conformance\""));
+}
+
 /// s800: a push to develop runs only the fast jobs; the full matrix is `workflow_dispatch`
 /// (and pull requests), started by MASON's full-test schedule; there is no GitHub cron.
 #[test]

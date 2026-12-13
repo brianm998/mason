@@ -446,6 +446,7 @@ pub static KEYS: &[K] = &[
         Live,
     ),
     k("host.merge_queue", "services", Bool, "false", Plain, Live),
+    k("host.required_checks", "services", List, "[]", Plain, Live),
     k("ci.kind", "services", Str, "null", Plain, Live),
     k(
         "ci.api",
@@ -470,6 +471,7 @@ pub static KEYS: &[K] = &[
     k("ci.status_url", "services", Str, "null", Guard, Live),
     k("ci.infra_judge", "services", Bool, "false", Plain, Live),
     k("ci.infra_patterns", "services", List, "[]", Plain, Live),
+    k("ci.required", "services", List, "[]", Plain, Live),
     k("ci.poll_s", "services", Int(1, NOLIM), "20", Plain, Live),
     k(
         "ci.timeout_s",

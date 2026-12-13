@@ -666,6 +666,9 @@ fn write_auto(s: &Scratch, auto_table: &str) {
 pub(crate) fn write_auto_gap(s: &Scratch, auto_table: &str, min_gap_s: u64) {
     let p = s.config_dir.join("update.toml");
     let t = std::fs::read_to_string(&p).unwrap();
+    // These tests take over right after their first takeover; the settle time has its own
+    // `decide()` tests, so it is 0 here.
+    let auto_table = auto_table.replacen("[auto]\n", "[auto]\nsettle_s = 0\n", 1);
     std::fs::write(
         &p,
         format!("check_interval_s = 1\nupdate_wait_max_s = 0\nmin_gap_s = {min_gap_s}\n{t}\n{auto_table}"),

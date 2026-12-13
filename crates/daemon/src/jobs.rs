@@ -949,8 +949,24 @@ fn execute(c: &Ctx, step: State) {
     // included) is judged before its tests run; under `[self] holds = "owner"` it waits for the
     // owner, holding nothing while it waits, and the tests then run the workflows the branch
     // changed (decision 2019).
-    if c.step.kind == StepType::Test && crate::submit::is_submitted(&c.d, c.task.0) {
-        match crate::selfguard::gate_submitted(c) {
+    // In a `holds = "owner"` project every task gets the same early gate (#2495); landing keeps
+    // its own as the last check and passes at once with a matching approval.
+    let early = if c.step.kind != StepType::Test {
+        None
+    } else if crate::submit::is_submitted(&c.d, c.task.0) {
+        Some(crate::selfguard::gate_submitted(c))
+    } else if c
+        .project
+        .self_cfg
+        .as_ref()
+        .is_some_and(|s| s.holds == crate::config::Holds::Owner)
+    {
+        Some(crate::selfguard::gate(c))
+    } else {
+        None
+    };
+    if let Some(g) = early {
+        match g {
             crate::selfguard::Gate::Gone => return,
             crate::selfguard::Gate::SentBack { reason, feedback } => {
                 return c.conclude(Outcome::Red, reason, Some(feedback))
@@ -3425,7 +3441,15 @@ impl TestChecks {
                 // The one function that decides where runs go (#698) is asked for this suite.
                 // A run beside the cargo suite starts with its answer still to come: the cargo-only
                 // scripts are deferred to that run (#1582).
-                let tests_ran = cargo_ran || (beside && is_exit);
+                // A cargo run beside answers for the scripts' own cargo lines only when it is the
+                // whole suite: one that narrows (it has a dev command and the scope is not full)
+                // does not (#2374).
+                let cargo_beside_whole = orig_scope.full
+                    || sels
+                        .iter()
+                        .find(|s| s.suite.name == crate::suites::CARGO_SUITE)
+                        .is_none_or(|s| s.suite.dev_command.is_none());
+                let tests_ran = cargo_ran || (beside && is_exit && cargo_beside_whole);
                 let defers = beside && is_exit;
                 let passed_here = cargo_passed.join(" ");
                 // With a check's own short list, the cargo suite's cargo-only extras are for those
@@ -3450,10 +3474,10 @@ impl TestChecks {
                                     passed_here.clone(),
                                 ));
                             }
-                            if defers {
-                                s.env
-                                    .push((crate::suites::CARGO_ONLY_DEFER_ENV.into(), "1".into()));
-                            }
+                        }
+                        if defers {
+                            s.env
+                                .push((crate::suites::CARGO_ONLY_DEFER_ENV.into(), "1".into()));
                         }
                     }
                     if feeds_scripts {
@@ -4048,7 +4072,10 @@ impl TestChecks {
                     ));
                     continue;
                 }
-                cargo_ran |= covers_scripts && res.is_ok();
+                // Only a whole run answers for the scripts' own cargo lines (#2374).
+                let ran_narrowed =
+                    suite.narrowed || narrowed.iter().any(|n| n.starts_with(&format!("{name}:")));
+                cargo_ran |= covers_scripts && res.is_ok() && !ran_narrowed;
                 if let (true, Ok(o)) = (covers_scripts, &res) {
                     let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
                         .unwrap_or_else(|| o.full.clone());
@@ -6785,6 +6812,11 @@ fn agent_job(c: &Ctx) {
             format!("{prompt}\n\n{b}")
         }
         _ => prompt,
+    };
+    let prompt = if matches!(kind, StepKind::Develop | StepKind::Explore) {
+        format!("{prompt}\n\n{}", crate::cifiles::LOOKUP_HINT)
+    } else {
+        prompt
     };
 
     // The numbers MASON reserved for this task (a task claimed before numbers existed gets
@@ -9799,6 +9831,10 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
     // The CI files fetched for it go with the task (task 1466).
     if landed || t.state == State::Canceled {
         crate::cifiles::remove(&d.task_dir(task));
+    }
+    // So do the reds a landing round left for its next test step.
+    if landed || t.state == State::Canceled {
+        let _ = d.store.clear_task_step_reds(task.0);
     }
     {
         let lock = d.repo_lock(t.project);
