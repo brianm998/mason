@@ -5,7 +5,6 @@
 //! repository's identity and a sign-off.
 
 use crate::support;
-use mason_core::*;
 use mason_daemon::editor;
 use serde_json::json;
 use support::lw::*;
