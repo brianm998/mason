@@ -20,7 +20,7 @@ fn succeed(task: TaskId) -> E {
 
 /// The events of one task's life: send-back included, landing at the end.
 fn life() -> Vec<Event> {
-    let task = TaskId(1);
+    let task = TaskId(0);
     let at = |t: u64, kind: E| Event {
         at: Timestamp(t),
         kind,
@@ -82,7 +82,7 @@ fn the_log_has_every_state_at_the_time_it_was_entered() {
     for e in life() {
         reduce_in_place(&mut w, &e).unwrap();
     }
-    let t = TaskId(1);
+    let t = TaskId(0);
     assert_eq!(
         marks(&w, t),
         vec![
@@ -118,7 +118,7 @@ fn replaying_the_same_events_gives_the_same_log_without_copying_the_world() {
         reduce_in_place(&mut a, &e).unwrap();
         reduce_in_place(&mut b, &e).unwrap();
     }
-    assert_eq!(marks(&a, TaskId(1)), marks(&b, TaskId(1)));
+    assert_eq!(marks(&a, TaskId(0)), marks(&b, TaskId(0)));
     assert_eq!(a, b);
     assert_eq!(world_clones(), before, "replay copied the world");
 }
