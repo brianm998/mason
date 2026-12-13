@@ -84,7 +84,7 @@ class PendingNamedTest {
         for (c in calls) {
             val (method, arg) = c.destructured
             val path = if (arg.startsWith("\"")) arg.trim('"').replace(Regex("""\$\{[^}]*}|\$[A-Za-z]+"""), "x") else "/x/y"
-            if (path in exempt) continue
+            if (path in exempt || path.endsWith("/messages")) continue  // the announcer claim and chat messages show their own state
             val t = PendingCommand.describeRaw(method, path)
             assertNotNull(t, "raw $method $path records no pending command")
             assertTrue(PendingCommand.namedVerbs(t.action).first.endsWith("…"), "no verb for ${t.action}")
