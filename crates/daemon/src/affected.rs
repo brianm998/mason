@@ -12,8 +12,9 @@
 //! toolchain file, `.cargo/`, a path the suite's own command names) selects everything, and says
 //! which (#652). Nothing is picked by the words in a source file or by a module's name.
 //!
-//! The landing batch runs the whole workspace, so what this leaves out is still run before
-//! anything reaches `develop`.
+//! The landing batch keeps this narrowed selection past a red (`narrow_past_red` in
+//! `.mason/landing.toml`), so what it leaves out is run by the nightly full test, which is the
+//! backstop.
 
 use crate::covmap::{hash_text, CoverageMap};
 use serde_json::Value;

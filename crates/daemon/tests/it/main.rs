@@ -79,6 +79,7 @@ mod diagnose_retry;
 mod disk;
 mod disk_history;
 mod dispatched_units;
+mod docs_truth;
 mod downloads_view;
 mod downtime;
 mod dropped_stale_base;
