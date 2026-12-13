@@ -321,6 +321,8 @@ impl Host for GitHost {
     }
 
     fn landed_since(&self, sha: &str) -> Result<Option<u64>, String> {
+        // What landed is what the remote has: bring the local base up first (best effort).
+        let _ = self.sync_local_base();
         let head = self.local_sha()?;
         if head == sha {
             return Ok(Some(0));
