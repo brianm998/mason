@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! #2183: a landing batch whose base moves while it verifies re-checks the folded tree on GitHub
-//! before it pushes. While that fold run is out, each answered poll shows on every member's
-//! landing record (`develop moved (...); re-checking: integration on GitHub: step 4 of 7 (cargo
-//! test)`), and counts as activity for the pipeline-wide stall alarm, so an answered fold run is
-//! not "the pipeline has stopped moving".
+//! #2183, as P4 left it: a batch's round 1 runs on GitHub and each answered poll shows on every
+//! member's landing record and counts as activity for the pipeline-wide stall alarm. When develop
+//! moves under the batch, the fold is checked by lint and build only: no second GitHub run, the
+//! suites are owed by the landed tasks.
 //!
 //! `fake-github` serves the runs: while its `run-running` text is part of a run's branch, that run
 //! is in progress at step 4 of 7. No duration is asserted: the clock in the stall check is the
@@ -144,25 +143,14 @@ fn a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall() {
                 .all(|(_, p)| p.message == "batch: integration on GitHub: step 4 of 7 (cargo test)")
     });
 
-    // Develop moves under it; round 1 then finishes and the batch folds the move in.
-    w.s.push_files(&[("other.txt", "o")], "develop moves");
-    fake.put("run-running", "-fold-");
-    let want = "re-checking: integration on GitHub: step 4 of 7 (cargo test)";
-    let mut first: Vec<(TaskId, u64)> = vec![];
-    wait_for("the fold's run to show on every member", 240, || {
-        let m = members_in(&w, "promoting");
-        let ok = !m.is_empty()
-            && m.iter().all(|(_, p)| {
-                p.message.starts_with("batch: develop moved (") && p.message.ends_with(want)
-            });
-        if ok {
-            first = m.iter().map(|(t, p)| (*t, p.updated_at_ms)).collect();
-        }
-        ok
-    });
-    // Each answered poll of the fold's run refreshes every member's record.
-    wait_for("another answered poll of the fold's run", 240, || {
-        let m = members_in(&w, "promoting");
+    // Each answered poll of round 1's run refreshes every member's record, and the stall alarm
+    // counts that as activity: no event for ages, but the run answered at `polled`.
+    let first: Vec<(TaskId, u64)> = members_in(&w, "verifying")
+        .iter()
+        .map(|(t, p)| (*t, p.updated_at_ms))
+        .collect();
+    wait_for("another answered poll of round 1's run", 240, || {
+        let m = members_in(&w, "verifying");
         !m.is_empty()
             && m.iter().all(|(t, p)| {
                 first
@@ -170,14 +158,11 @@ fn a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall() {
                     .any(|(ft, at)| ft == t && p.updated_at_ms > *at)
             })
     });
-    let polled = members_in(&w, "promoting")
+    let polled = members_in(&w, "verifying")
         .iter()
         .map(|(_, p)| p.updated_at_ms)
         .min()
         .unwrap();
-
-    // The stall alarm's own check, with the inputs it reads: no event for ages, but the fold's
-    // run answered at `polled`. A stall threshold just past that answer is not crossed.
     let wd = w.d.world().unwrap();
     let tasks: Vec<&Task> = wd.tasks.values().collect();
     let outputs = w.d.progress_last_outputs();
@@ -187,10 +172,18 @@ fn a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall() {
         mason_daemon::attention::stall_check(&tasks, 1, &outputs, now, after).is_none(),
         "an answered GitHub poll did not count as activity: {outputs:?}, polled at {polled}"
     );
-    // (What the alert would name is `promote_reasons`' unit test: the promote state is kept per
-    // batch id in the process, which other worlds of this binary share.)
 
+    // Develop moves under it; round 1 then finishes and the batch folds the move in. The fold is
+    // checked by lint and build only (P4): no second GitHub run of the suites, which are owed.
+    w.s.push_files(&[("other.txt", "o")], "develop moves");
     fake.remove("run-running");
     wait_for("both to land", 240, || w.landed(a) && w.landed(b));
     assert!(w.on_main("other.txt") && w.on_main("x/one.txt") && w.on_main("x/two.txt"));
+    // The suites the fold did not run again are owed by the landed tasks.
+    let owed = [a, b]
+        .iter()
+        .flat_map(|t| w.d.store.debts(Some(t.0), false).unwrap())
+        .filter(|r| r.scope == "suite:integration")
+        .count();
+    assert!(owed > 0, "no suite debt for the fold's skipped suites");
 }

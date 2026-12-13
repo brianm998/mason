@@ -30,6 +30,8 @@ fn write_commit(cwd: &Path, name: &str, body: &str) {
 enum Script {
     Write(&'static str),
     TimeOut,
+    /// Resolves the conflict and also writes a new file.
+    WriteAndAdd(&'static str),
 }
 
 #[derive(Debug)]
@@ -66,6 +68,13 @@ impl ConflictAgent for Fake {
                 for f in &req.files {
                     std::fs::write(req.wt.join(f), body).unwrap();
                 }
+                End::Done
+            }
+            Some(Script::WriteAndAdd(body)) => {
+                for f in &req.files {
+                    std::fs::write(req.wt.join(f), body).unwrap();
+                }
+                std::fs::write(req.wt.join("stray.txt"), "x\n").unwrap();
                 End::Done
             }
             Some(Script::TimeOut) => End::TimedOut,
@@ -134,6 +143,7 @@ impl Fx {
             json_union: &[],
             known: &NO_KNOWN,
             agent: Some(agent),
+            check: None,
             max_fold: 3,
             push_backoff: &[],
         }
@@ -230,4 +240,22 @@ fn the_test_step_fold_uses_the_same_session() {
     );
     assert_eq!(good.outcomes(), [Outcome::Resolved]);
     assert!(git::is_ancestor(&wt, "origin/main", "HEAD"));
+}
+
+#[test]
+fn a_session_that_adds_a_file_is_refused_and_the_tree_is_put_back() {
+    let fx = Fx::new();
+    let t1 = fx.branch("t1", "shared.txt", "from the task\n");
+    fx.land("shared.txt", "landed on the base\n");
+    let agent = Fake::new(Script::WriteAndAdd("landed on the base\nfrom the task\n"));
+    let a = fx.batch(&agent).assemble(&[t1], &nop).unwrap();
+    assert!(a.merged.is_empty());
+    assert_eq!(a.ejected.len(), 1);
+    assert_eq!(agent.outcomes(), [Outcome::ScopeRefused]);
+    assert!(!fx.int_wt.join("stray.txt").exists());
+    assert_eq!(sh(&fx.int_wt, &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_to_string(fx.int_wt.join("shared.txt")).unwrap(),
+        "landed on the base\n"
+    );
 }
