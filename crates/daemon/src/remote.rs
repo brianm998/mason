@@ -3692,11 +3692,38 @@ pub struct BatchOwner {
     /// A wait ends when no member has an open run among `runs` (not for the post-land tier,
     /// whose tasks have left landing already).
     pub watch: bool,
+    /// The project's name, to read its freeze for Land now.
+    pub project: String,
 }
 
+/// The error a batch's broker wait returns when the owner pressed Land now or Force on a
+/// member while it waited (#2536): the request is withdrawn, not failed.
+pub const OWNER_STOPPED: &str = "the owner pressed Land now or Force while the batch waited";
+
 impl BatchOwner {
+    /// Has the owner pressed Land now (not held back by a freeze) or Force on a member?
+    /// Only a watched wait (the verification's) ends on it.
+    pub fn owner_stop(&self, d: &Daemon) -> bool {
+        if !self.watch {
+            return false;
+        }
+        let m = crate::suites::Members {
+            tasks: self.tasks.clone(),
+            project: self.project.clone(),
+            ..Default::default()
+        };
+        m.land_now(d).is_some()
+            || self
+                .tasks
+                .iter()
+                .any(|t| d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
+    }
+
     /// Is anything still waiting for this batch's request?
     pub fn alive(&self, d: &Daemon) -> bool {
+        if self.owner_stop(d) {
+            return false;
+        }
         if !self.watch || self.runs.is_empty() {
             return true;
         }
