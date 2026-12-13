@@ -52,6 +52,7 @@ pub mod crash;
 pub mod crash_intake;
 pub mod criteria;
 pub mod critic;
+pub mod cutrerun;
 pub mod daemon;
 pub mod deadline;
 pub mod debtyield;
