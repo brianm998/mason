@@ -140,7 +140,7 @@ wait_for "a keychain-locked alert with the command" \
   "any(a['kind'] == 'keychain-locked' and a['command'] == '$cmd' and a['key'].endswith(':keychain-locked') for a in j['alerts'])"
 m alerts | grep -qxF "$cmd" || fail "mason alerts does not print the command on a line of its own"
 m alerts --json | jf "[a['text'] for a in j['alerts'] if a['kind'] == 'keychain-locked'][0]" \
-  | grep -qx 'node studio restarted and its signing keychain is locked: runs that sign are kept off it until it is unlocked' \
+  | grep -qx "node studio's signing keychain is locked: runs that sign are kept off it until it is unlocked" \
   || fail "the alert text differs"
 
 echo "== 3. a signing run is not placed on the node; one that does not sign is"
