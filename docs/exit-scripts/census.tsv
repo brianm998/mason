@@ -715,7 +715,7 @@ s2296.sh	cargo-manifest	-p mason-daemon --test it challenge:: ;; -p mason-daemon
 s2297.sh	cargo+text	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the parsers record failed calls" -p mason-adapters --lib -- a_failed_bash_call_is_a_tool_error a_failed_mcp_call_is ;; run "signature, threshold, exclusions, rate" -p mason-core --lib -- a_tool_error_signature_drops a_tool_error_in_three_t ;; run "the record file" -p mason-daemon --lib -- toolerrors::tests ;; run "three tasks make one proposal, a test failure none" -p mason-daemon --test it -- tool_errors::	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
 s23-manual.sh	e2e	-	-	y	n	-	-
 s23-real.sh	e2e	-	-	y	n	-	-
-s23.sh	e2e	-	owner@example.test ;; hunter2 ;; Title ;; (acknowledged) ;; (acknowledged) ;; (acknowledged) ;; \"what\": \"say\"	y	n	-	-
+s23.sh	e2e	-	owner@example.test ;; hunter2 ;; Title ;; (acknowledged) ;; (acknowledged) ;; (acknowledged) ;; (acknowledged) ;; \"what\": \"say\"	y	n	-	-
 s230.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "1a. test-name filter" -p mason-testing only_test_names_enter_the_ledger ;; run "1b. ledger store" -p mason-store the_ledger_adds_one_entry_per_test_and_lifts_only_what_passed ;; run "2. daemon: baseline red, one entry, one fix task" -p mason-daemon --test it a_baseline_failure_is_excused_but_a_new	-	n	n	-	cargo via helper function
 s2302.sh	cargo-manifest	-p mason-daemon --test it -- owner_wait::a_landing_attempt_held_by_a_pause	-	n	n	-	-
 s2304.sh	e2e	-	^Summary:  ;; fun dropIndex(bounds: List<CardBounds>, point: CardPoint, from: Int) ;; fun stripState(index: Int, from: Int, to: Int) ;; $tag	n	n	-	mentions docs/stages
