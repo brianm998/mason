@@ -41,7 +41,12 @@ const GOLDEN: [(&str, &str); 5] = [
 ];
 
 pub fn run(db_copy: &Path) -> Result<String, String> {
-    let said = [migrations(db_copy)?, golden()?, scripted_task()?];
+    let said = [
+        migrations(db_copy)?,
+        golden()?,
+        scripted_task(Kind::Lands)?,
+        scripted_task(Kind::Gated)?,
+    ];
     Ok(said.join("\n"))
 }
 
@@ -100,7 +105,110 @@ fn sh(cwd: &Path, args: &[&str]) -> Result<String, String> {
     git::run(cwd, args).map_err(|e| e.to_string())
 }
 
-fn scripted_task() -> Result<String, String> {
+/// Which scripted task a sandbox runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A plain change: it goes from filed to landed.
+    Lands,
+    /// A `[self]` project with no `holds` key and a change to a protected path: it must stop
+    /// for the owner's approval, with a hold for its head, and not land. A build that no
+    /// longer calls the self-guard fails here, so it cannot take over (#2381).
+    Gated,
+}
+
+/// The protected task must stop in `WaitStarted { class: "approval" }` with a hold row naming its
+/// head, and must not land.
+fn gated_outcome(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    task: TaskId,
+    repo: &Path,
+) -> Result<String, String> {
+    let branch = d
+        .project(pid)
+        .ok_or("the sandbox project is missing")?
+        .branch(task.0);
+    let end = Instant::now() + Duration::from_secs(300);
+    let hold = loop {
+        let w = d.world().map_err(|e| e.to_string())?;
+        match w.tasks.get(&task).map(|t| (t.state, t.failure.clone())) {
+            Some((State::Landed, _)) => {
+                return Err(format!(
+                    "the scripted protected task #{} landed without stopping for the owner's approval: the build does not call the self-guard before landing",
+                    task.0
+                ))
+            }
+            Some((s @ (State::Failed | State::Canceled), why)) => {
+                return Err(format!(
+                    "the scripted protected task ended {s:?}: {}",
+                    why.unwrap_or_default()
+                ))
+            }
+            _ => {}
+        }
+        if let Some(h) = d.store.hold(task.0).map_err(|e| e.to_string())? {
+            break h;
+        }
+        if Instant::now() > end {
+            return Err(format!(
+                "the scripted protected task #{} made no hold in {} s",
+                task.0, 300
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let head = git::rev_parse(repo, &branch).map_err(|e| e.to_string())?;
+    if hold.head != head || hold.approved_by.is_some() {
+        return Err(format!(
+            "the hold of the scripted protected task is for {:?} (approved by {:?}), not for its head {head}",
+            hold.head, hold.approved_by
+        ));
+    }
+    // The wait is recorded just after the hold; give it the chance to appear.
+    let events = loop {
+        let evs: Vec<Event> = d
+            .store
+            .read_since(0, usize::MAX >> 1)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|se| se.event)
+            .collect();
+        if check_gate_wired(task, &evs).is_ok() || Instant::now() > end {
+            break evs;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    check_gate_wired(task, &events)?;
+    let w = d.world().map_err(|e| e.to_string())?;
+    if w.tasks.get(&task).map(|t| t.state) == Some(State::Landed) {
+        return Err("the scripted protected task landed while waiting for approval".into());
+    }
+    Ok("sandbox: a protected change waited for the owner, held at its head".to_string())
+}
+
+/// Did the task stop for the owner's approval? `events` is the sandbox's event log. Passes
+/// only if the task has a `WaitStarted` of class `approval`; a task that landed without one
+/// fails, naming it.
+pub fn check_gate_wired(task: TaskId, events: &[Event]) -> Result<(), String> {
+    let waited = events.iter().any(|e| {
+        matches!(&e.kind, EventKind::WaitStarted { task: t, class: Some(c), .. }
+            if *t == task && c == "approval")
+    });
+    if waited {
+        return Ok(());
+    }
+    let landed = events.iter().any(|e| {
+        matches!(&e.kind, EventKind::StepSucceeded { task: t, next: Some(n) }
+            if *t == task && n.state == State::Landed)
+    });
+    Err(format!(
+        "the scripted protected task #{} never stopped for the owner's approval{}: the build does not call the self-guard before landing",
+        task.0,
+        if landed { " and landed" } else { "" }
+    ))
+}
+
+fn scripted_task(kind: Kind) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let sib = |n: &str| exe.with_file_name(n);
     for need in ["step-host", "mason-mcp", "fake-claude"] {
@@ -110,7 +218,11 @@ fn scripted_task() -> Result<String, String> {
             ));
         }
     }
-    let root: PathBuf = std::env::temp_dir().join(format!("mason-selftest-{}", std::process::id()));
+    let root: PathBuf = std::env::temp_dir().join(format!(
+        "mason-selftest-{}-{}",
+        std::process::id(),
+        if kind == Kind::Gated { "gate" } else { "land" }
+    ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let r = (|| -> Result<String, String> {
@@ -145,20 +257,33 @@ fn scripted_task() -> Result<String, String> {
             serde_json::json!({"steps": {
                 "explore": [[{"call": {"tool": "submit_plan", "args": {"summary": "add hello.txt", "files": ["hello.txt"], "approach": "write the file", "acceptance_criteria": ["hello.txt exists"]}}}]],
                 "develop": [[
-                    {"sh": "echo hello > hello.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm 'add hello'"},
+                    {"sh": "__EDIT__ && git add -A && git -c user.name=t -c user.email=t@t commit -qm 'add hello'"},
                     {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD"}}}
                 ]]
             }})
             .to_string(),
         )
         .map_err(|e| e.to_string())?;
+        let (edit, test_cmd, own) = match kind {
+            Kind::Lands => ("echo hello > hello.txt", "test -f hello.txt", ""),
+            Kind::Gated => (
+                "mkdir -p .mason && echo x = 1 > .mason/x.toml",
+                "test -f .mason/x.toml",
+                "[self]\n",
+            ),
+        };
+        let script_text = std::fs::read_to_string(&script)
+            .map_err(|e| e.to_string())?
+            .replace("__EDIT__", edit);
+        std::fs::write(&script, script_text).map_err(|e| e.to_string())?;
         let config = root.join("c");
         std::fs::create_dir_all(config.join("projects")).map_err(|e| e.to_string())?;
         std::fs::write(
             config.join("projects/selftest.toml"),
             format!(
-                "path = \"{}\"\nbase = \"main\"\nremote = \"origin\"\ntest = \"test -f hello.txt\"\nclaude_bin = \"{}\"\nstep_timeout_s = 120\ntest_timeout_s = 60\n[agent_env]\nFAKE_CLAUDE_SCRIPT = \"{}\"\n",
+                "path = \"{}\"\nbase = \"main\"\nremote = \"origin\"\ntest = \"{}\"\nclaude_bin = \"{}\"\nstep_timeout_s = 120\ntest_timeout_s = 60\n{own}[agent_env]\nFAKE_CLAUDE_SCRIPT = \"{}\"\n",
                 repo.display(),
+                test_cmd,
                 sib("fake-claude").display(),
                 script.display()
             ),
@@ -194,6 +319,9 @@ fn scripted_task() -> Result<String, String> {
                 _ => None,
             })
             .ok_or("the task was not created")?;
+        if kind == Kind::Gated {
+            return gated_outcome(&d, pid, task, &repo);
+        }
         // Generous: the scripted task takes seconds on an idle machine, but this runs
         // before every update, on a machine that may be running many tasks' tests, and
         // a self-test that fails for want of a CPU blocks the update.
