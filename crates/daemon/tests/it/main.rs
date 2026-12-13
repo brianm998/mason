@@ -86,6 +86,7 @@ mod duration_verdict;
 mod e2e;
 mod early_owner_gate;
 mod editor;
+mod editor_apply_clean;
 mod escalate;
 mod exit_census;
 mod exit_follow_up;

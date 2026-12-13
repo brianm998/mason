@@ -8,6 +8,11 @@ import SwiftUI
 /// these, and so do the offscreen tests, so a test drives the same code a click does.
 @MainActor
 enum EditorActions {
+    /// The line shown while the draft differs from the base: an edit is only a draft until Apply.
+    static func unappliedBanner(dirty: Bool) -> String {
+        dirty ? "Unapplied changes: press Apply to commit them to the base branch" : "Draft is the base"
+    }
+
     static func undo(_ model: MonitorModel) { model.editorCall("undo") }
     static func redo(_ model: MonitorModel) { model.editorCall("redo") }
 
@@ -106,7 +111,13 @@ struct EditorPage: View {
                     .disabled(!e.dirty).accessibilityIdentifier("apply")
                 }
             }
-            if features.graphEditing { Text(e.dirty ? "Draft changed" : "Draft is the base").font(theme.body()).foregroundStyle(theme.muted) }
+            if features.graphEditing {
+                HStack(spacing: theme.spacing) {
+                    Text(EditorActions.unappliedBanner(dirty: e.dirty)).font(theme.body())
+                        .foregroundStyle(e.dirty ? theme.attention : theme.muted).accessibilityIdentifier("unapplied")
+                    if e.dirty { Button("Apply") { model.editorCall("apply", ["message": message]); message = "" }.accessibilityIdentifier("apply-banner") }
+                }
+            }
             ForEach(e.lastError, id: \.self) { Text("Refused: \($0)").font(theme.body()).foregroundStyle(theme.attention) }
             if let r = model.lastResult { Text(r).font(theme.body()).foregroundStyle(theme.attention) }
             ForEach(Array(e.problems.enumerated()), id: \.offset) { i, p in
