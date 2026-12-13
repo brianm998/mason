@@ -887,7 +887,7 @@ pub fn collect(
         whole: &whole,
         groups: &groups,
         web_base: &crate::github_links::base_for(d, project),
-        pool: crate::github_links::pool_of(d),
+        pool: crate::github_links::pool_of(d, remote.iter().any(|r| r.waiting)),
     });
     if let Some(p) = promote {
         // Each move of the base restarts the quiet clock: the batch is working on it.

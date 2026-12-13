@@ -104,8 +104,12 @@ pub fn runners_url(base: &str) -> String {
     }
 }
 
-/// The pool's `(used, limit)`.
-pub fn pool_of(d: &Daemon) -> (u32, u32) {
+/// The pool's `(used, limit)`, read (one broker lock) only when `needed`: a run waiting for a
+/// unit is the one place it is said.
+pub fn pool_of(d: &Daemon, needed: bool) -> (u32, u32) {
+    if !needed {
+        return (0, 0);
+    }
     (
         d.broker.used(mason_scheduler::GHA),
         d.broker.limit(mason_scheduler::GHA).unwrap_or(0),
@@ -232,9 +236,16 @@ pub fn batch_links(
     ci: Option<&mason_protocol::BatchCi>,
     pr: &str,
 ) -> Vec<CiLink> {
-    let pool = pool_of(d);
     let scope = d.cfg.hosts_dir();
     let mut out: Vec<CiLink> = vec![];
+    let runs = crate::remote_runs::seen(&scope, &format!("b{batch}-"));
+    let own: Vec<(u64, Vec<crate::remote_runs::TaskRun>)> = members
+        .iter()
+        .map(|t| (*t, crate::remote_runs::of_task(&scope, *t)))
+        .collect();
+    let waiting =
+        runs.iter().any(|r| r.waiting) || own.iter().any(|(_, v)| v.iter().any(|r| r.waiting));
+    let pool = pool_of(d, waiting);
     for s in suites.iter().filter(|s| s.place == "GitHub") {
         let kind = kind_of_url(&s.url);
         push(
@@ -242,7 +253,6 @@ pub fn batch_links(
             link(format!("{} {}", s.name, kind_word(kind)), &s.url, kind),
         );
     }
-    let runs = crate::remote_runs::seen(&scope, &format!("b{batch}-"));
     for r in runs.iter().filter(|r| !r.node) {
         let name = crate::batch_progress::suite_of(&r.id);
         if suites.iter().any(|s| s.name == name && s.place == "GitHub") {
@@ -255,11 +265,8 @@ pub fn batch_links(
             );
         }
     }
-    for t in members {
-        for r in crate::remote_runs::of_task(&scope, *t)
-            .iter()
-            .filter(|r| !r.node)
-        {
+    for (_, mine) in &own {
+        for r in mine.iter().filter(|r| !r.node) {
             // A debt payment of a member, or a request of the batch's own waiting for a unit.
             if r.kind != "debt payment" && !r.waiting {
                 continue;
@@ -323,12 +330,10 @@ pub fn pr_of(d: &Daemon, members: &[u64]) -> String {
 /// The live GitHub runs of `task`'s own step: agent check, test step, debt payment, and a request
 /// waiting for a pool unit.
 pub fn task_links(d: &Daemon, base: &str, task: u64) -> Vec<CiLink> {
-    let pool = pool_of(d);
     let mut out = vec![];
-    for r in crate::remote_runs::of_task(&d.cfg.hosts_dir(), task)
-        .iter()
-        .filter(|r| !r.node)
-    {
+    let runs = crate::remote_runs::of_task(&d.cfg.hosts_dir(), task);
+    let pool = pool_of(d, runs.iter().any(|r| r.waiting));
+    for r in runs.iter().filter(|r| !r.node) {
         let Some(p) = pick(base, &r.url, &r.jobs, r.waiting, &r.ref_name, pool) else {
             continue;
         };
