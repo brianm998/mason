@@ -72,7 +72,9 @@ class MonitorConnection(
                     onRefused.invoke(refused)
                     break
                 }
-                ui.execute { model.disconnected() }
+                // A daemon that answered and said no is not a daemon that is down (#2547).
+                if (refused != null && MonitorModel.isClientRefusal(refused)) ui.execute { model.refused(refused) }
+                else ui.execute { model.disconnected() }
             }
             if (!running) break
             Thread.sleep((policy.nextPauseSeconds() * 1000).toLong().coerceAtLeast(1))

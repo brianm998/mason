@@ -69,6 +69,10 @@ identities), `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD`, `ASC_KEY_P8` (th
 `MINISIGN_SECRET_KEY` and `MINISIGN_PASSWORD`. The `check-secrets` job runs first and fails a real
 run naming each one that is missing, so nothing is built unsigned; a dry run only warns.
 
+The iOS TestFlight workflow also needs `IOS_DIST_CERT_P12_BASE64` and `IOS_DIST_CERT_PASSWORD` (the Apple
+Distribution certificate's .p12 and its password) and `IOS_PROVISION_PROFILE_BASE64` (an "App Store Connect"
+distribution profile for the iOS bundle id); see docs/ios-testflight.md.
+
 To make `APPLE_CERTIFICATE_P12_BASE64`: in Keychain Access select both Developer ID identities
 (Application and Installer), File, Export Items, format .p12, set a password (that is
 `APPLE_CERTIFICATE_PASSWORD`), then `base64 -i certs.p12 | gh secret set APPLE_CERTIFICATE_P12_BASE64`.

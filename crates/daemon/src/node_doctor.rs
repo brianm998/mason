@@ -100,6 +100,52 @@ pub struct Signing {
     pub keychains: Vec<Keychain>,
     /// Valid code-signing identities (`security find-identity -v -p codesigning`).
     pub identities: u32,
+    /// Where the node runs: `daemon` (a LaunchDaemon, in the system session), `login` (the user's
+    /// own session) or empty (an older node, which is taken to be `login`).
+    pub session: String,
+    /// The password file the node unlocks its keychain from (never its content).
+    pub pass_file: String,
+    /// What came of it: empty (not looked at), `ready`, `missing`, `refused: <why>` or
+    /// `failed: <why>` (the password did not unlock it).
+    pub pass: String,
+    /// When the machine last started and when this node first saw a keychain locked (Unix s; 0 =
+    /// not known).
+    pub boot_secs: u64,
+    pub locked_since: u64,
+}
+
+/// The advice for a locked keychain: what the owner does on the node. The sudo line only for a
+/// node that runs in the user's login session, whose unlock reaches it.
+pub fn unlock_advice(sg: &Signing, path: &Path) -> String {
+    if sg.session != "daemon" {
+        return unlock_command(&sg.user, path);
+    }
+    let file = if sg.pass_file.is_empty() {
+        "~/.config/mason/signing-keychain.pass"
+    } else {
+        &sg.pass_file
+    };
+    let who = if sg.user.is_empty() {
+        "the node user"
+    } else {
+        &sg.user
+    };
+    match sg.pass.as_str() {
+        p if p.starts_with("refused") => format!(
+            "fix {file}: {p}; it must be mode 0600 and owned by {who}; the node then unlocks the keychain itself"
+        ),
+        p if p.starts_with("failed") => format!(
+            "{file} does not hold this keychain's password ({p}); put the right one there (mode 0600, owned by {who})"
+        ),
+        _ => format!(
+            "create {file} holding the keychain's password (mode 0600, owned by {who}); the node then unlocks the keychain itself"
+        ),
+    }
+}
+
+/// `HH:MM` UTC of a Unix time.
+fn hhmm(secs: u64) -> String {
+    format!("{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60)
 }
 
 /// The command that unlocks `path` for `user`, to run on the node as an administrator.
@@ -122,6 +168,9 @@ impl Signing {
                 "path": k.path.display().to_string(), "locked": k.locked,
             })).collect::<Vec<_>>(),
             "identities": self.identities,
+            "session": self.session, "pass_file": self.pass_file, "pass": self.pass,
+            "boot_secs": self.boot_secs, "locked_since": self.locked_since,
+            "unlock": self.unlock(),
         })
     }
 
@@ -142,6 +191,11 @@ impl Signing {
                 })
                 .collect(),
             identities: v["identities"].as_u64().unwrap_or(0) as u32,
+            session: v["session"].as_str().unwrap_or_default().into(),
+            pass_file: v["pass_file"].as_str().unwrap_or_default().into(),
+            pass: v["pass"].as_str().unwrap_or_default().into(),
+            boot_secs: v["boot_secs"].as_u64().unwrap_or(0),
+            locked_since: v["locked_since"].as_u64().unwrap_or(0),
         })
     }
 
@@ -150,7 +204,7 @@ impl Signing {
         self.keychains
             .iter()
             .find(|k| k.locked)
-            .map(|k| unlock_command(&self.user, &k.path))
+            .map(|k| unlock_advice(self, &k.path))
     }
 }
 
@@ -180,7 +234,7 @@ impl Check {
 }
 
 /// What comes just before the unlock command in a locked keychain's detail.
-const UNLOCK_MARK: &str = "as an administrator: ";
+const UNLOCK_MARK: &str = "do this on the node: ";
 
 #[derive(Clone, Debug, Default)]
 pub struct Report {
@@ -439,10 +493,15 @@ pub fn evaluate(i: &Inputs, at_ms: u64) -> Report {
                     false,
                     false,
                     format!(
-                        "{p} is locked (macOS locks it at every restart; {} last started at {}): unlock it on the node {UNLOCK_MARK}{}",
+                        "{p} is locked{} ({} last started at {}): {UNLOCK_MARK}{}",
+                        if sg.locked_since > 0 {
+                            format!(" since {}", hhmm(sg.locked_since))
+                        } else {
+                            String::new()
+                        },
                         sg.host,
                         sg.boot,
-                        unlock_command(&sg.user, &k.path)
+                        unlock_advice(sg, &k.path)
                     ),
                 );
             } else {
@@ -492,50 +551,160 @@ pub fn is_locked(ok: bool, out: &str) -> bool {
 }
 
 /// A program run for [`read_signing`]: whether it succeeded and what it printed.
-pub type RunSecurity = dyn Fn(&str, &[&str]) -> Result<(bool, String), String>;
+pub type RunSecurity<'a> = dyn Fn(&str, &[&str]) -> Result<(bool, String), String> + 'a;
+
+/// The keychain password file as found: what the node may use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PassFile {
+    Missing,
+    /// Why it is not used (wrong mode or owner, unreadable, empty).
+    Refused(String),
+    /// The password (the first line). Never printed, logged or sent anywhere.
+    Ready(String),
+}
+
+/// Read the password file at `path` as the process whose effective uid is `uid`: only a regular
+/// file of mode 0600 owned by `uid` is used. Never follows a symlink.
+#[cfg(unix)]
+pub fn read_pass_file(path: &Path, uid: u32) -> PassFile {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PassFile::Missing,
+        Err(e) => return PassFile::Refused(format!("cannot look at it: {}", e.kind())),
+    };
+    if !md.file_type().is_file() {
+        return PassFile::Refused("not a regular file".into());
+    }
+    let mode = md.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return PassFile::Refused(format!("mode is {mode:04o}, not 0600"));
+    }
+    if md.uid() != uid {
+        return PassFile::Refused(format!("owned by uid {}, not the node user", md.uid()));
+    }
+    match std::fs::read_to_string(path) {
+        Ok(t) => match t.lines().next().map(str::trim_end) {
+            Some(l) if !l.is_empty() => PassFile::Ready(l.to_string()),
+            _ => PassFile::Refused("empty".into()),
+        },
+        Err(e) => PassFile::Refused(format!("cannot read it: {}", e.kind())),
+    }
+}
+
+/// Off Unix there is no mode or owner to check, so the password file is never used.
+#[cfg(not(unix))]
+pub fn read_pass_file(_path: &Path, _uid: u32) -> PassFile {
+    PassFile::Refused("only used on Unix".into())
+}
+
+/// What the node knows about unlocking, besides `security`: the password file and its place.
+#[derive(Clone, Debug)]
+pub struct UnlockInfo {
+    pub pass_file: PathBuf,
+    pub pass: PassFile,
+    /// When the keychain was first seen locked by this node (Unix s; 0 = not locked).
+    pub locked_since: u64,
+}
 
 /// Look at the node user's keychains through `run` (`security` and friends, which a test fakes).
-pub fn read_signing(run: &RunSecurity, user: String, host: String) -> Option<Signing> {
+/// A locked keychain is unlocked here from the password file (`-p` to the `security` child the
+/// daemon starts itself, with no shell), then set to no timeout and no lock on sleep, and looked
+/// at again.
+pub fn read_signing(
+    run: &RunSecurity<'_>,
+    user: String,
+    host: String,
+    info: &UnlockInfo,
+) -> Option<Signing> {
     let (ok, list) = run("/usr/bin/security", &["list-keychains", "-d", "user"]).ok()?;
     if !ok {
         return None;
     }
-    let keychains = parse_keychains(&list)
+    let sec = "/usr/bin/security";
+    let mut pass = match &info.pass {
+        PassFile::Missing => "missing".to_string(),
+        PassFile::Refused(w) => format!("refused: {w}"),
+        PassFile::Ready(_) => "ready".to_string(),
+    };
+    let keychains: Vec<Keychain> = parse_keychains(&list)
         .into_iter()
         .map(|path| {
             let p = path.display().to_string();
-            let locked = run("/usr/bin/security", &["show-keychain-info", &p])
-                .is_ok_and(|(ok, out)| is_locked(ok, &out));
+            let check =
+                || run(sec, &["show-keychain-info", &p]).is_ok_and(|(ok, out)| is_locked(ok, &out));
+            let mut locked = check();
+            if locked {
+                if let PassFile::Ready(pw) = &info.pass {
+                    let done = run(sec, &["unlock-keychain", "-p", pw, &p]);
+                    // `security` may echo its arguments; never keep more than the verdict.
+                    if done.is_ok_and(|(ok, _)| ok) {
+                        let _ = run(sec, &["set-keychain-settings", &p]);
+                    }
+                    locked = check();
+                    if locked {
+                        pass = "failed: the password did not unlock it".into();
+                    }
+                }
+            }
             Keychain { path, locked }
         })
         .collect();
+    let daemon =
+        run("/bin/launchctl", &["managername"]).is_ok_and(|(ok, out)| ok && out.trim() == "System");
     let identities = run(
         "/usr/bin/security",
         &["find-identity", "-v", "-p", "codesigning"],
     )
     .map(|(_, out)| parse_identities(&out))
     .unwrap_or(0);
-    let boot = run("/usr/sbin/sysctl", &["-n", "kern.boottime"])
+    let boot_secs: u64 = run("/usr/sbin/sysctl", &["-n", "kern.boottime"])
         .ok()
         .and_then(|(_, out)| {
-            let sec = out
-                .split("sec =")
+            out.split("sec =")
                 .nth(1)?
                 .split(',')
                 .next()?
                 .trim()
-                .to_string();
-            run("/bin/date", &["-r", &sec, "+%H:%M"]).ok()
+                .parse()
+                .ok()
         })
+        .unwrap_or(0);
+    let boot = (boot_secs > 0)
+        .then(|| run("/bin/date", &["-r", &boot_secs.to_string(), "+%H:%M"]).ok())
+        .flatten()
         .map(|(_, t)| t.trim().to_string())
         .unwrap_or_default();
+    let any_locked = keychains.iter().any(|k| k.locked);
     Some(Signing {
         user,
         host,
         boot,
         keychains,
         identities,
+        session: if daemon { "daemon" } else { "login" }.into(),
+        pass_file: info.pass_file.display().to_string(),
+        pass,
+        boot_secs,
+        locked_since: if any_locked { info.locked_since } else { 0 },
     })
+}
+
+/// This process's effective uid.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` takes no arguments, cannot fail and touches no memory.
+    unsafe { geteuid() }
+}
+
+/// Off Unix there is no uid; the password file is not read there anyway.
+#[cfg(not(unix))]
+fn effective_uid() -> u32 {
+    0
 }
 
 /// The node's signing state now: `MASON_NODE_SIGNING` or `MASON_NODE_SIGNING_FILE` (a test's, in
@@ -552,31 +721,66 @@ pub fn signing_state() -> Option<Signing> {
         let v: serde_json::Value = serde_json::from_str(&t).ok()?;
         return Signing::from_json(&v);
     }
+    // A test's own `security` (a program that answers like it); without it, only macOS has one.
+    let fake = std::env::var("MASON_NODE_SECURITY_BIN").ok();
     #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-    #[cfg(target_os = "macos")]
-    {
-        static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<Signing>)>> =
-            std::sync::Mutex::new(None);
-        let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    fake.as_ref()?;
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<Signing>)>> =
+        std::sync::Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if fake.is_none() {
         if let Some((at, v)) = &*g {
             if at.elapsed() < Duration::from_secs(60) {
                 return v.clone();
             }
         }
-        let user = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_default();
-        let v = read_signing(
-            &|cmd, args| run_status(cmd, args, DEADLINE),
-            user,
-            crate::lan::hostname(),
-        );
-        *g = Some((std::time::Instant::now(), v.clone()));
-        v
     }
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_default();
+    let pass_file = std::env::var_os("MASON_NODE_SIGNING_PASS_FILE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".config/mason/signing-keychain.pass"))
+        })
+        .unwrap_or_else(|| PathBuf::from("signing-keychain.pass"));
+    let pass = read_pass_file(&pass_file, effective_uid());
+    static LOCKED_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let seen = LOCKED_SINCE.load(std::sync::atomic::Ordering::Relaxed);
+    let daemon_session = std::env::var("MASON_NODE_SESSION").ok();
+    let v = read_signing(
+        &|cmd, args| match (&fake, cmd) {
+            (Some(bin), "/usr/bin/security") => run_status(bin, args, DEADLINE),
+            (Some(_), "/bin/launchctl") if daemon_session.is_some() => Ok((
+                true,
+                if daemon_session.as_deref() == Some("daemon") {
+                    "System"
+                } else {
+                    "Aqua"
+                }
+                .into(),
+            )),
+            _ => run_status(cmd, args, DEADLINE),
+        },
+        user,
+        crate::lan::hostname(),
+        &UnlockInfo {
+            pass_file,
+            pass,
+            locked_since: if seen == 0 { now } else { seen },
+        },
+    );
+    let locked_since = v
+        .as_ref()
+        .filter(|s| s.keychains.iter().any(|k| k.locked))
+        .map_or(0, |s| s.locked_since);
+    LOCKED_SINCE.store(locked_since, std::sync::atomic::Ordering::Relaxed);
+    *g = Some((std::time::Instant::now(), v.clone()));
+    v
 }
 
 // ---- testmanagerd ------------------------------------------------------------------------------
@@ -1369,6 +1573,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             identities,
+            ..Signing::default()
         });
         i
     }
@@ -1439,10 +1644,143 @@ mod tests {
                 _ => (false, String::new()),
             })
         };
-        let s = read_signing(&fake, "masonnode".into(), "marmot".into()).unwrap();
+        let s = read_signing(
+            &fake,
+            "masonnode".into(),
+            "marmot".into(),
+            &info(PassFile::Missing),
+        )
+        .unwrap();
         assert_eq!(s.keychains.len(), 1);
         assert!(s.keychains[0].locked);
         assert_eq!(s.identities, 0);
         assert_eq!(Signing::from_json(&s.to_json()), Some(s));
+    }
+
+    fn info(pass: PassFile) -> UnlockInfo {
+        UnlockInfo {
+            pass_file: PathBuf::from("/Users/masonnode/.config/mason/signing-keychain.pass"),
+            pass,
+            locked_since: 1_000,
+        }
+    }
+
+    const PW: &str = "s3cret-pw";
+
+    /// A fake `security` whose keychain unlocks only with `-p PW`; records every call.
+    fn fake_security<'a>(
+        locked: &'a std::cell::Cell<bool>,
+        calls: &'a std::cell::RefCell<Vec<String>>,
+    ) -> impl Fn(&str, &[&str]) -> Result<(bool, String), String> + 'a {
+        move |cmd, args| {
+            calls.borrow_mut().push(format!("{cmd} {}", args.join(" ")));
+            Ok(match args.first().copied() {
+                Some("list-keychains") => (true, format!("    \"{KC}\"\n")),
+                Some("show-keychain-info") if locked.get() => {
+                    (false, "User interaction is not allowed.".into())
+                }
+                Some("show-keychain-info") => (true, "no-timeout".into()),
+                Some("unlock-keychain") => {
+                    if args.get(1) == Some(&"-p") && args.get(2) == Some(&PW) {
+                        locked.set(false);
+                        (true, String::new())
+                    } else {
+                        (false, format!("bad password {}", args.join(" ")))
+                    }
+                }
+                Some("launchctl") => (true, String::new()),
+                _ if cmd == "/bin/launchctl" => (true, "System\n".into()),
+                _ => (true, String::new()),
+            })
+        }
+    }
+
+    #[test]
+    fn a_locked_keychain_is_unlocked_from_the_password_file_and_set_to_stay_open() {
+        let locked = std::cell::Cell::new(true);
+        let calls = std::cell::RefCell::new(vec![]);
+        let f = fake_security(&locked, &calls);
+        let s = read_signing(
+            &f,
+            "masonnode".into(),
+            "marmot".into(),
+            &info(PassFile::Ready(PW.into())),
+        )
+        .unwrap();
+        assert!(!s.keychains[0].locked);
+        assert_eq!(s.pass, "ready");
+        assert_eq!(s.session, "daemon");
+        assert_eq!(s.locked_since, 0);
+        let calls = calls.borrow();
+        assert!(calls
+            .iter()
+            .any(|c| c == &format!("/usr/bin/security set-keychain-settings {KC}")));
+        // The status says nothing of the password.
+        let j = s.to_json().to_string();
+        assert!(!j.contains(PW), "{j}");
+        assert!(j.contains("\"unlock\":null"), "{j}");
+    }
+
+    #[test]
+    fn a_wrong_password_leaves_it_locked_and_says_so_without_the_password() {
+        let locked = std::cell::Cell::new(true);
+        let calls = std::cell::RefCell::new(vec![]);
+        let f = fake_security(&locked, &calls);
+        let s = read_signing(
+            &f,
+            "masonnode".into(),
+            "marmot".into(),
+            &info(PassFile::Ready("nope".into())),
+        )
+        .unwrap();
+        assert!(s.keychains[0].locked);
+        assert!(s.pass.starts_with("failed"), "{}", s.pass);
+        assert!(!s.to_json().to_string().contains("nope"));
+        assert_eq!(s.locked_since, 1_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_password_file_must_be_0600_and_the_node_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("pass");
+        assert_eq!(read_pass_file(&f, 1), PassFile::Missing);
+        std::fs::write(&f, format!("{PW}\n")).unwrap();
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&f).unwrap());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(read_pass_file(&f, uid), PassFile::Refused(w) if w.contains("0644")));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_pass_file(&f, uid), PassFile::Ready(PW.into()));
+        assert!(matches!(read_pass_file(&f, uid + 1), PassFile::Refused(w) if w.contains("owned")));
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(matches!(read_pass_file(&link, uid), PassFile::Refused(_)));
+    }
+
+    #[test]
+    fn the_advice_is_the_password_file_for_a_daemon_and_sudo_for_a_login_session() {
+        let mut i = with_signing(Some(true), 1);
+        let sg = i.signing.as_mut().unwrap();
+        sg.session = "daemon".into();
+        sg.pass = "missing".into();
+        sg.pass_file = "/Users/masonnode/.config/mason/signing-keychain.pass".into();
+        let r = evaluate(&i, 1);
+        let c = r
+            .checks
+            .iter()
+            .find(|c| c.name == "signing keychain")
+            .unwrap();
+        let cmd = c.command().unwrap();
+        assert!(
+            cmd.contains("signing-keychain.pass") && cmd.contains("0600"),
+            "{cmd}"
+        );
+        assert!(!c.detail.contains("sudo"), "{}", c.detail);
+        let sg = i.signing.as_mut().unwrap();
+        sg.pass = "refused: mode is 0644, not 0600".into();
+        assert!(sg.unlock().unwrap().contains("0644"));
+        sg.session = "login".into();
+        assert!(sg.unlock().unwrap().starts_with("sudo -u masonnode"));
     }
 }
