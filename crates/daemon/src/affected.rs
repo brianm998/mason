@@ -2167,7 +2167,10 @@ mod tests {
     fn a_new_source_file_runs_its_package_whole() {
         let mut fx = Fx::new();
         let map = fx.map();
-        fx.edit("crates/leaf/src/extra.rs", "pub fn extra() {}\n");
+        fx.edit(
+            "crates/leaf/src/extra.rs",
+            "pub fn extra() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn extra_works() {}\n}\n",
+        );
         assert_eq!(
             fx.lines(&["crates/leaf/src/extra.rs"], Some(&map)),
             LEAF_WHOLE
