@@ -2209,6 +2209,25 @@ mod tests {
     }
 
     #[test]
+    fn comments_and_blank_lines_select_nothing() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.edit(
+            "crates/leaf/src/shapes.rs",
+            &format!("// a note\n\n{}", fx.base["crates/leaf/src/shapes.rs"]),
+        );
+        assert_eq!(
+            fx.pick_with(&["crates/leaf/src/shapes.rs"], "x", Some(&map)),
+            Pick::Some(BTreeMap::new())
+        );
+        // Not even with no map: there is nothing to run.
+        assert_eq!(
+            fx.pick_with(&["crates/leaf/src/shapes.rs"], "x", None),
+            Pick::Some(BTreeMap::new())
+        );
+    }
+
+    #[test]
     fn a_change_outside_any_function_selects_the_tests_that_ran_any_function_of_the_file() {
         let mut fx = Fx::new();
         let map = fx.map();
