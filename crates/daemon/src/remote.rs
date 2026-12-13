@@ -5681,6 +5681,11 @@ pub fn run_retrying(
             }
             return no_github_run(site, spec, why, said, grant, notes);
         }
+        // The host refused our credentials: another run would meet the same wall, and
+        // the refusal is the owner's to fix (the auth hold and alert), not an outage.
+        if git::auth_failure(&why).is_some() {
+            return Err(env_err(&why));
+        }
         whys.push(why);
         // A run that used up its whole limit is tried once more, not twice.
         let limit = if site.fallback_local || cut_off {
