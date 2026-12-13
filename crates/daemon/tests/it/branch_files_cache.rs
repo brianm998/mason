@@ -68,7 +68,8 @@ fn in_landing(s: &Scratch, d: &Arc<Daemon>, name: &str) -> TaskId {
 
 fn view(d: &Arc<Daemon>) {
     let w = d.world().unwrap();
-    let _ = mason_daemon::task_graph_view::task_graph(&mason_daemon::views::Ctx::new(d, &w), "scratch");
+    let _ =
+        mason_daemon::task_graph_view::task_graph(&mason_daemon::views::Ctx::new(d, &w), "scratch");
 }
 
 #[test]
@@ -81,7 +82,12 @@ fn a_second_view_reads_no_branch_and_a_push_reads_only_its_branch() {
     let a1 = in_landing(&s, &d, "first");
     let _a2 = in_landing(&s, &d, "second");
     for i in 0..3 {
-        file(&d, &format!("queued {i}"), "**Change**\nEdit `src/shared.rs`.\n", true);
+        file(
+            &d,
+            &format!("queued {i}"),
+            "**Change**\nEdit `src/shared.rs`.\n",
+            true,
+        );
     }
     view(&d);
     let first = hold_spawns();

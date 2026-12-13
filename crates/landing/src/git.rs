@@ -545,9 +545,8 @@ fn shows_diffs(sub: Option<&str>) -> bool {
     )
 }
 
-static SPAWNS: std::sync::Mutex<
-    Option<std::collections::HashMap<(&'static str, u32), Vec<std::time::Instant>>>,
-> = std::sync::Mutex::new(None);
+type SpawnLog = std::collections::HashMap<(&'static str, u32), Vec<std::time::Instant>>;
+static SPAWNS: std::sync::Mutex<Option<SpawnLog>> = std::sync::Mutex::new(None);
 
 fn count_spawn(at: &'static std::panic::Location<'static>) {
     SPAWN_TOTAL.fetch_add(1, Ordering::Relaxed);
