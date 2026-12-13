@@ -47,10 +47,13 @@ ios-release:
 
 # The iOS unit tests (MasonIOSTests) on an iOS Simulator. CI only (ios.yml): it never runs on the
 # coordinator Mac, where the expired Xcode test certificate hangs the Xcode test action.
-IOS_TEST_DEST ?= platform=iOS Simulator,name=iPhone 16
+# The first available iPhone simulator, by UDID (the runner image's device names change).
+IOS_TEST_UDID ?= $(shell xcrun simctl list devices available 2>/dev/null | sed -n 's/^ *iPhone [^(]*(\([0-9A-Fa-f-]*\)).*/\1/p' | head -1)
+IOS_TEST_DEST ?= platform=iOS Simulator,id=$(IOS_TEST_UDID)
 ios-test:
 	@command -v xcodegen >/dev/null 2>&1 || { echo "make ios-test: XcodeGen is not installed; run: brew install xcodegen" >&2; exit 1; }
 	@[ -n "$$CI" ] || { echo "make ios-test: runs in CI only (the coordinator's Xcode test certificate hangs it)" >&2; exit 1; }
+	@[ -n "$(IOS_TEST_UDID)" ] || { echo "make ios-test: no available iPhone simulator on this runner (xcrun simctl list devices available)" >&2; exit 1; }
 	cd ios && xcodegen generate --spec project.yml
 	xcodebuild test -project ios/MasonIOS.xcodeproj -scheme MasonIOS \
 	  -destination '$(IOS_TEST_DEST)' -derivedDataPath ios/build \
