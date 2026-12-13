@@ -18,7 +18,9 @@ struct NodeAcceptToggle: View {
                     set: { model.setNodeAccept($0) }
                 ))
                 .font(theme.body(.semibold))
+                .disabled(model.pendingLabel(path: "/node/accept") != nil)
                 .accessibilityIdentifier("node:accept")
+                if let l = model.pendingLabel(path: "/node/accept") { Text(l).font(theme.small()).foregroundStyle(theme.muted) }
                 Text(n.status).font(theme.small()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("node:accept-status")
             }
@@ -41,7 +43,9 @@ struct NodesSection: View {
                     set: { model.setNodesUse($0) }
                 ))
                 .font(theme.body())
+                .disabled(model.pendingLabel(path: "/nodes/use") != nil)
                 .accessibilityIdentifier("nodes:use")
+                if let l = model.pendingLabel(path: "/nodes/use") { Text(l).font(theme.small()).foregroundStyle(theme.muted) }
                 Text(s.header).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("nodes:header")
                 ForEach(s.nodes) { n in

@@ -372,6 +372,30 @@ struct Ran {
     resumed: Option<String>,
     /// It ran on GitHub Actions, not here (#697): where, for the step's note.
     ran_on: Option<String>,
+    /// What the runner said about how the command ended (GitHub runs), for the note of a red
+    /// whose results file is missing.
+    step: Option<StepFacts>,
+}
+
+/// Whether the command ended by itself. A run cut off at the runner's limit, stopped at our time
+/// limit or killed by the stall watcher did not reach most of its tests, so its named failures
+/// never make it pass (decision 2437).
+fn run_finished(ran: &Ran) -> bool {
+    !ran.timed_out && ran.stalled.is_none() && !ran.step.as_ref().is_some_and(|s| s.cut)
+}
+
+/// How a runner's command ended, as `result.json` and the run's limits say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StepFacts {
+    /// `result.json` was read (false for a run cut off before it could be written).
+    has_result: bool,
+    phase: Option<String>,
+    run_s: Option<u64>,
+    /// Build plus run time in s.
+    total_s: Option<u64>,
+    /// The run step's `timeout-minutes`.
+    timeout_min: Option<u64>,
+    cut: bool,
 }
 
 /// Record how long a suite's build or run took, when it finished on its own (s385): the
@@ -698,25 +722,35 @@ fn run_hosted_resuming(
         let env = crate::gates::remote_env(d, project, &env);
         let build = place.and_then(|(_, s)| s.build.as_deref());
         let ran = match &exec {
-            crate::remote::Executor::GitHub { runs_on } => run_remote(
-                d,
-                project,
-                id,
-                build,
-                cmd,
-                cwd,
-                limit,
-                log_dir,
-                &check,
-                run,
-                watch,
-                &env,
-                runs_on,
-                covered,
-                cover.giver.clone(),
-                cover.runners,
-                cover.units_held(),
-            )?,
+            crate::remote::Executor::GitHub { runs_on } => {
+                // The suite runs on GitHub: a node unit its step holds is for no job there
+                // (#2523), so it goes back before the run starts or attaches.
+                if let Some(g) = &cover.giver {
+                    let back = g.give_back_node_units();
+                    if !back.is_empty() {
+                        tracing::info!(run = %id, units = ?back, "the suite runs on GitHub: gave back the node unit its step held");
+                    }
+                }
+                run_remote(
+                    d,
+                    project,
+                    id,
+                    build,
+                    cmd,
+                    cwd,
+                    limit,
+                    log_dir,
+                    &check,
+                    run,
+                    watch,
+                    &env,
+                    runs_on,
+                    covered,
+                    cover.giver.clone(),
+                    cover.runners,
+                    cover.units_held(),
+                )?
+            }
             crate::remote::Executor::Node { nid, .. } => {
                 // A batch's runner units are not what a node run uses.
                 cover.release_units();
@@ -1043,6 +1077,7 @@ fn off_machine_until_placed(
                         ran_ms: None,
                         narrowed: false,
                         resumed: None,
+                        step: None,
                         ran_on: None,
                     })
                 }
@@ -1066,6 +1101,12 @@ fn test_step_uses(d: &Arc<Daemon>, project: &str) -> std::collections::BTreeMap<
                 .map(|s| s.uses.clone())
         })
         .unwrap_or_default()
+}
+
+/// Is a run with this `id` (and whether a task owns it) a landing batch's? A task's own run, a
+/// debt payment and a ledger run are not.
+fn landing_batch(has_task: bool, id: &str) -> bool {
+    !has_task && !id.starts_with("debt") && !id.starts_with("ledger")
 }
 
 /// A suite command run on GitHub Actions. `covered`: the caller holds this machine's slots for
@@ -1100,6 +1141,8 @@ fn run_remote(
     else {
         return Err(rm::env_err("the project has no [remote_runs] section"));
     };
+    // A run no runner picks up moves to a node that has room for it (#2523).
+    site.node_move = crate::nodes::queued_move(d, project, task.map(|t| t.0), watch);
     // A suite whose build runs as its own step here goes in `RunSpec.build`, which the runner
     // runs as a separate `sh -c` before the command: joined with `&&`, two leading `cd`s break.
     let mut spec = rm::with_site_env(
@@ -1120,6 +1163,22 @@ fn run_remote(
         spec = rm::split_for_grant(spec, s.shards, sc, runners, lists_partial(s), |n| {
             shard_lists(d, project, s, n)
         });
+        // A landing batch's narrowed split is bounded: it starts as many shards at once as the
+        // runner units its request was granted (the most it asked for was
+        // `shard_width::width_now`), and the others follow as those finish (decision 2423).
+        if s.narrowed && landing_batch(task.is_some(), id) && spec.shards > 1 {
+            let held = match (units_held, &giver) {
+                (true, Some(g)) => g
+                    .held()
+                    .get(mason_scheduler::GHA)
+                    .copied()
+                    .filter(|n| *n > 0),
+                _ => None,
+            };
+            spec.width = held
+                .unwrap_or_else(|| crate::shard_width::width_now(d, runs_on, spec.shards))
+                .min(spec.shards);
+        }
         // A run that waits for a bigger grant (this machine cannot run it) is split again as
         // this one was.
         let (d, project, suite, sc) = (d.clone(), project.to_string(), s.clone(), sc.to_string());
@@ -1141,7 +1200,7 @@ fn run_remote(
     };
     // A landing batch that gave its units back asks for them before it pushes anything.
     let grant = if units_held {
-        rm::Grant::borrowed(giver, rm::units_for(&spec.runs_on, spec.shards.max(1)))
+        rm::Grant::borrowed(giver, rm::units_for(&spec.runs_on, spec.concurrent()))
     } else {
         rm::Grant::borrowed_given_up(giver)
     };
@@ -1177,7 +1236,7 @@ fn run_remote(
         &spec,
         &key,
         &label,
-        spec.shards.max(1),
+        spec.concurrent(),
         log_dir,
         match task {
             Some(_) => "test_step",
@@ -1202,6 +1261,7 @@ fn run_remote(
                 ran_ms: None,
                 narrowed: false,
                 resumed: None,
+                step: None,
                 ran_on: None,
             }),
             Some(rm::Outcome::Done(f)) => {
@@ -1366,6 +1426,7 @@ fn run_on_node(
             ran_ms: None,
             narrowed: false,
             resumed: None,
+            step: None,
             ran_on: None,
         })),
         Err(rm::Fail::Environmental(why)) => {
@@ -1388,7 +1449,7 @@ pub(crate) fn lists_partial(s: &Suite) -> bool {
     let narrowed_cmd = s
         .dev_shard_command
         .as_deref()
-        .is_some_and(|c| !c.contains('{'));
+        .is_some_and(|c| !crate::remote::unfilled(c));
     s.narrowed
         || narrowed_cmd
         || !s
@@ -1452,17 +1513,30 @@ pub fn dev_shard_for_long(
 
 /// [`dev_shard_for_long`] for a pick `n` of `suite`, with the expected time from `medians` (the
 /// suite's recorded target times), and a note when a filtered pick was split for being long
-/// (#1580).
+/// (#1580). `landing`: the pick is a landing batch's, which is also split when it has no
+/// recorded time and is big ([`crate::shard_width::is_big`], decision 2423): a long run that
+/// stays on one runner is cut off at GitHub's limit, and the batch is held.
 pub fn dev_shard_noted(
     suite: &Suite,
     n: &crate::scope::Narrow,
     medians: Option<&std::collections::BTreeMap<String, u64>>,
+    landing: bool,
 ) -> (Option<String>, Option<String>) {
     let est = match (n, medians) {
         (crate::scope::Narrow::Targets(g), Some(m)) => crate::targettimes::upper_estimate_ms(g, m),
         _ => None,
     };
-    let cmd = dev_shard_for_long(suite, n, est);
+    let mut cmd = dev_shard_for_long(suite, n, est);
+    let mut big = false;
+    if let (true, None, None, crate::scope::Narrow::Targets(g)) = (landing, &cmd, est, n) {
+        if !g.is_empty() && crate::shard_width::is_big(g) {
+            cmd = suite
+                .dev_shard_command
+                .as_deref()
+                .map(|t| crate::scope::expand(t, n, false));
+            big = cmd.is_some();
+        }
+    }
     let note = match (&cmd, dev_shard_for(suite, n), est) {
         (Some(_), None, Some(e)) => Some(format!(
             "{}: the filtered pick is split across runners: estimated {} min, over {}",
@@ -1470,9 +1544,21 @@ pub fn dev_shard_noted(
             e / 60_000,
             crate::targettimes::LONG_RUN_MS / 60_000
         )),
+        (Some(_), None, None) if big => Some(format!(
+            "{}: the filtered pick is split across runners: no recorded time and the pick is big",
+            suite.name
+        )),
         _ => None,
     };
     (cmd, note)
+}
+
+/// A landing batch's narrowed run that is split takes at most [`crate::shard_width::LANDING_MAX_SHARDS`]
+/// shards, however many the whole suite has (decision 2423).
+fn cap_landing_shards(s: &mut Suite, split: bool) {
+    if split {
+        s.shards = crate::shard_width::split_count(s.shards);
+    }
 }
 
 /// A finished remote run as the `Ran` a step host would have given.
@@ -1489,6 +1575,14 @@ fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) -> Ran {
         };
         (f.code, f.signal, f.output) = crate::shards::merge_judged(&f.parts, &count);
     }
+    let step = StepFacts {
+        has_result: !f.timed_out && f.parts.is_empty() && f.ran_ms.is_some(),
+        phase: f.phase.clone(),
+        run_s: f.run_s,
+        total_s: f.ran_ms.map(|m| m / 1000),
+        timeout_min: f.timeout_min,
+        cut: f.timed_out,
+    };
     Ran {
         code: f.code,
         signal: f.signal,
@@ -1499,6 +1593,7 @@ fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) -> Ran {
         ran_ms: f.ran_ms,
         narrowed: false,
         resumed: None,
+        step: Some(step),
         ran_on: Some(f.ran_on),
     }
 }
@@ -1705,6 +1800,7 @@ fn run_hosted_once(
         },
         narrowed: false,
         resumed: None,
+        step: None,
         ran_on: None,
     })
 }
@@ -1792,6 +1888,44 @@ fn judge_ran(suite: &Suite, ran: &Ran, cwd: &Path) -> Judged {
     judge_ran_with(suite, ran, cwd, None)
 }
 
+/// The red note for a results file the command did not write: the old text, then what the
+/// runner said about how the command ended, so a killed runner or a step timeout can be told
+/// from a crash in the suite. The leading text stays what feedback matching looks for.
+fn missing_results_why(file: &str, err: &str, ran: &Ran) -> String {
+    let base = format!("the results file `{file}` was not written ({err})");
+    let Some(st) = ran.step.as_ref() else {
+        return base;
+    };
+    if st.cut {
+        // The code and signal of a cut run are placeholders, not what the command did.
+        return match st.timeout_min {
+            Some(m) => format!(
+                "{base}; no result.json: GitHub stopped the run step at its timeout-minutes ({m} min)"
+            ),
+            None => format!("{base}; no result.json: the run was cut off at its limit"),
+        };
+    }
+    if !st.has_result {
+        return base;
+    }
+    let mut facts = vec![
+        format!("code {}", ran.code),
+        format!("signal {}", ran.signal),
+    ];
+    if let Some(r) = st.run_s {
+        facts.push(format!("run {r} s"));
+    }
+    if let Some(p) = &st.phase {
+        facts.push(format!("phase {p}"));
+    }
+    if let (Some(t), Some(m)) = (st.total_s, st.timeout_min) {
+        if t >= m * 60 {
+            facts.push(format!("it used its whole timeout-minutes ({m} min)"));
+        }
+    }
+    format!("{base}; the command ended with {}", facts.join(", "))
+}
+
 /// [`judge_ran`], reading the output with `plugin` when the suite names a parser plugin
 /// (`Who::plugin_parser`). The verdict is judged from the cases exactly as for a built-in parser.
 fn judge_ran_with(suite: &Suite, ran: &Ran, cwd: &Path, plugin: Option<&PluginParse>) -> Judged {
@@ -1815,7 +1949,7 @@ fn judge_ran_with(suite: &Suite, ran: &Ran, cwd: &Path, plugin: Option<&PluginPa
                     results: Results::default(),
                     verdict: Verdict::Red {
                         failures: vec![],
-                        why: format!("the results file `{f}` was not written ({e})"),
+                        why: missing_results_why(f, &e.to_string(), ran),
                     },
                     output: ran.output.clone(),
                 }
@@ -2078,7 +2212,7 @@ impl BatchCover {
         label: &str,
     ) -> Option<Result<(crate::sched::Lease, Arc<BatchPool>), ()>> {
         let owner = self.owner.as_ref()?;
-        let crate::remote::RunPlace::GitHub { units, .. } = crate::remote::run_place(
+        let crate::remote::RunPlace::GitHub { mut units, runs_on } = crate::remote::run_place(
             d,
             project,
             None,
@@ -2090,6 +2224,13 @@ impl BatchCover {
         };
         if units.is_empty() {
             return None;
+        }
+        // A bounded split asks for the runners it can start now, not for all its shards at once
+        // (decision 2423): the batch never waits for the whole set while task checks starve, and
+        // the shards beyond the width start as these finish and give their units back.
+        if suite.narrowed && crate::remote::shard_command(suite, &suite.command).is_some() {
+            let w = crate::shard_width::width_now(d, &runs_on, suite.shards);
+            units.values_mut().for_each(|u| *u = (*u).min(w));
         }
         for name in units.keys() {
             d.broker
@@ -4043,6 +4184,7 @@ fn run_suite(
                     failing_errors: &[],
                     quarantined: &[],
                     own_selected: &[],
+                    finished: run_finished(&ran),
                 }) {
                     env_down(who, def, suite, cwd, dev.as_ref());
                     environmental(format!("matches `{signature}`"), advice, on_wait);
@@ -4255,6 +4397,9 @@ fn run_suite(
                     failing_errors: &errors,
                     quarantined: &quarantined,
                     own_selected: &own_selected,
+                    // A run cut off never reached most of its tests: what it named as red being
+                    // base-red, quarantined or flaky does not make it pass (decision 2437).
+                    finished: run_finished(&ran),
                 });
                 // What failed at the base goes into the ledger, with one fix task each.
                 let known_red: Vec<String> = match &class {
@@ -4522,9 +4667,19 @@ fn requeue_units(
     use crate::remote as rm;
     let task = who.task.map(|(t, _)| t);
     match rm::run_place(d, &who.project, task, Some(suite), cmd, rm::Kind::Suite) {
-        rm::RunPlace::GitHub { mut units, .. } => {
+        rm::RunPlace::GitHub { mut units, runs_on } => {
             if let Some(n) = who.cover.runners {
                 units.values_mut().for_each(|u| *u = (*u).min(n.max(1)));
+            }
+            // A landing batch's bounded split asks again for the runners it can start, as it
+            // asked the first time (decision 2423).
+            if task.is_none()
+                && suite.narrowed
+                && rm::shard_command(suite, cmd).is_some()
+                && landing_batch(false, &who.id_prefix)
+            {
+                let w = crate::shard_width::width_now(d, &runs_on, suite.shards);
+                units.values_mut().for_each(|u| *u = (*u).min(w));
             }
             units
         }
@@ -5652,7 +5807,7 @@ fn narrow_packages_for_step(
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     let medians = c.d.store.target_medians(&c.project.id, &suite.name).ok();
-    let (shard, split_note) = dev_shard_noted(suite, &n, medians.as_ref());
+    let (shard, split_note) = dev_shard_noted(suite, &n, medians.as_ref(), false);
     s.dev_shard_command = shard;
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
@@ -5831,7 +5986,8 @@ pub fn narrow_for_batch_plus(
     }
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
-    let (shard, split_note) = dev_shard_noted(suite, &n, medians);
+    let (shard, split_note) = dev_shard_noted(suite, &n, medians, true);
+    cap_landing_shards(&mut s, shard.is_some());
     s.dev_shard_command = shard;
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
@@ -5961,7 +6117,8 @@ pub fn narrow_for_split_delta(
     };
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
-    let (shard, _) = dev_shard_noted(suite, &n, medians);
+    let (shard, _) = dev_shard_noted(suite, &n, medians, true);
+    cap_landing_shards(&mut s, shard.is_some());
     s.dev_shard_command = shard;
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
@@ -11134,6 +11291,7 @@ mod lossy_tests {
             ran_ms: None,
             narrowed: false,
             resumed: None,
+            step: None,
             ran_on: None,
         };
         (ran, dir)
@@ -11190,6 +11348,7 @@ mod remote_tests {
             ran_ms: Some(12_000),
             narrowed: false,
             resumed: None,
+            step: None,
             ran_on: None,
         }
     }
@@ -11203,6 +11362,8 @@ mod remote_tests {
             stop: None,
             ran_ms: Some(12_000),
             phase: None,
+            run_s: None,
+            timeout_min: None,
             ran_on: "ran on GitHub (ubuntu-latest), run u, picked up after 6 s".into(),
             parts: vec![],
             missing: vec![],
@@ -11211,6 +11372,82 @@ mod remote_tests {
 
     fn remote(output: &str, code: i32) -> Ran {
         remote_ran(finished(output, code), None)
+    }
+
+    fn missing_why(ran: &Ran) -> String {
+        let mut suite = Suite::new("t", "x", ParserKind::Tap);
+        suite.results_file = Some("out.xml".into());
+        let dir = tempfile::tempdir().unwrap();
+        match judge_ran(&suite, ran, dir.path()).verdict {
+            Verdict::Red { why, .. } => why,
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_results_file_quotes_what_the_runner_recorded() {
+        let mut f = finished("", 137);
+        f.signal = 9;
+        f.run_s = Some(900);
+        f.phase = Some("run".into());
+        let why = missing_why(&remote_ran(f, None));
+        assert!(
+            why.starts_with("the results file `out.xml` was not written"),
+            "{why}"
+        );
+        for want in ["code 137", "signal 9", "run 900 s", "phase run"] {
+            assert!(why.contains(want), "{want}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_run_cut_off_by_the_runner_or_stalled_is_not_a_finished_run() {
+        // The shape a bounded split's cut wave returns: timed out, with the shards it had.
+        let mut f = finished("", -1);
+        f.timed_out = true;
+        f.parts = vec![part(1, 1, 101, "test a::b ... FAILED\n")];
+        assert!(!run_finished(&remote_ran(f, None)));
+        // A cut run with no shard parts, as one runner's job cut at its limit.
+        let mut f = finished("test a::b ... FAILED\n", -1);
+        f.timed_out = true;
+        assert!(!run_finished(&remote_ran(f, None)));
+        let mut stalled = local("", 0);
+        stalled.stalled = Some("stalled: no output or CPU for 30 min".into());
+        assert!(!run_finished(&stalled));
+        assert!(run_finished(&remote("test a ... ok\n", 0)));
+        assert!(run_finished(&local("", 1)));
+    }
+
+    #[test]
+    fn a_cut_run_names_its_timeout_and_no_placeholder_code() {
+        let mut f = finished("", -1);
+        f.signal = 9;
+        f.timed_out = true;
+        f.timeout_min = Some(15);
+        let why = missing_why(&remote_ran(f, None));
+        assert!(why.contains("timeout-minutes (15 min)"), "{why}");
+        assert!(!why.contains("code -1"), "{why}");
+    }
+
+    #[test]
+    fn a_run_that_used_its_whole_limit_says_so() {
+        let mut f = finished("", 1);
+        f.ran_ms = Some(900_000);
+        f.run_s = Some(850);
+        f.timeout_min = Some(15);
+        let why = missing_why(&remote_ran(f, None));
+        assert!(why.contains("timeout-minutes (15 min)"), "{why}");
+    }
+
+    #[test]
+    fn a_local_run_keeps_the_old_missing_results_note() {
+        let why = missing_why(&local("", 1));
+        assert!(
+            why.starts_with("the results file `out.xml` was not written ("),
+            "{why}"
+        );
+        assert!(why.ends_with(')'), "{why}");
+        assert!(!why.contains("command ended"), "{why}");
     }
 
     fn part(shard: u32, listed: u32, code: i32, output: &str) -> crate::shards::Part {
@@ -12665,13 +12902,13 @@ mod narrowed_shard_tests {
         let m = |a: u64, b: u64| {
             std::collections::BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)])
         };
-        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m(20 * 60_000, 10 * 60_000)));
+        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m(20 * 60_000, 10 * 60_000)), false);
         assert!(cmd.expect("split").contains("a:: b::"));
         let note = note.expect("note");
         assert!(note.contains("estimated 30 min, over 15"), "{note}");
-        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m(60_000, 60_000)));
+        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m(60_000, 60_000)), false);
         assert!((cmd, note) == (None, None));
-        let (cmd, note) = dev_shard_noted(&suite(), &n, None);
+        let (cmd, note) = dev_shard_noted(&suite(), &n, None, false);
         assert!((cmd, note) == (None, None));
     }
 
@@ -12685,7 +12922,7 @@ mod narrowed_shard_tests {
             ("masond".to_string(), 20 * 60_000),
             ("b".to_string(), 10 * 60_000),
         ]);
-        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m));
+        let (cmd, note) = dev_shard_noted(&suite(), &n, Some(&m), false);
         assert!(cmd.expect("split").contains("x:: y::"));
         assert!(note.expect("note").contains("over 15"));
     }
@@ -12708,6 +12945,77 @@ mod narrowed_shard_tests {
         assert_eq!(dev_shard_for_long(&suite(), &filtered, None), None);
         // A pick that already splits does so whatever its time.
         assert!(dev_shard_for_long(&suite(), &targets(2), None).is_some());
+    }
+
+    /// The suite as `.mason/mason.toml` defines it: the shard script is named through the gate
+    /// scripts' `${MASON_GATES:-.}`, a brace that is no unfilled placeholder.
+    fn gated_suite() -> Suite {
+        let mut s = suite();
+        s.shards = 8;
+        s.dev_shard_command = Some(
+            "python3 -I \"${MASON_GATES:-.}/scripts/test-shard.py\" -- cargo test {tests_for_change}"
+                .into(),
+        );
+        s
+    }
+
+    #[test]
+    fn a_landing_pick_of_a_whole_crate_and_filtered_groups_with_no_time_is_split_and_capped() {
+        // The shape of batch 1508: a whole crate and a name-filtered group, no recorded time.
+        let n = Narrow::Targets(vec![
+            "-p mason-landing".into(),
+            "-p mason-daemon --test it -- a:: b::".into(),
+        ]);
+        let (cmd, note) = dev_shard_noted(&gated_suite(), &n, None, true);
+        let cmd = cmd.expect("split");
+        assert_eq!(cmd.matches("test-shard.py").count(), 2, "{cmd}");
+        assert!(
+            note.expect("note")
+                .contains("no recorded time and the pick is big"),
+            "{cmd}"
+        );
+        // A task's own check keeps one runner for it, and so does a landing pick that is small.
+        assert_eq!(
+            dev_shard_noted(&gated_suite(), &n, None, false),
+            (None, None)
+        );
+        let small = Narrow::Targets(vec!["-p mason-store --test store -- a::".into()]);
+        assert_eq!(
+            dev_shard_noted(&gated_suite(), &small, None, true),
+            (None, None)
+        );
+        // A short recorded time keeps even a big pick on one runner.
+        let m = std::collections::BTreeMap::from([("it".to_string(), 60_000)]);
+        let (cmd, _) = dev_shard_noted(&gated_suite(), &n, Some(&m), true);
+        assert!(cmd.is_none());
+    }
+
+    #[test]
+    fn a_landing_split_takes_at_most_four_shards_of_the_suites_eight() {
+        let mut s = gated_suite();
+        cap_landing_shards(&mut s, true);
+        assert_eq!(s.shards, 4);
+        let mut s = gated_suite();
+        cap_landing_shards(&mut s, false);
+        assert_eq!(s.shards, 8);
+        let mut s = gated_suite();
+        s.shards = 3;
+        cap_landing_shards(&mut s, true);
+        assert_eq!(s.shards, 3);
+    }
+
+    #[test]
+    fn a_narrowed_shard_command_through_the_gate_scripts_is_a_filled_one() {
+        let n = Narrow::Targets(vec!["-p a --lib".into(), "-p b --lib".into()]);
+        let mut s = gated_suite();
+        s.narrowed = true;
+        s.command = "narrowed".into();
+        s.dev_shard_command = dev_shard_for(&s, &n);
+        let sc = s.dev_shard_command.clone().expect("split");
+        assert!(sc.contains("${MASON_GATES"), "{sc}");
+        assert!(!crate::remote::unfilled(&sc), "{sc}");
+        assert_eq!(crate::remote::jobs_of(Some(&s), "narrowed"), 8);
+        assert!(lists_partial(&s));
     }
 
     #[test]
@@ -13409,6 +13717,7 @@ mod executed_proof_tests {
             ran_ms: None,
             narrowed: true,
             resumed: None,
+            step: None,
             ran_on: None,
         };
         let j = judge_ran_with(&s, &ran, Path::new("."), None);

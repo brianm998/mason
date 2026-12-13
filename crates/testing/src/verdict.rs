@@ -108,6 +108,11 @@ pub struct Inputs<'a> {
     /// then passed the single immediate rerun is not `Flaky` but stays failing, for the caller
     /// to repeat. The caller leaves a test out once it passed every repetition.
     pub own_selected: &'a [String],
+    /// The run finished by itself. A run that was cut off (the runner's limit, our own timeout, a
+    /// stall) never reached most of its tests, so its failures being base-red, quarantined or
+    /// flaky says nothing about the rest: such a run is never classed `Baseline`, `Quarantined`
+    /// or `Flaky`, and stays a `Product` red (with those failures listed as set aside).
+    pub finished: bool,
 }
 
 /// Classify a red, in the order that avoids blaming the task for what is not
@@ -132,7 +137,7 @@ pub fn classify(i: &Inputs) -> RedClass {
         .cloned()
         .partition(|t| i.quarantined.contains(t));
     if !q.is_empty() {
-        if rest.is_empty() {
+        if rest.is_empty() && i.finished {
             return RedClass::Quarantined { tests: q };
         }
         excused.extend(q);
@@ -145,7 +150,7 @@ pub fn classify(i: &Inputs) -> RedClass {
             .cloned()
             .partition(|t| again.contains(t) || i.own_selected.contains(t));
         if !passed.is_empty() {
-            if still.is_empty() {
+            if still.is_empty() && i.finished {
                 return RedClass::Flaky { tests: passed };
             }
             flaky = passed;
@@ -178,7 +183,7 @@ pub fn classify(i: &Inputs) -> RedClass {
             }
         }
         if !old.is_empty() {
-            if new.is_empty() {
+            if new.is_empty() && i.finished {
                 return RedClass::Baseline { tests: old };
             }
             excused.extend(old);
@@ -411,6 +416,7 @@ mod tests {
             failing_errors: errors,
             quarantined: &[],
             own_selected: &[],
+            finished: true,
         }
     }
 
@@ -481,6 +487,7 @@ mod tests {
             baseline_failing: base,
             quarantined: q,
             own_selected: &[],
+            finished: true,
         }
     }
 
@@ -507,6 +514,46 @@ mod tests {
         // Without the own list it is flaky, as before.
         let i = inputs(&only, "", &[], Some(&again), None, &[]);
         assert!(matches!(classify(&i), RedClass::Flaky { .. }));
+    }
+
+    #[test]
+    fn a_run_that_was_cut_off_is_never_baseline_quarantined_or_flaky() {
+        let f = names(&["a"]);
+        let base = pairs(&f);
+        let rerun: Vec<String> = vec![];
+        let cut = |q: &[String], rerun: Option<&[String]>, base: Option<&[(String, String)]>| {
+            classify(&Inputs {
+                finished: false,
+                ..inputs(&f, "", &[], rerun, base, q)
+            })
+        };
+        let only_set_aside =
+            |c: RedClass| matches!(&c, RedClass::Product { tests, .. } if tests.is_empty());
+        // Only base-red failures: set aside, but the run is still a red.
+        let c = cut(&[], None, Some(&base));
+        assert!(only_set_aside(c.clone()), "{c:?}");
+        assert!(matches!(&c, RedClass::Product { excused, .. } if *excused == f));
+        // Only quarantined failures.
+        let c = cut(&f, None, None);
+        assert!(only_set_aside(c.clone()), "{c:?}");
+        // Only failures that passed on a rerun.
+        let c = cut(&[], Some(&rerun), None);
+        assert!(only_set_aside(c.clone()), "{c:?}");
+        // The same inputs of a run that finished are excused as before.
+        for done in [
+            inputs(&f, "", &[], None, Some(&base), &[]),
+            inputs(&f, "", &[], None, None, &f),
+            inputs(&f, "", &[], Some(&rerun), None, &[]),
+        ] {
+            assert!(!matches!(classify(&done), RedClass::Product { .. }));
+        }
+        // A new failure in a cut-off run stays the product's.
+        let two = names(&["a", "b"]);
+        let c = classify(&Inputs {
+            finished: false,
+            ..inputs(&two, "", &[], None, Some(&base), &[])
+        });
+        assert!(matches!(&c, RedClass::Product { tests, .. } if *tests == names(&["b"])));
     }
 
     #[test]

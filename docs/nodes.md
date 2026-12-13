@@ -342,17 +342,29 @@ is lost shows up before a job meets it:
   need a window server connection, so the only fix is a GUI session for the node user; with
   FileVault on, that means someone logging in at the console after each boot.
 - **signing keychain:** each keychain in the node user's search list (`security list-keychains -d
-  user`, the System ones left out): is it locked? macOS locks a keychain at every restart and the
-  node user never logs in to unlock it. A locked one is reported (it does not stop the node) with
-  the line that unlocks it, `sudo -u <node user> -H security unlock-keychain <path>`, to run on the
-  node as an administrator; `mason node status`, `mason node doctor` and `mason alerts` print it on
-  a line of its own, and the monitor's "?" dialog shows it with a Copy button. The node's status
-  carries `signing: {keychains: [{path, locked}], identities: N}`. While a keychain is locked (or
-  there is no valid code-signing identity) the coordinator sends no run that signs (`xcodebuild`
-  without `CODE_SIGNING_ALLOWED=NO`, or `codesign`) to the node, and raises the
-  `keychain-locked` alert `node:<nid>:keychain-locked`, which clears when the node reports it
-  unlocked. A node that does not report `signing` is taken at its word. A test sets the state with
-  `MASON_NODE_SIGNING` (JSON) or `MASON_NODE_SIGNING_FILE` (a file read each time).
+  user`, the System ones left out): is it locked? macOS locks a keychain at every restart, and an
+  unlock made from an SSH or `sudo` shell holds only in that shell's security session, not in a
+  LaunchDaemon's. So the node unlocks its own: it reads the password from
+  `~/.config/mason/signing-keychain.pass` (override `MASON_NODE_SIGNING_PASS_FILE`), which it uses
+  only if it is a regular file of mode 0600 owned by the node user, and runs `security
+  unlock-keychain -p` from the daemon whenever its check finds the keychain locked (at most once a
+  minute), then `security set-keychain-settings` (no timeout, no lock on sleep). The password never
+  leaves the node: it is not logged, not in the status and not sent to the coordinator. To set it
+  up, as the node user: `install -m 600 /dev/null ~/.config/mason/signing-keychain.pass`, then
+  write the password into it. Without a usable file, a locked keychain is reported (it does not
+  stop the node) with how to create the file (or why it was refused); only a node that runs in the
+  user's login session is told the line `sudo -u <node user> -H security unlock-keychain <path>`.
+  `mason node status`, `mason node doctor` and `mason alerts` print that advice on a line of its
+  own, and the monitor's "?" dialog shows it with a Copy button. The node's status carries
+  `signing: {keychains: [{path, locked}], identities: N, session, pass_file, pass, boot_secs,
+  locked_since, unlock}`. While a keychain is locked (or there is no valid code-signing identity)
+  the coordinator sends no run that signs (`xcodebuild` without `CODE_SIGNING_ALLOWED=NO`, or
+  `codesign`) to the node, and raises the `keychain-locked` alert `node:<nid>:keychain-locked`
+  ("node X's signing keychain is locked since HH:MM UTC", with "restarted and its" only when the
+  node's boot time changed since the coordinator last looked), which clears when the node reports
+  it unlocked. A node that does not report `signing` is taken at its word. A test sets the state
+  with `MASON_NODE_SIGNING` (JSON) or `MASON_NODE_SIGNING_FILE` (a file read each time), or fakes
+  `security` with `MASON_NODE_SECURITY_BIN` (and `MASON_NODE_SESSION=daemon|login`).
 - **needs:** each `needs` entry a paired coordinator asked about (see "What a suite needs").
 
 A failure that stops the node doing a job makes it `not accepting`, with the reason as `mason node

@@ -7,8 +7,9 @@
 #![cfg(unix)]
 
 use crate::support::orphans::{blocking_loop, claim, scratch_root_of, sweep_now};
+use crate::support::GroupChild;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
@@ -28,13 +29,14 @@ fn fresh_root() -> PathBuf {
 }
 
 /// A stand-in step host: its command line names `root` as `--dir`.
-fn fake_host(root: &Path) -> Child {
-    Command::new("/bin/sh")
-        .args(["-c", "sleep 600; :", "sh", "--dir"])
-        .arg(root)
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap()
+fn fake_host(root: &Path) -> GroupChild {
+    GroupChild::spawn(
+        Command::new("/bin/sh")
+            .args(["-c", "sleep 600; :", "sh", "--dir"])
+            .arg(root)
+            .stdout(Stdio::null()),
+    )
+    .unwrap()
 }
 
 /// Run by `owner_killed_leaves_nothing` in a child process: own a root until killed.
@@ -106,19 +108,14 @@ fn young_root_without_lock_is_left_alone() {
 #[test]
 fn blocking_loop_ends_when_its_test_is_gone() {
     let dir = fresh_root();
-    let mut owner = Command::new("/bin/sh")
-        .args(["-c", "sleep 600; :"])
-        .spawn()
-        .unwrap();
+    let mut owner =
+        GroupChild::spawn(Command::new("/bin/sh").args(["-c", "sleep 600; :"])).unwrap();
     let script = format!(
         "touch '{}/started'; {}",
         dir.display(),
         blocking_loop(&dir, &dir.join("release"), owner.id(), "0.05")
     );
-    let mut looper = Command::new("/bin/sh")
-        .args(["-c", &script])
-        .spawn()
-        .unwrap();
+    let mut looper = GroupChild::spawn(Command::new("/bin/sh").args(["-c", &script])).unwrap();
     wait_until("the loop to start", || dir.join("started").exists());
     assert!(looper.try_wait().unwrap().is_none(), "the loop ended early");
     owner.kill().unwrap();
@@ -142,4 +139,29 @@ fn only_tmp_ms_roots_match() {
     assert_eq!(m("step-host --dir /tmp/ms"), None);
     assert_eq!(m("step-host --dir /tmp/other/ms1"), None);
     assert_eq!(m("step-host --dir /var/tmp/ms1"), None);
+}
+
+#[test]
+fn a_group_child_kills_its_whole_group_when_a_panic_drops_it() {
+    let dir = fresh_root();
+    let pidfile = dir.join("sleeper");
+    let script = format!("sleep 600 & echo $! > '{}'; wait", pidfile.display());
+    let guard = GroupChild::spawn(Command::new("/bin/sh").args(["-c", &script])).unwrap();
+    wait_until("the sleeper's pid", || {
+        std::fs::read_to_string(&pidfile).is_ok_and(|t| t.trim().parse::<i32>().is_ok())
+    });
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held = guard;
+        panic!("a failing test");
+    }));
+    assert!(r.is_err());
+    wait_until("the sleeper to be gone", || {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err()
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }
