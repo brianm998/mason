@@ -4392,11 +4392,45 @@ async fn answer_task(
         v @ Value::Object(_) => Some(v.clone()),
         _ => return Err(fail(StatusCode::BAD_REQUEST, "steps_run is an object")),
     };
+    let after = match &b["after"] {
+        Value::Null => None,
+        v => Some(
+            v.as_u64()
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "after is a task number"))?,
+        ),
+    };
+    let cancel_wait = b["cancel_wait"].as_bool().unwrap_or(false);
+    if after.is_some() && cancel_wait {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "give after or cancel_wait, not both",
+        ));
+    }
+    if after.is_some() && steps_run.is_some() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "steps_run is for an answer given now, not a deferred one",
+        ));
+    }
     let d2 = d.clone();
     let r = d
         .pool
         .run(move || {
             let context = context.as_deref();
+            if cancel_wait {
+                return crate::deferred::cancel_wait(&d2, TaskId(id), &who);
+            }
+            if let Some(blocker) = after {
+                return crate::deferred::answer_later(
+                    &d2,
+                    TaskId(id),
+                    &answer,
+                    &hash,
+                    &who,
+                    context,
+                    blocker,
+                );
+            }
             crate::attention::answer_with_steps(
                 &d2,
                 TaskId(id),

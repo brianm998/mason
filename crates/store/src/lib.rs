@@ -93,6 +93,24 @@ pub struct ExploreClose {
     pub at_ms: u64,
 }
 
+/// A deferred answer to a failed task's diagnosis card (#2518).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredRow {
+    pub task: u64,
+    pub blocker: u64,
+    /// The picked option's index on the card.
+    pub option: usize,
+    /// The card's hash when it was picked.
+    pub hash: String,
+    pub diagnosis: u64,
+    pub who: String,
+    pub context: String,
+    /// `waiting`, or `ended` (see `why`).
+    pub status: String,
+    pub why: String,
+    pub at_ms: u64,
+}
+
 /// A diagnosis of a failed task (s250).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiagnosisRow {
@@ -3643,6 +3661,75 @@ impl Store {
         self.write(move |c| {
             c.execute(
                 "DELETE FROM diagnosis_waits WHERE task = ?1",
+                params![task as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Keep a deferred answer to a task's card (replacing an earlier one).
+    pub fn set_deferred_answer(&self, r: &DeferredRow) -> Result<(), StoreError> {
+        let r = r.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO deferred_answers(task, blocker, option, hash, diagnosis, who, context, status, why, at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    r.task as i64,
+                    r.blocker as i64,
+                    r.option as i64,
+                    r.hash,
+                    r.diagnosis as i64,
+                    r.who,
+                    r.context,
+                    r.status,
+                    r.why,
+                    r.at_ms as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Every deferred answer, oldest first.
+    pub fn deferred_answers(&self) -> Result<Vec<DeferredRow>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT task, blocker, option, hash, diagnosis, who, context, status, why, at_ms FROM deferred_answers ORDER BY at_ms, task",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok(DeferredRow {
+                    task: r.get::<_, i64>(0)? as u64,
+                    blocker: r.get::<_, i64>(1)? as u64,
+                    option: r.get::<_, i64>(2)? as usize,
+                    hash: r.get(3)?,
+                    diagnosis: r.get::<_, i64>(4)? as u64,
+                    who: r.get(5)?,
+                    context: r.get(6)?,
+                    status: r.get(7)?,
+                    why: r.get(8)?,
+                    at_ms: r.get::<_, i64>(9)? as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The wait ran out: it stays, marked `ended` with why, until the owner answers or drops it.
+    pub fn end_deferred_answer(&self, task: u64, why: &str) -> Result<(), StoreError> {
+        let why = why.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE deferred_answers SET status = 'ended', why = ?2 WHERE task = ?1",
+                params![task as i64, why],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn clear_deferred_answer(&self, task: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM deferred_answers WHERE task = ?1",
                 params![task as i64],
             )
             .map(|_| ())
