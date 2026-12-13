@@ -1776,6 +1776,7 @@ async fn job_ack(
 fn signing_of(d: &Daemon) -> Option<crate::node_doctor::Signing> {
     if std::env::var_os("MASON_NODE_SIGNING").is_some()
         || std::env::var_os("MASON_NODE_SIGNING_FILE").is_some()
+        || std::env::var_os("MASON_NODE_SECURITY_BIN").is_some()
         || measures_machine(d)
     {
         crate::node_doctor::signing_state()

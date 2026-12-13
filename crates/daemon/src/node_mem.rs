@@ -307,6 +307,55 @@ pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
     pids.len() as u32
 }
 
+/// One process as `ps` lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    /// Seconds since it started.
+    pub age_s: u64,
+    pub command: String,
+}
+
+/// `ps` elapsed time (`[[dd-]hh:]mm:ss`) in seconds.
+pub fn parse_etime(t: &str) -> Option<u64> {
+    let (days, rest) = match t.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, t),
+    };
+    let mut secs = 0u64;
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    for p in parts {
+        secs = secs * 60 + p.parse::<u64>().ok()?;
+    }
+    Some(days * 86400 + secs)
+}
+
+/// Rows from `ps -o pid=,ppid=,pgid=,etime=,command=` output.
+pub fn parse_ps(text: &str) -> Vec<Proc> {
+    text.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let pid = it.next()?.parse().ok()?;
+            let ppid = it.next()?.parse().ok()?;
+            let pgid = it.next()?.parse().ok()?;
+            let age_s = parse_etime(it.next()?)?;
+            let command = it.collect::<Vec<_>>().join(" ");
+            Some(Proc {
+                pid,
+                ppid,
+                pgid,
+                age_s,
+                command,
+            })
+        })
+        .collect()
+}
+
 /// Leftover stopping is Unix-only (process listing and signals): nothing is stopped.
 #[cfg(not(unix))]
 pub fn stop_leftovers(_roots: &[PathBuf]) -> u32 {
@@ -363,6 +412,25 @@ mod tests {
             row(15, "me", "/usr/bin/sleep", "/n/work/c/p/p-slot-10"),
         ];
         assert_eq!(choose_leftovers(&rows, "me", 14, &roots), vec![10, 11]);
+    }
+
+    fn proc(pid: u32, ppid: u32, pgid: u32, age_s: u64, command: &str) -> Proc {
+        Proc {
+            pid,
+            ppid,
+            pgid,
+            age_s,
+            command: command.into(),
+        }
+    }
+
+    #[test]
+    fn ps_rows_and_elapsed_times_parse() {
+        assert_eq!(parse_etime("01:02"), Some(62));
+        assert_eq!(parse_etime("1-00:00:05"), Some(86405));
+        assert_eq!(parse_etime("x"), None);
+        let rows = parse_ps("  42     1  42  02:00 sleep 900\n");
+        assert_eq!(rows, vec![proc(42, 1, 42, 120, "sleep 900")]);
     }
 
     #[test]

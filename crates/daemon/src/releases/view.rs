@@ -220,6 +220,46 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
         trains,
         problem,
         downloads: None,
+        projects: vec![],
+    }
+}
+
+/// The Releases view of one project as a client shows it: configured, `SETTING_UP` when `open`
+/// names the steps of an open setup chat for a project with no trains, or `NONE`.
+pub fn project_releases(
+    w: &World,
+    project: &str,
+    snap: Option<ProjectSnap>,
+    open: impl FnOnce() -> Option<Vec<(&'static str, String)>>,
+) -> pb::ReleasesView {
+    let v = releases_view(w, project, snap);
+    if !v.trains.is_empty() || v.setup != pb::SetupState::SetupNone as i32 {
+        return v;
+    }
+    match open() {
+        Some(items) => {
+            let mut sv = setting_up_view(project, &items);
+            sv.downloads = v.downloads.clone();
+            sv
+        }
+        None => v,
+    }
+}
+
+/// The Releases view of every project in `names` (decision 2381): the entries of
+/// `ReleasesView.projects`, in the order given. `snap` and `open` are asked per project name.
+pub fn all_projects_releases(
+    w: &World,
+    names: &[String],
+    snap: impl Fn(&str) -> Option<ProjectSnap>,
+    open: impl Fn(&str) -> Option<Vec<(&'static str, String)>>,
+) -> pb::ReleasesView {
+    pb::ReleasesView {
+        projects: names
+            .iter()
+            .map(|n| project_releases(w, n, snap(n), || open(n)))
+            .collect(),
+        ..Default::default()
     }
 }
 
@@ -265,6 +305,7 @@ pub fn setting_up_view(project: &str, items: &[(&str, String)]) -> pb::ReleasesV
         }],
         problem: String::new(),
         downloads: None,
+        projects: vec![],
     }
 }
 

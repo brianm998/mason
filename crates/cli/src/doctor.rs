@@ -239,10 +239,27 @@ fn check_remote_access(p: &ProjectCfg, out: &mut Vec<Finding>) {
     git::set_ssh_command(&p.path, p.ssh_command.clone());
     let url =
         git::run(&p.path, &["remote", "get-url", remote]).unwrap_or_else(|_| remote.to_string());
-    if url.starts_with("https://") && p.credential_helper.is_none() {
-        out.push(warn(format!(
-            "project {name}: the remote {url} is https and masond ignores the system git config, so no credential helper applies; set `credential_helper` in the registration (on macOS `credential_helper = \"osxkeychain\"`) and reload"
-        )));
+    if let Some(origin) = git::credential_origin(&url) {
+        match p.credential_helper.as_deref().filter(|h| !h.trim().is_empty()) {
+            None => out.push(warn(format!(
+                "project {name}: the remote {url} is http(s) and masond ignores the system git config, so no credential helper applies and pushes fail (could not read Username); {}",
+                mason_daemon::ssh_keys::credential_advice(name)
+            ))),
+            Some(h) => {
+                // The daemon's own config, as masond writes it, with only this project's helper.
+                let file = std::env::temp_dir().join(format!("mason-doctor-{}.gitconfig", std::process::id()));
+                if git::write_global_config(&file, &[(url.clone(), h.to_string())]).is_ok() {
+                    git::set_global_config(Some(file.clone()));
+                    if git::credential_available(&origin) {
+                        out.push(ok(format!("project {name}: the credential helper gives a password for {origin}")));
+                    } else {
+                        out.push(warn(format!("project {name}: the credential helper gives no password for {origin}, so pushes will fail; check the helper (for `gh`: `gh auth status`)")));
+                    }
+                    git::set_global_config(None);
+                    let _ = std::fs::remove_file(&file);
+                }
+            }
+        }
     }
     match git::run(&p.path, &["ls-remote", remote, "HEAD"]) {
         Ok(_) => out.push(ok(format!("project {name}: the remote {remote} accepts our credentials"))),
