@@ -95,6 +95,20 @@ pub fn decide(take: Option<usize>, asked_ms: u64, now: u64, window_ms: u64, remi
     }
 }
 
+/// What the owner must do for a waiting card: its ask, and the recommended option (or the first)
+/// when there is one, so a node step the card asks for is named in the reminder.
+pub fn step_text(card: &Card) -> String {
+    let opt = card
+        .options
+        .iter()
+        .find(|o| o.recommended)
+        .or_else(|| card.options.first());
+    match opt {
+        Some(o) if !o.label.is_empty() => format!("{} (step: {})", card.ask, o.label),
+        _ => card.ask.clone(),
+    }
+}
+
 /// Does a pending cause card (created at `at_ms`) still hold automatic retries? `ttl_h` 0 means
 /// it holds until answered.
 pub fn cause_holds(at_ms: u64, now: u64, ttl_h: u64) -> bool {
@@ -294,7 +308,7 @@ pub fn expire(d: &Arc<Daemon>, now: u64) -> (Vec<u64>, Vec<u64>) {
                         "#{} has waited {} h for you: {}",
                         t.id.0,
                         now.saturating_sub(asked) / 3_600_000,
-                        card.ask
+                        step_text(&card)
                     ),
                     "",
                 );
@@ -324,6 +338,27 @@ mod tests {
         assert_eq!(decide(None, 0, H, H, false), Due::Remind);
         assert_eq!(decide(None, 0, 5 * H, H, true), Due::Nothing);
         assert_eq!(decide(Some(0), 0, 5 * H, 0, false), Due::Nothing);
+    }
+
+    #[test]
+    fn a_diagnosis_is_not_reminded_before_its_window() {
+        assert_eq!(decide(None, 0, 23 * H, 24 * H, false), Due::Nothing);
+        assert_eq!(decide(None, 0, 24 * H + 1, 24 * H, false), Due::Remind);
+        assert_eq!(decide(None, 0, 30 * H, 24 * H, true), Due::Nothing);
+    }
+
+    #[test]
+    fn the_reminder_names_the_node_step() {
+        let card = Card::from_json(&serde_json::json!({
+            "key": "diagnosis",
+            "ask": "Run star on a node",
+            "why": "needs .test-data",
+            "options": [{"label": "Run the star suite on marmot", "recommended": true}]
+        }))
+        .expect("card");
+        let t = step_text(&card);
+        assert!(t.contains("Run star on a node"));
+        assert!(t.contains("Run the star suite on marmot"));
     }
 
     #[test]

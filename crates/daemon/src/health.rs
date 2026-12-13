@@ -452,6 +452,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         if task_failed {
             x.pending_diagnoses
                 .push((r.id, r.task, now.saturating_sub(r.at_ms)));
+            if let Some((c, _)) = crate::diagnose::row_card(r) {
+                x.pending_diagnosis_asks
+                    .push((r.id, crate::owner_wait::step_text(&c)));
+            }
         }
     }
     for f in d.store.freezes().unwrap_or_default() {
