@@ -53,7 +53,7 @@ fn the_kinds_row_is_filled_on_first_open_and_grows_only_with_new_kinds() {
         // A database from before the step: the log is there, the row is not.
         let mut conn = Connection::open(&p).unwrap();
         // The step before the one that fills the row, wherever later steps are appended.
-        let before = migrations::step_containing("'kinds'").unwrap();
+        let before = migrations::step_containing("SELECT 'kinds'").unwrap();
         migrations::migrate_to(&mut conn, before).unwrap();
         conn.execute(
             "INSERT INTO events(at, kind, payload) VALUES (1, 'tick', '')",
