@@ -111,6 +111,7 @@ pub mod loopback;
 pub mod markers;
 pub mod modelbench;
 pub mod monitor_inplace;
+pub mod monitor_lockout;
 pub mod moves;
 pub mod narrowing;
 pub mod net;

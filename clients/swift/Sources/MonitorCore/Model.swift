@@ -176,6 +176,8 @@ public final class MonitorModel {
     /// The connection is down and being retried: the daemon is restarting or has
     /// not answered. Shown as "reconnecting", never as a hard error.
     public var reconnecting = false
+    /// The HTTP status the daemon refused this monitor with (401/403/426); nil when it was not refused.
+    public private(set) var refusedStatus: Int?
     /// What the remote link is doing ("Looking for MASON on studio…", "Reached through studio.local"),
     /// or nil for the loopback connection. The start and banner views say it when set.
     public var linkStatus: String?
@@ -1795,6 +1797,7 @@ public final class MonitorModel {
         case .welcome(let w)?:
             if !connected { connected = true }
             if reconnecting { reconnecting = false }
+            if refusedStatus != nil { refusedStatus = nil }
             if linkAttempt != 0 { linkAttempt = 0 }
             announcer.connectionRestored()
             if !pending.isEmpty { pending = [:] }
@@ -2022,7 +2025,22 @@ public final class MonitorModel {
         }
     }
 
+    /// A refusal about this client itself: a missing secret, a forbidden origin, a protocol too old.
+    public static func isClientRefusal(_ status: Int) -> Bool { status == 401 || status == 403 || status == 426 }
+
+    public static let refusedText = "This monitor is too old for this daemon: update the monitor."
+
+    /// The daemon answered and refused the upgrade: it is not down, and this does not start the daemon-down clock.
+    public func refused(_ status: Int) {
+        if connected { connected = false }
+        if reconnecting { reconnecting = false }
+        if refusedStatus != status { refusedStatus = status }
+        markPendingNotSent()
+        announcer.connectionRestored()
+    }
+
     public func disconnected(now: Date = Date()) {
+        if refusedStatus != nil { refusedStatus = nil }
         if connected { connected = false }
         if !reconnecting { reconnecting = true }
         markPendingNotSent()
