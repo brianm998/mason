@@ -74,6 +74,9 @@ enum ViewKind {
   // The landed tasks per project, grouped by release, newest first.
   // `Subscribe.project` and `Subscribe.projects` pick the projects.
   LANDED = 14;
+  // Each selected task's state history over `Subscribe.timeline_span_ms`, for the timeline page.
+  // `Subscribe.project` and `Subscribe.projects` pick the tasks.
+  TIMELINE = 15;
 }
 
 // Which views to keep sending. Replaces any earlier subscription.
@@ -104,6 +107,8 @@ message Subscribe {
   string downloads_by = 11;
   // DOWNLOADS also lists the releases that are no train's or version's (CI data). Additive (D4).
   bool downloads_other = 12;
+  // The span for TIMELINE, in ms (0: 24 hours; at most 7 days). Additive (#2620).
+  uint64 timeline_span_ms = 13;
 }
 
 message Ping {
@@ -510,6 +515,7 @@ message View {
     Downloads downloads = 12;
     TaskGraphView task_graph = 13;
     LandedView landed = 14;
+    TimelineView timeline = 15;
   }
 }
 
@@ -1206,6 +1212,38 @@ message LandedCard {
   // The landing batch that carried it (0: none recorded).
   uint64 batch = 5;
   string priority = 6;
+}
+
+// The state history of the selected tasks over a window, for the timeline page.
+message TimelineView {
+  string project = 1;
+  // The window is [from_ms, now_ms].
+  uint64 from_ms = 2;
+  uint64 now_ms = 3;
+  // By first span start inside the window, then id. Clients pack the rows themselves.
+  repeated TimelineTask tasks = 4;
+  // Tasks left out by the cap of 300 (the ones whose last state change is oldest).
+  uint32 hidden = 5;
+}
+
+message TimelineTask {
+  uint64 id = 1;
+  // `#<id>`.
+  string key = 2;
+  string title = 3;
+  string project = 4;
+  string priority = 5;
+  // Consecutive, oldest first, unclipped.
+  repeated TimelineSpan spans = 6;
+}
+
+message TimelineSpan {
+  // queued, exploring, developing, testing, review, landing, needs_attention, failed,
+  // proposed, deferred, landed or canceled.
+  string state = 1;
+  uint64 start_ms = 2;
+  // 0 for the present state: clients extend it to `now_ms`.
+  uint64 end_ms = 3;
 }
 
 // One thing an option needs the owner to do on a machine (task 1622). MASON never runs it.

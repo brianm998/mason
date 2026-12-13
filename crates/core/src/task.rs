@@ -208,6 +208,16 @@ pub struct Task {
     /// earliest first. Send-backs, retries, takeovers and moves between states keep it; a
     /// canceled task that is revived gets a new one. `None` until the first admission.
     pub started_at: Option<Timestamp>,
+    /// Every state the task entered, oldest first; the last mark is the present state.
+    /// Derived on replay; not projected to the store.
+    pub state_log: Vec<StateMark>,
+}
+
+/// One entry of [`Task::state_log`]: the task entered `state` at `at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateMark {
+    pub state: State,
+    pub at: Timestamp,
 }
 
 /// The refine pass's activity marker on a proposed task. Not a state: the task stays `Proposed`.

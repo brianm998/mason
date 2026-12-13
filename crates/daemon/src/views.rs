@@ -104,6 +104,8 @@ pub struct Ctx<'a> {
     /// The bucket width for the Downloads view (empty: day) and whether it lists other releases.
     pub downloads_by: String,
     pub downloads_other: bool,
+    /// The span of the Timeline view in ms (0: 24 hours).
+    pub timeline_span_ms: u64,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// The same waits as data, with the queue-held summary (s527).
@@ -250,6 +252,7 @@ impl<'a> Ctx<'a> {
             release: 0,
             downloads_by: String::new(),
             downloads_other: false,
+            timeline_span_ms: 0,
             projects: vec![],
             wait_view: d.broker.wait_view(),
             run_on: d
@@ -2822,6 +2825,7 @@ impl<'a> Ctx<'a> {
                 Body::TaskGraph(crate::task_graph_view::task_graph(self, project))
             }
             ViewKind::Landed => Body::Landed(crate::landed_view::landed(self, project)),
+            ViewKind::Timeline => Body::Timeline(crate::timeline_view::timeline(self, project)),
             ViewKind::Home => Body::Home(self.home(project)),
             ViewKind::TaskDetail => Body::TaskDetail(self.task_detail(task)?),
             ViewKind::Landing => Body::Landing(self.landing(project)),
@@ -3875,6 +3879,7 @@ mod section_order_tests {
             refine: None,
             split_into: vec![],
             started_at: None,
+            state_log: vec![],
         }
     }
 

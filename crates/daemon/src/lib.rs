@@ -230,6 +230,7 @@ pub mod taskedit;
 pub mod telemetry;
 pub mod thermal;
 pub mod tiermap;
+pub mod timeline_view;
 pub mod timings;
 pub mod toolerrors;
 pub mod tracker;

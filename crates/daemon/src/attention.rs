@@ -2186,6 +2186,7 @@ mod tests {
             refine: None,
             split_into: vec![],
             started_at: None,
+            state_log: vec![],
         }
     }
 
