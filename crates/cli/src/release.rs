@@ -310,7 +310,7 @@ fn act(what: &str, a: &mut Args, d: &Daemon, json_out: bool) {
         None
     };
     finish(a);
-    let body = ci.map(|c| json!({ "ci_override": c }));
+    let body = ci.map(|c| serde_json::json!({ "ci_override": c }));
     let r = or_die(d.call(
         "POST",
         &format!("/releases/{}/{what}", enc(&id)),
