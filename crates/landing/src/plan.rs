@@ -16,6 +16,8 @@ pub struct Candidate {
     /// When it joined the queue, in seconds on any steady clock.
     pub ready_at: u64,
     pub footprint: Footprint,
+    /// Tasks that must not share this one's batch (a merge of them needed a conflict resolved).
+    pub apart_from: BTreeSet<u64>,
 }
 
 /// What a task (or batch) touches: the paths it changes and the suites those
@@ -24,6 +26,37 @@ pub struct Candidate {
 pub struct Footprint {
     pub files: BTreeSet<String>,
     pub suites: BTreeSet<String>,
+    /// Names of the tests the change adds or changes (`fn` or `func` after a test attribute).
+    pub tests: BTreeSet<String>,
+}
+
+/// File names so common that two tasks having one says nothing about their behaviour.
+const GENERIC_NAMES: [&str; 14] = [
+    "lib.rs",
+    "main.rs",
+    "mod.rs",
+    "build.rs",
+    "tests.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "CLAUDE.md",
+    "features.toml",
+    "Package.swift",
+    "Package.resolved",
+    "__init__.py",
+    ".gitignore",
+];
+
+fn base_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The path inside its crate (`src/health.rs` for `crates/core/src/health.rs`), or None for a
+/// path that is not under `crates/<name>/`.
+fn in_crate(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("crates/")?;
+    rest.split_once('/').map(|(_, p)| p)
 }
 
 impl Footprint {
@@ -34,17 +67,46 @@ impl Footprint {
         Footprint {
             files: files.into_iter().map(String::from).collect(),
             suites: suites.into_iter().map(String::from).collect(),
+            tests: BTreeSet::new(),
         }
     }
 
+    /// The same footprint with these test names.
+    pub fn with_tests<'a>(mut self, tests: impl IntoIterator<Item = &'a str>) -> Self {
+        self.tests = tests.into_iter().map(String::from).collect();
+        self
+    }
+
+    /// Do the two change the same behaviour without sharing a file: a test of the same name,
+    /// or the same file (not a common one like `lib.rs`) in another crate?
+    /// Two fixes of one warning in `crates/core/src/health.rs` and `crates/daemon/src/health.rs` are such a pair.
+    pub fn same_behaviour(&self, other: &Footprint) -> bool {
+        if !self.tests.is_disjoint(&other.tests) {
+            return true;
+        }
+        self.files.iter().any(|a| {
+            let n = base_name(a);
+            !GENERIC_NAMES.contains(&n)
+                && in_crate(a).is_some_and(|ia| {
+                    other
+                        .files
+                        .iter()
+                        .any(|b| b != a && in_crate(b) == Some(ia))
+                })
+        })
+    }
+
     pub fn overlaps(&self, other: &Footprint) -> bool {
-        !self.files.is_disjoint(&other.files) || !self.suites.is_disjoint(&other.suites)
+        !self.files.is_disjoint(&other.files)
+            || !self.suites.is_disjoint(&other.suites)
+            || self.same_behaviour(other)
     }
 
     pub fn union(&self, other: &Footprint) -> Footprint {
         Footprint {
             files: self.files.union(&other.files).cloned().collect(),
             suites: self.suites.union(&other.suites).cloned().collect(),
+            tests: self.tests.union(&other.tests).cloned().collect(),
         }
     }
 }
@@ -80,14 +142,51 @@ pub fn form_batch(
     if !full && moving > 0 && now < due {
         return Formation::Wait(Duration::from_secs(due - now));
     }
+    Formation::Form(select(waiting, max_size))
+}
+
+/// Must these two not share a batch? Yes when a merge of them needed a conflict resolved, or
+/// they change the same behaviour (see [`Footprint::same_behaviour`]).
+fn apart(a: &Candidate, b: &Candidate) -> bool {
+    a.apart_from.contains(&b.id)
+        || b.apart_from.contains(&a.id)
+        || a.footprint.same_behaviour(&b.footprint)
+}
+
+/// The tasks of one batch: by rank then id, up to `max_size` (0 for no cap), skipping any task
+/// that must be apart from one already taken (it goes in a later batch, on top of this one).
+/// The first task is always taken, so the queue drains.
+fn select(waiting: &[Candidate], max_size: usize) -> Vec<u64> {
     let mut v: Vec<&Candidate> = waiting.iter().collect();
     v.sort_by_key(|c| (c.rank, c.id));
-    let take = if max_size == 0 {
-        v.len()
-    } else {
-        max_size.min(v.len())
-    };
-    Formation::Form(v[..take].iter().map(|c| c.id).collect())
+    let mut taken: Vec<&Candidate> = vec![];
+    for c in v {
+        if max_size > 0 && taken.len() >= max_size {
+            break;
+        }
+        if taken.iter().any(|t| apart(t, c)) {
+            continue;
+        }
+        taken.push(c);
+    }
+    taken.iter().map(|c| c.id).collect()
+}
+
+/// The tasks that wait for another: for each, the first task waiting that it must be apart
+/// from and that ranks before it (the "overlaps #N" the owner sees on the later one).
+pub fn overlaps_of(waiting: &[Candidate]) -> Vec<(u64, u64)> {
+    let mut out = vec![];
+    for c in waiting {
+        let earlier = waiting
+            .iter()
+            .filter(|o| o.id != c.id && (o.rank, o.id) < (c.rank, c.id) && apart(o, c))
+            .map(|o| o.id)
+            .min();
+        if let Some(e) = earlier {
+            out.push((c.id, e));
+        }
+    }
+    out
 }
 
 /// Why a planned group ends where it does.
@@ -124,14 +223,7 @@ pub fn plan_groups(
     while !left.is_empty() {
         let (tasks, end) = match form_batch(&left, now, window, max_size, moving) {
             Formation::Empty => break,
-            Formation::Wait(t) => {
-                let mut v: Vec<&Candidate> = left.iter().collect();
-                v.sort_by_key(|c| (c.rank, c.id));
-                (
-                    v.iter().map(|c| c.id).collect::<Vec<_>>(),
-                    GroupEnd::Window(t),
-                )
-            }
+            Formation::Wait(t) => (select(&left, max_size), GroupEnd::Window(t)),
             Formation::Form(ids) => {
                 let end = if max_size > 0 && ids.len() >= max_size {
                     GroupEnd::MaxSize
@@ -428,12 +520,57 @@ pub fn pin_early_guessed(
     passed: &mut dyn FnMut(&[u64]),
     base_first: bool,
 ) -> Pin {
+    pin_early_checked(ids, suspect, red, pair, passed, base_first, &mut |_, _| {
+        false
+    })
+}
+
+/// What a run alone proves, given a way to ask the base: `shares(subset, red)` is true when every
+/// failing test the subset showed is also failing on the base (it may call `red(&[])` to learn
+/// the base's). Unknown names on either side must answer false.
+pub type SharesFn<'a> = &'a mut dyn FnMut(&[u64], &mut dyn FnMut(&[u64]) -> bool) -> bool;
+
+/// [`pin_early_guessed`] that asks the base before it blames the suspect (#2397).
+///
+/// With `base_first` (the failing tests are rerun by name, so a red base is the same red) and
+/// more than one task, `red(&[])` is asked before the suspect; a red base is [`Pin::Base`] and no
+/// task is run. Without `base_first` (whole suites rerun) a red suspect is asked
+/// `shares(&[s], red)` next: when all its failures are the base's, the red is the base's
+/// ([`Pin::Base`]) and the suspect is not blamed.
+pub fn pin_early_checked(
+    ids: &[u64],
+    suspect: Option<u64>,
+    red: &mut dyn FnMut(&[u64]) -> bool,
+    pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+    base_first: bool,
+    shares: SharesFn,
+) -> Pin {
+    let mut base_asked = false;
     if let Some(s) = suspect.filter(|s| ids.len() > 1 && ids.contains(s)) {
+        if base_first {
+            base_asked = true;
+            if red(&[]) {
+                return Pin::Base;
+            }
+        }
         if red(&[s]) {
+            if !base_first && shares(&[s], red) {
+                return Pin::Base;
+            }
             return Pin::Groups(vec![vec![s]]);
         }
     }
-    pin_with(ids, red, pair, passed, base_first)
+    pin_with_base(ids, red, pair, passed, base_first, base_asked)
+}
+
+/// One task blamed by impact, with nothing else to split: it is run before it is blamed. Green
+/// alone, or red only with the base's own failures, it is cleared (no group).
+pub fn pin_single(id: u64, red: &mut dyn FnMut(&[u64]) -> bool, shares: SharesFn) -> Pin {
+    if !red(&[id]) || shares(&[id], red) {
+        return Pin::Groups(vec![]);
+    }
+    Pin::Groups(vec![vec![id]])
 }
 
 /// How the finish of a sub-batch that was green on the red tests (R) ended.
@@ -681,16 +818,27 @@ type PairFn<'a> = &'a mut dyn FnMut(&[u64], &[u64]) -> (bool, bool);
 fn pin_with(
     ids: &[u64],
     red: &mut dyn FnMut(&[u64]) -> bool,
+    pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+    base_first: bool,
+) -> Pin {
+    pin_with_base(ids, red, pair, passed, base_first, false)
+}
+
+fn pin_with_base(
+    ids: &[u64],
+    red: &mut dyn FnMut(&[u64]) -> bool,
     mut pair: Option<PairFn>,
     passed: &mut dyn FnMut(&[u64]),
     base_first: bool,
+    base_asked: bool,
 ) -> Pin {
     // A batch of several is red as a whole: ask the base alone first. `red` narrows to the
     // failing tests the batch showed, so a red here is the same red on the base, and splitting
     // would only find every task "guilty" of it (batch #1010 took 155 minutes to say so).
     // A green base leaves the search as it was: each task red alone with a red of its own
     // (2026-11-18) is still blamed.
-    if base_first && ids.len() > 1 && red(&[]) {
+    if base_first && !base_asked && ids.len() > 1 && red(&[]) {
         return Pin::Base;
     }
     let mut groups: Vec<Vec<u64>> = vec![];
@@ -777,6 +925,7 @@ mod tests {
             rank,
             ready_at,
             footprint: Footprint::default(),
+            apart_from: BTreeSet::new(),
         }
     }
 
@@ -801,6 +950,7 @@ mod tests {
                 rank: i,
                 ready_at: 100,
                 footprint: Footprint::default(),
+                apart_from: BTreeSet::new(),
             })
             .collect()
     }
@@ -926,6 +1076,71 @@ mod tests {
         assert!(may_run_alongside(std::slice::from_ref(&a), &apart, 4));
         // The cap holds even for disjoint batches.
         assert!(!may_run_alongside(&[a], &apart, 1));
+    }
+
+    fn with_fp(id: u64, fp: Footprint) -> Candidate {
+        Candidate {
+            footprint: fp,
+            ..cand(id, id, 0)
+        }
+    }
+
+    fn batches(w: &[Candidate]) -> Vec<Vec<u64>> {
+        plan_groups(w, 0, Duration::ZERO, 0, 0)
+            .into_iter()
+            .map(|g| g.tasks)
+            .collect()
+    }
+
+    #[test]
+    fn tasks_whose_merge_needed_a_resolution_never_share_a_batch() {
+        // Disjoint files, but a resolved conflict named them.
+        let mut b = with_fp(2, Footprint::new(["crates/b/x.rs"], []));
+        b.apart_from.insert(1);
+        let w = [
+            with_fp(1, Footprint::new(["crates/a/y.rs"], [])),
+            b,
+            with_fp(3, Footprint::new(["docs/z.md"], [])),
+        ];
+        assert_eq!(batches(&w), vec![vec![1, 3], vec![2]]);
+        assert_eq!(overlaps_of(&w), vec![(2, 1)]);
+    }
+
+    #[test]
+    fn tasks_adding_tests_of_one_name_overlap_even_in_other_files() {
+        let a = Footprint::new(["crates/core/src/a.rs"], []).with_tests(["load_warning_clears"]);
+        let b = Footprint::new(["crates/daemon/src/b.rs"], []).with_tests(["load_warning_clears"]);
+        assert!(a.overlaps(&b) && b.overlaps(&a));
+        let w = [with_fp(1, a), with_fp(2, b)];
+        assert_eq!(batches(&w), vec![vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn a_file_of_the_same_name_in_another_crate_overlaps_but_common_names_do_not() {
+        let core = Footprint::new(["crates/core/src/health.rs"], []);
+        let daemon = Footprint::new(["crates/daemon/src/health.rs"], []);
+        assert!(core.same_behaviour(&daemon));
+        let l1 = Footprint::new(["crates/core/src/lib.rs"], []);
+        let l2 = Footprint::new(["crates/daemon/src/lib.rs"], []);
+        assert!(!l1.same_behaviour(&l2));
+        // The very same file is not "another crate's".
+        assert!(!core.same_behaviour(&core.clone()));
+    }
+
+    #[test]
+    fn unrelated_tasks_still_batch_together() {
+        let w = [
+            with_fp(
+                1,
+                Footprint::new(["crates/a/x.rs"], ["unit"]).with_tests(["t1"]),
+            ),
+            with_fp(
+                2,
+                Footprint::new(["crates/b/y.rs"], ["unit"]).with_tests(["t2"]),
+            ),
+            with_fp(3, Footprint::new(["crates/a/x.rs"], ["unit"])),
+        ];
+        assert_eq!(batches(&w), vec![vec![1, 2, 3]]);
     }
 
     #[test]
@@ -1542,9 +1757,109 @@ mod tests {
         // Footprint overlap is symmetric.
         #[test]
         fn overlap_is_symmetric(a in proptest::collection::btree_set("[a-c]", 0..3), b in proptest::collection::btree_set("[a-c]", 0..3)) {
-            let fa = Footprint { files: a.clone(), suites: BTreeSet::new() };
-            let fb = Footprint { files: b, suites: a };
+            let fa = Footprint { files: a.clone(), ..Default::default() };
+            let fb = Footprint { files: b, suites: a, ..Default::default() };
             prop_assert_eq!(fa.overlaps(&fb), fb.overlaps(&fa));
         }
+    }
+
+    #[test]
+    fn a_red_base_is_asked_before_the_suspect_and_parks_nobody() {
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_early_checked(
+            &[1, 2, 3],
+            Some(2),
+            &mut |s| {
+                asked.push(s.to_vec());
+                true
+            },
+            None,
+            &mut |_| {},
+            true,
+            &mut |_, _| false,
+        );
+        assert_eq!(found, Pin::Base);
+        assert_eq!(asked, vec![Vec::<u64>::new()]);
+    }
+
+    #[test]
+    fn a_green_base_leaves_the_suspect_answers_as_they_were() {
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_early_checked(
+            &[1, 2, 3, 4],
+            Some(3),
+            &mut |s| {
+                asked.push(s.to_vec());
+                s.contains(&3)
+            },
+            None,
+            &mut |_| {},
+            true,
+            &mut |_, _| false,
+        );
+        assert_eq!(found, Pin::Groups(vec![vec![3]]));
+        assert_eq!(asked, vec![vec![], vec![3]]);
+        // Green alone: the pair is found, and the base is not asked a second time.
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_early_checked(
+            &[1, 2, 3, 4],
+            Some(3),
+            &mut |s| {
+                asked.push(s.to_vec());
+                s.contains(&3) && s.contains(&2)
+            },
+            None,
+            &mut |_| {},
+            true,
+            &mut |_, _| false,
+        );
+        assert_eq!(found, Pin::Groups(vec![vec![2, 3]]));
+        assert_eq!(asked.iter().filter(|a| a.is_empty()).count(), 1);
+    }
+
+    #[test]
+    fn without_base_first_a_suspect_whose_failures_the_base_shares_is_not_blamed() {
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let mut shares_asked = 0;
+        let found = pin_early_checked(
+            &[1, 2, 3],
+            Some(2),
+            &mut |s| {
+                asked.push(s.to_vec());
+                s.contains(&2)
+            },
+            None,
+            &mut |_| {},
+            false,
+            &mut |sub, red| {
+                shares_asked += 1;
+                assert_eq!(sub, &[2]);
+                // The hook asks the base itself.
+                let _ = red(&[]);
+                true
+            },
+        );
+        assert_eq!(shares_asked, 1);
+        assert_eq!(found, Pin::Base);
+        assert_eq!(asked, vec![vec![2], vec![]]);
+    }
+
+    #[test]
+    fn a_single_blamed_task_is_run_before_it_is_blamed() {
+        let mut asked: Vec<Vec<u64>> = vec![];
+        let found = pin_single(
+            7,
+            &mut |s| {
+                asked.push(s.to_vec());
+                false
+            },
+            &mut |_, _| false,
+        );
+        assert_eq!(found, Pin::Groups(vec![]));
+        assert_eq!(asked, vec![vec![7]]);
+        let found = pin_single(7, &mut |_| true, &mut |_, _| false);
+        assert_eq!(found, Pin::Groups(vec![vec![7]]));
+        let found = pin_single(7, &mut |_| true, &mut |_, _| true);
+        assert_eq!(found, Pin::Groups(vec![]));
     }
 }

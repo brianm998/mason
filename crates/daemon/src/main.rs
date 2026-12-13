@@ -424,7 +424,10 @@ fn main() {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             refuse(&cfg, &e);
         }
-        eprintln!("masond: {e}");
+        eprintln!(
+            "masond: cannot take the single-instance lock in {}: {e}",
+            cfg.data_dir.display()
+        );
         std::process::exit(1);
     }
     let cfg_after = cfg.clone();
@@ -510,7 +513,11 @@ fn main() {
             refuse(&cfg_after, &e)
         }
         Ok(Err(e)) => {
-            eprintln!("masond: {e}");
+            // Name the data directory the failing I/O was under (#2552).
+            eprintln!(
+                "masond: serving failed (data dir {}): {e}",
+                cfg_after.data_dir.display()
+            );
             std::process::exit(1);
         }
         // The database was migrated by a newer build: not a crash. Say so in boots.log and
