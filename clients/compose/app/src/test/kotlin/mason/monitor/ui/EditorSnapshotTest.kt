@@ -105,6 +105,8 @@ class EditorSnapshotTest {
         assertEquals("develop", daemon.ops.last()["after"])
         assertEquals(listOf("develop", "test-1"), daemon.draft.steps.map { it.first })
         onNodeWithTag("node:test-1").assertExists()
+        assertEquals(true, unappliedBanner(model.editor!!.dirty).startsWith("Unapplied changes"))
+        onNodeWithTag("unapplied").assertExists()
 
         // Connect it: develop's success edge goes to the new step.
         onNode(hasText("(nowhere)") and hasAnyAncestor(hasTestTag("edge:next"))).performClick()
