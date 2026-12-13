@@ -802,9 +802,12 @@ fn picks(f: &str, t: &str) -> bool {
 /// 2. A changed function selects the tests the map says ran it; a change outside any function
 ///    (a struct, a const), the tests that ran any function of the file; a path a test opened
 ///    (the map records the tracked files each test opens), the tests that opened it.
-/// 3. A `mod`/`use` line, a comment or a blank selects nothing by itself.
-/// 4. A file the map has never seen (a new file) selects nothing by itself, except the tests
-///    that listed its directory.
+/// 3. A comment or a blank selects nothing by itself. A `mod`/`use`/`extern crate` line, a
+///    `macro_rules!` or a new source file under `src/` runs its package whole with its
+///    dependents' test targets (a test target's own file: that target whole), for the map cannot
+///    follow imports or expansions (decision 2335, superseding 1656 rule 3).
+/// 4. A new file in a test target runs as its module (or its own tests) and the tests that
+///    listed its directory.
 /// 5. A package's `Cargo.toml` or `build.rs` runs that package whole with its dependents'
 ///    integration targets; the root `Cargo.toml` and `Cargo.lock`, the toolchain file, `.cargo/`
 ///    and any path the suite's own command names select everything (`named` is the text of the
@@ -979,6 +982,44 @@ pub(crate) fn select_inner(
                 .find(|t| target_owns(t, path))
                 .map(|t| (p, t))
         });
+        // What the coverage map cannot follow runs whole (decision 2335): an import or a `mod`
+        // line, a `macro_rules!`, a new source file. A test target's own file runs that target
+        // whole; any other source file of a package runs the package whole with its dependents'
+        // test targets. A new module line in a directory target's `main.rs` is left to the new
+        // module's own pick.
+        if let (Some(ch), true) = (&change, is_rs) {
+            let in_src = rel.as_deref().is_some_and(|r| r.starts_with("src/"));
+            let decl = ch.decls && !(owning.is_some() && ch.mods_added_only);
+            let new_src = ch.is_new && owning.is_none() && in_src;
+            let why = if decl {
+                Some(format!(
+                    "`{path}`: a `mod`, `use` or `extern crate` line changed; the coverage map cannot follow imports"
+                ))
+            } else if let Some(m) = ch.unmodelled.first() {
+                Some(format!(
+                    "`{path}`: `{m}` changed; the coverage map cannot follow macro expansions"
+                ))
+            } else if new_src {
+                Some(format!("`{path}` is a new source file"))
+            } else {
+                None
+            };
+            if let (Some(why), false) = (why, ch.gone) {
+                match (&owning, owner_pkg) {
+                    (Some((p, t)), _) => {
+                        let id = crate::covmap::bin_id(&p.name, "test", &t.name);
+                        acc.entry(id).or_default().run_whole(why);
+                        continue;
+                    }
+                    (None, Some(p)) if in_src => {
+                        whole_pkgs.insert(p.name.as_str());
+                        whole_why.entry(p.name.as_str()).or_insert(why);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let candidates: Vec<&(&Pkg, String, String)> = match (&owning, owner_pkg) {
             (Some((p, t)), _) => {
                 let id = crate::covmap::bin_id(&p.name, "test", &t.name);
@@ -2079,49 +2120,91 @@ mod tests {
         assert!(line.contains("there is no coverage map"), "{line}");
     }
 
+    const LEAF_WHOLE: [&str; 2] = ["-p leaf", "-p top --test plain --test uses"];
+
     #[test]
-    fn a_one_line_mod_in_lib_rs_selects_nothing_but_the_new_modules_tests() {
+    fn a_mod_line_in_lib_rs_runs_the_package_whole_with_its_dependents() {
         let mut fx = Fx::new();
         let map = fx.map();
         fx.edit(
             "crates/leaf/src/lib.rs",
             "pub mod shapes;\npub mod other_mod;\npub mod fresh;\n",
         );
-        // Nothing but the mod line: nothing runs.
-        assert!(fx.lines(&["crates/leaf/src/lib.rs"], Some(&map)).is_empty());
-        // The new module's own test runs by name, and only in the library that holds it.
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/lib.rs"], Some(&map)),
+            LEAF_WHOLE
+        );
+        // A `#[cfg]` changed on a `mod` line does the same.
+        let mut fx = Fx::new();
         fx.edit(
-            "crates/leaf/src/fresh.rs",
-            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn fresh_works() {}\n}\n",
+            "crates/leaf/src/lib.rs",
+            "#[cfg(test)]\npub mod shapes;\npub mod other_mod;\n",
         );
         assert_eq!(
-            fx.lines(
-                &["crates/leaf/src/lib.rs", "crates/leaf/src/fresh.rs"],
-                Some(&map)
-            ),
-            vec!["-p leaf --lib -- fresh_works"]
+            fx.lines(&["crates/leaf/src/lib.rs"], Some(&map)),
+            LEAF_WHOLE
         );
     }
 
     #[test]
-    fn comments_blank_lines_and_use_lines_select_nothing() {
+    fn a_pub_use_swap_runs_the_package_whole_with_its_dependents() {
+        let mut fx = Fx::new();
+        fx.base
+            .insert("crates/leaf/src/lib.rs".into(), "pub use a::X;\n".into());
+        fx.files
+            .insert("crates/leaf/src/lib.rs".into(), "pub use b::X;\n".into());
+        let map = fx.map();
+        let r = fx.lines(&["crates/leaf/src/lib.rs"], Some(&map));
+        assert_eq!(r, LEAF_WHOLE);
+        let Pick::Some(g) = fx.pick_with(&["crates/leaf/src/lib.rs"], "x", Some(&map)) else {
+            panic!()
+        };
+        let why = g["leaf"].whole_why.clone().unwrap();
+        assert!(why.contains("cannot follow imports"), "{why}");
+    }
+
+    #[test]
+    fn a_new_source_file_runs_its_package_whole() {
         let mut fx = Fx::new();
         let map = fx.map();
-        fx.edit(
-            "crates/leaf/src/shapes.rs",
-            &format!(
-                "// a note\n\nuse std::fmt;\n{}",
-                fx.base["crates/leaf/src/shapes.rs"]
-            ),
-        );
+        fx.edit("crates/leaf/src/extra.rs", "pub fn extra() {}\n");
         assert_eq!(
-            fx.pick_with(&["crates/leaf/src/shapes.rs"], "x", Some(&map)),
-            Pick::Some(BTreeMap::new())
+            fx.lines(&["crates/leaf/src/extra.rs"], Some(&map)),
+            LEAF_WHOLE
         );
-        // Not even with no map: there is nothing to run.
+    }
+
+    #[test]
+    fn a_changed_macro_runs_the_package_whole() {
+        let mut fx = Fx::new();
+        let m0 = "macro_rules! m {\n    () => { 1 };\n}\n";
+        fx.base.insert("crates/leaf/src/mac.rs".into(), m0.into());
+        fx.files.insert(
+            "crates/leaf/src/mac.rs".into(),
+            "macro_rules! m {\n    () => { 2 };\n}\n".into(),
+        );
+        let map = fx.map();
         assert_eq!(
-            fx.pick_with(&["crates/leaf/src/shapes.rs"], "x", None),
-            Pick::Some(BTreeMap::new())
+            fx.lines(&["crates/leaf/src/mac.rs"], Some(&map)),
+            LEAF_WHOLE
+        );
+    }
+
+    #[test]
+    fn a_changed_impl_header_keeps_the_file_wide_pick() {
+        let mut fx = Fx::new();
+        let shapes = fx.base["crates/leaf/src/shapes.rs"].clone();
+        let with =
+            |tr: &str| format!("{shapes}struct T;\nimpl {tr} for T {{\n    fn f(&self) {{}}\n}}\n");
+        fx.base
+            .insert("crates/leaf/src/shapes.rs".into(), with("A"));
+        fx.files
+            .insert("crates/leaf/src/shapes.rs".into(), with("B"));
+        let map = fx.map();
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
+        assert!(
+            !r.is_empty() && !r.contains(&"-p leaf".to_string()),
+            "{r:?}"
         );
     }
 
@@ -2602,15 +2685,25 @@ mod tests {
     }
 
     #[test]
-    fn a_mod_line_in_a_directory_targets_main_rs_selects_nothing_and_a_new_module_runs_as_a_module()
-    {
+    fn a_new_mod_line_in_a_directory_targets_main_rs_selects_nothing_and_a_new_module_runs_as_a_module(
+    ) {
         let mut fx = with_dir();
         let map = with_dir_map(&fx);
         fx.edit("crates/top/tests/it/main.rs", "mod a;\nmod b;\nmod c;\n");
-        // The one-line `mod c;` does not run the target.
+        // A new plain `mod c;` line alone does not run the target.
         assert!(fx
             .lines(&["crates/top/tests/it/main.rs"], Some(&map))
             .is_empty());
+        // A `#[cfg]` on a `mod` line does: the target runs whole.
+        let mut cfg = with_dir();
+        cfg.edit(
+            "crates/top/tests/it/main.rs",
+            "#[cfg(unix)]\nmod a;\nmod b;\n",
+        );
+        assert_eq!(
+            cfg.lines(&["crates/top/tests/it/main.rs"], Some(&map)),
+            vec!["-p top --test it"]
+        );
         fx.edit("crates/top/tests/it/c.rs", "#[test]\nfn three() {}\n");
         assert_eq!(
             fx.lines(

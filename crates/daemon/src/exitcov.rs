@@ -424,12 +424,50 @@ fn is_attr(t: &str) -> bool {
         .any(|p| t.starts_with(p))
 }
 
-/// A hunk that only adds or removes `mod`/`use` declarations, comments or blank lines (an
-/// attribute counts when the hunk also holds a declaration for it to belong to).
+/// A hunk of comments and blank lines only: nothing that runs changed.
 pub fn trivial_hunk(h: &Hunk) -> bool {
+    h.added
+        .iter()
+        .chain(h.removed.iter())
+        .map(|l| l.trim())
+        .all(|t| t.is_empty() || t.starts_with("//"))
+}
+
+/// A hunk that is not [`trivial_hunk`] only because of `mod`/`use` lines (and the attributes
+/// that belong to them): the map cannot follow what an import does (decision 2335).
+pub fn decl_hunk(h: &Hunk) -> bool {
     let lines = || h.added.iter().chain(h.removed.iter()).map(|l| l.trim());
     let decl = lines().any(is_decl);
-    lines().all(|t| t.is_empty() || t.starts_with("//") || is_decl(t) || (decl && is_attr(t)))
+    decl && lines().all(|t| t.is_empty() || t.starts_with("//") || is_decl(t) || is_attr(t))
+}
+
+/// Does a hunk add or remove a `mod`/`use` line?
+fn has_decl(h: &Hunk) -> bool {
+    h.added
+        .iter()
+        .chain(h.removed.iter())
+        .any(|l| is_decl(l.trim()))
+}
+
+/// Pick every script whose entry touches or reads a file of the crate `path` is in, or of a crate
+/// that depends on it.
+fn pick_reaching(map: &ExitMap, c: &Ctx, path: &str, picked: &mut BTreeMap<String, String>) {
+    let Some(dir) = crate_dir(path) else {
+        return;
+    };
+    let dirs = reaches(&dir, c.tracked, c.read);
+    for (s, e) in &map.scripts {
+        let hit = e
+            .files
+            .iter()
+            .chain(e.reads.iter())
+            .any(|f| crate_dir(f).is_some_and(|x| dirs.contains(&x)));
+        if hit {
+            picked
+                .entry(s.clone())
+                .or_insert_with(|| format!("`{path}` changed"));
+        }
+    }
 }
 
 // ---- the selection -------------------------------------------------------------------------
@@ -712,22 +750,7 @@ pub fn select(c: &Ctx) -> Selection {
             break;
         }
         if is_build_input(&d.path) {
-            let Some(dir) = crate_dir(&d.path) else {
-                continue;
-            };
-            let dirs = reaches(&dir, c.tracked, c.read);
-            for (s, e) in &map.scripts {
-                let hit = e
-                    .files
-                    .iter()
-                    .chain(e.reads.iter())
-                    .any(|f| crate_dir(f).is_some_and(|x| dirs.contains(&x)));
-                if hit {
-                    picked
-                        .entry(s.clone())
-                        .or_insert_with(|| format!("`{}` changed", d.path));
-                }
-            }
+            pick_reaching(map, c, &d.path, &mut picked);
             continue;
         }
         if !d.path.ends_with(".rs") {
@@ -741,8 +764,9 @@ pub fn select(c: &Ctx) -> Selection {
             continue;
         }
         match d.status {
-            // Rule 4: a file the map has never seen selects nothing by itself.
-            Status::Added => {}
+            // A new source file of a crate: every script that touches that crate or one that
+            // depends on it (decision 2335, superseding rule 4).
+            Status::Added => pick_reaching(map, c, &d.path, &mut picked),
             Status::Deleted => {
                 for s in touching(map, &d.path) {
                     picked
@@ -751,13 +775,20 @@ pub fn select(c: &Ctx) -> Selection {
                 }
             }
             Status::Modified => {
-                let hunks: Vec<&Hunk> = d.hunks.iter().filter(|h| !trivial_hunk(h)).collect();
+                let hunks: Vec<&Hunk> = d
+                    .hunks
+                    .iter()
+                    .filter(|h| !trivial_hunk(h) && !decl_hunk(h))
+                    .collect();
                 if d.hunks.is_empty() {
                     // No hunks to read (a mode change): nothing in the text changed.
                     continue;
                 }
+                if d.hunks.iter().any(has_decl) {
+                    pick_reaching(map, c, &d.path, &mut picked);
+                }
                 if hunks.is_empty() {
-                    continue; // Rule 3
+                    continue;
                 }
                 let new_text = (c.read)(&d.path, true);
                 let old_text = (c.read)(&d.path, false);
@@ -1483,14 +1514,8 @@ mod tests {
     }
 
     #[test]
-    fn mod_use_comment_and_blank_hunks_select_nothing() {
-        for plus in [
-            "mod newmod;",
-            "pub(crate) mod newmod;",
-            "use std::fmt;",
-            "// a note",
-            "",
-        ] {
+    fn comment_and_blank_hunks_select_nothing() {
+        for plus in ["// a note", ""] {
             let s = run(
                 &hunk(A, (1, 0), (1, 1), "", plus),
                 Some(&map()),
@@ -1498,13 +1523,32 @@ mod tests {
             );
             assert!(s.picked.is_empty(), "{plus:?}: {:?}", s.picked);
         }
-        let s = run(
-            &hunk(A, (1, 0), (1, 2), "", "#[cfg(test)]\nmod t;"),
-            Some(&map()),
-            &BTreeSet::new(),
-        );
-        assert!(s.picked.is_empty());
-        // An attribute alone is code.
+    }
+
+    #[test]
+    fn a_use_or_mod_hunk_picks_the_scripts_that_touched_the_crate() {
+        // s1 and s2 touched crates/x; s3 touched nothing.
+        for plus in [
+            "mod newmod;",
+            "pub(crate) mod newmod;",
+            "use std::fmt;",
+            "#[cfg(test)]\nmod t;",
+        ] {
+            let s = run(
+                &hunk(A, (1, 0), (1, 1), "", plus),
+                Some(&map()),
+                &BTreeSet::new(),
+            );
+            assert_eq!(picked(&s), ["s1.sh", "s2.sh"], "{plus:?}");
+        }
+        // A new source file of the crate picks the same.
+        let d = "diff --git a/crates/x/src/n.rs b/crates/x/src/n.rs\nnew file mode 100644\n--- /dev/null\n+++ b/crates/x/src/n.rs\n@@ -0,0 +1 @@\n+fn n() {}\n";
+        let s = run(d, Some(&map()), &BTreeSet::new());
+        assert_eq!(picked(&s), ["s1.sh", "s2.sh"]);
+    }
+
+    #[test]
+    fn an_attribute_hunk_alone_is_code() {
         let s = run(
             &hunk(A, (9, 0), (9, 1), "", "#[cfg(test)]"),
             Some(&map()),
@@ -1514,9 +1558,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_file_selects_nothing_and_a_deleted_one_its_runners() {
+    fn a_new_file_selects_its_crates_scripts_and_a_deleted_one_its_runners() {
         let added = "diff --git a/crates/x/src/new.rs b/crates/x/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/crates/x/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n";
-        assert!(run(added, Some(&map()), &BTreeSet::new()).picked.is_empty());
+        assert_eq!(
+            picked(&run(added, Some(&map()), &BTreeSet::new())),
+            ["s1.sh", "s2.sh"]
+        );
         let deleted = "diff --git a/crates/x/src/a.rs b/crates/x/src/a.rs\ndeleted file mode 100644\n--- a/crates/x/src/a.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-fn foo() {}\n";
         assert_eq!(
             picked(&run(deleted, Some(&map()), &BTreeSet::new())),
@@ -1561,8 +1608,8 @@ mod tests {
         let names: Vec<&str> = got.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["s1.sh", "s9.sh"]);
         assert_eq!(got[0].1, "reads every file in scripts/exit/");
-        // A new Rust file still selects nothing.
-        let rs = "diff --git a/crates/x/src/new.rs b/crates/x/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/crates/x/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n";
+        // A new Rust file of a crate no script touched selects nothing.
+        let rs = "diff --git a/crates/q/src/new.rs b/crates/q/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/crates/q/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n";
         assert!(go(rs).is_empty());
     }
 
