@@ -8157,7 +8157,7 @@ fn debt_landed(
     } else {
         row.landed.clone()
     };
-    if !git::is_ancestor(&p.path, &landed, tip) {
+    if !is_anc(&p.path, &landed, tip) {
         return None;
     }
     if row.landed.is_empty() {
@@ -8172,10 +8172,68 @@ fn test_leaf(test: &str) -> &str {
     t.rsplit('.').next().unwrap_or(t).trim()
 }
 
+/// Answers of settlement's git questions, kept by commit: a commit's ancestry and the diff of
+/// a merge never change, so a pass that finds nothing new starts no git. Only full 40-digit
+/// commit names are kept (a ref name moves). No verdict changes: only how often git is asked.
+static SETTLE_MEMO: std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>> =
+    std::sync::Mutex::new(None);
+
+fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `f()`, kept under `key` when `shas` are all full commit names.
+fn memo(key: String, shas: &[&str], f: impl FnOnce() -> Option<String>) -> Option<String> {
+    let keep = shas.iter().all(|s| is_sha(s));
+    let lock = || SETTLE_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if keep {
+        if let Some(v) = lock().get_or_insert_with(Default::default).get(&key) {
+            return v.clone();
+        }
+    }
+    let v = f();
+    if keep {
+        let mut g = lock();
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() > 20_000 {
+            m.clear();
+        }
+        m.insert(key, v.clone());
+    }
+    v
+}
+
+/// The base's tip commit, read from the ref files when they allow it, else by git.
+fn base_tip(p: &crate::config::ProjectCfg) -> Option<String> {
+    crate::file_hold::read_ref(&p.path, &p.base_ref()).or_else(|| {
+        git::run(&p.path, &["rev-parse", &p.base_ref()])
+            .ok()
+            .map(|t| t.trim().to_string())
+    })
+}
+
+/// `git merge-base --is-ancestor`, kept by commit.
+fn is_anc(repo: &std::path::Path, a: &str, b: &str) -> bool {
+    memo(
+        format!("anc\0{}\0{a}\0{b}", repo.display()),
+        &[a, b],
+        || git::is_ancestor(repo, a, b).then(String::new),
+    )
+    .is_some()
+}
+
 /// The commit on the base's first-parent line that holds the task's commit `landed`: a merge
 /// (its first parent is the base before the task) or the task's own commit when fast-forwarded.
 /// `None` when the history cannot be read.
 fn task_entry(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
+    memo(
+        format!("entry\0{}\0{landed}\0{tip}", p.path.display()),
+        &[landed, tip],
+        || task_entry_git(p, landed, tip),
+    )
+}
+
+fn task_entry_git(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
     if landed == tip {
         return Some(landed.to_string());
     }
@@ -8201,11 +8259,17 @@ fn task_entry(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<
 /// The files the debt's own task changed, one path per line; `None` when they cannot be read.
 fn task_files(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
     let entry = task_entry(p, landed, tip)?;
-    git::run(
-        &p.path,
-        &["diff", "--name-only", &format!("{entry}^1"), &entry],
+    memo(
+        format!("files\0{}\0{entry}", p.path.display()),
+        &[&entry],
+        || {
+            git::run(
+                &p.path,
+                &["diff", "--name-only", &format!("{entry}^1"), &entry],
+            )
+            .ok()
+        },
     )
-    .ok()
 }
 
 /// Whether the debt's own task added or changed one of these tests: a line its diff against
@@ -8219,7 +8283,11 @@ fn task_touched(
     let Some(entry) = task_entry(p, landed, tip) else {
         return skipped.first().cloned();
     };
-    let Ok(diff) = git::run(&p.path, &["diff", "-U0", &format!("{entry}^1"), &entry]) else {
+    let Some(diff) = memo(
+        format!("diff0\0{}\0{entry}", p.path.display()),
+        &[&entry],
+        || git::run(&p.path, &["diff", "-U0", &format!("{entry}^1"), &entry]).ok(),
+    ) else {
         return skipped.first().cloned();
     };
     let changed: Vec<&str> = diff
@@ -8256,7 +8324,7 @@ fn suite_proof(
         .unwrap_or_default();
     if let Some((base, _)) = greens
         .iter()
-        .find(|(base, _)| git::is_ancestor(&p.path, landed, base))
+        .find(|(base, _)| is_anc(&p.path, landed, base))
     {
         return Some(format!(
             "{suite} green on {} at {} since",
@@ -8269,7 +8337,7 @@ fn suite_proof(
         .suite_skip_green_bases(&row.project, suite)
         .unwrap_or_default();
     for (base, skipped) in skips {
-        if !git::is_ancestor(&p.path, landed, &base) {
+        if !is_anc(&p.path, landed, &base) {
             continue;
         }
         if task_touched(p, landed, tip, &skipped).is_some() {
@@ -8422,7 +8490,7 @@ fn red_excuse(
     tip: &str,
 ) -> Option<String> {
     let (base, tests, _) = d.store.suite_red(&row.project, suite).ok()??;
-    if tests.is_empty() || !git::is_ancestor(&p.path, landed, &base) {
+    if tests.is_empty() || !is_anc(&p.path, landed, &base) {
         return None;
     }
     let known = crate::knownred::known_for(&d.store, suite);
@@ -8531,7 +8599,7 @@ fn moot_reason(
     if !canceled {
         return None;
     }
-    let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).ok()?;
+    let tip = base_tip(p)?;
     if debt_landed(d, p, row, tip.trim()).is_some() {
         return None;
     }
@@ -8579,10 +8647,9 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
         if suites.is_empty() {
             continue;
         }
-        let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
+        let Some(tip) = base_tip(&p) else {
             continue;
         };
-        let tip = tip.trim().to_string();
         let Some(landed) = debt_landed(d, &p, &row, &tip) else {
             continue;
         };
@@ -8872,10 +8939,9 @@ fn next_pick(d: &Arc<Daemon>, ran: &[(String, String, String)]) -> Option<Result
         let Some(p) = d.project(pid).cloned() else {
             continue;
         };
-        let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
+        let Some(tip) = base_tip(&p) else {
             continue;
         };
-        let tip = tip.trim().to_string();
         let Some(landed) = debt_landed(d, &p, &row, &tip) else {
             continue;
         };
