@@ -6402,6 +6402,21 @@ pub(crate) fn adapter_for_account(
 }
 
 /// The adapter name and capabilities of a provider.
+/// What the prompt of a `kind` session gets for the instruction files and skills its CLI does not
+/// read itself, from the base commit and never from the worktree (decisions 1617, 2313).
+pub fn foreign_block(
+    project: &crate::config::ProjectCfg,
+    provider: Provider,
+    kind: StepKind,
+    copy: &Path,
+) -> Option<String> {
+    let adapter: Box<dyn AgentAdapter> = (crate::adapter_registry::desc(provider).bare)();
+    let mut caps = adapter.capabilities();
+    caps.reads_instructions = adapter.reads_instructions_for(kind);
+    let skills = crate::skills::load(project);
+    crate::prompts::foreign_blocks(project, &caps, &skills, copy)
+}
+
 pub(crate) fn provider_caps_of(p: Provider) -> (&'static str, mason_adapter_api::AgentCaps) {
     let a: Box<dyn AgentAdapter> = (crate::adapter_registry::desc(p).bare)();
     (a.name(), a.capabilities())
@@ -6899,10 +6914,9 @@ fn agent_job(c: &Ctx) {
     let prompt = if matches!(
         kind,
         StepKind::Develop | StepKind::Review | StepKind::Explore
-    ) {
-        let caps = (crate::adapter_registry::desc(c.provider()).bare)().capabilities();
-        let skills = crate::skills::load(&c.project);
-        match crate::prompts::foreign_blocks(&c.project, &caps, &skills, &dir.join("skills")) {
+    ) || mason_adapters::claude::reads_user_settings_only(kind)
+    {
+        match foreign_block(&c.project, c.provider(), kind, &dir.join("skills")) {
             Some(b) => format!("{prompt}\n\n{b}"),
             None => prompt,
         }

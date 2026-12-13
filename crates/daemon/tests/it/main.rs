@@ -284,6 +284,7 @@ mod selected_means_executed;
 mod selfguard;
 mod selfguard_sha;
 mod serving;
+mod session_sources;
 mod settings;
 mod single;
 mod skills;
