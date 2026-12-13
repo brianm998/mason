@@ -210,6 +210,7 @@ mod pair_request;
 mod panics;
 mod pause_banners;
 mod pause_record;
+mod paused_relaunch;
 mod placement_monitors;
 mod placement_times;
 mod plugin_adapters;
