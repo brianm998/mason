@@ -93,7 +93,7 @@ fn card_rows(d: &Arc<Daemon>, account: &str) -> Vec<(u64, bool)> {
 fn said(d: &Arc<Daemon>, t: TaskId, what: &str) -> bool {
     d.progress_of_task(t)
         .iter()
-        .any(|p| p.message.as_deref().is_some_and(|m| m.contains(what)))
+        .any(|p| p.message.contains(what))
 }
 
 #[test]
