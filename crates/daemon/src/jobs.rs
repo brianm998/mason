@@ -988,8 +988,10 @@ fn execute(c: &Ctx, step: State) {
     // start after this returns. An approval waits for a person, not for the
     // machine, so it takes nothing.
     if c.step.kind == StepType::Agent {
-        // A held account starts no new session; the task waits without a lease.
-        if get_lease(c).is_err() {
+        // A held account starts no new session; the task waits without a lease, or starts
+        // on another account when the owner paused this one.
+        if get_lease_as(c, true).is_err() {
+            start_elsewhere(c);
             return;
         }
     } else if c.step.kind != StepType::Approval
@@ -1265,13 +1267,57 @@ fn still_open(c: &Ctx) -> bool {
 /// wait, once; no lease is held and no time is charged. `Err` when the task
 /// went away meanwhile.
 fn wait_open(c: &Ctx) -> Result<(), ()> {
+    wait_open_as(c, false)
+}
+
+/// The text a provider wait shows for a hold: "paused by brian since Sat 03:58 UTC", "budget".
+fn hold_reason(h: &mason_store::AccountHold) -> String {
+    match h.kind.as_str() {
+        "manual" if !h.why.is_empty() => h.why.clone(),
+        "manual" => "held by the owner".into(),
+        "budget" => "budget".into(),
+        "outage" => "outage".into(),
+        _ => crate::holds::describe_with(h, now_ms(), None),
+    }
+}
+
+/// [`wait_open`]. `movable`: the step has no session here (it is about to start, or resumes
+/// after a limit), so every wait at the gate is a provider wait the owner sees and can move,
+/// and a pause or owner hold sends it to another account that is accepting (task 2579).
+fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
     use crate::holds::Gate;
     let mut announced = false;
+    let mut began = false;
     let mut n = 0u32;
     loop {
         match crate::holds::gate(&c.d, &c.project.account, c.task.0) {
             Gate::Open | Gate::Probe => break,
             Gate::Wait(on) => {
+                if movable && !c.alt {
+                    let hold = crate::holds::hold_of(&c.d, &c.project.account);
+                    let have = c.d.provider_waits.get(c.task.0);
+                    if have.as_ref().is_none_or(|w| w.account != c.project.account) {
+                        if let Some(h) = &hold {
+                            c.d.provider_waits.begin(
+                                c.task.0,
+                                crate::moves::ProviderWait {
+                                    account: c.project.account.clone(),
+                                    until_ms: h.until_ms,
+                                    reason: hold_reason(h),
+                                    since_ms: now_ms(),
+                                },
+                            );
+                            began = true;
+                        }
+                    }
+                    // A pause does not wait for `move_after`: it moves as soon as another
+                    // account accepts.
+                    if hold.is_some_and(|h| h.kind == "manual")
+                        && c.d.provider_waits.moving(c.task.0).is_none()
+                    {
+                        let _ = crate::moves::request(&c.d, c.task.0, None);
+                    }
+                }
                 if !announced {
                     announced = true;
                     if !c.emit(EventKind::WaitStarted {
@@ -1297,21 +1343,48 @@ fn wait_open(c: &Ctx) -> Result<(), ()> {
             }
         }
     }
+    if began {
+        c.d.provider_waits.end(c.task.0);
+    }
     if announced {
         c.emit(EventKind::WaitEnded { task: c.task });
     }
     Ok(())
 }
 
+/// A step that has not started a session waited at a gate and was asked to move: record the
+/// new account, say so in the task's activity, and have the job start again there.
+fn start_elsewhere(c: &Ctx) {
+    let Some(to) = c.d.provider_waits.moving(c.task.0) else {
+        return;
+    };
+    let from = c.project.account.clone();
+    let why =
+        c.d.provider_waits
+            .get(c.task.0)
+            .map_or_else(|| "its account is held".into(), |w| w.reason);
+    let said = format!("moved from {from} ({why}) to {to}");
+    c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
+    c.d.record_account(c.task, &to);
+    tracing::info!(task = c.task.0, %from, %to, "{said}");
+    c.d.provider_waits.end(c.task.0);
+    c.agent_wait.store(true, Ordering::SeqCst);
+}
+
 /// The agent step's session slot, once its account is open. A hold that
 /// begins while the step queues for the slot sends it back to waiting.
 fn get_lease(c: &Ctx) -> Result<(), ()> {
+    get_lease_as(c, false)
+}
+
+/// [`get_lease`]; `movable` as in [`wait_open_as`].
+fn get_lease_as(c: &Ctx, movable: bool) -> Result<(), ()> {
     // Given back for a command of the agent's own: the step takes the slot itself now.
     if !c.alt && c.d.take_over_own_wait(c.task) {
         c.d.set_parked(c.task, false);
     }
     loop {
-        wait_open(c)?;
+        wait_open_as(c, movable)?;
         // A run that was canceled, retried or superseded starts nothing more (#1528).
         if !still_open(c) {
             c.release_lease();
@@ -7948,7 +8021,7 @@ fn settle_holds(
         }
         // The session slot goes back while the account waits.
         c.release_lease();
-        if get_lease(c).is_err() {
+        if get_lease_as(c, true).is_err() {
             // Moved by the owner (or by `move_after`): the step starts again on another
             // account, in the same worktree, from `run_inner`'s loop.
             if let Some(to) = c.d.provider_waits.moving(c.task.0) {

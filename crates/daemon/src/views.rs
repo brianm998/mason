@@ -2634,10 +2634,12 @@ impl<'a> Ctx<'a> {
         let mut v = crate::usage::view(self.d, self.now / 1000, &title);
         // Task 2179: which tasks each account is serving now, from the broker's leases.
         let sessions = self.d.broker.llm_sessions();
+        let waits = self.d.provider_waits.all();
         for p in &mut v.providers {
-            let Some(rows) = sessions.get(&crate::sched::llm_resource(&p.name)) else {
-                continue;
-            };
+            let empty = vec![];
+            let rows = sessions
+                .get(&crate::sched::llm_resource(&p.name))
+                .unwrap_or(&empty);
             p.serving = rows
                 .iter()
                 .filter_map(|(id, since, waiting)| {
@@ -2654,6 +2656,26 @@ impl<'a> Ctx<'a> {
                     })
                 })
                 .collect();
+            // Task 2579: every step waiting at this account's gate is on its card, after the
+            // running ones.
+            for (id, w) in waits.iter().filter(|(_, w)| w.account == p.name) {
+                let id = TaskId(*id);
+                if p.serving.iter().any(|r| r.task == id.0) {
+                    continue;
+                }
+                let Some(t) = self.w.tasks.get(&id) else {
+                    continue;
+                };
+                p.serving.push(mason_protocol::ProviderTask {
+                    task: id.0,
+                    project: self.project_name(t),
+                    title: t.title.clone(),
+                    step: t.step.clone(),
+                    model: String::new(),
+                    since_ms: w.since_ms,
+                    waiting: true,
+                });
+            }
         }
         v
     }
