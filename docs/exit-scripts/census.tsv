@@ -468,7 +468,7 @@ s1798.sh	cargo+text	-p mason-daemon --test it proposals::a_blocking_filing_the_w
 s1799.sh	cargo-manifest	-p mason-daemon --test it -- owner_notes::an_owner_note_is_kept_with_its_kind_and_by	-	n	n	-	-
 s18.sh	e2e	-p mason-definition 2>&1 | grep 'test result' | head -4 ;; -p mason-landing --lib edit 2>&1 | grep 'test result'	^Developing  develop (agent) ;; test -red-> develop (at most 2 times) ;; ^Developing  develop (agent)   lint (command) ;; test -ok-> test-slow ;; cargo fmt --all --check ;; $c ;; format (command) ;; "placed": true	y	n	-	tests MASON_TESTS_ALREADY_RAN
 s180.sh	cargo+text	-p mason-daemon --test holds a_probe_that_gets_through_lifts_the_hold_before_its_session_ends	pub fn probe_ok ;; on_live	n	n	-	-
-s1800.sh	e2e	-	where suites run ;; $cmd ;; node studio restarted and its signing keychain is locked: runs that sign are kept off it until it is unlocked ;; signing keychain $kc: unlocked	y	n	-	-
+s1800.sh	e2e	-	where suites run ;; $cmd ;; node studio's signing keychain is locked: runs that sign are kept off it until it is unlocked ;; signing keychain $kc: unlocked	y	n	-	-
 s1801.sh	cargo+text	-p mason-daemon --test it release_runner::exit_ -- --test-threads 1	^Summary:  ;; MASON creates it; workflows only upload	n	n	-	mentions docs/stages
 s1802.sh	cargo+text	-p mason-daemon --lib environmental_failure_retries_on_backoff ;; -p mason-daemon --lib a_build_exiting_75_is_a_try_later_failure	^Summary:	n	n	-	mentions docs/stages
 s1803.sh	cargo-manifest	-p mason-daemon --lib -- update_plan:: ;; -p mason-daemon --test it -- update_gap::two_urgent_targets_inside_the_gap_cause_one_takeover	-	n	n	-	-

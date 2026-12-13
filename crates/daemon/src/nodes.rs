@@ -1266,6 +1266,22 @@ pub fn alerts_for(
         .collect()
 }
 
+/// Whether the node `nid` has started since the coordinator last looked: its boot time (Unix s)
+/// differs from the one seen before. The first look has nothing to compare with and says no.
+fn note_boot(nid: &str, boot: u64) -> bool {
+    static SEEN: std::sync::Mutex<BTreeMap<String, (u64, bool)>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    if boot == 0 {
+        return false;
+    }
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let e = g.entry(nid.to_string()).or_insert((boot, false));
+    if e.0 != boot {
+        *e = (boot, true);
+    }
+    e.1
+}
+
 /// The `keychain-locked` alerts as `(key, text, command)`: one for each reachable node whose
 /// status reports a locked signing keychain. True exactly while it does. Pure.
 pub fn keychain_alerts(
@@ -1289,11 +1305,22 @@ pub fn keychain_alerts(
             }
             let sg = crate::node_doctor::Signing::from_json(&v.status.as_ref()?["signing"])?;
             let command = sg.unlock()?;
+            let restarted = note_boot(&r.nid, sg.boot_secs);
+            let since = if sg.locked_since > 0 {
+                format!(
+                    " since {:02}:{:02} UTC",
+                    sg.locked_since / 3600 % 24,
+                    sg.locked_since / 60 % 60
+                )
+            } else {
+                String::new()
+            };
             Some((
                 format!("node:{}:keychain-locked", r.nid),
                 format!(
-                    "node {} restarted and its signing keychain is locked: runs that sign are kept off it until it is unlocked",
-                    r.name
+                    "node {}{} signing keychain is locked{since}: runs that sign are kept off it until it is unlocked",
+                    r.name,
+                    if restarted { " restarted and its" } else { "'s" }
                 ),
                 command,
             ))
@@ -2570,7 +2597,7 @@ mod tests {
         assert_eq!(a[0].1, "keychain-locked");
         assert_eq!(
             a[0].2,
-            "node marmot restarted and its signing keychain is locked: runs that sign are kept off it until it is unlocked"
+            "node marmot's signing keychain is locked: runs that sign are kept off it until it is unlocked"
         );
         let c = keychain_alerts(&rows, &view(true), 6);
         assert_eq!(
@@ -2579,5 +2606,13 @@ mod tests {
         );
         assert!(alerts_for(&rows, &view(false), 6).is_empty());
         assert!(keychain_alerts(&rows, &view(false), 6).is_empty());
+    }
+
+    #[test]
+    fn the_alert_says_restarted_only_after_the_boot_time_changed() {
+        assert!(!note_boot("boot-test", 100));
+        assert!(!note_boot("boot-test", 100));
+        assert!(note_boot("boot-test", 200));
+        assert!(!note_boot("boot-test-unknown", 0));
     }
 }
