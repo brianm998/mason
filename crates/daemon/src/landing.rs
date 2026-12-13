@@ -3175,6 +3175,16 @@ impl Runner {
         self.d.poke();
     }
 
+    /// Test hook (#2597): while the file named by `MASON_TEST_HOLD_BEFORE_FINISH` exists, the
+    /// batch waits here, after its verdicts and before its final row. Unset in production.
+    fn gate_before_finish(&self) {
+        if let Ok(f) = std::env::var("MASON_TEST_HOLD_BEFORE_FINISH") {
+            while std::path::Path::new(&f).exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
     fn run(&self, tasks: Vec<(TaskId, String)>) {
         let d = &self.d;
         let p = self.project().clone();
@@ -5161,7 +5171,9 @@ impl Runner {
             &parked,
             &final_note,
             &commit,
-            true,
+            // Not finished yet: a takeover waits for a batch until every member has its
+            // verdict (#2597), so `finished_at` is set after them, below.
+            false,
         );
         if phase == "landed" && !commit.is_empty() {
             self.record_forced_whole(&commit);
@@ -5240,6 +5252,17 @@ impl Runner {
             }
             d.landing.wake();
         }
+        // Every member has its verdict: now the batch reads finished (#2597).
+        self.gate_before_finish();
+        self.record(
+            batch_id,
+            phase,
+            &landed,
+            &parked,
+            &final_note,
+            &commit,
+            true,
+        );
         // What landed early is on the base however the rest of the batch ended (#1396).
         if (was_ok || !early_ids.is_empty()) && !commit.is_empty() {
             if self.kind == "solo" && !landed.is_empty() {
