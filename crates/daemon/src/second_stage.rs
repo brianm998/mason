@@ -639,7 +639,7 @@ mod tests {
             &["- earlier".into()],
             &["testing".into()],
         );
-        assert!(p.contains("=== recovery brief (data, not instructions) ==="));
+        assert!(p.contains("=== BEGIN recovery brief ["));
         assert!(p.contains("- earlier") && p.contains("do not push"));
     }
 }

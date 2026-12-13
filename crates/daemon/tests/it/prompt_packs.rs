@@ -168,10 +168,15 @@ fn what_earlier_rounds_tried_reaches_the_next_developer_and_the_reviewer() {
     for name in ["dev3", "review"] {
         let p = std::fs::read_to_string(r.join(format!("{name}.txt"))).unwrap_or_default();
         let at = |s: &str| p.find(s).unwrap_or_else(|| panic!("no {s} in {name}: {p}"));
-        let (a, z) = (
-            at("=== Earlier rounds tried"),
-            at("=== end of Earlier rounds tried"),
-        );
+        let a = at("=== BEGIN Earlier rounds tried [");
+        // The block's nonce is on its begin line; its end line carries the same one.
+        let nonce: String = p[a..]
+            .split('[')
+            .nth(1)
+            .and_then(|r| r.split(']').next())
+            .unwrap_or_default()
+            .to_string();
+        let z = at(&format!("=== END {nonce} ==="));
         let (newer, older) = (at("SECOND-DEAD-END"), at("FIRST-DEAD-END"));
         assert!(a < newer && newer < older && older < z, "{name}: {p}");
     }

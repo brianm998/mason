@@ -356,6 +356,8 @@ pub fn render(case: &Case, p: &ProjectCfg, rev: &str) -> Result<String, String> 
             .ok()
         })
         .filter(|t| !t.trim().is_empty());
+    // A fixed nonce keeps the eval's prompts deterministic.
+    let fence = prompts::Fence::fixed("eval00000000");
     if let Some(pack) = pack {
         return Ok(prompts::from_pack(
             &pack,
@@ -369,6 +371,7 @@ pub fn render(case: &Case, p: &ProjectCfg, rev: &str) -> Result<String, String> 
                 feedback: None,
                 tried: None,
                 review: case.step == "review",
+                fence: &fence,
             },
         ));
     }
@@ -380,10 +383,16 @@ pub fn render(case: &Case, p: &ProjectCfg, rev: &str) -> Result<String, String> 
             TrustSource::Owner,
             p,
             plan.as_ref(),
+            &fence,
         ),
-        "explore" => {
-            prompts::explore_prompt(case.task, &case.title, &case.body, TrustSource::Owner, p)
-        }
+        "explore" => prompts::explore_prompt(
+            case.task,
+            &case.title,
+            &case.body,
+            TrustSource::Owner,
+            p,
+            &fence,
+        ),
         "diagnose" => {
             let diffstat = mason_landing::git::run(
                 &p.path,

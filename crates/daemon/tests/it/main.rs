@@ -204,6 +204,7 @@ mod port;
 mod process;
 mod projsettings;
 mod promote_verified;
+mod prompt_fence;
 mod prompt_packs;
 mod proposals;
 mod protected_approval;

@@ -6682,6 +6682,7 @@ fn agent_job(c: &Ctx) {
     if kind == StepKind::Review {
         crate::reviewcap::note_pack(&dir, used.as_ref());
     }
+    let fence = crate::prompts::Fence::random();
     let prompt = if let Some(pack) = found {
         crate::prompts::from_pack(
             &pack,
@@ -6695,6 +6696,7 @@ fn agent_job(c: &Ctx) {
                 feedback: feedback.as_deref(),
                 tried: tried.as_deref(),
                 review: kind == StepKind::Review,
+                fence: &fence,
             },
         )
     } else {
@@ -6704,6 +6706,7 @@ fn agent_job(c: &Ctx) {
                 &c.title,
                 &c.project,
                 feedback.as_deref().unwrap_or_default(),
+                &fence,
             ),
             StepKind::Develop => crate::prompts::develop_prompt(
                 c.task.0,
@@ -6716,6 +6719,7 @@ fn agent_job(c: &Ctx) {
                     feedback: feedback.as_deref(),
                     tried: tried.as_deref(),
                 },
+                &fence,
             ),
             StepKind::Review => {
                 let prompt = crate::prompts::review_prompt(
@@ -6725,6 +6729,7 @@ fn agent_job(c: &Ctx) {
                     c.trust,
                     &c.project,
                     plan.as_ref(),
+                    &fence,
                 );
                 match &tried {
                     Some(block) => format!("{prompt}\n\n{block}"),
@@ -6733,7 +6738,7 @@ fn agent_job(c: &Ctx) {
             }
             StepKind::Explore => {
                 let p = crate::prompts::explore_prompt(
-                    c.task.0, &c.title, &c.body, c.trust, &c.project,
+                    c.task.0, &c.title, &c.body, c.trust, &c.project, &fence,
                 );
                 match &explore_note {
                     Some(n) => format!("{p}\n\n{n}"),

@@ -237,8 +237,7 @@ fn a_session_with_no_verdict_hands_off_with_a_brief_and_an_alert() {
     // The first message of an owner's session carries the brief, fenced.
     let draft = mason_daemon::usersession::draft(&d, t).unwrap();
     assert!(
-        draft.contains("=== recovery brief (data, not instructions) ===")
-            && draft.contains("=== end of recovery brief ==="),
+        draft.contains("=== BEGIN recovery brief [") && draft.contains("=== END "),
         "{draft}"
     );
     assert!(draft.contains(&format!("mason task retry {} --from", t.0)));
