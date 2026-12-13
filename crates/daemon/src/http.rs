@@ -2037,6 +2037,85 @@ async fn approve_protected(
     Ok(Json(json!({"ok": true, "on": on, "effect": effect})))
 }
 
+/// A project's standing approval as clients read it (#2496): whether it is on, who set it, when,
+/// and when it ends (`expires_at` null: until turned off). An expired grant reads as off.
+pub fn standing_json(d: &Daemon, pid: ProjectId, now: u64) -> Value {
+    match d.store.standing_approval(pid.0, now).ok().flatten() {
+        Some(s) => json!({"on": true, "by": s.by, "at": s.at, "expires_at": s.expires_at}),
+        None => json!({"on": false, "by": null, "at": null, "expires_at": null}),
+    }
+}
+
+async fn standing_approval_get(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    let pid = project_of(&d, &name)?;
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            crate::selfguard::expire_standing_approvals(&d2, now_ms());
+            standing_json(&d2, pid, now_ms())
+        })
+        .await
+        .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// `{"hours": N}` (1 to 168) or `{"hours": null}` (until turned off).
+async fn standing_approval_set(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let hours = match body.get("hours") {
+        Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "hours must be a whole number from 1 to 168, or null".to_string(),
+            )
+        })?),
+        None => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "say hours: N (1 to 168) or hours: null (until turned off)".to_string(),
+            ))
+        }
+    };
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            crate::selfguard::set_standing_approval(&d2, pid, hours, &who, now_ms())
+                .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(standing_json(&d, pid, now_ms())))
+}
+
+async fn standing_approval_off(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let d2 = d.clone();
+    let was = d
+        .pool
+        .run(move || {
+            crate::selfguard::end_standing_approval(&d2, pid, &who)
+                .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    let mut v = standing_json(&d, pid, now_ms());
+    v["was_on"] = json!(was);
+    Ok(Json(v))
+}
+
 /// The owner waives the weakening refusal for the branch's current diff (#1600).
 async fn waive_weakening(
     Shared(d): Shared<Arc<Daemon>>,
@@ -3668,7 +3747,19 @@ async fn self_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .iter()
                 .map(|h| json!({"task": h.task, "reasons": h.reasons, "since": h.at, "approved_by": h.approved_by}))
                 .collect();
-            json!({"projects": projects, "holds": holds})
+            let now = now_ms();
+            let standing: Vec<Value> = d2
+                .projects()
+                .iter()
+                .filter_map(|(pid, p)| {
+                    let mut v = standing_json(&d2, *pid, now);
+                    v["on"].as_bool()?.then(|| {
+                        v["project"] = json!(p.id);
+                        v
+                    })
+                })
+                .collect();
+            json!({"projects": projects, "holds": holds, "standing_approvals": standing})
         })
         .await
         .map_err(pool_err)?;
@@ -6906,6 +6997,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/edit", post(task_edit))
         .route("/tasks/{id}/run_on", post(task_run_on))
         .route("/projects/{name}/definition", get(project_definition))
+        .route(
+            "/projects/{name}/standing-approval",
+            get(standing_approval_get)
+                .post(standing_approval_set)
+                .delete(standing_approval_off),
+        )
         .route("/projects/{name}/extensions", get(extensions_list))
         .route(
             "/projects/{name}/extensions/{ext}/approve",
