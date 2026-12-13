@@ -1089,12 +1089,12 @@ platform_reason = "The desktop monitors first (#1714); the phone apps get it whe
 [feature.standing-approval]
 description = "The change-approval card of a MASON-own project offers Always allow with a duration menu (1 hour, 4 hours, 8 hours, 24 hours, 1 week, until I turn it off; 4 hours by default), only when the whole wait is coverable (protected-only, no weakening, readable; else the card says why); a confirmation names the project, the time and Settings > Approvals before anything is granted. Settings > Approvals lists each project's standing approval with who set it, the time left and Turn off; Home shows a small notice with Turn off while any is on (#2497)"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "todo"
 ios_reason = "Not in the first pass (#2497): the phone layout's task page does not draw the owner's approval controls yet"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no task page controls for it yet"
-platform_reason = "The Swift monitor first (#2497); the Compose desktop monitor follows in its own task, the phone apps when the owner asks for it"
+platform_reason = "The desktop monitors first (#2497, #2498); the phone apps when the owner asks for it"
 
 [feature.extension-notice-action]
 description = "An extension's notice row has a button that runs its action"

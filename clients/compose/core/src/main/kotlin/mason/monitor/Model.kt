@@ -661,6 +661,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             lastClaim = nowMs
             raw("POST", "/announce/claim", id = "announce", json = announcer.claimBody(clientId))
         }
+        if (connected && nowMs - lastStandingRefresh >= STANDING_EVERY_MS) {
+            lastStandingRefresh = nowMs
+            refreshStandingApprovals()
+        }
     }
 
     // ---- counts and tiles ----
@@ -1362,6 +1366,56 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun setProtectedApproval(task: Long, on: Boolean) =
         raw("POST", "/tasks/$task/approve-protected", json = "{\"on\":$on}")
 
+    // ---- standing approval (#2498) ----
+
+    /** Projects with a standing approval of protected-file changes, as `GET /self` last said. */
+    var standingApprovals by mutableStateOf<List<StandingApproval>>(emptyList())
+    /** Always allow pressed, not yet confirmed. */
+    var standingAsk by mutableStateOf<StandingAsk?>(null)
+    var standingNotice by mutableStateOf<String?>(null)
+    private var lastStandingRefresh = 0L
+
+    fun standingApproval(project: String): StandingApproval? = standingApprovals.firstOrNull { it.project == project }
+
+    /** Ask the daemon which projects have one (on Settings, and every little while). */
+    fun refreshStandingApprovals() = raw("GET", "/self", id = "standing-list")
+
+    /** Always allow was pressed: ask first, send nothing. */
+    fun askStandingApproval(project: String, duration: StandingDuration = StandingDuration.DEFAULT) {
+        if (canAct) standingAsk = StandingAsk(project, duration)
+    }
+
+    fun cancelStandingApproval() { standingAsk = null }
+
+    /** "Always allow" in the confirmation. */
+    fun confirmStandingApproval() {
+        val a = standingAsk ?: return
+        standingAsk = null
+        setStandingApproval(a.project, a.duration.hours)
+    }
+
+    /** `POST /projects/<p>/standing-approval` with `{"hours": N}` or `{"hours": null}`. */
+    fun setStandingApproval(project: String, hours: Int?) {
+        if (!canAct) return
+        standingNotice = null
+        raw("POST", standingPath(project), id = "standing-set", json = "{\"hours\":${hours ?: "null"}}")
+    }
+
+    /** Turn it off: no confirmation. */
+    fun clearStandingApproval(project: String) {
+        if (!canAct) return
+        standingNotice = null
+        raw("DELETE", standingPath(project), id = "standing-clear")
+    }
+
+    private fun standingPath(project: String) =
+        "/projects/${java.net.URLEncoder.encode(project, "UTF-8").replace("+", "%20")}/standing-approval"
+
+    private fun handleStanding(r: CommandResult) {
+        if (!r.ok) { standingNotice = r.error; return }
+        if (r.id == "standing-list") standingApprovals = StandingApproval.list(r.json) else refreshStandingApprovals()
+    }
+
     // ---- Providers screen (the daemon's /providers endpoints) ----
 
     /** Ask for the policy (the cards themselves come from the usage view). */
@@ -1744,6 +1798,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             if (r.id.startsWith("onboard-")) onboardingResult(r)
             if (r.id.startsWith("np-")) newProjectResult(r)
             if (r.id.startsWith("prov-")) providersResult(r)
+            if (r.id.startsWith("standing-")) handleStanding(r)
             onResult?.invoke(r)
         }
     }
@@ -1844,6 +1899,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val MONITOR_KIND = "compose"
         const val LOG_KEEP = 40
         const val CLAIM_EVERY_MS = 3_000L
+        const val STANDING_EVERY_MS = 15_000L
         const val KEY_SCALE = "textScale"
         const val KEY_MUTE = "muted"
         const val KEY_GRAPH_SCALE = "graphScale"
