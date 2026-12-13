@@ -34,11 +34,16 @@ req = ("GET /ws HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnecti
        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n" % port)
 s.sendall(req.encode())
 data = b""
-while True:
-    c = s.recv(4096)
-    if not c:
-        break
-    data += c
+while b"\r\n\r\n" not in data:
+    data += s.recv(4096)
+head, body = data.split(b"\r\n\r\n", 1)
+n = 0
+for line in head.decode(errors="replace").split("\r\n"):
+    if line.lower().startswith("content-length:"):
+        n = int(line.split(":", 1)[1])
+while len(body) < n:
+    body += s.recv(4096)
+data = head + b"\r\n\r\n" + body
 text = data.decode(errors="replace")
 assert text.startswith("HTTP/1.1 401"), text
 assert "update the monitor" in text, text
