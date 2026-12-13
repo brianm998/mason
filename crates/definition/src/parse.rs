@@ -22,6 +22,7 @@ const TOP_KEYS: &[&str] = &[
     "binding",
     "impact",
     "signature",
+    "testing",
     "watch",
     "edit_check",
 ];
@@ -582,7 +583,7 @@ pub fn parse_with(text: &str, plugins: Plugins<'_>) -> Result<Definition, Vec<Pr
             "watch" => watch_ci = crate::watch::parse(v, &mut out),
             "edit_check" => edit_check = parse_edit_check(v, &mut out),
             // Read together below.
-            "suite" | "environment" | "binding" | "impact" | "signature" => {}
+            "suite" | "environment" | "binding" | "impact" | "signature" | "testing" => {}
             other => out.push(unknown_key("", other, TOP_KEYS)),
         }
     }
