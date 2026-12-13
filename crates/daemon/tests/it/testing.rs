@@ -659,6 +659,8 @@ fn the_acceptance_gate_wants_evidence_for_every_criterion() {
         commit("mkdir -p .mason && echo '{\"hello.txt exists\": [\"hello\"]}' > .mason/acceptance.json", "add the table"),
     ]}});
     let s = Scratch::new("false", script);
+    // The task adds `.mason/acceptance.json`; the test is about the gate, not the hold (task 2396).
+    s.write_project("scratch", "false", "protect_minimal = false\n");
     s.push_files(
         &[(".mason/mason.toml", &definition), ("checks.sh", CHECKS)],
         "setup",

@@ -460,6 +460,10 @@ pub fn gate(c: &Ctx, head: &str) -> Gate {
         if !c.project.protect_minimal {
             return Gate::Go;
         }
+        // A submitted branch keeps its own gate (decision 2019 as amended).
+        if crate::submit::is_submitted(&c.d, c.task.0) {
+            return Gate::Go;
+        }
         return gate_with(c, minimal_cfg(), head, protect::ProtectSet::Minimal);
     };
     gate_with(c, cfg, head, protect::ProtectSet::Full)
