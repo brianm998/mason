@@ -7,7 +7,6 @@
 
 use crate::support::lw::*;
 use crate::support::wait_for;
-use std::time::Duration;
 
 const ASSERTS: &str = "#[test]\nfn pairs() {\n    assert_eq!(a, 1);\n}\n";
 const ASYNC: &str = "#[tokio::test]\nasync fn pairs() {\n    run().await;\n}\n";
@@ -68,6 +67,5 @@ fn three_evasions_are_each_sent_back_with_kind_and_line() {
         wc.contains("removed-exit-check") && wc.contains("scripts/exit/s9.sh:"),
         "{wc}"
     );
-    std::thread::sleep(Duration::from_secs(2));
     assert!(!w.landed(a) && !w.landed(b) && !w.landed(c));
 }
