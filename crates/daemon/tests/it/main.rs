@@ -254,6 +254,7 @@ mod release_setup_rehearsal;
 mod release_setup_star_like;
 mod release_version;
 mod releases;
+mod releases_all_projects;
 mod releases_view;
 mod remote_runs;
 mod rename;

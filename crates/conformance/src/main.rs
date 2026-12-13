@@ -510,6 +510,7 @@ fn main() {
         "resume" => resume(&mut args),
         "latency" => latency(&mut args),
         "runner-limit" => runner_limit(&mut args),
+        "releases-projects" => releases_projects(&mut args),
         other => die(&format!("unknown command {other:?}")),
     }
 }
@@ -687,6 +688,39 @@ fn runner_limit(args: &mut Vec<String>) {
             p.name, p.limit, p.ceiling, p.used, p.mason, p.other, p.waiting
         );
     }
+}
+
+/// The RELEASES view of a fresh connection with no project named: one line per entry of
+/// `projects`, `NAME SETUP TRAINS` (decision 2381).
+fn releases_projects(args: &mut Vec<String>) {
+    let port = port_of(args);
+    let mut c = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
+    c.hello(0, false).unwrap_or_else(|e| die(&e));
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < end {
+        let Ok(Some(m)) = c.recv(Duration::from_millis(200)) else {
+            continue;
+        };
+        let views = match m.body {
+            Some(server_message::Body::Snapshot(s)) => s.views,
+            Some(server_message::Body::View(u)) => u.view.into_iter().collect(),
+            _ => continue,
+        };
+        for v in views {
+            if let Some(view::Body::Releases(r)) = v.body {
+                for p in r.projects {
+                    println!(
+                        "{} {} {}",
+                        p.project,
+                        SetupState::try_from(p.setup).map_or("?", |s| s.as_str_name()),
+                        p.trains.len()
+                    );
+                }
+                return;
+            }
+        }
+    }
+    die("no releases view arrived");
 }
 
 /// Time from the daemon appending an event to the client holding a view that

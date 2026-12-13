@@ -6877,6 +6877,11 @@ public nonisolated struct Mason_V1_ReleasesView: Sendable {
   /// Clears the value of `downloads`. Subsequent reads from it will return its default value.
   public mutating func clearDownloads() {self._downloads = nil}
 
+  /// One entry per registered, unpaused project (decision 2381), filled when the subscription
+  /// names no project or several; each is the view that project alone would get. Empty for a
+  /// subscription naming exactly one project.
+  public var projects: [Mason_V1_ReleasesView] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -19095,7 +19100,7 @@ nonisolated extension Mason_V1_PlanProgress: SwiftProtobuf.Message, SwiftProtobu
 
 nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TrainReleases"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}setup\0\u{3}last_public\0\u{1}drafts\0\u{1}superseded\0\u{1}next\0\u{1}counts\0\u{1}phase\0\u{1}outlook\0\u{1}triggers\0\u{1}plan\0\u{3}release_now\0\u{1}problem\0\u{1}downloads\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}setup\0\u{3}last_public\0\u{1}drafts\0\u{1}superseded\0\u{1}next\0\u{1}counts\0\u{1}phase\0\u{1}outlook\0\u{1}triggers\0\u{1}plan\0\u{3}release_now\0\u{1}problem\0\u{1}downloads\0\u{1}projects\0")
 
   fileprivate class _StorageClass {
     var _name: String = String()
@@ -19269,6 +19274,7 @@ nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobu
       case 3: try { try decoder.decodeRepeatedMessageField(value: &self.trains) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.problem) }()
       case 5: try { try decoder.decodeSingularMessageField(value: &self._downloads) }()
+      case 6: try { try decoder.decodeRepeatedMessageField(value: &self.projects) }()
       default: break
       }
     }
@@ -19290,6 +19296,9 @@ nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobu
     try { if let v = self._downloads {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
     } }()
+    if !self.projects.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.projects, fieldNumber: 6)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -19299,6 +19308,7 @@ nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobu
     if lhs.trains != rhs.trains {return false}
     if lhs.problem != rhs.problem {return false}
     if lhs._downloads != rhs._downloads {return false}
+    if lhs.projects != rhs.projects {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

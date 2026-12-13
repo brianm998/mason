@@ -2844,23 +2844,36 @@ impl<'a> Ctx<'a> {
                 },
             )),
             ViewKind::Releases => {
-                let v = crate::releases::view::releases_view(
-                    self.w,
-                    project,
-                    self.d.release_accounts().get(project),
-                );
-                // A project with no releases whose setup chat is open is being set up.
-                let setting_up = (v.trains.is_empty()
-                    && v.setup == mason_protocol::SetupState::SetupNone as i32)
-                    .then(|| crate::release_setup::open_progress(self.d, self.w, project))
-                    .flatten();
-                Body::Releases(match setting_up {
-                    Some((_, items)) => {
-                        let mut sv = crate::releases::view::setting_up_view(project, &items);
-                        sv.downloads = v.downloads.clone();
-                        sv
+                let one = if project.is_empty() && self.projects.len() == 1 {
+                    Some(self.projects[0].as_str())
+                } else if project.is_empty() {
+                    None
+                } else {
+                    Some(project)
+                };
+                let snaps = self.d.release_accounts();
+                Body::Releases(match one {
+                    Some(p) => {
+                        crate::releases::view::project_releases(self.w, p, snaps.get(p), || {
+                            crate::release_setup::open_progress(self.d, self.w, p).map(|o| o.1)
+                        })
                     }
-                    None => v,
+                    // Every registered project, narrowed by the subscription's filter.
+                    None => {
+                        let names: Vec<String> = self
+                            .d
+                            .projects()
+                            .values()
+                            .map(|c| c.id.clone())
+                            .filter(|n| self.projects.is_empty() || self.projects.contains(n))
+                            .collect();
+                        crate::releases::view::all_projects_releases(
+                            self.w,
+                            &names,
+                            |n| snaps.get(n),
+                            |n| crate::release_setup::open_progress(self.d, self.w, n).map(|o| o.1),
+                        )
+                    }
                 })
             }
             ViewKind::Release => {
