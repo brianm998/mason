@@ -231,6 +231,9 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/tasks/{id}/run_on", OwnerOnly),
     ("GET", "/projects/{name}/definition", Read),
     ("GET", "/projects/{name}/extensions", Read),
+    ("GET", "/projects/{name}/nightly-lift", Read),
+    ("POST", "/projects/{name}/nightly-lift", OwnerOnly),
+    ("DELETE", "/projects/{name}/nightly-lift", OwnerOnly),
     (
         "POST",
         "/projects/{name}/extensions/{ext}/approve",
@@ -268,6 +271,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/views/home", Read),
     ("GET", "/views/task_graph", Read),
     ("GET", "/views/landed", Read),
+    ("GET", "/views/timeline", Read),
     ("GET", "/targets", Read),
     ("GET", "/health", Read),
     ("GET", "/digest", Read),
