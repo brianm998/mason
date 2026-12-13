@@ -769,10 +769,12 @@ pub fn gha_run_lines(g: &Value) -> Vec<String> {
                     .as_str()
                     .filter(|k| !k.is_empty())
                     .unwrap_or("run"),
-                if r["wanted"].as_bool().unwrap_or(true) {
-                    "wanted"
-                } else {
-                    "not wanted, being cancelled"
+                match (r["wanted"].as_bool().unwrap_or(true), r["state"].as_str()) {
+                    (false, _) => "not wanted, being cancelled".to_string(),
+                    (true, Some("queued")) => "wanted, queued at GitHub".to_string(),
+                    (true, Some("waiting")) =>
+                        "wanted, queued at GitHub and not counted: the pool is full".to_string(),
+                    _ => "wanted".to_string(),
                 }
             )
         })
@@ -841,6 +843,13 @@ pub fn gha_line(g: &Value, now: u64) -> Option<String> {
             Some(why) => line.push_str(&format!(" (a full run is deferred: {why})")),
             None => line.push_str(" (a full run may start)"),
         }
+    }
+    let mq = g["mason_queued"].as_u64().unwrap_or(0);
+    let mw = g["adopt_waiting"].as_u64().unwrap_or(0);
+    if mq > 0 || mw > 0 {
+        line.push_str(&format!(
+            "; of MASON's runs {mq} queued at GitHub (counted), {mw} queued and waiting (not counted)"
+        ));
     }
     for r in g["full_runs"].as_array().into_iter().flatten() {
         line.push_str(&format!(
