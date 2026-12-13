@@ -3085,7 +3085,37 @@ impl Runner {
         let int_branch = format!("mason/int/{}/b{batch_id}", p.id);
         let resolver_agent =
             crate::conflictagent::for_project(d, self.pid, self.cfg.agent_resolver);
+        // A conflict resolution is inspected like a change to the project's own rules (task 2393):
+        // a protected path or a weakening finding holds the task for the owner.
+        let protect_extra: Vec<String> = p
+            .self_cfg
+            .as_ref()
+            .map(|c| c.protect.clone())
+            .unwrap_or_default();
+        let resolution_check = |task: u64, files: &[String], diff: &str| -> Result<(), String> {
+            let found = crate::protect::inspect(files, diff, &protect_extra);
+            if found.clean() {
+                return Ok(());
+            }
+            let hash = crate::protect::diff_hash(diff);
+            if d.store
+                .hold(task)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash)
+            {
+                return Ok(());
+            }
+            let why = format!(
+                "{}{}",
+                crate::selfguard::RESOLUTION_HOLD,
+                found.short(&format!("mason task show {task}"))
+            );
+            let _ = d.store.put_hold(task, &hash, &why, now_ms());
+            Err(why)
+        };
         let batch = Batch {
+            check: Some(&resolution_check),
             repo: &p.path,
             int_wt: &int_wt,
             int_branch: &int_branch,
@@ -3162,6 +3192,8 @@ impl Runner {
         let mut went_red = false;
         let mut note = String::new();
         let mut split_note = String::new();
+        // What a resolver edited outside its conflict (task 2393) stays in the closing note.
+        let mut outside_note = String::new();
         // What the round that split a red batch leaves for the next one (#2262).
         let mut carry: Option<SplitCarry> = None;
         // What the last such round's re-check ran, or why it ran the whole pick, for the note.
@@ -3362,9 +3394,34 @@ impl Runner {
             for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
+            for h in &asm.held {
+                if delivered.insert(h.id) {
+                    d.landing().raise(
+                        self.pid,
+                        &format!("self-hold:{}", h.id),
+                        "needs_you",
+                        &format!(
+                            "Task #{} resolved a merge conflict in a way that waits for your approval: {}. Approve with `mason task approve {}`.",
+                            h.id, h.text, h.id
+                        ),
+                    );
+                    deliver(d, TaskId(h.id), Verdict::Held);
+                }
+            }
             active.retain(|t| asm.merged.contains(&t.id));
             if !asm.resolved.is_empty() {
                 note = format!("conflicts in tasks {:?} were resolved", asm.resolved);
+            }
+            for o in &asm.outside {
+                let n = format!(
+                    "task #{}: resolver edited files outside the conflict: {}",
+                    o.id, o.what
+                );
+                note.push_str(&format!("{}{n}", if note.is_empty() { "" } else { "; " }));
+                outside_note.push_str(&format!(
+                    "{}{n}",
+                    if outside_note.is_empty() { "" } else { "; " }
+                ));
             }
             self.record(
                 batch_id, "merged", &landed, &parked, &note, &asm.head, false,
@@ -3594,6 +3651,13 @@ impl Runner {
                     split_note.clone()
                 } else {
                     format!("{split_note}; {note}")
+                };
+            }
+            if !outside_note.is_empty() && !note.contains(&outside_note) {
+                note = if note.is_empty() {
+                    outside_note.clone()
+                } else {
+                    format!("{outside_note}; {note}")
                 };
             }
             // And what the round after it re-checked (#2262).
