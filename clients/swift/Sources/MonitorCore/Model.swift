@@ -2028,7 +2028,7 @@ public final class MonitorModel {
     /// A refusal about this client itself: a missing secret, a forbidden origin, a protocol too old.
     public static func isClientRefusal(_ status: Int) -> Bool { status == 401 || status == 403 || status == 426 }
 
-    public static let refusedText = "This monitor is too old for the running daemon (the daemon refused it): update the monitor."
+    public static let refusedText = "This monitor is too old for this daemon: update the monitor."
 
     /// The daemon answered and refused the upgrade: it is not down, and this does not start the daemon-down clock.
     public func refused(_ status: Int) {

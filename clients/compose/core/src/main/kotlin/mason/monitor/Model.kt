@@ -1835,7 +1835,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         /** A refusal about this client itself: a missing secret, a forbidden origin, a protocol too old. */
         fun isClientRefusal(status: Int) = status == 401 || status == 403 || status == 426
 
-        const val REFUSED_TEXT = "This monitor is too old for the running daemon (the daemon refused it): update the monitor."
+        const val REFUSED_TEXT = "This monitor is too old for this daemon: update the monitor."
 
         /** The badge's words for a daemon advice ("none", "wait", "soon", "now"); empty for anything else. */
         fun adviceBadge(advice: String): String = when (advice) {
