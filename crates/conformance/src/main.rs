@@ -696,6 +696,8 @@ fn releases_projects(args: &mut Vec<String>) {
     let port = port_of(args);
     let mut c = connect(port, Encoding::Json).unwrap_or_else(|e| die(&e));
     c.hello(0, false).unwrap_or_else(|e| die(&e));
+    c.subscribe(&[ViewKind::Releases], "", 0)
+        .unwrap_or_else(|e| die(&e));
     let end = std::time::Instant::now() + Duration::from_secs(20);
     while std::time::Instant::now() < end {
         let Ok(Some(m)) = c.recv(Duration::from_millis(200)) else {
