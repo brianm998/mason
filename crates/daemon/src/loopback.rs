@@ -131,7 +131,7 @@ pub fn decide(
         _ => Err(Refusal(
             StatusCode::UNAUTHORIZED,
             format!(
-                "this daemon needs its owner secret ({}); the mason CLI and monitors read it",
+                "this daemon needs its owner secret ({}); the mason CLI and monitors read it. A monitor that sends none is too old for this daemon: update the monitor",
                 secret_path.display()
             ),
         )),
@@ -250,7 +250,9 @@ mod tests {
         let Err(Refusal(c, msg)) = r else { panic!() };
         assert_eq!(c.as_u16(), 401);
         assert!(
-            msg.contains("/d/owner.secret") && !msg.contains(bad),
+            msg.contains("/d/owner.secret")
+                && msg.contains("update the monitor")
+                && !msg.contains(bad),
             "{msg}"
         );
         let mut near = S.to_string();

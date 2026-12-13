@@ -144,22 +144,95 @@ def exe_env(item, env, libtest):
     return e
 
 
-def run(cmd, cwd, env, limit=None):
-    """(status, output). With `limit` seconds, a run that outlasts it is killed (with its
-    process group) and ends `(124, output so far + a timeout line)`."""
-    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=bool(limit),
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def _group_members(pgid):
+    """[(pid, command)] of the processes in group `pgid` (none when `ps` cannot say)."""
     try:
-        out, _ = p.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,pgid=,command="], capture_output=True,
+                             text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[1] == str(pgid) and parts[0].isdigit():
+            found.append((int(parts[0]), parts[2]))
+    return found
+
+
+# How long to keep reading what a finished executable's leftover children still write.
+DRAIN_S = 2.0
+
+
+def run(cmd, cwd, env, limit=None, drain=DRAIN_S):
+    """(status, output). The executable runs in its own session. With `limit` seconds, a run that
+    outlasts it is killed (with its process group) and ends `(124, output so far + a timeout
+    line)`. Once the executable itself has exited, what it left running (a child that inherited
+    the output pipe) is read for `drain` seconds at most, then killed and named in the output,
+    so it cannot hold the shard open."""
+    import select
+    import time
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    fd = p.stdout.fileno()
+    os.set_blocking(fd, False)
+    chunks = []
+    start = time.monotonic()
+    exited_at = None
+    eof = False
+    timed_out = False
+    while not eof:
+        now = time.monotonic()
+        if exited_at is None and p.poll() is not None:
+            exited_at = now
+        if exited_at is not None and now - exited_at >= drain:
+            break
+        if exited_at is None and limit and now - start >= limit:
+            timed_out = True
+            break
+        wait = 0.2
+        if exited_at is not None:
+            wait = min(wait, max(0.0, drain - (now - exited_at)))
+        r, _, _ = select.select([fd], [], [], wait)
+        if r:
+            try:
+                data = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                break
+            if not data:
+                eof = True
+            else:
+                chunks.append(data)
+    left = [(pid, c) for pid, c in _group_members(p.pid) if pid != p.pid]
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        if timed_out:
             p.kill()
-        out, _ = p.communicate()
-        text = out.decode("utf-8", "replace")
-        return 124, text + ("" if text.endswith("\n") or not text else "\n") + f"(timed out after {limit:g} s)"
-    return p.returncode, out.decode("utf-8", "replace")
+    p.wait()
+    # Whatever the killed group had already written.
+    try:
+        while True:
+            data = os.read(fd, 65536)
+            if not data:
+                break
+            chunks.append(data)
+    except OSError:
+        pass
+    p.stdout.close()
+    text = b"".join(chunks).decode("utf-8", "replace")
+
+    def add(line):
+        return text + ("" if text.endswith("\n") or not text else "\n") + line
+
+    if timed_out:
+        return 124, add(f"(timed out after {limit:g} s)")
+    if left:
+        exe = os.path.basename(cmd[0])
+        for pid, c in left:
+            text = add(f"test-shard: left running after {exe}: pid {pid} `{c}` (killed)")
+    return p.returncode, text
 
 
 def exe_limit():

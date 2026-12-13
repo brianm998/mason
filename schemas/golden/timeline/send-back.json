@@ -1,0 +1,40 @@
+{
+  "project": "scratch",
+  "fromMs": "1795913600000",
+  "nowMs": "1796000000000",
+  "tasks": [
+    {
+      "id": "14",
+      "key": "#14",
+      "title": "Tests found a bug",
+      "project": "scratch",
+      "priority": "normal",
+      "spans": [
+        {
+          "state": "queued",
+          "startMs": "1795917200000",
+          "endMs": "1795917320000"
+        },
+        {
+          "state": "developing",
+          "startMs": "1795917320000",
+          "endMs": "1795919600000"
+        },
+        {
+          "state": "testing",
+          "startMs": "1795919600000",
+          "endMs": "1795920500000"
+        },
+        {
+          "state": "developing",
+          "startMs": "1795920500000",
+          "endMs": "1795922600000"
+        },
+        {
+          "state": "testing",
+          "startMs": "1795922600000"
+        }
+      ]
+    }
+  ]
+}
