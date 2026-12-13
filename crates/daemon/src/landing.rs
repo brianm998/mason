@@ -5242,6 +5242,8 @@ impl Runner {
         }
         // What landed early is on the base however the rest of the batch ended (#1396).
         if (was_ok || !early_ids.is_empty()) && !commit.is_empty() {
+            // One call: a landing may leave the coverage map stale; it asks for a refresh then.
+            crate::covmap::after_landing(&self.d, self.pid);
             if self.kind == "solo" && !landed.is_empty() {
                 // The slot is given back first: the next landing must not wait for a run that
                 // takes as long as a batch's suites.
