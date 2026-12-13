@@ -72,7 +72,7 @@ pub fn promote(
         let before = git::rev_parse(wt, base_ref).ok();
         let mut waits = push_backoff.iter();
         loop {
-            let e = match git::run(wt, &["push", "--porcelain", r, &dest]) {
+            let e = match git::run(wt, &["push", "--porcelain", "--", r, &dest]) {
                 Ok(_) => return Ok(()),
                 Err(e) => e,
             };
