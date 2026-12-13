@@ -25,21 +25,104 @@ pub struct Plan {
     pub github: Vec<u32>,
 }
 
-/// Plan `shards` shards for a node that has room for `width` of them now. `github`: the suite may
-/// run on GitHub. Without it, or when the node has room for all, every shard is the node's (a
-/// node with fewer slots than shards then takes them in turn, as before).
-pub fn plan(shards: u32, width: usize, github: bool) -> Plan {
+/// Plan `shards` shards for a node that has room for `width` of them now. `gha_free`: `None`
+/// when the suite may not run on GitHub; else how many runner units GitHub has free for this
+/// check now (#2596). Only that many of the shards beyond `width` go to GitHub: the others stay
+/// with the node, which runs them in turn as it did before #2031, instead of letting them wait
+/// for a runner. Without GitHub, or when the node has room for all, every shard is the node's.
+pub fn plan(shards: u32, width: usize, gha_free: Option<u32>) -> Plan {
     let w = (width as u32).clamp(1, shards.max(1));
-    if !github || w >= shards {
+    let to_github = gha_free.map_or(0, |free| free.min(shards.saturating_sub(w)));
+    if to_github == 0 {
         return Plan {
             node: (1..=shards).collect(),
             github: vec![],
         };
     }
+    let first = shards - to_github;
     Plan {
-        node: (1..=w).collect(),
-        github: (w + 1..=shards).collect(),
+        node: (1..=first).collect(),
+        github: (first + 1..=shards).collect(),
     }
+}
+
+/// The GitHub shards of a split check that no runner has been granted yet (#2596). The GitHub
+/// part claims what is left of them when its runner units are granted; until then the node may
+/// take any of them back. Whoever takes a shard first runs it, so each runs exactly once.
+pub struct Open {
+    shards: Mutex<Vec<u32>>,
+    claimed: Mutex<Vec<u32>>,
+}
+
+impl Open {
+    pub fn new(shards: Vec<u32>) -> Self {
+        Open {
+            shards: Mutex::new(shards),
+            claimed: Mutex::new(vec![]),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
+        self.shards.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The shards no one has taken yet.
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    /// How many are left.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// The node takes back up to `n` of them, the lowest numbers first.
+    pub fn take_back(&self, n: usize) -> Vec<u32> {
+        let mut g = self.lock();
+        let n = n.min(g.len());
+        g.drain(..n).collect()
+    }
+
+    /// GitHub has a runner: it takes every shard still open and runs those. After this the node
+    /// can take none of them.
+    pub fn claim(&self) -> Vec<u32> {
+        let mut g = self.lock();
+        let all: Vec<u32> = std::mem::take(&mut *g);
+        self.claimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(all.iter().copied());
+        all
+    }
+
+    /// The shards GitHub claimed.
+    pub fn claimed(&self) -> Vec<u32> {
+        let mut c = self
+            .claimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        c.sort_unstable();
+        c
+    }
+}
+
+/// What the node part of a split check needs to hold its node unit only while it runs shards
+/// (#2596).
+pub struct NodeSeat<'a> {
+    /// The check's node unit goes back to the broker.
+    pub release: &'a dyn Fn(),
+    /// Ask for the node unit again, at the check's own rank; the closure is told to give up
+    /// waiting when it returns true. `false`: not granted.
+    pub regain: &'a dyn Fn(&dyn Fn() -> bool) -> bool,
+    /// How many job slots the node has free now.
+    pub room: &'a dyn Fn() -> usize,
+    /// How many shards the node runs at once, at most.
+    pub width: usize,
+    /// The wait between looks at the node's room.
+    pub pause: Duration,
+    /// Says something in the check's progress.
+    pub say: &'a dyn Fn(&str),
 }
 
 /// The one time limit of a whole split check (#2031): the suite's limit counted from the start of
@@ -150,6 +233,22 @@ pub fn merge(done: Vec<(usize, Finished)>, width: usize) -> Finished {
     }
 }
 
+/// The answer of a GitHub part that was left with no shard (the node took them all back, #2596).
+pub fn nothing_ran() -> Finished {
+    Finished {
+        code: 0,
+        signal: 0,
+        output: String::new(),
+        timed_out: false,
+        stop: None,
+        ran_ms: None,
+        phase: None,
+        ran_on: String::new(),
+        parts: vec![],
+        missing: vec![],
+    }
+}
+
 /// The result of the shards one host ran.
 pub struct HostRun {
     /// "node mac-1", "GitHub".
@@ -249,22 +348,32 @@ fn take(runs: &mut Vec<HostRun>, result: &mut Pending, shards: &[u32], r: Result
 pub type NodePart<'a> = dyn Fn(&[u32]) -> Result<SplitRun, Fail> + 'a;
 /// What the GitHub part gave; told to stop when it returns true.
 pub type GithubPart<'a> =
-    dyn Fn(&[u32], &(dyn Fn() -> bool + Sync)) -> Result<Outcome, Fail> + Sync + 'a;
+    dyn Fn(&Open, &(dyn Fn() -> bool + Sync)) -> Result<Outcome, Fail> + Sync + 'a;
 
 /// Run a planned check: `plan.node` through `node`, `plan.github` through `github` at the same
 /// time, and the shards the node did not start (it had no result, #2028) through `github` after.
 /// The answer is both hosts' results merged ([`merge_hosts`]). A stop of either is the check's;
 /// a failure of either is the check's failure, and the other part is told to stop.
+///
+/// The check's node unit lasts as long as the node part runs shards (#2596). When the node has
+/// finished its own and GitHub shards still wait for a runner, the node takes them back as soon
+/// as it has a free job slot (`seat.room`) and runs them; between those looks it holds no node
+/// unit (`seat.release`) and takes one again before it runs ([`NodeSeat::regain`]). A shard
+/// GitHub has been granted a runner for is never taken back. With `seat` `None` the node unit is
+/// not managed and nothing moves back.
 pub fn run_planned(
     plan: &Plan,
     node_host: &str,
     node: &NodePart<'_>,
     github: &GithubPart<'_>,
+    seat: Option<&NodeSeat<'_>>,
 ) -> Result<Outcome, Fail> {
     let abort = AtomicBool::new(false);
     let should_stop = || abort.load(Ordering::SeqCst);
+    let open = Open::new(plan.github.clone());
+    let begun = Instant::now();
     std::thread::scope(|sc| {
-        let gh = (!plan.github.is_empty()).then(|| sc.spawn(|| github(&plan.github, &should_stop)));
+        let gh = (!plan.github.is_empty()).then(|| sc.spawn(|| github(&open, &should_stop)));
         let n = node(&plan.node);
         let mut runs: Vec<HostRun> = vec![];
         let mut result: Pending = Ok(());
@@ -287,15 +396,73 @@ pub fn run_planned(
         if result.is_err() {
             abort.store(true, Ordering::SeqCst);
         }
+        // The node's own shards are done: take back what GitHub has not started, holding the
+        // node unit only while shards run.
+        if let (Some(seat), true) = (seat, gh.is_some()) {
+            let mut held = true;
+            while result.is_ok() && !open.is_empty() && !should_stop() {
+                let room = (seat.room)().min(seat.width.max(1));
+                if room == 0 {
+                    if held {
+                        (seat.release)();
+                        held = false;
+                    }
+                    std::thread::sleep(seat.pause);
+                    continue;
+                }
+                if !held {
+                    let give_up = || open.is_empty() || should_stop();
+                    if !(seat.regain)(&give_up) {
+                        continue;
+                    }
+                    held = true;
+                }
+                let mine = open.take_back(room);
+                if mine.is_empty() {
+                    break;
+                }
+                let waited = begun.elapsed().as_secs() / 60;
+                (seat.say)(&format!(
+                    "shards {mine:?} moved from the GitHub line to {node_host}: it had room after {waited} min\n"
+                ));
+                tracing::info!(shards = ?mine, node = %node_host, "split check: shards moved from the GitHub line to the node: it had room after {waited} min");
+                match node(&mine) {
+                    Ok(SplitRun {
+                        outcome: Outcome::Done(f),
+                        unstarted: u,
+                    }) => {
+                        unstarted.extend(u);
+                        runs.push(HostRun {
+                            host: format!("{node_host} (moved from the GitHub line)"),
+                            shards: mine,
+                            f,
+                        });
+                    }
+                    Ok(SplitRun { outcome, .. }) => result = Err(Ok(outcome)),
+                    Err(e) => result = Err(Err(e)),
+                }
+                if result.is_err() {
+                    abort.store(true, Ordering::SeqCst);
+                }
+            }
+            if held {
+                (seat.release)();
+            }
+        }
         if let Some(h) = gh {
             let r = h
                 .join()
                 .unwrap_or_else(|_| Err(Fail::Error("the GitHub part panicked".into())));
-            take(&mut runs, &mut result, &plan.github, r);
+            let claimed = open.claimed();
+            if !claimed.is_empty() || r.is_err() || !matches!(r, Ok(Outcome::Done(_))) {
+                take(&mut runs, &mut result, &claimed, r);
+            }
         }
         if result.is_ok() && !unstarted.is_empty() {
-            let r = github(&unstarted, &should_stop);
-            take(&mut runs, &mut result, &unstarted, r);
+            let rest = Open::new(unstarted);
+            let r = github(&rest, &should_stop);
+            let claimed = rest.claimed();
+            take(&mut runs, &mut result, &claimed, r);
         }
         match result {
             Ok(()) => Ok(Outcome::Done(merge_hosts(runs, &[]))),
@@ -721,21 +888,29 @@ mod tests {
 
     #[test]
     fn the_plan_gives_the_node_its_width_and_github_the_rest() {
-        let p = plan(8, 3, true);
+        let p = plan(8, 3, Some(100));
         assert_eq!(p.node, vec![1, 2, 3]);
         assert_eq!(p.github, vec![4, 5, 6, 7, 8]);
         // GitHub may not take the suite: the node has every shard, as before.
-        let p = plan(8, 3, false);
+        let p = plan(8, 3, None);
         assert_eq!(p.node.len(), 8);
         assert!(p.github.is_empty());
         // A node with room for all takes all, with or without GitHub.
         for w in [8, 12] {
-            let p = plan(8, w, true);
+            let p = plan(8, w, Some(100));
             assert_eq!(p.node.len(), 8);
             assert!(p.github.is_empty());
         }
         // At least one shard is the node's.
-        assert_eq!(plan(4, 0, true).node, vec![1]);
+        assert_eq!(plan(4, 0, Some(100)).node, vec![1]);
+        // GitHub has room for only some of the rest: the node keeps the others (#2596).
+        let p = plan(8, 3, Some(2));
+        assert_eq!(p.node, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(p.github, vec![7, 8]);
+        // GitHub full: every shard is the node's.
+        let p = plan(8, 3, Some(0));
+        assert_eq!(p.node.len(), 8);
+        assert!(p.github.is_empty());
     }
 
     fn part(shard: u32, code: i32, out: &str, run_s: u64) -> Part {

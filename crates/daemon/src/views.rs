@@ -445,7 +445,14 @@ impl<'a> Ctx<'a> {
         if let Some(h) = self.pending_hold(t) {
             return Some(Approval {
                 kind: "hold".into(),
-                waiting_for: "Your approval of a change to MASON's own rules".into(),
+                waiting_for: if h.head.is_empty() {
+                    "Your approval of a change to MASON's own rules".into()
+                } else {
+                    format!(
+                        "Your approval of a change to MASON's own rules, at {}",
+                        mason_core::full_test::short(&h.head)
+                    )
+                },
                 lines: h
                     .reasons
                     .split("; ")
