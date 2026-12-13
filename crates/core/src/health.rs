@@ -1241,6 +1241,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
             tasks: vec![t],
@@ -1298,6 +1299,7 @@ mod tests {
                 queue_held: false,
                 suites_running: false,
                 ci_progress_ms: 0,
+                provider_pause: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1413,6 +1415,7 @@ mod tests {
                 queue_held: false,
                 suites_running: false,
                 ci_progress_ms: 0,
+                provider_pause: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1467,6 +1470,7 @@ mod tests {
                 queue_held: false,
                 suites_running: false,
                 ci_progress_ms: 0,
+                provider_pause: None,
             }],
             load_pct: Some(40),
             ..Default::default()
@@ -1493,6 +1497,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1671,6 +1676,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1712,6 +1718,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         };
         let x = |t: &TaskFact| Facts {
             tasks: vec![t.clone()],
@@ -1987,6 +1994,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         }
     }
 
