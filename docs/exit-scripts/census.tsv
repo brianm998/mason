@@ -896,6 +896,7 @@ s260.sh	cargo-manifest	-p mason-daemon --lib -- a_waiters_pass_is_due_only_when_
 s261.sh	cargo-manifest	-p mason-platform --lib -- descendants pid_one reused_pid the_table_parses ;; -p mason-step-host --test host -- descendant	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s262.sh	cargo-manifest	-p mason-daemon --lib -- a_check_ranks_by_its_tasks_start_not_by_how_far_along_the_task_is	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s263.sh	e2e	-p mason-daemon --test it -- a_skip_ends_the_wait_for_a_build_slot_and_takes_no_slot	-	n	n	-	-
+s2635.sh	cargo+text	-p mason-daemon --test it git_read_tool:: ;; -p mason-daemon --lib gitread::	^Summary:	n	n	-	mentions docs/stages
 s264.sh	e2e	-p mason-daemon --test scheduling -- skipping_the_test_step_ends_a_waiting_run_check_and_runs_nothing	-	n	n	-	-
 s265.sh	cargo-manifest	-p mason-platform -- wait_until replacing_a_missing_program ;; -p mason-daemon --lib -- update::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s266.sh	cargo-manifest	-p mason-platform shell:: ;; -p mason-pipeline doctor_reports_the_shell	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
