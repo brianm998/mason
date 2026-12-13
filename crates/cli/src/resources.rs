@@ -671,6 +671,11 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
                 println!("      {l}");
             }
         }
+        if let Some(name) = r["name"].as_str().filter(|n| n.starts_with("node:")) {
+            for l in node_count_lines(&v["nodes"], name) {
+                println!("      {l}");
+            }
+        }
         for (i, s) in r["slots"].as_array().into_iter().flatten().enumerate() {
             if let Some(by) = s["held_by"].as_str() {
                 println!(
@@ -724,6 +729,37 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
 
 /// One line for each queued task the provider proxy has looked at: `#12 -> work (skipped
 /// first: held: ...)`, or `#12 waits (first: full: no free session; second: ...)`.
+/// What the broker holds of a node's units and what the node itself runs, and any unit released
+/// for having no job on the node (#2523).
+pub fn node_count_lines(nodes: &Value, resource: &str) -> Vec<String> {
+    let Some(n) = nodes
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|n| n["resource"].as_str() == Some(resource))
+    else {
+        return vec![];
+    };
+    let own = match (n["node_running"].as_u64(), n["node_max"].as_u64()) {
+        (Some(r), Some(m)) => format!("node runs {r} of {m} jobs"),
+        _ => "node does not say".to_string(),
+    };
+    let mut out = vec![format!(
+        "{}: broker holds {}, {own}",
+        n["name"].as_str().unwrap_or("?"),
+        n["broker_used"]
+    )];
+    for r in n["released"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "released {} unit(s) held by {}: {}",
+            r["units"],
+            r["holder"].as_str().unwrap_or("?"),
+            r["why"].as_str().unwrap_or("")
+        ));
+    }
+    out
+}
+
 pub fn proxy_lines(p: &Value) -> Vec<String> {
     p.as_array()
         .into_iter()

@@ -180,6 +180,7 @@ mod nightly_no_narrow_gate;
 mod nightly_red_shards;
 mod node_leftovers;
 mod node_model;
+mod node_room;
 mod node_warm_slots;
 mod notify;
 mod onboarding;

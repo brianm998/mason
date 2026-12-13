@@ -334,6 +334,11 @@ struct Inner {
     paired: Vec<mason_store::NodeRow>,
     /// The runs a node could not run for want of a tool (s1468), by `(nid, project, key)`.
     refused: BTreeMap<(String, String, String), Refusal>,
+    /// Since when a node has run fewer jobs than the broker holds units for it, by node id
+    /// (#2523); gone when the two agree.
+    surplus_since: BTreeMap<String, u64>,
+    /// The latest units released for having no job on the node (#2523), newest last.
+    released: Vec<ReleasedHold>,
     /// `[nodes]` as last read, by configuration directory, with the file's stamp.
     cfg: BTreeMap<std::path::PathBuf, (Option<(std::time::SystemTime, u64)>, NodesCfg)>,
 }
@@ -1173,6 +1178,204 @@ pub fn github_possible(d: &Daemon, project: &str) -> bool {
         .is_some_and(|p| p.services.remote.is_some())
 }
 
+/// The node's own `(running, max)` jobs from its status; `None` when it does not say its max.
+pub fn node_jobs(status: &Value) -> Option<(u32, u32)> {
+    let max = status["jobs"]["max"].as_u64().filter(|m| *m > 0)? as u32;
+    let running = status["jobs"]["running"].as_u64().unwrap_or(0) as u32;
+    Some((running, max))
+}
+
+/// Free units of a node: the broker's limit less what it holds, and never more than the node's
+/// own `max` less the jobs it reports running (a node's free units are the broker's limit less
+/// the larger of the broker's held units and the node's running jobs). Pure.
+pub fn reconciled_free(limit: u32, held: u32, node: Option<(u32, u32)>) -> u32 {
+    let broker = limit.saturating_sub(held);
+    match node {
+        Some((running, max)) => broker.min(max.saturating_sub(running)),
+        None => broker,
+    }
+}
+
+/// Units the broker holds for a node beyond the jobs the node runs: held by no job. Pure.
+pub fn surplus_units(held: u32, running: u32) -> u32 {
+    held.saturating_sub(running)
+}
+
+/// A unit released because its holder had no job on the node (#2523).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleasedHold {
+    pub nid: String,
+    pub holder: String,
+    pub task: Option<u64>,
+    pub units: u32,
+    pub why: String,
+    pub at_ms: u64,
+}
+
+/// The units to release now. `since` is when the surplus began (kept across calls: set when it
+/// first shows, cleared when it is gone); the surplus counts once it has lasted `grace_ms`. Pure.
+pub fn surplus_due(since: &mut Option<u64>, surplus: u32, now: u64, grace_ms: u64) -> u32 {
+    if surplus == 0 {
+        *since = None;
+        return 0;
+    }
+    let first = *since.get_or_insert(now);
+    if now.saturating_sub(first) >= grace_ms {
+        surplus
+    } else {
+        0
+    }
+}
+
+/// Release the broker units of each usable node that no job of the node accounts for, once the
+/// surplus has lasted the grace bound (`[nodes] stale_hold_grace`, #2523). The node reports how
+/// many jobs run, not whose they are, so the holders given up first are those whose task has a
+/// run on GitHub (their step runs there), then the longest-held. Each is logged with its holder
+/// and why, and kept for `mason resources`. Returns what was released.
+pub fn release_stale_holds(d: &Daemon, now: u64) -> Vec<ReleasedHold> {
+    let cfg = d.nodes.cfg(&d.cfg.config_dir);
+    let (rows, views) = {
+        let g = d.nodes.lock();
+        (g.paired.clone(), g.views.clone())
+    };
+    let mut github: Option<std::collections::HashSet<u64>> = None;
+    let mut out = vec![];
+    for r in rows {
+        let Some(v) = views.get(&r.nid) else { continue };
+        let Some((running, _)) = v
+            .status
+            .as_ref()
+            .filter(|_| state_of(v, cfg.lost_after_polls).usable())
+            .and_then(node_jobs)
+        else {
+            continue;
+        };
+        let name = resource(&r.nid);
+        let holders = d.broker.resource_holders(&name);
+        let held: u32 = holders.iter().map(|h| h.units).sum();
+        let mut since = d.nodes.lock().surplus_since.get(&r.nid).copied();
+        let due = surplus_due(
+            &mut since,
+            surplus_units(held, running),
+            now,
+            cfg.stale_hold_grace_s * 1000,
+        );
+        {
+            let mut g = d.nodes.lock();
+            match since {
+                Some(s) => g.surplus_since.insert(r.nid.clone(), s),
+                None => g.surplus_since.remove(&r.nid),
+            };
+        }
+        if due == 0 {
+            continue;
+        }
+        let gh = github.get_or_insert_with(|| crate::remote::github_run_tasks(d));
+        let mut order = holders;
+        order.sort_by_key(|h| (!h.task.is_some_and(|t| gh.contains(&t.0)), h.since_ms, h.id));
+        let mut left = due;
+        for h in order {
+            if left == 0 {
+                break;
+            }
+            let n = h.units.min(left);
+            let on_github = h.task.is_some_and(|t| gh.contains(&t.0));
+            let why = format!(
+                "the broker held {held} unit(s) of {} but the node runs {running} job(s) and {}; \
+                 no job on the node for it for over {} s",
+                r.name,
+                if on_github {
+                    "this holder's task has its run on GitHub"
+                } else {
+                    "this holder has no job there"
+                },
+                cfg.stale_hold_grace_s
+            );
+            let give = BTreeMap::from([(name.clone(), n)]);
+            if d.broker.shrink(h.id, &give) {
+                tracing::warn!(holder = %h.label, node = %r.name, units = n, "released a node unit: {why}");
+                out.push(ReleasedHold {
+                    nid: r.nid.clone(),
+                    holder: h.label.clone(),
+                    task: h.task.map(|t| t.0),
+                    units: n,
+                    why,
+                    at_ms: now,
+                });
+                left -= n;
+            }
+        }
+        if left < due {
+            // What was freed is not a surplus any more; a new one starts its own grace.
+            d.nodes.lock().surplus_since.remove(&r.nid);
+        }
+    }
+    if !out.is_empty() {
+        let mut g = d.nodes.lock();
+        g.released.extend(out.iter().cloned());
+        let n = g.released.len();
+        if n > 20 {
+            g.released.drain(..n - 20);
+        }
+    }
+    out
+}
+
+/// Per node, the broker's count and the node's own, and the units released for having no job
+/// (`mason resources`, #2523).
+pub fn count_views(d: &Daemon) -> Vec<Value> {
+    let (rows, views, released) = {
+        let g = d.nodes.lock();
+        (g.paired.clone(), g.views.clone(), g.released.clone())
+    };
+    rows.iter()
+        .map(|r| {
+            let name = resource(&r.nid);
+            let jobs = views
+                .get(&r.nid)
+                .and_then(|v| v.status.as_ref())
+                .and_then(node_jobs);
+            serde_json::json!({
+                "nid": r.nid,
+                "name": r.name,
+                "resource": name,
+                "broker_used": d.broker.used(&name),
+                "broker_limit": d.broker.limit(&name),
+                "node_running": jobs.map(|j| j.0),
+                "node_max": jobs.map(|j| j.1),
+                "released": released.iter().filter(|x| x.nid == r.nid).map(|x| serde_json::json!({
+                    "holder": x.holder, "task": x.task, "units": x.units, "why": x.why, "at_ms": x.at_ms,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+/// A queued GitHub run's move to a node (#2523): after `[nodes] queued_move_after` s unpicked, a
+/// node with room for `suite` takes it. `None` when moving is off, nodes are off for the project
+/// or there is no suite to place.
+pub fn queued_move(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<u64>,
+    suite: Option<&mason_testing::Suite>,
+) -> Option<crate::remote::NodeMove> {
+    let cfg = d.nodes.cfg(&d.cfg.config_dir);
+    let suite = suite?.clone();
+    if !cfg.enabled || !cfg.allows(project) || cfg.queued_move_after_s == 0 {
+        return None;
+    }
+    let (d, project) = (d.clone(), project.to_string());
+    Some(crate::remote::NodeMove {
+        after: Duration::from_secs(cfg.queued_move_after_s),
+        room: Arc::new(move || {
+            crate::place::node_room_for(&d, &project, task, &suite)
+                .is_none()
+                .then(|| "no node has room".to_string())
+        }),
+    })
+}
+
 /// The node with the most room for a run of `project`, if any: where a run that waited too long
 /// for GitHub goes instead.
 pub fn best_room(
@@ -1394,8 +1597,11 @@ pub fn rooms_with_notes(d: &Daemon, project: &str, suite: Option<&mason_testing:
                 }
             }
             let name = resource(&r.nid);
+            // The node's own count bounds the broker's (#2523): a node running jobs the broker
+            // does not hold a unit for (checks, which give their unit back while they run) has
+            // no room for them, and the broker's count may not claim it.
             let free = match d.broker.limit(&name) {
-                Some(l) => l.saturating_sub(d.broker.used(&name)),
+                Some(l) => reconciled_free(l, d.broker.used(&name), node_jobs(s)),
                 None => 0,
             };
             if free == 0 {

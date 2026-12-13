@@ -368,6 +368,10 @@ pub struct Site {
     /// `pickup_timeout` has passed) does so only when this says there is room. Without one the
     /// run comes back at the timeout whatever this machine is doing.
     pub local_room: Option<RoomFn>,
+    /// A run no runner has picked up for `after` moves to a node that has room for it (#2523):
+    /// the run is cancelled (it did no work) and the caller places it on that node. `room` says
+    /// `None` when a node has room. A run a runner has started is never moved.
+    pub node_move: Option<NodeMove>,
     /// With `fallback_local`: why this machine cannot run the run at all now, whatever else it
     /// is doing (a hold is active, or a slot it needs has limit 0), or `None` when it can. A run
     /// is never sent here when this says why not: it waits on GitHub instead ([`wait_for_grant`]).
@@ -398,6 +402,16 @@ pub struct Site {
 /// Why this machine has no room for the run now (a hold is active, a slot it needs has no free
 /// unit), or `None` when it has room. Polled by the wait loop: it must be cheap.
 pub type RoomFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// [`Site::node_move`]: the bound and the room test.
+#[derive(Clone)]
+pub struct NodeMove {
+    pub after: Duration,
+    pub room: RoomFn,
+}
+
+/// The start of the reason a run gives when it is moved to a node (#2523).
+pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
 /// The run made again for a grant of this many runner units.
 pub type ResplitFn = Arc<dyn Fn(RunSpec, u32) -> RunSpec + Send + Sync>;
@@ -479,6 +493,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
                 .unwrap_or_else(|| crate::place::project_effective(d, project).0)
                 == crate::place::Mode::FavorRemote,
         spill_after: None,
+        node_move: None,
         local_room: None,
         local_barred: None,
         resplit: None,
@@ -563,6 +578,26 @@ pub fn site_for_run(
         }));
     }
     Some(site)
+}
+
+/// [`RoomCache`] for [`NodeMove::room`].
+#[derive(Default)]
+struct MoveRoomCache {
+    at: Option<u64>,
+    why: Option<String>,
+}
+
+impl MoveRoomCache {
+    fn no_room(&mut self, m: &NodeMove, now: u64) -> Option<String> {
+        if self
+            .at
+            .is_none_or(|a| now.saturating_sub(a) >= ROOM_EVERY_MS)
+        {
+            self.why = (m.room)();
+            self.at = Some(now);
+        }
+        self.why.clone()
+    }
 }
 
 /// The last answer of a [`RoomFn`], asked again only after [`ROOM_EVERY_MS`]: the wait loop looks
@@ -2235,6 +2270,7 @@ pub fn execute(
     let mut gave: std::collections::HashSet<String> = Default::default();
     let per_job = units_for(&spec.runs_on, 1);
     let mut room = RoomCache::default();
+    let mut room_node = MoveRoomCache::default();
     let mut held_back = false;
     let scratch = dir.join(format!("{}.remote-artifact", spec.id));
     loop {
@@ -2271,6 +2307,21 @@ pub fn execute(
                 now,
             ));
             let timed_out = waited >= site.pickup_timeout.as_millis() as u64;
+            // #2523: unpicked for the move bound and a node has room: the run did no work, so
+            // it is cancelled and the caller places it on the node.
+            if let Some(m) = &site.node_move {
+                if waited >= m.after.as_millis() as u64
+                    && !timed_out
+                    && room_node.no_room(m, now).is_none()
+                {
+                    retire(site, &mut st, &rec);
+                    return Err(Fail::Environmental(format!(
+                        "{MOVED_TO_NODE}no runner picked up {} within {} s and a node has room for it",
+                        st.ref_name,
+                        waited / 1000
+                    )));
+                }
+            }
             let gated = site.fallback_local && site.local_room.is_some();
             let spill = gated && spill_due(waited, site.spill_after, true);
             if timed_out || spill {
@@ -4785,6 +4836,16 @@ pub fn cancel_record(d: &Arc<Daemon>, record: &Path) -> bool {
     true
 }
 
+/// The tasks that have a run out on GitHub now (a hold whose record is live), so a node unit
+/// such a task's step also holds is not for a job on the node (#2523).
+pub fn github_run_tasks(d: &Daemon) -> std::collections::HashSet<u64> {
+    running_holds(&holds_dir(&d.cfg.hosts_dir()))
+        .iter()
+        .filter(|h| h.task != 0)
+        .map(|h| h.task)
+        .collect()
+}
+
 /// Each run holding runner units, with its task and whether anything will still collect it
 /// (`mason resources`, #823): `wanted` is false for a run [`unwanted`] names.
 pub fn holder_views(d: &Daemon) -> Vec<serde_json::Value> {
@@ -5417,6 +5478,13 @@ fn run_or_fallback_inner(
     }
     match execute_sharded(site, &spec, dir, stop, grant) {
         Ok(o) => Ok(Some(o)),
+        // A run moved to a node (#2523): its runner units go back and the caller places it.
+        Err(Fail::Environmental(why)) if why.starts_with(MOVED_TO_NODE) => {
+            tracing::info!(run = %spec.id, "{why}");
+            said(&why);
+            grant.give_back();
+            Ok(None)
+        }
         Err(Fail::Environmental(why)) if site.fallback_local => {
             if let Some(b) = barred_here(site) {
                 let why = format!("{why}; not running it here: this Mac can't run it ({b})");
@@ -6315,6 +6383,7 @@ mod tests {
             fallback_local: fallback,
             spill_after: None,
             local_room: None,
+            node_move: None,
             local_barred: None,
             resplit: None,
             test_env: vec![],
@@ -8262,6 +8331,98 @@ mod tests {
         assert_eq!(refs(&r.bare), "");
     }
 
+    /// #2523: a run no runner has picked up for the move bound is cancelled when a node has room
+    /// for it, and the caller places it there. The run did no work; its ref is deleted.
+    #[test]
+    fn a_queued_run_no_runner_picked_up_moves_to_a_node_with_room() {
+        token();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let r = repo();
+        let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
+        let clk = clock();
+        let mut s = site(&r, gh.clone(), clk.clone(), false);
+        // Well under the pickup timeout: it is the node's room that ends the wait.
+        s.node_move = Some(NodeMove {
+            after: Duration::from_secs(30),
+            room: Arc::new(|| None),
+        });
+        let logs = tempfile::tempdir().unwrap();
+        let start = clk.now_ms();
+        let out = run_or_fallback(
+            &s,
+            &spec("x20"),
+            logs.path(),
+            &give_up_after_many_looks(),
+            &Grant::test(),
+        );
+        assert!(matches!(out, Ok(None)), "handed back for a node");
+        let waited = clk.now_ms() - start;
+        assert!(waited >= 30_000, "not before the bound");
+        assert!(waited < s.pickup_timeout.as_millis() as u64);
+        assert_eq!(gh.cancels.lock().unwrap().len(), 1);
+        assert_eq!(refs(&r.bare), "");
+    }
+
+    /// #2523: with no node room the queued run stays on GitHub past the bound and is picked up.
+    #[test]
+    fn a_queued_run_stays_on_github_while_no_node_has_room() {
+        token();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let r = repo();
+        let gh = FakeGh::picked_after(&r, &zip, Mode::Normal, 20);
+        let clk = clock();
+        let mut s = site(&r, gh.clone(), clk.clone(), false);
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let a = asked.clone();
+        s.node_move = Some(NodeMove {
+            after: Duration::from_secs(30),
+            room: Arc::new(move || {
+                a.fetch_add(1, Ordering::SeqCst);
+                Some("no node has room".into())
+            }),
+        });
+        let logs = tempfile::tempdir().unwrap();
+        let out = run_or_fallback(
+            &s,
+            &spec("x21"),
+            logs.path(),
+            &give_up_after_many_looks(),
+            &Grant::test(),
+        );
+        assert!(matches!(out, Ok(Some(Outcome::Done(_)))), "ran on GitHub");
+        assert!(asked.load(Ordering::SeqCst) > 0, "asked after the bound");
+        assert!(gh.cancels.lock().unwrap().is_empty());
+    }
+
+    /// #2523: a run a runner has picked up is never moved, whatever the nodes have. (The move is
+    /// looked at only while `picked_ms` is empty; this run is picked up well inside the bound.)
+    #[test]
+    fn a_run_a_runner_started_is_never_moved_to_a_node() {
+        token();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let r = repo();
+        let gh = FakeGh::picked_after(&r, &zip, Mode::Normal, 1);
+        let clk = clock();
+        let mut s = site(&r, gh.clone(), clk.clone(), false);
+        s.node_move = Some(NodeMove {
+            after: Duration::from_secs(3600),
+            room: Arc::new(|| None),
+        });
+        let logs = tempfile::tempdir().unwrap();
+        let out = run_or_fallback(
+            &s,
+            &spec("x22"),
+            logs.path(),
+            &give_up_after_many_looks(),
+            &Grant::test(),
+        );
+        assert!(matches!(out, Ok(Some(Outcome::Done(_)))), "ran on GitHub");
+        assert!(gh.cancels.lock().unwrap().is_empty());
+    }
+
     /// #1025: the pickup clock starts when GitHub reports the run queued, not when it was pushed,
     /// and ignores a time before the push or in the future.
     #[test]
@@ -9698,6 +9859,7 @@ mod tests {
             fallback_local: false,
             spill_after: None,
             local_room: None,
+            node_move: None,
             local_barred: None,
             resplit: None,
             test_env: vec![],

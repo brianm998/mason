@@ -698,25 +698,35 @@ fn run_hosted_resuming(
         let env = crate::gates::remote_env(d, project, &env);
         let build = place.and_then(|(_, s)| s.build.as_deref());
         let ran = match &exec {
-            crate::remote::Executor::GitHub { runs_on } => run_remote(
-                d,
-                project,
-                id,
-                build,
-                cmd,
-                cwd,
-                limit,
-                log_dir,
-                &check,
-                run,
-                watch,
-                &env,
-                runs_on,
-                covered,
-                cover.giver.clone(),
-                cover.runners,
-                cover.units_held(),
-            )?,
+            crate::remote::Executor::GitHub { runs_on } => {
+                // The suite runs on GitHub: a node unit its step holds is for no job there
+                // (#2523), so it goes back before the run starts or attaches.
+                if let Some(g) = &cover.giver {
+                    let back = g.give_back_node_units();
+                    if !back.is_empty() {
+                        tracing::info!(run = %id, units = ?back, "the suite runs on GitHub: gave back the node unit its step held");
+                    }
+                }
+                run_remote(
+                    d,
+                    project,
+                    id,
+                    build,
+                    cmd,
+                    cwd,
+                    limit,
+                    log_dir,
+                    &check,
+                    run,
+                    watch,
+                    &env,
+                    runs_on,
+                    covered,
+                    cover.giver.clone(),
+                    cover.runners,
+                    cover.units_held(),
+                )?
+            }
             crate::remote::Executor::Node { nid, .. } => {
                 // A batch's runner units are not what a node run uses.
                 cover.release_units();
@@ -1100,6 +1110,8 @@ fn run_remote(
     else {
         return Err(rm::env_err("the project has no [remote_runs] section"));
     };
+    // A run no runner picks up moves to a node that has room for it (#2523).
+    site.node_move = crate::nodes::queued_move(d, project, task.map(|t| t.0), watch);
     // A suite whose build runs as its own step here goes in `RunSpec.build`, which the runner
     // runs as a separate `sh -c` before the command: joined with `&&`, two leading `cd`s break.
     let mut spec = rm::with_site_env(

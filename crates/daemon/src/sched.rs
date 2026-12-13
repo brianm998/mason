@@ -542,6 +542,16 @@ pub struct RunStop {
     pub message: String,
 }
 
+/// A lease holding units of one resource ([`Broker::resource_holders`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceHolder {
+    pub id: u64,
+    pub task: Option<TaskId>,
+    pub label: String,
+    pub units: u32,
+    pub since_ms: u64,
+}
+
 /// A task's `mason run` that holds units now ([`Broker::held_task_runs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldRun {
@@ -1053,6 +1063,16 @@ impl Giver {
             u.insert(mason_scheduler::GHA_DEBT.to_string(), *n);
         }
         u
+    }
+
+    /// Give back the node units the lease holds: its step runs on GitHub, not on the node
+    /// (#2523). Returns what was given back.
+    pub fn give_back_node_units(&self) -> BTreeMap<String, u32> {
+        let units = self.b.lease_node_units(self.id);
+        if !units.is_empty() {
+            self.b.shrink(self.id, &units);
+        }
+        units
     }
 
     /// Whether the lease still holds anything.
@@ -4455,6 +4475,46 @@ impl Broker {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The node units (`node:<nid>`) lease `id` holds now (#2523).
+    pub fn lease_node_units(&self, id: u64) -> BTreeMap<String, u32> {
+        lock(&self.st)
+            .ledger
+            .holder(id)
+            .map(|h| {
+                h.needs
+                    .amounts
+                    .iter()
+                    .filter(|(k, n)| **n > 0 && crate::nodes::nid_of_resource(k).is_some())
+                    .map(|(k, n)| (k.clone(), *n))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every lease holding units of `resource` (a node's), oldest first: lease, task, label,
+    /// units and when it was granted (#2523).
+    pub fn resource_holders(&self, resource: &str) -> Vec<ResourceHolder> {
+        let st = lock(&self.st);
+        let mut v: Vec<ResourceHolder> = st
+            .ledger
+            .snapshot()
+            .holders
+            .iter()
+            .filter_map(|h| {
+                let units = h.needs.amounts.get(resource).copied().filter(|n| *n > 0)?;
+                Some(ResourceHolder {
+                    id: h.id,
+                    task: st.lease_tasks.get(&h.id).copied(),
+                    label: h.label.clone(),
+                    units,
+                    since_ms: h.since,
+                })
+            })
+            .collect();
+        v.sort_by_key(|h| (h.since_ms, h.id));
+        v
     }
 
     /// Everything holding `compile` now, for the idle check: the lease, the task it
