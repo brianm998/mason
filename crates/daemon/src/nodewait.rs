@@ -330,6 +330,76 @@ pub fn line_for(
     Some(describe(&Why::Full, &hs, Some(position), wait, now))
 }
 
+/// The toolchains and needs a suite asks of a node, in words. Pure.
+pub fn needed_words(suite: &str, needs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = crate::remote::toolchains(suite)
+        .into_iter()
+        .map(|t| t.to_string())
+        .collect();
+    out.extend(needs.iter().cloned());
+    out
+}
+
+/// The needs-you text for a suite that waits with no node having what it needs and no GitHub
+/// route to go to instead (#2556). Pure.
+pub fn toolchain_text(project: &str, suite: &str, needed: &[String], lacking: &[String]) -> String {
+    let nodes = if lacking.is_empty() {
+        "no node".to_string()
+    } else {
+        format!("node {}", lacking.join(", "))
+    };
+    format!(
+        "{project}: suite {suite} needs {} and {nodes} taking work has it, and the project has no GitHub route for it. Choose: install it on a node (the run then starts by itself), give the project a GitHub setup ([remote_runs]), or skip the suite",
+        needed.join(", ")
+    )
+}
+
+/// The alerts for runs waiting on a missing toolchain, as `(key, kind, text)`: one for each
+/// suite of each project, true exactly while a run waits for it. A node that reports the
+/// toolchain ends the wait, so the alert goes with it.
+pub fn toolchain_alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
+    let waiting: Vec<String> = WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, (why, _))| *why == Why::NoToolchain)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let runs = RUNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = vec![];
+    for id in waiting {
+        let Some(e) = runs.get(&id) else { continue };
+        if !seen.insert((e.project.clone(), e.suite.clone())) {
+            continue;
+        }
+        let command = d
+            .project_id_by_name(&e.project)
+            .and_then(|p| {
+                d.current_def(p)
+                    .testing
+                    .suites
+                    .iter()
+                    .find(|s| s.name == e.suite)
+                    .map(|s| s.command.clone())
+            })
+            .unwrap_or_default();
+        let (_, _, cands) = crate::nodes::candidates_for(d, &e.project, &e.suite, &command);
+        let lacking: Vec<String> = cands
+            .iter()
+            .filter(|c| c.usable && !c.covers)
+            .map(|c| c.name.clone())
+            .collect();
+        let needed = needed_words(&e.suite, &crate::nodes::needs_of(d, &e.project, &e.suite));
+        out.push((
+            format!("toolchain:{}:{}", e.project, e.suite),
+            "environment".to_string(),
+            toolchain_text(&e.project, &e.suite, &needed, &lacking),
+        ));
+    }
+    out
+}
+
 /// The words for each run of `task` that waits in the node executor with no unit held, and why.
 static WAITS: Mutex<BTreeMap<String, (Why, u64)>> = Mutex::new(BTreeMap::new());
 
@@ -369,6 +439,58 @@ pub fn waits_with_prefix(prefix: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The tasks that have a run waiting in the node executor now: they hold what they hold, and
+/// run nothing.
+pub fn idle_tasks() -> std::collections::BTreeSet<u64> {
+    WAITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .filter_map(|id| task_of_run(id))
+        .collect()
+}
+
+/// What a holder reads as: `#N` with "(waiting for a node, running nothing)" after it when task
+/// N has only a run waiting for a node (#2556), so a slot held by a task that does nothing is
+/// seen to be. Other labels are unchanged. Pure.
+pub fn annotate_holder(label: &str, idle: &std::collections::BTreeSet<u64>) -> String {
+    let Some(rest) = label.strip_prefix('#') else {
+        return label.to_string();
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    match digits.parse::<u64>() {
+        Ok(n) if idle.contains(&n) => format!(
+            "#{digits} (waiting for a node, running nothing){}",
+            &rest[digits.len()..]
+        ),
+        _ => label.to_string(),
+    }
+}
+
+/// [`annotate_holder`] for every `held by #N for ...` holder in a scheduler's wait sentence. Pure.
+pub fn annotate_wait(text: &str, idle: &std::collections::BTreeSet<u64>) -> String {
+    if idle.is_empty() || !text.contains('#') {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('#') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let n = tail[1..].chars().take_while(|c| c.is_ascii_digit()).count();
+        let tok = &tail[..1 + n];
+        // Only a holder: "#N for ..." (a holder always has its hold time after it).
+        if n > 0 && tail[1 + n..].starts_with(" for ") && out.ends_with(['y', ' ']) {
+            out.push_str(&annotate_holder(tok, idle));
+        } else {
+            out.push_str(tok);
+        }
+        rest = &tail[1 + n..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The sentences of the runs of `task` waiting without a unit.
 pub fn waiting_of(d: &crate::daemon::Daemon, task: u64, now: u64) -> Vec<String> {
     let mine: Vec<(Why, u64)> = WAITS
@@ -386,6 +508,44 @@ pub fn waiting_of(d: &crate::daemon::Daemon, task: u64, now: u64) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_holder_that_waits_for_a_node_reads_as_running_nothing() {
+        let idle = std::collections::BTreeSet::from([2542u64]);
+        assert_eq!(
+            annotate_holder("#2542", &idle),
+            "#2542 (waiting for a node, running nothing)"
+        );
+        assert_eq!(annotate_holder("#2443", &idle), "#2443");
+        assert_eq!(annotate_holder("landing b12", &idle), "landing b12");
+        assert_eq!(
+            annotate_wait(
+                "Waiting for gradle slot: 2nd in line, held by #2542 for 2 h",
+                &idle
+            ),
+            "Waiting for gradle slot: 2nd in line, held by #2542 (waiting for a node, running nothing) for 2 h"
+        );
+        let none = std::collections::BTreeSet::new();
+        let t = "held by #2542 for 2 h";
+        assert_eq!(annotate_wait(t, &none), t);
+    }
+
+    #[test]
+    fn the_missing_toolchain_alert_names_the_suite_the_need_and_the_nodes() {
+        let needed = needed_words("compose-ui", &["jdk21".to_string()]);
+        assert_eq!(needed, vec!["java".to_string(), "jdk21".to_string()]);
+        let t = toolchain_text("reelvault", "compose-ui", &needed, &["marmot".to_string()]);
+        assert!(t.contains("reelvault") && t.contains("compose-ui"), "{t}");
+        assert!(
+            t.contains("java, jdk21") && t.contains("node marmot"),
+            "{t}"
+        );
+        assert!(
+            t.contains("GitHub setup") && t.contains("skip the suite"),
+            "{t}"
+        );
+        assert!(toolchain_text("p", "s", &needed, &[]).contains("no node taking"));
+    }
 
     fn cand(nid: &str, usable: bool, covers: bool, free: u32) -> Cand {
         Cand {

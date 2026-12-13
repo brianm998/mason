@@ -4690,11 +4690,15 @@ impl Broker {
             .iter()
             .map(|(name, c)| {
                 let slots = if c.kind == Kind::Machine {
+                    let idle = crate::nodewait::idle_tasks();
                     self.locks
                         .slots(name, c.units)
                         .into_iter()
                         .map(|s| match s {
-                            Some(h) => json!({"held_by": h.label, "since_ms": h.since_ms}),
+                            Some(h) => json!({
+                                "held_by": crate::nodewait::annotate_holder(&h.label, &idle),
+                                "since_ms": h.since_ms
+                            }),
                             None => json!(null),
                         })
                         .collect::<Vec<_>>()
