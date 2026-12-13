@@ -1459,6 +1459,8 @@ pub fn status_lines(d: &Daemon, now: u64) -> Vec<String> {
         if !p.waiting_for.is_empty() {
             out.push(format!("waiting for: {}", p.waiting_for));
         }
+        // Never a reason to hold the update: only a warning that a monitor will be refused.
+        out.extend(crate::monitor_lockout::lines_for(d, &p.target));
         if p.latest_ms > now {
             out.push(format!(
                 "goes at {} at the latest",

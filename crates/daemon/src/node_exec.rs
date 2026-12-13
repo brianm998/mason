@@ -104,6 +104,8 @@ fn load_result(dir: &Path, id: &str) -> Option<(String, Finished)> {
             stop: None,
             ran_ms: v["ran_ms"].as_u64(),
             phase: v["phase"].as_str().map(str::to_string),
+            run_s: None,
+            timeout_min: None,
             ran_on: v["ran_on"].as_str().unwrap_or_default().to_string(),
             parts: vec![],
             missing: vec![],
@@ -1335,6 +1337,8 @@ pub fn follow(
             .as_str()
             .filter(|p| matches!(*p, "build" | "run"))
             .map(str::to_string),
+        run_s: Some(run_s),
+        timeout_min: None,
         ran_on: format!(
             "{}, {}",
             ran_on(&name, &arch, build_s + run_s),

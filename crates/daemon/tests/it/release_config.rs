@@ -48,8 +48,8 @@ fn the_draft_reads_release_toml_from_the_base_commit() {
         "mode = \"direct\"\nwindow = \"30s\"\n",
         &[(".mason/release.toml", GOOD)],
     );
-    // `git show` output is read without its trailing newline.
-    assert_eq!(draft_release(&w), GOOD.trim_end());
+    // The file is read byte for byte, final newline included.
+    assert_eq!(draft_release(&w), GOOD);
     let w = world("mode = \"direct\"\nwindow = \"30s\"\n", &[]);
     assert_eq!(draft_release(&w), "", "no file reads as empty");
 }
