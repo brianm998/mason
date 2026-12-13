@@ -666,9 +666,8 @@ fun StandingRow(model: MonitorModel, grant: StandingApproval, nowMs: Long) {
 
 /** The small notice on Home while any standing approval is on, with Turn off, so it is never forgotten. */
 @Composable
-fun StandingNotice(model: MonitorModel) {
+fun StandingNotice(model: MonitorModel, now: Long) {
     val theme = LocalTheme.current
-    val now = rememberDaemonNow(model)
     Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         model.standingApprovals.forEach { g ->
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {

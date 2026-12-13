@@ -75,7 +75,7 @@ class StandingApprovalUiTest {
             CompositionLocalProvider(LocalTheme provides theme) {
                 Column {
                     StandingRow(m, m.standingApprovals[0], 0)
-                    StandingNotice(m)
+                    StandingNotice(m, 0)
                 }
             }
         }
