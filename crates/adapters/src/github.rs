@@ -88,6 +88,10 @@ pub struct GitHub {
     last_read: Arc<std::sync::Mutex<Option<ReadRuns>>>,
     /// `(commit, branch)` whose runs were disowned: left out of the commit's state.
     disowned: Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>,
+    /// Runs `trigger` adopted: `(branch, run id)` of a run of the pushed commit that was already
+    /// on the ref. They count in the verdict even when the floor, read before the push, is at
+    /// or above them (a daemon that restarted reuses its ref name; #2610).
+    adopted: Arc<std::sync::Mutex<std::collections::HashSet<(String, u64)>>>,
 }
 
 /// What `status_detail` read of a commit's runs while they were unfinished.
@@ -201,6 +205,7 @@ impl GitHub {
             cap_hit: Default::default(),
             last_read: Default::default(),
             disowned: Default::default(),
+            adopted: Default::default(),
         }
     }
 
@@ -1483,11 +1488,20 @@ impl BuildSystemAdapter for GitHub {
                     }
                     if r["head_sha"].as_str() == Some(sha) {
                         // A run cancelled earlier is no verdict to wait on.
-                        adopt |= r["status"] != "completed"
+                        let own = r["status"] != "completed"
                             || !matches!(
                                 r["conclusion"].as_str(),
                                 Some("cancelled" | "stale" | "startup_failure")
                             );
+                        if own {
+                            if let Some(id) = r["id"].as_u64() {
+                                self.adopted
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert((branch.to_string(), id));
+                            }
+                        }
+                        adopt |= own;
                     } else if r["status"] != "completed" && may_cancel(r) {
                         if let Some(id) = r["id"].as_u64() {
                             // Best effort: a stale run that stays costs minutes, not a verdict.
@@ -1581,6 +1595,18 @@ impl BuildSystemAdapter for GitHub {
         *self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
+    /// A run counts when it is newer than the floor, or `trigger` adopted it (same commit, same
+    /// ref). The run is already filtered to `branch` and the commit by the caller.
+    fn counts(&self, branch: &str, r: &Value, floor: u64) -> bool {
+        let id = r["id"].as_u64().unwrap_or(0);
+        id > floor
+            || self
+                .adopted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(branch.to_string(), id))
+    }
+
     fn runs_floor(&self, git_ref: &str) -> Result<u64, ApiError> {
         let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
         let v = self.json(Request::get(
@@ -1607,9 +1633,7 @@ impl BuildSystemAdapter for GitHub {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|r| {
-                r["head_branch"].as_str() == Some(branch) && r["id"].as_u64().unwrap_or(0) > floor
-            })
+            .filter(|r| r["head_branch"].as_str() == Some(branch) && self.counts(branch, r, floor))
             .cloned()
             .collect();
         if runs.is_empty() {
@@ -1639,9 +1663,7 @@ impl BuildSystemAdapter for GitHub {
         let runs: Vec<Value> = self
             .owned(run, all)
             .into_iter()
-            .filter(|r| {
-                r["head_branch"].as_str() == Some(branch) && r["id"].as_u64().unwrap_or(0) > floor
-            })
+            .filter(|r| r["head_branch"].as_str() == Some(branch) && self.counts(branch, r, floor))
             .collect();
         let status = self.commit_status(run)?;
         let failed = status.failed();
