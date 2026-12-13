@@ -9441,7 +9441,7 @@ impl Runner {
         // A sub-batch that was green on R: run what the red round had not proven (with lint and
         // the build) and land it.
         let finish = |half: &[u64]| -> plan::Finished {
-            use plan::Finished as F;
+            use mason_landing::plan::Finished as F;
             if halt() {
                 return F::Left;
             }
