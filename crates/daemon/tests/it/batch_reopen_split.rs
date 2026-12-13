@@ -54,9 +54,11 @@ fn state_of(s: &Scratch, id: u64) -> Value {
 
 #[test]
 fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_again() {
-    let root = std::env::temp_dir().join(format!("mason-2089-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let s = Scratch::new("true", script(&root.join("first")));
+    let marker = tempfile::Builder::new()
+        .prefix("mason-2089-")
+        .tempdir()
+        .unwrap();
+    let s = Scratch::new("true", script(&marker.path().join("first")));
     let extra = format!(
         "{}[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"echo green\"\npoll_s = 1\n",
         host_section(&s, false, false)
@@ -104,6 +106,7 @@ fn a_red_batch_killed_mid_split_is_reopened_and_no_subset_with_a_verdict_runs_ag
         assert!(Instant::now() < end, "the injected crash never happened");
         std::thread::sleep(Duration::from_millis(50));
     }
+    let _marker = &marker;
     let _first = first;
     let mut second = s.masond(&[], &[]);
     let started = Instant::now();
