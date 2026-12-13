@@ -3389,18 +3389,29 @@ pub fn split_for_grant(
     rs
 }
 
+/// Does a resource of a run's needs survive its being placed off this machine? Only the
+/// agents' sessions (`llm:`), device pools and what the run's own `units` name (a node's, the
+/// runner pool's) do: every other slot (`compile`, `test-suite`, `test-small`, `gradle`, any
+/// resource the project declares) guards work on this Mac, and a run waiting on a node or
+/// GitHub does none (#2556).
+fn survives_placement(name: &str) -> bool {
+    name.starts_with("llm:")
+        || name.starts_with("device:")
+        || name.starts_with("node:")
+        || mason_scheduler::is_gha_pool(name)
+}
+
 /// `needs` without the machine's slots, plus `units`.
 pub fn with_units(
     needs: &mason_scheduler::Needs,
     units: std::collections::BTreeMap<String, u32>,
 ) -> mason_scheduler::Needs {
-    const MACHINE: [&str; 3] = ["compile", "test-suite", "test-small"];
     let mut out = mason_scheduler::Needs {
         exclusive: false,
         amounts: needs
             .amounts
             .iter()
-            .filter(|(k, _)| !MACHINE.contains(&k.as_str()))
+            .filter(|(k, _)| survives_placement(k))
             .map(|(k, v)| (k.clone(), *v))
             .collect(),
         flex: false,
@@ -10357,6 +10368,18 @@ mod tests {
         assert_eq!(
             units_for("macos-latest", 1),
             BTreeMap::from([("gha".to_string(), 1), ("gha-macos".to_string(), 1)])
+        );
+        // A slot the project declares (`gradle`) guards work on this Mac too: a run placed on a
+        // node or GitHub holds none of it while it waits there (#2556).
+        let needs = mason_scheduler::Needs::of(&[("gradle", 1), ("device:x", 1)]);
+        assert_eq!(
+            with_units(&needs, units_for("ubuntu-latest", 1)).amounts,
+            BTreeMap::from([("device:x".to_string(), 1), ("gha".to_string(), 1)])
+        );
+        let node = BTreeMap::from([(crate::nodes::resource("n1"), 1)]);
+        assert_eq!(
+            with_units(&mason_scheduler::Needs::of(&[("gradle", 1)]), node.clone()).amounts,
+            node
         );
         // The machine's slots are replaced, other needs stay.
         let needs =
