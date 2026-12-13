@@ -120,6 +120,8 @@ final class URLSessionSocket: MonitorSocket {
         }
     }
 
+    var refusal: Int? { (task?.response as? HTTPURLResponse)?.statusCode }
+
     func close() {
         task?.cancel(with: .goingAway, reason: nil)
         session.invalidateAndCancel()

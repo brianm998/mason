@@ -65,6 +65,7 @@ mod tests {
             baseline_failing: None,
             failing_errors: &[],
             quarantined: &[],
+            finished: true,
         }) {
             RedClass::Environmental { signature, .. } => Some(signature),
             _ => None,
