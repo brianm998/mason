@@ -73,19 +73,49 @@ pub fn is_transient(e: &str) -> bool {
     !refused(e) && (is_network(e) || e.to_ascii_lowercase().contains("remote rejected"))
 }
 
-/// Said by cargo, git and ssh themselves when a fetch fails, on a line of its own, near the
-/// line that names the cause ("Could not resolve host"). A test's own message never has them.
-const TOOL_FAILED: [&str; 9] = [
+/// Said by cargo when it cannot fetch the registry index or a crate, on a line of its own near the
+/// line that names the cause ("Could not resolve host"). Counted in a script's indented output
+/// too (`    | `): that is cargo run by an exit script.
+const CARGO_FAILED: [&str; 5] = [
     "unable to update registry",
     "failed to download",
     "download of config.json failed",
     "curl failed",
-    "fatal: unable to access",
     "spurious network error",
+];
+
+/// Said by git and ssh when a fetch fails. MASON's own tests and exit scripts run git against
+/// broken or missing remotes on purpose, so these count only on a line the suite itself printed
+/// at the start of the line, never in a script's indented output.
+const GIT_FAILED: [&str; 4] = [
+    "fatal: unable to access",
     "failed to fetch into",
     "could not read from remote repository",
     "ssh: could not resolve",
 ];
+
+/// The lines of a suite's log that are not a failing Rust test's captured output: libtest prints
+/// each failing test's stdout/stderr between `---- name stdout ----` and the next such header,
+/// the `failures:` list or `test result:`. What a test printed is the product talking, even when
+/// it says a host could not be resolved.
+fn outside_captures(output: &str) -> Vec<&str> {
+    let mut in_capture = false;
+    let mut kept = vec![];
+    for line in output.lines() {
+        let t = line.trim();
+        if t.starts_with("---- ") && (t.ends_with(" stdout ----") || t.ends_with(" stderr ----")) {
+            in_capture = true;
+            continue;
+        }
+        if in_capture && (t == "failures:" || t.starts_with("test result:")) {
+            in_capture = false;
+        }
+        if !in_capture {
+            kept.push(line);
+        }
+    }
+    kept
+}
 
 /// The line of a suite's log that says it could not reach the network, if one does: one at the
 /// end of the log, or one that [`tool_failure`] finds. Narrower than [`is_network`]: "timed out"
@@ -113,14 +143,16 @@ fn cause(line: &str) -> Option<String> {
 /// lines. A test that merely mentions a host never says what the tools say, so this is safe to
 /// ask of a run that names failing tests.
 pub fn tool_failure(output: &str) -> Option<String> {
-    let by_tool = output.lines().any(|line| {
+    let kept = outside_captures(output);
+    let by_tool = kept.iter().any(|line| {
         let l = line.to_ascii_lowercase();
-        TOOL_FAILED.iter().any(|m| l.contains(m))
+        CARGO_FAILED.iter().any(|m| l.contains(m))
+            || (!line.starts_with(char::is_whitespace) && GIT_FAILED.iter().any(|m| l.contains(m)))
     });
-    if !by_tool || output.lines().any(refused) {
+    if !by_tool || kept.iter().any(|l| refused(l)) {
         return None;
     }
-    output.lines().rev().find_map(cause)
+    kept.iter().rev().find_map(|l| cause(l))
 }
 
 /// Said by an agent CLI that could not reach its API: Node's error codes and the CLI's own
@@ -320,6 +352,44 @@ mod tests {
             tool_failure("not ok 1 - a: Could not resolve host: x\n"),
             None
         );
+    }
+
+    #[test]
+    fn what_a_failing_test_or_a_script_printed_about_git_is_not_the_network() {
+        // A failing Rust test whose captured output has git's and cargo's own words.
+        let captured = concat!(
+            "running 2 tests\ntest a::b ... FAILED\ntest a::c ... ok\n\nfailures:\n\n",
+            "---- a::b stdout ----\n",
+            "fatal: unable to access 'https://x.invalid/r.git/': Could not resolve host: x.invalid\n",
+            "error: unable to update registry `crates-io`\n  curl failed\n",
+            "  Could not resolve host: index.crates.io\n\n",
+            "failures:\n    a::b\n\ntest result: FAILED. 1 passed; 1 failed\n",
+        );
+        assert_eq!(tool_failure(captured), None);
+        // An exit script that runs git against a remote that is not there, on purpose.
+        let script = concat!(
+            "    | fatal: unable to access 'https://x.invalid/r.git/': ",
+            "Could not resolve host: x.invalid\n",
+            "FAIL s1\nexit-scripts: 0 passed, 1 failed, 0 not run\n",
+        );
+        assert_eq!(tool_failure(script), None);
+        // git's own failure on a line of the suite's own is still the network.
+        let own = concat!(
+            "fatal: unable to access 'https://github.com/o/r.git/': ",
+            "Could not resolve host: github.com\nFAIL s1\n",
+        );
+        assert!(tool_failure(own).unwrap().contains("github.com"));
+        // cargo run by an exit script, indented, still is.
+        let script_cargo = concat!(
+            "    | error: failed to get `base64` as a dependency\n",
+            "    |   unable to update registry `crates-io`\n",
+            "    |   curl failed\n",
+            "    |   [6] Could not resolve host: index.crates.io\n",
+            "FAIL s65\n",
+        );
+        assert!(tool_failure(script_cargo)
+            .unwrap()
+            .contains("index.crates.io"));
     }
 
     #[test]
