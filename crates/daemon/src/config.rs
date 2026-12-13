@@ -1952,6 +1952,9 @@ pub struct ProjectCfg {
     /// Present when this project is MASON's own repository (`[self]`): its changes
     /// to gates and the like stop for the owner, and its self-tasks are limited.
     pub self_cfg: Option<SelfCfg>,
+    /// A project without `[self]` holds changes to `.mason/**` and `.github/workflows/**` for
+    /// the owner (`protect_minimal`, default true; task 2396).
+    pub protect_minimal: bool,
     /// The provider account this project's agent steps use (`account` in the
     /// overlay). Filled for real by `load_projects`, which knows the accounts.
     pub account: String,
@@ -3719,6 +3722,10 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         overlay_text: text.to_string(),
         services: parse_services(id, &doc)?,
         self_cfg: parse_self(id, &doc)?,
+        protect_minimal: doc
+            .get("protect_minimal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
     })
 }
 

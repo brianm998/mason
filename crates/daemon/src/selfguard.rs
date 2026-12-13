@@ -13,6 +13,9 @@
 //!   one goes back to the agent. The owner can approve a task's protected-only change in
 //!   advance (`mason task approve-protected`); that never covers a weakening finding or an
 //!   unreadable change. An unreadable change waits for the owner whatever `holds` says.
+//! - **Every other project** (task 2396). A project without `[self]` holds a change to
+//!   `.mason/**` or `.github/workflows/**` for the owner (`protect::MINIMAL_PROTECTED`), with no
+//!   weakening scan and no limits. The registration key `protect_minimal = false` turns it off.
 //! - **Limits.** Open self-tasks (not those held behind a blocker, nor proposed ones), tasks per week and agent steps per period are
 //!   capped for the work MASON starts for itself (agent proposals, self-filed fixes,
 //!   outside issues); filing past a cap is refused with the number and the limit.
@@ -268,10 +271,11 @@ pub fn set_protected_approval(
     // A submitted branch (`mason task submit`) is held for protected paths in any project.
     let submitted = crate::submit::is_submitted(d, task.0);
     let cfg = p.self_cfg.as_ref();
-    if cfg.is_none() && !submitted {
+    if cfg.is_none() && !submitted && !p.protect_minimal {
         return Err((
             409,
-            "this project has no protected files (no [self] section)".into(),
+            "this project has no protected files (no [self] section, and protect_minimal = false)"
+                .into(),
         ));
     }
     d.store
@@ -287,13 +291,13 @@ pub fn set_protected_approval(
     );
     d.landing().wake();
     d.poke();
-    Ok(
-        if submitted || cfg.is_some_and(|c| c.holds == crate::config::Holds::Owner) {
-            "in effect: holds = owner"
-        } else {
-            "none: holds = review (set explicitly)"
-        },
-    )
+    Ok(if cfg.is_none() && p.protect_minimal {
+        "in effect: minimal protected set"
+    } else if submitted || cfg.is_some_and(|c| c.holds == crate::config::Holds::Owner) {
+        "in effect: holds = owner"
+    } else {
+        "none: holds = review (set explicitly)"
+    })
 }
 
 /// The most hours a standing approval can be given for; longer means `None` (until turned off).
@@ -451,9 +455,27 @@ pub fn wait_for_resolution_hold(c: &Ctx, head: &str) -> Gate {
 /// job resolved once; the diff, the hold and the pin all use it.
 pub fn gate(c: &Ctx, head: &str) -> Gate {
     let Some(cfg) = c.project.self_cfg.clone() else {
-        return Gate::Go;
+        // Any other project: only the minimal set waits for the owner, with no weakening scan
+        // and no limits (task 2396). `protect_minimal = false` keeps the old "no guard".
+        if !c.project.protect_minimal {
+            return Gate::Go;
+        }
+        return gate_with(c, minimal_cfg(), head, protect::ProtectSet::Minimal);
     };
-    gate_with(c, cfg, head)
+    gate_with(c, cfg, head, protect::ProtectSet::Full)
+}
+
+/// The settings a project without `[self]` is judged under: holds for the owner, no extra globs.
+fn minimal_cfg() -> SelfCfg {
+    SelfCfg {
+        protect: vec![],
+        max_open: 0,
+        per_week: 0,
+        max_steps: 0,
+        period_h: 0,
+        cooldown_h: 0,
+        holds: crate::config::Holds::Owner,
+    }
 }
 
 /// The gate for a branch handed over with `mason task submit` (task 2202), run before its test
@@ -465,19 +487,21 @@ pub fn gate(c: &Ctx, head: &str) -> Gate {
 /// A hold approved by "review" never lets the branch's own workflows run in its checks
 /// ([`crate::submit::workflows_from_branch`]): that still takes a person's approval (decision 2019).
 pub fn gate_submitted(c: &Ctx, head: &str) -> Gate {
-    let cfg = c.project.self_cfg.clone().unwrap_or(SelfCfg {
-        protect: vec![],
-        max_open: 0,
-        per_week: 0,
-        max_steps: 0,
-        period_h: 0,
-        cooldown_h: 0,
+    if let Some(cfg) = c.project.self_cfg.clone() {
+        return gate_with(c, cfg, head, protect::ProtectSet::Full);
+    }
+    if c.project.protect_minimal {
+        // Another project: the minimal set waits for the owner (task 2396), as ordinary tasks do.
+        return gate_with(c, minimal_cfg(), head, protect::ProtectSet::Minimal);
+    }
+    let cfg = SelfCfg {
         holds: crate::config::Holds::Review,
-    });
-    gate_with(c, cfg, head)
+        ..minimal_cfg()
+    };
+    gate_with(c, cfg, head, protect::ProtectSet::Full)
 }
 
-fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str) -> Gate {
+fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str, set: protect::ProtectSet) -> Gate {
     let d = &c.d;
     let owner_decides = cfg.holds == crate::config::Holds::Owner;
     let ch = match change_of(&c.project, head) {
@@ -500,7 +524,7 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str) -> Gate {
             );
         }
     };
-    let found = protect::inspect_changed(&ch.files, &ch.diff, &cfg.protect);
+    let found = protect::inspect_changed_in(set, &ch.files, &ch.diff, &cfg.protect);
     if found.clean() {
         let _ = d.store.clear_hold(c.task.0);
         return Gate::Go;
@@ -623,11 +647,19 @@ pub(crate) fn wait_for_owner(
     let before = if early { " before its tests" } else { "" };
     let on = format!("waiting for your approval of {short}{before}: {why}");
     let key = format!("self-hold:{}", c.task.0);
+    let what = if c.project.self_cfg.is_some() {
+        "changes MASON's own rules".to_string()
+    } else {
+        format!(
+            "changes {}'s pipeline files (`.mason/**` or `.github/workflows/**`)",
+            c.project.id
+        )
+    };
     d.landing().raise(
         c.project_id,
         &key,
         "needs_you",
-        &format!("Task #{} changes MASON's own rules and waits for your approval of {short}{before}: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change, or `mason approve-protected-always --project {} --for 4h` for every one in the project.", c.task.0, c.task.0, c.task.0, c.project.id),
+        &format!("Task #{} {} and waits for your approval of {short}{before}: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change, or `mason approve-protected-always --project {} --for 4h` for every one in the project.", c.task.0, what, c.task.0, c.task.0, c.project.id),
     );
     d.poke();
     let waited = c.emit(EventKind::WaitStarted {
