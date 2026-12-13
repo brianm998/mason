@@ -99,6 +99,19 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
     });
     v["can_set_priority"] = json!(t.state.priority_changeable());
     if detail {
+        // Every state the task entered, with how long it stayed (the last: until now).
+        let now = w.now.0;
+        v["states"] = Value::Array(
+            t.state_log
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let end = t.state_log.get(i + 1).map_or(now, |n| n.at.0);
+                    json!({"state": state_name(m.state), "at": m.at.0,
+                           "ms": end.saturating_sub(m.at.0)})
+                })
+                .collect(),
+        );
         // The task health badge, from the same row every view carries (#2206).
         if let Some(b) = crate::views::Ctx::new(d, w).row(t).badge {
             v["badge"] = json!({
@@ -6299,6 +6312,30 @@ async fn landed_view(
     Ok(Json(v))
 }
 
+/// The state history of the tasks (debugging and tooling): `?project=` filters, `?span_ms=` sets
+/// the window (default 24 hours).
+async fn timeline_view(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let project = q.get("project").cloned().unwrap_or_default();
+    let span: u64 = q.get("span_ms").and_then(|x| x.parse().ok()).unwrap_or(0);
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || {
+            let w = d2.world().map_err(store_err)?;
+            let mut ctx = crate::views::Ctx::new(&d2, &w);
+            ctx.timeline_span_ms = span;
+            let g = crate::timeline_view::timeline(&ctx, &project);
+            serde_json::to_value(&g)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
 /// The runs MASON has on GitHub (`mason remote runs`): the home view's GitHub section.
 async fn remote_runs_get(
     Shared(d): Shared<Arc<Daemon>>,
@@ -7158,6 +7195,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/views/home", get(home_view))
         .route("/views/task_graph", get(task_graph_view))
         .route("/views/landed", get(landed_view))
+        .route("/views/timeline", get(timeline_view))
         .route("/targets", get(targets))
         .route("/health", get(health))
         .route("/digest", get(digest))

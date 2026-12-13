@@ -1,0 +1,40 @@
+{
+  "project": "scratch",
+  "fromMs": "1795913600000",
+  "nowMs": "1796000000000",
+  "tasks": [
+    {
+      "id": "16",
+      "key": "#16",
+      "title": "Failed once",
+      "project": "scratch",
+      "priority": "urgent",
+      "spans": [
+        {
+          "state": "queued",
+          "startMs": "1795917200000",
+          "endMs": "1795917380000"
+        },
+        {
+          "state": "developing",
+          "startMs": "1795917380000",
+          "endMs": "1795919000000"
+        },
+        {
+          "state": "failed",
+          "startMs": "1795919000000",
+          "endMs": "1795920200000"
+        },
+        {
+          "state": "developing",
+          "startMs": "1795920200000",
+          "endMs": "1795921400000"
+        },
+        {
+          "state": "testing",
+          "startMs": "1795921400000"
+        }
+      ]
+    }
+  ]
+}

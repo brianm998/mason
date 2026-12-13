@@ -335,6 +335,7 @@ mod taskedit;
 mod telemetry;
 mod test_step_own_exits;
 mod testing;
+mod timeline;
 mod tool_errors;
 mod tracker;
 mod triage;
