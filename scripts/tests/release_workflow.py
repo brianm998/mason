@@ -222,7 +222,13 @@ def check(path):
                 p.append(f"{jn}: the install.sh step does not install minisign")
             if "MASON_MINISIGN_PUBKEY" not in run:
                 p.append(f"{jn}: the install.sh step does not set MASON_MINISIGN_PUBKEY")
-            if not re.search(r"minisign -G\b(?![^\n]*-E\b)[^\n]*-W", run) or "minisign -S" not in run:
+            # Homebrew's minisign 2 needs -E for an Ed25519 key (install.sh refuses its SLH-DSA
+            # default); apt's minisign 0.11 has no -E at all.
+            if "brew install minisign" in run:
+                keygen = r"minisign -G\b(?=[^\n]*-E\b)[^\n]*-W"
+            else:
+                keygen = r"minisign -G\b(?![^\n]*-E\b)[^\n]*-W"
+            if not re.search(keygen, run) or "minisign -S" not in run:
                 p.append(f"{jn}: the install.sh step does not sign SHA256SUMS with a throwaway key")
             if "SHA256SUMS.minisig" not in run or "then" not in run.split("install.sh", 1)[1]:
                 p.append(f"{jn}: the install.sh step has no refusal check without the signature")
