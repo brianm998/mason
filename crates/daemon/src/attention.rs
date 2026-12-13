@@ -1023,35 +1023,74 @@ fn file_missing_fixes(d: &Arc<Daemon>, now: u64) {
         let Some(pid) = entry_project(d, &w, &r) else {
             continue;
         };
-        let Some(name) = d.projects().get(&pid).map(|p| p.id.clone()) else {
-            continue;
-        };
-        let suite = crate::baselift::base_suite(&r.suite);
-        let cmd = d
-            .current_def(pid)
-            .testing
-            .suites
-            .iter()
-            .find(|s| s.name == suite)
-            .map_or_else(
-                || format!("(the command of `{suite}`)"),
-                |s| s.command.clone(),
-            );
-        let seen = crate::basecheck::Seen {
-            project: pid,
-            project_name: &name,
-            task: 0,
-            step: &r.suite,
-            base: &r.first_base,
-            cmd: &cmd,
-            log_tail: "(none kept: filed because the known-red entry had no fix task)",
-            run: None,
-            follows: None,
-        };
-        if let Some(n) = crate::basecheck::fix_entry(d, &r.suite, &seen, &r.test) {
+        let log = "(none kept: filed because the known-red entry had no fix task)";
+        if let Some(n) = file_entry_fix(d, pid, &r, log, None) {
             tracing::info!(suite = %r.suite, test = %r.test, task = n, "filed the fix of a known-red entry");
         }
     }
+}
+
+/// File (or find) the fix task of one known-red entry and point the entry at it. `follows` is a
+/// landed or failed fix task the new one links.
+fn file_entry_fix(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    r: &mason_store::LedgerRow,
+    log_tail: &str,
+    follows: Option<u64>,
+) -> Option<u64> {
+    let name = d.projects().get(&pid).map(|p| p.id.clone())?;
+    let suite = crate::baselift::base_suite(&r.suite);
+    let cmd = d
+        .current_def(pid)
+        .testing
+        .suites
+        .iter()
+        .find(|s| s.name == suite)
+        .map_or_else(
+            || format!("(the command of `{suite}`)"),
+            |s| s.command.clone(),
+        );
+    let seen = crate::basecheck::Seen {
+        project: pid,
+        project_name: &name,
+        task: 0,
+        step: &r.suite,
+        base: &r.first_base,
+        cmd: &cmd,
+        log_tail,
+        run: None,
+        follows,
+    };
+    crate::basecheck::fix_entry(d, &r.suite, &seen, &r.test)
+}
+
+/// A project frozen over its ceiling with no fix task in sight: for each entry whose fix task is
+/// not open (none, gone, failed, canceled, or landed with the test still red after its re-run),
+/// file an urgent fix at once, linking the old task and carrying the re-run's note. Entries
+/// with an open fix are left alone (#2655). Whether anything was filed.
+fn file_freeze_fixes(d: &Arc<Daemon>, w: &mason_engine::World, pid: ProjectId, now: u64) -> bool {
+    let Some(name) = d.projects().get(&pid).map(|p| p.id.clone()) else {
+        return false;
+    };
+    let mut any = false;
+    for r in d.store.ledger().unwrap_or_default() {
+        if r.source != "base" || r.expires_at <= now || r.project != name {
+            continue;
+        }
+        let state = r
+            .fix_task
+            .and_then(|n| w.tasks.get(&TaskId(n)))
+            .map(|t| t.state);
+        if state.is_some_and(|s| !s.is_terminal()) {
+            continue;
+        }
+        let log = format!("{}\n{}", r.note, r.first_error);
+        if file_entry_fix(d, pid, &r, log.trim(), r.fix_task).is_some() {
+            any = true;
+        }
+    }
+    any
 }
 
 /// The periodic pass: file what a stale known-red entry lacks, hold landing to the known-red
@@ -1059,6 +1098,7 @@ fn file_missing_fixes(d: &Arc<Daemon>, now: u64) {
 pub fn alert_pass(d: &Arc<Daemon>) -> (Vec<String>, Vec<String>) {
     file_missing_fixes(d, now_ms());
     known_red_ceiling_pass(d, now_ms());
+    crate::suites::resume_owed_reruns(d);
     sync_alerts(d)
 }
 
@@ -1129,18 +1169,36 @@ pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
         };
         if n > max {
             let reason = format!("{n} known-red entries exceed known_red_max = {max}");
-            let fix = d
-                .store
-                .ledger()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|r| r.source == "base" && r.expires_at > now && r.project == p.id)
-                .filter_map(|r| r.fix_task)
-                .find(|n| {
-                    w.tasks.get(&TaskId(*n)).is_some_and(|t| {
-                        !matches!(t.state, State::Landed | State::Canceled | State::Failed)
+            let moving_fix = |w: &mason_engine::World| {
+                d.store
+                    .ledger()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| r.source == "base" && r.expires_at > now && r.project == p.id)
+                    .filter_map(|r| r.fix_task)
+                    .find(|n| {
+                        w.tasks.get(&TaskId(*n)).is_some_and(|t| {
+                            !matches!(t.state, State::Landed | State::Canceled | State::Failed)
+                        })
                     })
-                });
+            };
+            let mut fix = moving_fix(&w);
+            if fix.is_none() {
+                // A landed fix still owing its re-run: run it first, and keep landing open
+                // meanwhile (nothing could pass the freeze; the re-run costs no session).
+                if owed_for_project(d, &p.id) {
+                    if d.store.clear_known_red_freeze(&p.id).unwrap_or(false) {
+                        d.landing.wake();
+                    }
+                    continue;
+                }
+                // Still red, or the fix failed or is gone: start an urgent fix at once.
+                if file_freeze_fixes(d, &w, *pid, now) {
+                    if let Ok(w2) = d.world() {
+                        fix = moving_fix(&w2);
+                    }
+                }
+            }
             let _ = d.store.set_known_red_freeze(&p.id, &reason, fix, now);
             d.landing.wake();
         } else if d.store.clear_known_red_freeze(&p.id).unwrap_or(false) {
@@ -1426,6 +1484,62 @@ fn wait_alerts(d: &Daemon) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// Whether a landed fix task of an entry of `project` still owes its ledger re-run.
+fn owed_for_project(d: &Daemon, project: &str) -> bool {
+    let owed = crate::suites::owed_reruns(d);
+    d.store
+        .ledger()
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r.project == project && owed.iter().any(|(_, s, t)| *s == r.suite && *t == r.test))
+}
+
+/// A project over its `known_red_max` whose fix tasks have all landed: landing is not held, but
+/// the entries wait on their re-runs. Names the oldest entry whose re-run is still owed.
+fn ceiling_alerts(d: &Daemon, w: &mason_engine::World) -> Vec<(String, String, String)> {
+    let now = now_ms();
+    let counts = known_red_counts(d, w, now);
+    let owed = crate::suites::owed_reruns(d);
+    let ledger = d.store.ledger().unwrap_or_default();
+    let mut out = vec![];
+    for (_, p) in d.projects() {
+        let n = counts.get(&p.id).copied().unwrap_or(0);
+        let max = known_red_max_of(&p.id);
+        if n <= max {
+            continue;
+        }
+        let open_fix = ledger
+            .iter()
+            .filter(|r| r.source == "base" && r.expires_at > now && r.project == p.id)
+            .filter_map(|r| r.fix_task)
+            .any(|n| {
+                w.tasks.get(&TaskId(n)).is_some_and(|t| {
+                    !matches!(t.state, State::Landed | State::Canceled | State::Failed)
+                })
+            });
+        if open_fix || !owed_for_project(d, &p.id) {
+            continue;
+        }
+        let oldest = owed.iter().find(|(_, s, t)| {
+            ledger
+                .iter()
+                .any(|r| &r.suite == s && &r.test == t && r.project == p.id)
+        });
+        let named = oldest.map_or(String::new(), |(f, s, t)| {
+            format!("; oldest: {s} {t}, fix #{f}")
+        });
+        out.push((
+            format!("frozen-rerun:{}", p.id),
+            "landing".to_string(),
+            format!(
+                "{}: frozen: {n} entries waiting on their re-runs (known_red_max = {max}); every fix task has landed, so landing is not held{named}",
+                p.id
+            ),
+        ));
+    }
+    out
+}
+
 /// A project's base is frozen: its post-land tier went red and only the fix task may land.
 /// Names the reason, how long, and the fix task with its state; when that task has failed or
 /// been canceled nothing will lift the freeze, so it says so and gives the commands.
@@ -1616,6 +1730,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(bursts);
     out.extend(d.landing().attention());
     out.extend(freeze_alerts(d, &w));
+    out.extend(ceiling_alerts(d, &w));
     out.extend(wait_alerts(d));
     out.extend(
         d.broker

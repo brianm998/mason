@@ -10029,20 +10029,105 @@ fn owe_scopes(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String], reaso
     }
 }
 
+/// The `~ledger` re-runs this process started: the fix task and when (ms). A re-run that is
+/// still running is not started twice, and one that settled nothing waits an hour.
+static LEDGER_RERUNS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+
+const LEDGER_RETRY_MS: u64 = 3_600_000;
+
+/// The note [`ledger_run`] leaves on an entry whose fix landed and whose test is still red.
+fn reopened_note_of(fix: u64) -> String {
+    format!("task #{fix} landed but this test is still red")
+}
+
+/// The fix tasks whose landed fix still owes a ledger re-run: a base or exhausted entry naming a
+/// landed task, not already reopened by a re-run of that task, oldest entry first (#2655).
+pub fn owed_reruns(d: &Daemon) -> Vec<(u64, String, String)> {
+    let Ok(w) = d.world() else { return vec![] };
+    let mut rows: Vec<_> = d
+        .store
+        .ledger()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.source != "owner" && r.source != "flaky")
+        .filter_map(|r| {
+            let n = r.fix_task?;
+            let landed = w
+                .tasks
+                .get(&TaskId(n))
+                .is_some_and(|t| t.state == State::Landed);
+            (landed && !r.note.starts_with(&reopened_note_of(n))).then_some((r.at, n, r))
+        })
+        .collect();
+    rows.sort_by_key(|(at, n, _)| (*at, *n));
+    rows.into_iter()
+        .map(|(_, n, r)| (n, r.suite, r.test))
+        .collect()
+}
+
+/// Start the re-run of `task`'s ledger entries on its own thread, unless one is running or (when
+/// not `fresh`) one was tried within the last hour. Whether a thread was started.
+fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> bool {
+    {
+        let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        if let Some(r) = l.iter().find(|r| r.0 == task.0) {
+            if r.2 || (!fresh && now.saturating_sub(r.1) < LEDGER_RETRY_MS) {
+                return false;
+            }
+        }
+        l.retain(|r| r.0 != task.0);
+        l.push((task.0, now, true));
+    }
+    let d2 = d.clone();
+    let started = std::thread::Builder::new()
+        .name(format!("ledger-{}", task.0))
+        .spawn(move || {
+            match ledger_run(&d2, task) {
+                Ok(m) => tracing::info!(task = task.0, "{m}"),
+                Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
+            }
+            let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = l.iter_mut().find(|r| r.0 == task.0) {
+                r.1 = now_ms();
+                r.2 = false;
+            }
+        })
+        .is_ok();
+    if !started {
+        LEDGER_RERUNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|r| r.0 != task.0);
+    }
+    started
+}
+
+/// Start every owed ledger re-run that is not running. Called from the sweep, so a daemon that
+/// restarted mid-re-run picks them up again (#2655). Returns the tasks started.
+pub fn resume_owed_reruns(d: &Arc<Daemon>) -> Vec<u64> {
+    if d.is_shutting_down() {
+        return vec![];
+    }
+    let mut tasks: Vec<u64> = owed_reruns(d).into_iter().map(|(n, ..)| n).collect();
+    tasks.dedup();
+    let mut seen = std::collections::BTreeSet::new();
+    tasks.retain(|n| seen.insert(*n));
+    tasks
+        .into_iter()
+        .filter(|n| start_ledger_rerun(d, TaskId(*n), false))
+        .collect()
+}
+
 /// After a task lands, run what it skipped and asked to have run later.
 pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
-    // The ledger's tests this task was filed for run once at the new base.
+    // The ledger's tests this task was filed for run once at the new base. The re-run is owed
+    // until it settles, so a restart that kills it is made up for by `resume_owed_reruns`.
     if d.store.ledger().is_ok_and(|l| {
         l.iter()
             .any(|r| r.fix_task == Some(task.0) && r.source != "owner")
     }) {
-        let d2 = d.clone();
-        let _ = std::thread::Builder::new()
-            .name(format!("ledger-{}", task.0))
-            .spawn(move || match ledger_run(&d2, task) {
-                Ok(m) => tracing::info!(task = task.0, "{m}"),
-                Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
-            });
+        start_ledger_rerun(d, task, true);
     }
     // The commit this task landed, kept on each of its open debts: the task's branch may be
     // gone by the time a later green could close them.
@@ -10230,6 +10315,9 @@ fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
 /// ordinary run. `MASON_LEDGER_MIN_WAIT_S` in the daemon's environment overrides it.
 const LEDGER_MIN_WAIT_S: u64 = 120;
 
+/// How many runs one suite of a `~ledger` re-run may make while scripts are still not run.
+const LEDGER_CONTINUE_ROUNDS: u32 = 8;
+
 /// The floor [`LEDGER_MIN_WAIT_S`] stands for, given the override's value: anything but a
 /// whole number of seconds above zero leaves the default, as the tests' `floor_from` does.
 fn ledger_floor(over: Option<&str>) -> u64 {
@@ -10292,6 +10380,8 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         &format!("debt ledger re-run for #{}", task.0),
         &|| !d.is_shutting_down(),
     )?;
+    // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).
+    let _running = crate::update_plan::ledger_rerun_started();
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
     }
@@ -10364,38 +10454,73 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         let mut s = suite.clone();
         s.name = format!("{name}~ledger");
         s.min_tests = 1;
-        if let Some(t) = &suite.rerun {
-            s.command = t.replace(
-                "{tests}",
-                &tests.iter().map(|f| quote(f)).collect::<Vec<_>>().join(" "),
+        // What this suite still has to answer; an exit-scripts run that stops `out of time`
+        // continues with the scripts it never ran (#2655).
+        let mut remaining = tests.clone();
+        let mut early_red: Vec<String> = vec![];
+        let mut rounds = 0u32;
+        let r = loop {
+            // The exit scripts run only the ledger's scripts, not the suite's whole pick.
+            s.command = rerun_command(suite, &remaining, false);
+            tracing::info!(
+                task = task.0,
+                suite = %s.name,
+                "ledger run with MASON_TEST_MIN_WAIT_S={floor_s}"
             );
-        }
-        tracing::info!(
-            task = task.0,
-            suite = %s.name,
-            "ledger run with MASON_TEST_MIN_WAIT_S={floor_s}"
-        );
-        let began = std::time::Instant::now();
-        let r = run_suite(&who, &p.path, &lock, &def, &s, &wt, &tree, &mut |_| {});
-        // Only a run that ran and finished has a wall time to report: not one stopped, cut off
-        // by the network, or answered from the evidence of an earlier run.
-        let ran = match &r {
-            SuiteRun::Done { outcome, .. } => {
-                !matches!(outcome, SuiteOutcome::Reused | SuiteOutcome::Skipped)
+            let began = std::time::Instant::now();
+            let r = run_suite(&who, &p.path, &lock, &def, &s, &wt, &tree, &mut |_| {});
+            // Only a run that ran and finished has a wall time to report: not one stopped, cut
+            // off by the network, or answered from the evidence of an earlier run.
+            let ran = match &r {
+                SuiteRun::Done { outcome, .. } => {
+                    !matches!(outcome, SuiteOutcome::Reused | SuiteOutcome::Skipped)
+                }
+                SuiteRun::Product { .. } => true,
+                SuiteRun::Gone | SuiteRun::Network { .. } => false,
+            };
+            if ran {
+                let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if let Err(e) =
+                    d.store
+                        .record_ledger_run(&p.id, task.0, &s.name, ms, floor_s, now_ms())
+                {
+                    tracing::warn!(task = task.0, "ledger run time not recorded: {e}");
+                }
             }
-            SuiteRun::Product { .. } => true,
-            SuiteRun::Gone | SuiteRun::Network { .. } => false,
-        };
-        if ran {
-            let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if let Err(e) = d
-                .store
-                .record_ledger_run(&p.id, task.0, &s.name, ms, floor_s, now_ms())
+            rounds += 1;
+            if let (true, SuiteRun::Product { failing, .. }) =
+                (is_exit_runner(suite) && rounds < LEDGER_CONTINUE_ROUNDS, &r)
             {
-                tracing::warn!(task = task.0, "ledger run time not recorded: {e}");
+                let (ran_red, not_run) = split_unrun_names(failing);
+                let unrun: Vec<&str> = not_run.iter().map(|n| exit_id(n)).collect();
+                if !unrun.is_empty() {
+                    let (still, answered): (Vec<String>, Vec<String>) = remaining
+                        .iter()
+                        .cloned()
+                        .partition(|t| unrun.contains(&exit_id(t)));
+                    if !still.is_empty() {
+                        // A script that was asked for, ran and is not named failed nothing.
+                        let (red, passed): (Vec<String>, Vec<String>) = answered
+                            .into_iter()
+                            .partition(|t| ran_red.iter().any(|f| exit_id(f) == exit_id(t)));
+                        if !passed.is_empty() {
+                            let _ = d.store.ledger_lift(&name, &passed);
+                        }
+                        early_red.extend(red);
+                        report.push(format!(
+                            "{name}: {} script(s) not run (out of time), continuing",
+                            still.len()
+                        ));
+                        remaining = still;
+                        continue;
+                    }
+                }
             }
-        }
-        let reopen = reopened(&tests, &r);
+            break r;
+        };
+        let tests: Vec<String> = remaining.iter().chain(early_red.iter()).cloned().collect();
+        let mut reopen = reopened(&remaining, &r);
+        reopen.extend(early_red.iter().cloned());
         let red = match r {
             SuiteRun::Done {
                 outcome: SuiteOutcome::Proven,
@@ -10438,8 +10563,8 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         }
         for t in tests.iter().filter(|t| reopen.contains(t)) {
             let note = format!(
-                "task #{} landed but this test is still red at {}",
-                task.0,
+                "{} at {}",
+                reopened_note_of(task.0),
                 &tip[..tip.len().min(10)]
             );
             let _ = d.store.ledger_reopen(&name, t, &note, now_ms());
