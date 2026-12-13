@@ -80,6 +80,25 @@ pub struct Facts<'a> {
     pub signature_retried: bool,
 }
 
+/// Who acts on the recommended option of a submission (`Mason` when it has none).
+pub fn recommended_who(a: &Value) -> mason_adapter_api::card::Who {
+    let Some(o) = a["options"]
+        .as_array()
+        .and_then(|l| l.iter().find(|o| o["recommended"].as_bool() == Some(true)))
+    else {
+        return Default::default();
+    };
+    let names: Vec<String> = match o["actions"].as_array() {
+        Some(l) => l
+            .iter()
+            .filter_map(|x| x["action"].as_str().map(String::from))
+            .collect(),
+        None => o["action"].as_str().map(String::from).into_iter().collect(),
+    };
+    let has_steps = o["owner_steps"].as_array().is_some_and(|l| !l.is_empty());
+    mason_adapter_api::card::option_who(has_steps, &names)
+}
+
 /// Only a `retry` is applied by itself, and then only when the failure was not the task's code
 /// (any project), or when it was and the diagnosis says no code change is needed, once per task
 /// per day, or when it was and no retry was applied for this failure signature yet (task 2096). Everything else is a card.
@@ -176,6 +195,9 @@ pub fn red_base_plan(a: &Value) -> RedBase {
         return RedBase::No;
     };
     let o = &opts[at];
+    if recommended_who(a).owner_acts() {
+        return RedBase::No;
+    }
     let acts: Vec<Value> = match o["actions"].as_array().filter(|l| !l.is_empty()) {
         Some(l) => l.clone(),
         None => vec![pick_keys_with_action(o)],
@@ -1185,7 +1207,9 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
         no_code_change,
         applied_recently: recent,
         auto_retry_pending: crate::autoretry::pending(d, t),
-        card_only: crate::recovery::card_only(d, task.0, failed_at),
+        // An option the owner acts on is never applied by itself (task 2511).
+        card_only: crate::recovery::card_only(d, task.0, failed_at)
+            || recommended_who(&a).owner_acts(),
         repaired_before: crate::recovery::repaired_before(d, task.0, &signature),
         red_base_safe: false,
         signature_retried: retried_signature(
