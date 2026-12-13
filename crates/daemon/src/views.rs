@@ -971,8 +971,27 @@ impl<'a> Ctx<'a> {
         for r in self.d.lan.requests.pending() {
             banners.push(Banner {
                 kind: "pair_request".into(),
-                text: crate::pair_request::banner_text(&r.name),
+                text: crate::pair_request::banner_text(&r.name, &r.source),
+                detail: format!(
+                    "'{}' asked from {}. Allow it only if that is your device.",
+                    r.name, r.source
+                ),
                 target: format!("mason://pair-request/{}", r.id),
+                ..Default::default()
+            });
+        }
+        // Wrong pairing codes in a flood voided the waiting codes.
+        let floods = [
+            ("phone pairing", self.d.lan.pair_flood()),
+            ("node pairing", self.d.node.pair_flood()),
+        ];
+        for (what, flood) in floods {
+            let Some(f) = flood else { continue };
+            let from: Vec<String> = f.iter().map(|(s, n)| format!("{s} ({n})")).collect();
+            banners.push(Banner {
+                kind: "pair_flood".into(),
+                text: format!("{what}: a flood of wrong codes voided the waiting code"),
+                detail: format!("Busiest sources: {}. Make a new code.", from.join(", ")),
                 ..Default::default()
             });
         }

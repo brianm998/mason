@@ -164,7 +164,19 @@ pub async fn deny(State(d): State<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     Ok(Json(json!({"denied": id})))
 }
 
-/// The banner text for the monitors; the name is cut and cleaned already.
-pub fn banner_text(name: &str) -> String {
-    format!("Allow '{name}' to pair a phone?")
+/// The banner text for the monitors; the name is cut and cleaned already. The name is the
+/// requester's own word, so the address it came from goes beside it.
+pub fn banner_text(name: &str, source: &str) -> String {
+    format!("Allow '{name}' (from {source}) to pair a phone?")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::banner_text;
+
+    #[test]
+    fn the_banner_text_names_the_source() {
+        let t = banner_text("Ann's phone", "192.168.1.7");
+        assert_eq!(t, "Allow 'Ann's phone' (from 192.168.1.7) to pair a phone?");
+    }
 }
