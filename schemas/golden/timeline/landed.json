@@ -1,0 +1,45 @@
+{
+  "project": "scratch",
+  "fromMs": "1795913600000",
+  "nowMs": "1796000000000",
+  "tasks": [
+    {
+      "id": "11",
+      "key": "#11",
+      "title": "Add the thing",
+      "project": "scratch",
+      "priority": "normal",
+      "spans": [
+        {
+          "state": "queued",
+          "startMs": "1795917200000",
+          "endMs": "1795917500000"
+        },
+        {
+          "state": "exploring",
+          "startMs": "1795917500000",
+          "endMs": "1795918400000"
+        },
+        {
+          "state": "developing",
+          "startMs": "1795918400000",
+          "endMs": "1795922000000"
+        },
+        {
+          "state": "testing",
+          "startMs": "1795922000000",
+          "endMs": "1795923800000"
+        },
+        {
+          "state": "landing",
+          "startMs": "1795923800000",
+          "endMs": "1795924700000"
+        },
+        {
+          "state": "landed",
+          "startMs": "1795924700000"
+        }
+      ]
+    }
+  ]
+}

@@ -937,6 +937,16 @@ pub fn spawn_probe(d: &Arc<Daemon>) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_subscription_codex_account_reports_usage_windows() {
+        let a = crate::providers::Account::plain(
+            "codex",
+            crate::config::Provider::Codex,
+            crate::providers::Billing::Subscription,
+        );
+        assert!(!super::reports_no_usage(&a));
+    }
+
+    #[test]
     fn window_lines_carry_their_own_zone() {
         use super::window_line;
         use mason_adapter_api::usage::{Window, WindowState};

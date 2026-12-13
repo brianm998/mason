@@ -7,7 +7,21 @@
 //! environment variables (`git_blips`, `ssh_keys`) and those in `.mason/serial-tests.txt`.
 
 #[path = "../support/mod.rs"]
+mod batch_verdicts_before_finish;
+mod ci_network;
+mod editor_apply_clean;
+mod landing_cutoff_not_green;
+mod landing_shard_width;
+mod nightly_red_hold;
+mod node_room;
+mod owner_steps_pending;
+mod paused_relaunch;
+mod provider_pause_moves;
+mod releases_all_projects;
 mod support;
+mod task_priority_rule;
+mod timeline;
+mod weakening_reask;
 
 mod abandoned_run;
 mod agent_bin;

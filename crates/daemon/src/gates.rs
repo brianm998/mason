@@ -389,9 +389,15 @@ mod tests {
             assert_eq!(mode(&dir.join("scripts")), 0o555);
             assert_eq!(mode(&dir), 0o555);
         }
+        #[cfg(not(unix))]
+        assert!(std::fs::metadata(dir.join("scripts/a.sh"))
+            .unwrap()
+            .permissions()
+            .readonly());
         remove_tree(root.path());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_second_call_reuses_the_directory() {
         let (t, sha) = repo();
