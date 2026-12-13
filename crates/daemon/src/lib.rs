@@ -207,6 +207,7 @@ pub mod selftest;
 pub mod services;
 pub mod settings;
 pub mod shard_count;
+pub mod shard_width;
 pub mod shards;
 pub mod shed;
 pub mod skills;
