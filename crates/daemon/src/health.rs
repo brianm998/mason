@@ -358,6 +358,14 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     now,
                 ),
                 ci_progress_ms,
+                provider_pause: match &t.activity {
+                    Activity::Waiting(WaitReason::On(on))
+                        if health::provider_pause_of(on).is_some() =>
+                    {
+                        Some(on.clone())
+                    }
+                    _ => None,
+                },
             });
         } else if t.state == State::Queued {
             if let Some(r) = wait.clone() {
@@ -378,6 +386,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     queue_held: false,
                     suites_running: false,
                     ci_progress_ms: 0,
+                    provider_pause: None,
                 });
             }
         }
