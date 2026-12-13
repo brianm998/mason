@@ -619,9 +619,9 @@ The monitor has an "Improve the pipeline" box and the CLI has a matching command
 
 ### Protection against weakening its own gates
 
-Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose.
+Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose (unless the project sets `holds = "review"`).
 
-The `[self]` list names more than the rule files (task 2373): the gate scripts the suites run from the worktree, the release and signing scripts and local actions, the store migrations and their lock, the build inputs (`Cargo.toml`, `build.rs`, `.cargo/**`, the toolchain) and the agent settings (`.claude/**`, `CLAUDE.md`). Under `holds = "review"` the list records and does not stop; under `holds = "owner"` it stops. `append_only` in `landing.toml` keeps the migration lock growing only, against the base.
+The `[self]` list names more than the rule files (task 2373): the gate scripts the suites run from the worktree, the release and signing scripts and local actions, the store migrations and their lock, the build inputs (`Cargo.toml`, `build.rs`, `.cargo/**`, the toolchain) and the agent settings (`.claude/**`, `CLAUDE.md`). Under an explicit `holds = "review"` the list records and does not stop; by default (`holds = "owner"`) it stops. `append_only` in `landing.toml` keeps the migration lock growing only, against the base.
 
 - The running version's copy of the rule set does this check, so a change can't switch off the check on itself.
 - The weakening scan (advisory) also flags semantic weakening in the diff, such as removed assertions, raised limits or a broadened skip, even outside the protected files.
@@ -935,7 +935,7 @@ Public from day one, which makes this a tool that runs LLMs with write access on
 | Prompt injection through issues, comments or logs | Only owner-approved tasks run. Outside text is fenced as untrusted. Agents have no push credentials. Optional OS sandbox. |
 | A malicious PR to the pipeline itself | Fork PRs run CI with no secrets, on hosted runners only, using `pull_request` rather than `pull_request_target`. Never on self-hosted runners. An owner reviews CI, gate and installer changes. |
 | A malicious PR to a client project | The pipeline ignores outside PRs and issues until the owner labels them. `.mason/` and extensions run only from the base branch, and only after hash approval. |
-| Secrets in logs or tickets | Secrets are held as references. Logs are scanned and redacted before storage. Client tokens never expose provider credentials. |
+| Secrets in logs or tickets | Secrets are held as references. One shared redactor (`mason_core::redact`) takes keys, credentials in URLs, key blocks and `name=value` secrets out of the agent journals when a closed host is archived, out of the logs page, the step and CI job logs, the failed-check feedback, owner-chat messages, proposals and progress lines. A live journal is redacted only when it is served, until the archive sweep. Client tokens never expose provider credentials. |
 | A compromised dependency | Lockfiles, `cargo-deny` for advisories and licence compatibility, dependency updates reviewed like code. |
 | Tampered releases | Signed and notarized macOS builds, Sigstore signatures, an SBOM, and an updater that verifies before switching. |
 

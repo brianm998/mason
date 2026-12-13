@@ -2,9 +2,9 @@
 schema = 1
 # MASON's own pipeline, for MASON working on this repository (Stage 17).
 # It is the built-in graph written out, so that a change to it is a change to a
-# gate: this directory is protected, and a change here waits for the owner only
-# when the project file sets `holds = "owner"` under [self]; under the default `review` it lands
-# without a wait and is recorded in `mason self`.
+# gate: this directory is protected, and a change here waits for the owner by
+# default (`holds = "owner"` under [self]); only an explicit `holds = "review"` lets it land
+# without a wait, recorded in `mason self`.
 start = "explore"
 explored_entry = "develop"
 

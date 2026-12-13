@@ -5,7 +5,7 @@
 //! answer for the shards they are given); what is not run here is a real node job or a GitHub
 //! run, which the two-daemon rig and the remote tests cover. No duration is asserted.
 
-use mason_daemon::node_split::{plan, run_planned, SplitRun};
+use mason_daemon::node_split::{plan, run_planned, Open, SplitRun};
 use mason_daemon::remote::{Fail, Finished, Outcome, Part};
 use std::sync::Mutex;
 
@@ -37,7 +37,7 @@ fn finished(shards: &[u32], timed_out: bool, out: &str) -> Finished {
 
 #[test]
 fn eight_shards_on_a_node_of_width_two_run_two_there_and_six_on_github() {
-    let p = plan(8, 2, true);
+    let p = plan(8, 2, Some(100));
     let on_node = Mutex::new(vec![]);
     let on_github = Mutex::new(vec![]);
     let r = run_planned(
@@ -50,10 +50,12 @@ fn eight_shards_on_a_node_of_width_two_run_two_there_and_six_on_github() {
                 unstarted: vec![],
             })
         },
-        &|s: &[u32], _stop: &(dyn Fn() -> bool + Sync)| {
+        &|o: &Open, _stop: &(dyn Fn() -> bool + Sync)| {
+            let s = &o.claim()[..];
             on_github.lock().unwrap().extend(s.iter().copied());
             Ok(Outcome::Done(finished(s, false, "")))
         },
+        None,
     );
     let Ok(Outcome::Done(f)) = r else {
         panic!("the check should answer")
@@ -81,7 +83,7 @@ fn eight_shards_on_a_node_of_width_two_run_two_there_and_six_on_github() {
 fn a_node_shard_with_no_result_sends_the_shards_not_yet_started_to_github() {
     // Width 2 of 4 shards, GitHub takes shards 3 and 4 at once; shard 1 on the node is cut off
     // with no result, so shard 2 is not started there and goes to GitHub too.
-    let p = plan(4, 2, true);
+    let p = plan(4, 2, Some(100));
     let calls = Mutex::new(vec![]);
     let r = run_planned(
         &p,
@@ -93,10 +95,12 @@ fn a_node_shard_with_no_result_sends_the_shards_not_yet_started_to_github() {
                 unstarted: vec![2],
             })
         },
-        &|s: &[u32], _stop: &(dyn Fn() -> bool + Sync)| {
+        &|o: &Open, _stop: &(dyn Fn() -> bool + Sync)| {
+            let s = &o.claim()[..];
             calls.lock().unwrap().push(s.to_vec());
             Ok(Outcome::Done(finished(s, false, "")))
         },
+        None,
     );
     let Ok(Outcome::Done(f)) = r else {
         panic!("the check should answer")
@@ -112,7 +116,7 @@ fn a_node_shard_with_no_result_sends_the_shards_not_yet_started_to_github() {
 
 #[test]
 fn a_github_failure_is_the_checks_and_stops_nothing_else_is_run() {
-    let p = plan(4, 2, true);
+    let p = plan(4, 2, Some(100));
     let r = run_planned(
         &p,
         "node n1",
@@ -122,9 +126,10 @@ fn a_github_failure_is_the_checks_and_stops_nothing_else_is_run() {
                 unstarted: vec![],
             })
         },
-        &|_s: &[u32], _stop: &(dyn Fn() -> bool + Sync)| {
+        &|_o: &Open, _stop: &(dyn Fn() -> bool + Sync)| {
             Err(Fail::Environmental("no runner".into()))
         },
+        None,
     );
     assert!(matches!(r, Err(Fail::Environmental(_))));
 }

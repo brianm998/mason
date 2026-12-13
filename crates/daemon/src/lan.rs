@@ -15,7 +15,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use mason_core::access::{decide, Access, PairError, Pairing, Role};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -74,6 +74,10 @@ impl LanState {
     }
     pub fn info(&self) -> Option<Info> {
         self.info.lock().ok().and_then(|g| g.clone())
+    }
+    /// The busiest sources of a flood of wrong codes that voided the codes, if one did.
+    pub fn pair_flood(&self) -> Option<Vec<(String, u32)>> {
+        self.pairing.lock().ok()?.flood().map(|f| f.to_vec())
     }
 }
 
@@ -307,9 +311,8 @@ async fn serve(
     acceptor: tokio_rustls::TlsAcceptor,
     app: Router,
 ) {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
-    use hyper_util::service::TowerToHyperService;
+    use crate::conn_limits::{serve_conn, ConnLimits, HANDSHAKE_TIMEOUT};
+    let limits = ConnLimits::default();
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(t) => t,
@@ -318,18 +321,20 @@ async fn serve(
                 continue;
             }
         };
-        // The request route needs the source address, for its one-per-device limit.
+        // Over a cap: close now, before spending a handshake on it.
+        let Some(place) = limits.admit(&peer.ip().to_string()) else {
+            continue;
+        };
+        // The request routes need the source address: the pairing limits count by it.
         let source = crate::pair_request::Source(peer.ip().to_string());
         let (acceptor, app) = (acceptor.clone(), app.clone().layer(axum::Extension(source)));
         tokio::spawn(async move {
-            let Ok(Ok(tls)) =
-                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
+            let _place = place;
+            let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
             else {
                 return;
             };
-            let _ = Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(tls), TowerToHyperService::new(app))
-                .await;
+            serve_conn(tls, app).await;
         });
     }
 }
@@ -456,8 +461,49 @@ async fn guard(State(d): State<Arc<Daemon>>, mut req: Request, next: Next) -> Re
     next.run(req).await
 }
 
-/// Turn a code into a token. Open to any LAN client; the code is the credential.
-async fn pair(State(d): State<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+/// A pairing refusal as the routes answer it: a backoff is a 429 that says how long to wait.
+pub(crate) fn pair_error(e: PairError) -> (StatusCode, Json<Value>) {
+    match e {
+        PairError::Malformed | PairError::Wrong => fail(400, e.message()),
+        PairError::Expired => fail(410, e.message()),
+        PairError::Backoff { retry_in_ms } => {
+            let secs = retry_in_ms.div_ceil(1000).max(1);
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": e.message(), "retry_after_s": secs})),
+            )
+        }
+    }
+}
+
+/// Turn an answer into a response, adding `Retry-After` when it says how long to wait.
+pub(crate) fn with_retry_after(r: Res) -> Response {
+    match r {
+        Ok(j) => j.into_response(),
+        Err((status, j)) => {
+            let secs = j.0["retry_after_s"].as_u64();
+            let mut resp = (status, j).into_response();
+            if let Some(n) = secs {
+                resp.headers_mut()
+                    .insert("retry-after", HeaderValue::from(n));
+            }
+            resp
+        }
+    }
+}
+
+/// Turn a code into a token. Open to any LAN client; the code is the credential. Misses are
+/// counted per source address.
+async fn pair(
+    State(d): State<Arc<Daemon>>,
+    source: Option<Extension<crate::pair_request::Source>>,
+    Json(b): Json<Value>,
+) -> Response {
+    let source = source.map(|s| s.0 .0).unwrap_or_else(|| "unknown".into());
+    with_retry_after(pair_inner(d, source, b).await)
+}
+
+async fn pair_inner(d: Arc<Daemon>, source: String, b: Value) -> Res {
     let code = b["code"].as_str().unwrap_or_default().to_string();
     let given = b["name"].as_str().unwrap_or_default().to_string();
     let now = now_ms();
@@ -467,16 +513,9 @@ async fn pair(State(d): State<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
             .pairing
             .lock()
             .map_err(|_| fail(500, "internal error"))?;
-        p.attempt(&code, now)
+        p.attempt(&code, &source, now)
     };
-    let role = role.map_err(|e| {
-        let status = match e {
-            PairError::Malformed | PairError::Wrong => 400,
-            PairError::Expired => 410,
-            PairError::Locked => 429,
-        };
-        fail(status, e.message())
-    })?;
+    let role = role.map_err(pair_error)?;
     let token = new_token().map_err(|_| fail(500, "no randomness available"))?;
     let hash = sha256_hex(token.as_bytes());
     let name: String = given.trim().chars().take(60).collect();

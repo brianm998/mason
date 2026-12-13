@@ -200,7 +200,9 @@ impl Rules {
             }
             out.push_str(&line[pos..]);
         }
-        (out, n)
+        // What the shared redactor knows beyond these shapes (task 2415).
+        let (out, more) = mason_core::redact::secrets(&out);
+        (out, n + more)
     }
 
     fn banned_in(&self, line: &str) -> Vec<Range<usize>> {
@@ -718,5 +720,12 @@ mod tests {
         git_in(d, &["commit", "-qam", "add it"]);
         let found = added_since(&rules, d, "main", "work").unwrap().hits;
         assert_eq!(places(&found), "f.txt:2");
+    }
+
+    #[test]
+    fn redact_secrets_also_takes_what_the_shared_redactor_knows() {
+        let jwt = ["ey", "JhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxIn0.", "c2ln"].concat();
+        let (out, n) = Rules::from_files([]).redact_secrets(&format!("t {jwt} end"));
+        assert!(n >= 1 && !out.contains(&jwt), "{out}");
     }
 }

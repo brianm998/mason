@@ -12,6 +12,7 @@
 //! `runner.rs` and the pure functions it calls. This file finds the project, its train and its
 //! provider, builds a [`Runner`], and turns its answers into replies.
 
+use super::ci_read::{self, CiReading, Which};
 use super::githost::{GitHost, Judge};
 use super::runner::{Drive, Job, Ledger, Locks, RunError, Runner};
 use super::version::{config_in, Repo};
@@ -159,10 +160,54 @@ impl Judge for DaemonJudge {
         }))
     }
 
-    /// The CI state of a sha is not read here yet: it is `Unknown`, which the gate refuses
-    /// unless the owner gives a reason (`--ci-override`).
-    fn ci(&self, _sha: &str) -> Result<Ci, String> {
-        Ok(Ci::Unknown)
+    fn ci(&self, sha: &str) -> Result<Ci, String> {
+        self.ci_reading(sha).map(|r| r.ci)
+    }
+
+    /// The runs of the sha, read through the project's `[ci]` adapter: the workflows it names
+    /// (`workflow`, and the ones `required` names) or else every `push` run, never a train's
+    /// own release workflow.
+    fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
+        let Some(p) = self.d.project(self.pid) else {
+            return Err("no such project".into());
+        };
+        let mut which = Which::default();
+        if let Some(c) = &p.services.ci {
+            if let crate::config::CiKind::GithubActions {
+                workflow: Some(w), ..
+            } = &c.kind
+            {
+                which.only.push(w.clone());
+            }
+            for r in &c.required {
+                if let Some((w, _)) = r.split_once('/') {
+                    if !which.only.iter().any(|x| x == w) {
+                        which.only.push(w.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(cfg) = config_in(&Repo::from(p)) {
+            for t in &cfg.trains {
+                if let mason_releases::Provider::Github(g) = &t.provider {
+                    which
+                        .never
+                        .extend(g.workflows.iter().map(|w| w.file.clone()));
+                }
+            }
+        }
+        let adapter = match crate::services::ci(p) {
+            Ok(a) => a,
+            Err(e) => {
+                return Ok(CiReading::plain(Ci::Unknown)
+                    .with_why(format!("the `[ci]` adapter cannot start: {e}")))
+            }
+        };
+        Ok(ci_read::read(
+            adapter.as_ref().map(|(a, _)| a.as_ref()),
+            &which,
+            sha,
+        ))
     }
 
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String> {
@@ -340,6 +385,26 @@ pub fn start(d: &Arc<Daemon>, req: &StartReq) -> Out {
         return Err(refuse(format!("build in progress: build {b}")));
     }
     version_gate(&plan, req.version.as_deref()).map_err(|g| refuse(g.reason))?;
+    // An automatic start does not spend a build number on a CI that is still running: it
+    // waits and the next tick asks again (task 2594). A manual start gets the gate's refusal.
+    let automatic = matches!(req.trigger.as_deref(), Some(t) if t != "plan" && t != "owner");
+    let overridden = req
+        .ci_override
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if automatic && !overridden {
+        if let Ok(sha) = c.runner.host.local_sha() {
+            if let Ok(r) = c.runner.host.ci_reading(&sha) {
+                if r.pending {
+                    return Err(refuse(format!(
+                        "waiting: CI on {} is {}",
+                        &sha[..sha.len().min(10)],
+                        r.why
+                    )));
+                }
+            }
+        }
+    }
     if !req.allow_empty {
         let newest = w
             .releases
@@ -509,12 +574,14 @@ fn dry_run(c: &Ctx, job: &Job, plan: &mason_releases::Plan, w: &World) -> Value 
         }),
     );
     let local = host.local_sha();
+    let mut reading = CiReading::plain(Ci::Unknown);
     let facts = (|| -> Result<GateFacts, String> {
         let local_sha = local.clone()?;
+        reading = host.ci_reading(&local_sha)?;
         Ok(GateFacts {
             base_red: host.base_red()?,
             remote_sha: host.remote_sha()?,
-            ci: host.ci(&local_sha)?,
+            ci: reading.ci.clone(),
             local_sha,
             running: in_progress(w, job.project, &c.train.name),
             ci_override: job.ci_override.clone(),
@@ -522,7 +589,15 @@ fn dry_run(c: &Ctx, job: &Job, plan: &mason_releases::Plan, w: &World) -> Value 
     })();
     add(
         "gate",
-        facts.and_then(|f| gate(&f).map(|_| ()).map_err(|g| g.reason)),
+        facts.and_then(|f| {
+            gate(&f).map(|_| ()).map_err(|g| {
+                if g.gate == mason_releases::release_run::Gate::CiNotGreen {
+                    format!("{}{}", g.reason, ci_read::suffix(&reading))
+                } else {
+                    g.reason
+                }
+            })
+        }),
     );
     let build = plan
         .next_build
@@ -577,6 +652,8 @@ fn dry_run(c: &Ctx, job: &Job, plan: &mason_releases::Plan, w: &World) -> Value 
         "build": build,
         "tag": tag,
         "gates": gates,
+        "ci_runs": reading.runs,
+        "ci_why": reading.why,
         "would_run": would_run,
         "missing": missing,
         "run": run,

@@ -56,6 +56,10 @@ pub enum FailReason {
     Crash {
         detail: String,
     },
+    /// The CLI refused its commands for a reason of the host; the owner fixes the host.
+    HostRefusal {
+        detail: String,
+    },
     /// The step host is gone or never came up: the agent CLI did not crash and
     /// nothing was judged. The daemon starts the step again; it is not a verdict.
     HostLost {
@@ -571,6 +575,9 @@ impl<'a> StepRunner<'a> {
                     return r;
                 }
                 Outcome::Crash { detail } => return self.fail(r, FailReason::Crash { detail }),
+                Outcome::HostRefusal { detail } => {
+                    return self.fail(r, FailReason::HostRefusal { detail })
+                }
                 Outcome::HostLost { detail } => {
                     return self.fail(r, FailReason::HostLost { detail })
                 }

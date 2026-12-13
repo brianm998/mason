@@ -673,9 +673,10 @@ pub const LINE_MAX: usize = 120;
 /// One line of at most [`LINE_MAX`] characters with anything that looks like a
 /// secret taken out: a long mixed token, a `ghp_`/`sk-` token, the value of an
 /// assignment whose name says key, token, secret or password, and what follows
-/// `Bearer`. (There was no shared log redactor to reuse; this is the same word
-/// test the proposal redactor uses, applied to one line.)
+/// `Bearer`. The shared redactor (`redact::secrets`) runs first; the word test
+/// the proposal redactor uses follows for the short `ghp_`/`sk-` and mixed tokens.
 pub fn one_line(text: &str) -> String {
+    let text = crate::redact::secrets(text).0;
     let mut out: Vec<String> = vec![];
     let mut after_bearer = false;
     for w in text.split_whitespace() {
@@ -1250,5 +1251,14 @@ mod heartbeat_tests {
             p.updated_at_ms,
             p.stale_after_ms
         ));
+    }
+
+    #[test]
+    fn a_tool_line_loses_a_jwt_and_url_credentials() {
+        let jwt = ["ey", "JhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxIn0.", "c2ln"].concat();
+        let l = one_line(&format!(
+            "git push https://me:pw1234@example.invalid/r {jwt}"
+        ));
+        assert!(!l.contains("pw1234") && !l.contains(&jwt), "{l}");
     }
 }

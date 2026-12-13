@@ -310,6 +310,9 @@ pub enum FailCause {
     GitRemote,
     /// The agent CLI exited with no result.
     NoResult,
+    /// The agent CLI refused its commands because the host is misconfigured (a symlinked
+    /// writable root). Class Code: a retry fails the same way until the owner fixes the host.
+    HostRefusal,
     /// A suite could not reach the network.
     Network,
     /// A check (CI, a hosted run) gave no result.
@@ -352,6 +355,7 @@ impl FailCause {
             FailCause::ApiUnreachable => "api_unreachable".into(),
             FailCause::GitRemote => "git_remote".into(),
             FailCause::NoResult => "no_result".into(),
+            FailCause::HostRefusal => "host_refusal".into(),
             FailCause::Network => "network".into(),
             FailCause::CheckNoResult => "check_no_result".into(),
             FailCause::LandingService => "landing_service".into(),
@@ -375,6 +379,7 @@ impl FailCause {
             "api_unreachable" => FailCause::ApiUnreachable,
             "git_remote" => FailCause::GitRemote,
             "no_result" => FailCause::NoResult,
+            "host_refusal" => FailCause::HostRefusal,
             "network" => FailCause::Network,
             "check_no_result" => FailCause::CheckNoResult,
             "landing_service" => FailCause::LandingService,
@@ -401,6 +406,11 @@ impl FailCause {
         }
         if r.contains("the command was lost") || r.contains("the step host was lost") {
             return Some(FailCause::HostLost);
+        }
+        if r.starts_with("environment problem, not the task's fault:")
+            && r.contains("symlinked writable roots are not supported")
+        {
+            return Some(FailCause::HostRefusal);
         }
         if r.contains("step host did not start") {
             return Some(FailCause::HostStart);

@@ -1415,6 +1415,9 @@ const STEPS: &[&str] = &[
          why       TEXT NOT NULL DEFAULT '',
          at_ms     INTEGER NOT NULL
      );",
+    // A self-change hold names the commit it was judged at (#2381): an approval is for one head
+    // and one diff. Rows from before are empty and match no head. Additive.
+    "ALTER TABLE self_holds ADD COLUMN head TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

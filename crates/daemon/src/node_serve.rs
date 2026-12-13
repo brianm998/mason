@@ -112,6 +112,11 @@ pub struct NodeState {
 }
 
 impl NodeState {
+    /// The busiest sources of a flood of wrong pairing attempts that voided the code, if one did.
+    pub fn pair_flood(&self) -> Option<Vec<(String, u32)>> {
+        self.pairing.lock().ok()?.flood().map(|f| f.to_vec())
+    }
+
     pub fn new(data_dir: &Path) -> Self {
         NodeState {
             dir: data_dir.join("node"),
@@ -1141,27 +1146,31 @@ pub fn txt_record(fingerprint: &str, nid: &str, port: u16, arch: &str) -> BTreeM
 }
 
 /// Accept TLS connections and serve the node's routes on them, each request carrying the
-/// fingerprint of the certificate its connection presented.
+/// fingerprint of the certificate its connection presented and the address it came from.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
     app: Router,
 ) {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
-    use hyper_util::service::TowerToHyperService;
+    use crate::conn_limits::{serve_conn, ConnLimits, HANDSHAKE_TIMEOUT};
+    let limits = ConnLimits::default();
     loop {
-        let tcp = match listener.accept().await {
-            Ok((t, _)) => t,
+        let (tcp, peer) = match listener.accept().await {
+            Ok(t) => t,
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };
+        // Over a cap: close now, before spending a handshake on it.
+        let Some(place) = limits.admit(&peer.ip().to_string()) else {
+            continue;
+        };
+        let source = crate::pair_request::Source(peer.ip().to_string());
         let (acceptor, app) = (acceptor.clone(), app.clone());
         tokio::spawn(async move {
-            let Ok(Ok(tls)) =
-                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
+            let _place = place;
+            let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
             else {
                 return;
             };
@@ -1172,10 +1181,8 @@ pub async fn serve(
                 .and_then(|c| c.first())
                 .map(|c| sha256_hex(c.as_ref()))
                 .unwrap_or_default();
-            let app = app.layer(Extension(PeerFp(fp)));
-            let _ = Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(tls), TowerToHyperService::new(app))
-                .await;
+            let app = app.layer(Extension(PeerFp(fp))).layer(Extension(source));
+            serve_conn(tls, app).await;
         });
     }
 }
@@ -1310,12 +1317,7 @@ async fn pair_retired() -> Res {
 }
 
 fn pair_err(e: PairError) -> (StatusCode, Json<Value>) {
-    let status = match e {
-        PairError::Malformed | PairError::Wrong => 400,
-        PairError::Expired => 410,
-        PairError::Locked => 429,
-    };
-    fail(status, e.message())
+    lan::pair_error(e)
 }
 
 /// `POST /node-pair/start {name, team_id, msg}`: the coordinator's first key-exchange message.
@@ -1324,8 +1326,14 @@ fn pair_err(e: PairError) -> (StatusCode, Json<Value>) {
 async fn pair_start(
     State(d): State<Arc<Daemon>>,
     Extension(PeerFp(fp)): Extension<PeerFp>,
+    source: Option<Extension<crate::pair_request::Source>>,
     Json(b): Json<Value>,
-) -> Res {
+) -> Response {
+    let source = source.map(|s| s.0 .0).unwrap_or_else(|| "unknown".into());
+    lan::with_retry_after(pair_start_inner(d, fp, source, b).await)
+}
+
+async fn pair_start_inner(d: Arc<Daemon>, fp: String, source: String, b: Value) -> Res {
     if fp.is_empty() {
         return Err(fail(400, "no client certificate"));
     }
@@ -1358,16 +1366,16 @@ async fn pair_start(
         .lock()
         .map_err(|_| fail(500, "internal error"))?;
     for _ in 0..stale {
-        pairing.note_miss();
+        pairing.note_stale();
     }
-    let (code, _role) = pairing.take(now).map_err(pair_err)?;
+    let (code, _role) = pairing.take(&source, now).map_err(pair_err)?;
     drop(pairing);
     let (x, msg) = crate::node_pake::start_b(&code, &fp, &info.fingerprint);
     let keyed = match x.finish(&their) {
         Ok(k) => k,
         Err(e) => {
             if let Ok(mut p) = d.node.pairing.lock() {
-                p.note_miss();
+                p.note_miss(&source, now);
             }
             return Err(fail(400, e));
         }
@@ -1396,8 +1404,14 @@ async fn pair_start(
 async fn pair_finish(
     State(d): State<Arc<Daemon>>,
     Extension(PeerFp(fp)): Extension<PeerFp>,
+    source: Option<Extension<crate::pair_request::Source>>,
     Json(b): Json<Value>,
-) -> Res {
+) -> Response {
+    let source = source.map(|s| s.0 .0).unwrap_or_else(|| "unknown".into());
+    lan::with_retry_after(pair_finish_inner(d, fp, source, b).await)
+}
+
+async fn pair_finish_inner(d: Arc<Daemon>, fp: String, source: String, b: Value) -> Res {
     let id = b["session"].as_str().unwrap_or_default();
     let confirm = b["confirm"]
         .as_str()
@@ -1415,13 +1429,13 @@ async fn pair_finish(
     };
     if now.saturating_sub(s.started_ms) >= mason_core::access::CODE_TTL_MS {
         if let Ok(mut p) = d.node.pairing.lock() {
-            p.note_miss();
+            p.note_miss(&source, now);
         }
         return Err(pair_err(PairError::Expired));
     }
     if !s.keyed.check_a(&confirm) {
         if let Ok(mut p) = d.node.pairing.lock() {
-            p.note_miss();
+            p.note_miss(&source, now);
         }
         return Err(fail(
             400,
@@ -1431,6 +1445,9 @@ async fn pair_finish(
     d.node
         .add_coordinator(&fp, &s.name, now, s.team.clone())
         .map_err(|e| fail(409, e))?;
+    if let Ok(mut p) = d.node.pairing.lock() {
+        p.note_success(&source);
+    }
     tracing::info!(coordinator = %s.name, "coordinator paired");
     let info = d.node.info();
     Ok(Json(json!({

@@ -798,9 +798,14 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
 
 /// Join the project's queue and wait for the verdict. `None`: the task left the
 /// step (cancelled, retried) while waiting.
-pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
+pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     let d = &c.d;
     let pid = c.project_id;
+    // The commit the self-guard judged is the one that is pinned: a branch that moved since
+    // (anyone who can write the shared `.git` can move it) is gated again, not landed (#2381).
+    if let Some(v) = check_head_unmoved(c, head) {
+        return Some(v);
+    }
     // Numbered files must carry the task's own reserved numbers. Checked before the task
     // joins the queue, so a wrong number is sent back with the number to use, instead of
     // surfacing later as a fold conflict.
@@ -836,8 +841,7 @@ pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
         task: c.task,
         run: c.run,
         branch: c.branch.clone(),
-        head: mason_landing::git::rev_parse(&c.project.path, &c.branch)
-            .unwrap_or_else(|_| c.branch.clone()),
+        head: head.to_string(),
         rank: rank_of(priority, c.task),
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
         footprint: Footprint {
@@ -879,6 +883,33 @@ pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
             return None;
         }
     }
+}
+
+/// The reason a step ends red when its branch moved after the self-guard approved `head`.
+pub fn moved_after_gate(head: &str) -> String {
+    format!(
+        "the branch moved after the self-guard approved {}",
+        mason_core::full_test::short(head)
+    )
+}
+
+/// A task's branch must still be at the commit gated. Landing used to re-resolve the branch name
+/// and pin whatever it pointed at (#2381). (The tree of that commit is not compared with the last
+/// green test tree: the batch tests the merged tree, and a rebased head lands by design, #2495.)
+fn check_head_unmoved(c: &Ctx, head: &str) -> Option<Verdict> {
+    let repo = &c.project.path;
+    if mason_landing::git::rev_parse(repo, &c.branch)
+        .ok()
+        .as_deref()
+        != Some(head)
+    {
+        let reason = moved_after_gate(head);
+        return Some(Verdict::SentBack {
+            feedback: format!("{reason}. Submit it again; it will be gated again at its new head."),
+            reason,
+        });
+    }
+    None
 }
 
 /// The landing queue's clock, in seconds. It starts far from zero so that a task first
@@ -2521,6 +2552,9 @@ fn run_batch(
                     ci_infra: Default::default(),
                     ci_focus: Default::default(),
                     split_delta: Default::default(),
+                    forced_why: Default::default(),
+                    forced_run: Default::default(),
+                    whole_pending: Default::default(),
                     interacts: Default::default(),
                     sub_notes: Default::default(),
                     ci_red_first: Default::default(),
@@ -2707,6 +2741,12 @@ struct Runner {
     /// While the re-check after a split runs (#2262): each batch-tier suite's pick over what the
     /// parked tasks changed, or `None` for a suite with nothing to run but the red tests.
     split_delta: Mutex<Option<BTreeMap<String, Option<mason_testing::Suite>>>>,
+    /// Why the batch tier runs whole for this batch (`whole_every`, #2388), once a run was forced.
+    forced_why: Mutex<Option<String>>,
+    /// Set by `narrowed_def` when the run being set up is a forced whole one.
+    forced_run: std::sync::atomic::AtomicBool,
+    /// What the latest forced whole run proved, lifted only after the batch has landed.
+    whole_pending: Mutex<crate::whole_every::Pending>,
     /// Tasks of a split that break the red only together with tasks that landed ahead of them
     /// (the interaction of two halves that were each green): each with the tasks it breaks it
     /// with. Read by `settle_pin` for the message the task is sent back with.
@@ -3201,7 +3241,17 @@ impl Runner {
                 crate::selfguard::RESOLUTION_HOLD,
                 found.short(&format!("mason task show {task}"))
             );
-            let _ = d.store.put_hold(task, &hash, &why, now_ms());
+            // A conflict resolution exists only inside the batch, so it has no branch head of
+            // its own: keep the head of the task's current hold, else name the resolution.
+            let head = d
+                .store
+                .hold(task)
+                .ok()
+                .flatten()
+                .map(|h| h.head)
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| format!("resolution:{hash}"));
+            let _ = d.store.put_hold(task, &head, &hash, &why, now_ms());
             Err(why)
         };
         let batch = Batch {
@@ -3291,6 +3341,8 @@ impl Runner {
         // Tasks that landed ahead of the rest of a red batch (#1396), and what to say of them.
         let mut early_ids: Vec<u64> = vec![];
         let mut early_note = String::new();
+        // What assembling had to say (a recreated integration worktree), kept for the final note.
+        let mut assemble_note = String::new();
         let mut commit = String::new();
         let force = self.kind == "force";
         // How long to wait before assembling again when the remote cannot be fetched.
@@ -3341,6 +3393,36 @@ impl Runner {
                     break Ok(());
                 }
             }
+            // MASON's own repository: the head the self-guard approved is the one merged. A
+            // branch that moved since the task joined the queue is not merged; its step ends red
+            // and the task is gated again at its new head (#2381).
+            if crate::selfguard::is_self(self.project()) {
+                let p = self.project();
+                let moved: Vec<(u64, String)> = active
+                    .iter()
+                    .filter_map(|t| {
+                        let now = git::rev_parse(&p.path, &t.branch).ok();
+                        (now.as_deref() != Some(t.head.as_str())).then(|| (t.id, t.head.clone()))
+                    })
+                    .collect();
+                if !moved.is_empty() {
+                    for (id, head) in &moved {
+                        parked.push(Parked {
+                            task: *id,
+                            reason: moved_after_gate(head),
+                            feedback: format!(
+                                "{} Submit it again; it will be gated again at its new head.",
+                                moved_after_gate(head)
+                            ),
+                            conflict: false,
+                        });
+                    }
+                    active.retain(|t| !moved.iter().any(|(id, _)| *id == t.id));
+                    if active.is_empty() {
+                        break Ok(());
+                    }
+                }
+            }
             if rounds > 1 && self.yield_now() {
                 yield_batch!('outer);
             }
@@ -3389,7 +3471,15 @@ impl Runner {
                 }
             };
             let asm = match asm {
-                Ok(a) => a,
+                Ok(a) => {
+                    for n in &a.notes {
+                        let _ = d.store.append_batch_note(batch_id, n);
+                        if !assemble_note.contains(n.as_str()) {
+                            assemble_note = n.clone();
+                        }
+                    }
+                    a
+                }
                 // A fetch that fails decides nothing (decision 0105): the batch waits for the
                 // remote and assembles again, and its tasks stay in landing meanwhile. Waiting
                 // is not a round.
@@ -5041,6 +5131,11 @@ impl Runner {
         } else {
             format!("{early_note}; {final_note}")
         };
+        let final_note = if assemble_note.is_empty() || final_note.contains(&assemble_note) {
+            final_note
+        } else {
+            format!("{assemble_note}; {final_note}")
+        };
         let sub_notes = self
             .sub_notes
             .lock()
@@ -5068,6 +5163,9 @@ impl Runner {
             &commit,
             true,
         );
+        if phase == "landed" && !commit.is_empty() {
+            self.record_forced_whole(&commit);
+        }
         self.clean_outside();
         // The integration branch was disposable.
         {
@@ -5304,8 +5402,11 @@ impl Runner {
         // The batch tier's narrowed selection, when `narrow = true` and the full test stands behind it.
         let mut sized: Vec<crate::batch_progress::SuitePlan> = vec![];
         let mut not_run = vec![];
+        self.forced_run
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let narrowed =
             self.narrowed_def(def, &local, wt, base, &mut notes, &mut not_run, &mut sized);
+        let forced = self.forced_run.load(std::sync::atomic::Ordering::SeqCst);
         let narrowed_exit = self.narrow_exit_tier(
             narrowed.as_ref().unwrap_or(def),
             &local,
@@ -5379,6 +5480,22 @@ impl Runner {
             });
             r.notes.splice(0..0, notes);
             self.heed_network(&r);
+            if forced {
+                // What passed whole over this tree; written only once the batch has landed.
+                let whole: BTreeMap<String, Vec<String>> = r
+                    .passed
+                    .iter()
+                    .filter(|(k, _)| {
+                        self.cfg.batch_suites().is_some_and(|t| t.contains(k))
+                            || self.cfg.clients_suites().is_some_and(|t| t.contains(k))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                self.whole_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .saw_run(r.green, &whole);
+            }
             r
         }
     }
@@ -5448,9 +5565,46 @@ impl Runner {
         any.then_some(out)
     }
 
+    /// The batch landed at `commit`: if its tier ran whole because `whole_every` was due, record
+    /// the run as a full test with trigger `batch` and lift what it proved (#2388).
+    fn record_forced_whole(&self, commit: &str) {
+        let Some(why) = self
+            .forced_why
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let pending =
+            std::mem::take(&mut *self.whole_pending.lock().unwrap_or_else(|e| e.into_inner()));
+        // A forced batch whose last whole run was not green proved nothing to record.
+        if !pending.held() {
+            return;
+        }
+        let lifted = crate::whole_every::record_landed(
+            &self.d,
+            self.project(),
+            commit,
+            pending,
+            &format!("forced whole batch: {why}"),
+        );
+        for t in lifted {
+            tracing::info!("known-red entry lifted by the forced whole batch: {t}");
+        }
+    }
+
     /// `narrow` or `whole`, for the keys that keep a red result: they prove different things.
     fn narrow_tag(&self) -> &'static str {
-        if self.cfg.narrows() {
+        // A forced whole run (#2388) must not reuse a narrowed result kept under the same key.
+        let forced = crate::whole_every::forced_reason(
+            &self.d,
+            self.project(),
+            &self.cfg,
+            crate::daemon::now_ms(),
+        )
+        .is_some();
+        if self.cfg.narrows() && !forced {
             "narrow"
         } else {
             "whole"
@@ -5499,6 +5653,22 @@ impl Runner {
                 }
             }
             return any.then_some(out);
+        }
+        // A due `whole_every` rule (#2388) runs the tier whole whatever the pick says, and
+        // whatever the nightly's or the known-red record's state: being red is no reason to skip.
+        if local.iter().any(|s| tier.contains(s)) {
+            if let Some(why) = crate::whole_every::forced_reason(
+                &self.d,
+                self.project(),
+                &self.cfg,
+                crate::daemon::now_ms(),
+            ) {
+                notes.push(format!("forced whole run: {why}"));
+                *self.forced_why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+                self.forced_run
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return None;
+            }
         }
         // Narrowing is driven by the changed files and the measured coverage alone; the last
         // full test's verdict and age play no part (the nightly files tickets for its reds).
@@ -7215,6 +7385,7 @@ impl Runner {
             // A run the network stopped is never kept (it is a service error).
             network: None,
             timed_out: strs(&v["timed_out"]).into_iter().collect(),
+            passed: Default::default(),
         };
         self.floor_red.store(
             v["floor"].as_bool().unwrap_or(false),

@@ -74,7 +74,7 @@ fn setup(self_extra: &str, client_extra: &str, host: bool) -> P {
             } else {
                 "per_week = 50\n"
             };
-            format!("[self]\nmax_open = 50\n{per_week}max_steps = 500\n{se}\n{hostsec}")
+            format!("[self]\nholds = \"review\"\nmax_open = 50\n{per_week}max_steps = 500\n{se}\n{hostsec}")
         },
         &[(MASON_FILE, "// engine\n"), ("docs/notes.md", "notes\n")],
     );

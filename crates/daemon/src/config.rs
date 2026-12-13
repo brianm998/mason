@@ -2376,16 +2376,16 @@ pub struct SelfCfg {
 /// `[self] holds`: who judges a change to MASON's own rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Holds {
-    /// Nobody waits. A change that weakens a check goes back to development with what was
-    /// found; one that only touches a protected file lands once its tests and review are
-    /// green, and the record keeps what it touched. Validity is decided where the context is
-    /// (test and review), not by a person at the end.
+    /// The task waits for the owner's approval of the diff, unless the owner approved its
+    /// protected file changes in advance (`mason task approve-protected`). The advance approval
+    /// never covers a weakening finding or an unreadable change. The default (#2381).
     #[default]
-    Review,
-    /// The task waits for the owner's approval of the diff (the Stage 17 behavior), unless the
-    /// owner approved its protected file changes in advance (`mason task approve-protected`).
-    /// The advance approval never covers a weakening finding or an unreadable change.
     Owner,
+    /// Nobody waits (an explicit `holds = "review"`). A change that weakens a check goes back
+    /// to development with what was found; one that only touches a protected file lands once
+    /// its tests and review are green, and the record keeps what it touched. An unreadable
+    /// change still waits for the owner.
+    Review,
 }
 
 fn parse_self(id: &str, doc: &DocumentMut) -> Result<Option<SelfCfg>, String> {
@@ -2419,8 +2419,8 @@ fn parse_self(id: &str, doc: &DocumentMut) -> Result<Option<SelfCfg>, String> {
         period_h: int("period_h", 24)?,
         cooldown_h: int("cooldown_h", 24)?,
         holds: match t.get("holds").and_then(|v| v.as_str()) {
-            None | Some("review") => Holds::Review,
-            Some("owner") => Holds::Owner,
+            None | Some("owner") => Holds::Owner,
+            Some("review") => Holds::Review,
             Some(other) => {
                 return Err(format!(
                     "{id}: `[self] holds` must be \"review\" or \"owner\", not {other:?}"
@@ -3486,6 +3486,15 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             "{id}: base branch {base:?} is not a plain branch name"
         ));
     }
+    if let Some(r) = doc
+        .get("remote")
+        .and_then(|v| v.as_str())
+        .filter(|r| !r.is_empty())
+    {
+        if !mason_landing::git::valid_remote(r) {
+            return Err(format!("{id}: remote {r:?} is not a plain remote name"));
+        }
+    }
     let diagnose_model = match doc.get("diagnose_model") {
         None => None,
         Some(v) => match v.as_str().map(str::trim).filter(|m| !m.is_empty()) {
@@ -3882,6 +3891,22 @@ mod tests {
         assert_eq!(changed_keys(SCHED, &light), vec!["provider"]);
         let own = SCHED.replace("x = 1", "x = 2");
         assert_eq!(changed_keys(SCHED, &own), vec!["self"]);
+    }
+
+    #[test]
+    fn a_self_section_without_holds_waits_for_the_owner() {
+        let base = "path = \"/r\"\nbase = \"develop\"\ntest = \"t\"\n[self]\n";
+        let holds = |extra: &str| {
+            parse_project("m", &format!("{base}{extra}"))
+                .unwrap()
+                .self_cfg
+                .unwrap()
+                .holds
+        };
+        assert_eq!(holds(""), Holds::Owner);
+        assert_eq!(holds("holds = \"owner\"\n"), Holds::Owner);
+        assert_eq!(holds("holds = \"review\"\n"), Holds::Review);
+        assert_eq!(Holds::default(), Holds::Owner);
     }
 
     #[test]
@@ -4630,6 +4655,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("github-actions"), "{e}");
+    }
+
+    #[test]
+    fn a_remote_must_be_a_plain_name() {
+        for bad in ["--upload-pack=x", "-o", "a..b", ".hid", "a b"] {
+            let e = parse_project(
+                "p",
+                &format!("path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nremote=\"{bad}\"\n"),
+            )
+            .unwrap_err();
+            assert!(e.contains(bad), "{e:?}");
+        }
+        for ok in ["origin", "up-stream.2"] {
+            parse_project(
+                "p",
+                &format!("path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nremote=\"{ok}\"\n"),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

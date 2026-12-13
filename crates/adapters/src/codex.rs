@@ -99,6 +99,15 @@ fn git_dirs(workdir: &std::path::Path) -> Vec<PathBuf> {
 /// The CLI's refusal of a writable root with a symlink in its path.
 const SYMLINK_REFUSAL: &str = "symlinked writable roots are not supported";
 
+/// The line of `text` that carries a refusal of the host's making (today only the symlinked
+/// writable root), clipped. Such a refusal arrives on stderr or in a command's output while
+/// the turn itself completes.
+pub fn host_refusal_in(text: &str) -> Option<String> {
+    text.lines()
+        .find(|l| l.to_lowercase().contains(SYMLINK_REFUSAL))
+        .map(|l| clip(l.trim(), 300))
+}
+
 impl CodexAdapter {
     pub fn new(
         bin: impl Into<PathBuf>,
@@ -385,6 +394,10 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
                         name: "command".into(),
                         summary: clip(&format!("Running {cmd}"), 200),
                     });
+                    if st.refusal.is_none() {
+                        st.refusal =
+                            host_refusal_in(item["aggregated_output"].as_str().unwrap_or(""));
+                    }
                     let exit = item["exit_code"].as_i64();
                     if exit.is_some_and(|n| n != 0)
                         || matches!(item["status"].as_str(), Some("failed" | "declined"))
@@ -769,6 +782,61 @@ mod tests {
             }
             o => panic!("{o:?}"),
         }
+    }
+
+    const REFUSAL_STDERR: &str = "2026-12-11T10:00:00Z  INFO noise\n2026-12-11T10:00:01Z ERROR codex_core::tools::router: error=exec_command failed: writable root /a/b contains symlink component /a; symlinked writable roots are not supported\n";
+
+    fn completed_turn() -> ParseState {
+        let mut st = ParseState::new(Dialect::Codex);
+        for l in [
+            r#"{"type":"thread.started","thread_id":"t1"}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}"#,
+        ] {
+            crate::claude::parse_line(l, &mut st);
+        }
+        st
+    }
+
+    fn host_refusal_detail(o: Outcome) -> String {
+        match o {
+            Outcome::HostRefusal { detail } => detail,
+            o => panic!("not a host refusal: {o:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stderr_refusal_on_a_completed_turn_is_a_host_refusal() {
+        let mut st = completed_turn();
+        st.refusal = host_refusal_in(REFUSAL_STDERR);
+        for accepted in [false, true] {
+            let d = host_refusal_detail(final_outcome(&st, accepted, Some(0), ""));
+            assert!(d.contains(SYMLINK_REFUSAL), "{d}");
+            assert!(d.contains("no symlink component"), "{d}");
+        }
+        // The refusal in the stderr text handed to the decision works too.
+        let st = completed_turn();
+        host_refusal_detail(final_outcome(&st, true, Some(0), REFUSAL_STDERR));
+    }
+
+    #[test]
+    fn a_refusal_in_command_output_is_a_host_refusal() {
+        let mut st = completed_turn();
+        let line = serde_json::json!({"type":"item.completed","item":{"type":"command_execution",
+            "command":"ls","status":"failed","exit_code":1,
+            "aggregated_output":"exec_command failed: symlinked writable roots are not supported\n"}})
+        .to_string();
+        crate::claude::parse_line(&line, &mut st);
+        host_refusal_detail(final_outcome(&st, false, Some(0), ""));
+    }
+
+    #[test]
+    fn other_stderr_lines_keep_the_old_outcome() {
+        let st = completed_turn();
+        assert!(!matches!(
+            final_outcome(&st, true, Some(0), "WARN something else\n"),
+            Outcome::HostRefusal { .. }
+        ));
+        assert!(host_refusal_in("WARN something else").is_none());
     }
 
     #[test]

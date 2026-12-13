@@ -150,6 +150,14 @@ fn move_closed(cfg: &DaemonConfig, w: &World, now: u64, grace: u64, rep: &mut Re
             continue;
         }
         let mut ok = true;
+        // The host has stopped and nothing follows its journal any more: what goes into the
+        // archive has its secrets taken out (task 2415). One that cannot be cleaned stays.
+        if dir.is_dir() {
+            if let Err(e) = crate::redactfile::file(&dir.join("journal")) {
+                fail(&format!("cannot redact {}", dir.display()), &e, rep);
+                continue;
+            }
+        }
         if dir.is_dir() {
             if let Err(e) = fs::rename(&dir, dest.join(&id)) {
                 fail(&format!("cannot move {}", dir.display()), &e, rep);

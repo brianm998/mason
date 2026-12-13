@@ -1442,6 +1442,24 @@ impl BuildSystemAdapter for GitHub {
         }
     }
 
+    fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, ApiError> {
+        let runs = self.paged(
+            &format!("/actions/runs?head_sha={sha}&per_page=100"),
+            "workflow_runs",
+        )?;
+        Ok(runs
+            .iter()
+            .map(|r| CommitRun {
+                workflow: self.workflow_name(r),
+                path: r["path"].as_str().unwrap_or_default().to_string(),
+                event: r["event"].as_str().unwrap_or_default().to_string(),
+                status: r["status"].as_str().unwrap_or_default().to_string(),
+                conclusion: r["conclusion"].as_str().map(String::from),
+                url: r["html_url"].as_str().unwrap_or_default().to_string(),
+            })
+            .collect())
+    }
+
     /// A push to `mason/ci/**` starts the workflow by itself; with a workflow
     /// configured it is also dispatched on the ref. Either way the run is
     /// found by its commit, so the id is the commit.

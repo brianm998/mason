@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 const DAY: u64 = 24 * 3_600_000;
-const OWN: &str = "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n";
+const OWN: &str = "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n";
 
 fn start() -> (Scratch, Arc<Daemon>) {
     let s = Scratch::new("true", json!({"steps": {}}));

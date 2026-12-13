@@ -991,6 +991,15 @@ fn run_session(
         mason_definition::tiers::Tier::Light,
         mason_definition::tiers::Level::default(),
     );
+    // The CLI does not read the worktree's instruction file here; the base commit's copy comes
+    // in the prompt (decision 2313).
+    let skills_copy = std::env::temp_dir().join(format!("mason-refine-skills-{}", t.id.0));
+    let prompt = match crate::jobs::foreign_block(p, agent.provider, StepKind::Refine, &skills_copy)
+    {
+        Some(b) => format!("{prompt}\n\n{b}"),
+        None => prompt.to_string(),
+    };
+    let prompt = prompt.as_str();
     let contract = ContractHandle::new(StepKind::Refine, Box::new(NoChecks));
     let key = format!("refine{}x{}", t.id.0, now_ms());
     contract

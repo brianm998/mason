@@ -1204,6 +1204,7 @@ fn node_check(
         &base_ref,
         &stop,
         &mut |_, b| feed(b),
+        Some(grant),
     );
     Some(match outcome {
         Err(rm::Fail::Environmental(why)) => {
@@ -1283,6 +1284,7 @@ pub(crate) fn execute_on_node(
     base_ref: &str,
     stop: &(dyn Fn() -> Option<crate::remote::StopWhy> + Sync),
     live: &mut dyn FnMut(u64, &[u8]),
+    grant: Option<&crate::remote::Grant>,
 ) -> (Result<crate::remote::Outcome, crate::remote::Fail>, u32) {
     use crate::remote as rm;
     let id = rs.id.as_str();
@@ -1295,10 +1297,44 @@ pub(crate) fn execute_on_node(
         .and_then(|_| github_for_split(d, spec, project));
     let outcome = match (&split, github) {
         (Some((jobs, width)), Some(runs_on)) => {
-            let plan = crate::node_split::plan(jobs.len() as u32, *width, true);
+            // Only as many shards go to GitHub as it has runner units free now (#2596): a shard
+            // sent there to wait would sit behind other work while the node has room.
+            let plan =
+                crate::node_split::plan(jobs.len() as u32, *width, Some(gha_free(d, &runs_on)));
             tracing::info!(check = %id, node = %nid, node_shards = ?plan.node, github_shards = ?plan.github, "a split check: the shards the node has no room for go to GitHub");
             let feed = std::cell::RefCell::new(live);
             let rounds = std::sync::atomic::AtomicU32::new(0);
+            // The check's node unit lasts as long as its node shards run (#2596).
+            let res = crate::nodes::resource(nid);
+            let manages = grant.is_some_and(|g| g.units().contains_key(&res));
+            let one = std::collections::BTreeMap::from([(res.clone(), 1u32)]);
+            let release = || {
+                if let (true, Some(g)) = (manages, grant) {
+                    g.give(&one);
+                }
+            };
+            let regain = |give_up: &dyn Fn() -> bool| match (manages, grant) {
+                (true, Some(g)) => {
+                    g.ask_again(one.clone(), &|| give_up().then_some(rm::StopWhy::Skipped))
+                }
+                _ => true,
+            };
+            let room = || {
+                let (max, running) = node_jobs(d, spec, project, rs, nid);
+                max.saturating_sub(running) as usize
+            };
+            let say = |t: &str| {
+                let mut f = feed.borrow_mut();
+                f(0, t.as_bytes())
+            };
+            let seat = crate::node_split::NodeSeat {
+                release: &release,
+                regain: &regain,
+                room: &room,
+                width: *width,
+                pause: crate::node_exec::poll_interval(),
+                say: &say,
+            };
             crate::node_split::run_planned(
                 &plan,
                 &format!("node {nid}"),
@@ -1324,10 +1360,11 @@ pub(crate) fn execute_on_node(
                         },
                     )
                 },
-                &|shards: &[u32], halted: &(dyn Fn() -> bool + Sync)| {
+                &|open: &crate::node_split::Open, halted: &(dyn Fn() -> bool + Sync)| {
                     let round = rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    github_shards(d, spec, id, &runs_on, shards, &budget, halted, round)
+                    github_shards(d, spec, id, &runs_on, open, &budget, halted, round)
                 },
+                Some(&seat),
             )
         }
         (Some((jobs, width)), None) => crate::node_split::execute_split(
@@ -1380,7 +1417,7 @@ fn github_shards(
     spec: &CheckSpec,
     id: &str,
     runs_on: &str,
-    shards: &[u32],
+    open: &crate::node_split::Open,
     budget: &crate::node_split::Budget,
     halted: &(dyn Fn() -> bool + Sync),
     round: u32,
@@ -1406,10 +1443,12 @@ fn github_shards(
                 .contains_key(id)
             || spec.stop.as_ref().is_some_and(|f| f().is_some())
     };
-    // The runner units, at the check's place in the GitHub line.
-    let units = rm::units_for(runs_on, shards.len() as u32);
+    // The runner units, at the check's place in the GitHub line. Until they are granted the node
+    // may take the shards back (#2596); when every one is taken the request is withdrawn.
+    let units = rm::units_for(runs_on, open.len() as u32);
+    let shards_waiting = open.len();
     let owner = check_owner(id).map(|(t, _)| mason_core::TaskId(t));
-    let label = format!("{} (shards {shards:?} on GitHub)", spec.label);
+    let label = format!("{} ({shards_waiting} shards on GitHub)", spec.label);
     let waited = std::time::Instant::now();
     let lease = rm::fallback_lease_under(
         d,
@@ -1418,20 +1457,43 @@ fn github_shards(
         &units,
         &label,
         &rm::Grant::attached(),
-        &stopped,
-    )
-    .map_err(|e| {
+        &|| stopped() || open.is_empty(),
+    );
+    budget.add_wait(waited.elapsed());
+    if open.is_empty() && !stopped() {
+        // The node took every shard back: nothing is left for GitHub.
+        return Ok(rm::Outcome::Done(crate::node_split::nothing_ran()));
+    }
+    let lease = lease.map_err(|e| {
         if stopped() {
             env("stopped while waiting for GitHub runner units")
         } else {
             env(&e)
         }
     })?;
-    budget.add_wait(waited.elapsed());
     if stopped() {
         return Ok(rm::Outcome::Stopped(rm::StopWhy::Skipped));
     }
     let grant = lease.map(rm::Grant::of).unwrap_or_default();
+    // Runner granted: what is still open is GitHub's now, and the node can take none of it.
+    let shards = open.claim();
+    if shards.is_empty() {
+        return Ok(rm::Outcome::Done(crate::node_split::nothing_ran()));
+    }
+    if shards.len() < shards_waiting {
+        // The node took some back while the request waited: give the extra units back.
+        let held = rm::units_for(runs_on, shards.len() as u32);
+        let extra: std::collections::BTreeMap<String, u32> = grant
+            .units()
+            .into_iter()
+            .filter_map(|(k, n)| {
+                let keep = held.get(&k).copied().unwrap_or(0);
+                (n > keep).then_some((k, n - keep))
+            })
+            .collect();
+        grant.give(&extra);
+    }
+    let shards = &shards[..];
     let place = Some((*task, &**ps));
     let build = build_choice(place.map(|(_, s)| s), &spec.cmd);
     let build = spec.build.as_deref().or(build);
@@ -1492,6 +1554,44 @@ fn with_kept_passes(spec: &CheckSpec, rs: &mut crate::remote::RunSpec) -> Vec<(S
     kept
 }
 
+/// The job slots node `nid` has and how many it runs now, as it last reported them.
+fn node_jobs(
+    d: &Arc<Daemon>,
+    spec: &CheckSpec,
+    project: &str,
+    rs: &crate::remote::RunSpec,
+    nid: &str,
+) -> (u64, u64) {
+    let Some((_, ps)) = spec.place.as_ref() else {
+        return (1, 0);
+    };
+    let cfg = d.nodes.cfg(&d.cfg.config_dir);
+    d.nodes
+        .usable(&cfg, project, &rs.suite, &rs.command, &ps.needs)
+        .iter()
+        .find(|r| r.0.nid == nid)
+        .map_or((1, 0), |r| {
+            (
+                r.3["jobs"]["max"].as_u64().unwrap_or(1),
+                r.3["jobs"]["running"].as_u64().unwrap_or(0),
+            )
+        })
+}
+
+/// How many runner units GitHub has free for a check on `runs_on` right now (#2596): what the
+/// pool's limit leaves after what is in use, and none while other requests already wait for
+/// them (those are promised).
+fn gha_free(d: &Arc<Daemon>, runs_on: &str) -> u32 {
+    if d.broker.waiting_for(mason_scheduler::GHA) > 0 {
+        return 0;
+    }
+    crate::remote::units_for(runs_on, 1)
+        .keys()
+        .filter_map(|k| Some(d.broker.limit(k)?.saturating_sub(d.broker.used(k))))
+        .min()
+        .unwrap_or(u32::MAX)
+}
+
 /// The jobs a suite with shards is split into on node `nid`, and how many run at once: `None`
 /// when the check is not the suite's own sharded command.
 fn node_split_plan(
@@ -1510,18 +1610,7 @@ fn node_split_plan(
         .as_deref()
         .filter(|c| !c.contains('{'))
         .or(ps.shard_command.as_deref())?;
-    let cfg = d.nodes.cfg(&d.cfg.config_dir);
-    let (max, running) = d
-        .nodes
-        .usable(&cfg, project, &rs.suite, &rs.command, &ps.needs)
-        .iter()
-        .find(|r| r.0.nid == nid)
-        .map_or((1, 0), |r| {
-            (
-                r.3["jobs"]["max"].as_u64().unwrap_or(1),
-                r.3["jobs"]["running"].as_u64().unwrap_or(0),
-            )
-        });
+    let (max, running) = node_jobs(d, spec, project, rs, nid);
     let jobs = crate::node_split::split(
         rs,
         ps.shards,

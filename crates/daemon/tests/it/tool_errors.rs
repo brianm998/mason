@@ -14,7 +14,7 @@ use crate::support;
 
 const LANDING: &str = "mode = \"direct\"\nwindow = \"0s\"\n";
 /// The project is MASON's own, so the finding is filed in it.
-const OWN: &str = "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n";
+const OWN: &str = "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n";
 const GH: &str = "To get started with GitHub CLI, please run:  gh auth login";
 
 fn seed(w: &W, task: u64, tool: &str, command: &str, exit: Option<i64>, line: &str) {
