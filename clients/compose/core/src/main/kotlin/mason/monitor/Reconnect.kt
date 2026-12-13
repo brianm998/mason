@@ -88,18 +88,23 @@ class OkHttpSocketFactory : SocketFactory {
     override fun open(info: DaemonInfo, events: SocketEvents): MonitorSocket {
         val req = Request.Builder().url("ws://127.0.0.1:${info.port}/ws")
         info.secret?.let { req.header("x-mason-secret", it) }
+        val refused = java.util.concurrent.atomic.AtomicInteger(0)
         val ws = http.newWebSocket(
             req.build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) = events.onOpen()
                 override fun onMessage(webSocket: WebSocket, text: String) = events.onMessage(text)
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = events.onClosed()
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = events.onClosed()
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    response?.let { refused.set(it.code) }
+                    events.onClosed()
+                }
             },
         )
         return object : MonitorSocket {
             override fun send(text: String) = ws.send(text)
             override fun close() { ws.cancel() }
+            override val refusal: Int? get() = refused.get().takeIf { it != 0 }
         }
     }
 }
