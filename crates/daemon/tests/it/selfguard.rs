@@ -14,13 +14,18 @@ use support::*;
 const MATRIX: &str = "#[test]\nfn pairs() {\n    assert_eq!(a, 1);\n    assert_eq!(b, 2);\n}\n";
 const WS: &str = "const RESUME_LIMIT: u64 = 2000;\nfn f() {}\n";
 
-/// The Stage 17 behavior: a flagged change waits for the owner.
+/// The default (#2381, no `holds` key): a flagged change waits for the owner.
 fn self_world(extra: &str) -> W {
-    review_world(&format!("holds = \"owner\"\n{extra}"))
+    world_of(extra)
 }
 
-/// The default: nobody waits; weakening goes back to development, the rest lands.
+/// An explicit `holds = "review"`: nobody waits; weakening goes back to development, the rest
+/// lands.
 fn review_world(extra: &str) -> W {
+    world_of(&format!("holds = \"review\"\n{extra}"))
+}
+
+fn world_of(extra: &str) -> W {
     let extra = extra.to_string();
     world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
@@ -143,7 +148,7 @@ fn a_held_task_is_in_the_needs_you_section_and_its_tile() {
 }
 
 #[test]
-fn by_default_a_change_to_a_gate_lands_without_waiting_for_anyone() {
+fn under_an_explicit_review_a_change_to_a_gate_lands_without_waiting_for_anyone() {
     let w = review_world("");
     let t = w.task(
         "edit a verdict",
@@ -161,7 +166,8 @@ fn by_default_a_change_to_a_gate_lands_without_waiting_for_anyone() {
 }
 
 #[test]
-fn by_default_a_change_that_weakens_a_check_goes_back_to_development_with_the_finding() {
+fn under_an_explicit_review_a_change_that_weakens_a_check_goes_back_to_development_with_the_finding(
+) {
     let w = review_world("");
     let t = w.task(
         "tidy a test",

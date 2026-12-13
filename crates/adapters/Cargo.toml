@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 mason-workspace-hack = { path = "../workspace-hack" }
 mason-adapter-api = { path = "../adapter-api" }
+mason-core = { path = "../core" }
 mason-step-host = { path = "../step-host" }
 mason-platform = { path = "../platform" }
 serde_json = "1.0.154"
