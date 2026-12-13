@@ -43,7 +43,8 @@ Built by `scripts/package/tarball.sh <target> [--out DIR]`, `deb.sh <target>` an
    place the version is written (no crate manifest repeats it), updates `Cargo.lock` and merges
    to `develop`. Until the `.mason/release.toml` train lands, the bump is made by hand.
 2. MASON bumps, creates the draft release `<ver> (build <B>)` on the tag `vX.Y.Z-B` and pushes the
-   tag. (By hand: create that draft, then push the tag.)
+   tag, then dispatches `release.yml` for it (the workflow has no tag-push trigger, so there is one run
+   per tag). (By hand: create that draft, push the tag, then run the workflow with `workflow_dispatch`.)
 3. `.github/workflows/release.yml` runs `check-secrets` first, then `scripts/release-version.sh`
    (version and build from the tag), builds every asset above, installs each one on a fresh
    runner (`*-e2e` jobs), and in `upload` drops any asset whose end-to-end job did not succeed

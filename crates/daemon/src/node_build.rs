@@ -173,6 +173,32 @@ pub struct BuiltFile {
     pub bytes: Vec<u8>,
 }
 
+/// What a node runs to build the runtime. `[update] build` is a coordinator-side command (it can
+/// name coordinator paths, relays or agents), so a node never gets it.
+const NODE_RUNTIME_BUILD: &str = "cargo build --release --bins";
+
+/// The note for a node build that failed: names a missing build command for exit 126/127, and
+/// says what the local fallback will run.
+pub fn failure_note(
+    node: &str,
+    label: &str,
+    err: &str,
+    cfg: &UpdateCfg,
+    custom_ok: bool,
+) -> String {
+    let missing = if err.contains("code 127") || err.contains("code 126") {
+        format!(" (the build command does not exist on node {node})")
+    } else {
+        String::new()
+    };
+    let here = if custom_ok && cfg.build != NODE_RUNTIME_BUILD {
+        "building with the update.toml build command"
+    } else {
+        "building here"
+    };
+    format!("node {node} could not build {label}: {err}{missing}; {here}")
+}
+
 /// The build of the daemon's binaries for `triple`, as `cargo` leaves them under `out_rel`.
 pub fn runtime_job(cfg: &UpdateCfg, sha: &str, triple: &str) -> Result<BuildJob, String> {
     let out_rel = cross_out_dir(&cfg.out_dir, triple)?;
@@ -183,8 +209,7 @@ pub fn runtime_job(cfg: &UpdateCfg, sha: &str, triple: &str) -> Result<BuildJob,
         // The binaries come back gzipped (and are unpacked here by `run_on_node`): together
         // they can be larger than a job's results may be.
         build: format!(
-            "{} --target {triple} && for f in {}; do if [ -f \"$f\" ]; then gzip -9 -c \"$f\" > \"$f.gz\"; fi; done",
-            cfg.build,
+            "{NODE_RUNTIME_BUILD} --target {triple} && for f in {}; do if [ -f \"$f\" ]; then gzip -9 -c \"$f\" > \"$f.gz\"; fi; done",
             paths.join(" ")
         ),
         results: paths.iter().map(|p| format!("{p}.gz")).collect(),
@@ -551,9 +576,12 @@ pub fn build_runtime_on_node(
         Err(e) => {
             note(
                 d,
-                format!(
-                    "node {name} could not build {}: {e}; building here",
-                    job.label
+                failure_note(
+                    &name,
+                    &job.label,
+                    &e,
+                    cfg,
+                    matches!(product, Product::Coordinator),
                 ),
             );
             if matches!(product, Product::Coordinator) {
@@ -1030,6 +1058,31 @@ mod tests {
             .results
             .contains(&"target/x86_64-apple-darwin/release/masond.gz".to_string()));
         assert!(j.build.contains("gzip -9"), "{}", j.build);
+        let mut custom = cfg();
+        custom.build = "bash /some/coordinator/script.sh".into();
+        let j = runtime_job(&custom, SHA, "aarch64-apple-darwin").unwrap();
+        assert!(j
+            .build
+            .starts_with("cargo build --release --bins --target aarch64-apple-darwin && "));
+        assert!(
+            !j.build.contains("/some/coordinator/script.sh"),
+            "{}",
+            j.build
+        );
+        let n = failure_note(
+            "marmot",
+            "runtime",
+            "ended with code 127 in its build step",
+            &custom,
+            true,
+        );
+        assert!(n.contains("does not exist on node marmot"), "{n}");
+        assert!(
+            n.contains("update.toml build command") && !n.contains("building here"),
+            "{n}"
+        );
+        let n = failure_note("marmot", "runtime", "boom", &c, true);
+        assert!(n.contains("building here"), "{n}");
         // Packed with the system gzip, unpacked the same way.
         let t = tempfile::tempdir().unwrap();
         let f = t.path().join("x");

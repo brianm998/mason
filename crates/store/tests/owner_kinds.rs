@@ -45,7 +45,10 @@ fn a_row_written_before_the_migration_keeps_its_text_and_reads_as_its_role() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("old.db");
     let mut c = Connection::open(&path).unwrap();
-    let before = mason_store::migrations::SCHEMA_VERSION - 1;
+    // The step before the one that adds `kind`/`meta`, wherever later steps are appended.
+    let before =
+        mason_store::migrations::step_containing("ALTER TABLE owner_messages ADD COLUMN kind")
+            .expect("the owner_messages kind step exists");
     migrate_to(&mut c, before).unwrap();
     c.execute(
         "INSERT INTO owner_sessions(task, kind, account, opened_by, opened_ms, last_ms, state) \
