@@ -156,6 +156,8 @@ pub struct Assembled {
     /// Resolved, but the resolution dropped base lines: the merge was undone, so the
     /// task is in none of the lists above. Sent back to restore them.
     pub unkept: Vec<Unkept>,
+    /// Things worth a line in the batch's note (a recreated integration worktree).
+    pub notes: Vec<String>,
     /// Resolutions the check hook refused (task 2393): the task is held for the owner.
     pub held: Vec<ResolutionHold>,
     /// Resolutions that edited files outside the conflict (task 2393); the task is also in
@@ -187,6 +189,10 @@ pub enum Finish {
     /// Nobody may move a checked-out local base.
     LocalBaseCheckedOut(PathBuf),
 }
+
+/// The batch note for a recreated integration worktree.
+pub const STALE_LOCK_NOTE: &str =
+    "the integration worktree had a stale index.lock from a killed git; recreated";
 
 /// How a resolution ended.
 enum Resolution {
@@ -221,9 +227,45 @@ impl Batch<'_> {
 
     fn fetch(&self) -> Result<(), GitError> {
         if let Some(r) = self.remote {
-            git::run(self.repo, &["fetch", "--prune", r])?;
+            git::run(self.repo, &["fetch", "--prune", "--", r])?;
         }
         Ok(())
+    }
+
+    /// A lock file git left in the integration worktree's git directory when it was killed.
+    /// The batch owns the slot and the caller holds the repository lock, so any is stale.
+    fn stale_lock(&self) -> bool {
+        if !self.int_wt.join(".git").exists() {
+            return false;
+        }
+        ["index.lock", "HEAD.lock"].iter().any(|name| {
+            git::run(self.int_wt, &["rev-parse", "--git-path", name])
+                .ok()
+                .map(|p| {
+                    let p = PathBuf::from(p.trim());
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        self.int_wt.join(p)
+                    }
+                })
+                .is_some_and(|p| p.exists())
+        })
+    }
+
+    /// Recreate the integration worktree if a killed git left a lock in it. True if it did.
+    fn recreate_if_locked(&self, start: &str) -> Result<bool, GitError> {
+        if !self.stale_lock() {
+            return Ok(false);
+        }
+        eprintln!(
+            "mason-landing: the integration worktree {} had a stale lock from a killed git; recreating it",
+            self.int_wt.display()
+        );
+        let _ = std::fs::remove_dir_all(self.int_wt);
+        let _ = git::run(self.repo, &["worktree", "prune"]);
+        self.ensure_wt(start)?;
+        Ok(true)
     }
 
     fn ensure_wt(&self, start: &str) -> Result<(), GitError> {
@@ -270,6 +312,7 @@ impl Batch<'_> {
         let base_ref = self.base_ref();
         let base_tip = git::rev_parse(self.repo, onto.unwrap_or(&base_ref))?;
         self.ensure_wt(&base_tip)?;
+        let recreated = self.recreate_if_locked(&base_tip)?;
         let wt = self.int_wt;
         // A crash may have left a merge half done.
         let _ = git::run(wt, &["merge", "--abort"]);
@@ -285,6 +328,9 @@ impl Batch<'_> {
             base_tip: base_tip.clone(),
             ..Default::default()
         };
+        if recreated {
+            out.notes.push(STALE_LOCK_NOTE.to_string());
+        }
         for t in tasks {
             if git::is_ancestor(wt, &t.head, &base_tip) {
                 out.already.push(t.id);
@@ -469,10 +515,29 @@ impl Batch<'_> {
             .env("MASON_CONFLICT_FILES", files.trim().replace('\n', " "))
             .env("GIT_TERMINAL_PROMPT", "0");
         let ran = crate::proc::output(&mut command, resolver_deadline());
+        if matches!(ran, Err(crate::proc::ProcError::TimedOut { .. })) {
+            // Killed at its deadline: it may have held a lock.
+            self.clear_locks();
+        }
         if !matches!(ran, Ok(o) if o.status.success()) {
             return Resolution::Failed;
         }
         conclude()
+    }
+
+    /// After a killed resolver: remove stale lock files so the next git call works.
+    fn clear_locks(&self) {
+        for name in ["index.lock", "HEAD.lock"] {
+            if let Ok(p) = git::run(self.int_wt, &["rev-parse", "--git-path", name]) {
+                let p = PathBuf::from(p.trim());
+                let p = if p.is_absolute() {
+                    p
+                } else {
+                    self.int_wt.join(p)
+                };
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 
     /// Paths changed between two commits.
