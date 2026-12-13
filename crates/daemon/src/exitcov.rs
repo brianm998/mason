@@ -1234,11 +1234,42 @@ pub fn provide_in(
     }
 }
 
+/// Serial seconds a selection of scripts takes by `weights` (the shard planner's rule: 60 s for
+/// a script with no weight). Used to refuse a run that cannot finish in its budget (#2398).
+pub fn estimate_serial_s<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    weights: &BTreeMap<String, u64>,
+) -> u64 {
+    ids.into_iter()
+        .map(|i| weights.get(i).copied().unwrap_or(60))
+        .sum()
+}
+
+/// Does the selection fit `budget_s` seconds when run serially?
+pub fn fits<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    weights: &BTreeMap<String, u64>,
+    budget_s: u64,
+) -> bool {
+    estimate_serial_s(ids, weights) <= budget_s
+}
+
 // ---- tests ---------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimate_marks_a_thousand_scripts_too_large_and_three_fitting() {
+        let mut w = BTreeMap::new();
+        w.insert("s1".to_string(), 10);
+        w.insert("s2".to_string(), 20);
+        let ids: Vec<String> = (0..1000).map(|i| format!("s{i}")).collect();
+        assert!(!fits(ids.iter().map(String::as_str), &w, 1800));
+        assert_eq!(estimate_serial_s(["s1", "s2", "s9"], &w), 90);
+        assert!(fits(["s1", "s2", "s9"], &w, 1800));
+    }
 
     fn entry(h: u64, fns: &[&str], files: &[&str], reads: &[&str]) -> Entry {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect();
@@ -1790,6 +1821,11 @@ mod tests {
         let n = env.len();
         provide_in(&data, None, runner, &w, "run/1", &mut env);
         assert_eq!(env.len(), n);
+        // The runner named through the gate directory is still the runner (#2380).
+        let gated = "bash \"${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh\"";
+        let mut env2 = vec![("MASON_BASE".to_string(), "HEAD".to_string())];
+        provide_in(&data, None, gated, &w, "run/2", &mut env2);
+        assert!(env2.iter().any(|(k, _)| k == SELECTION_ENV));
     }
 
     #[test]

@@ -43,6 +43,18 @@
  },
  {
   "method": "GET",
+  "url": "/commits/fff666/status",
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "state": "pending",
+    "statuses": []
+   }
+  }
+ },
+ {
+  "method": "GET",
   "url": "/pulls/9/reviews",
   "response": {
    "status": 200,

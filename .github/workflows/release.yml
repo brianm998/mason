@@ -2,14 +2,14 @@
 name: Release
 
 # MASON starts a release as a `github-actions` train: it bumps, creates the DRAFT release
-# `{version} (build {build})` on tag `v{version}-{build}`, pushes the tag and (or) dispatches this
+# `{version} (build {build})` on tag `v{version}-{build}`, pushes the tag and dispatches this
 # workflow with the inputs below. The workflow builds every package, proves each one installs and
 # runs on a fresh runner, and uploads the ones that passed onto that draft. It never creates,
 # edits or publishes a release. A dry run builds, signs and tests everything and uploads nothing.
 # See docs/RELEASING.md.
+# Only `workflow_dispatch` starts it: MASON's train pushes the tag and then locates or dispatches
+# the run, so a `push: tags` trigger as well made two runs for one tag (decision 2289).
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       version:
@@ -219,10 +219,24 @@ jobs:
       - name: install.sh against the tarball
         run: |
           set -euxo pipefail
+          bash scripts/package/apt-update.sh
+          sudo apt-get install -y minisign
           bash scripts/package/checksums.sh dist
           # install.sh reads the tarball and SHA256SUMS from the folder
           mkdir -p "$RUNNER_TEMP/rel"
           cp dist/mason-*.tar.gz dist/SHA256SUMS "$RUNNER_TEMP/rel/"
+          # A throwaway key (no password, not the release key) signs this job's SHA256SUMS.
+          minisign -G -E -f -W -p "$RUNNER_TEMP/e2e.pub" -s "$RUNNER_TEMP/e2e.key"
+          minisign -S -s "$RUNNER_TEMP/e2e.key" -m "$RUNNER_TEMP/rel/SHA256SUMS"
+          export MASON_MINISIGN_PUBKEY
+          MASON_MINISIGN_PUBKEY=$(sed -n 2p "$RUNNER_TEMP/e2e.pub")
+          # Without the signature the install must be refused.
+          mv "$RUNNER_TEMP/rel/SHA256SUMS.minisig" "$RUNNER_TEMP/sig.keep"
+          if bash scripts/install.sh --version "$VER" --prefix "$RUNNER_TEMP/prefix-unsigned" \
+            --base-url "file://$RUNNER_TEMP/rel"; then
+            echo "::error::install.sh installed without a signature"; exit 1
+          fi
+          mv "$RUNNER_TEMP/sig.keep" "$RUNNER_TEMP/rel/SHA256SUMS.minisig"
           bash scripts/install.sh --version "$VER" --prefix "$RUNNER_TEMP/prefix" \
             --base-url "file://$RUNNER_TEMP/rel"
           "$RUNNER_TEMP/prefix/bin/mason" --version
@@ -407,6 +421,19 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rel"
           cp "dist/mason-$VER-${{ matrix.target }}.tar.gz" "$RUNNER_TEMP/rel/"
           bash scripts/package/checksums.sh "$RUNNER_TEMP/rel"
+          brew install minisign
+          # A throwaway key (no password, not the release key) signs this job's SHA256SUMS.
+          minisign -G -E -f -W -p "$RUNNER_TEMP/e2e.pub" -s "$RUNNER_TEMP/e2e.key"
+          minisign -S -s "$RUNNER_TEMP/e2e.key" -m "$RUNNER_TEMP/rel/SHA256SUMS"
+          export MASON_MINISIGN_PUBKEY
+          MASON_MINISIGN_PUBKEY=$(sed -n 2p "$RUNNER_TEMP/e2e.pub")
+          # Without the signature the install must be refused.
+          mv "$RUNNER_TEMP/rel/SHA256SUMS.minisig" "$RUNNER_TEMP/sig.keep"
+          if bash scripts/install.sh --version "$VER" --prefix "$RUNNER_TEMP/prefix-unsigned" \
+            --base-url "file://$RUNNER_TEMP/rel"; then
+            echo "::error::install.sh installed without a signature"; exit 1
+          fi
+          mv "$RUNNER_TEMP/sig.keep" "$RUNNER_TEMP/rel/SHA256SUMS.minisig"
           bash scripts/install.sh --version "$VER" --prefix "$RUNNER_TEMP/prefix" \
             --base-url "file://$RUNNER_TEMP/rel"
           "$RUNNER_TEMP/prefix/bin/mason" --version
@@ -632,6 +659,7 @@ jobs:
             $entries | ForEach-Object { "user PATH entry: $_" }
             reg query "HKCU\Environment" /v Path
             Select-String -Path $log -Pattern 'Environment|UserPath|INSTALLFOLDER|PATH' | Select-Object -First 80 | ForEach-Object { $_.Line }
+            if (Test-Path "$env:RUNNER_TEMP\msi.log") { Get-Content "$env:RUNNER_TEMP\msi.log" -Tail 80 }
             throw "user PATH lacks $root"
           }
           & "$root\mason.exe" --version

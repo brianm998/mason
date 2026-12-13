@@ -27,12 +27,26 @@ cargo build -q --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
-fail() { echo "FAILED: $*" >&2; set +e; m task list >&2 2>&1; m alerts >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
+fail() {
+  echo "FAILED: $*" >&2; set +e; m task list >&2 2>&1; m alerts >&2 2>&1
+  for n in $(m task list 2>/dev/null | sed -nE 's/^#([0-9]+) .*/\1/p'); do echo "-- task show $n" >&2; m task show "$n" >&2 2>&1; done
+  git -C "$root/repo" worktree list >&2 2>&1
+  for w in $(git -C "$root/repo" worktree list --porcelain | sed -n 's/^worktree //p'); do [ -d "$w" ] || continue; echo "-- git in $w" >&2; git -C "$w" reflog -12 --format="%h %gd %gs %ci" >&2 2>&1; git -C "$w" status --short >&2 2>&1; done
+  tail -60 "$root/masond.log" >&2; exit 1
+}
 issue() {  # NUMBER
   printf ' {"number": %s, "node_id": "I_%s", "title": "Issue %s", "body": "text", "state": "open", "user": {"login": "%s"}, "labels": []}' "$1" "$1" "$1" "$owner"
 }
 state_of() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
-wait_state() { local end=$((SECONDS + $3)); until [ "$(state_of "$1")" = "$2" ]; do [ $SECONDS -lt $end ] || fail "timed out waiting for task $1 to be $2 (is $(state_of "$1"))"; sleep 0.2; done; }
+wait_state() {
+  local end=$((SECONDS + $3)) cur
+  until [ "$(state_of "$1")" = "$2" ]; do
+    cur=$(state_of "$1")
+    case "$cur" in failed|canceled) [ "$cur" = "$2" ] || fail "task $1 reached $cur while waiting for $2";; esac
+    [ $SECONDS -lt $end ] || fail "timed out waiting for task $1 to be $2 (is $cur)"
+    sleep 0.2
+  done
+}
 id_of() { m task list | grep "$1" | head -1 | sed -E 's/^#?([0-9]+).*/\1/'; }
 new_id() { sed -E 's/^Filed task #([0-9]+).*/\1/'; }
 blockers_of() { m task show "$1" --json | python3 -I -c 'import json,sys; print(",".join(str(n) for n in sorted(json.load(sys.stdin).get("blocked_by") or [])))'; }
@@ -62,7 +76,7 @@ start = "develop"
 [step.develop]
 type = "command"
 category = "developing"
-command = "f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
+command = "case $(git rev-parse --abbrev-ref HEAD) in mason/self/t*) ;; *) exit 0;; esac; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
 next = "test"
 
 [step.test]
@@ -86,9 +100,11 @@ path = "$root/repo"
 base = "main"
 remote = "origin"
 test = "true"
+claude_bin = "$PWD/$bin/fake-claude"
 
 [tracker]
 kind = "github"
+refine = "off"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
 token = "env:FAKE_GITHUB_TOKEN"

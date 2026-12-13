@@ -29,6 +29,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "dev_build",
     "fast_command",
     "pass_regex",
+    "credit_regex",
     "fail_regex",
     "timeout",
     "artifacts",
@@ -224,6 +225,20 @@ fn narrow(
 pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
     let mut t = Testing::default();
 
+    if let Some(v) = doc.get("testing") {
+        match v.as_table_like() {
+            Some(tbl) => {
+                for (k, v) in tbl.iter() {
+                    match k {
+                        "gates" => t.gates = strings(v, "testing.gates", out),
+                        other => out.push(unknown_key("testing", other, &["gates"])),
+                    }
+                }
+            }
+            None => out.push(Problem::new("testing", "must be a table, [testing]")),
+        }
+    }
+
     for (name, item) in tables(doc, "suite", out) {
         let base = format!("suite.{name}");
         let Some(tbl) = item.as_table_like() else {
@@ -288,6 +303,7 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                 "dev_build" => s.dev_build = string(v, &path, out),
                 "fast_command" => s.fast_command = string(v, &path, out),
                 "pass_regex" => s.pass_regex = string(v, &path, out),
+                "credit_regex" => s.credit_regex = string(v, &path, out),
                 "fail_regex" => s.fail_regex = string(v, &path, out),
                 "timeout" => s.timeout = duration(v, &path, out),
                 "artifacts" => s.artifacts = strings(v, &path, out),

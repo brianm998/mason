@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 
 /// The reason a pick is counted under: the cause the selector gave, without the path in it.
 pub fn reason_kind(cause: &str) -> String {
-    if cause.contains("changed outside its functions") || cause.ends_with("` gone") {
+    if cause.contains("reach code naming it") {
+        "changed item (by name)".into()
+    } else if cause.contains("changed outside its functions") || cause.ends_with("` gone") {
         "changed outside its functions".into()
     } else if cause.starts_with("files they open") {
         "files they open".into()
@@ -921,6 +923,7 @@ mod tests {
                 causes: vec![],
                 whole: None,
                 folded: None,
+                ambient: vec![],
                 tests: vec![
                     ("t_one".into(), vec!["changed functions".into()]),
                     (

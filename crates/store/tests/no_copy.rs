@@ -6,6 +6,10 @@
 use mason_core::*;
 use mason_engine::world_clones;
 use mason_store::Store;
+use std::sync::Mutex;
+
+/// The clone counter is per process: the tests here run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn ev(s: &Store, at: u64, kind: EventKind) {
     s.append(Event {
@@ -49,6 +53,7 @@ fn fill(s: &Store, tasks: u64) {
 
 #[test]
 fn replay_world_and_append_copy_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("mason.db");
     {
@@ -98,6 +103,7 @@ fn replay_world_and_append_copy_nothing() {
 
 #[test]
 fn a_held_snapshot_is_not_changed_by_a_later_append() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let d = tempfile::tempdir().unwrap();
     let s = Store::open(d.path().join("mason.db")).unwrap();
     fill(&s, 3);

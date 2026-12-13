@@ -132,22 +132,27 @@ class TaskGraphPageTest {
         assertEquals(Page.Task(2), model.page)
     }
 
-    @Test fun theStripDrawsEachStatusAndOpensThePage() = runComposeUiTest {
+    @Test fun theMiniGraphDrawsXsCardsAndHeadingsInAFixedHeight() = runComposeUiTest {
         val model = MonitorModel()
         model.taskGraph = view()
         var density = 1f
         setContent {
             density = LocalDensity.current.density
-            CompositionLocalProvider(LocalTheme provides theme) { androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(300.dp)) { TaskGraphStripView(model) } }
+            CompositionLocalProvider(LocalTheme provides theme) { androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(600.dp)) { MiniTaskGraph(model) } }
         }
-        val img = onNodeWithTag("home:graph-strip").captureToImage()
-        val s = TaskGraphStrip.of(view(), 300.0)
-        val r = s.rect(1, 0)
-        assertEquals(theme.graph(GraphTone.Running).toArgb(), img.at(r.midX, r.midY, density).toArgb())
-        val p = s.rect(2, 0)
-        assertEquals(theme.graph(GraphTone.Problem).toArgb(), img.at(p.midX, p.midY, density).toArgb())
-        onNodeWithTag("home:graph-strip").performClick()
-        assertEquals(Page.Graph, model.page)
+        onNodeWithTag("graph:zone:0").assertExists()
+        val card = onNodeWithTag("graph:card:1").fetchSemanticsNode().boundsInRoot
+        assertEquals(true, card.width <= 80f * density, "card is xs sized: ${card.width}")
+        val h = onNodeWithTag("home:graph-strip").fetchSemanticsNode().boundsInRoot.height
+        assertEquals(MINI_GRAPH_HEIGHT * theme.scale.toFloat() * density, h, 1f)
+    }
+
+    @Test fun clickingAMiniGraphCardOpensItsTask() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(600.dp)) { MiniTaskGraph(model) } } }
+        onNodeWithTag("graph:card:2").performClick()
+        assertEquals(Page.Task(2), model.page)
     }
 
     private fun needyView() = view().let { v ->

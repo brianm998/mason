@@ -127,6 +127,10 @@ def check(path):
         p.append("compose-deb-e2e must check lib/runtime/lib/server/libjvm.so")
     if "jvm.dll" not in json.dumps(jobs.get("compose-msi-e2e", {})):
         p.append("compose-msi-e2e must check runtime\\bin\\server\\jvm.dll")
+    if re.search(r"if\s+dpkg\s+-L", text):
+        p.append("'if dpkg -L' is not an installed test: a removed package with kept config still lists files")
+    if "dpkg-query" not in json.dumps(jobs.get("compose-deb-e2e", {})):
+        p.append("compose-deb-e2e must test the dpkg-query Status after removal")
     if "if ! " not in (ROOT / "clients/compose/packaging/name-installers.sh").read_text():
         p.append("name-installers.sh must make the .deb's xdg menu calls best-effort")
 
@@ -204,6 +208,24 @@ def check(path):
         runs = "\n".join(str(s.get("run", "")) for s in steps)
         if re.search(r"(^|[\s'\"(])\.?/?scripts/", runs, re.M) and not uses_checkout:
             p.append(f"{jn}: runs a scripts/ path but has no actions/checkout step")
+
+    # Task 2551: a pinned key means install.sh needs minisign and a signature in the e2e jobs, and
+    # a tag must start one run, not two (MASON pushes the tag and dispatches).
+    if "push" in on:
+        p.append("release.yml runs on tag push and is also dispatched by MASON: two runs per tag")
+    for jn in ("linux-e2e", "macos-tarball-e2e"):
+        for st in jobs.get(jn, {}).get("steps", []):
+            run = st.get("run", "")
+            if "scripts/install.sh" not in run:
+                continue
+            if not re.search(r"(apt-get install[^\n]*\bminisign\b|brew install minisign)", run):
+                p.append(f"{jn}: the install.sh step does not install minisign")
+            if "MASON_MINISIGN_PUBKEY" not in run:
+                p.append(f"{jn}: the install.sh step does not set MASON_MINISIGN_PUBKEY")
+            if not re.search(r"minisign -G -E\b.*-W", run) or "minisign -S" not in run:
+                p.append(f"{jn}: the install.sh step does not sign SHA256SUMS with a throwaway key")
+            if "SHA256SUMS.minisig" not in run or "then" not in run.split("install.sh", 1)[1]:
+                p.append(f"{jn}: the install.sh step has no refusal check without the signature")
 
     e2e = jobs.get("windows-e2e", {})
     e2e_steps = e2e.get("steps", [])
