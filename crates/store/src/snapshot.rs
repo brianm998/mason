@@ -310,6 +310,7 @@ fn enc_task(w: &mut W, t: &Task) {
         refine,
         split_into,
         started_at,
+        state_log,
     } = t;
     w.u64(id.0);
     w.u64(project.0);
@@ -350,6 +351,10 @@ fn enc_task(w: &mut W, t: &Task) {
     w.opt(refine, enc_refine);
     w.seq(split_into.len(), split_into.iter(), |w, t| w.u64(t.0));
     w.opt(started_at, |w, v| w.u64(v.0));
+    w.seq(state_log.len(), state_log.iter(), |w, m| {
+        enc_state(w, &m.state);
+        w.u64(m.at.0);
+    });
 }
 
 fn dec_task(r: &mut Rd) -> R<Task> {
@@ -390,6 +395,12 @@ fn dec_task(r: &mut Rd) -> R<Task> {
         refine: r.opt(dec_refine)?,
         split_into: r.vec(|r| Ok(TaskId(r.u64()?)))?,
         started_at: r.opt(|r| Ok(Timestamp(r.u64()?)))?,
+        state_log: r.vec(|r| {
+            Ok(StateMark {
+                state: dec_state(r)?,
+                at: Timestamp(r.u64()?),
+            })
+        })?,
     })
 }
 
