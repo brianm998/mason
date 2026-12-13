@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(g.observe("h", &tok(40, 0, 0)), None);
         assert_eq!(g.observe("h", &tok(45, 0, 0)), None);
         assert_eq!(
-            g.observe("h2", &tok(50, 0, 0)).map(|h| h.0),
+            g.observe("h2", &tok(60, 0, 0)).map(|h| h.0),
             Some("fresh tokens")
         );
     }
