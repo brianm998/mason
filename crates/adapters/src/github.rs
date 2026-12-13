@@ -215,6 +215,18 @@ impl GitHub {
         GitHub::new(http, api, "", token)
     }
 
+    /// A run counts when it is newer than the floor, or `trigger` adopted it (same commit, same
+    /// ref). The run is already filtered to `branch` and the commit by the caller.
+    fn counts(&self, branch: &str, r: &Value, floor: u64) -> bool {
+        let id = r["id"].as_u64().unwrap_or(0);
+        id > floor
+            || self
+                .adopted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(branch.to_string(), id))
+    }
+
     /// `runs` of `sha` without those on a disowned branch.
     fn owned(&self, sha: &str, mut runs: Vec<Value>) -> Vec<Value> {
         let gone = self.disowned.lock().unwrap_or_else(|e| e.into_inner());
@@ -1593,18 +1605,6 @@ impl BuildSystemAdapter for GitHub {
             .insert((run.to_string(), branch.to_string()));
         // What was read before still lists them.
         *self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    /// A run counts when it is newer than the floor, or `trigger` adopted it (same commit, same
-    /// ref). The run is already filtered to `branch` and the commit by the caller.
-    fn counts(&self, branch: &str, r: &Value, floor: u64) -> bool {
-        let id = r["id"].as_u64().unwrap_or(0);
-        id > floor
-            || self
-                .adopted
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&(branch.to_string(), id))
     }
 
     fn runs_floor(&self, git_ref: &str) -> Result<u64, ApiError> {
