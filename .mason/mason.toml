@@ -287,6 +287,17 @@ min_tests = 1
 level = "unit"
 uses = {}
 
+# #2729: one `exit_census_row::<script>` test per exit script, so a task that adds a script without a
+# census row fails on its own name (the base-red excusal is by name). A file scan: always runs whole.
+[suite.exit-census]
+command = '''if out=$(bash "${MASON_GATES:-.}/scripts/check-exit-census.sh" 2>&1); then printf '%s\n' "$out"; else printf '%s\n' "$out" | grep -v ' \.\.\. ok$'; echo "fix: python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv"; exit 1; fi'''
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
+level = "unit"
+uses = {}
+
 # Clippy in the test step (s778, #773): 12 lint send-backs in a week were clippy lints in a task's own
 # code that nothing ran before the landing `lint` tier. The `dev_command` takes the changed packages
 # and their dependents (`narrow_packages`, the same `{packages}` as the cargo suite); `command` is
@@ -322,7 +333,7 @@ uses = { compile = 1 }
 # lint errors and five unformatted files landed in two days because neither the batch's tests nor
 # the rebuild of a skipped batch ran them (s521).
 [suite.lint]
-command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml'''
+command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && { out=$(bash "${MASON_GATES:-.}/scripts/check-exit-census.sh" 2>&1) || { printf 'error: %s\n' "$out"; false; }; } && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml'''
 parser = "regex"
 pass_regex = '^$'
 fail_regex = '^error'
@@ -359,7 +370,7 @@ when = ["development", "test_step"]
 "crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance"]
 "Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit"]
 "rust-toolchain.toml" = ["cargo-workspace", "cargo-build", "cargo-unit"]
-"scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards"]
+"scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards", "exit-census"]
 "clients/swift/**" = ["swift-clients", "guards", "swift-build", "swift-unit"]
 "clients/compose/**" = ["compose-clients", "guards", "compose-build", "compose-unit"]
 "clients/features.toml" = ["client-conformance","swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
