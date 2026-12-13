@@ -136,6 +136,8 @@ pub(crate) fn save_feedback(
     round_reason: &str,
 ) {
     let _ = std::fs::create_dir_all(dir);
+    // Output that went into the feedback may carry a secret (task 2415).
+    let feedback = &mason_core::redact::secrets(feedback).0;
     let _ = std::fs::write(dir.join("feedback.txt"), feedback);
     let _ = std::fs::write(dir.join(ROUND_REASON), round_reason);
     append_history(dir, run.0, step, reason, feedback);
@@ -8564,6 +8566,10 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                 }
                 // Restarted until it could not be (see `settle_all`); the text names the losses.
                 FailReason::HostLost { detail } => (detail, FailCause::HostLost),
+                FailReason::HostRefusal { detail } => (
+                    format!("environment problem, not the task's fault: {detail}"),
+                    FailCause::HostRefusal,
+                ),
             };
             c.fail_cause(cause, reason);
         }
@@ -9268,6 +9274,7 @@ fn run_placed(
     if std::fs::copy(&src, &log).is_err() {
         let _ = std::fs::write(&log, &o.full);
     }
+    crate::redactfile::file_or_note(&log);
     let ran = o
         .output
         .lines()
@@ -9548,6 +9555,9 @@ fn run_command_on(
         &mut |off, b| c.d.progress_observe(c.run, &stream, off, b),
     );
     done.store(true, Ordering::SeqCst);
+    // The writer has closed the log: take the secrets out of it before anything reads it
+    // again (the feedback below quotes its tail). Task 2415.
+    crate::redactfile::file_or_note(&log);
     let rec = match result {
         Ok(r) => r,
         Err(ClientError::HostLost { .. }) => {
