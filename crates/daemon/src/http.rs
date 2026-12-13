@@ -390,6 +390,11 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "pid": std::process::id(),
                 "uptime_s": d2.started.elapsed().as_secs(),
                 "seq": d2.store.last_seq().unwrap_or(0),
+                "git_spawns": mason_landing::git::spawns_per_minute()
+                    .into_iter()
+                    .take(8)
+                    .map(|(at, n)| json!({"at": at, "per_minute": n}))
+                    .collect::<Vec<_>>(),
                 "tasks": counts,
                 "jobs": d2.job_count(),
                 "max_concurrent": d2.cfg.max_concurrent,

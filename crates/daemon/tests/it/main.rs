@@ -33,6 +33,7 @@ mod batch_remote_hold;
 mod batch_reopen;
 mod batch_reopen_split;
 mod blockers;
+mod branch_files_cache;
 mod branch_manifest;
 mod bug_alerts;
 mod build_count;
