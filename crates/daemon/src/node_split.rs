@@ -312,6 +312,8 @@ pub fn merge_hosts(runs: Vec<HostRun>, not_run: &[u32]) -> Finished {
         stop: None,
         ran_ms,
         phase,
+        run_s: None,
+        timeout_min: None,
         ran_on: format!(
             "split {} ways: {}",
             parts.len() + not_run.len(),
