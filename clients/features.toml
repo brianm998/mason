@@ -317,6 +317,14 @@ android = "n/a"
 platform_reason = "Deliberate: thumb-reach actions and full-screen decisions suit a phone; the wider pages keep the desktop layout"
 android_reason = "Deliberately not required: the Android phone app has its own navigation and the iOS series does not ask it to copy this"
 
+[feature.task-priority-change]
+description = "The task page shows the task's priority as a menu (Urgent, High, Normal, Low) while the daemon accepts a change (can_set_priority), and as plain text once the task landed or was canceled; owner only"
+swift = "todo"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "Drawn by #2585 (protocol and daemon first); the Swift, Compose and phone pages follow in their own tasks"
+
 [feature.readable-plan]
 description = "A task's plan as a document: summary, numbered steps, files (copy each), acceptance criteria as a checklist, other keys; Copy plan (Markdown) and Copy JSON; no JSON on screen"
 swift = "done"

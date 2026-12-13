@@ -97,6 +97,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         "skipped_exploring": t.route.is_some_and(Route::skipped_exploring),
         "explore_returns": t.explore_returns,
     });
+    v["can_set_priority"] = json!(t.state.priority_changeable());
     if detail {
         // The task health badge, from the same row every view carries (#2206).
         if let Some(b) = crate::views::Ctx::new(d, w).row(t).badge {
@@ -2716,7 +2717,7 @@ fn apply_priority(
         .tasks
         .get(&TaskId(id))
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no task #{id}")))?;
-    if t.state.is_terminal() {
+    if !t.state.priority_changeable() {
         return Err(fail(
             StatusCode::BAD_REQUEST,
             format!("task #{id} is over; its priority cannot change"),

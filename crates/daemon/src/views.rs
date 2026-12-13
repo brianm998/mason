@@ -1910,6 +1910,7 @@ impl<'a> Ctx<'a> {
             definition: t.def.clone(),
             failure: t.failure.clone().unwrap_or_default(),
             body: t.body.clone(),
+            can_set_priority: t.state.priority_changeable(),
             owner_action: crate::owneraction::items_proto(self.d, self.w, t.id),
             owner_action_closes_at_ms: crate::owneraction::closes_at_ms(self.d, self.w, t.id),
             owner_action_summary: if self.w.owner_actions.contains_key(&t.id) {
