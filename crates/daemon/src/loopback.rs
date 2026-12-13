@@ -37,22 +37,34 @@ pub fn load_or_create(data_dir: &Path) -> std::io::Result<String> {
         }
     }
     use std::io::Write;
-    let secret: String = crate::lan::random_bytes(32)?
+    let secret: String = crate::lan::random_bytes(32)
+        .map_err(|e| ctx(e, "draw random bytes for the owner secret", &path))?
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect();
-    std::fs::create_dir_all(data_dir)?;
+    std::fs::create_dir_all(data_dir).map_err(|e| ctx(e, "create the data directory", data_dir))?;
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     mason_platform::fs::owner_only(&mut opts);
-    let mut f = opts.open(&tmp)?;
-    f.write_all(secret.as_bytes())?;
-    f.sync_all()?;
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| ctx(e, "create the owner secret file", &tmp))?;
+    f.write_all(secret.as_bytes())
+        .map_err(|e| ctx(e, "write the owner secret file", &tmp))?;
+    f.sync_all()
+        .map_err(|e| ctx(e, "sync the owner secret file", &tmp))?;
     drop(f);
-    std::fs::rename(&tmp, &path)?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| ctx(e, "rename the owner secret file into place", &path))?;
     Ok(secret)
+}
+
+/// The error with the operation and the path that failed, so a bare OS error never reaches the
+/// owner alone (#2552).
+pub fn ctx(e: std::io::Error, what: &str, path: &Path) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("cannot {what} {}: {e}", path.display()))
 }
 
 /// What the guard knows: the secret, the port the listener is really bound to, and where the
@@ -340,6 +352,28 @@ mod tests {
             )),
             421
         );
+    }
+
+    #[test]
+    fn the_secret_comes_from_the_system_generator_not_a_unix_path() {
+        // Runs on Windows CI too: it failed there with os error 3 on `/dev/urandom` (#2552).
+        let a = crate::lan::random_bytes(32).unwrap();
+        let b = crate::lan::random_bytes(32).unwrap();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn an_io_error_names_the_operation_and_the_path() {
+        let e = ctx(
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+            "write the owner secret file",
+            Path::new("/some/owner.tmp"),
+        );
+        let text = e.to_string();
+        assert!(text.contains("write the owner secret file"), "{text}");
+        assert!(text.contains("owner.tmp"), "{text}");
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]

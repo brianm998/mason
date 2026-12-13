@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use support::*;
 
-const SELF: &str = "[self]\nmax_open = 50\nper_week = 50\nmax_steps = 500\n";
+const SELF: &str = "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n";
 
 fn call(d: &Arc<Daemon>, method: &str, who: &str, path: &str, body: Value) -> (u16, Value) {
     let (d, who, path, method) = (

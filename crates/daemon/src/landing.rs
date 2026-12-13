@@ -261,6 +261,9 @@ struct State {
     postland: HashMap<ProjectId, PostLandQueue>,
     /// Projects whose last post-land run was red: no new task is admitted until a green one.
     postland_holds: HashMap<ProjectId, PostLandHold>,
+    /// Pairs of tasks whose merge needed a conflict resolved: they never share a batch while
+    /// both wait (#2493). Dropped when a task leaves the queue.
+    apart: HashMap<ProjectId, Vec<(u64, u64)>>,
 }
 
 /// Landings waiting for a post-land run: `(batch, commit)` in landing order.
@@ -795,9 +798,14 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
 
 /// Join the project's queue and wait for the verdict. `None`: the task left the
 /// step (cancelled, retried) while waiting.
-pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
+pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     let d = &c.d;
     let pid = c.project_id;
+    // The commit the self-guard judged is the one that is pinned: a branch that moved since
+    // (anyone who can write the shared `.git` can move it) is gated again, not landed (#2381).
+    if let Some(v) = check_head_unmoved(c, head) {
+        return Some(v);
+    }
     // Numbered files must carry the task's own reserved numbers. Checked before the task
     // joins the queue, so a wrong number is sent back with the number to use, instead of
     // surfacing later as a fold conflict.
@@ -833,13 +841,13 @@ pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
         task: c.task,
         run: c.run,
         branch: c.branch.clone(),
-        head: mason_landing::git::rev_parse(&c.project.path, &c.branch)
-            .unwrap_or_else(|_| c.branch.clone()),
+        head: head.to_string(),
         rank: rank_of(priority, c.task),
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
         footprint: Footprint {
             files: paths.into_iter().collect(),
             suites,
+            tests: test_names(&c.project.path, &c.project.base_ref(), &c.branch),
         },
     };
     {
@@ -875,6 +883,33 @@ pub fn submit_and_wait(c: &Ctx) -> Option<Verdict> {
             return None;
         }
     }
+}
+
+/// The reason a step ends red when its branch moved after the self-guard approved `head`.
+pub fn moved_after_gate(head: &str) -> String {
+    format!(
+        "the branch moved after the self-guard approved {}",
+        mason_core::full_test::short(head)
+    )
+}
+
+/// A task's branch must still be at the commit gated. Landing used to re-resolve the branch name
+/// and pin whatever it pointed at (#2381). (The tree of that commit is not compared with the last
+/// green test tree: the batch tests the merged tree, and a rebased head lands by design, #2495.)
+fn check_head_unmoved(c: &Ctx, head: &str) -> Option<Verdict> {
+    let repo = &c.project.path;
+    if mason_landing::git::rev_parse(repo, &c.branch)
+        .ok()
+        .as_deref()
+        != Some(head)
+    {
+        let reason = moved_after_gate(head);
+        return Some(Verdict::SentBack {
+            feedback: format!("{reason}. Submit it again; it will be gated again at its new head."),
+            reason,
+        });
+    }
+    None
 }
 
 /// The landing queue's clock, in seconds. It starts far from zero so that a task first
@@ -1639,6 +1674,89 @@ fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize 
     }
 }
 
+/// The tasks `task` must not share a batch with, from conflicts that were resolved when a
+/// batch was assembled (#2493), among the tasks still waiting.
+fn apart_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTreeSet<u64> {
+    let g = d.landing.lock();
+    let waiting = g.waiting.get(&pid);
+    g.apart
+        .get(&pid)
+        .into_iter()
+        .flatten()
+        .filter_map(|(a, b)| match (*a == task, *b == task) {
+            (true, _) => Some(*b),
+            (_, true) => Some(*a),
+            _ => None,
+        })
+        .filter(|o| waiting.is_some_and(|q| q.iter().any(|w| w.task.0 == *o)))
+        .collect()
+}
+
+/// Remember that a batch's assembly resolved conflicts in `resolved`: each such task stays apart
+/// from the tasks merged before it in that batch (`order`), so the pair is never one batch again.
+fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
+    let mut g = d.landing.lock();
+    let v = g.apart.entry(pid).or_default();
+    for r in resolved {
+        for e in order.iter().take_while(|t| *t != r) {
+            if !v.contains(&(*e, *r)) {
+                v.push((*e, *r));
+            }
+        }
+    }
+}
+
+/// Say on each later task of an overlapping pair that it overlaps an earlier one, so a
+/// duplicate is visible before it costs a round (#2493).
+fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
+    for (later, earlier) in plan::overlaps_of(normal) {
+        if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
+            d.progress_report(w.run, |p, now| {
+                p.set_message(&format!("waits: overlaps #{earlier}"), now)
+            });
+        }
+    }
+}
+
+/// Names of the tests a branch adds or changes against the base: the `fn`/`func` after a test
+/// attribute in the diff, or a changed hunk inside one (git names its function).
+fn test_names(repo: &std::path::Path, base: &str, branch: &str) -> BTreeSet<String> {
+    let range = format!("{base}...{branch}");
+    let diff =
+        mason_landing::git::run(repo, &["diff", "-U1", "--no-color", &range]).unwrap_or_default();
+    test_names_in(&diff)
+}
+
+fn test_names_in(diff: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut attr = false;
+    for l in diff.lines() {
+        let body = l.strip_prefix(['+', '-', ' ']).unwrap_or(l).trim();
+        if body.starts_with("#[test]") || body.starts_with("#[tokio::test") {
+            attr = true;
+            continue;
+        }
+        if let Some(rest) = body
+            .split_once("fn ")
+            .map(|(_, r)| r)
+            .or_else(|| body.split_once("func ").map(|(_, r)| r))
+        {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let swift_test = body.contains("func test");
+            if !name.is_empty() && (attr || swift_test) && !l.starts_with("@@") {
+                out.insert(name);
+            }
+        }
+        if !body.starts_with("#[") && !body.is_empty() {
+            attr = false;
+        }
+    }
+    out
+}
+
 /// The batches the project's queued tasks would form if nothing changed, in landing order, by
 /// the same rules [`form_and_start`] uses (`plan::form_batch` through `plan::plan_groups`).
 /// Tasks marked to land now start alone at once and tasks held by a freeze wait for it: neither
@@ -1685,6 +1803,7 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
             rank: w.rank,
             ready_at: w.ready_at,
             footprint: w.footprint.clone(),
+            apart_from: apart_of(d, pid, w.task.0),
         });
     }
     let moving = moving_tasks(d, pid);
@@ -2045,6 +2164,7 @@ fn form_and_start(
                     rank: w.rank,
                     ready_at: w.ready_at,
                     footprint: w.footprint.clone(),
+                    apart_from: apart_of(d, pid, w.task.0),
                 });
             }
         }
@@ -2057,6 +2177,7 @@ fn form_and_start(
         take(d, pid, w.task);
         start(d, pid, vec![w], cfg.clone(), &kind, None);
     }
+    note_overlaps(d, &normal, &waiting);
     let now = landing_clock(d);
     let moving = moving_tasks(d, pid);
     // `moving.len()` is what the plan sees; the setting makes the window always count.
@@ -3085,7 +3206,47 @@ impl Runner {
         let int_branch = format!("mason/int/{}/b{batch_id}", p.id);
         let resolver_agent =
             crate::conflictagent::for_project(d, self.pid, self.cfg.agent_resolver);
+        // A conflict resolution is inspected like a change to the project's own rules (task 2393):
+        // a protected path or a weakening finding holds the task for the owner.
+        let protect_extra: Vec<String> = p
+            .self_cfg
+            .as_ref()
+            .map(|c| c.protect.clone())
+            .unwrap_or_default();
+        let resolution_check = |task: u64, files: &[String], diff: &str| -> Result<(), String> {
+            let found = crate::protect::inspect(files, diff, &protect_extra);
+            if found.clean() {
+                return Ok(());
+            }
+            let hash = crate::protect::diff_hash(diff);
+            if d.store
+                .hold(task)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash)
+            {
+                return Ok(());
+            }
+            let why = format!(
+                "{}{}",
+                crate::selfguard::RESOLUTION_HOLD,
+                found.short(&format!("mason task show {task}"))
+            );
+            // A conflict resolution exists only inside the batch, so it has no branch head of
+            // its own: keep the head of the task's current hold, else name the resolution.
+            let head = d
+                .store
+                .hold(task)
+                .ok()
+                .flatten()
+                .map(|h| h.head)
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| format!("resolution:{hash}"));
+            let _ = d.store.put_hold(task, &head, &hash, &why, now_ms());
+            Err(why)
+        };
         let batch = Batch {
+            check: Some(&resolution_check),
             repo: &p.path,
             int_wt: &int_wt,
             int_branch: &int_branch,
@@ -3162,6 +3323,8 @@ impl Runner {
         let mut went_red = false;
         let mut note = String::new();
         let mut split_note = String::new();
+        // What a resolver edited outside its conflict (task 2393) stays in the closing note.
+        let mut outside_note = String::new();
         // What the round that split a red batch leaves for the next one (#2262).
         let mut carry: Option<SplitCarry> = None;
         // What the last such round's re-check ran, or why it ran the whole pick, for the note.
@@ -3217,6 +3380,36 @@ impl Runner {
                 self.say(&format!("batch #{batch_id}: {note}"));
                 if active.is_empty() {
                     break Ok(());
+                }
+            }
+            // MASON's own repository: the head the self-guard approved is the one merged. A
+            // branch that moved since the task joined the queue is not merged; its step ends red
+            // and the task is gated again at its new head (#2381).
+            if crate::selfguard::is_self(self.project()) {
+                let p = self.project();
+                let moved: Vec<(u64, String)> = active
+                    .iter()
+                    .filter_map(|t| {
+                        let now = git::rev_parse(&p.path, &t.branch).ok();
+                        (now.as_deref() != Some(t.head.as_str())).then(|| (t.id, t.head.clone()))
+                    })
+                    .collect();
+                if !moved.is_empty() {
+                    for (id, head) in &moved {
+                        parked.push(Parked {
+                            task: *id,
+                            reason: moved_after_gate(head),
+                            feedback: format!(
+                                "{} Submit it again; it will be gated again at its new head.",
+                                moved_after_gate(head)
+                            ),
+                            conflict: false,
+                        });
+                    }
+                    active.retain(|t| !moved.iter().any(|(id, _)| *id == t.id));
+                    if active.is_empty() {
+                        break Ok(());
+                    }
                 }
             }
             if rounds > 1 && self.yield_now() {
@@ -3362,9 +3555,36 @@ impl Runner {
             for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
+            for h in &asm.held {
+                if delivered.insert(h.id) {
+                    d.landing().raise(
+                        self.pid,
+                        &format!("self-hold:{}", h.id),
+                        "needs_you",
+                        &format!(
+                            "Task #{} resolved a merge conflict in a way that waits for your approval: {}. Approve with `mason task approve {}`.",
+                            h.id, h.text, h.id
+                        ),
+                    );
+                    deliver(d, TaskId(h.id), Verdict::Held);
+                }
+            }
             active.retain(|t| asm.merged.contains(&t.id));
             if !asm.resolved.is_empty() {
                 note = format!("conflicts in tasks {:?} were resolved", asm.resolved);
+                let order: Vec<u64> = active.iter().map(|t| t.id).collect();
+                mark_apart(d, self.pid, &order, &asm.resolved);
+            }
+            for o in &asm.outside {
+                let n = format!(
+                    "task #{}: resolver edited files outside the conflict: {}",
+                    o.id, o.what
+                );
+                note.push_str(&format!("{}{n}", if note.is_empty() { "" } else { "; " }));
+                outside_note.push_str(&format!(
+                    "{}{n}",
+                    if outside_note.is_empty() { "" } else { "; " }
+                ));
             }
             self.record(
                 batch_id, "merged", &landed, &parked, &note, &asm.head, false,
@@ -3594,6 +3814,13 @@ impl Runner {
                     split_note.clone()
                 } else {
                     format!("{split_note}; {note}")
+                };
+            }
+            if !outside_note.is_empty() && !note.contains(&outside_note) {
+                note = if note.is_empty() {
+                    outside_note.clone()
+                } else {
+                    format!("{outside_note}; {note}")
                 };
             }
             // And what the round after it re-checked (#2262).
@@ -4504,6 +4731,7 @@ impl Runner {
             let union_fp = Footprint {
                 files: batch.union_diff(&asm).into_iter().collect(),
                 suites: suites.iter().cloned().collect(),
+                ..Default::default()
             };
             let impacts = |path: &str| -> Vec<String> {
                 match def.testing.impact.select(&[path.to_string()], &suites) {
@@ -9020,6 +9248,23 @@ impl Runner {
             // The verdict is kept (here and in `batch_runs`): a restart from now on replays it.
             self.point("batch_split_verdict");
         };
+        // The failing tests each red run named, by subset, so a run alone can be compared with
+        // the base's (#2397). A run read from an earlier result names none.
+        let names: std::cell::RefCell<HashMap<Vec<u64>, std::collections::BTreeSet<String>>> =
+            Default::default();
+        // Every failing test a subset showed is failing on the base too: the base is run (a run
+        // already made is reused) and its named failures compared. Names missing on either side
+        // prove nothing, and the answer is no.
+        let mut shares = |sub: &[u64], red: &mut dyn FnMut(&[u64]) -> bool| -> bool {
+            let _ = red(&[]);
+            let mut k = sub.to_vec();
+            k.sort_unstable();
+            let n = names.borrow();
+            match (n.get(&Vec::<u64>::new()), n.get(&k)) {
+                (Some(b), Some(s)) => !b.is_empty() && !s.is_empty() && s.is_subset(b),
+                _ => false,
+            }
+        };
         // Run prepared subsets, the first here and the others each on a thread of its own, and
         // keep their verdicts. `true`: red.
         let run_sets = |preps: Vec<Prep>, sets: &[Vec<u64>]| -> Vec<bool> {
@@ -9056,6 +9301,15 @@ impl Runner {
                         keep(sub, !r.green, split_why(!r.green, "run", Some(&r.notes)));
                         if !r.green {
                             note_red(&mut runs.borrow_mut(), sub, r.notes.clone());
+                            let mut k = sub.clone();
+                            k.sort_unstable();
+                            names.borrow_mut().insert(
+                                k,
+                                r.failing
+                                    .iter()
+                                    .flat_map(|(s, ts)| ts.iter().map(move |t| format!("{s}::{t}")))
+                                    .collect(),
+                            );
                         }
                         out.push(!r.green);
                     }
@@ -9318,15 +9572,55 @@ impl Runner {
         // lands while it goes on.
         let mut red = red;
         let mut red_pair = red_pair;
-        let found = plan::pin_early_guessed(
-            &ids,
-            guess,
-            &mut red,
-            side_by_side.then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
-            &mut |_| {},
-            // Only a run of the failing tests alone shows the same red on the base.
-            alone.is_some(),
-        );
+        // Nothing lands early on this path: the sub-batch search above is the one that does.
+        let mut passed = |_: &[u64]| {};
+        let found = if let [one] = ids[..] {
+            // One task blamed by impact: it is run before it is parked (#2397).
+            plan::pin_single(one, &mut red, &mut shares)
+        } else {
+            plan::pin_early_checked(
+                &ids,
+                guess,
+                &mut red,
+                side_by_side
+                    .then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
+                &mut passed,
+                // Only a run of the failing tests alone shows the same red on the base.
+                alone.is_some(),
+                &mut shares,
+            )
+        };
+        // After an early landing the base has moved under the search, and the verdict that a
+        // group is red together may be from before the move: it is blamed only when it is
+        // still red on the base as it is now. One that is not stays for the next round.
+        let found = match found {
+            plan::Pin::Groups(mut g) if !gone.borrow().is_empty() => {
+                // The base is asked once before a group is blamed on it (#2397): only a run of
+                // the failing tests alone shows the same red there.
+                if alone.is_some() && g.iter().any(|g| g.len() > 1) && red(&[]) {
+                    return (plan::Pin::Base, runs.into_inner());
+                }
+                g.retain(|g| g.len() == 1 || red(g));
+                plan::Pin::Groups(g)
+            }
+            f => f,
+        };
+        // An update is waiting and the search reached its answer (#2014): what remains after
+        // the blamed tasks lands now when the split's own runs proved exactly it green over this
+        // base; otherwise the batch yields with the verdicts kept.
+        if self.yield_now() && !self.pin_cut.load(std::sync::atomic::Ordering::SeqCst) {
+            if let plan::Pin::Groups(g) = &found {
+                let blamed: Vec<u64> = g.iter().flatten().copied().collect();
+                let rest: Vec<u64> = ids
+                    .iter()
+                    .copied()
+                    .filter(|i| !blamed.contains(i))
+                    .collect();
+                if !rest.is_empty() {
+                    passed(&rest);
+                }
+            }
+        }
         (found, runs.into_inner())
     }
 
@@ -9613,6 +9907,7 @@ impl Runner {
         let union_fp = Footprint {
             files: batch.union_diff(a).into_iter().collect(),
             suites: suites.iter().cloned().collect(),
+            ..Default::default()
         };
         let impacts = |path: &str| -> Vec<String> {
             match def.testing.impact.select(&[path.to_string()], &suites) {
@@ -11195,6 +11490,14 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_names_come_from_added_test_functions() {
+        let diff = "+++ b/a.rs\n+    #[test]\n+    fn load_warning_clears() {\n+        helper();\n+    }\n+    fn helper() {}\n+    func testSwift() {}\n";
+        let n = test_names_in(diff);
+        assert!(n.contains("load_warning_clears") && n.contains("testSwift"));
+        assert!(!n.contains("helper"));
+    }
+
     use super::*;
 
     #[test]
@@ -11469,6 +11772,7 @@ mod tests {
             rank: 0,
             ready_at: clock.saturating_sub(age_s),
             footprint: Footprint::default(),
+            apart_from: Default::default(),
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),

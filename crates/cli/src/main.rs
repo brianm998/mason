@@ -3581,13 +3581,19 @@ fn main() {
                 );
             }
             for h in r["holds"].as_array().into_iter().flatten() {
+                let head = h["head"].as_str().unwrap_or("");
                 println!(
-                    "task #{:<4} {}: {}",
+                    "task #{:<4} {}{}: {}",
                     h["task"],
                     if h["approved_by"].is_null() {
                         "WAITING FOR YOU"
                     } else {
                         "approved"
+                    },
+                    if head.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" at {}", head.get(..10).unwrap_or(head))
                     },
                     h["reasons"].as_str().unwrap_or("")
                 );
@@ -4603,6 +4609,12 @@ fn main() {
                                     .unwrap_or_default()
                             );
                         }
+                        if let Some(wt) = c.get("waiting").filter(|w| w.is_object()) {
+                            println!(
+                                "  waiting   for #{}, then option {} (drop it with `mason task answer {} --cancel-wait`)",
+                                wt["task"], wt["option"], t["id"]
+                            );
+                        }
                         println!(
                             "  card      {}   (answer with `mason task answer {} <option>`)",
                             get("hash"),
@@ -4941,34 +4953,52 @@ fn main() {
                     let card = a.opt("--card");
                     let context = a.opt("--context");
                     let steps_file = a.opt("--steps-file");
+                    let after = a.opt("--after").map(|v| {
+                        v.trim_start_matches('#')
+                            .parse::<u64>()
+                            .unwrap_or_else(|_| die("--after takes a task number"))
+                    });
+                    let cancel_wait = a.flag("--cancel-wait");
                     let answer: Vec<String> = std::mem::take(&mut a.rest);
-                    if answer.is_empty() {
+                    if answer.is_empty() && !cancel_wait {
                         die("give the answer: an option number, or text for \"Other\"");
                     }
-                    // Without --card, answer the card as it stands now.
-                    let hash = match card {
-                        Some(h) => h,
-                        None => {
-                            let t = or_die(d.call("GET", &format!("/tasks/{id}"), None));
-                            t["card"]["hash"].as_str().unwrap_or_default().to_string()
+                    if cancel_wait {
+                        let body = json!({"cancel_wait": true, "as": who});
+                        let r = or_die(d.call("POST", &format!("/tasks/{id}/answer"), Some(&body)));
+                        println!("Task #{id}: {}", r["answer"].as_str().unwrap_or(""));
+                    } else {
+                        // Without --card, answer the card as it stands now.
+                        let hash = match card {
+                            Some(h) => h,
+                            None => {
+                                let t = or_die(d.call("GET", &format!("/tasks/{id}"), None));
+                                t["card"]["hash"].as_str().unwrap_or_default().to_string()
+                            }
+                        };
+                        let mut body =
+                            json!({"answer": answer_text(&answer), "hash": hash, "as": who});
+                        if let Some(c) = context {
+                            body["context"] = json!(c);
                         }
-                    };
-                    let mut body = json!({"answer": answer_text(&answer), "hash": hash, "as": who});
-                    if let Some(c) = context {
-                        body["context"] = json!(c);
+                        if let Some(f) = steps_file {
+                            let text = std::fs::read_to_string(&f)
+                                .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")));
+                            let v: Value = serde_json::from_str(&text)
+                                .unwrap_or_else(|e| die(&format!("{f} is not JSON: {e}")));
+                            body["steps_run"] = v;
+                        }
+                        if let Some(m) = after {
+                            body["after"] = json!(m);
+                        }
+                        let r = or_die(d.call("POST", &format!("/tasks/{id}/answer"), Some(&body)));
+                        let lead = if after.is_some() {
+                            "Deferred"
+                        } else {
+                            "Answered"
+                        };
+                        println!("{lead} task #{id}: {}", r["answer"].as_str().unwrap_or(""));
                     }
-                    if let Some(f) = steps_file {
-                        let text = std::fs::read_to_string(&f)
-                            .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")));
-                        let v: Value = serde_json::from_str(&text)
-                            .unwrap_or_else(|e| die(&format!("{f} is not JSON: {e}")));
-                        body["steps_run"] = v;
-                    }
-                    let r = or_die(d.call("POST", &format!("/tasks/{id}/answer"), Some(&body)));
-                    println!(
-                        "Answered task #{id}: {}",
-                        r["answer"].as_str().unwrap_or("")
-                    );
                 }
                 "land-now" | "force" => {
                     let id = task_id(&mut a);

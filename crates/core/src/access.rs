@@ -6,8 +6,17 @@
 
 /// A pairing code lives this long.
 pub const CODE_TTL_MS: u64 = 120_000;
-/// Wrong tries allowed before every outstanding code is voided.
-pub const MAX_WRONG: u32 = 5;
+/// Misses from one source before it is held off.
+pub const FREE_MISSES: u32 = 3;
+/// The first hold-off, doubled for each further miss.
+pub const BACKOFF_BASE_MS: u64 = 2_000;
+/// The longest hold-off.
+pub const BACKOFF_MAX_MS: u64 = 15 * 60_000;
+/// Sources remembered at once; the one least recently heard from is dropped first.
+pub const MAX_SOURCES: usize = 1024;
+/// Misses from all sources since the newest code was issued before the codes are voided: one
+/// guess in 10^6 against an eight-digit code.
+pub const MAX_MISSES_PER_CODE: u32 = 100;
 /// A code is this many digits.
 pub const CODE_DIGITS: usize = 8;
 
@@ -463,8 +472,10 @@ pub enum PairError {
     /// No such code (or one already used).
     Wrong,
     Expired,
-    /// Too many wrong tries: issue a new code.
-    Locked,
+    /// This source missed too often; it may try again after the wait.
+    Backoff {
+        retry_in_ms: u64,
+    },
 }
 
 impl PairError {
@@ -473,7 +484,9 @@ impl PairError {
             PairError::Malformed => "a pairing code is eight digits",
             PairError::Wrong => "that code is not right",
             PairError::Expired => "that code has expired; ask for a new one",
-            PairError::Locked => "too many wrong codes; ask for a new one",
+            PairError::Backoff { .. } => {
+                "too many wrong codes from this address; wait and try again"
+            }
         }
     }
 }
@@ -485,12 +498,41 @@ struct Pending {
     issued_ms: u64,
 }
 
-/// The codes waiting to be used. One failure count covers all of them, since a guesser does not
-/// know which code it is guessing.
+#[derive(Clone, Debug, Default)]
+struct Misses {
+    key: String,
+    count: u32,
+    /// Misses since the newest code was issued.
+    since_issue: u32,
+    until_ms: u64,
+    last_ms: u64,
+}
+
+/// The codes waiting to be used, and the misses each source has made. A miss from one source
+/// holds that source off and never touches a code, so a stranger cannot void the owner's code;
+/// only a flood past `MAX_MISSES_PER_CODE` in all does.
 #[derive(Clone, Debug, Default)]
 pub struct Pairing {
     pending: Vec<Pending>,
-    wrong: u32,
+    sources: Vec<Misses>,
+    since_issue: u32,
+    flood: Option<Vec<(String, u32)>>,
+}
+
+/// The key misses are counted under: an IPv4 address as written, an IPv6 address by its /64
+/// (one host owns a whole /64), an IPv4-mapped IPv6 address as the IPv4 it carries.
+pub fn source_key(source: &str) -> String {
+    match source.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(a)) => a.to_string(),
+        Ok(std::net::IpAddr::V6(a)) => match a.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = a.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        Err(_) => source.to_string(),
+    }
 }
 
 pub fn well_formed(code: &str) -> bool {
@@ -502,7 +544,7 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 impl Pairing {
-    /// Record a new code (made by the caller). Issuing starts the failure count again.
+    /// Record a new code (made by the caller). Issuing starts the per-code miss total again.
     pub fn issue(&mut self, code: String, role: Role, now_ms: u64) {
         self.pending
             .retain(|p| now_ms.saturating_sub(p.issued_ms) < CODE_TTL_MS);
@@ -511,7 +553,11 @@ impl Pairing {
             role,
             issued_ms: now_ms,
         });
-        self.wrong = 0;
+        self.since_issue = 0;
+        self.flood = None;
+        for m in &mut self.sources {
+            m.since_issue = 0;
+        }
     }
 
     /// Record a new code as the only one waiting: any earlier code is dropped. A node pairs
@@ -521,51 +567,118 @@ impl Pairing {
         self.issue(code, role, now_ms);
     }
 
+    /// The busiest sources of a flood that voided the codes, until the next code is issued.
+    /// The caller shows an alert for it.
+    pub fn flood(&self) -> Option<&[(String, u32)]> {
+        self.flood.as_deref()
+    }
+
+    /// How long `source` must wait, if it is being held off.
+    pub fn backoff(&self, source: &str, now_ms: u64) -> Option<u64> {
+        let key = source_key(source);
+        let m = self.sources.iter().find(|m| m.key == key)?;
+        (now_ms < m.until_ms).then(|| m.until_ms - now_ms)
+    }
+
     /// Take the newest waiting code out for a key exchange that proves it without sending it.
     /// The code is spent whether or not the exchange then succeeds: one guess per code. With no
-    /// code waiting, or one past its time, the attempt counts as a miss.
-    pub fn take(&mut self, now_ms: u64) -> Result<(String, Role), PairError> {
-        if self.wrong >= MAX_WRONG {
-            return Err(PairError::Locked);
+    /// code waiting, or one past its time, the attempt counts as a miss for `source`.
+    pub fn take(&mut self, source: &str, now_ms: u64) -> Result<(String, Role), PairError> {
+        if let Some(retry_in_ms) = self.backoff(source, now_ms) {
+            return Err(PairError::Backoff { retry_in_ms });
         }
         let Some(p) = self.pending.pop() else {
-            return Err(self.miss(PairError::Wrong).unwrap_err());
+            return Err(self.miss(source, now_ms, PairError::Wrong).unwrap_err());
         };
         if now_ms.saturating_sub(p.issued_ms) >= CODE_TTL_MS {
-            return Err(self.miss(PairError::Expired).unwrap_err());
+            return Err(self.miss(source, now_ms, PairError::Expired).unwrap_err());
         }
         Ok((p.code, p.role))
     }
 
-    /// Count a failed confirmation as a miss.
-    pub fn note_miss(&mut self) {
-        let _ = self.miss(PairError::Wrong);
+    /// Count a failed confirmation as a miss of `source`.
+    pub fn note_miss(&mut self, source: &str, now_ms: u64) {
+        let _ = self.miss(source, now_ms, PairError::Wrong);
     }
 
-    /// Try a code. A right one is used up.
-    pub fn attempt(&mut self, code: &str, now_ms: u64) -> Result<Role, PairError> {
-        if self.wrong >= MAX_WRONG {
-            return Err(PairError::Locked);
+    /// A key exchange that was never finished counts toward the per-code total only: its
+    /// source was not kept.
+    pub fn note_stale(&mut self) {
+        self.total_miss();
+    }
+
+    /// A source got its exchange right: forget its misses.
+    pub fn note_success(&mut self, source: &str) {
+        let key = source_key(source);
+        self.sources.retain(|m| m.key != key);
+    }
+
+    /// Try a code from `source`. A right one is used up and clears that source's misses.
+    pub fn attempt(&mut self, code: &str, source: &str, now_ms: u64) -> Result<Role, PairError> {
+        if let Some(retry_in_ms) = self.backoff(source, now_ms) {
+            return Err(PairError::Backoff { retry_in_ms });
         }
         if !well_formed(code) {
-            return self.miss(PairError::Malformed);
+            return self.miss(source, now_ms, PairError::Malformed);
         }
         let at = self.pending.iter().position(|p| same(&p.code, code));
         let Some(i) = at else {
-            return self.miss(PairError::Wrong);
+            return self.miss(source, now_ms, PairError::Wrong);
         };
         let p = self.pending.remove(i);
         if now_ms.saturating_sub(p.issued_ms) >= CODE_TTL_MS {
-            return self.miss(PairError::Expired);
+            return self.miss(source, now_ms, PairError::Expired);
         }
+        self.note_success(source);
         Ok(p.role)
     }
 
-    fn miss(&mut self, e: PairError) -> Result<Role, PairError> {
-        self.wrong += 1;
-        if self.wrong >= MAX_WRONG {
+    fn total_miss(&mut self) {
+        self.since_issue += 1;
+        if self.since_issue == MAX_MISSES_PER_CODE {
             self.pending.clear();
+            let mut busiest: Vec<(String, u32)> = self
+                .sources
+                .iter()
+                .filter(|m| m.since_issue > 0)
+                .map(|m| (m.key.clone(), m.since_issue))
+                .collect();
+            busiest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            busiest.truncate(3);
+            self.flood = Some(busiest);
         }
+    }
+
+    fn miss(&mut self, source: &str, now_ms: u64, e: PairError) -> Result<Role, PairError> {
+        let key = source_key(source);
+        let i = match self.sources.iter().position(|m| m.key == key) {
+            Some(i) => i,
+            None => {
+                if self.sources.len() >= MAX_SOURCES {
+                    let oldest = (0..self.sources.len())
+                        .min_by_key(|&i| self.sources[i].last_ms)
+                        .unwrap_or(0);
+                    self.sources.swap_remove(oldest);
+                }
+                self.sources.push(Misses {
+                    key,
+                    ..Default::default()
+                });
+                self.sources.len() - 1
+            }
+        };
+        let m = &mut self.sources[i];
+        m.count = m.count.saturating_add(1);
+        m.since_issue += 1;
+        m.last_ms = now_ms;
+        if m.count >= FREE_MISSES {
+            let doubles = (m.count - FREE_MISSES).min(20);
+            let wait = BACKOFF_BASE_MS
+                .saturating_mul(1 << doubles)
+                .min(BACKOFF_MAX_MS);
+            m.until_ms = now_ms.saturating_add(wait);
+        }
+        self.total_miss();
         Err(e)
     }
 }
@@ -579,18 +692,18 @@ mod tests {
         let mut p = Pairing::default();
         p.issue_only("11111111".into(), Role::Owner, 0);
         p.issue_only("22222222".into(), Role::Owner, 1);
-        let (code, _) = p.take(2).unwrap();
+        let (code, _) = p.take("a", 2).unwrap();
         assert_eq!(code, "22222222");
         // Spent: the old code is gone too, and the next take is a miss.
-        assert_eq!(p.take(3).unwrap_err(), PairError::Wrong);
-        assert_eq!(p.attempt("11111111", 3).unwrap_err(), PairError::Wrong);
+        assert_eq!(p.take("a", 3).unwrap_err(), PairError::Wrong);
+        assert_eq!(p.attempt("11111111", "a", 3).unwrap_err(), PairError::Wrong);
     }
 
     #[test]
     fn take_refuses_an_expired_code() {
         let mut p = Pairing::default();
         p.issue_only("11111111".into(), Role::Owner, 0);
-        assert_eq!(p.take(CODE_TTL_MS).unwrap_err(), PairError::Expired);
+        assert_eq!(p.take("a", CODE_TTL_MS).unwrap_err(), PairError::Expired);
     }
 
     #[test]
@@ -649,39 +762,136 @@ mod tests {
     fn a_code_works_once() {
         let mut p = Pairing::default();
         p.issue("12345678".into(), Role::Viewer, 0);
-        assert_eq!(p.attempt("12345678", 10), Ok(Role::Viewer));
-        assert_eq!(p.attempt("12345678", 20), Err(PairError::Wrong));
+        assert_eq!(p.attempt("12345678", "a", 10), Ok(Role::Viewer));
+        assert_eq!(p.attempt("12345678", "a", 20), Err(PairError::Wrong));
     }
 
     #[test]
     fn a_code_expires() {
         let mut p = Pairing::default();
         p.issue("12345678".into(), Role::Owner, 0);
-        assert_eq!(p.attempt("12345678", CODE_TTL_MS), Err(PairError::Expired));
+        assert_eq!(
+            p.attempt("12345678", "a", CODE_TTL_MS),
+            Err(PairError::Expired)
+        );
         p.issue("22345678".into(), Role::Owner, 1000);
         assert_eq!(
-            p.attempt("22345678", 1000 + CODE_TTL_MS - 1),
+            p.attempt("22345678", "a", 1000 + CODE_TTL_MS - 1),
             Ok(Role::Owner)
         );
     }
 
+    fn wrong(p: &mut Pairing, src: &str, now: u64) -> Result<Role, PairError> {
+        p.attempt("00000000", src, now)
+    }
+
     #[test]
-    fn five_wrong_tries_lock_even_the_right_code() {
+    fn misses_from_one_source_leave_the_code_for_another() {
         let mut p = Pairing::default();
         p.issue("12345678".into(), Role::Owner, 0);
-        for _ in 0..MAX_WRONG {
-            assert!(p.attempt("00000000", 1).is_err());
+        for i in 0..20 {
+            let _ = wrong(&mut p, "10.0.0.1", i * 1_000_000);
         }
-        assert_eq!(p.attempt("12345678", 2), Err(PairError::Locked));
-        p.issue("87654321".into(), Role::Owner, 3);
-        assert_eq!(p.attempt("87654321", 4), Ok(Role::Owner));
+        assert_eq!(p.attempt("12345678", "10.0.0.2", 5), Ok(Role::Owner));
+    }
+
+    #[test]
+    fn a_source_is_backed_off_after_three_misses_and_the_wait_doubles() {
+        let mut p = Pairing::default();
+        let a = "10.0.0.1";
+        for _ in 0..2 {
+            assert_eq!(wrong(&mut p, a, 0), Err(PairError::Wrong));
+        }
+        assert_eq!(wrong(&mut p, a, 0), Err(PairError::Wrong));
+        assert_eq!(
+            wrong(&mut p, a, 1),
+            Err(PairError::Backoff { retry_in_ms: 1_999 })
+        );
+        // A refused try is not a miss: after the wait the next miss doubles it.
+        assert_eq!(wrong(&mut p, a, 2_000), Err(PairError::Wrong));
+        assert_eq!(
+            wrong(&mut p, a, 2_000),
+            Err(PairError::Backoff { retry_in_ms: 4_000 })
+        );
+        assert_eq!(wrong(&mut p, a, 6_000), Err(PairError::Wrong));
+        assert_eq!(p.backoff(a, 6_000), Some(8_000));
+        // The wait is capped.
+        let mut now = 6_000;
+        for _ in 0..30 {
+            now += BACKOFF_MAX_MS;
+            let _ = wrong(&mut p, a, now);
+        }
+        assert_eq!(p.backoff(a, now), Some(BACKOFF_MAX_MS));
+    }
+
+    #[test]
+    fn a_success_clears_the_source() {
+        let mut p = Pairing::default();
+        p.issue("12345678".into(), Role::Owner, 0);
+        let a = "10.0.0.1";
+        let _ = wrong(&mut p, a, 0);
+        let _ = wrong(&mut p, a, 0);
+        assert_eq!(p.attempt("12345678", a, 1), Ok(Role::Owner));
+        for _ in 0..2 {
+            let _ = wrong(&mut p, a, 2);
+        }
+        assert_eq!(p.backoff(a, 2), None);
+    }
+
+    #[test]
+    fn a_flood_past_the_ceiling_voids_the_codes_once() {
+        let mut p = Pairing::default();
+        p.issue("12345678".into(), Role::Owner, 0);
+        for i in 0..MAX_MISSES_PER_CODE - 1 {
+            let _ = wrong(&mut p, &format!("10.0.{}.1", i % 50), 0);
+        }
+        assert!(p.flood().is_none());
+        let _ = wrong(&mut p, "10.0.0.1", 0);
+        let busiest = p.flood().unwrap().to_vec();
+        assert_eq!(busiest[0].0, "10.0.0.1");
+        assert!(busiest.len() <= 3);
+        assert_eq!(
+            p.attempt("12345678", "192.168.9.9", 1),
+            Err(PairError::Wrong)
+        );
+        // A new code starts the total again.
+        p.issue("87654321".into(), Role::Owner, 2);
+        assert!(p.flood().is_none());
+        assert_eq!(p.attempt("87654321", "192.168.9.9", 3), Ok(Role::Owner));
+    }
+
+    #[test]
+    fn the_source_map_stays_bounded() {
+        let mut p = Pairing::default();
+        for i in 0..(MAX_SOURCES as u64 + 300) {
+            let src = format!("10.{}.{}.1", i / 256, i % 256);
+            p.note_miss(&src, i);
+        }
+        assert_eq!(p.sources.len(), MAX_SOURCES);
+        // The oldest were dropped, the newest kept.
+        assert!(p
+            .sources
+            .iter()
+            .any(|m| m.last_ms == MAX_SOURCES as u64 + 299));
+        assert!(!p.sources.iter().any(|m| m.last_ms == 0));
+    }
+
+    #[test]
+    fn an_ipv6_64_is_one_source() {
+        let mut p = Pairing::default();
+        let _ = wrong(&mut p, "fe80::1", 0);
+        let _ = wrong(&mut p, "fe80::2:3", 0);
+        let _ = wrong(&mut p, "fe80:0:0:0:ffff::9", 0);
+        assert!(p.backoff("fe80::dead:beef", 1).is_some());
+        assert!(p.backoff("fe80:0:0:1::1", 1).is_none());
+        assert_eq!(source_key("::ffff:10.0.0.1"), "10.0.0.1");
     }
 
     #[test]
     fn malformed_codes_count_as_wrong() {
         let mut p = Pairing::default();
-        assert_eq!(p.attempt("12", 0), Err(PairError::Malformed));
-        assert_eq!(p.attempt("1234567a", 0), Err(PairError::Malformed));
+        assert_eq!(p.attempt("12", "a", 0), Err(PairError::Malformed));
+        assert_eq!(p.attempt("1234567a", "a", 0), Err(PairError::Malformed));
         assert!(!well_formed("123456789"));
     }
 
