@@ -284,9 +284,21 @@ pub struct RunSpec {
     /// How many shards the suite asked for, when this run was split for a grant of fewer
     /// runner units ([`split_for_grant`]); 0 when it was not sized by a grant.
     pub shards_wanted: u32,
+    /// The most shards started at once, when the rest follow as the first ones finish and give
+    /// their units back (a landing batch's bounded split, [`crate::shard_width`]); 0 starts
+    /// them all together.
+    pub width: u32,
 }
 
 impl RunSpec {
+    /// The runner units this run holds at once: its shards, or `width` of them.
+    pub fn concurrent(&self) -> u32 {
+        match self.width {
+            0 => self.runners(),
+            w => w.min(self.runners()).max(1),
+        }
+    }
+
     /// The runners this run is on: its shards, or one.
     pub fn runners(&self) -> u32 {
         self.shards.max(1)
@@ -3118,7 +3130,7 @@ pub fn execute_sharded(
     }
     // A lease emptied by an earlier run of the same suite or check asks again before this one
     // is pushed (#820).
-    if !grant.regain(units_for(&spec.runs_on, spec.shards.max(1)), stop) {
+    if !grant.regain(units_for(&spec.runs_on, spec.concurrent()), stop) {
         return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Gone)));
     }
     // The lease may hold fewer units than the run was split for: the spec was cut for the grant
@@ -3149,7 +3161,53 @@ pub fn execute_sharded(
     }
     let mut kept: Vec<Part> = vec![];
     let mut attempt_spec = spec.clone();
-    for attempt in 0..=SHARD_RERUNS {
+    let mut first = 0;
+    // A bounded split starts `width` shards at a time: each wave is its own run of the shards it
+    // names, asking for its units when the one before has finished and given them back. The
+    // shards of a wave that got no result are made again below, as in an unbounded split.
+    let waves = crate::shard_width::waves(spec.shards, spec.width);
+    if waves.len() > 1 && spec.only.is_empty() {
+        let mut last: Option<Finished> = None;
+        let mut missing: Vec<u32> = vec![];
+        for (i, wave) in waves.iter().enumerate() {
+            let mut ws = spec.clone();
+            ws.only = wave.clone();
+            if i > 0 {
+                ws.id = format!("{}-w{}", spec.id, i + 1);
+                if !grant.ask_again(units_for(&spec.runs_on, wave.len() as u32), stop) {
+                    return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Gone)));
+                }
+            }
+            let f = match execute(site, &ws, dir, stop, grant)? {
+                Outcome::Done(f) => f,
+                stopped => return Ok(stopped),
+            };
+            if f.timed_out {
+                return Ok(Outcome::Done(f));
+            }
+            kept.retain(|k| !f.parts.iter().any(|p| p.shard == k.shard));
+            kept.extend(f.parts.iter().cloned());
+            missing.extend(f.missing.iter().copied());
+            last = Some(f);
+        }
+        let f = last.expect("a bounded split has waves");
+        kept.sort_by_key(|p| p.shard);
+        if missing.is_empty() {
+            let (code, signal, output) = crate::shards::merge(&kept);
+            return Ok(Outcome::Done(Finished {
+                code,
+                signal,
+                output,
+                parts: kept,
+                missing: vec![],
+                ..f
+            }));
+        }
+        tracing::warn!(run = %spec.id, ?missing, "shards without a result: running only those again");
+        attempt_spec.only = missing;
+        first = 1;
+    }
+    for attempt in first..=SHARD_RERUNS {
         if attempt > 0 {
             attempt_spec.id = format!("{}-s{attempt}", spec.id);
             // The shards run again ask for their units again, at the run's own rank and from
@@ -3252,7 +3310,18 @@ pub fn shard_command<'a>(s: &'a mason_testing::Suite, cmd: &str) -> Option<&'a s
     // A narrowed run split the same way (#880): its `dev_shard_command` was filled in with the
     // same pick as `command`; one still holding a `{...}` was not, and runs whole.
     let sc = s.dev_shard_command.as_deref()?;
-    (s.shards > 1 && s.narrowed && cmd == s.command && !sc.contains('{')).then_some(sc)
+    (s.shards > 1 && s.narrowed && cmd == s.command && !unfilled(sc)).then_some(sc)
+}
+
+/// Does `cmd` still hold a `{...}` placeholder of the suite definition (`{packages}`,
+/// `{tests_for_change}`, `{project_test}`) that nothing filled in? A shell `${VAR...}`
+/// expansion is not one: the gate scripts' `${MASON_GATES:-.}` made every narrowed shard command
+/// read as unfilled from 2026-12-12, so no narrowed run was split on GitHub (decision 2423).
+pub fn unfilled(cmd: &str) -> bool {
+    let b = cmd.as_bytes();
+    b.iter()
+        .enumerate()
+        .any(|(i, c)| *c == b'{' && (i == 0 || b[i - 1] != b'$'))
 }
 
 /// How many jobs `cmd` of `suite` starts on GitHub: its shards, else one.
@@ -5464,6 +5533,7 @@ pub fn spec_for(
         shard_command: None,
         partial_lists: false,
         shards_wanted: 0,
+        width: 0,
     }
 }
 
@@ -5756,7 +5826,7 @@ pub fn run_retrying(
             tracing::warn!(run = %spec.id, "{note}");
             said(&note);
             notes.push(note);
-            let units = units_for(&spec.runs_on, spec.shards.max(1));
+            let units = units_for(&spec.runs_on, spec.concurrent());
             if !std::mem::take(&mut granted)
                 && !wait_again(&*site.clock, site.env_retry, grant, units, n as u32, stop)
             {
@@ -5999,6 +6069,7 @@ mod tests {
             shard_command: None,
             partial_lists: false,
             shards_wanted: 0,
+            width: 0,
         }
     }
 
@@ -9808,6 +9879,9 @@ mod tests {
         zips: std::collections::BTreeMap<u32, PathBuf>,
         lost: Vec<u32>,
         shas: Mutex<Vec<String>>,
+        /// The wave (0-based) whose run never ends by itself: it completes once cancelled.
+        hang_wave: Option<usize>,
+        cancels: Mutex<u32>,
     }
 
     impl ShardGh {
@@ -9831,11 +9905,24 @@ mod tests {
         fn send(&self, r: &Request) -> Result<Response, Transport> {
             let u = r.url.as_str();
             let run = |branch: &str| {
-                serde_json::json!({"id": 77, "status": "completed", "conclusion": "success",
+                let hung = self
+                    .hang_wave
+                    .is_some_and(|w| self.shas.lock().unwrap().len() == w + 1)
+                    && *self.cancels.lock().unwrap() == 0;
+                let status = if hung { "in_progress" } else { "completed" };
+                serde_json::json!({"id": 77, "status": status, "conclusion": "success",
                     "head_branch": branch, "event": "push",
                     "html_url": "https://github.com/o/r/actions/runs/77",
                     "created_at": "2026-11-20T10:00:00Z"})
             };
+            if r.method == "POST" && u.ends_with("/cancel") {
+                *self.cancels.lock().unwrap() += 1;
+                return Ok(Response {
+                    status: 202,
+                    headers: vec![],
+                    body: "{}".into(),
+                });
+            }
             if r.method == "POST" && u.ends_with("/dispatches") {
                 return Ok(Response {
                     status: 204,
@@ -9851,14 +9938,23 @@ mod tests {
                     .split('&')
                     .next()
                     .unwrap();
-                let mut shas = self.shas.lock().unwrap();
-                if !shas.iter().any(|s| s == sha) {
-                    shas.push(sha.to_string());
+                {
+                    let mut shas = self.shas.lock().unwrap();
+                    if !shas.iter().any(|s| s == sha) {
+                        shas.push(sha.to_string());
+                    }
                 }
                 return ok(serde_json::json!({"workflow_runs": [run(&self.branch())]}));
             }
             if u.ends_with("/actions/runs/77") {
                 return ok(run(&self.branch()));
+            }
+            if u.contains("/actions/runs/77/jobs") {
+                // Only a run that is still out has jobs worth reading: one a runner took.
+                let status = run(&self.branch())["status"].clone();
+                return ok(serde_json::json!({"jobs": [{"id": 9000, "name": "run (1)",
+                    "status": status, "started_at": "2026-11-20T10:00:06Z",
+                    "completed_at": null}]}));
             }
             if u.contains("/actions/runs/77/artifacts") {
                 let rerun = self.branch().contains("-s1");
@@ -9900,6 +9996,25 @@ mod tests {
 
     /// Run a 3-way spec against `lost`; returns the result and the fake.
     fn run_three(outputs: [(&str, i32); 3], lost: Vec<u32>) -> (Finished, Arc<ShardGh>, Repo) {
+        run_shards(&outputs, lost, 0)
+    }
+
+    /// Run a spec with one shard per output, `width` of them at a time (0: all together).
+    fn run_shards(
+        outputs: &[(&str, i32)],
+        lost: Vec<u32>,
+        width: u32,
+    ) -> (Finished, Arc<ShardGh>, Repo) {
+        run_shards_hanging(outputs, lost, width, None)
+    }
+
+    /// [`run_shards`] where the run of wave `hang_wave` (0-based) never ends until cancelled.
+    fn run_shards_hanging(
+        outputs: &[(&str, i32)],
+        lost: Vec<u32>,
+        width: u32,
+        hang_wave: Option<usize>,
+    ) -> (Finished, Arc<ShardGh>, Repo) {
         let r = repo();
         token();
         let mut zips = std::collections::BTreeMap::new();
@@ -9913,6 +10028,8 @@ mod tests {
             zips,
             lost,
             shas: Mutex::new(vec![]),
+            hang_wave,
+            cancels: Mutex::new(0),
         });
         let site = Site {
             cwd: r.wt.clone(),
@@ -9942,7 +10059,16 @@ mod tests {
             owner_tag: String::new(),
         };
         let dir = r._t.path().join("runs");
-        let spec = sharded_spec("sh1", &[&["a", "b"], &["c"], &["d"]]);
+        let lists: Vec<&[&str]> = if outputs.len() == 3 {
+            vec![&["a", "b"], &["c"], &["d"]]
+        } else {
+            ["a", "b", "c", "d", "e", "f"][..outputs.len()]
+                .iter()
+                .map(std::slice::from_ref)
+                .collect()
+        };
+        let mut spec = sharded_spec("sh1", &lists);
+        spec.width = width;
         let Ok(Outcome::Done(f)) = execute_sharded(&site, &spec, &dir, &|| None, &Grant::test())
         else {
             panic!("the sharded run did not finish");
@@ -9977,6 +10103,104 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("test-shard.py"));
+    }
+
+    fn matrix_of(gh: &ShardGh, r: &Repo, sha: &str) -> serde_json::Value {
+        let _ = gh;
+        let json: serde_json::Value =
+            serde_json::from_str(&git_ok(&r.wt, &["show", &format!("{sha}:.mason/run.json")]))
+                .unwrap();
+        json["matrix"].clone()
+    }
+
+    #[test]
+    fn a_bounded_split_starts_two_of_four_shards_and_the_others_follow_in_a_second_run() {
+        let (f, gh, r) = run_shards(&[(A, 0), (C, 0), (D, 0), ("test e ... ok\n", 0)], vec![], 2);
+        // One answer, in shard order, from four shards.
+        assert_eq!(f.output, format!("{A}{C}{D}test e ... ok\n"));
+        assert_eq!((f.code, f.missing.len(), f.parts.len()), (0, 0, 4));
+        // Two dispatches: shards 1 and 2 first, then 3 and 4.
+        let shas = gh.shas.lock().unwrap().clone();
+        assert_eq!(shas.len(), 2, "{shas:?}");
+        assert_eq!(matrix_of(&gh, &r, &shas[0]), serde_json::json!([1, 2]));
+        assert_eq!(matrix_of(&gh, &r, &shas[1]), serde_json::json!([3, 4]));
+    }
+
+    #[test]
+    fn a_wave_cut_off_at_its_limit_ends_the_whole_split_as_timed_out() {
+        // Wave two of two never ends: it is cancelled at its limit, no later wave or rerun
+        // follows, and the answer says it was cut off (decision 2437).
+        let (f, gh, _) = run_shards_hanging(
+            &[(A, 0), (C, 0), (D, 0), ("test e ... ok\n", 0)],
+            vec![],
+            2,
+            Some(1),
+        );
+        assert!(f.timed_out, "{f:?}");
+        assert_eq!(*gh.cancels.lock().unwrap(), 1);
+        assert_eq!(gh.shas.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_split_with_width_for_every_shard_is_one_run_as_before() {
+        let (_, gh, r) = run_shards(&[(A, 0), (C, 0), (D, 0)], vec![], 3);
+        let shas = gh.shas.lock().unwrap().clone();
+        assert_eq!(shas.len(), 1);
+        assert_eq!(matrix_of(&gh, &r, &shas[0]), serde_json::json!([1, 2, 3]));
+    }
+
+    #[test]
+    fn a_red_shard_of_a_later_wave_is_still_the_merged_answer() {
+        let (f, _, _) = run_shards(
+            &[(A, 0), (C, 0), (D, 0), ("test e ... FAILED\n", 101)],
+            vec![],
+            2,
+        );
+        assert_eq!(f.code, 101);
+        assert!(f.output.contains("test a ... ok") && f.output.contains("test e ... FAILED"));
+    }
+
+    #[test]
+    fn a_shell_expansion_is_not_an_unfilled_placeholder() {
+        assert!(!unfilled(
+            "python3 \"${MASON_GATES:-.}/scripts/test-shard.py\" -- cargo test"
+        ));
+        assert!(!unfilled(
+            "RUSTDOC=\"${MASON_GATES:-$PWD}/x\" cargo test -p a --lib"
+        ));
+        assert!(unfilled("cargo test {tests_for_change}"));
+        assert!(unfilled("${A} cargo test {packages}"));
+        assert!(unfilled("{project_test} --lib"));
+        assert!(!unfilled("cargo test -p a"));
+    }
+
+    #[test]
+    fn a_narrowed_run_whose_shard_command_names_the_gate_scripts_is_split() {
+        let mut s = mason_testing::Suite::new("w", "narrowed", mason_testing::ParserKind::Tap);
+        s.shards = 4;
+        s.narrowed = true;
+        s.dev_shard_command = Some(
+            "python3 -I \"${MASON_GATES:-.}/scripts/test-shard.py\" -- cargo test -p a --lib"
+                .into(),
+        );
+        assert_eq!(jobs_of(Some(&s), "narrowed"), 4);
+        // One still holding a placeholder was not filled in, and runs on one runner.
+        s.dev_shard_command = Some("test-shard.py -- cargo test {tests_for_change}".into());
+        assert_eq!(jobs_of(Some(&s), "narrowed"), 1);
+    }
+
+    #[test]
+    fn a_runs_concurrent_runners_are_its_width_or_all_its_shards() {
+        let mut sp = spec("w");
+        sp.shards = 4;
+        assert_eq!(sp.concurrent(), 4);
+        sp.width = 2;
+        assert_eq!(sp.concurrent(), 2);
+        sp.width = 9;
+        assert_eq!(sp.concurrent(), 4);
+        sp.shards = 0;
+        sp.width = 0;
+        assert_eq!(sp.concurrent(), 1);
     }
 
     #[test]
@@ -10765,6 +10989,8 @@ mod tests {
             zips,
             lost: vec![],
             shas: Mutex::new(vec![]),
+            hang_wave: None,
+            cancels: Mutex::new(0),
         });
         let mut s = site(
             &r,
