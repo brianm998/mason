@@ -27,8 +27,10 @@ fn leaves_a_sleep() {
         .unwrap();
 }
 T
+echo '{"shards": 1, "shard_lists": [[]]}' > "$work/run.json"
+root="$PWD"
 cd "$work/crate"
-python3 -I "$OLDPWD/scripts/test-shard.py" --shards 1 --shard 0 --run-json "$work/none.json" -- cargo test --offline >"$work/out" 2>&1 || {
+python3 -I "$root/scripts/test-shard.py" --shards 1 --shard 1 --run-json "$work/run.json" -- cargo test --offline >"$work/out" 2>&1 || {
     cat "$work/out"
     echo "shard failed" >&2
     exit 1

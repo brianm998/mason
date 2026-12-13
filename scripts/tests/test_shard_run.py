@@ -26,7 +26,8 @@ class RunTest(unittest.TestCase):
             pidfile = os.path.join(d, "pid")
             script = f"echo ok; sleep 600 & echo $! > {pidfile}; exit 0"
             status, out = shard.run(["sh", "-c", script], d, dict(os.environ), drain=0.3)
-            pid = int(open(pidfile).read())
+            with open(pidfile) as f:
+                pid = int(f.read())
             self.assertEqual(status, 0)
             self.assertIn("ok\n", out)
             self.assertIn(f"left running after sh: pid {pid} `sleep 600`", out)
