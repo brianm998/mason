@@ -876,7 +876,8 @@ s253.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2
 s2531.sh	e2e	-	^\[feature.standing-approval\] ;; func setStandingApproval ;; func clearStandingApproval ;; Settings > Approvals ;; detail:\\(task):always-allow ;; settings:approvals:\\(grant.project):off ;; section("Approvals" ;; StandingNotice	n	n	-	-
 s2532.sh	e2e	-	masond --demo smoke ;; '--demo','--data-dir' ;; /dev/urandom ;; ^\S*:[0-9]*:\s*// ;; File::open ;; cannot take the single-instance lock in ;; serving failed (data dir ;; cannot create the owner secret file	n	n	-	-
 s2535.sh	text-lint	-	MiniTaskGraph(	n	n	-	-
-s2538.sh	cargo+text	-p mason-adapters read_only_sessions_load_user_settings_only ;; -p mason-step-host env_arg_tests ;; -p mason-step-host --test host no_env_value_is_a_host_argument ;; -p mason-daemon --test it session_sources	^Summary:	n	n	-	mentions docs/stages
+s2537.sh	cargo+text	-p mason-daemon --test it integration_lock 2>&1) || { echo "$out"; exit 1; }	^Summary:	n	n	-	mentions docs/stages
+>s2538.sh	cargo+text	-p mason-adapters read_only_sessions_load_user_settings_only ;; -p mason-step-host env_arg_tests ;; -p mason-step-host --test host no_env_value_is_a_host_argument ;; -p mason-daemon --test it session_sources	^Summary:	n	n	-	mentions docs/stages
 s2539.sh	cargo+text	-p mason-core access:: ;; -p mason-daemon --lib conn_limits:: ;; -p mason-daemon --lib pair_request:: ;; -p mason-daemon --test it pair_backoff	^Summary:	n	n	-	mentions docs/stages
 s254.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "submit_close is validated and is an explore terminal" -p mason-adapter-api --lib -- a_close_needs ;; run "the card and the closing reason" -p mason-daemon --lib -- closer	-	n	n	-	cargo via helper function
 s2542.sh	cargo+text	-p mason-daemon --lib ci_read::tests ;; -p mason-adapters --test github commit_runs ;; -p mason-daemon --test it release_ci_gate::exit_ -- --test-threads 1	^Summary:  ;; Not verified	n	n	-	mentions docs/stages
@@ -887,7 +888,9 @@ s2551.sh	cargo+text	-p mason-daemon --test it -- split_check_units:: split_hosts
 s2553.sh	cargo+text	-p mason-adapters --lib "$t" 2>&1) || { echo "$out"; exit 1; } ;; -p mason-daemon --test it a_symlink_refusal_outranks 2>&1) || { echo "$out"; exit 1; }	^Summary:	n	n	-	mentions docs/stages
 s256.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the admission decision" -p mason-daemon --lib -- admission_tests ;; run "the definition key" -p mason-definition --lib -- an_admission_table	-	n	n	-	cargo via helper function
 s2563.sh	cargo-manifest	-p mason-daemon --lib gates	-	n	n	-	-
-s26-manual.sh	e2e	-	-	n	n	-	hand-checked
+s2589.sh	text-lint	-	^Summary:  ;; contains("diff.x.textconv")	n	n	-	mentions docs/stages
+s2590.sh	cargo+text	-p mason-daemon --test it -- --exact landing_cheap_ladder::the_task_the_failure_names_is_tried_alone_and_nothing_else_is	^Summary:	n	n	-	mentions docs/stages
+>s26-manual.sh	e2e	-	-	n	n	-	hand-checked
 s26-real.sh	e2e	-	-	n	n	-	-
 s26.sh	e2e	-	# SPDX-License-Identifier: MIT ;; checksum ok ;; signature ok (minisign) ;; different `mason` is first on your PATH ;; Bricks, templates for Dart ;; dart pub global deactivate mason_cli ;; the one just installed ;; CHECKSUM MISMATCH	y	n	-	-
 s260.sh	cargo-manifest	-p mason-daemon --lib -- a_waiters_pass_is_due_only_when_none_ran_lately waiting_jobs_share_one_pass_and_all_get_their_t	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
