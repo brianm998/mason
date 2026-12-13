@@ -1013,7 +1013,7 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
     // would refuse a suite, which then runs here and leaves no marker, so turn those checks off.
     let (sb, _rt) = node_for_with(
         &w,
-        "[nodes.default]\nmax_other_cpu_pct = 100\nmin_disk_free_gb = 0\nmin_other_disk_free_gb = 0\nmax_swap_used_gb = 0\n",
+        "[nodes.default]\nmax_other_cpu_pct = 100\nmin_disk_free_gb = 0\nmin_other_disk_free_gb = 0\nmax_swap_used_gb = 0\nmax_jobs = 8\n",
     );
     set_mode(&w.d);
 
