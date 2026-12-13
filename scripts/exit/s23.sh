@@ -152,6 +152,9 @@ m alerts | grep -q "(acknowledged)" || fail "an acknowledged alert is still list
 if MASON_RUN_TOKEN=r999999.00 m alerts ack paused::all >/dev/null 2>&1; then fail "a non-owner credential could acknowledge"; fi
 if MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" m alerts ack paused::all >/dev/null 2>&1; then fail "a non-owner credential could acknowledge"; fi
 m alerts | grep -q "(acknowledged)" || fail "a refused ack changed the alert"
+if MASON_RUN_TOKEN=r999999.00 m resume --mode all >/dev/null 2>&1; then fail "a non-owner credential resumed"; fi
+if MASON_RUN_TOKEN=r999999.00 m pause --mode all --for 1h >/dev/null 2>&1; then fail "a non-owner credential paused"; fi
+m alerts | grep -q "(acknowledged)" || fail "a refused command changed the alert"
 m resume --mode all >/dev/null
 wait_for 10 "the alert to clear" cleared
 m pause --mode all --for 1h >/dev/null

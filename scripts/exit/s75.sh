@@ -185,6 +185,7 @@ echo "== 4. a non-owner is refused"
 refuses "a non-owner unblock" env MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" task unblock "$t602" --all >/dev/null
 refuses "a non-owner block" env MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" task block "$t602" --after "$p1" >/dev/null
 refuses "a non-owner revive" env MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" task revive "$x" >/dev/null
+[ -n "$(blockers_of "$t602")" ] || fail "a refused command emptied the blockers"
 [ "$(blockers_of "$t602")" = "$t601" ] || fail "a refused command changed the blockers"
 echo "   unblock, block and revive refused for a non-owner credential; nothing changed"
 

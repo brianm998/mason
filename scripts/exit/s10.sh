@@ -141,7 +141,9 @@ msg=$(refused m task answer "$q" 1 --card 0000000000000000)
 echo "$msg"; echo "$msg" | grep -q stale
 # A credential that is not the owner's (a run token no live run holds) is refused, whatever name it claims.
 msg=$(refused env MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" task answer "$q" 1)
-echo "$msg"
+echo "$msg"; echo "$msg" | grep -q . || { echo "the refusal says nothing" >&2; exit 1; }
+msg=$(refused env MASON_RUN_TOKEN=r999999.00 "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" task answer "$q" 2)
+echo "$msg" | grep -q . || { echo "the refusal says nothing" >&2; exit 1; }
 [ "$(m task show "$q" --json | jq_state)" = needs_attention ]
 [ "$(m task show "$q" --json | jq_state)" = needs_attention ]
 msg=$(refused m task answer "$q" 9)
@@ -196,6 +198,7 @@ for kind in answer skip_test cancel land_now force pause resume; do
 done
 # Refused answers are not interventions; the others are. (A refused answer from a non-owner is counted
 # in the daemon's attention integration test; the CLI here is always the owner now, decision 2272.)
+grep -q '"refused_answers": 0' "$root/metrics.json"
 m metrics | grep -q ' per landed task'
 
 # The rest: the card rules, the fallback, the daemon's attention tests.
