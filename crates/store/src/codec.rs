@@ -827,6 +827,8 @@ pub fn kinds() -> &'static [&'static str] {
         "release_step_done",
         "release_step_failed",
         "release_step_skipped",
+        "release_ci_override_recorded",
+        "release_ci_override_recorded",
         "release_step_started",
         "release_visibility_changed",
         "reopened",

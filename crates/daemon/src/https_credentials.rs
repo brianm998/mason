@@ -23,8 +23,11 @@ pub const FALLBACK_HELPER: &str = "osxkeychain";
 /// credential.helper <url>` with the user's normal config (`user_config` replaces
 /// `GIT_CONFIG_GLOBAL`, for tests). An empty entry (a reset) counts as none.
 pub fn owners_helper(url: &str, user_config: Option<&Path>) -> Option<String> {
-    let mut c = Command::new("git");
+    // The owner's own config, not masond's: undo what `git::command` points git at.
+    let mut c = git::command();
     c.args(["config", "--get-urlmatch", "credential.helper", url])
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_NOSYSTEM")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     if let Some(f) = user_config {
