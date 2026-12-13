@@ -26,6 +26,10 @@ fn workspace_suite() -> mason_testing::Suite {
         .clone()
 }
 
+fn fill(c: String) -> String {
+    c.replace("{project_test}", "cargo test")
+}
+
 /// What a landing batch runs for pick `n`: the narrowed suite with its shard command filled in.
 fn narrowed(
     n: &Narrow,
@@ -35,7 +39,6 @@ fn narrowed(
     let (shard, note) = dev_shard_noted(&base, n, medians, true);
     let mut s = base.clone();
     // The project's test command is filled in before a run, as `with_project_test` does.
-    let fill = |c: String| c.replace("{project_test}", "cargo test");
     s.command = fill(mason_daemon::scope::expand(
         base.dev_command.as_deref().unwrap(),
         n,

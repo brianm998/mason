@@ -27,8 +27,7 @@ pub fn split_count(shards: u32) -> u32 {
 /// units), at most the units free now, and at least one.
 pub fn width(shards: u32, pool: u32, free: u32) -> u32 {
     shards
-        .max(1)
-        .min(LANDING_MAX_SHARDS)
+        .clamp(1, LANDING_MAX_SHARDS)
         .min(pool / 2)
         .min(free)
         .max(1)
