@@ -50,6 +50,14 @@ impl State {
     pub fn is_terminal(self) -> bool {
         matches!(self, State::Landed | State::Canceled)
     }
+
+    /// Whether the owner may change the task's priority: in every state but landed (it keeps
+    /// the priority it had when it landed) and canceled (it waits for nothing). A landed task
+    /// the daemon reopened is no longer `Landed`, so it may change again. The one place for
+    /// this rule: the daemon refuses by it and sends it to the monitors as `can_set_priority`.
+    pub fn priority_changeable(self) -> bool {
+        !self.is_terminal()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,5 +508,23 @@ mod fail_class_tests {
         }
         assert_eq!(FailClass::parse("outside"), Some(FailClass::Outside));
         assert_eq!(FailClass::parse("x"), None);
+    }
+}
+
+#[cfg(test)]
+mod priority_rule_tests {
+    use super::*;
+
+    /// Task 2585: landed and canceled keep their priority; every other state may change it. A
+    /// reopened landed task is back in a step state, so it may change again.
+    #[test]
+    fn priority_changes_in_every_state_but_landed_and_canceled() {
+        for s in State::ALL {
+            let want = !matches!(s, State::Landed | State::Canceled);
+            assert_eq!(s.priority_changeable(), want, "{s:?}");
+        }
+        // Reopened puts a landed task back at a step: a step state is changeable.
+        assert!(State::Developing.priority_changeable());
+        assert!(!State::Landed.priority_changeable());
     }
 }

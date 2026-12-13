@@ -319,6 +319,7 @@ mod task_budget;
 mod task_graph;
 mod task_graph_hold;
 mod task_priority;
+mod task_priority_rule;
 mod task_run_hold;
 mod taskcache;
 mod taskedit;

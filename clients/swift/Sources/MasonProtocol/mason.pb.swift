@@ -773,6 +773,15 @@ public nonisolated struct Mason_V1_Command: Sendable {
     set {body = .release(newValue)}
   }
 
+  /// Change the priority of a task that has not landed or been canceled (#2585). Owner only.
+  public var setTaskPriority: Mason_V1_SetTaskPriority {
+    get {
+      if case .setTaskPriority(let v)? = body {return v}
+      return Mason_V1_SetTaskPriority()
+    }
+    set {body = .setTaskPriority(newValue)}
+  }
+
   /// Who is acting and, optionally, why (recorded with overrides).
   public var actor: String = String()
 
@@ -829,6 +838,8 @@ public nonisolated struct Mason_V1_Command: Sendable {
     case raw(Mason_V1_Raw)
     /// The release runner's owner commands (#1698). Owner only.
     case release(Mason_V1_ReleaseCommand)
+    /// Change the priority of a task that has not landed or been canceled (#2585). Owner only.
+    case setTaskPriority(Mason_V1_SetTaskPriority)
 
   }
 
@@ -1016,6 +1027,21 @@ public nonisolated struct Mason_V1_ApproveTask: Sendable {
   public var task: UInt64 = 0
 
   /// urgent, high, normal or low; empty keeps the task's own priority.
+  public var priority: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_SetTaskPriority: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var task: UInt64 = 0
+
+  /// urgent, high, normal or low.
   public var priority: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -4749,6 +4775,13 @@ public nonisolated struct Mason_V1_TaskDetailView: @unchecked Sendable {
     set {_uniqueStorage()._ownerActionClosesAtMs = newValue}
   }
 
+  /// The daemon would accept a priority change now: false once the task landed (it keeps the
+  /// priority it had) and for a canceled task (#2585). Additive; an older daemon sends false.
+  public var canSetPriority: Bool {
+    get {_storage._canSetPriority}
+    set {_uniqueStorage()._canSetPriority = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -7716,7 +7749,7 @@ nonisolated extension Mason_V1_Ping: SwiftProtobuf.Message, SwiftProtobuf._Messa
 
 nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Command"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}add_task\0\u{1}cancel\0\u{1}retry\0\u{1}approve\0\u{1}reject\0\u{3}explore_anyway\0\u{1}answer\0\u{1}skip\0\u{3}land_now\0\u{1}force\0\u{1}pause\0\u{1}resume\0\u{3}set_limit\0\u{3}approve_hold\0\u{1}unblock\0\u{1}block\0\u{1}revive\0\u{3}set_gate\0\u{1}defer\0\u{1}undefer\0\u{3}land_now_batch\0\u{3}set_placement\0\u{1}diagnose\0\u{3}pay_debt\0\u{3}waive_debt\0\u{3}batch_detail\0\u{3}batch_history\0\u{3}list_debts\0\u{1}raw\0\u{1}release\0\u{2}\u{9}actor\0\u{1}reason\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}add_task\0\u{1}cancel\0\u{1}retry\0\u{1}approve\0\u{1}reject\0\u{3}explore_anyway\0\u{1}answer\0\u{1}skip\0\u{3}land_now\0\u{1}force\0\u{1}pause\0\u{1}resume\0\u{3}set_limit\0\u{3}approve_hold\0\u{1}unblock\0\u{1}block\0\u{1}revive\0\u{3}set_gate\0\u{1}defer\0\u{1}undefer\0\u{3}land_now_batch\0\u{3}set_placement\0\u{1}diagnose\0\u{3}pay_debt\0\u{3}waive_debt\0\u{3}batch_detail\0\u{3}batch_history\0\u{3}list_debts\0\u{1}raw\0\u{1}release\0\u{3}set_task_priority\0\u{2}\u{8}actor\0\u{1}reason\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -8115,6 +8148,19 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
           self.body = .release(v)
         }
       }()
+      case 32: try {
+        var v: Mason_V1_SetTaskPriority?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .setTaskPriority(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .setTaskPriority(v)
+        }
+      }()
       case 40: try { try decoder.decodeSingularStringField(value: &self.actor) }()
       case 41: try { try decoder.decodeSingularStringField(value: &self.reason) }()
       default: break
@@ -8250,6 +8296,10 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
     case .release?: try {
       guard case .release(let v)? = self.body else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 31)
+    }()
+    case .setTaskPriority?: try {
+      guard case .setTaskPriority(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 32)
     }()
     case nil: break
     }
@@ -8674,6 +8724,41 @@ nonisolated extension Mason_V1_ApproveTask: SwiftProtobuf.Message, SwiftProtobuf
   }
 
   public static func ==(lhs: Mason_V1_ApproveTask, rhs: Mason_V1_ApproveTask) -> Bool {
+    if lhs.task != rhs.task {return false}
+    if lhs.priority != rhs.priority {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_SetTaskPriority: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SetTaskPriority"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}priority\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.task) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.priority) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.task != 0 {
+      try visitor.visitSingularUInt64Field(value: self.task, fieldNumber: 1)
+    }
+    if !self.priority.isEmpty {
+      try visitor.visitSingularStringField(value: self.priority, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_SetTaskPriority, rhs: Mason_V1_SetTaskPriority) -> Bool {
     if lhs.task != rhs.task {return false}
     if lhs.priority != rhs.priority {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
@@ -15131,7 +15216,7 @@ nonisolated extension Mason_V1_DebtList: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskDetailView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0\u{3}step_phases\0\u{3}protected_approval\0\u{1}holds\0\u{3}owner_action\0\u{3}owner_action_summary\0\u{3}owner_action_closes_at_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0\u{3}step_phases\0\u{3}protected_approval\0\u{1}holds\0\u{3}owner_action\0\u{3}owner_action_summary\0\u{3}owner_action_closes_at_ms\0\u{3}can_set_priority\0")
 
   fileprivate class _StorageClass {
     var _row: Mason_V1_TaskRow? = nil
@@ -15166,6 +15251,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
     var _ownerAction: [Mason_V1_OwnerActionItem] = []
     var _ownerActionSummary: String = String()
     var _ownerActionClosesAtMs: UInt64 = 0
+    var _canSetPriority: Bool = false
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -15208,6 +15294,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       _ownerAction = source._ownerAction
       _ownerActionSummary = source._ownerActionSummary
       _ownerActionClosesAtMs = source._ownerActionClosesAtMs
+      _canSetPriority = source._canSetPriority
     }
   }
 
@@ -15258,6 +15345,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         case 31: try { try decoder.decodeRepeatedMessageField(value: &_storage._ownerAction) }()
         case 32: try { try decoder.decodeSingularStringField(value: &_storage._ownerActionSummary) }()
         case 33: try { try decoder.decodeSingularUInt64Field(value: &_storage._ownerActionClosesAtMs) }()
+        case 34: try { try decoder.decodeSingularBoolField(value: &_storage._canSetPriority) }()
         default: break
         }
       }
@@ -15366,6 +15454,9 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       if _storage._ownerActionClosesAtMs != 0 {
         try visitor.visitSingularUInt64Field(value: _storage._ownerActionClosesAtMs, fieldNumber: 33)
       }
+      if _storage._canSetPriority != false {
+        try visitor.visitSingularBoolField(value: _storage._canSetPriority, fieldNumber: 34)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -15407,6 +15498,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         if _storage._ownerAction != rhs_storage._ownerAction {return false}
         if _storage._ownerActionSummary != rhs_storage._ownerActionSummary {return false}
         if _storage._ownerActionClosesAtMs != rhs_storage._ownerActionClosesAtMs {return false}
+        if _storage._canSetPriority != rhs_storage._canSetPriority {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -19275,6 +19367,10 @@ nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobu
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.project.isEmpty {
       try visitor.visitSingularStringField(value: self.project, fieldNumber: 1)
     }

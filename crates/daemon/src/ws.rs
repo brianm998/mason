@@ -927,6 +927,11 @@ fn call_for(c: &Command) -> Result<Call, String> {
             (!t.priority.is_empty()).then(|| json!({"priority": t.priority})),
             Some((t.task, "approve")),
         ),
+        Cmd::SetTaskPriority(p) => post(
+            format!("/tasks/{}/priority", p.task),
+            Some(json!({"priority": p.priority})),
+            Some((p.task, "priority")),
+        ),
         Cmd::Defer(t) => post(
             format!("/tasks/{}/defer", t.task),
             None,
@@ -1387,6 +1392,21 @@ mod tests {
             }),
         );
         assert!(call_for(&c).is_err());
+    }
+
+    #[test]
+    fn set_task_priority_posts_to_the_priority_route() {
+        let c = cmd(
+            "p",
+            Cmd::SetTaskPriority(mason_protocol::SetTaskPriority {
+                task: 12,
+                priority: "urgent".into(),
+            }),
+        );
+        let call = call_for(&c).unwrap();
+        assert_eq!(call.method, "POST");
+        assert_eq!(call.path, "/tasks/12/priority");
+        assert_eq!(call.body.unwrap()["priority"], "urgent");
     }
 
     fn approve(id: &str, task: u64) -> Command {
