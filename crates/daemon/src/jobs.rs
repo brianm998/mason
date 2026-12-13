@@ -8539,6 +8539,10 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                 }
                 // Restarted until it could not be (see `settle_all`); the text names the losses.
                 FailReason::HostLost { detail } => (detail, FailCause::HostLost),
+                FailReason::HostRefusal { detail } => (
+                    format!("environment problem, not the task's fault: {detail}"),
+                    FailCause::HostRefusal,
+                ),
             };
             c.fail_cause(cause, reason);
         }
