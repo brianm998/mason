@@ -135,23 +135,22 @@ fn a_rerun_still_red_gets_one_urgent_fix_that_the_freeze_names_and_lands() {
     wait_for("the fix to land", 240, || w.landed(fix));
     std::fs::write(&flag, "").unwrap();
     let t = now();
-    for test in ["t_one"] {
-        w.d.store
-            .ledger_seen_red_with(
-                "integration",
-                test,
-                "base",
-                "0123456789abcdef",
-                t,
-                "e",
-                "scratch",
-                t + mason_store::KNOWN_RED_TTL_MS,
-            )
-            .unwrap();
-        w.d.store
-            .ledger_set_fix("integration", test, fix.0)
-            .unwrap();
-    }
+    let test = "t_one";
+    w.d.store
+        .ledger_seen_red_with(
+            "integration",
+            test,
+            "base",
+            "0123456789abcdef",
+            t,
+            "e",
+            "scratch",
+            t + mason_store::KNOWN_RED_TTL_MS,
+        )
+        .unwrap();
+    w.d.store
+        .ledger_set_fix("integration", test, fix.0)
+        .unwrap();
     mason_daemon::attention::known_red_ceiling_pass(&w.d, now());
     assert!(w.d.store.freezes().unwrap().is_empty(), "owed: not frozen");
     mason_daemon::suites::resume_owed_reruns(&w.d);
