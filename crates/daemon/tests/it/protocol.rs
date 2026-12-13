@@ -173,7 +173,8 @@ fn a_client_too_old_gets_a_welcome_it_can_read_then_an_explanation_and_no_views(
         );
         match c.recv(Duration::from_secs(5)).unwrap().map(|m| m.body) {
             Some(Some(server_message::Body::Error(e))) => {
-                assert!(e.message.contains("serves protocols"), "{}", e.message)
+                assert!(e.message.contains("serves protocols"), "{}", e.message);
+                assert!(e.message.contains("update the monitor"), "{}", e.message)
             }
             other => panic!("expected the explanation, got {other:?}"),
         }

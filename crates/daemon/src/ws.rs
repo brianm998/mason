@@ -256,11 +256,14 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
     if !mason_protocol::accepts(hello.protocol) {
         // Too old (or newer than this daemon): say what is needed, in a Welcome the
         // client can still read, so that it can stay read-only and tell its user why.
-        let msg = format!(
+        let mut msg = format!(
             "this daemon serves protocols {} to {PROTOCOL}, not {}",
             mason_protocol::MIN_PROTOCOL,
             hello.protocol
         );
+        if hello.protocol < mason_protocol::MIN_PROTOCOL {
+            msg.push_str(": this monitor is too old for this daemon; update the monitor");
+        }
         let welcome = Welcome {
             protocol: PROTOCOL,
             seq: 0,
@@ -277,6 +280,18 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
         let _ = send(&d, &mut sock, server(S::Error(Error { message: msg })), enc).await;
         return;
     }
+    // Note this client for the update plan's lockout warning; the note ends with the connection.
+    static CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let _seen = hello.client.starts_with("mason-monitor").then(|| {
+        d.monitors.add(
+            CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            crate::monitor_lockout::Seen {
+                client: hello.client.clone(),
+                version: hello.client_version.clone(),
+                protocol: hello.protocol,
+            },
+        )
+    });
     // Subscribe to the bus before reading, so nothing slips between.
     let mut bus = d.bus.subscribe();
     let mut progress_bus = d.progress_bus.subscribe();

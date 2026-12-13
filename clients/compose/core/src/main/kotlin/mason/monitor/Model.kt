@@ -1641,7 +1641,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         m.step_progress?.let { enqueue(it); return }
         flushProgress()
         m.welcome?.let { w ->
-            connected = true
+            connected = true; refusedStatus = null
             reconnecting = false
             announcer.connectionRestored()
             pending = emptyMap()
@@ -1811,7 +1811,20 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.editor?.let { editor = it }
     }
 
+    /** The HTTP status the daemon refused this monitor with (401/403/426), or null: it answered, so it is not down. */
+    var refusedStatus by mutableStateOf<Int?>(null)
+
+    /** The daemon answered and refused the upgrade: say the monitor is too old, never "daemon down". */
+    fun refused(status: Int) {
+        connected = false
+        reconnecting = false
+        refusedStatus = status
+        markPendingNotSent()
+        announcer.connectionRestored()
+    }
+
     fun disconnected(nowMs: Long = System.currentTimeMillis()) {
+        refusedStatus = null
         connected = false
         reconnecting = true
         markPendingNotSent()
@@ -1819,6 +1832,11 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     }
 
     companion object {
+        /** A refusal about this client itself: a missing secret, a forbidden origin, a protocol too old. */
+        fun isClientRefusal(status: Int) = status == 401 || status == 403 || status == 426
+
+        const val REFUSED_TEXT = "This monitor is too old for the running daemon (the daemon refused it): update the monitor."
+
         /** The badge's words for a daemon advice ("none", "wait", "soon", "now"); empty for anything else. */
         fun adviceBadge(advice: String): String = when (advice) {
             "none" -> "Not needed"
