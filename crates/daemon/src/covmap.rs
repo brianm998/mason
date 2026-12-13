@@ -1570,7 +1570,9 @@ pub fn make_remote(
     stop: &dyn Fn() -> Option<crate::remote::StopWhy>,
 ) -> Result<Option<CoverageMap>, String> {
     use crate::remote as rm;
-    if !due(want.old, want.now_secs, want.changed_src, want.forced) {
+    // `pass` already decided a run is due (staleness included): only the other causes are
+    // checked again here, and a stale-entry run is let through once the map is past the floor.
+    if !due(want.old, want.now_secs, want.changed_src, want.forced, true) {
         return Ok(None);
     }
     clear_results(&site.cwd);
@@ -2521,7 +2523,7 @@ mod tests {
         // The module a stopped run never finished is pending as a whole.
         assert_eq!(m.pending, set(&["mason-daemon/it/late::"]));
         // It always asks for a new map, and nothing carries over from it.
-        assert!(due(Some(&m), m.made_at, false, false));
+        assert!(due(Some(&m), m.made_at, false, false, false));
         let mut fresh = CoverageMap::default();
         let cur_read = |_: &str| None;
         let cur = Current::new(&cur_read);
