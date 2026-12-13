@@ -35,6 +35,159 @@ pub fn is_self(p: &ProjectCfg) -> bool {
     p.self_cfg.is_some()
 }
 
+/// The owner's live lift of the nightly-red admission hold (#2425).
+pub type Lift = mason_store::NightlyLift;
+
+/// The longest a lift of the nightly hold may last: switches expire.
+pub const LIFT_MAX_HOURS: u64 = 24;
+
+/// Why this queued task must wait while the nightly full test is red (#2425), or `None`.
+/// `rows` are the project's whole-suite records, newest first (every schedule's rows may be
+/// passed; only `nightly` ones count). A task of a project that is not MASON's own, an urgent
+/// task (the fix), and any task while a live lift stands are never held. One cut-off run leaves
+/// the previous verdict standing; two in a row count as red ("unfinished is not green").
+pub fn nightly_hold(
+    rows: &[mason_core::full_test::Tested],
+    task: &Task,
+    self_project: bool,
+    lift: Option<&Lift>,
+    now: u64,
+) -> Option<String> {
+    if !self_project || task.priority == Priority::Urgent {
+        return None;
+    }
+    if lift.is_some_and(|l| l.live_at(now)) {
+        return None;
+    }
+    let mut nightly: Vec<&mason_core::full_test::Tested> = rows
+        .iter()
+        .filter(|r| r.trigger == "nightly" && !r.running())
+        .collect();
+    nightly.sort_by_key(|r| std::cmp::Reverse(r.started_ms));
+    let cut = |r: &&mason_core::full_test::Tested| r.verdict == "cut off";
+    let leading = nightly.iter().take_while(|r| cut(r)).count();
+    let counted = nightly.iter().find(|r| !cut(r));
+    let (shown, red) = if leading >= 2 {
+        // Name the cut-off run: its red jobs are unknown, the last red one's stand in.
+        let jobs = counted
+            .filter(|r| r.verdict == "red")
+            .map_or(0, |r| r.red.len());
+        (nightly[0], jobs)
+    } else {
+        match counted {
+            Some(r) if r.verdict == "red" => (**r, r.red.len()),
+            _ => return None,
+        }
+    };
+    let what = if leading >= 2 {
+        "cut off twice running"
+    } else {
+        "red"
+    };
+    Some(format!(
+        "the nightly full test of {} on {} is {what} ({red} red jobs); only urgent fixes start",
+        mason_core::full_test::short(&shown.commit),
+        date_text(shown.started_ms)
+    ))
+}
+
+/// `YYYY-MM-DD` (UTC) of a time in ms.
+fn date_text(ms: u64) -> String {
+    let z = (ms / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The owner lifts the nightly-red admission hold of a project for `hours` (1 to 24).
+pub fn set_nightly_lift(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    hours: u64,
+    reason: &str,
+    who: &str,
+    now: u64,
+) -> Result<Lift, (u16, String)> {
+    if !crate::attention::is_owner(d, who) {
+        return Err(refuse_not_owner(d, who));
+    }
+    let p = d
+        .project(project)
+        .ok_or((404, "no such project".to_string()))?;
+    if !(1..=LIFT_MAX_HOURS).contains(&hours) {
+        return Err((400, format!("hours must be 1 to {LIFT_MAX_HOURS}")));
+    }
+    if reason.trim().is_empty() {
+        return Err((400, "say why the hold is lifted".to_string()));
+    }
+    let expires = now + hours * 3_600_000;
+    d.store
+        .set_nightly_lift(project.0, who, reason, now, expires)
+        .map_err(|e| (500, e.to_string()))?;
+    crate::attention::intervene(
+        d,
+        "nightly_lift",
+        None,
+        who,
+        &format!("{}: nightly hold lifted for {hours} h: {reason}", p.id),
+        "",
+    );
+    d.poke();
+    Ok(Lift {
+        project: project.0,
+        by: who.to_string(),
+        reason: reason.to_string(),
+        at: now,
+        expires_at: expires,
+    })
+}
+
+/// The owner ends a lift early. False if none was on.
+pub fn end_nightly_lift(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    who: &str,
+) -> Result<bool, (u16, String)> {
+    if !crate::attention::is_owner(d, who) {
+        return Err(refuse_not_owner(d, who));
+    }
+    let was = d
+        .store
+        .clear_nightly_lift(project.0)
+        .map_err(|e| (500, e.to_string()))?;
+    if was {
+        crate::attention::intervene(d, "nightly_lift_end", None, who, "nightly lift ended", "");
+        d.poke();
+    }
+    Ok(was)
+}
+
+/// The nightly hold's text for a queued task, read from the store (#2425).
+pub fn nightly_hold_of(d: &Daemon, t: &Task, now: u64) -> Option<String> {
+    let p = d.project(t.project)?;
+    if !is_self(p) {
+        return None;
+    }
+    let mut names: Vec<String> = p.schedules().into_iter().map(|s| s.name).collect();
+    if !names.iter().any(|n| n == "nightly") {
+        names.push("nightly".to_string());
+    }
+    let mut rows = vec![];
+    for name in names {
+        rows.extend(crate::ci_schedule::tested(
+            &d.store.full_tests(&p.id, &name).unwrap_or_default(),
+        ));
+    }
+    let lift = d.store.nightly_lift(t.project.0, now).ok().flatten();
+    nightly_hold(&rows, t, true, lift.as_ref(), now)
+}
+
 pub enum Gate {
     /// Nothing stops it (or the owner approved this diff).
     Go,
@@ -1234,5 +1387,128 @@ mod tests {
         // A cooldown after a rollback is not a count: it stops the owner too.
         let until = now_ms() + 3_600_000;
         assert!(check_as(&st(0, 0, 0, Some(until)), 0, &c, TrustSource::Owner).is_err());
+    }
+}
+
+#[cfg(test)]
+mod nightly_hold_tests {
+    use super::*;
+    use mason_core::full_test::{RedJob, Tested};
+
+    fn row(at: u64, verdict: &str) -> Tested {
+        Tested {
+            commit: "abcdef1234567".into(),
+            trigger: "nightly".into(),
+            started_ms: at,
+            finished_ms: at + 1,
+            verdict: verdict.into(),
+            red: if verdict == "red" {
+                vec![RedJob::default(); 2]
+            } else {
+                vec![]
+            },
+        }
+    }
+    fn task(p: Priority) -> Task {
+        let mut t = Task::default();
+        t.priority = p;
+        t
+    }
+    fn lift(exp: u64) -> Lift {
+        Lift {
+            project: 1,
+            by: "o".into(),
+            reason: "r".into(),
+            at: 0,
+            expires_at: exp,
+        }
+    }
+    const NOW: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn green_is_none() {
+        let rows = [row(NOW - 10, "green")];
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Normal), true, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn red_holds_a_normal_task() {
+        let rows = [row(NOW - 10, "red"), row(NOW - 20, "green")];
+        let h = nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).unwrap();
+        assert!(
+            h.contains("is red (2 red jobs); only urgent fixes start"),
+            "{h}"
+        );
+        assert!(h.contains("abcdef1"), "{h}");
+    }
+    #[test]
+    fn red_lets_an_urgent_fix_start() {
+        let rows = [row(NOW - 10, "red")];
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Urgent), true, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn a_live_lift_admits() {
+        let rows = [row(NOW - 10, "red")];
+        let l = lift(NOW + 1);
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Normal), true, Some(&l), NOW),
+            None
+        );
+    }
+    #[test]
+    fn an_expired_lift_holds() {
+        let rows = [row(NOW - 10, "red")];
+        let l = lift(NOW);
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, Some(&l), NOW).is_some());
+    }
+    #[test]
+    fn one_cut_off_after_green_is_none() {
+        let rows = [row(NOW - 10, "cut off"), row(NOW - 20, "green")];
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Normal), true, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn one_cut_off_after_red_stays_red() {
+        let rows = [row(NOW - 10, "cut off"), row(NOW - 20, "red")];
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).is_some());
+    }
+    #[test]
+    fn two_cut_offs_hold() {
+        let rows = [
+            row(NOW - 10, "cut off"),
+            row(NOW - 20, "cut off"),
+            row(NOW - 30, "green"),
+        ];
+        let h = nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).unwrap();
+        assert!(h.contains("cut off twice running"), "{h}");
+    }
+    #[test]
+    fn not_a_self_project_is_none() {
+        let rows = [row(NOW - 10, "red")];
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Normal), false, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn only_nightly_rows_count() {
+        let mut r = row(NOW - 10, "red");
+        r.trigger = "manual".into();
+        assert_eq!(
+            nightly_hold(&[r], &task(Priority::Normal), true, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn dates_read_right() {
+        assert_eq!(date_text(0), "1970-01-01");
+        assert_eq!(date_text(1_796_947_200_000), "2026-12-11");
     }
 }

@@ -1418,6 +1418,15 @@ const STEPS: &[&str] = &[
     // A self-change hold names the commit it was judged at (#2381): an approval is for one head
     // and one diff. Rows from before are empty and match no head. Additive.
     "ALTER TABLE self_holds ADD COLUMN head TEXT NOT NULL DEFAULT '';",
+    // The owner's lift of the nightly-red admission hold (#2425): one row per project, always
+    // with an expiry. Additive.
+    "CREATE TABLE nightly_lifts (
+         project    INTEGER PRIMARY KEY,
+         by         TEXT NOT NULL,
+         reason     TEXT NOT NULL,
+         at         INTEGER NOT NULL,
+         expires_at INTEGER NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

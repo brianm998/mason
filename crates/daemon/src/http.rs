@@ -2116,6 +2116,71 @@ async fn standing_approval_off(
     Ok(Json(v))
 }
 
+/// A project's nightly-hold lift as clients read it (#2425).
+pub fn nightly_lift_json(d: &Daemon, pid: ProjectId, now: u64) -> Value {
+    match d.store.nightly_lift(pid.0, now).ok().flatten() {
+        Some(l) => json!({"on": true, "by": l.by, "reason": l.reason, "at": l.at,
+                          "expires_at": l.expires_at}),
+        None => json!({"on": false, "by": null, "reason": null, "at": null, "expires_at": null}),
+    }
+}
+
+async fn nightly_lift_get(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    let pid = project_of(&d, &name)?;
+    Ok(Json(nightly_lift_json(&d, pid, now_ms())))
+}
+
+/// `{"hours": 1..24, "reason": "..."}`; owner only.
+async fn nightly_lift_set(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let hours = body.get("hours").and_then(Value::as_u64).ok_or_else(|| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "say hours: N (1 to 24)".to_string(),
+        )
+    })?;
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            crate::selfguard::set_nightly_lift(&d2, pid, hours, &reason, &who, now_ms())
+                .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(nightly_lift_json(&d, pid, now_ms())))
+}
+
+async fn nightly_lift_off(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let d2 = d.clone();
+    let was = d
+        .pool
+        .run(move || {
+            crate::selfguard::end_nightly_lift(&d2, pid, &who).map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    let mut v = nightly_lift_json(&d, pid, now_ms());
+    v["was_on"] = json!(was);
+    Ok(Json(v))
+}
+
 /// The owner waives the weakening refusal for the branch's current diff (#1600).
 async fn waive_weakening(
     Shared(d): Shared<Arc<Daemon>>,
@@ -7033,6 +7098,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/edit", post(task_edit))
         .route("/tasks/{id}/run_on", post(task_run_on))
         .route("/projects/{name}/definition", get(project_definition))
+        .route(
+            "/projects/{name}/nightly-lift",
+            get(nightly_lift_get)
+                .post(nightly_lift_set)
+                .delete(nightly_lift_off),
+        )
         .route(
             "/projects/{name}/standing-approval",
             get(standing_approval_get)

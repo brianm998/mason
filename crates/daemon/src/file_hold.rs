@@ -272,6 +272,9 @@ impl Daemon {
         {
             return Some((crate::agentbin::wait_sentence(&why), None));
         }
+        if let Some(why) = crate::selfguard::nightly_hold_of(self, t, crate::daemon::now_ms()) {
+            return Some((why, None));
+        }
         if let Some((n, limit)) = self.check_hold(w, t) {
             return Some((check_hold_sentence(n, limit), None));
         }

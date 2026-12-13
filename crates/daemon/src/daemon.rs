@@ -1866,6 +1866,8 @@ impl Daemon {
             // A project whose last post-land run was red admits nothing new but the fix (an
             // urgent task); tasks already started go on (#1673).
             .filter(|t| self.post_land_admission_hold(t).is_none())
+            // MASON's own tasks wait while its nightly full test is red; urgent fixes go (#2425).
+            .filter(|t| crate::selfguard::nightly_hold_of(self, t, now_ms()).is_none())
             // A project whose agent cannot be started claims nothing (s1287).
             .filter(|t| !crate::agentbin::holds_claims(self, t.project))
             // A project whose check queue is long starts nothing new (s256).
