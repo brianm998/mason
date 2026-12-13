@@ -59,7 +59,7 @@ fn a_stale_index_lock_in_the_integration_worktree_is_recreated_not_fatal() {
     wait_for("the first to land", 240, || w.landed(t1));
     let wt = w.d.cfg.landing_dir().join("scratch-b0");
     assert!(wt.join(".git").exists());
-    let lock = sh(&wt, &["rev-parse", "--absolute-git-path", "index.lock"]);
+    let lock = wt.join(sh(&wt, &["rev-parse", "--git-path", "index.lock"]));
     std::fs::write(&lock, "").unwrap();
     let t2 = w.task("two", &[("x/two.txt", "2")]);
     wait_for("the second to land", 240, || w.landed(t2));

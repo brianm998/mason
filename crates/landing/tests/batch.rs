@@ -858,7 +858,7 @@ fn a_clean_fold_and_reverify_promotes_the_post_fold_merge_commit() {
 }
 
 fn lock_path(wt: &Path) -> PathBuf {
-    PathBuf::from(sh(wt, &["rev-parse", "--absolute-git-path", "index.lock"]))
+    wt.join(sh(wt, &["rev-parse", "--git-path", "index.lock"]))
 }
 
 #[test]
@@ -884,7 +884,7 @@ fn a_lock_left_by_a_killed_resolver_does_not_fail_the_next_merge() {
     let t3 = fx.branch("t3", "c.txt", "c\n");
     std::env::set_var("MASON_RESOLVER_TIMEOUT_SECS", "1");
     let b = fx.batch(
-        Some("touch \"$(git rev-parse --absolute-git-path index.lock)\"; sleep 600"),
+        Some("touch \"$(git rev-parse --git-path index.lock)\"; sleep 600"),
         true,
     );
     let r = b.assemble(&[t1, t2, t3], &nop);
