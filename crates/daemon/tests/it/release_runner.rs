@@ -445,7 +445,10 @@ fn a_retry_keeps_the_ci_reason_the_build_was_started_with() {
     let fin = rig.runner.retry(&again, 1).unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     let second = rig.records().pop().unwrap();
-    assert_eq!((second.build, second.ci_override.as_str()), (2, "flaky lint job"));
+    assert_eq!(
+        (second.build, second.ci_override.as_str()),
+        (2, "flaky lint job")
+    );
 }
 
 #[test]
