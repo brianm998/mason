@@ -857,6 +857,7 @@ s2500.sh	e2e	-	gates ;; ^(command|dev_command|shard_command|dev_shard_command) =
 s2502.sh	e2e	-p mason-pipeline --bin mason definition::tests::the_paths_that_ran_everything_are_now_mapped ;; -p mason-pipeline --bin mason definition::tests::no_tracked_file_but_the_definition_is_unmapped	-	n	n	-	-
 s2505.sh	cargo-manifest	-p mason-store --test newer_schema	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2506.sh	cargo-manifest	-p mason-daemon --lib -- update::tests::healthy_waits update::tests::five_unclean update::tests::decide_never_rolls upda ;; -p mason-daemon --test it rollback_health::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2507.sh	cargo-manifest	-p mason-landing --lib -- config::tests::whole_ ;; -p mason-daemon --lib -- whole_every:: ;; -p mason-daemon --test it forced_whole_batch::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2508.sh	e2e	-	waiting for your approval ;; no standing approval ;; allowed ;; ends in ;; no standing approval	y	n	-	-
 s2509.sh	cargo-manifest	-p mason-daemon --test it ci_lookup::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s251.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the round decision and the key" -p mason-daemon --lib -- last_round escalate_model ;; run "the last round is escalated, the earlier ones are not" -p mason-daemon --test it escalate::	-	n	n	-	cargo via helper function
@@ -879,10 +880,13 @@ s2538.sh	cargo+text	-p mason-adapters read_only_sessions_load_user_settings_only
 s2539.sh	cargo+text	-p mason-core access:: ;; -p mason-daemon --lib conn_limits:: ;; -p mason-daemon --lib pair_request:: ;; -p mason-daemon --test it pair_backoff	^Summary:	n	n	-	mentions docs/stages
 s254.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "submit_close is validated and is an explore terminal" -p mason-adapter-api --lib -- a_close_needs ;; run "the card and the closing reason" -p mason-daemon --lib -- closer	-	n	n	-	cargo via helper function
 s2542.sh	cargo+text	-p mason-daemon --lib ci_read::tests ;; -p mason-adapters --test github commit_runs ;; -p mason-daemon --test it release_ci_gate::exit_ -- --test-threads 1	^Summary:  ;; Not verified	n	n	-	mentions docs/stages
+s2543.sh	cargo-manifest	-p mason-core redact:: ;; -p mason-daemon --test it redact_sinks	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s2545.sh	e2e	-p mason-daemon --test it exit_census::	-	n	n	-	-
 s255.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "p90 and the send-back classes" -p mason-core --lib -- introspect ;; run "the per-project numbers over a synthetic event list" -p mason-daemon --lib -- the_digest_counts_send_backs	-	n	n	-	cargo via helper function
 s2551.sh	cargo+text	-p mason-daemon --test it -- split_check_units:: split_hosts:: ;; -p mason-daemon --lib -- node_split:: ;; -p mason-daemon --test nodes -- a_sharded_suite_on_a_node_runs_every_shard_once	^Summary:	n	n	-	mentions docs/stages
+s2553.sh	cargo+text	-p mason-adapters --lib "$t" 2>&1) || { echo "$out"; exit 1; } ;; -p mason-daemon --test it a_symlink_refusal_outranks 2>&1) || { echo "$out"; exit 1; }	^Summary:	n	n	-	mentions docs/stages
 s256.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the admission decision" -p mason-daemon --lib -- admission_tests ;; run "the definition key" -p mason-definition --lib -- an_admission_table	-	n	n	-	cargo via helper function
+s2563.sh	cargo-manifest	-p mason-daemon --lib gates	-	n	n	-	-
 s26-manual.sh	e2e	-	-	n	n	-	hand-checked
 s26-real.sh	e2e	-	-	n	n	-	-
 s26.sh	e2e	-	# SPDX-License-Identifier: MIT ;; checksum ok ;; signature ok (minisign) ;; different `mason` is first on your PATH ;; Bricks, templates for Dart ;; dart pub global deactivate mason_cli ;; the one just installed ;; CHECKSUM MISMATCH	y	n	-	-
