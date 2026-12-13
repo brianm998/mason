@@ -192,10 +192,12 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
         .values()
         .find(|p| p.name == project)
         .map(|p| p.id);
+    let downloads = snap.as_ref().and_then(|s| s.downloads.clone());
     let Some(snap) = snap.filter(|s| !s.trains.is_empty() || s.error.is_some()) else {
         return pb::ReleasesView {
             project: project.into(),
             setup: pb::SetupState::SetupNone as i32,
+            downloads: project_downloads(downloads.as_ref()),
             ..Default::default()
         };
     };
@@ -217,7 +219,13 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
         setup: pb::SetupState::SetupConfigured as i32,
         trains,
         problem,
+        downloads: None,
     }
+}
+
+/// The project-wide downloads line for a project with no trains; unset without a GitHub repo.
+fn project_downloads(n: Option<&Numbers>) -> Option<pb::DownloadsSummary> {
+    n.map(|n| summary(Some(&n.project)))
 }
 
 /// One line for the card: each step of a release setup and where it stands.
@@ -256,6 +264,7 @@ pub fn setting_up_view(project: &str, items: &[(&str, String)]) -> pb::ReleasesV
             ..Default::default()
         }],
         problem: String::new(),
+        downloads: None,
     }
 }
 
