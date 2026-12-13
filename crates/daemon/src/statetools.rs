@@ -170,10 +170,34 @@ pub fn task_state(d: &Daemon, id: u64) -> Result<String, String> {
         s.push_str(&format!("- {o}\n"));
     }
     s.push_str(&crate::owner_wait::land_line(d, t, now));
+    s.push_str(&wait_lines(d, &w, t, now));
     for p in d.progress_of_task(TaskId(id)).iter().rev().take(5).rev() {
         s.push_str(&format!("progress: step {} {}\n", p.step, p.message));
     }
     Ok(fence(&format!("STATE OF TASK #{id}"), &s))
+}
+
+/// What the task waits for and whether the daemon would refuse `restart_round` or
+/// `release_holder` now: the facts the daemon judges, with the same function.
+pub fn wait_lines(d: &Daemon, w: &mason_engine::World, t: &mason_core::Task, now: u64) -> String {
+    let facts = crate::restartguard::facts(d, w, t);
+    let mut s = match &facts.waiting {
+        Some(on) => format!(
+            "Waiting: {on} (the task has been in this state for {} min)\n",
+            now.saturating_sub(t.state_entered_at.0) / 60_000
+        ),
+        None => "Waiting: no wait for capacity or for another task\n".to_string(),
+    };
+    if let Some(l) = &facts.live {
+        s.push_str(&format!("Live run: {l}\n"));
+    }
+    match mason_core::restart::judge(mason_core::restart::Actor::Automated, &facts) {
+        Ok(()) => s.push_str("restart_round/release_holder would be accepted\n"),
+        Err(why) => s.push_str(&format!(
+            "restart_round/release_holder would be refused: {why}\n"
+        )),
+    }
+    s
 }
 
 pub fn batch_state(d: &Daemon, id: u64) -> Result<String, String> {

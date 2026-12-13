@@ -21,7 +21,7 @@ pub fn check(d: &Arc<Daemon>, w: &World, t: &Task, actor: Actor) -> Result<(), S
 }
 
 /// What is true of `t` now.
-pub fn facts(d: &Arc<Daemon>, w: &World, t: &Task) -> Facts {
+pub fn facts(d: &Daemon, w: &World, t: &Task) -> Facts {
     let batch = d.landing.in_batch(t.id).then(|| batch_of(d, t));
     let queued_to_land = d.landing.queued(t.project).contains(&t.id);
     Facts {
