@@ -3486,6 +3486,15 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             "{id}: base branch {base:?} is not a plain branch name"
         ));
     }
+    if let Some(r) = doc
+        .get("remote")
+        .and_then(|v| v.as_str())
+        .filter(|r| !r.is_empty())
+    {
+        if !mason_landing::git::valid_remote(r) {
+            return Err(format!("{id}: remote {r:?} is not a plain remote name"));
+        }
+    }
     let diagnose_model = match doc.get("diagnose_model") {
         None => None,
         Some(v) => match v.as_str().map(str::trim).filter(|m| !m.is_empty()) {
@@ -4646,6 +4655,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("github-actions"), "{e}");
+    }
+
+    #[test]
+    fn a_remote_must_be_a_plain_name() {
+        for bad in ["--upload-pack=x", "-o", "a..b", ".hid", "a b"] {
+            let e = parse_project(
+                "p",
+                &format!("path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nremote=\"{bad}\"\n"),
+            )
+            .unwrap_err();
+            assert!(e.contains(bad), "{e:?}");
+        }
+        for ok in ["origin", "up-stream.2"] {
+            parse_project(
+                "p",
+                &format!("path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nremote=\"{ok}\"\n"),
+            )
+            .unwrap();
+        }
     }
 
     #[test]
