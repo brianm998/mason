@@ -1816,6 +1816,7 @@ mod tests {
             checks_no_replay: 3,
             test_steps: 2,
             batches: 1,
+            ledger_reruns: 0,
             exclusive: false,
         };
         assert_eq!(

@@ -41,7 +41,9 @@ fn owed_world(toml: &str, tests: &[&str]) -> (W, TaskId) {
                 t + mason_store::KNOWN_RED_TTL_MS,
             )
             .unwrap();
-        w.d.store.ledger_set_fix("integration", test, fix.0).unwrap();
+        w.d.store
+            .ledger_set_fix("integration", test, fix.0)
+            .unwrap();
     }
     (w, fix)
 }
@@ -91,7 +93,11 @@ fn with_every_fix_landed_and_reruns_owed_landing_is_not_frozen_and_an_alert_says
         .iter()
         .find(|a| a.0 == "frozen-rerun:scratch")
         .unwrap_or_else(|| panic!("{alerts:?}"));
-    assert!(a.2.contains("2 entries waiting on their re-runs"), "{}", a.2);
+    assert!(
+        a.2.contains("2 entries waiting on their re-runs"),
+        "{}",
+        a.2
+    );
     assert!(a.2.contains("oldest: integration t_"), "{}", a.2);
     // A waiting task can land past the ceiling.
     let t = w.task("next", &[("x/next.txt", "2")]);
@@ -140,7 +146,9 @@ fn a_rerun_still_red_gets_one_urgent_fix_that_the_freeze_names_and_lands() {
                 t + mason_store::KNOWN_RED_TTL_MS,
             )
             .unwrap();
-        w.d.store.ledger_set_fix("integration", test, fix.0).unwrap();
+        w.d.store
+            .ledger_set_fix("integration", test, fix.0)
+            .unwrap();
     }
     mason_daemon::attention::known_red_ceiling_pass(&w.d, now());
     assert!(w.d.store.freezes().unwrap().is_empty(), "owed: not frozen");
@@ -194,7 +202,9 @@ fn an_entry_whose_fix_failed_is_refixed_without_waiting_a_week() {
                 t + mason_store::KNOWN_RED_TTL_MS,
             )
             .unwrap();
-        w.d.store.ledger_set_fix("integration", test, 999_999).unwrap();
+        w.d.store
+            .ledger_set_fix("integration", test, 999_999)
+            .unwrap();
     }
     mason_daemon::attention::known_red_ceiling_pass(&w.d, now());
     assert!(!open_fixes(&w).is_empty(), "a fix was filed at once");

@@ -1193,7 +1193,7 @@ pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
                     continue;
                 }
                 // Still red, or the fix failed or is gone: start an urgent fix at once.
-                if file_freeze_fixes(d, &w, *pid, now) {
+                if file_freeze_fixes(d, &w, pid, now) {
                     if let Ok(w2) = d.world() {
                         fix = moving_fix(&w2);
                     }
