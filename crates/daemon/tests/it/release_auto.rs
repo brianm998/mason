@@ -92,6 +92,7 @@ fn rig() -> T {
         ],
         "release setup",
     );
+    sync(&w);
     let fake = Arc::new(FakeRelease::new());
     w.d.release_cmds.set_kit(Some(Kit {
         provider: fake.clone(),
@@ -118,6 +119,13 @@ fn rig() -> T {
             .unwrap();
     }
     T { w, fake, t0 }
+}
+
+/// What a landing does right after its push (#2587): the local base follows the remote's, by
+/// fast-forward. The test's pushes stand in for landings, and the schedule reads the train from
+/// the local base before any build runs; the runner's own sync is covered by the gate.
+fn sync(w: &W) {
+    mason_landing::promote::sync_after_promote(&w.s.repo, Some("origin"), "main");
 }
 
 impl T {
@@ -173,6 +181,7 @@ impl T {
 
     fn land(&self, what: &str) {
         self.w.s.push_files(&[(what, "x\n")], what);
+        sync(&self.w);
     }
 }
 
