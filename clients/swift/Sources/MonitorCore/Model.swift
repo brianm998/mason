@@ -499,6 +499,8 @@ public final class MonitorModel {
     public internal(set) var pending: [String: PendingCommand] = [:]
     /// The daemon's refusal of the last command about a task, by task id (0: not about a task).
     public internal(set) var actionErrors: [UInt64: String] = [:]
+    /// The refusal of the last command about a named target, by "kind:name" (task #2580).
+    public internal(set) var namedErrors: [String: String] = [:]
     @ObservationIgnored var nextActionId = 0
     /// A long command opened from a Compilation row; nil: the dialog is closed.
     public var commandDialog: CommandDialog?
@@ -1920,7 +1922,9 @@ public final class MonitorModel {
         case .release(let x)?:
             // Only the build the page shows; a view for another id is dropped.
             if case .release(let id) = page, id == x.id, releaseBuild != x { releaseBuild = x }
-        case .usage(let x)?: if usage != x { usage = x }
+        case .usage(let x)?:
+            if usage != x { usage = x }
+            settleAfterView(usage: true)
         case .editor(let x)?: if editor != x { editor = x }
         default: break
         }
