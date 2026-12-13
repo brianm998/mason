@@ -734,6 +734,7 @@ fn run_hosted_resuming(
                     nid,
                     &mut refused,
                     place,
+                    cover.giver.clone(),
                 )?
             }
             crate::remote::Executor::Local => None,
@@ -765,6 +766,7 @@ fn run_hosted_resuming(
                     &room.nid,
                     &mut refused,
                     place,
+                    None,
                 )? {
                     return Ok(ran);
                 }
@@ -957,8 +959,22 @@ fn off_machine_until_placed(
                 cover.units_held(),
             )?,
             rm::Executor::Node { nid, .. } => run_on_node(
-                d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env, nid,
-                refused, place,
+                d,
+                project,
+                id,
+                build,
+                cmd,
+                cwd,
+                limit,
+                log_dir,
+                check,
+                run,
+                watch,
+                env,
+                nid,
+                refused,
+                place,
+                cover.giver.clone(),
             )?,
             rm::Executor::Local => None,
         };
@@ -980,7 +996,7 @@ fn off_machine_until_placed(
             if let Some(room) = crate::nodes::best_room(d, project, suite) {
                 ran = run_on_node(
                     d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env,
-                    &room.nid, refused, place,
+                    &room.nid, refused, place, None,
                 )?;
             }
         }
@@ -1229,6 +1245,7 @@ fn run_on_node(
     nid: &str,
     refused: &mut Option<String>,
     place: Option<(Option<TaskId>, &Suite)>,
+    lent: Option<crate::sched::Giver>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let Some(base_ref) = rm::base_ref_of(d, project) else {
@@ -1296,6 +1313,12 @@ fn run_on_node(
                 place: Some((task, Box::new(suite.clone()))),
                 global: false,
             };
+            // The step's own lease holds the node's unit: a split run gives it back while only
+            // GitHub shards are out (#2596).
+            let grant = lent.map(|g| {
+                let held = g.held();
+                rm::Grant::borrowed(Some(g), held)
+            });
             crate::hostedcheck::execute_on_node(
                 d,
                 &cs,
@@ -1305,6 +1328,7 @@ fn run_on_node(
                 &base_ref,
                 &stop,
                 &mut on_output,
+                grant.as_ref(),
             )
             .0
         }
