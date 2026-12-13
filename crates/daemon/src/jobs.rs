@@ -6401,7 +6401,7 @@ pub(crate) fn adapter_for_account(
 /// The adapter name and capabilities of a provider.
 /// What the prompt of a `kind` session gets for the instruction files and skills its CLI does not
 /// read itself, from the base commit and never from the worktree (decisions 1617, 2313).
-pub(crate) fn foreign_block(
+pub fn foreign_block(
     project: &crate::config::ProjectCfg,
     provider: Provider,
     kind: StepKind,
