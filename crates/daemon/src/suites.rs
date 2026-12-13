@@ -10533,7 +10533,13 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
                 report.push(format!("{name}: green"));
                 continue;
             }
-            SuiteRun::Done { notes, .. } => notes.join("; "),
+            SuiteRun::Done { notes, results, .. } => {
+                // A red run still answers for the tests that passed in it (#2655).
+                if let Some(res) = &results {
+                    lift_proven(d, &name, res);
+                }
+                notes.join("; ")
+            }
             SuiteRun::Product { feedback, .. } => feedback,
             SuiteRun::Gone => {
                 report.push(format!("{name}: stopped"));
