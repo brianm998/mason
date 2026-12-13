@@ -6931,7 +6931,7 @@ pub(crate) mod tests {
         let b = runner_broker(dir.path(), 4, 1, 0);
         let big = restart_hold(dir.path(), "q1", 4, true);
         let small = restart_hold(dir.path(), "q2", 1, true);
-        b.adopt_remote(&[big.clone()]);
+        b.adopt_remote(std::slice::from_ref(&big));
         assert_eq!(b.used(GHA), 4, "fits the cap, so counted");
         lock(&b.st).adopt_waiting.push(small);
         let landing = queue_ranked(&b, 9, true, &gha(1));
