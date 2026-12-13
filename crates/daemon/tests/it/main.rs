@@ -86,6 +86,7 @@ mod e2e;
 mod early_owner_gate;
 mod editor;
 mod escalate;
+mod exit_census;
 mod exit_follow_up;
 mod exitcov_carry;
 mod extension_notices;
