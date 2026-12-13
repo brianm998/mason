@@ -654,7 +654,10 @@ mod scan {
         git(&w2, &["push", "-q", "origin", "develop"]);
         git(&w2, &["checkout", "-q", "-b", "task"]);
         commit(&w2, "a.txt", "two\n");
-        let e = change_in(&w2, "origin/develop", "develop", "task").unwrap_err();
+        let e = match change_in(&w2, "origin/develop", "develop", "task") {
+            Ok(_) => panic!("a code-running key must be refused"),
+            Err(e) => e,
+        };
         assert!(e.contains("diff.x.textconv"), "{e}");
     }
 
