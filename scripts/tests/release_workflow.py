@@ -218,13 +218,13 @@ def check(path):
             run = st.get("run", "")
             if "scripts/install.sh" not in run:
                 continue
-            if not re.search(r"(apt-get install[^\n]*\bminisign\b|brew install minisign)", run):
+            if not re.search(r"(apt-get install[^\n]*\bminisign\b|brew install minisign|/minisign-[0-9.]+-macos\.zip)", run):
                 p.append(f"{jn}: the install.sh step does not install minisign")
             if "MASON_MINISIGN_PUBKEY" not in run:
                 p.append(f"{jn}: the install.sh step does not set MASON_MINISIGN_PUBKEY")
-            # Homebrew's minisign 2 needs -E for an Ed25519 key (install.sh refuses its SLH-DSA
-            # default); apt's minisign 0.11 has no -E at all.
-            if "brew install minisign" in run:
+            # minisign 2 (Homebrew or its own macOS release) needs -E for an Ed25519 key
+            # (install.sh refuses its SLH-DSA default); apt's minisign 0.11 has no -E at all.
+            if not re.search(r"apt-get install[^\n]*\bminisign\b", run):
                 keygen = r"minisign -G\b(?=[^\n]*-E\b)[^\n]*-W"
             else:
                 keygen = r"minisign -G\b(?![^\n]*-E\b)[^\n]*-W"
