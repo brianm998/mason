@@ -711,8 +711,8 @@ pub fn signing_state() -> Option<Signing> {
     // A test's own `security` (a program that answers like it); without it, only macOS has one.
     let fake = std::env::var("MASON_NODE_SECURITY_BIN").ok();
     #[cfg(not(target_os = "macos"))]
-    if fake.is_none() {
-        return None;
+    {
+        fake.as_ref()?;
     }
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<Signing>)>> =
         std::sync::Mutex::new(None);
