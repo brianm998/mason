@@ -5,7 +5,6 @@
 //! anyone syncing by hand. A local commit in the checkout is never moved or dropped.
 
 use crate::support;
-use mason_core::*;
 use support::lw::*;
 use support::*;
 
