@@ -112,6 +112,11 @@ pub struct NodeState {
 }
 
 impl NodeState {
+    /// The busiest sources of a flood of wrong pairing attempts that voided the code, if one did.
+    pub fn pair_flood(&self) -> Option<Vec<(String, u32)>> {
+        self.pairing.lock().ok()?.flood().map(|f| f.to_vec())
+    }
+
     pub fn new(data_dir: &Path) -> Self {
         NodeState {
             dir: data_dir.join("node"),
@@ -438,6 +443,22 @@ pub fn measure_volumes(
 /// Why this node cannot take a job now, in plain words, or `None` when it can. The first rule
 /// that fails is named; the order is the plan's (§3.4): switch, heat, the owner's own work,
 /// a free slot, disk. A reading that is not known never refuses.
+/// The swap in use (MB) when it is over the limit; `None` when the limit is
+/// off (0) or the reading is unknown.
+pub fn swap_over_limit(r: &Readings, s: &NodeSettings) -> Option<u64> {
+    r.swap_used_mb
+        .filter(|mb| s.max_swap_used_gb > 0 && *mb > s.max_swap_used_gb * 1024)
+}
+
+/// Swap is over the limit but nothing is running and pressure is normal: the
+/// level is left over, so the node accepts.
+pub fn swap_stale(r: &Readings, s: &NodeSettings) -> bool {
+    swap_over_limit(r, s).is_some()
+        && r.jobs_running == 0
+        && r.mem_pressure
+            .is_none_or(|l| l <= crate::node_mem::NORMAL_PRESSURE)
+}
+
 pub fn why_not(r: &Readings, s: &NodeSettings) -> Option<String> {
     if !r.switch_on {
         return Some(match (r.jobs_running, s.on_switch_off) {
@@ -473,10 +494,9 @@ pub fn why_not(r: &Readings, s: &NodeSettings) -> Option<String> {
             if l >= 4 { "critical" } else { "high" }
         ));
     }
-    if let Some(mb) = r
-        .swap_used_mb
-        .filter(|mb| s.max_swap_used_gb > 0 && *mb > s.max_swap_used_gb * 1024)
-    {
+    // Swap over the limit refuses only under real load; with nothing running it
+    // is a stale level that only a reboot lowers (decision 2245).
+    if let Some(mb) = swap_over_limit(r, s).filter(|_| r.jobs_running > 0) {
         return Some(format!(
             "{:.1} GB of swap in use (limit {} GB)",
             mb as f64 / 1024.0,
@@ -925,6 +945,7 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
     let jobs_running = d.node.jobs.running();
     let g = gather(d, s, jobs_running);
     let why = why_not(&g.readings, s);
+    let stale = swap_stale(&g.readings, s);
     let projects: serde_json::Map<String, Value> = d
         .projects()
         .values()
@@ -958,6 +979,8 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
             "pressure": g.memory.pressure,
             "swap_used_mb": g.memory.swap_used_mb,
             "max_swap_used_gb": s.max_swap_used_gb,
+            "swap_stale": stale,
+            "swap_note": if stale { Some("stale: nothing running") } else { None },
         },
         "leftovers_stopped": d.node.jobs.leftovers_stopped(),
         "disks": g.other_disks.iter().map(|v| json!({
@@ -1123,27 +1146,31 @@ pub fn txt_record(fingerprint: &str, nid: &str, port: u16, arch: &str) -> BTreeM
 }
 
 /// Accept TLS connections and serve the node's routes on them, each request carrying the
-/// fingerprint of the certificate its connection presented.
+/// fingerprint of the certificate its connection presented and the address it came from.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
     app: Router,
 ) {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
-    use hyper_util::service::TowerToHyperService;
+    use crate::conn_limits::{serve_conn, ConnLimits, HANDSHAKE_TIMEOUT};
+    let limits = ConnLimits::default();
     loop {
-        let tcp = match listener.accept().await {
-            Ok((t, _)) => t,
+        let (tcp, peer) = match listener.accept().await {
+            Ok(t) => t,
             Err(_) => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };
+        // Over a cap: close now, before spending a handshake on it.
+        let Some(place) = limits.admit(&peer.ip().to_string()) else {
+            continue;
+        };
+        let source = crate::pair_request::Source(peer.ip().to_string());
         let (acceptor, app) = (acceptor.clone(), app.clone());
         tokio::spawn(async move {
-            let Ok(Ok(tls)) =
-                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
+            let _place = place;
+            let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
             else {
                 return;
             };
@@ -1154,10 +1181,8 @@ pub async fn serve(
                 .and_then(|c| c.first())
                 .map(|c| sha256_hex(c.as_ref()))
                 .unwrap_or_default();
-            let app = app.layer(Extension(PeerFp(fp)));
-            let _ = Builder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(TokioIo::new(tls), TowerToHyperService::new(app))
-                .await;
+            let app = app.layer(Extension(PeerFp(fp))).layer(Extension(source));
+            serve_conn(tls, app).await;
         });
     }
 }
@@ -1292,12 +1317,7 @@ async fn pair_retired() -> Res {
 }
 
 fn pair_err(e: PairError) -> (StatusCode, Json<Value>) {
-    let status = match e {
-        PairError::Malformed | PairError::Wrong => 400,
-        PairError::Expired => 410,
-        PairError::Locked => 429,
-    };
-    fail(status, e.message())
+    lan::pair_error(e)
 }
 
 /// `POST /node-pair/start {name, team_id, msg}`: the coordinator's first key-exchange message.
@@ -1306,8 +1326,14 @@ fn pair_err(e: PairError) -> (StatusCode, Json<Value>) {
 async fn pair_start(
     State(d): State<Arc<Daemon>>,
     Extension(PeerFp(fp)): Extension<PeerFp>,
+    source: Option<Extension<crate::pair_request::Source>>,
     Json(b): Json<Value>,
-) -> Res {
+) -> Response {
+    let source = source.map(|s| s.0 .0).unwrap_or_else(|| "unknown".into());
+    lan::with_retry_after(pair_start_inner(d, fp, source, b).await)
+}
+
+async fn pair_start_inner(d: Arc<Daemon>, fp: String, source: String, b: Value) -> Res {
     if fp.is_empty() {
         return Err(fail(400, "no client certificate"));
     }
@@ -1340,16 +1366,16 @@ async fn pair_start(
         .lock()
         .map_err(|_| fail(500, "internal error"))?;
     for _ in 0..stale {
-        pairing.note_miss();
+        pairing.note_stale();
     }
-    let (code, _role) = pairing.take(now).map_err(pair_err)?;
+    let (code, _role) = pairing.take(&source, now).map_err(pair_err)?;
     drop(pairing);
     let (x, msg) = crate::node_pake::start_b(&code, &fp, &info.fingerprint);
     let keyed = match x.finish(&their) {
         Ok(k) => k,
         Err(e) => {
             if let Ok(mut p) = d.node.pairing.lock() {
-                p.note_miss();
+                p.note_miss(&source, now);
             }
             return Err(fail(400, e));
         }
@@ -1378,8 +1404,14 @@ async fn pair_start(
 async fn pair_finish(
     State(d): State<Arc<Daemon>>,
     Extension(PeerFp(fp)): Extension<PeerFp>,
+    source: Option<Extension<crate::pair_request::Source>>,
     Json(b): Json<Value>,
-) -> Res {
+) -> Response {
+    let source = source.map(|s| s.0 .0).unwrap_or_else(|| "unknown".into());
+    lan::with_retry_after(pair_finish_inner(d, fp, source, b).await)
+}
+
+async fn pair_finish_inner(d: Arc<Daemon>, fp: String, source: String, b: Value) -> Res {
     let id = b["session"].as_str().unwrap_or_default();
     let confirm = b["confirm"]
         .as_str()
@@ -1397,13 +1429,13 @@ async fn pair_finish(
     };
     if now.saturating_sub(s.started_ms) >= mason_core::access::CODE_TTL_MS {
         if let Ok(mut p) = d.node.pairing.lock() {
-            p.note_miss();
+            p.note_miss(&source, now);
         }
         return Err(pair_err(PairError::Expired));
     }
     if !s.keyed.check_a(&confirm) {
         if let Ok(mut p) = d.node.pairing.lock() {
-            p.note_miss();
+            p.note_miss(&source, now);
         }
         return Err(fail(
             400,
@@ -1413,6 +1445,9 @@ async fn pair_finish(
     d.node
         .add_coordinator(&fp, &s.name, now, s.team.clone())
         .map_err(|e| fail(409, e))?;
+    if let Ok(mut p) = d.node.pairing.lock() {
+        p.note_success(&source);
+    }
     tracing::info!(coordinator = %s.name, "coordinator paired");
     let info = d.node.info();
     Ok(Json(json!({
@@ -2074,16 +2109,49 @@ mod tests {
         assert!(why_not(&with(Some(4), None), &s)
             .unwrap()
             .contains("critical"));
-        let w = why_not(&with(Some(1), Some(7782)), &s).unwrap();
-        assert!(
-            w.contains("7.6 GB of swap") && w.contains("limit 4 GB"),
-            "{w}"
-        );
+        // Over the limit with nothing running and normal pressure: stale, accepts.
+        assert_eq!(why_not(&with(Some(1), Some(7782)), &s), None);
+        assert!(swap_stale(&with(Some(1), Some(7782)), &s));
+        assert!(!swap_stale(&with(Some(1), Some(100)), &s));
+        // Over the limit with pressure above normal: the pressure reason.
+        let w = why_not(&with(Some(2), Some(7782)), &s).unwrap();
+        assert!(w.contains("memory pressure"), "{w}");
+        assert!(!swap_stale(&with(Some(2), Some(7782)), &s));
         let off = NodeSettings {
             max_swap_used_gb: 0,
             ..s
         };
         assert_eq!(why_not(&with(Some(1), Some(99_999)), &off), None);
+    }
+
+    #[test]
+    fn swap_over_limit_with_nothing_running_is_stale_and_accepts() {
+        let s = NodeSettings::default();
+        let r = Readings {
+            mem_pressure: Some(1),
+            swap_used_mb: Some(7782),
+            jobs_running: 0,
+            ..ok()
+        };
+        assert_eq!(why_not(&r, &s), None);
+        assert!(swap_stale(&r, &s));
+    }
+
+    #[test]
+    fn swap_over_limit_with_jobs_running_refuses_with_the_limit_wording() {
+        let s = NodeSettings::default();
+        let r = Readings {
+            mem_pressure: Some(1),
+            swap_used_mb: Some(7782),
+            jobs_running: 1,
+            ..ok()
+        };
+        let w = why_not(&r, &s).unwrap();
+        assert!(
+            w.contains("7.6 GB of swap") && w.contains("limit 4 GB"),
+            "{w}"
+        );
+        assert!(!swap_stale(&r, &s));
     }
 
     #[test]

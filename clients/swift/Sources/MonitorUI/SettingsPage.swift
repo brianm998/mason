@@ -26,6 +26,7 @@ struct SettingsPage: View {
                     schedules(s)
                     tracker(s)
                     placement(s)
+                    approvals()
                 } else {
                     Text("Loading the project's settings.").font(theme.body()).foregroundStyle(theme.muted)
                 }
@@ -33,7 +34,7 @@ struct SettingsPage: View {
                 DevicesSection(model: model)
             }.padding(compact ? theme.spacing : theme.spacingLarge)
         }
-        .onAppear { model.loadSettings(); model.loadDevices() }
+        .onAppear { model.loadSettings(); model.loadDevices(); model.refreshStandingApprovals() }
     }
 
     func review() -> some View {
@@ -113,6 +114,26 @@ struct SettingsPage: View {
             }
             NodeAcceptToggle(model: model)
             NodesPoller(model: model)
+        }
+    }
+
+    /// Standing approvals of protected-file changes (#2497): who set each, when it ends, Turn off.
+    func approvals() -> some View {
+        section("Approvals", theme: theme) {
+            if let n = model.standingNotice {
+                Text(n).font(theme.body()).foregroundStyle(theme.attention)
+                    .accessibilityIdentifier("settings:approvals:notice")
+            }
+            if model.standingApprovals.isEmpty {
+                Text("No standing approval is on: changes to MASON's own rules ask you each time.")
+                    .font(theme.body()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("settings:approvals:none")
+            }
+            TimelineView(.periodic(from: .now, by: 30)) { _ in
+                ForEach(model.standingApprovals, id: \.project) { g in
+                    StandingRow(model: model, grant: g, nowMs: model.daemonNow())
+                }
+            }
         }
     }
 

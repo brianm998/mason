@@ -43,25 +43,38 @@ pub fn paths_in_body(body: &str) -> Vec<String> {
     out
 }
 
-/// The part of a task body that says what the task changes: without the **Trust** section
-/// (up to the next `**…**` heading), which names files only to say they are protected, and
-/// without the standard footer and whatever follows it (s1163).
+/// The name of a heading line: `**Name**`, `**Name:**` or `**Name**:` at the start of the
+/// line, lower-cased. `None` for any other line.
+fn heading_name(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("**")?;
+    let (name, _) = rest.split_once("**")?;
+    Some(name.trim().trim_end_matches(':').trim().to_lowercase())
+}
+
+/// The part of a task body that says what the task changes: the **Change**, **Tests** and
+/// **Exit test** sections (a heading is `**Name**`, `**Name:**` or `**Name**:`). The problem
+/// paragraph, **Cause**, **Coordinate**, **Trust** and the rest only mention files. A body with
+/// none of those headings keeps the whole text minus the **Trust** section and the standard
+/// footer and whatever follows it (s1163, s2468).
 fn changing_text(body: &str) -> String {
-    let mut out = String::new();
-    let mut in_trust = false;
+    let mut lines: Vec<&str> = Vec::new();
     for line in body.lines() {
         if line.starts_with("How to work in this repository") {
             break;
         }
-        if line.starts_with("**Trust**") {
-            in_trust = true;
-        } else if line
-            .strip_prefix("**")
-            .is_some_and(|rest| rest.contains("**"))
-        {
-            in_trust = false;
+        lines.push(line);
+    }
+    let kept = |n: &str| matches!(n, "change" | "tests" | "exit test");
+    let has_kept = lines
+        .iter()
+        .any(|l| heading_name(l).is_some_and(|n| kept(&n)));
+    let mut out = String::new();
+    let mut keep = !has_kept;
+    for line in lines {
+        if let Some(n) = heading_name(line) {
+            keep = if has_kept { kept(&n) } else { n != "trust" };
         }
-        if !in_trust {
+        if keep {
             out.push_str(line);
             out.push('\n');
         }
@@ -373,14 +386,35 @@ mod tests {
                  **Trust**\n`crates/daemon/src/protect.rs:46` lists it.\n\n\
                  Nor `crates/daemon/src/other.rs`.\n\n\
                  **Change**\nEdit crates/a/change.rs.\n";
-        assert_eq!(
-            named_files(None, b, true),
-            s(&["crates/a/cause.rs", "crates/a/change.rs"])
-        );
+        // The Cause section only mentions files (s2468).
+        assert_eq!(named_files(None, b, true), s(&["crates/a/change.rs"]));
         // The heading and its text may share a line, and a heading may carry a note.
         let b = "**Trust** crates/daemon/src/protect.rs is untouched.\n\
                  **After landing (owner)**\nEdit docs/a.md.\n";
         assert_eq!(named_files(None, b, true), s(&["docs/a.md"]));
+    }
+
+    #[test]
+    fn only_change_tests_and_exit_test_count() {
+        for trust in ["**Trust:**", "**Trust**:", "**trust:**", "**Trust**"] {
+            let b = format!(
+                "Problem in p/q.rs.\n\n**Cause:** a/x.rs:3\n\n**Change:** edit b/y.rs.\n\n\
+                 **Coordinate:** c/z.rs\n\n{trust} a/x.rs is fine.\n\n\
+                 **Tests:** t/one.rs\n\n**Exit test:** scripts/exit/s1.sh\n\n\
+                 How to work in this repository\n- d/e.rs\n"
+            );
+            assert_eq!(
+                named_files(None, &b, true),
+                s(&["b/y.rs", "t/one.rs", "scripts/exit/s1.sh"]),
+                "{trust}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_recognised_headings_keeps_the_body_minus_trust() {
+        let b = "Edit a/b.rs.\n\n**Trust:** protect/p.rs is untouched.\n\n**Other** c/d.rs\n";
+        assert_eq!(named_files(None, b, true), s(&["a/b.rs", "c/d.rs"]));
     }
 
     #[test]
