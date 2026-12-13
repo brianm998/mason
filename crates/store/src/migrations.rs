@@ -1418,6 +1418,15 @@ const STEPS: &[&str] = &[
     // A self-change hold names the commit it was judged at (#2381): an approval is for one head
     // and one diff. Rows from before are empty and match no head. Additive.
     "ALTER TABLE self_holds ADD COLUMN head TEXT NOT NULL DEFAULT '';",
+    // The owner's lift of the nightly-red admission hold (#2425): one row per project, always
+    // with an expiry. Additive.
+    "CREATE TABLE nightly_lifts (
+         project    INTEGER PRIMARY KEY,
+         by         TEXT NOT NULL,
+         reason     TEXT NOT NULL,
+         at         INTEGER NOT NULL,
+         expires_at INTEGER NOT NULL
+     );",
     // The canonical landing steps a batch passes through, one row per entry (#2657). `left_at`
     // and `outcome` stay NULL while the step is open. Additive; `batch_phases` is unchanged.
     "CREATE TABLE batch_steps (

@@ -372,6 +372,23 @@ struct Ran {
     resumed: Option<String>,
     /// It ran on GitHub Actions, not here (#697): where, for the step's note.
     ran_on: Option<String>,
+    /// What the runner said about how the command ended (GitHub runs), for the note of a red
+    /// whose results file is missing.
+    step: Option<StepFacts>,
+}
+
+/// How a runner's command ended, as `result.json` and the run's limits say.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StepFacts {
+    /// `result.json` was read (false for a run cut off before it could be written).
+    has_result: bool,
+    phase: Option<String>,
+    run_s: Option<u64>,
+    /// Build plus run time in s.
+    total_s: Option<u64>,
+    /// The run step's `timeout-minutes`.
+    timeout_min: Option<u64>,
+    cut: bool,
 }
 
 /// Record how long a suite's build or run took, when it finished on its own (s385): the
@@ -698,25 +715,35 @@ fn run_hosted_resuming(
         let env = crate::gates::remote_env(d, project, &env);
         let build = place.and_then(|(_, s)| s.build.as_deref());
         let ran = match &exec {
-            crate::remote::Executor::GitHub { runs_on } => run_remote(
-                d,
-                project,
-                id,
-                build,
-                cmd,
-                cwd,
-                limit,
-                log_dir,
-                &check,
-                run,
-                watch,
-                &env,
-                runs_on,
-                covered,
-                cover.giver.clone(),
-                cover.runners,
-                cover.units_held(),
-            )?,
+            crate::remote::Executor::GitHub { runs_on } => {
+                // The suite runs on GitHub: a node unit its step holds is for no job there
+                // (#2523), so it goes back before the run starts or attaches.
+                if let Some(g) = &cover.giver {
+                    let back = g.give_back_node_units();
+                    if !back.is_empty() {
+                        tracing::info!(run = %id, units = ?back, "the suite runs on GitHub: gave back the node unit its step held");
+                    }
+                }
+                run_remote(
+                    d,
+                    project,
+                    id,
+                    build,
+                    cmd,
+                    cwd,
+                    limit,
+                    log_dir,
+                    &check,
+                    run,
+                    watch,
+                    &env,
+                    runs_on,
+                    covered,
+                    cover.giver.clone(),
+                    cover.runners,
+                    cover.units_held(),
+                )?
+            }
             crate::remote::Executor::Node { nid, .. } => {
                 // A batch's runner units are not what a node run uses.
                 cover.release_units();
@@ -1043,6 +1070,7 @@ fn off_machine_until_placed(
                         ran_ms: None,
                         narrowed: false,
                         resumed: None,
+                        step: None,
                         ran_on: None,
                     })
                 }
@@ -1100,6 +1128,8 @@ fn run_remote(
     else {
         return Err(rm::env_err("the project has no [remote_runs] section"));
     };
+    // A run no runner picks up moves to a node that has room for it (#2523).
+    site.node_move = crate::nodes::queued_move(d, project, task.map(|t| t.0), watch);
     // A suite whose build runs as its own step here goes in `RunSpec.build`, which the runner
     // runs as a separate `sh -c` before the command: joined with `&&`, two leading `cd`s break.
     let mut spec = rm::with_site_env(
@@ -1202,6 +1232,7 @@ fn run_remote(
                 ran_ms: None,
                 narrowed: false,
                 resumed: None,
+                step: None,
                 ran_on: None,
             }),
             Some(rm::Outcome::Done(f)) => {
@@ -1366,6 +1397,7 @@ fn run_on_node(
             ran_ms: None,
             narrowed: false,
             resumed: None,
+            step: None,
             ran_on: None,
         })),
         Err(rm::Fail::Environmental(why)) => {
@@ -1489,6 +1521,14 @@ fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) -> Ran {
         };
         (f.code, f.signal, f.output) = crate::shards::merge_judged(&f.parts, &count);
     }
+    let step = StepFacts {
+        has_result: !f.timed_out && f.parts.is_empty() && f.ran_ms.is_some(),
+        phase: f.phase.clone(),
+        run_s: f.run_s,
+        total_s: f.ran_ms.map(|m| m / 1000),
+        timeout_min: f.timeout_min,
+        cut: f.timed_out,
+    };
     Ran {
         code: f.code,
         signal: f.signal,
@@ -1499,6 +1539,7 @@ fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) -> Ran {
         ran_ms: f.ran_ms,
         narrowed: false,
         resumed: None,
+        step: Some(step),
         ran_on: Some(f.ran_on),
     }
 }
@@ -1705,6 +1746,7 @@ fn run_hosted_once(
         },
         narrowed: false,
         resumed: None,
+        step: None,
         ran_on: None,
     })
 }
@@ -1792,6 +1834,44 @@ fn judge_ran(suite: &Suite, ran: &Ran, cwd: &Path) -> Judged {
     judge_ran_with(suite, ran, cwd, None)
 }
 
+/// The red note for a results file the command did not write: the old text, then what the
+/// runner said about how the command ended, so a killed runner or a step timeout can be told
+/// from a crash in the suite. The leading text stays what feedback matching looks for.
+fn missing_results_why(file: &str, err: &str, ran: &Ran) -> String {
+    let base = format!("the results file `{file}` was not written ({err})");
+    let Some(st) = ran.step.as_ref() else {
+        return base;
+    };
+    if st.cut {
+        // The code and signal of a cut run are placeholders, not what the command did.
+        return match st.timeout_min {
+            Some(m) => format!(
+                "{base}; no result.json: GitHub stopped the run step at its timeout-minutes ({m} min)"
+            ),
+            None => format!("{base}; no result.json: the run was cut off at its limit"),
+        };
+    }
+    if !st.has_result {
+        return base;
+    }
+    let mut facts = vec![
+        format!("code {}", ran.code),
+        format!("signal {}", ran.signal),
+    ];
+    if let Some(r) = st.run_s {
+        facts.push(format!("run {r} s"));
+    }
+    if let Some(p) = &st.phase {
+        facts.push(format!("phase {p}"));
+    }
+    if let (Some(t), Some(m)) = (st.total_s, st.timeout_min) {
+        if t >= m * 60 {
+            facts.push(format!("it used its whole timeout-minutes ({m} min)"));
+        }
+    }
+    format!("{base}; the command ended with {}", facts.join(", "))
+}
+
 /// [`judge_ran`], reading the output with `plugin` when the suite names a parser plugin
 /// (`Who::plugin_parser`). The verdict is judged from the cases exactly as for a built-in parser.
 fn judge_ran_with(suite: &Suite, ran: &Ran, cwd: &Path, plugin: Option<&PluginParse>) -> Judged {
@@ -1815,7 +1895,7 @@ fn judge_ran_with(suite: &Suite, ran: &Ran, cwd: &Path, plugin: Option<&PluginPa
                     results: Results::default(),
                     verdict: Verdict::Red {
                         failures: vec![],
-                        why: format!("the results file `{f}` was not written ({e})"),
+                        why: missing_results_why(f, &e.to_string(), ran),
                     },
                     output: ran.output.clone(),
                 }
@@ -11016,6 +11096,7 @@ mod lossy_tests {
             ran_ms: None,
             narrowed: false,
             resumed: None,
+            step: None,
             ran_on: None,
         };
         (ran, dir)
@@ -11072,6 +11153,7 @@ mod remote_tests {
             ran_ms: Some(12_000),
             narrowed: false,
             resumed: None,
+            step: None,
             ran_on: None,
         }
     }
@@ -11085,6 +11167,8 @@ mod remote_tests {
             stop: None,
             ran_ms: Some(12_000),
             phase: None,
+            run_s: None,
+            timeout_min: None,
             ran_on: "ran on GitHub (ubuntu-latest), run u, picked up after 6 s".into(),
             parts: vec![],
             missing: vec![],
@@ -11093,6 +11177,64 @@ mod remote_tests {
 
     fn remote(output: &str, code: i32) -> Ran {
         remote_ran(finished(output, code), None)
+    }
+
+    fn missing_why(ran: &Ran) -> String {
+        let mut suite = Suite::new("t", "x", ParserKind::Tap);
+        suite.results_file = Some("out.xml".into());
+        let dir = tempfile::tempdir().unwrap();
+        match judge_ran(&suite, ran, dir.path()).verdict {
+            Verdict::Red { why, .. } => why,
+            v => panic!("{v:?}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_results_file_quotes_what_the_runner_recorded() {
+        let mut f = finished("", 137);
+        f.signal = 9;
+        f.run_s = Some(900);
+        f.phase = Some("run".into());
+        let why = missing_why(&remote_ran(f, None));
+        assert!(
+            why.starts_with("the results file `out.xml` was not written"),
+            "{why}"
+        );
+        for want in ["code 137", "signal 9", "run 900 s", "phase run"] {
+            assert!(why.contains(want), "{want}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_cut_run_names_its_timeout_and_no_placeholder_code() {
+        let mut f = finished("", -1);
+        f.signal = 9;
+        f.timed_out = true;
+        f.timeout_min = Some(15);
+        let why = missing_why(&remote_ran(f, None));
+        assert!(why.contains("timeout-minutes (15 min)"), "{why}");
+        assert!(!why.contains("code -1"), "{why}");
+    }
+
+    #[test]
+    fn a_run_that_used_its_whole_limit_says_so() {
+        let mut f = finished("", 1);
+        f.ran_ms = Some(900_000);
+        f.run_s = Some(850);
+        f.timeout_min = Some(15);
+        let why = missing_why(&remote_ran(f, None));
+        assert!(why.contains("timeout-minutes (15 min)"), "{why}");
+    }
+
+    #[test]
+    fn a_local_run_keeps_the_old_missing_results_note() {
+        let why = missing_why(&local("", 1));
+        assert!(
+            why.starts_with("the results file `out.xml` was not written ("),
+            "{why}"
+        );
+        assert!(why.ends_with(')'), "{why}");
+        assert!(!why.contains("command ended"), "{why}");
     }
 
     fn part(shard: u32, listed: u32, code: i32, output: &str) -> crate::shards::Part {
@@ -13291,6 +13433,7 @@ mod executed_proof_tests {
             ran_ms: None,
             narrowed: true,
             resumed: None,
+            step: None,
             ran_on: None,
         };
         let j = judge_ran_with(&s, &ran, Path::new("."), None);

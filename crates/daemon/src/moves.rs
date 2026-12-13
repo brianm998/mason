@@ -103,6 +103,18 @@ impl Waits {
         self.lock().waits.remove(&task);
     }
 
+    /// Every task waiting at an account's gate: task, wait.
+    pub fn all(&self) -> Vec<(u64, ProviderWait)> {
+        let mut v: Vec<_> = self
+            .lock()
+            .waits
+            .iter()
+            .map(|(t, e)| (*t, e.wait.clone()))
+            .collect();
+        v.sort_by_key(|(t, w)| (w.since_ms, *t));
+        v
+    }
+
     pub fn get(&self, task: u64) -> Option<ProviderWait> {
         self.lock().waits.get(&task).map(|e| e.wait.clone())
     }

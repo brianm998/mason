@@ -650,6 +650,8 @@ pub(crate) fn launch_process(
     spec: &SessionSpec,
     dialect: Dialect,
 ) -> Result<Box<dyn SessionHandle>, AdapterError> {
+    // Where the Codex CLI keeps its session files, from the step's own environment.
+    let codex_home = crate::codex::home_from(&cmd.env);
     if let Some(h) = host {
         let key = spec
             .run_key
@@ -754,6 +756,7 @@ pub(crate) fn launch_process(
         let (stderr_refusal, stderr_done) = (stderr_refusal.clone(), stderr_done.clone());
         thread::spawn(move || {
             let mut st = ParseState::new(dialect);
+            st.codex_home = codex_home;
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
                 if let Some(f) = tee.as_mut() {
@@ -884,6 +887,8 @@ pub struct ParseState {
     pub usage: Option<UsageSnapshot>,
     /// A refusal of the host's making seen on stderr or in command output (Codex only).
     pub refusal: Option<String>,
+    /// `CODEX_HOME` of the step's environment (Codex only); none: the process's, else `~/.codex`.
+    pub codex_home: Option<PathBuf>,
     /// From the stream's own `apiKeySource`: a key means pay-per-token.
     pub billing: BillingKind,
     /// Figures of the messages this invocation has finished.

@@ -100,8 +100,13 @@ public final class MonitorConnection {
             do {
                 try await session(welcomed: &welcomed)
             } catch {
-                // Down for any reason: show "reconnecting", not an error.
-                if g == generation, running { model.disconnected() }
+                // The daemon answered and refused this monitor: "too old", never "daemon down" (#2547).
+                if g == generation, running, onRefused == nil, let code = socket?.refusal, MonitorModel.isClientRefusal(code) {
+                    model.refused(code)
+                } else if g == generation, running {
+                    // Down for any reason: show "reconnecting", not an error.
+                    model.disconnected()
+                }
             }
             guard running, g == generation else { break }
             onAttemptEnd?(welcomed)
