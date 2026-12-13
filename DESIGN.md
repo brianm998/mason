@@ -415,7 +415,7 @@ Five concepts that adapt to a backend API, desktop GUI, mobile client or anythin
 ### Optional gates from a library
 
 - **Negative control:** run new tests against the old code and require them to fail.
-- **Assertion-weakening scan:** a change that removes or loosens assertions must explain itself.
+- **Assertion-weakening scan (advisory):** a change that removes or loosens assertions must explain itself. It is a hint, not a control: an early `return;`, arithmetic in limits, renamed constants and logic changes get past it; review and tests are the control.
 - **Acceptance table:** each criterion in the plan needs evidence.
 - **Quarantine:** always with an owner and expiry.
 
@@ -619,12 +619,12 @@ The monitor has an "Improve the pipeline" box and the CLI has a matching command
 
 ### Protection against weakening its own gates
 
-Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose.
+Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose (unless the project sets `holds = "review"`).
 
-The `[self]` list names more than the rule files (task 2373): the gate scripts the suites run from the worktree, the release and signing scripts and local actions, the store migrations and their lock, the build inputs (`Cargo.toml`, `build.rs`, `.cargo/**`, the toolchain) and the agent settings (`.claude/**`, `CLAUDE.md`). Under `holds = "review"` the list records and does not stop; under `holds = "owner"` it stops. `append_only` in `landing.toml` keeps the migration lock growing only, against the base.
+The `[self]` list names more than the rule files (task 2373): the gate scripts the suites run from the worktree, the release and signing scripts and local actions, the store migrations and their lock, the build inputs (`Cargo.toml`, `build.rs`, `.cargo/**`, the toolchain) and the agent settings (`.claude/**`, `CLAUDE.md`). Under an explicit `holds = "review"` the list records and does not stop; by default (`holds = "owner"`) it stops. `append_only` in `landing.toml` keeps the migration lock growing only, against the base.
 
 - The running version's copy of the rule set does this check, so a change can't switch off the check on itself.
-- A scan also flags semantic weakening in the diff, such as removed assertions, raised limits or a broadened skip, even outside the protected files.
+- The weakening scan (advisory) also flags semantic weakening in the diff, such as removed assertions, raised limits or a broadened skip, even outside the protected files.
 - A new version must replay a scripted set of golden tasks in a sandbox before it can take over.
 
 ### Runaway limits

@@ -6867,9 +6867,21 @@ public nonisolated struct Mason_V1_ReleasesView: Sendable {
 
   public var problem: String = String()
 
+  /// The project's downloads, for a project with no trains; unset when it has no GitHub repo.
+  public var downloads: Mason_V1_DownloadsSummary {
+    get {_downloads ?? Mason_V1_DownloadsSummary()}
+    set {_downloads = newValue}
+  }
+  /// Returns true if `downloads` has been explicitly set.
+  public var hasDownloads: Bool {self._downloads != nil}
+  /// Clears the value of `downloads`. Subsequent reads from it will return its default value.
+  public mutating func clearDownloads() {self._downloads = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _downloads: Mason_V1_DownloadsSummary? = nil
 }
 
 public nonisolated struct Mason_V1_ReleaseStepView: Sendable {
@@ -19244,7 +19256,7 @@ nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReleasesView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}setup\0\u{1}trains\0\u{1}problem\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}setup\0\u{1}trains\0\u{1}problem\0\u{1}downloads\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -19256,6 +19268,7 @@ nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobu
       case 2: try { try decoder.decodeSingularEnumField(value: &self.setup) }()
       case 3: try { try decoder.decodeRepeatedMessageField(value: &self.trains) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.problem) }()
+      case 5: try { try decoder.decodeSingularMessageField(value: &self._downloads) }()
       default: break
       }
     }
@@ -19274,6 +19287,9 @@ nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobu
     if !self.problem.isEmpty {
       try visitor.visitSingularStringField(value: self.problem, fieldNumber: 4)
     }
+    try { if let v = self._downloads {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -19282,6 +19298,7 @@ nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobu
     if lhs.setup != rhs.setup {return false}
     if lhs.trains != rhs.trains {return false}
     if lhs.problem != rhs.problem {return false}
+    if lhs._downloads != rhs._downloads {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

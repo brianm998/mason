@@ -52,4 +52,14 @@ class ReleasesViewTest {
             assertTrue(r.errors!!.next_action.isNotEmpty())
         }
     }
+
+    @Test
+    fun notSetUpProjectShowsDownloadsOnlyWithARepo() {
+        val bare = mason.v1.ReleasesView(project = "app", setup = mason.v1.SetupState.SETUP_NONE)
+        assertNull(ReleaseDownloads.line(Releases.trains(bare)[0]))
+        val d = mason.v1.DownloadsSummary(total = 7, last_7d = 2, last_30d = 5)
+        val t = Releases.trains(bare.copy(downloads = d))[0]
+        assertEquals("7 downloads · 2 last 7 days · 5 last 30 days", ReleaseDownloads.line(t))
+        assertTrue(ReleaseDownloads.DOWNLOADS_OPEN_ENABLED)
+    }
 }
