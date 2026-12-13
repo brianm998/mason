@@ -37,6 +37,44 @@ pub const KIND: &str = "health";
 /// Who the interventions of a health session are recorded under.
 pub const WHO: &str = "health";
 const DAY_MS: u64 = 86_400_000;
+/// A batch that changed phase or reported a run within this long is still moving.
+const BATCH_MOVING_MS: u64 = 60 * 60_000;
+
+/// How long the unfinished batch that lists land step `t` has been quiet: since its last phase
+/// row or its runs' last report. `None` when no such batch exists.
+fn batch_quiet_ms(d: &Daemon, t: &Task, now: u64) -> Option<u64> {
+    let p = d.project(t.project)?;
+    let b = d
+        .store
+        .batches(Some(p.id.as_str()), 50)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|b| {
+            b.finished_at.is_none() && b.tasks.split(',').any(|x| x.trim().parse() == Ok(t.id.0))
+        })?;
+    let entered = d
+        .store
+        .batch_phase_rows(b.id)
+        .unwrap_or_default()
+        .last()
+        .map_or(b.at, |r| r.at);
+    let members: Vec<u64> = b
+        .tasks
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    let live = crate::batch_progress::collect(d, p.id.as_str(), b.id, &members, entered, &[]);
+    Some(now.saturating_sub(live.last_progress_ms.max(entered)))
+}
+
+/// Silence of a land step: its own, or the batch's when that is shorter.
+fn batch_silence(quiet: Option<u64>, own: u64) -> u64 {
+    quiet.map_or(own, |q| q.min(own))
+}
+
+fn batch_moving(quiet: Option<u64>) -> bool {
+    quiet.is_some_and(|q| q < BATCH_MOVING_MS)
+}
 
 // ---- facts -----------------------------------------------------------------------------------
 
@@ -276,8 +314,12 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 crate::remote_runs::remote_quiet_ms(&d.cfg.hosts_dir(), t.id.0, silent, now);
             // A host queued for a lease is judged by overloaded:slots and
             // stuck:wait:N, not as silent.
-            if running && silent > 0 && wait.is_none() {
-                x.silent_hosts.push((t.id.0, silent));
+            let batch_quiet = (t.state == State::Landing)
+                .then(|| batch_quiet_ms(d, t, now))
+                .flatten();
+            if running && silent > 0 && wait.is_none() && !batch_moving(batch_quiet) {
+                x.silent_hosts
+                    .push((t.id.0, batch_silence(batch_quiet, silent)));
             }
             // Held for the owner's approval: the same test as views.rs `pending_hold`.
             let held = d
@@ -1968,5 +2010,24 @@ mod load_tests {
         );
         assert!(restart_target(State::Developing, Some("test")).is_err());
         assert!(restart_target(State::Testing, Some("land")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod batch_silence_tests {
+    use super::*;
+
+    #[test]
+    fn silence_is_the_shorter_of_the_two() {
+        assert_eq!(batch_silence(None, 7), 7);
+        assert_eq!(batch_silence(Some(3), 7), 3);
+        assert_eq!(batch_silence(Some(9), 7), 7);
+    }
+
+    #[test]
+    fn moving_below_the_limit_only() {
+        assert!(batch_moving(Some(BATCH_MOVING_MS - 1)));
+        assert!(!batch_moving(Some(BATCH_MOVING_MS)));
+        assert!(!batch_moving(None));
     }
 }

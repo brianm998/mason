@@ -53,6 +53,8 @@ pub enum Outcome {
     Unresolved,
     /// The dropped-line audit found landed lines missing.
     AuditRefused,
+    /// The resolution edited files outside the conflict, or made more than one commit.
+    ScopeRefused,
     TimedOut,
     /// The session could not run or reported a failure.
     Failed,
@@ -64,6 +66,7 @@ impl Outcome {
             Outcome::Resolved => "resolved",
             Outcome::Unresolved => "unresolved",
             Outcome::AuditRefused => "audit-refused",
+            Outcome::ScopeRefused => "scope-refused",
             Outcome::TimedOut => "timed-out",
             Outcome::Failed => "failed",
         }
@@ -139,6 +142,24 @@ pub fn run_gated(
     base_tip: &str,
     removes: &[Removal],
 ) -> Result<bool, GitError> {
+    run_gated_in(agent, task, wt, files, files, task_head, base_tip, removes)
+}
+
+/// [`run_gated`] where `allowed` (newline-separated) are all the files the resolution may
+/// differ in from the clean merge, `files` being those the session is asked to edit: earlier
+/// resolvers may have settled the others.
+#[allow(clippy::too_many_arguments)]
+pub fn run_gated_in(
+    agent: &dyn ConflictAgent,
+    task: u64,
+    wt: &Path,
+    files: &str,
+    allowed: &str,
+    task_head: &str,
+    base_tip: &str,
+    removes: &[Removal],
+) -> Result<bool, GitError> {
+    let allowed = crate::gate::file_list(allowed);
     let list: Vec<String> = files
         .lines()
         .map(str::trim)
@@ -146,6 +167,11 @@ pub fn run_gated(
         .map(String::from)
         .collect();
     let before = git::rev_parse(wt, "HEAD")?;
+    // Read before the session runs: a session that commits itself removes MERGE_HEAD.
+    let theirs = git::run(wt, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let req = Request {
         task,
         wt,
@@ -157,8 +183,19 @@ pub fn run_gated(
         End::TimedOut => Outcome::TimedOut,
         End::Failed(_) => Outcome::Failed,
         End::Done => {
-            if !conclude(wt) {
-                Outcome::Unresolved
+            let gate = if theirs.is_empty() {
+                Err(crate::gate::Refusal::Unresolved)
+            } else {
+                crate::gate::conclude(wt, &before, &theirs, &allowed)
+            };
+            if let Err(refusal) = gate {
+                // Undo whatever the session or the gate committed: the merge is set aside.
+                git::run(wt, &["reset", "--hard", "--quiet", &before])?;
+                git::run(wt, &["clean", "-fd", "--quiet"])?;
+                match refusal {
+                    crate::gate::Refusal::Unresolved => Outcome::Unresolved,
+                    crate::gate::Refusal::Outside(_) => Outcome::ScopeRefused,
+                }
             } else {
                 let mb = git::run(wt, &["merge-base", task_head, base_tip])?;
                 let lines: Vec<Dropped> =
@@ -176,18 +213,4 @@ pub fn run_gated(
     };
     agent.record(task, &list, outcome);
     Ok(outcome == Outcome::Resolved)
-}
-
-/// After a resolution: no conflict markers left, and the merge committed.
-pub fn conclude(wt: &Path) -> bool {
-    if git::run(wt, &["add", "-A"]).is_err() {
-        return false;
-    }
-    if git::run(wt, &["diff", "--cached", "--check"])
-        .is_err_and(|e| e.stderr.contains("conflict marker"))
-    {
-        return false;
-    }
-    let merging = git::ok(wt, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
-    !merging || git::run(wt, &["commit", "--no-edit"]).is_ok()
 }

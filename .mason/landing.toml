@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # How MASON lands changes to itself: a batch at a time, straight to the base,
 # after the tests. Changes to gates wait for the owner before they get this far
-# when the project has `holds = "owner"`; under the default `review` they do not wait
-# (see docs/self-hosting.md).
+# by default (`holds = "owner"`); only an explicit `holds = "review"` lets them through
+# without a wait (see docs/self-hosting.md).
 mode     = "direct"
 # The whole `cargo-workspace` suite runs here, once per batch (decision 0539), so a batch now
 # shares a verification and a longer wait does pay: one 22-35 min run is split over every task
@@ -21,16 +21,8 @@ window   = "10m"
 # 2026-12-11, owner: down to 4. A red 7-task batch (#1443) spent 9 h splitting and re-running
 # while nothing landed. 2026-12-12, owner: up to 6, now that the sub-batch split (503d2d145)
 # lands green halves as they are found instead of re-verifying the survivors as a new round.
-max_size = 6
+max_size = 32
 parallel = 1
-# 2026-12-07, owner: the last full test has been red since 2026-11-30, some of it with no ticket, so
-# every batch and bisect split ran the whole suite (4,652 tests, 25-40 min) and asked GitHub for
-# another full CI run, and the queue never drained. Batches now keep their narrowed selection past a
-# red or old full test (plus the red tests when jobs are on record) and never request a full test:
-# the nightly one (01:00) is the backstop.
-narrow_past_red   = true
-request_full_test = false
-
 # At most this many unexpired known-red entries (tests red at the base, each with a fix task and a
 # 14-day expiry) before landing freezes and only fix tasks pass (#2387).
 known_red_max = 20
@@ -62,12 +54,16 @@ suites = ["cargo-workspace"]
 # On since 2026-11-21, approved by the owner (s804, decision 0797). `narrow = true` runs the suite's
 # `dev_command` over the batch's union plus the smoke set, and the whole suite only when the pick is
 # all (`Cargo.lock`, `Cargo.toml`, `build.rs`, ...). It is refused unless the project file has a
-# full-test schedule (`kind = "ci"` with `at` or `when_quiet`, s782), and batches go back to the whole
-# suite while the last full test is red or older than `full_test_max_age` (default 36h) with untested
-# commits since. The registration has `[schedule.full-ci]` (01:00, or after 30 quiet minutes).
-# Off for a while (#938) because the daemon then running predated #785; back on 2026-11-22, owner
-# approved, once masond (323ec5f) parsed the key.
+# full-test schedule (`kind = "ci"` with `at` or `when_quiet`, s782). Narrowing looks at the changed
+# files and the measured coverage alone; the last full test's verdict and age decide nothing.
+# `whole_every` (#2388) puts a whole-suite run back into landing: a batch runs the batch and clients
+# tiers whole on every `landings`th landing or once the last whole run (a forced batch or a full test)
+# is `max_age` old, even while the nightly is red or known-red entries exist. A forced batch is
+# recorded as a full test with trigger `batch`, and after it lands its green lifts the known-red
+# entries it proved. A queue idle for `max_age` gets the same run on the base tip. The exit tier
+# keeps its own selection.
 narrow = true
+whole_every = { landings = 10, max_age = "24h" }
 
 # The monitor clients (#2234): before this tier no landing compiled them, so two client tasks green
 # in their own test steps, or a client file the conflict resolver rewrote, landed a tree that did not

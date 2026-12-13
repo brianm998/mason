@@ -21,7 +21,8 @@ it with a temporary `HOME` against a scripted API on 127.0.0.1 (no request left 
 - A user skill wins over a project skill of the same name.
 - `--setting-sources` is the only switch for a whole source. Leaving out `project` also drops the
   repository's `CLAUDE.md`; leaving out `user` drops the owner's settings and instructions.
-  `strictPluginOnlyCustomization` had no effect from `--settings`.
+  `strictPluginOnlyCustomization` had no effect from `--settings`. Read-only sessions now pass
+  `--setting-sources user` (decision 2313).
 - `disableSkillShellExecution` stops a skill's `` !`command` `` lines. `disableBundledSkills`
   leaves `doctor` and `plugin-authoring` on.
 - A `PreToolUse` hook with matcher `Skill` sees `tool_input.skill` and can deny the call.

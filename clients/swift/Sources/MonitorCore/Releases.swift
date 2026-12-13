@@ -13,9 +13,21 @@ public enum Releases {
     /// The trains to draw: the view's own, or one stand-in train carrying the project's setup state
     /// when the view has none (an unconfigured project).
     public static func trains(_ v: Mason_V1_ReleasesView) -> [Mason_V1_TrainReleases] {
-        if !v.trains.isEmpty { return v.trains }
+        // A project with a GitHub repo and no (finished) release setup still shows its downloads (#2483).
+        if !v.trains.isEmpty {
+            guard v.hasDownloads else { return v.trains }
+            return v.trains.map { t in
+                guard t.setup != .setupConfigured, !t.hasDownloads else { return t }
+                var t = t
+                t.downloads = v.downloads
+                return t
+            }
+        }
         if v.setup == .setupConfigured || v.setup == .setupUnspecified { return [] }
-        return [.with { $0.name = v.project; $0.setup = v.setup; $0.problem = v.problem }]
+        return [.with {
+            $0.name = v.project; $0.setup = v.setup; $0.problem = v.problem
+            if v.hasDownloads { $0.downloads = v.downloads }
+        }]
     }
 
     /// "1.0.0 (b1)".

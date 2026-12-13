@@ -43,25 +43,38 @@ pub fn paths_in_body(body: &str) -> Vec<String> {
     out
 }
 
-/// The part of a task body that says what the task changes: without the **Trust** section
-/// (up to the next `**…**` heading), which names files only to say they are protected, and
-/// without the standard footer and whatever follows it (s1163).
+/// The name of a heading line: `**Name**`, `**Name:**` or `**Name**:` at the start of the
+/// line, lower-cased. `None` for any other line.
+fn heading_name(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("**")?;
+    let (name, _) = rest.split_once("**")?;
+    Some(name.trim().trim_end_matches(':').trim().to_lowercase())
+}
+
+/// The part of a task body that says what the task changes: the **Change**, **Tests** and
+/// **Exit test** sections (a heading is `**Name**`, `**Name:**` or `**Name**:`). The problem
+/// paragraph, **Cause**, **Coordinate**, **Trust** and the rest only mention files. A body with
+/// none of those headings keeps the whole text minus the **Trust** section and the standard
+/// footer and whatever follows it (s1163, s2468).
 fn changing_text(body: &str) -> String {
-    let mut out = String::new();
-    let mut in_trust = false;
+    let mut lines: Vec<&str> = Vec::new();
     for line in body.lines() {
         if line.starts_with("How to work in this repository") {
             break;
         }
-        if line.starts_with("**Trust**") {
-            in_trust = true;
-        } else if line
-            .strip_prefix("**")
-            .is_some_and(|rest| rest.contains("**"))
-        {
-            in_trust = false;
+        lines.push(line);
+    }
+    let kept = |n: &str| matches!(n, "change" | "tests" | "exit test");
+    let has_kept = lines
+        .iter()
+        .any(|l| heading_name(l).is_some_and(|n| kept(&n)));
+    let mut out = String::new();
+    let mut keep = !has_kept;
+    for line in lines {
+        if let Some(n) = heading_name(line) {
+            keep = if has_kept { kept(&n) } else { n != "trust" };
         }
-        if !in_trust {
+        if keep {
             out.push_str(line);
             out.push('\n');
         }
@@ -130,13 +143,62 @@ pub fn fresh(age: Duration) -> bool {
     age < BRANCH_FILES_FOR
 }
 
+/// A kept file list: when it was read, the (branch, base) commits it was read at when the refs
+/// could be read without git, and the files.
+pub type BranchFiles = (Instant, Option<(String, String)>, Vec<String>);
+
+/// The commit a ref names, read from the ref files without starting a process: the loose file,
+/// else `packed-refs`. `None` when it cannot be read this way (the caller asks git).
+pub fn read_ref(repo: &std::path::Path, name: &str) -> Option<String> {
+    let git = repo.join(".git");
+    if !git.is_dir() {
+        return None;
+    }
+    let full: Vec<String> = if name.starts_with("refs/") {
+        vec![name.to_string()]
+    } else {
+        vec![format!("refs/heads/{name}"), format!("refs/remotes/{name}")]
+    };
+    for f in &full {
+        if let Ok(t) = std::fs::read_to_string(git.join(f)) {
+            let t = t.trim();
+            if t.len() >= 40 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(t.to_string());
+            }
+            return None; // symbolic or odd: let git say
+        }
+    }
+    let packed = std::fs::read_to_string(git.join("packed-refs")).ok()?;
+    for l in packed.lines() {
+        if let Some((sha, r)) = l.split_once(' ') {
+            if full.iter().any(|f| f == r) && !l.starts_with(['#', '^']) {
+                return Some(sha.to_string());
+            }
+        }
+    }
+    None
+}
+
 impl Daemon {
-    /// The files task `other`'s branch changes against the base (`git diff --name-only`), read
-    /// at most once in [`BRANCH_FILES_FOR`]. `None` when git cannot say; that is not kept.
-    fn branch_files_of(&self, p: &crate::config::ProjectCfg, other: TaskId) -> Option<Vec<String>> {
+    /// The files task `other`'s branch changes against the base (`git diff --name-only`). Kept
+    /// by the branch's and the base's head commits, read from the ref files, so a list changes
+    /// only when one of them moves and a pass with nothing new starts no git. When the refs
+    /// cannot be read that way it falls back to [`BRANCH_FILES_FOR`]. `None` when git cannot
+    /// say; that is not kept.
+    pub(crate) fn branch_files_of(
+        &self,
+        p: &crate::config::ProjectCfg,
+        other: TaskId,
+    ) -> Option<Vec<String>> {
         let lock = || self.branch_files.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, files)) = lock().get(&other) {
-            if fresh(at.elapsed()) {
+        let heads = read_ref(&p.path, &p.branch(other.0)).zip(read_ref(&p.path, &p.base_ref()));
+        if let Some((at, kept, files)) = lock().get(&other) {
+            let same = match (&heads, kept) {
+                (Some(h), Some(k)) => h == k,
+                (None, None) => fresh(at.elapsed()),
+                _ => false,
+            };
+            if same {
                 return Some(files.clone());
             }
         }
@@ -144,8 +206,11 @@ impl Daemon {
         let out = mason_landing::git::run(&p.path, &["diff", "--name-only", &range]).ok()?;
         let files: Vec<String> = out.lines().map(String::from).collect();
         let mut g = lock();
-        g.retain(|_, (at, _)| fresh(at.elapsed()));
-        g.insert(other, (Instant::now(), files.clone()));
+        // Entries of tasks that left the in-flight states are dropped by the next prune.
+        if g.len() > 512 {
+            g.retain(|_, (at, h, _)| h.is_some() || fresh(at.elapsed()));
+        }
+        g.insert(other, (Instant::now(), heads, files.clone()));
         Some(files)
     }
 
@@ -296,6 +361,25 @@ mod tests {
         assert!(!fresh(Duration::from_secs(3600)));
     }
 
+    #[test]
+    fn a_ref_is_read_from_its_loose_file_or_packed_refs_without_git() {
+        let dir = std::env::temp_dir().join(format!("fh-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let git = dir.join(".git");
+        std::fs::create_dir_all(git.join("refs/heads/mason/x")).unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        std::fs::write(git.join("refs/heads/mason/x/t1"), format!("{a}\n")).unwrap();
+        std::fs::write(
+            git.join("packed-refs"),
+            format!("# pack\n{b} refs/remotes/origin/develop\n"),
+        )
+        .unwrap();
+        assert_eq!(read_ref(&dir, "mason/x/t1"), Some(a));
+        assert_eq!(read_ref(&dir, "origin/develop"), Some(b));
+        assert_eq!(read_ref(&dir, "nope"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
     }
@@ -373,14 +457,35 @@ mod tests {
                  **Trust**\n`crates/daemon/src/protect.rs:46` lists it.\n\n\
                  Nor `crates/daemon/src/other.rs`.\n\n\
                  **Change**\nEdit crates/a/change.rs.\n";
-        assert_eq!(
-            named_files(None, b, true),
-            s(&["crates/a/cause.rs", "crates/a/change.rs"])
-        );
+        // The Cause section only mentions files (s2468).
+        assert_eq!(named_files(None, b, true), s(&["crates/a/change.rs"]));
         // The heading and its text may share a line, and a heading may carry a note.
         let b = "**Trust** crates/daemon/src/protect.rs is untouched.\n\
                  **After landing (owner)**\nEdit docs/a.md.\n";
         assert_eq!(named_files(None, b, true), s(&["docs/a.md"]));
+    }
+
+    #[test]
+    fn only_change_tests_and_exit_test_count() {
+        for trust in ["**Trust:**", "**Trust**:", "**trust:**", "**Trust**"] {
+            let b = format!(
+                "Problem in p/q.rs.\n\n**Cause:** a/x.rs:3\n\n**Change:** edit b/y.rs.\n\n\
+                 **Coordinate:** c/z.rs\n\n{trust} a/x.rs is fine.\n\n\
+                 **Tests:** t/one.rs\n\n**Exit test:** scripts/exit/s1.sh\n\n\
+                 How to work in this repository\n- d/e.rs\n"
+            );
+            assert_eq!(
+                named_files(None, &b, true),
+                s(&["b/y.rs", "t/one.rs", "scripts/exit/s1.sh"]),
+                "{trust}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_recognised_headings_keeps_the_body_minus_trust() {
+        let b = "Edit a/b.rs.\n\n**Trust:** protect/p.rs is untouched.\n\n**Other** c/d.rs\n";
+        assert_eq!(named_files(None, b, true), s(&["a/b.rs", "c/d.rs"]));
     }
 
     #[test]
