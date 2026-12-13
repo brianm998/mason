@@ -322,17 +322,14 @@ extension MonitorModel {
         return true
     }
 
-    /// Records a command about a named target. False when one for the same target is in flight.
+    /// Records a command about a named target. Always true: the pressed control is disabled, not the model.
     func beginNamedPending(_ c: inout Mason_V1_Command) -> Bool {
         guard let n = PendingCommand.describeNamed(c) else { return true }
         let key = n.key
-        if n.exclusive, let other = pending.values.first(where: { $0.named == key }) {
-            namedErrors[key] = "Still waiting for \(other.label)"
-            return false
-        }
+        // The control is disabled while pending, so a second press cannot normally happen; one that
+        // does (another window, a script) is sent; one with a fixed id ("remote-save") replaces the earlier entry, whose answer is the same.
         nextActionId += 1
         if c.id.isEmpty { c.id = "act:\(n.action):\(key):\(nextActionId)" }
-        else if pending[c.id] != nil { return false }
         namedErrors[key] = nil
         var p = PendingCommand(id: c.id, action: n.action, task: 0, sent: Date(), baseline: "")
         p.named = key

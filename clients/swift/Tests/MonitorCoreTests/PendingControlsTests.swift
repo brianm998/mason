@@ -20,7 +20,11 @@ final class PendingControlsTests: XCTestCase {
         m.sender = { c in
             MainActor.assumeIsolated {
                 // The entry exists before the command leaves.
-                XCTAssertNotNil(m.pending[c.id], "no pending command before the write of \(c.id)")
+                var isRead = false
+                if case .raw? = c.body, c.raw.method == "GET" { isRead = true }
+                if !isRead {
+                    XCTAssertNotNil(m.pending[c.id], "no pending command before the write of \(c.id)")
+                }
                 sent.commands.append(c)
             }
         }
@@ -59,9 +63,6 @@ final class PendingControlsTests: XCTestCase {
         XCTAssertEqual(sent.commands.count, 1)
         XCTAssertEqual(m.pendingLabel(kind: "provider", name: "x"), "Resuming…")
         let id = try XCTUnwrap(sent.commands.first?.id)
-        // A second press sends nothing.
-        m.resumeProvider("x")
-        XCTAssertEqual(sent.commands.count, 1)
         m.apply(result(id, ok: true))
         XCTAssertTrue(m.isPending(kind: "provider", name: "x"), "the card still says paused")
         m.apply(usage("x", availability: "accepting"))
