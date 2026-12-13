@@ -7106,6 +7106,10 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // Not a red round: the step fails outside the code, and is retried (#1185).
             SuiteRun::Network { line, feedback } => {
                 let _ = std::fs::write(c.task_dir().join("network-failure.txt"), feedback);
+                // develop's answer never came: a check without a result, outside the code.
+                if line.starts_with(BASE_UNKNOWN_MARK) {
+                    return c.fail_cause(FailCause::CheckNoResult, network_reason(&name, &line));
+                }
                 return c.fail(network_reason(&name, &line));
             }
             SuiteRun::Done {
