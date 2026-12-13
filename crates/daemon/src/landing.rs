@@ -3341,6 +3341,8 @@ impl Runner {
         // Tasks that landed ahead of the rest of a red batch (#1396), and what to say of them.
         let mut early_ids: Vec<u64> = vec![];
         let mut early_note = String::new();
+        // What assembling had to say (a recreated integration worktree), kept for the final note.
+        let mut assemble_note = String::new();
         let mut commit = String::new();
         let force = self.kind == "force";
         // How long to wait before assembling again when the remote cannot be fetched.
@@ -3469,7 +3471,15 @@ impl Runner {
                 }
             };
             let asm = match asm {
-                Ok(a) => a,
+                Ok(a) => {
+                    for n in &a.notes {
+                        let _ = d.store.append_batch_note(batch_id, n);
+                        if !assemble_note.contains(n.as_str()) {
+                            assemble_note = n.clone();
+                        }
+                    }
+                    a
+                }
                 // A fetch that fails decides nothing (decision 0105): the batch waits for the
                 // remote and assembles again, and its tasks stay in landing meanwhile. Waiting
                 // is not a round.
@@ -5120,6 +5130,11 @@ impl Runner {
             final_note
         } else {
             format!("{early_note}; {final_note}")
+        };
+        let final_note = if assemble_note.is_empty() || final_note.contains(&assemble_note) {
+            final_note
+        } else {
+            format!("{assemble_note}; {final_note}")
         };
         let sub_notes = self
             .sub_notes
