@@ -616,6 +616,39 @@ mod scan {
     }
 
     #[test]
+    fn a_renamed_test_file_reports_the_old_path_as_removed() {
+        let (_t, w) = repo();
+        commit(&w, "crates/x/tests/it.rs", "#[test]\nfn a() {}\n");
+        git(&w, &["push", "-q", "origin", "develop"]);
+        git(&w, &["checkout", "-q", "-b", "task"]);
+        git(&w, &["mv", "crates/x/tests/it.rs", "crates/x/skipped.rs"]);
+        git(&w, &["commit", "-q", "-m", "rename"]);
+        let c = change_in(&w, "origin/develop", "develop", "task").unwrap();
+        let f = mason_daemon::protect::scan_diff(&c.diff);
+        assert!(
+            f.iter()
+                .any(|f| f.kind == "removed-test-file" && f.file == "crates/x/tests/it.rs"),
+            "{f:?}\n{}",
+            c.diff
+        );
+    }
+
+    #[test]
+    fn repository_config_cannot_change_prefixes_or_rewrite_lines() {
+        let (_t, w) = repo();
+        git(&w, &["config", "diff.noprefix", "true"]);
+        git(&w, &["config", "diff.x.textconv", "echo converted"]);
+        put(&w, ".gitattributes", "*.txt diff=x\n");
+        commit(&w, "a.txt", "one\n");
+        git(&w, &["push", "-q", "origin", "develop"]);
+        git(&w, &["checkout", "-q", "-b", "task"]);
+        commit(&w, "a.txt", "two\n");
+        let c = change_in(&w, "origin/develop", "develop", "task").unwrap();
+        assert!(c.diff.contains("--- a/a.txt\n+++ b/a.txt"), "{}", c.diff);
+        assert!(c.diff.contains("-one\n+two"), "{}", c.diff);
+    }
+
+    #[test]
     fn an_edit_to_an_existing_exit_script_is_an_edit_and_names_its_line() {
         let (_t, w) = repo();
         git(&w, &["checkout", "-q", "-b", "task"]);

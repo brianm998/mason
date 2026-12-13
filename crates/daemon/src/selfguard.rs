@@ -96,7 +96,28 @@ pub fn change_in(
         &["diff", "--name-status", "-z", "--no-renames", &range],
     )
     .map_err(|e| e.to_string())?;
-    let diff = git::run(repo, &["diff", "-U0", "--no-color", &range]).map_err(|e| e.to_string())?;
+    // Fixed flags: no rename folding, binary files read as text, no external diff or
+    // textconv driver, and a/ b/ prefixes whatever the repository config says.
+    let diff = git::run(
+        repo,
+        &[
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-renames",
+            "--text",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            &range,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
     let mut files = vec![];
     let mut it = names.split('\0').filter(|x| !x.is_empty());
     while let (Some(status), Some(path)) = (it.next(), it.next()) {
@@ -412,6 +433,20 @@ pub fn describe_finding(f: &protect::Finding) -> String {
     }
 }
 
+/// Starts the reason of a hold put by landing on a conflict resolution (task 2393).
+pub const RESOLUTION_HOLD: &str = "conflict resolution: ";
+
+/// A task landing held for its conflict resolution waits here for the owner's approval of the
+/// diff that was held. `Gone` when the task left meanwhile; `Go` when there is nothing to wait for.
+pub fn wait_for_resolution_hold(c: &Ctx, head: &str) -> Gate {
+    match c.d.store.hold(c.task.0).ok().flatten() {
+        Some(h) if h.approved_by.is_none() && h.reasons.starts_with(RESOLUTION_HOLD) => {
+            wait_for_owner(c, head, &h.reasons, &h.diff_hash, false)
+        }
+        _ => Gate::Go,
+    }
+}
+
 /// Run by the landing job before the task joins the queue. `head` is the commit the landing
 /// job resolved once; the diff, the hold and the pin all use it.
 pub fn gate(c: &Ctx, head: &str) -> Gate {
@@ -568,7 +603,13 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str) -> Gate {
 
 /// `flag_releases`: the owner's per-task "approve protected file changes" ends this wait when
 /// turned on (false for an unreadable change or one with a weakening finding).
-fn wait_for_owner(c: &Ctx, head: &str, why: &str, hash: &str, flag_releases: bool) -> Gate {
+pub(crate) fn wait_for_owner(
+    c: &Ctx,
+    head: &str,
+    why: &str,
+    hash: &str,
+    flag_releases: bool,
+) -> Gate {
     let d = &c.d;
     let hold = match d.store.put_hold(c.task.0, head, hash, why, now_ms()) {
         Ok(h) => h,
