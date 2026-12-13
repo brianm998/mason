@@ -1871,6 +1871,25 @@ fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
     let (json, known) = crate::landing::load_config(&c.d, c.project_id)
         .map(|l| (l.json_union, l.resolve))
         .unwrap_or_default();
+    // A branch the owner waived at exactly this head keeps its diff: a merge of the base would
+    // void the waiver. Landing merges with the base anyway; only a conflict is folded here (#2617).
+    if let Ok(head) = git::rev_parse(&c.wt, "HEAD") {
+        let waived =
+            c.d.store
+                .hold(c.task.0)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.approved_by.is_some() && h.head == head);
+        if waived {
+            match crate::basefold::would_conflict(&c.wt, &base) {
+                Ok(None) | Err(_) => {
+                    write_prepared(c);
+                    return Ok(None);
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+    }
     match git::catch_up_with(&c.wt, &base, &json, &known)? {
         CatchUp::Conflict(files) => Ok(Some(files.trim().to_string())),
         _ => {
@@ -6131,7 +6150,7 @@ fn change_validator(
                         crate::config::Holds::Review => {
                             for f in &found {
                                 problems.push(format!(
-                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive this exact diff (any later commit needs a new waiver)",
+                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive this exact diff (any later commit, including a merge from the base, voids the waiver and needs a new one; after a waiver submit without merging unless a conflict needs it)",
                                     crate::selfguard::describe_finding(f)
                                 ));
                             }
@@ -8486,6 +8505,14 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                 .unwrap_or_else(|| mason_adapter_api::card::fallback(&question, &[]));
             c.d.crash.point(&format!("before_event:{:?}", c.state));
             let mut earlier = crate::attention::earlier_answer(&c.d, task, &card.key);
+            // A weakening waiver covers one diff hash. An earlier answer to this card cannot
+            // be acknowledged once the branch has moved on: the owner is asked afresh (#2617).
+            if earlier.is_some() && card.key == "weakening" {
+                if let Some(why) = stale_weakening_why(c) {
+                    card.why = why;
+                    earlier = None;
+                }
+            }
             // Asked a second time after being acknowledged once, the agent is not getting
             // anywhere: the owner is told, and the task waits (task 2170).
             if let Some(prev) = earlier.as_deref() {
@@ -11159,6 +11186,51 @@ fn dir_feedback(c: &Ctx, task: TaskId) -> String {
 }
 
 /// The card for a question the agent keeps asking after the owner answered it.
+/// For a `weakening` question of a self-hosting project: `Some(why)` when no owner waiver covers
+/// the branch's current head and diff hash (the earlier answer can no longer take effect),
+/// naming the waived diff and what was added since. `None` when a waiver covers it, or the
+/// project has no weakening rules (then nothing is waived and the earlier answer stands).
+fn stale_weakening_why(c: &Ctx) -> Option<String> {
+    c.project.self_cfg.as_ref()?;
+    let head = git::rev_parse(&c.project.path, &c.branch).ok()?;
+    let hash = crate::selfguard::submission_hash(
+        &c.project.path,
+        &c.project.base_ref(),
+        &c.project.base,
+        &head,
+    )
+    .ok()?;
+    if crate::selfguard::waiver_covers_at(&c.d, c.task, &head, &hash) {
+        return None;
+    }
+    let hold =
+        c.d.store
+            .hold(c.task.0)
+            .ok()
+            .flatten()
+            .filter(|h| h.approved_by.is_some());
+    Some(match hold {
+        Some(h) => {
+            let count = |extra: &[&str]| -> u64 {
+                let range = format!("{}..{}", h.head, head);
+                let mut a = vec!["rev-list", "--count"];
+                a.extend_from_slice(extra);
+                a.push(&range);
+                git::run(&c.project.path, &a)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0)
+            };
+            let (all, merges) = (count(&[]), count(&["--merges"]));
+            format!(
+                "Your earlier waiver was for diff {} and the branch has changed since ({all} commits added, {merges} of them merges from the base), so it no longer covers the diff. The new diff {hash} needs a new waiver.",
+                h.diff_hash
+            )
+        }
+        None => format!("No waiver covers the branch's current diff {hash}, so the earlier answer cannot take effect. It needs a waiver."),
+    })
+}
+
 fn reasked_card(
     card: &mason_adapter_api::card::Card,
     prev: &str,
