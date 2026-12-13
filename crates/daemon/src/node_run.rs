@@ -555,6 +555,11 @@ impl Jobs {
     /// whose prerequisites the mirror lacks is refused with the commits it wants.
     pub fn add_bundle(&self, coord: &str, project: &str, file: &Path) -> Result<(), String> {
         let m = self.mirror_path(coord, project);
+        // One bundle at a time: two suites of a batch send their first bundles together, and two
+        // `git init`s or fetches into one new mirror race (a lost lock refused one bundle, and
+        // that suite ran on the coordinator, s2590).
+        static ADDING: Mutex<()> = Mutex::new(());
+        let _one = ADDING.lock().unwrap_or_else(|e| e.into_inner());
         if !m.join("HEAD").exists() {
             std::fs::create_dir_all(&m).map_err(|e| e.to_string())?;
             git::run(&m, &["init", "-q", "--bare"]).map_err(|e| e.to_string())?;
@@ -2226,6 +2231,55 @@ mod tests {
             sock.display()
         );
         assert!(mason_step_host::host::check_sock_path(&sock).is_ok());
+    }
+
+    /// Two bundles sent at once into a mirror that does not exist yet are both added (s2590): the
+    /// suites of one batch send their first bundles together.
+    #[test]
+    fn two_first_bundles_into_one_new_mirror_are_both_added() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let g = |args: &[&str]| git::run(&repo, args).unwrap();
+        g(&["init", "-q"]);
+        std::fs::write(repo.join("f"), "1").unwrap();
+        g(&["add", "f"]);
+        g(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "one",
+        ]);
+        let bundles: Vec<PathBuf> = ["a", "b"]
+            .iter()
+            .map(|n| {
+                let r = format!("refs/mason/node/{n}");
+                g(&["update-ref", &r, "HEAD"]);
+                let file = t.path().join(format!("{n}.bundle"));
+                g(&["bundle", "create", &file.to_string_lossy(), &r]);
+                file
+            })
+            .collect();
+        for round in 0..8 {
+            let jobs = Jobs::new(&t.path().join(format!("node{round}")));
+            let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+                let hs: Vec<_> = bundles
+                    .iter()
+                    .map(|b| s.spawn(|| jobs.add_bundle("c", "p", b)))
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            let m = jobs.mirror_path("c", "p");
+            for n in ["a", "b"] {
+                let r = format!("refs/mason/node/{n}");
+                assert!(git::ok(&m, &["rev-parse", "--verify", "-q", &r]), "{r}");
+            }
+        }
     }
 
     #[test]
