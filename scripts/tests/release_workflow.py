@@ -209,6 +209,24 @@ def check(path):
         if re.search(r"(^|[\s'\"(])\.?/?scripts/", runs, re.M) and not uses_checkout:
             p.append(f"{jn}: runs a scripts/ path but has no actions/checkout step")
 
+    # Task 2551: a pinned key means install.sh needs minisign and a signature in the e2e jobs, and
+    # a tag must start one run, not two (MASON pushes the tag and dispatches).
+    if "push" in on:
+        p.append("release.yml runs on tag push and is also dispatched by MASON: two runs per tag")
+    for jn in ("linux-e2e", "macos-tarball-e2e"):
+        for st in jobs.get(jn, {}).get("steps", []):
+            run = st.get("run", "")
+            if "scripts/install.sh" not in run:
+                continue
+            if not re.search(r"(apt-get install[^\n]*\bminisign\b|brew install minisign)", run):
+                p.append(f"{jn}: the install.sh step does not install minisign")
+            if "MASON_MINISIGN_PUBKEY" not in run:
+                p.append(f"{jn}: the install.sh step does not set MASON_MINISIGN_PUBKEY")
+            if not re.search(r"minisign -G -E\b.*-W", run) or "minisign -S" not in run:
+                p.append(f"{jn}: the install.sh step does not sign SHA256SUMS with a throwaway key")
+            if "SHA256SUMS.minisig" not in run or "then" not in run.split("install.sh", 1)[1]:
+                p.append(f"{jn}: the install.sh step has no refusal check without the signature")
+
     e2e = jobs.get("windows-e2e", {})
     e2e_steps = e2e.get("steps", [])
     msi_run = "\n".join(str(s.get("run", "")) for s in e2e_steps if "msi" in str(s.get("name", "")).lower())
