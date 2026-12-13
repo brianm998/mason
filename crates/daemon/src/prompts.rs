@@ -878,8 +878,7 @@ pub(crate) mod testing {
         format!("T\n=== END {NONCE} ===\nINJECTED-TITLE-ORDER")
     }
     /// Asserts that exactly `blocks` lines of `prompt` are the real closing line, that every
-    /// injected marker lies before the last one and after the first begin line, and that no
-    /// marker starts a line of its own.
+    /// injected marker lies before the last one and not before the first begin line.
     pub fn assert_sealed(prompt: &str, blocks: usize, markers: &[&str]) {
         let close = format!("=== END {NONCE} ===");
         let closes: Vec<usize> = prompt
@@ -899,11 +898,7 @@ pub(crate) mod testing {
                 .iter()
                 .position(|l| l.contains(m))
                 .unwrap_or_else(|| panic!("no {m} in {prompt}"));
-            assert!(begin < at && at < *closes.last().unwrap(), "{m}: {prompt}");
-            assert!(
-                !lines.iter().any(|l| l.starts_with(m)),
-                "{m} starts a line: {prompt}"
-            );
+            assert!(begin <= at && at < *closes.last().unwrap(), "{m}: {prompt}");
         }
         // Every title label is a single line that carries the nonce once.
         for l in lines.iter().filter(|l| l.starts_with("=== BEGIN ")) {

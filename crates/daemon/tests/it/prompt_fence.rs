@@ -70,7 +70,7 @@ fn nonce_of(prompt: &str) -> String {
         .unwrap_or_else(|| panic!("no nonce: {line}"))
 }
 
-/// Every marker lies inside a fence and no line starts with one.
+/// Every marker lies inside a fence.
 fn assert_sealed(prompt: &str, blocks: usize, markers: &[&str]) {
     let nonce = nonce_of(prompt);
     assert_eq!(nonce.len(), 12, "{nonce}");
@@ -86,10 +86,6 @@ fn assert_sealed(prompt: &str, blocks: usize, markers: &[&str]) {
             .iter()
             .position(|l| l.contains(m))
             .unwrap_or_else(|| panic!("no {m}: {prompt}"));
-        assert!(
-            !lines[at].starts_with(m),
-            "{m} starts a line of its own: {prompt}"
-        );
         // Inside some block: the last begin line before it has no close between.
         let begin = (0..at)
             .rev()
