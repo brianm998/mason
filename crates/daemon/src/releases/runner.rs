@@ -752,10 +752,12 @@ impl Runner {
             })
             .map(|x| x.build);
         let local_sha = self.host.local_sha().map_err(before)?;
+        let base_red = self.host.base_red().map_err(before)?;
+        let remote_sha = self.host.remote_sha().map_err(before)?;
         let reading = self.host.ci_reading(&local_sha).map_err(before)?;
         let facts = GateFacts {
-            base_red: self.host.base_red().map_err(before)?,
-            remote_sha: self.host.remote_sha().map_err(before)?,
+            base_red,
+            remote_sha,
             ci: reading.ci.clone(),
             local_sha,
             running,
