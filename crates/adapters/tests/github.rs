@@ -2039,3 +2039,15 @@ fn doctor_warns_when_the_ci_names_no_workflow_and_no_required_job() {
         .iter()
         .any(|p| p.0.contains("required")));
 }
+
+#[test]
+fn commit_runs_lists_every_run_of_a_sha() {
+    let g = gh("commit_runs.json");
+    let runs = g.gh.commit_runs("abc").unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].workflow, "CI");
+    assert_eq!(runs[0].conclusion.as_deref(), Some("success"));
+    assert_eq!(runs[1].event, "workflow_dispatch");
+    assert_eq!(runs[1].conclusion, None);
+    assert_eq!(runs[1].status, "in_progress");
+}
