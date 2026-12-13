@@ -701,6 +701,7 @@ name = "mason-adapters"
 version = "0.1.0"
 dependencies = [
  "mason-adapter-api",
+ "mason-core",
  "mason-platform",
  "mason-step-host",
  "mason-workspace-hack",

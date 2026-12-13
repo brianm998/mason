@@ -1020,6 +1020,15 @@ pub(crate) fn narrowing_world(log: &std::path::Path) -> lw::W {
 
 /// As [`narrowing_world`] with this schedule.
 pub(crate) fn narrowing_world_on(log: &std::path::Path, text: &str) -> lw::W {
+    narrowing_world_landing(
+        log,
+        text,
+        "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\nnarrow = true\n",
+    )
+}
+
+/// As [`narrowing_world_on`] with this `.mason/landing.toml`.
+pub(crate) fn narrowing_world_landing(log: &std::path::Path, text: &str, landing: &str) -> lw::W {
     let def = format!(
         r#"schema = 1
 start = "develop"
@@ -1047,8 +1056,6 @@ level = "unit"
 "#,
         log = log.display()
     );
-    let landing =
-        "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"cargo\"]\nnarrow = true\n";
     let schedule = |_: &Scratch| text.to_string();
     let manifest =
         |n: &str| format!("[package]\nname = \"{n}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
@@ -1071,59 +1078,10 @@ level = "unit"
     )
 }
 
-// ---- a batch asks for the full test that would let it narrow (s1471) ------------------------
+// ---- a schedule that runs MASON's own suites ------------------------------------------------
 
-const SUITES_SCHEDULE: &str =
+pub(crate) const SUITES_SCHEDULE: &str =
     "[schedule.nightly]\nkind = \"suites\"\nsuites = [\"cargo\"]\nwhen_quiet = \"24h\"\n";
-
-/// A finished red full test of an older commit, with `red` as its red jobs ("" for none).
-fn old_red(d: &Arc<Daemon>, red: &str) {
-    let id = d
-        .store
-        .add_full_test(&mason_store::FullTestRow {
-            project: "scratch".into(),
-            schedule: "nightly".into(),
-            commit: "oldsha".into(),
-            trigger: "nightly".into(),
-            started_ms: 1,
-            ..Default::default()
-        })
-        .unwrap();
-    if !red.is_empty() {
-        d.store.set_full_test_red(id, red).unwrap();
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    d.store.finish_full_test(id, now, "red", "").unwrap();
-}
-
-fn asked_rows(d: &Arc<Daemon>) -> Vec<mason_store::FullTestRow> {
-    let mut rows = d.store.full_tests("scratch", "nightly").unwrap();
-    rows.retain(|r| r.trigger == "batch");
-    rows
-}
-
-#[test]
-fn a_red_with_no_jobs_on_record_asks_for_one_full_test_of_a_tip() {
-    use mason_daemon::ci_schedule::request_full;
-    let dir = tempfile::tempdir().unwrap();
-    let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
-    let pid = w.d.project_id_by_name("scratch").unwrap();
-    old_red(&w.d, "");
-    let p = w.d.project(pid).unwrap();
-    let first = request_full(&w.d, p).unwrap();
-    assert!(first.starts_with("requested a full test of"), "{first}");
-    let second = request_full(&w.d, p).unwrap();
-    assert!(!second.starts_with("requested"), "{second}");
-    wait_for("the requested full test", 120, || {
-        asked_rows(&w.d).iter().any(|r| r.finished_ms > 0)
-    });
-    let third = request_full(&w.d, p).unwrap();
-    assert!(third.contains("ended green"), "{third}");
-    assert_eq!(asked_rows(&w.d).len(), 1);
-}
 
 fn open_row_of(d: &Arc<Daemon>, commit: &str, started: u64) -> u64 {
     d.store

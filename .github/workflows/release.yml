@@ -226,7 +226,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rel"
           cp dist/mason-*.tar.gz dist/SHA256SUMS "$RUNNER_TEMP/rel/"
           # A throwaway key (no password, not the release key) signs this job's SHA256SUMS.
-          minisign -G -E -f -W -p "$RUNNER_TEMP/e2e.pub" -s "$RUNNER_TEMP/e2e.key"
+          minisign -G -f -W -p "$RUNNER_TEMP/e2e.pub" -s "$RUNNER_TEMP/e2e.key"
           minisign -S -s "$RUNNER_TEMP/e2e.key" -m "$RUNNER_TEMP/rel/SHA256SUMS"
           export MASON_MINISIGN_PUBKEY
           MASON_MINISIGN_PUBKEY=$(sed -n 2p "$RUNNER_TEMP/e2e.pub")
@@ -423,7 +423,7 @@ jobs:
           bash scripts/package/checksums.sh "$RUNNER_TEMP/rel"
           brew install minisign
           # A throwaway key (no password, not the release key) signs this job's SHA256SUMS.
-          minisign -G -E -f -W -p "$RUNNER_TEMP/e2e.pub" -s "$RUNNER_TEMP/e2e.key"
+          minisign -G -f -W -p "$RUNNER_TEMP/e2e.pub" -s "$RUNNER_TEMP/e2e.key"
           minisign -S -s "$RUNNER_TEMP/e2e.key" -m "$RUNNER_TEMP/rel/SHA256SUMS"
           export MASON_MINISIGN_PUBKEY
           MASON_MINISIGN_PUBKEY=$(sed -n 2p "$RUNNER_TEMP/e2e.pub")

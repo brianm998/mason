@@ -321,6 +321,11 @@ pub enum Outcome {
     Crash {
         detail: String,
     },
+    /// The agent CLI refused its commands for a reason of the host (a misconfigured sandbox),
+    /// which neither the agent nor the owner can answer. Outranks anything the agent submitted.
+    HostRefusal {
+        detail: String,
+    },
     /// The step host is gone, or never came up. Nothing was judged: the agent CLI
     /// did not crash, its process was lost with the host. Not a failure of the step.
     HostLost {

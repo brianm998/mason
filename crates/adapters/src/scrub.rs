@@ -5,81 +5,7 @@
 //! Over-scrubbing is fine (a 40-digit commit hash goes too); a leak is not.
 
 /// What a redacted key becomes.
-pub const REDACTED: &str = "[redacted]";
-
-/// Prefixes of well-known credential formats, matched at the start of a word.
-const KEY_PREFIXES: &[&str] = &[
-    "sk-",
-    "sk_",
-    "pk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "xoxs-",
-    "AKIA",
-    "ASIA",
-    "AIza",
-    "eyJ",
-    "rk_",
-    "key-",
-    "ya29.",
-];
-
-/// Shortest word with a known prefix that counts as a key.
-const MIN_PREFIXED: usize = 12;
-/// A word of this many letters and digits (one unbroken run) is taken for a key.
-const MIN_OPAQUE: usize = 32;
-
-fn word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+')
-}
-
-fn looks_like_key(word: &str) -> bool {
-    let w = word.trim_matches(|c| matches!(c, '.' | '-'));
-    if w.len() >= MIN_PREFIXED && KEY_PREFIXES.iter().any(|p| w.starts_with(p)) {
-        return true;
-    }
-    // An unbroken run of letters, digits and `_` with no separator: a UUID or a dotted
-    // version never has one this long.
-    w.split(['-', '.']).any(|part| {
-        part.len() >= MIN_OPAQUE
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '+')
-    })
-}
-
-fn scrub_keys(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if !word.is_empty() {
-            if looks_like_key(word) {
-                out.push_str(REDACTED);
-            } else {
-                out.push_str(word);
-            }
-            word.clear();
-        }
-    };
-    for c in text.chars() {
-        if word_char(c) {
-            word.push(c);
-        } else {
-            flush(&mut word, &mut out);
-            out.push(c);
-        }
-    }
-    flush(&mut word, &mut out);
-    out
-}
+pub const REDACTED: &str = mason_core::redact::MARKER;
 
 /// Replace each of `paths` (longest first) by its stand-in, then the home directory forms
 /// `/Users/<name>` and `/home/<name>`.
@@ -128,7 +54,7 @@ pub fn path_map(extra: &[(&std::path::Path, &str)]) -> Vec<(String, String)> {
 
 /// One text, scrubbed.
 pub fn scrub(text: &str, paths: &[(String, String)]) -> String {
-    scrub_keys(&scrub_paths(text, paths))
+    mason_core::redact::secrets(&scrub_paths(text, paths)).0
 }
 
 #[cfg(test)]
@@ -184,5 +110,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["cwd"], "/Users/user/git/x");
         assert_eq!(v["key"], REDACTED);
+    }
+
+    #[test]
+    fn url_credentials_go() {
+        let t = scrub(&["https://u:", "pw-9", "@example.invalid/r"].concat(), &[]);
+        assert_eq!(t, "https://[secret]@example.invalid/r");
     }
 }
