@@ -288,6 +288,25 @@ impl Runtimes {
         atomic_write(&self.root.join("current"), sha)
     }
 
+    /// A rollback: `to` becomes the runtime that starts and `previous` is left alone (it is
+    /// cleared when it names `to`), so it never names the build just rolled back from (#2382).
+    pub fn roll_back_to(&self, to: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.root)?;
+        if self.previous().as_deref() == Some(to) {
+            let _ = std::fs::remove_file(self.root.join("previous"));
+        }
+        atomic_write(&self.root.join("current"), to)
+    }
+
+    /// Which crash rule last rolled a build back (`short`, `long` or `incompatible`).
+    pub fn rollback_rule(&self) -> Option<String> {
+        self.read("rollback_rule")
+    }
+
+    pub fn set_rollback_rule(&self, rule: &str) {
+        let _ = atomic_write(&self.root.join("rollback_rule"), rule);
+    }
+
     /// Complete means built, copied and marked: a half-copied directory never counts.
     pub fn is_ready(&self, sha: &str) -> bool {
         self.dir(sha).join("READY").is_file()
@@ -1173,6 +1192,184 @@ pub fn crashes_in(log: &[Boot], sha: &str, now_ms: u64, window_ms: u64) -> usize
 
 pub const CRASH_LIMIT: usize = 3;
 pub const CRASH_WINDOW_MS: u64 = 5 * 60 * 1000;
+/// The long rule: this many unclean exits of one runtime in [`LONG_CRASH_WINDOW_MS`] roll it
+/// back, whether or not it was marked healthy in between.
+pub const LONG_CRASH_LIMIT: usize = 5;
+pub const LONG_CRASH_WINDOW_MS: u64 = 60 * 60 * 1000;
+
+/// Pure: unclean exits of `sha` within the window. A `start` not followed by `stopped`,
+/// `refused` or `incompatible` before the next start (or the end of the log, as a new start is
+/// about to be recorded) is one; `healthy` does not clear it.
+pub fn unclean_in(log: &[Boot], sha: &str, now_ms: u64, window_ms: u64) -> usize {
+    let mut open: Option<u64> = None;
+    let mut dead: Vec<u64> = vec![];
+    for b in log.iter().filter(|b| b.sha == sha) {
+        match b.event.as_str() {
+            "start" => {
+                dead.extend(open.replace(b.at_ms));
+            }
+            "stopped" | "refused" | "incompatible" => open = None,
+            _ => {}
+        }
+    }
+    dead.extend(open);
+    dead.iter()
+        .filter(|t| now_ms.saturating_sub(**t) <= window_ms)
+        .count()
+}
+
+/// Which crash rule has fired for `sha`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// Three unhealthy starts in five minutes.
+    Short,
+    /// Five unclean exits in an hour.
+    Long,
+}
+
+impl Rule {
+    pub fn name(self) -> &'static str {
+        match self {
+            Rule::Short => "short",
+            Rule::Long => "long",
+        }
+    }
+
+    pub fn says(self) -> &'static str {
+        match self {
+            Rule::Short => "crashed three times in five minutes",
+            Rule::Long => "exited uncleanly five times in an hour",
+        }
+    }
+}
+
+pub fn crash_rule(log: &[Boot], sha: &str, now_ms: u64) -> Option<Rule> {
+    if crashes_in(log, sha, now_ms, CRASH_WINDOW_MS) >= CRASH_LIMIT {
+        Some(Rule::Short)
+    } else if unclean_in(log, sha, now_ms, LONG_CRASH_WINDOW_MS) >= LONG_CRASH_LIMIT {
+        Some(Rule::Long)
+    } else {
+        None
+    }
+}
+
+/// How far a start got. A runtime is healthy only after every one of these, then a delay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Milestone {
+    StoreOpen,
+    Recovered,
+    Admitted,
+    Serving,
+}
+
+pub const MILESTONES: [Milestone; 4] = [
+    Milestone::StoreOpen,
+    Milestone::Recovered,
+    Milestone::Admitted,
+    Milestone::Serving,
+];
+
+impl Milestone {
+    pub fn name(self) -> &'static str {
+        match self {
+            Milestone::StoreOpen => "store-open",
+            Milestone::Recovered => "recovered",
+            Milestone::Admitted => "admitted",
+            Milestone::Serving => "serving",
+        }
+    }
+
+    /// The `boots.log` event for it.
+    pub fn event(self) -> String {
+        format!("reached-{}", self.name())
+    }
+}
+
+/// Pure: when a start is due to be marked healthy. `None` until every milestone is in and the
+/// delay after the last one (and after `started_ms`) has passed at `now_ms`; then the time it
+/// became due.
+pub fn healthy_due(
+    reached: &[(Milestone, u64)],
+    started_ms: u64,
+    now_ms: u64,
+    after: Duration,
+) -> Option<u64> {
+    let mut last = started_ms;
+    for m in MILESTONES {
+        last = last.max(reached.iter().find(|(r, _)| *r == m)?.1);
+    }
+    let due = last.saturating_add(after.as_millis() as u64);
+    (now_ms >= due).then_some(due)
+}
+
+/// The last milestone a start reached, from its `reached-*` lines after its `start` line.
+pub fn last_milestone(log: &[Boot], sha: &str) -> Option<String> {
+    let mut last: Option<String> = None;
+    for b in log.iter().filter(|b| b.sha == sha) {
+        if b.event == "start" {
+            last = None;
+        } else if let Some(m) = b.event.strip_prefix("reached-") {
+            last = Some(m.to_string());
+        }
+    }
+    last
+}
+
+struct Tracker {
+    boots: Boots,
+    sha: String,
+    after: Duration,
+    store: PathBuf,
+    started_ms: u64,
+    reached: std::sync::Mutex<Vec<(Milestone, u64)>>,
+}
+
+static TRACKER: std::sync::OnceLock<Tracker> = std::sync::OnceLock::new();
+
+/// A managed daemon (one run from `runtimes/<sha>/`) starts watching its own progress: each
+/// milestone is written to `boots.log`, and `healthy` once all are in and `after` has passed
+/// with the daemon still running.
+pub fn track_health(data_dir: &Path, sha: &str, after: Duration, store: PathBuf) {
+    let t = Tracker {
+        boots: Boots::new(&Runtimes::new(data_dir)),
+        sha: sha.to_string(),
+        after,
+        store,
+        started_ms: now_ms(),
+        reached: Default::default(),
+    };
+    if TRACKER.set(t).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("healthy".into())
+        .spawn(|| {
+            let Some(t) = TRACKER.get() else { return };
+            loop {
+                let seen = t.reached.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if healthy_due(&seen, t.started_ms, now_ms(), t.after).is_some() {
+                    // The schema the database was at while this build ran: what a build with
+                    // no COMPAT record can be said to read (#2376).
+                    let schema = mason_store::db_needs(&t.store).ok().map(|(v, _)| v);
+                    t.boots.record_with(now_ms(), &t.sha, "healthy", schema);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+}
+
+/// The running daemon reports a milestone (a no-op unless it is a managed runtime).
+pub fn reached(m: Milestone) {
+    let Some(t) = TRACKER.get() else { return };
+    let mut r = t.reached.lock().unwrap_or_else(|e| e.into_inner());
+    if r.iter().any(|(x, _)| *x == m) {
+        return;
+    }
+    let at = now_ms();
+    r.push((m, at));
+    t.boots.record(at, &t.sha, &m.event());
+}
 
 /// What a runtime can read, or what a database needs: the schema version and the event kinds.
 /// A build's `COMPAT` file is its own; a database's comes from [`mason_store::db_needs`].
@@ -1320,12 +1517,18 @@ pub fn decide(
     cands: &[Candidate],
     backup: Option<(&Path, &Needs)>,
 ) -> Decision {
-    let crashes = crashes_in(log, current, now_ms, CRASH_WINDOW_MS);
+    let crashes = crashes_in(log, current, now_ms, CRASH_WINDOW_MS).max(unclean_in(
+        log,
+        current,
+        now_ms,
+        LONG_CRASH_WINDOW_MS,
+    ));
+    let tripped = crash_rule(log, current, now_ms).is_some();
     let refused = log
         .iter()
         .rfind(|b| b.sha == current)
         .is_some_and(|b| b.event == "incompatible");
-    if crashes < CRASH_LIMIT && !refused {
+    if !tripped && !refused {
         return Decision::Run(current.into());
     }
     let usable: Vec<&Candidate> = cands.iter().filter(|c| c.ready && !c.bad).collect();
@@ -3352,6 +3555,115 @@ mod tests {
             plain("new", Some("old"), &log, 3 * m),
             Decision::RollBack { .. }
         ));
+    }
+
+    #[test]
+    fn healthy_waits_for_every_milestone_then_the_delay() {
+        let after = Duration::from_millis(30_000);
+        let mut r = vec![(Milestone::StoreOpen, 100), (Milestone::Recovered, 200)];
+        assert_eq!(healthy_due(&r, 0, 1_000_000, after), None);
+        r.push((Milestone::Admitted, 300));
+        assert_eq!(healthy_due(&r, 0, 1_000_000, after), None);
+        r.push((Milestone::Serving, 400));
+        assert_eq!(healthy_due(&r, 0, 30_399, after), None);
+        assert_eq!(healthy_due(&r, 0, 30_400, after), Some(30_400));
+        assert_eq!(healthy_due(&r, 0, 99_999, Duration::ZERO), Some(400));
+    }
+
+    fn unclean(n: u64, healthy_between: bool) -> Vec<Boot> {
+        let m = 60_000;
+        let mut log = vec![];
+        for i in 0..n {
+            log.push(boot(i * 10 * m, "new", "start"));
+            if healthy_between {
+                log.push(boot(i * 10 * m + 1, "new", "healthy"));
+            }
+        }
+        log
+    }
+
+    #[test]
+    fn five_unclean_exits_in_an_hour_roll_back_even_when_healthy_between() {
+        let m = 60_000;
+        // Starts ten minutes apart: the short rule never sees three.
+        let log = unclean(5, true);
+        assert_eq!(crash_rule(&log, "new", 45 * m), Some(Rule::Long));
+        assert_eq!(
+            plain("new", Some("old"), &log, 45 * m),
+            Decision::RollBack {
+                from: "new".into(),
+                to: "old".into()
+            }
+        );
+        let log = unclean(4, true);
+        assert_eq!(crash_rule(&log, "new", 35 * m), None);
+        assert_eq!(
+            plain("new", Some("old"), &log, 35 * m),
+            Decision::Run("new".into())
+        );
+        // A clean stop clears the start before it.
+        let mut log = unclean(5, true);
+        log.insert(2, boot(2, "new", "stopped"));
+        assert_eq!(crash_rule(&log, "new", 45 * m), None);
+        // Outside the hour they no longer count.
+        assert_eq!(crash_rule(&unclean(5, false), "new", 200 * m), None);
+        // The short rule is as before.
+        assert_eq!(crash_rule(&crashed("new"), "new", 3 * m), Some(Rule::Short));
+    }
+
+    #[test]
+    fn decide_never_rolls_back_to_a_bad_build() {
+        let log = crashed("old");
+        let mut bad = cand("new", 5, &["a"]);
+        bad.bad = true;
+        let n = needs(5, &["a"]);
+        let d = decide("old", Some("new"), &log, 3 * 60_000, Some(&n), &[bad], None);
+        assert!(!matches!(d, Decision::RollBack { .. }), "{d:?}");
+        let mut bad = cand("new", 5, &["a"]);
+        bad.bad = true;
+        let d = decide("old", Some("new"), &log, 3 * 60_000, None, &[bad], None);
+        assert!(!matches!(d, Decision::RollBack { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn a_rollback_leaves_previous_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = Runtimes::new(d.path());
+        rt.set_current("aaa").unwrap();
+        rt.set_current("bbb").unwrap();
+        rt.mark_bad("bbb");
+        rt.roll_back_to("aaa").unwrap();
+        assert_eq!(rt.current().as_deref(), Some("aaa"));
+        assert_ne!(rt.previous().as_deref(), Some("bbb"));
+        assert!(rt.bad().contains(&"bbb".to_string()));
+        for sha in ["aaa", "bbb"] {
+            std::fs::create_dir_all(rt.dir(sha)).unwrap();
+            std::fs::write(rt.dir(sha).join("READY"), "").unwrap();
+        }
+        let log = crashed("aaa");
+        let d = decide(
+            "aaa",
+            rt.previous().as_deref(),
+            &log,
+            3 * 60_000,
+            None,
+            &rt.candidates("aaa"),
+            None,
+        );
+        assert!(!matches!(d, Decision::RollBack { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn the_last_milestone_is_read_from_the_log() {
+        let log = vec![
+            boot(0, "x", "start"),
+            boot(1, "x", "reached-store-open"),
+            boot(2, "x", "start"),
+            boot(3, "x", "reached-store-open"),
+            boot(4, "x", "reached-recovered"),
+        ];
+        assert_eq!(last_milestone(&log, "x").as_deref(), Some("recovered"));
+        assert_eq!(last_milestone(&log[..1], "x"), None);
     }
 
     #[test]

@@ -1821,6 +1821,11 @@ mod tests {
         let n = env.len();
         provide_in(&data, None, runner, &w, "run/1", &mut env);
         assert_eq!(env.len(), n);
+        // The runner named through the gate directory is still the runner (#2380).
+        let gated = "bash \"${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh\"";
+        let mut env2 = vec![("MASON_BASE".to_string(), "HEAD".to_string())];
+        provide_in(&data, None, gated, &w, "run/2", &mut env2);
+        assert!(env2.iter().any(|(k, _)| k == SELECTION_ENV));
     }
 
     #[test]
