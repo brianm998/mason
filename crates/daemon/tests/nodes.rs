@@ -1024,14 +1024,16 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
     assert!(w.on_main("a/x1.txt") && w.on_main("b/x2.txt"));
     // The suites ran on the node (the marker is written only where `MASON_NODE` is set).
     let text = std::fs::read_to_string(&ran).unwrap_or_default();
-    for suite in ["alpha", "beta"] {
-        let on_node = text.lines().any(|l| l == suite);
-        assert!(
-            on_node,
-            "suite {suite} did not run on the node (it ran on the coordinator or not at all); \
-             suites that ran on the node: {text:?}"
-        );
-    }
+    assert!(
+        text.lines().any(|l| l == "alpha"),
+        "suite alpha did not run on the node (it ran on the coordinator or not at all); \
+         suites that ran on the node: {text:?}"
+    );
+    assert!(
+        text.lines().any(|l| l == "beta"),
+        "suite beta did not run on the node (it ran on the coordinator or not at all); \
+         suites that ran on the node: {text:?}"
+    );
     // The node has no way to push: no remote in its mirror or its slots.
     let node_dir = sb.data_dir.join("node");
     let mut remotes = vec![];
