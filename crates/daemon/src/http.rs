@@ -6709,9 +6709,11 @@ pub fn render_logs(d: &Daemon, task: u64) -> String {
             "=== step run {run} ({kind}{again}) [{}] ===\n",
             h.info.id
         ));
-        let raw =
-            String::from_utf8_lossy(&std::fs::read(h.info.dir.join("journal")).unwrap_or_default())
-                .to_string();
+        // Served redacted, whether the host is live or archived (task 2415).
+        let raw = mason_core::redact::secrets(&String::from_utf8_lossy(
+            &std::fs::read(h.info.dir.join("journal")).unwrap_or_default(),
+        ))
+        .0;
         out.push_str(&if kind != "agent" {
             raw
         } else {
