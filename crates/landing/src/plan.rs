@@ -626,8 +626,14 @@ pub fn pin_sub_batches(
 ) -> SubFound {
     if let Some(s) = suspect.filter(|s| ids.len() > 1 && ids.contains(s)) {
         if (ops.probe)(&[vec![s]]).first().copied().unwrap_or(false) {
+            // Red alone: ask the base alone too, so a red base is not blamed on the suspect.
+            let pin = if (ops.probe)(&[vec![]]).first().copied().unwrap_or(false) {
+                Pin::Base
+            } else {
+                Pin::Groups(vec![vec![s]])
+            };
             return SubFound {
-                pin: Pin::Groups(vec![vec![s]]),
+                pin,
                 landed: vec![],
                 interacts: vec![],
             };
@@ -1374,6 +1380,20 @@ mod tests {
     }
 
     #[test]
+    fn a_suspect_red_alone_asks_the_base_and_a_red_base_is_not_blamed_on_it() {
+        let (f, log) = subs(&[1, 2, 3], &[2], &[], true, false, Some(2));
+        assert_eq!(f.pin, Pin::Base);
+        assert_eq!(log, vec!["probe [2]", "probe []"]);
+    }
+
+    #[test]
+    fn a_suspect_red_alone_on_a_green_base_is_blamed_alone() {
+        let (f, log) = subs(&[1, 2, 3], &[2], &[], false, false, Some(2));
+        assert_eq!(f.pin, Pin::Groups(vec![vec![2]]));
+        assert_eq!(log, vec!["probe [2]", "probe []"]);
+    }
+
+    #[test]
     fn a_green_half_lands_before_its_red_sibling_is_searched() {
         let (f, log) = subs(&[1, 2, 3, 4], &[3], &[], false, false, None);
         assert_eq!(f.pin, Pin::Groups(vec![vec![3]]));
@@ -1454,7 +1474,7 @@ mod tests {
     fn the_suspect_red_alone_is_all_that_runs() {
         let (f, log) = subs(&[1, 2, 3, 4], &[3], &[], false, false, Some(3));
         assert_eq!(f.pin, Pin::Groups(vec![vec![3]]));
-        assert_eq!(log, vec!["probe [3]"]);
+        assert_eq!(log, vec!["probe [3]", "probe []"]);
     }
 
     #[test]
