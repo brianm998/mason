@@ -167,6 +167,12 @@ public final class MonitorModel {
     /// The LLM routing mode (`GET /llm/routing`), empty until the daemon has said (or if it is older).
     public var providerRouting = ""
     public var providerNotice: String?
+    /// Projects with a standing approval of protected-file changes (#2497).
+    public var standingApprovals: [StandingApproval] = []
+    /// Always allow pressed, not yet confirmed.
+    public var standingAsk: StandingAsk?
+    public var standingNotice: String?
+    @ObservationIgnored var lastStandingRefresh = Date.distantPast
     /// The connection is down and being retried: the daemon is restarting or has
     /// not answered. Shown as "reconnecting", never as a hard error.
     public var reconnecting = false
@@ -578,6 +584,10 @@ public final class MonitorModel {
         if connected, now.timeIntervalSince(lastClaim) >= Self.claimEvery {
             lastClaim = now
             raw("POST", "/announce/claim", json: announcer.claimBody(client: clientId))
+        }
+        if connected, now.timeIntervalSince(lastStandingRefresh) >= 15 {
+            lastStandingRefresh = now
+            refreshStandingApprovals()
         }
     }
     @ObservationIgnored private var lastClaim = Date.distantPast
@@ -1938,6 +1948,7 @@ public final class MonitorModel {
         if r.id.hasPrefix("np-") { handleNewProject(result: r) }
         if r.id.hasPrefix("release-") { handleReleases(r) }
         if r.id.hasPrefix("prov-") { handleProviders(r) }
+        if r.id.hasPrefix("standing-") { handleStanding(r) }
         handleReleaseCleanup(result: r)
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }
         if r.id.hasPrefix("session:"), let task = UInt64(r.id.dropFirst("session:".count)) {

@@ -389,16 +389,9 @@ fn main() {
     mason_daemon::stable_app::relaunch_in_bundle(&cfg);
     mason_daemon::stable_app::check_at_start(&cfg);
     if let Some(sha) = &cfg.runtime_sha {
-        use mason_daemon::update::{Boots, Runtimes};
-        let boots = Boots::new(&Runtimes::new(&cfg.data_dir));
-        let (sha, after, store) = (sha.clone(), cfg.healthy_after, cfg.store_path());
-        std::thread::spawn(move || {
-            std::thread::sleep(after);
-            // The schema the database was at while this build ran: what a build with no
-            // COMPAT record can be said to read (#2376).
-            let schema = mason_store::db_needs(&store).ok().map(|(v, _)| v);
-            boots.record_with(mason_daemon::daemon::now_ms(), &sha, "healthy", schema);
-        });
+        // Healthy is marked by the running daemon, after its milestones (#2382).
+        mason_daemon::update::track_health(&cfg.data_dir, sha, cfg.healthy_after, cfg.store_path());
+        spawn_serving_probe(cfg.info_path());
     }
     // One event loop, as the design says (Part 2): it only dispatches. Anything
     // that blocks belongs on a pool, and the watchdog proves nothing blocks it.
@@ -554,6 +547,40 @@ fn stranded_exit(rt: &mason_daemon::update::Runtimes, from: &str, why: &str, sch
     std::process::exit(mason_daemon::daemon::INCOMPATIBLE_EXIT);
 }
 
+/// Answers "the server is up" for the health mark: once the daemon announces itself in
+/// `daemon.json` (with its own pid), a request to its `/status` over loopback must get an HTTP
+/// reply, as a client's would.
+fn spawn_serving_probe(info: std::path::PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("serving-probe".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let Some(port) = std::fs::read_to_string(&info)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .filter(|v| v["pid"].as_u64() == Some(u64::from(std::process::id())))
+                .and_then(|v| v["port"].as_u64())
+            else {
+                continue;
+            };
+            use std::io::{Read, Write};
+            let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port as u16)) else {
+                continue;
+            };
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+            if c.write_all(b"GET /status HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+                .is_err()
+            {
+                continue;
+            }
+            let mut head = [0u8; 5];
+            if c.read_exact(&mut head).is_ok() && &head == b"HTTP/" {
+                mason_daemon::update::reached(mason_daemon::update::Milestone::Serving);
+                return;
+            }
+        });
+}
+
 /// What one try at starting the chosen runtime came to.
 enum Started {
     /// Nothing usable to start (no current runtime, or it would not start): run this build.
@@ -602,13 +629,17 @@ fn managed_once(cfg: &DaemonConfig) -> Started {
         Decision::RollBack { from, to } => {
             rt.mark_bad(&from);
             rt.record_rollback(&from, &to, now);
-            let _ = rt.set_current(&to);
+            let _ = rt.roll_back_to(&to);
+            let rule = mason_daemon::update::crash_rule(&boots.all(), &from, now);
+            rt.set_rollback_rule(rule.map_or("incompatible", |r| r.name()));
+            let said = rule.map_or("could not read the database", |r| r.says());
             rt.leave_alert(&format!(
-                "{} crashed three times in five minutes, or could not read the database, and was rolled back to {}",
+                "{} {said} ({} rule) and was rolled back to {}",
                 &from[..from.len().min(12)],
+                rule.map_or("incompatible", |r| r.name()),
                 &to[..to.len().min(12)]
             ));
-            eprintln!("masond: {from} crashed three times in five minutes: rolling back to {to}");
+            eprintln!("masond: {from} {said}: rolling back to {to}");
             to
         }
         Decision::RunAnyway { sha, crashes } => {
@@ -634,7 +665,8 @@ fn managed_once(cfg: &DaemonConfig) -> Started {
                 Ok((stranded, lost, kept)) => {
                     rt.mark_bad(&from);
                     rt.record_rollback(&from, &to, now);
-                    let _ = rt.set_current(&to);
+                    let _ = rt.roll_back_to(&to);
+                    rt.set_rollback_rule("incompatible");
                     let kept_schema = backup_needs.as_ref().map_or(0, |n| n.schema);
                     rt.leave_alert(&format!(
                         "no runtime can read the database (it is at schema {schemas}): {why}. The live database was set aside as {} (last event {lost}); the pre-takeover backup {} (schema {kept_schema}, last event {kept}) was restored, so {} event(s) are lost. Running {}.",
