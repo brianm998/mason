@@ -5,6 +5,7 @@
 //! have all landed does not hold landing.
 
 use crate::support;
+use mason_core::TaskId;
 use mason_daemon::update_plan;
 use support::lw::*;
 use support::*;
