@@ -369,8 +369,15 @@ fn words(text: &str) -> (String, usize) {
         if i - s < 12 {
             continue;
         }
-        if let Some(rep) = chunk(&text[s..i]) {
-            out.push_str(&text[last..s]);
+        // In JSON an escaped newline glues its letter to the next word: `\nghp_...`.
+        let escaped = s > 0 && b[s - 1] == b'\\' && matches!(b[s], b'n' | b'r' | b't');
+        let found = chunk(&text[s..i]).map(|r| (s, r)).or_else(|| {
+            escaped
+                .then(|| chunk(&text[s + 1..i]).map(|r| (s + 1, r)))
+                .flatten()
+        });
+        if let Some((at, rep)) = found {
+            out.push_str(&text[last..at]);
             out.push_str(&rep);
             last = i;
             n += 1;
@@ -477,6 +484,13 @@ mod tests {
              https://github.com/org/repo/pull/12 ssh://git@github.com/x/y.git";
         let (out, n) = secrets(text);
         assert_eq!((out.as_str(), n), (text, 0));
+    }
+
+    #[test]
+    fn a_prefixed_key_after_a_json_newline_goes() {
+        let jwt = ["ey", "JhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxIn0.", "c2ln"].concat();
+        let (out, _) = secrets(&format!(r#"{{"text":"a\n{jwt}\nb"}}"#));
+        assert_eq!(out, r#"{"text":"a\n[secret]\nb"}"#);
     }
 
     #[test]
