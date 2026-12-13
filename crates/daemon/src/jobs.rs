@@ -1335,6 +1335,25 @@ fn get_lease(c: &Ctx) -> Result<(), ()> {
     }
 }
 
+/// The gate before every session start in the agent loop, lease held or not. With the
+/// slot already held, a hold on the account gives it back and waits in [`get_lease`]
+/// (gate first, then lease, then launch); an open account launches at once.
+fn relaunch_gate(c: &Ctx) -> Result<(), ()> {
+    let have = c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if have
+        && !matches!(
+            crate::holds::gate(&c.d, &c.project.account, c.task.0),
+            crate::holds::Gate::Wait(_)
+        )
+    {
+        return Ok(());
+    }
+    if have {
+        c.release_lease();
+    }
+    get_lease(c)
+}
+
 /// Wait for this step's resources (Part 7). Says why in the task's wait, once,
 /// and ends the wait when they are granted.
 fn acquire(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
@@ -8230,7 +8249,9 @@ fn settle_all(
             return None;
         }
         // A session that ended while its slot was given back for a command takes one first.
-        if c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_none() && get_lease(c).is_err() {
+        // A held lease does not skip the hold gate: a pause that began while the task was
+        // parked still stops this launch (#2604).
+        if relaunch_gate(c).is_err() {
             return None;
         }
         if fresh {
