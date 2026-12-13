@@ -71,6 +71,7 @@ mod critic;
 mod deadline_extension;
 mod debt_moot;
 mod debt_settle;
+mod debt_settle_thread;
 mod deferred_answer;
 mod definitions;
 mod deps_schedule;

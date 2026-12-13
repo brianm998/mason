@@ -8482,14 +8482,10 @@ fn base_tip(p: &crate::config::ProjectCfg) -> Option<String> {
     })
 }
 
-/// `git merge-base --is-ancestor`, kept by commit.
+/// `git merge-base --is-ancestor`, answered from the ancestor set of `b` that one `git
+/// rev-list` listed ([`crate::anc`]); no git process per pair.
 fn is_anc(repo: &std::path::Path, a: &str, b: &str) -> bool {
-    memo(
-        format!("anc\0{}\0{a}\0{b}", repo.display()),
-        &[a, b],
-        || git::is_ancestor(repo, a, b).then(String::new),
-    )
-    .is_some()
+    crate::anc::is_ancestor(repo, a, b)
 }
 
 /// The commit on the base's first-parent line that holds the task's commit `landed`: a merge
@@ -8884,10 +8880,71 @@ fn moot_reason(
 /// skipped counts too, unless the debt's own task touched a skipped test; the skipped tests
 /// are written in `how`. The proof is written on the debt. Returns how many were closed.
 pub fn settle_debts(d: &Arc<Daemon>) -> usize {
+    settle_debts_counting(d).0
+}
+
+/// What a debt's proof reads, as one number: the tip, the commit its task landed, its own
+/// record, and, per suite, the greens, the greens with skips, the red record, the known-red
+/// ledger and the landing batches' runs. `None` when a read failed (the debt is then looked at).
+fn proof_inputs(
+    d: &Arc<Daemon>,
+    row: &mason_store::DebtRow,
+    suites: &[Suite],
+    tip: &str,
+    landed: &str,
+) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        tip,
+        landed,
+        &row.reason,
+        row.red_streak,
+        &row.red_tests,
+        row.attempts,
+        row.tried_at,
+    )
+        .hash(&mut h);
+    for s in suites {
+        s.name.hash(&mut h);
+        d.store
+            .suite_green_bases(&row.project, &s.name)
+            .ok()?
+            .hash(&mut h);
+        d.store
+            .suite_skip_green_bases(&row.project, &s.name)
+            .ok()?
+            .hash(&mut h);
+        d.store.suite_red(&row.project, &s.name).ok()?.hash(&mut h);
+        for k in crate::knownred::known_for(&d.store, &s.name) {
+            k.test.hash(&mut h);
+        }
+    }
+    d.store
+        .green_batch_runs_with(&row.project, row.task)
+        .ok()?
+        .hash(&mut h);
+    Some(h.finish())
+}
+
+type SettleSeen = std::collections::HashMap<(usize, u64), (u64, std::time::Instant)>;
+
+/// The debts [`settle_debts_counting`] looked at, by daemon and debt, with the inputs of their
+/// last look that closed nothing and when it was. A debt whose inputs are the same is not
+/// looked at again until an hour has passed (the hour bounds what an input missed here could
+/// delay). Lost on a restart: the first pass looks at everything.
+static SETTLE_SEEN: Mutex<Option<SettleSeen>> = Mutex::new(None);
+const SETTLE_SEEN_FOR: Duration = Duration::from_secs(3600);
+
+/// [`settle_debts`], and how many open debts it skipped because nothing their proof reads
+/// changed since the last pass that found nothing to close.
+pub fn settle_debts_counting(d: &Arc<Daemon>) -> (usize, usize) {
     let Ok(rows) = d.store.debts(None, true) else {
-        return 0;
+        return (0, 0);
     };
-    let mut closed = 0;
+    let me = Arc::as_ptr(d) as usize;
+    let open: std::collections::HashSet<u64> = rows.iter().map(|r| r.id).collect();
+    let (mut closed, mut skipped) = (0, 0);
     for row in rows {
         let Some(pid) = d.project_id_by_name(&row.project) else {
             continue;
@@ -8923,11 +8980,33 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
         let Some(landed) = debt_landed(d, &p, &row, &tip) else {
             continue;
         };
+        let inputs = proof_inputs(d, &row, &suites, &tip, &landed);
+        let unchanged = inputs.is_some_and(|i| {
+            SETTLE_SEEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|m| m.get(&(me, row.id)))
+                .is_some_and(|(j, at)| *j == i && at.elapsed() < SETTLE_SEEN_FOR)
+        });
+        if unchanged {
+            skipped += 1;
+            continue;
+        }
         let mut proofs = vec![];
         for s in &suites {
             match suite_settled(d, &p, &row, &s.name, &landed, &tip) {
                 Some(x) => proofs.push(x),
                 None => break,
+            }
+        }
+        if proofs.len() != suites.len() {
+            if let Some(i) = inputs {
+                SETTLE_SEEN
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .insert((me, row.id), (i, std::time::Instant::now()));
             }
         }
         if proofs.len() == suites.len() {
@@ -8942,7 +9021,42 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
             }
         }
     }
-    closed
+    if let Some(m) = SETTLE_SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        m.retain(|(who, id), _| *who != me || open.contains(id));
+    }
+    (closed, skipped)
+}
+
+/// Ask the debt-settle loop to look at the open debts: new greens were recorded.
+pub fn request_settle(d: &Daemon) {
+    d.debt_settle_wake.store(true, Ordering::SeqCst);
+}
+
+/// The least time between two passes of the debt-settle loop.
+const SETTLE_GAP: Duration = Duration::from_secs(120);
+
+/// Settle the open debts on a thread of their own (s2700), after [`request_settle`]. The
+/// CI-watch thread records greens and moves on: with hundreds of debts a settling pass took
+/// half an hour there, and every project's CI freeze was set and lifted that late.
+pub fn spawn_debt_settle(d: &Arc<Daemon>) {
+    crate::bg::spawn_loop(d, "debt-settle", move |weak| {
+        crate::bg::sleep(Duration::from_millis(500));
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        if !d.debt_settle_wake.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        let (closed, skipped) = settle_debts_counting(&d);
+        tracing::info!(closed, skipped, "debt-settle pass");
+        drop(d);
+        crate::bg::sleep(SETTLE_GAP);
+        true
+    });
 }
 
 /// The error of a payment that stopped waiting because its daemon is shutting down or its debt
@@ -9355,8 +9469,8 @@ fn glob_match(pat: &str, text: &str) -> bool {
 /// Record suites green from the base branch's own CI runs (#774). A suite with `ci_jobs` is
 /// green at a finished run's commit when every listed job pattern matches at least one job of
 /// that run and every job it matches succeeded. Looks at the newest ten finished runs, skips a
-/// commit already recorded, and settles the debts the new greens cover. Returns how many greens
-/// it recorded.
+/// commit already recorded, and asks the debt-settle loop to settle the debts the new greens
+/// cover. Returns how many greens it recorded.
 pub fn record_ci_greens(
     d: &Arc<Daemon>,
     pid: ProjectId,
@@ -9420,7 +9534,8 @@ pub fn record_ci_greens(
         }
     }
     if recorded > 0 {
-        settle_debts(d);
+        // The debts they cover are settled by the debt-settle loop, not on this thread.
+        request_settle(d);
     }
     recorded
 }
