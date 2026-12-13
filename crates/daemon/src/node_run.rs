@@ -1606,7 +1606,12 @@ pub fn job_env(
     }
     for (k, v) in &job.env {
         if k.starts_with("MASON_") && !DROP.contains(&k.as_str()) {
-            put(k, v.clone());
+            // The base's gate scripts are in the snapshot (#2380): a relative path is the slot's.
+            if k == crate::gates::ENV && !v.starts_with('/') {
+                put(k, slot.join(v).to_string_lossy().into_owned());
+            } else {
+                put(k, v.clone());
+            }
         }
     }
     put("MASON_WORKTREE", slot.to_string_lossy().into_owned());
