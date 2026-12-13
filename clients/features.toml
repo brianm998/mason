@@ -1162,9 +1162,9 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 description = "Every control whose effect masond reports (provider pause and resume, order, policy, routing, add, move; node switches; schedule run; settings) is disabled and says what is happening (Resuming…, Saving…, Working on it…) from the frame it is pressed until the answer and the view showing the change arrive, or the daemon refuses (the reason shows next to the control), the connection drops or 30 s pass"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "todo"
-platform_reason = "Compose gets the same change in a follow-up task; iOS shares the Swift MonitorCore and MonitorUI code"
+platform_reason = "iOS shares the Swift MonitorCore and MonitorUI code"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no providers screen yet"
 
 [feature.llm-routing]

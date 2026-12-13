@@ -1216,7 +1216,8 @@ private fun ScheduleRow(model: MonitorModel, job: SettingsSnapshot.Schedule) {
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Done),
             modifier = Modifier.width(90.dp).testTag("settings:every:${job.name}"),
         )
-        androidx.compose.material3.TextButton(onClick = { model.runSchedule(job.name) }, modifier = Modifier.testTag("settings:run:${job.name}")) { Text("Run now") }
+        val running = model.pendingLabelForPath("/schedules/run")
+        androidx.compose.material3.TextButton(enabled = running == null, onClick = { model.runSchedule(job.name) }, modifier = Modifier.testTag("settings:run:${job.name}")) { Text(running ?: "Run now") }
     }
 }
 
