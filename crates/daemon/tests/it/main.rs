@@ -231,6 +231,7 @@ mod recovery;
 mod recovery_lost;
 mod red_base;
 mod red_develop;
+mod redact_sinks;
 mod refine;
 mod registration;
 mod release_accounting;

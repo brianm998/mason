@@ -167,6 +167,7 @@ pub mod providers;
 pub mod proxy;
 pub mod reboot;
 pub mod recovery;
+pub mod redactfile;
 pub mod redwatch;
 pub mod refine;
 pub mod release;

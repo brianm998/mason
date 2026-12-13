@@ -306,7 +306,7 @@ impl Store {
         let (r, k, t, m) = (
             role.to_string(),
             kind.to_string(),
-            text.to_string(),
+            mason_core::redact::secrets(text).0,
             meta.to_string(),
         );
         self.write(move |c| {
@@ -321,7 +321,7 @@ impl Store {
 
     /// Replace a message's text and meta (a plan or a status row, updated in its turn).
     pub fn update_owner_message(&self, id: u64, text: &str, meta: &str) -> Result<(), StoreError> {
-        let (t, m) = (text.to_string(), meta.to_string());
+        let (t, m) = (mason_core::redact::secrets(text).0, meta.to_string());
         self.write(move |c| {
             c.execute(
                 "UPDATE owner_messages SET text = ?2, meta = ?3 WHERE id = ?1",
