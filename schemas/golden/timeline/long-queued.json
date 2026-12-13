@@ -1,0 +1,30 @@
+{
+  "project": "scratch",
+  "fromMs": "1795913600000",
+  "nowMs": "1796000000000",
+  "tasks": [
+    {
+      "id": "15",
+      "key": "#15",
+      "title": "Waited a long time",
+      "project": "scratch",
+      "priority": "normal",
+      "spans": [
+        {
+          "state": "queued",
+          "startMs": "1795917200000",
+          "endMs": "1795953200000"
+        },
+        {
+          "state": "developing",
+          "startMs": "1795953200000",
+          "endMs": "1795955600000"
+        },
+        {
+          "state": "testing",
+          "startMs": "1795955600000"
+        }
+      ]
+    }
+  ]
+}

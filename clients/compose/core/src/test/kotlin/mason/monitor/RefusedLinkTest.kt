@@ -54,6 +54,29 @@ class RefusedLinkTest {
         assertEquals(1, opened.get(), "no retry after a revoked token")
     }
 
+    @Test fun aRefusalIsNotDaemonDownButNoAnswerIs() {
+        val opened = AtomicInteger()
+        val factory = object : SocketFactory {
+            override fun open(port: Int, events: SocketEvents): MonitorSocket = error("unused")
+            override fun open(info: DaemonInfo, events: SocketEvents): MonitorSocket {
+                opened.incrementAndGet(); signal.signal()
+                return Sock(info, events, 401).also { Thread { events.onClosed() }.start() }
+            }
+        }
+        val model = MonitorModel(MemoryPreferences())
+        val c = MonitorConnection(model, { DaemonInfo(7000) }, timing, factory)
+        c.start()
+        waitFor("a refused attempt") { model.refusedStatus == 401 }
+        assertFalse(model.reconnecting)
+        assertTrue(model.announcer.daemonDown.not())
+        c.stop()
+        // No answer at all: it is a lost connection, and the refusal state is gone.
+        model.disconnected(0L)
+        assertNull(model.refusedStatus)
+        assertTrue(model.reconnecting)
+        assertTrue(MonitorModel.isClientRefusal(426) && !MonitorModel.isClientRefusal(500))
+    }
+
     @Test fun anotherHostIsAReplacement() {
         assertTrue(DaemonInfo(1, host = "b").replaces(DaemonInfo(1, host = "a")))
         assertFalse(DaemonInfo(1, host = "a").replaces(DaemonInfo(1, host = "a")))

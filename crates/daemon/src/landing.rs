@@ -3175,6 +3175,16 @@ impl Runner {
         self.d.poke();
     }
 
+    /// Test hook (#2597): while the file named by `MASON_TEST_HOLD_BEFORE_FINISH` exists, the
+    /// batch waits here, after its verdicts and before its final row. Unset in production.
+    fn gate_before_finish(&self) {
+        if let Ok(f) = std::env::var("MASON_TEST_HOLD_BEFORE_FINISH") {
+            while std::path::Path::new(&f).exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
     fn run(&self, tasks: Vec<(TaskId, String)>) {
         let d = &self.d;
         let p = self.project().clone();
@@ -5161,7 +5171,9 @@ impl Runner {
             &parked,
             &final_note,
             &commit,
-            true,
+            // Not finished yet: a takeover waits for a batch until every member has its
+            // verdict (#2597), so `finished_at` is set after them, below.
+            false,
         );
         if phase == "landed" && !commit.is_empty() {
             self.record_forced_whole(&commit);
@@ -5240,6 +5252,17 @@ impl Runner {
             }
             d.landing.wake();
         }
+        // Every member has its verdict: now the batch reads finished (#2597).
+        self.gate_before_finish();
+        self.record(
+            batch_id,
+            phase,
+            &landed,
+            &parked,
+            &final_note,
+            &commit,
+            true,
+        );
         // What landed early is on the base however the rest of the batch ended (#1396).
         if (was_ok || !early_ids.is_empty()) && !commit.is_empty() {
             if self.kind == "solo" && !landed.is_empty() {
@@ -7820,6 +7843,30 @@ impl Runner {
         r
     }
 
+    /// A read of the CI service, tried again after each wait while the network fails. When the
+    /// waits are used up and it is still the network, the batch is held (no failure charged)
+    /// and it resumes when the network is back; any other error is returned as it is.
+    fn ci_read<T>(
+        &self,
+        op: impl FnMut() -> Result<T, mason_adapter_api::service::ApiError>,
+    ) -> Result<T, mason_adapter_api::service::ApiError> {
+        let r = crate::net::retry(
+            self.backoff(),
+            std::thread::sleep,
+            |e| {
+                self.d.net.note(now_ms(), 0);
+                self.say(&format!("waiting for the network: {e}"));
+            },
+            op,
+        );
+        if let Err(e) = &r {
+            if crate::net::is_network(&e.detail) {
+                self.go_offline(e.detail.clone(), self.d.cfg.network_probe);
+            }
+        }
+        r
+    }
+
     /// A run whose suite could not reach the network proves nothing: the batch is held.
     fn heed_network(&self, r: &crate::suites::OverRun) {
         if let Some(why) = &r.network {
@@ -7876,7 +7923,7 @@ impl Runner {
                     poller.observe(now, Observed::Unchanged);
                     self.nap(poll_s);
                 }
-                Err(e) => match poller.observe(now, Observed::Failed(e)) {
+                Err(e) => match self.observe_failed(&mut poller, now, e) {
                     PollEvent::Stopped { why } => {
                         let text = format!("{}: {what}: {why}", self.project().id);
                         self.d.landing.raise(self.pid, &key, "landing", &text);
@@ -7896,6 +7943,19 @@ impl Runner {
                 },
             }
         }
+    }
+
+    /// [`Poller::observe`] of a failed read; a network error is noted in the outage record.
+    fn observe_failed(
+        &self,
+        poller: &mut Poller,
+        now: u64,
+        e: mason_adapter_api::service::ApiError,
+    ) -> PollEvent {
+        if crate::net::is_network(&e.detail) {
+            self.d.net.note(now_ms(), 0);
+        }
+        poller.observe(now, Observed::Failed(e))
     }
 
     /// Record one look at a pending run and raise or clear the "CI has not changed" alert.
@@ -8064,8 +8124,8 @@ impl Runner {
         // What the configured workflow and required jobs must show, and the newest run already on
         // the ref (read before the push, so only this push's runs count).
         let rule = ci_rule(&cfg);
-        let mut floor = ci
-            .runs_floor(&name)
+        let mut floor = self
+            .ci_read(|| ci.runs_floor(&name))
             .map_err(|e| format!("CI: could not read the runs on {name}: {}", e.detail))?;
         let unverified_key = self.alert_key("ci-unverified");
         let (sha, mut ref_id) = self.push_candidate(wt, head, "ci", &name)?;
@@ -8176,7 +8236,16 @@ impl Runner {
             let cancelled = self.cancel_ci(&run, &name);
             ci.disown(&run, &name);
             let next = next_name();
-            floor = ci.runs_floor(&next).unwrap_or(0);
+            floor = match self.ci_read(|| ci.runs_floor(&next)) {
+                Ok(f) => f,
+                Err(e) if crate::net::is_network(&e.detail) => {
+                    break Err(format!(
+                        "CI: could not read the runs on {next}: {}",
+                        e.detail
+                    ));
+                }
+                Err(_) => 0,
+            };
             // A push that fails ends the batch; the old ref is left to the cleanup below.
             match self.push_candidate(wt, head, "ci", &next) {
                 Ok((_, id)) => {
