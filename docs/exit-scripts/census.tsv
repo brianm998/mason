@@ -892,6 +892,7 @@ s26-real.sh	e2e	-	-	n	n	-	-
 s26.sh	e2e	-	# SPDX-License-Identifier: MIT ;; checksum ok ;; signature ok (minisign) ;; different `mason` is first on your PATH ;; Bricks, templates for Dart ;; dart pub global deactivate mason_cli ;; the one just installed ;; CHECKSUM MISMATCH	y	n	-	-
 s260.sh	cargo-manifest	-p mason-daemon --lib -- a_waiters_pass_is_due_only_when_none_ran_lately waiting_jobs_share_one_pass_and_all_get_their_t	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s261.sh	cargo-manifest	-p mason-platform --lib -- descendants pid_one reused_pid the_table_parses ;; -p mason-step-host --test host -- descendant	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2614.sh	cargo-manifest	-p mason-engine --test refresh_equivalence ;; -p mason-store --test snapshot ;; -p mason-store --test migration_lock ;; -p mason-daemon --test it -- store_snapshot	-	n	n	-	-
 s262.sh	cargo-manifest	-p mason-daemon --lib -- a_check_ranks_by_its_tasks_start_not_by_how_far_along_the_task_is	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s263.sh	e2e	-p mason-daemon --test it -- a_skip_ends_the_wait_for_a_build_slot_and_takes_no_slot	-	n	n	-	-
 s264.sh	e2e	-p mason-daemon --test scheduling -- skipping_the_test_step_ends_a_waiting_run_check_and_runs_nothing	-	n	n	-	-

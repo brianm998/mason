@@ -321,7 +321,7 @@ fn enc_task(w: &mut W, t: &Task) {
     w.u64(state_entered_at.0);
     enc_state(w, state);
     enc_activity(w, activity);
-    w.opt(landed, |w, v| enc_landed(w, v));
+    w.opt(landed, enc_landed);
     w.bool(*explored);
     enc_ids(w, blockers);
     enc_ids(w, needed);
@@ -335,19 +335,19 @@ fn enc_task(w: &mut W, t: &Task) {
     w.opt(decision, |w, v| w.u64(v.0));
     w.bool(*cancel_keeps_branch);
     w.opt(failure, |w, v| w.str(v));
-    w.opt(failure_class, |w, v| enc_class(w, v));
-    w.opt(failure_cause, |w, v| enc_cause(w, v));
+    w.opt(failure_class, enc_class);
+    w.opt(failure_cause, enc_cause);
     w.str(def);
     w.str(step);
     w.seq(step_attempts.len(), step_attempts.iter(), |w, (s, n)| {
         w.str(s);
         w.u32(*n);
     });
-    w.opt(route, |w, v| enc_route(w, v));
+    w.opt(route, enc_route);
     w.u32(*explore_returns);
     w.bool(*approved);
     w.bool(*force_explore);
-    w.opt(refine, |w, v| enc_refine(w, v));
+    w.opt(refine, enc_refine);
     w.seq(split_into.len(), split_into.iter(), |w, t| w.u64(t.0));
     w.opt(started_at, |w, v| w.u64(v.0));
 }
@@ -409,7 +409,7 @@ fn enc_step_run(w: &mut W, s: &StepRun) {
     w.str(name);
     w.u32(*attempt);
     w.u64(started_at.0);
-    w.opt(outcome, |w, v| enc_outcome(w, v));
+    w.opt(outcome, enc_outcome);
 }
 
 fn dec_step_run(r: &mut Rd) -> R<StepRun> {
@@ -520,7 +520,7 @@ fn enc_build(w: &mut W, b: &BuildRecord) {
     w.str(notes_source);
     w.str(notes_baseline);
     w.opt(stale_for, |w, v| w.u64(*v));
-    w.opt(outcome, |w, v| enc_rout(w, v));
+    w.opt(outcome, enc_rout);
     w.seq(errors.len(), errors.iter(), |w, i| w.str(i));
     w.str(cancel_reason);
     enc_vis(w, visibility);
