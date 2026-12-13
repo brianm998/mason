@@ -36,8 +36,14 @@ fn a_noisy_failing_self_test_is_reported_by_its_first_line() {
         .unwrap()
         .filter_map(|e| e.ok())
         .any(|e| {
-            e.file_name().to_string_lossy().ends_with(".selftest-output.txt")
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".selftest-output.txt")
                 && e.metadata().map(|m| m.len() > 3_000_000).unwrap_or(false)
         });
-    assert!(found, "the full output file is kept in {}", backups.display());
+    assert!(
+        found,
+        "the full output file is kept in {}",
+        backups.display()
+    );
 }
