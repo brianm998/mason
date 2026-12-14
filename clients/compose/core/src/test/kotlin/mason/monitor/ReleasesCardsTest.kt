@@ -90,7 +90,7 @@ class ReleasesCardsTest {
         val sent = mutableListOf<mason.v1.Command>()
         m.sender = { sent.add(it) }
         assertFalse(m.openReleaseSetup(SetupState.SETUP_NONE, ""), "no project named")
-        assertTrue(m.openReleaseSetup(project = "app"))
+        assertTrue(m.openReleaseSetupFor("app"))
         assertEquals("app", m.releaseSetupAsk)
         assertEquals(Page.Home, m.page)
         assertEquals(
@@ -215,7 +215,7 @@ class ReleasesCardsTest {
         val m = MonitorModel()
         val sent = mutableListOf<mason.v1.Command>()
         m.sender = { sent.add(it) }
-        assertTrue(m.openReleaseSetup(project = "b"))
+        assertTrue(m.openReleaseSetupFor("b"))
         assertEquals("b", m.releaseSetupAsk)
         m.confirmReleaseSetup(true)
         assertEquals("b", sent.single().release?.project)

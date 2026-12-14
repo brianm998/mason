@@ -204,7 +204,7 @@ fun MonitorModel.openReleaseSetup(setup: SetupState, p: String = project): Boole
 }
 
 /** The "Set up release" button of a project with no release train: ask for that project. */
-fun MonitorModel.openReleaseSetup(project p: String): Boolean = openReleaseSetup(SetupState.SETUP_NONE, p)
+fun MonitorModel.openReleaseSetupFor(p: String): Boolean = openReleaseSetup(SetupState.SETUP_NONE, p)
 
 /** The answer to the confirmation: Yes starts the setup session, No does nothing. */
 fun MonitorModel.confirmReleaseSetup(yes: Boolean) {

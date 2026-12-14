@@ -76,7 +76,7 @@ internal fun UnconfiguredCard(model: MonitorModel, entries: List<Releases.Card>)
                 Text(e.project, style = theme.body(), modifier = Modifier.weight(1f))
                 if (setting) Text(Releases.statusText(e.train.setup), style = theme.small(color = theme.muted))
                 else TextButton(
-                    onClick = { model.openReleaseSetup(project = e.project) }, enabled = model.canAct,
+                    onClick = { model.openReleaseSetupFor(e.project) }, enabled = model.canAct,
                     modifier = Modifier.testTag(Releases.setupButtonId(e.project)),
                 ) { Text("Set up release") }
             }
