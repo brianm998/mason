@@ -632,9 +632,7 @@ fn admission_respects_the_concurrency_limit() {
     );
     // Each task has its own worktree, so the same scripted commit lands three different ways:
     // give each task a distinct file by letting the later ones fold in the earlier ones' work.
-    let mut cfg = s.config();
-    cfg.max_concurrent = 1;
-    let d = mason_daemon::Daemon::start(cfg).unwrap();
+    let d = s.start_with(|cfg| cfg.max_concurrent = 1);
     let ts: Vec<TaskId> = (0..2)
         .map(|i| file_task(&d, &format!("task {i}")))
         .collect();

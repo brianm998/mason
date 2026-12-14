@@ -742,6 +742,14 @@ fn lookup(s: &Site, args: &Value) -> Result<String, String> {
             plain(&r.workflow),
             plain(r.conclusion.as_deref().unwrap_or(&r.status))
         );
+        if r.attempt > 1 {
+            // A run whose failed jobs were run again (MASON does it once for a base-branch red
+            // that is only a runner that never came): wait for this attempt, do not ask the owner.
+            line.push_str(&format!(
+                "; attempt {} (its failed jobs were rerun; this is the status of the latest attempt, so wait for it)",
+                r.attempt
+            ));
+        }
         if wanted_job {
             scanned += 1;
             let jobs =

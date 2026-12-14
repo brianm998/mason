@@ -5215,6 +5215,32 @@ async fn newproject_tasks_approve(
         .map_err(|(c, v)| (code(c), Json(v)))
 }
 
+/// `POST /newproject/{id}/plan/retry`: open a fresh planning session after a failed plan (owner
+/// only).
+async fn newproject_plan_retry(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "retry a new project's planning session")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_plan::retry(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `GET /projects/{name}/plan`: the plan a planning session filed, with each task's milestone and
+/// state.
+async fn project_plan(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    crate::newproject_plan::project_plan(&d, &name)
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
 /// `GET /newproject/{id}/steps`: the setup steps with each one's state and last check.
 async fn newproject_steps(
     Shared(d): Shared<Arc<Daemon>>,
@@ -7468,6 +7494,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
             post(newproject_spec_approve),
         )
         .route("/newproject/{id}/fallback", post(newproject_fallback))
+        .route("/newproject/{id}/plan/retry", post(newproject_plan_retry))
+        .route("/projects/{name}/plan", get(project_plan))
         .route("/newproject/{id}/steps", get(newproject_steps))
         .route("/newproject/{id}/tasks", get(newproject_tasks))
         .route(
@@ -7765,6 +7793,7 @@ pub async fn serve_until(
     tokio::spawn(crate::watchdog::run(d.clone()));
     tracing::info!(port, "masond listening on loopback");
     let again = d.clone();
+    let lifecycle = d.shutdown.clone();
     let guard = Arc::new(crate::loopback::Guard {
         secret: (!d.demo).then_some(secret),
         port,
@@ -7777,7 +7806,10 @@ pub async fn serve_until(
     ));
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown.await;
+            tokio::select! {
+                _ = shutdown => {}
+                _ = lifecycle.notified() => {}
+            }
             again.shut_down();
         })
         .await

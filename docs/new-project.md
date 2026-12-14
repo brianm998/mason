@@ -69,6 +69,33 @@ keep talking, and a later `spec_ready` replaces it.
 - **Cancel** is `POST /sessions/{id}/end`, which removes the session's scratch directory with the
   draft (so `STARTUP.md` too). Nothing was made outside it before Create.
 
+## The planning session (design mode)
+
+When Create succeeds in design mode, the daemon opens a fresh owner session of kind
+`newproject_plan`, tied to the new project, with the design session's account, model and effort.
+It does not inherit the design conversation: its seed names `STARTUP.md` in the new repository,
+gives the machine assessment and the brief as data, and asks for a plan of every milestone. Its
+working directory is the new repository, which it only reads. It shows in Active sessions as
+"Planning: <project>", and you can open it and talk to it. Skeleton mode opens no planning session.
+
+The agent files the work with `file_plan {tasks: [{key, title, body, after, priority,
+milestone}]}`: 1 to 60 tasks, the checks of the starter tasks (titles, unique keys, `after` only
+for earlier tasks) plus a `milestone` that is a whole number from 1, at least one Milestone 1 task,
+and no task waiting for a later milestone. A refusal lists every problem. On a pass the tasks are
+filed in order in the project as queued and explored tasks, the proof task is canceled, and the
+plan (per task its id and milestone) is stored in the design session's brief under `_plan`, so it
+survives a restart. You do not approve the tasks one by one: they proceed as normal, and you can
+cancel or edit any of them as usual. The design session's chat gets a `plan_filed` notice.
+
+If the agent calls `plan_blocked {why}`, or the planning session ends before `file_plan` passed,
+the plan is `failed` with the reason (a `plan_failed` notice). `POST /newproject/{id}/plan/retry`
+(owner only) opens a fresh planning session. A daemon restart while the session works marks that
+turn interrupted, as for every owner session; write to the session to carry on, or retry.
+
+`GET /newproject/{id}` carries `plan {session, state, why, tasks: [{id, title, milestone}]}`
+(`state` is `planning`, `filed` or `failed`), and `GET /projects/{name}/plan` the same by project
+with each task's current state.
+
 ## Fully local, or on a host
 
 - **Fully local** needs nothing: a repository in the chosen root on this Mac, no remote, no token.

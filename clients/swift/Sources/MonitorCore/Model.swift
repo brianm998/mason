@@ -997,8 +997,32 @@ public final class MonitorModel {
         guard var s = InstructionsState(task: task, card: card, option: option) else { return false }
         if let kept = instructionTicks[s.key] { s = kept; s.follow(card) }
         instructions = s
+        // Kept at once: an opened, unsent dialog is a wait on the owner (`waitingOnOwner`).
+        instructionTicks[s.key] = s
         instructionsError = nil
         return true
+    }
+
+    /// The label of the owner option whose dialog was opened and not sent, while the card it was
+    /// opened on is still the task's card; nil otherwise.
+    public func waitingOnOwner(task: UInt64) -> String? {
+        var hash: String?
+        if let a = home?.attention.first(where: { $0.task.id == task && $0.hasCard }) { hash = a.card.hash }
+        else if let d = taskDetail, d.hasRow, d.row.id == task, d.hasCard { hash = d.card.hash }
+        guard let h = hash else { return nil }
+        let kept = instructionTicks.values.filter { $0.task == task && $0.cardHash == h }
+        return kept.first?.label
+    }
+
+    /// "Open instructions" on a waiting row: the dialog of the kept option, on this card.
+    public func reopenInstructions(task: UInt64) {
+        var card: Mason_V1_DecisionCard?
+        if let a = home?.attention.first(where: { $0.task.id == task && $0.hasCard }) { card = a.card }
+        else if let d = taskDetail, d.hasRow, d.row.id == task, d.hasCard { card = d.card }
+        guard let c = card,
+              let kept = instructionTicks.values.first(where: { $0.task == task && $0.cardHash == c.hash })
+        else { return }
+        openInstructions(task: task, card: c, option: kept.option)
     }
 
     /// Read the card's current steps into the open dialog (a revision replaces the list).
@@ -1029,7 +1053,7 @@ public final class MonitorModel {
     /// sent until every step is settled or the box has text; an unticked step goes as `pending`.
     public func sendInstructionsAnswer(context: String = "") {
         guard let s = instructions, s.canSend else { return }
-        finishInstructions(s, withSteps: true, context: context)
+        finishInstructions(s, withSteps: s.sendsSteps, context: context)
     }
 
     /// "Answer without doing them", after the dialog's confirmation.
