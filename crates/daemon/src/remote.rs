@@ -1757,9 +1757,8 @@ pub fn sweep_remote(
     );
     let base_branch = base_ref.rsplit('/').next().unwrap_or(base_ref);
     let foreign = foreign_branches(&heads, base_branch, remote, &|sha| {
-        let o = std::process::Command::new("git")
+        let o = git::command_in(cwd)
             .args(["merge-base", "--is-ancestor", sha, base_ref])
-            .current_dir(cwd)
             .output()
             .ok()?;
         match o.status.code() {
