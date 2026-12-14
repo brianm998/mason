@@ -52,7 +52,8 @@ impl NodeJob {
 
 /// Match the node's reported jobs to the units the broker holds for it. `reported` is the status'
 /// `jobs.list`. A job takes one unit of a holder of the same task (a landing batch or other
-/// owner-less run: of a holder with no task); the oldest jobs are matched first. Pure.
+/// owner-less run: of a holder with no task); a holder with no recorded task covers any job left
+/// over. The oldest jobs are matched first. Pure.
 pub fn classify_jobs(reported: &[Value], holders: &[ResourceHolder]) -> Vec<NodeJob> {
     let mut left: Vec<(Option<u64>, u32)> = holders
         .iter()
@@ -95,7 +96,13 @@ fn mine_held(n: &NodeJob, mine: bool, left: &mut [(Option<u64>, u32)]) -> bool {
     if !mine {
         return false;
     }
-    match left.iter_mut().find(|(t, u)| *t == n.task && *u > 0) {
+    // A holder whose task the broker does not record (a task's own lease is kept by task, not in
+    // `lease_tasks`) covers any job of this coordinator once no holder names the job's task.
+    let pos = left
+        .iter()
+        .position(|(t, u)| *u > 0 && *t == n.task && n.task.is_some())
+        .or_else(|| left.iter().position(|(t, u)| *u > 0 && t.is_none()));
+    match pos.map(|i| &mut left[i]) {
         Some(h) => {
             h.1 -= 1;
             true
