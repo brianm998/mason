@@ -986,6 +986,13 @@ fn run_session(
     wt: &Path,
     prompt: &str,
 ) -> Result<Value, String> {
+    // The task's budget (task 2416): at a limit no refine session starts; the task stays as it is.
+    if let Some(h) = crate::task_budget::over(d, t.id) {
+        return Err(format!(
+            "the task's budget is reached ({}: {} of {}), so no refine session started",
+            h.0, h.1, h.2
+        ));
+    }
     let agent = p.agent();
     let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &p.overlay_text);
     let mapped = eff.mapping.entry(
@@ -1013,7 +1020,16 @@ fn run_session(
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(900));
-    spec.run_key = Some(key);
+    spec.run_key = Some(key.clone());
+    let guard = crate::task_budget::Guard::for_task(d, t.id);
+    {
+        let d2 = d.clone();
+        spec.on_tokens = Some(std::sync::Arc::new(move |stream, tk| {
+            guard.watch(&d2, stream, tk)
+        }));
+    }
+    let model = spec.model.clone();
+    let started = std::time::Instant::now();
     // The lowest rank among LLM work, behind every pipeline step: a debt's band. It counts
     // against the same `llm:*` limit as an agent step.
     let needs = crate::sched::needs_of(&BTreeMap::new(), Some(&p.account));
@@ -1040,6 +1056,24 @@ fn run_session(
     if let Some(u) = &report.usage {
         crate::usage::record_snapshot(d, &p.account, u);
     }
+    // The session counts toward the task's budget (task 2416).
+    let adapter_name = d
+        .accounts
+        .iter()
+        .find(|a| a.name == p.account)
+        .map(|a| crate::providers::adapter_name(a.adapter))
+        .unwrap_or_default();
+    let who = crate::usage::Attempt {
+        key: &key,
+        task: t.id.0,
+        project: &p.id,
+        step: "refine",
+        account: &p.account,
+        model: model.as_deref(),
+        adapter: adapter_name,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    };
+    crate::usage::record_tokens(d, &who, &report.tokens);
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(d, t.project, said);
     }

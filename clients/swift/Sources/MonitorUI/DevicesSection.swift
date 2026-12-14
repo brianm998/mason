@@ -63,10 +63,17 @@ struct PairSheet: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let close: () -> Void
-    @State private var viewer = false
-    var clock: () -> Date = Date.init
+    @State private var viewer: Bool
+    var clock: () -> Date
     @State private var tick = 0
     private var now: Date { _ = tick; return clock() }
+
+    init(model: MonitorModel, close: @escaping () -> Void, startsAsViewer: Bool = false, clock: @escaping () -> Date = Date.init) {
+        self.model = model
+        self.close = close
+        self.clock = clock
+        _viewer = State(initialValue: startsAsViewer)
+    }
 
     var body: some View {
         VStack(spacing: theme.spacingLarge) {
@@ -103,7 +110,8 @@ struct PairSheet: View {
         .frame(minWidth: 380)
         .onChange(of: viewer) { _, _ in model.closePairing() }
         .task {
-            if model.pairOffer == nil { model.issuePairCode(role: viewer ? "viewer" : "owner") }
+            // An Allow on a pairing request already asked for the code that this sheet shows.
+            if model.pairOffer == nil && model.pairSheetRole == nil { model.issuePairCode(role: viewer ? "viewer" : "owner") }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 tick += 1

@@ -89,6 +89,14 @@ fun main(args: Array<String>) = application {
             0
         }
         MenuBar {
+            Menu("View") {
+                val mac = System.getProperty("os.name").lowercase().contains("mac")
+                Item(
+                    model.sidebarToggleTitle,
+                    shortcut = if (mac) KeyShortcut(Key.S, meta = true, ctrl = true) else KeyShortcut(Key.B, ctrl = true),
+                    onClick = { model.toggleSidebar() },
+                )
+            }
             Menu("File") {
                 val mac = System.getProperty("os.name").lowercase().contains("mac")
                 Item(

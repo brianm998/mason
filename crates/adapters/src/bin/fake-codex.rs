@@ -9,7 +9,8 @@
 //! actions: `{"replay": "<fixture>"}`, `{"say": "..."}`,
 //! `{"call": {"tool": "...", "args": {...}}}`, `{"api_retry": {"attempt": 1}}`,
 //! `{"sleep_ms": 100}`, `{"result": {"is_error": false, "text": "..."}}`,
-//! `{"stderr": "..."}`, `{"exit": 1}` and `{"sh": "..."}` (run in the working
+//! `{"stderr": "..."}`, `{"supported_efforts": ["low", ...]}` (refuses a `model_reasoning_effort`
+//! outside the list with the API's 400 `unsupported_value` and exits 1), `{"exit": 1}` and `{"sh": "..."}` (run in the working
 //! directory, with the prompt in `$FAKE_PROMPT` as in `fake-claude`). `"$HEAD"` in call arguments becomes `git rev-parse HEAD`. A
 //! turn with no `result` or `exit` gets a normal successful result. The model
 //! and sandbox it was started with are logged to `<script>.argv` for tests.
@@ -130,7 +131,32 @@ fn main() {
         out(&json!({"type": "turn.completed",
             "usage": {"input_tokens": 120, "cached_input_tokens": 100, "output_tokens": 8}}));
     };
+    let asked_effort = args
+        .iter()
+        .find_map(|a| a.strip_prefix("model_reasoning_effort="))
+        .map(|v| v.trim_matches('"').to_string());
     for a in turn {
+        if let (Some(list), Some(e)) = (a.get("supported_efforts"), &asked_effort) {
+            let list: Vec<&str> = list
+                .as_array()
+                .map(|l| l.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            if !list.contains(&e.as_str()) {
+                let quoted: Vec<String> = list.iter().map(|x| format!("'{x}'")).collect();
+                let m = format!(
+                    "unexpected status 400 Bad Request: Unsupported value: '{e}' is not supported with the 'gpt-6.2-sol' model. Supported values are: {}. (param reasoning.effort, code unsupported_value)",
+                    quoted.join(", ")
+                );
+                init(&sid);
+                out(&json!({"type": "error", "message": m}));
+                out(&json!({"type": "turn.failed", "error": {"message": m}}));
+                std::process::exit(1);
+            }
+            continue;
+        }
+        if a.get("supported_efforts").is_some() {
+            continue;
+        }
         if !inited && a.get("replay").is_none() && a.get("exit").is_none() {
             init(&sid);
             inited = true;
