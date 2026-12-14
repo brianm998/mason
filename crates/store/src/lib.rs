@@ -7174,6 +7174,9 @@ impl Store {
                 "DELETE FROM conflict_predictions WHERE at < ?1",
                 params![before_ms as i64],
             )
+        })
+    }
+
     /// When (ms) a task's landing flag of `kind` was set.
     pub fn landing_flag_at(&self, task: u64, kind: &str) -> Result<Option<u64>, StoreError> {
         let k = kind.to_string();
