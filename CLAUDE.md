@@ -38,6 +38,8 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   its `daemon.json`.
 - `run_check` `build` and `unit` never run exit scripts: after adding or editing `scripts/exit/sNNNN.sh`,
   run `run_check` name `tests` with `tests: ["sNNNN"]` and get it green before `submit_change`.
+- After adding `scripts/exit/sNNNN.sh`, run `python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv`
+  and commit the census with the script (the `exit-census` suite fails a script without a row).
 - Don't add a line to `scripts/exit/weights.txt` for a new exit script: unknown scripts weigh 60 and
   `record-exit-weights.sh` measures them; appending there makes batch-mates conflict.
 - An exit-scripts `FAIL sN (not run: out of time; ...)` is not a failure: run the check again to

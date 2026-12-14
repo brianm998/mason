@@ -96,7 +96,7 @@ pub fn sync(w: &World, landing: &Landing) {
 /// Keep the alerts true: look every few seconds.
 pub fn spawn(d: &std::sync::Arc<crate::Daemon>) {
     crate::bg::spawn_loop(d, "release-alerts", move |weak| {
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        crate::bg::sleep(std::time::Duration::from_secs(5));
         let Some(d) = weak.upgrade() else {
             return false;
         };
