@@ -1028,7 +1028,7 @@ struct ProjectLandingCard: View {
     @ViewBuilder private func batch(_ b: Mason_V1_BatchLine) -> some View {
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             let color = batchSeverityColor(b.severity, theme)
-            Text("Batch #\(b.id)").font(theme.body(.semibold)).foregroundStyle(color)
+            Text("Batch #\(b.id) · \(LandingCardText.batchSizeText(b))").font(theme.body(.semibold)).foregroundStyle(color)
             Text(b.stateText.isEmpty ? b.phase : b.stateText).font(theme.body()).foregroundStyle(color)
             Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
             if !b.severityReason.isEmpty && b.severity != "ok" {
@@ -1102,7 +1102,7 @@ struct ProjectLandingCard: View {
 /// One line per batch: where it is, who landed, who was parked, and why.
 func batchText(_ b: Mason_V1_BatchLine) -> String {
     func list(_ v: [UInt64]) -> String { v.map { "#\($0)" }.joined(separator: " ") }
-    var t = "Batch #\(b.id) \(b.project) \(b.stateText.isEmpty ? b.phase : b.stateText)\(b.running ? " (running)" : ""): \(list(b.tasks))"
+    var t = "Batch #\(b.id) · \(LandingCardText.batchSizeText(b)) \(b.project) \(b.stateText.isEmpty ? b.phase : b.stateText)\(b.running ? " (running)" : ""): \(list(b.tasks))"
     if !b.landed.isEmpty { t += ", landed \(list(b.landed))" }
     if !b.parked.isEmpty { t += ", parked \(list(b.parked))" }
     if !b.note.isEmpty { t += ". \(b.note)" }
@@ -1465,9 +1465,7 @@ func landingLayout(_ items: [Mason_V1_TaskLanding], _ batches: [Mason_V1_BatchLi
 /// (cargo test) · 19 min".
 func batchHeaderText(_ g: LandingBatchGroup) -> String {
     var parts = ["Batch #\(g.batch)"]
-    let n = g.header?.members.count ?? 0
-    let count = n > 0 ? n : g.members.count
-    parts.append("\(count) task\(count == 1 ? "" : "s")")
+    parts.append(LandingCardText.batchSizeText(g.header, rows: g.members.count))
     guard let b = g.header else { return parts.joined(separator: " · ") }
     if b.suites.isEmpty || b.phaseWords.isEmpty {
         parts.append(b.stateText.isEmpty ? b.phase : b.stateText)

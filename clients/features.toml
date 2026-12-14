@@ -446,6 +446,13 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.landing-batch-size]
+description = "Every batch shows its size at the top, '12 tasks' ('1 task' for one): the card header, the batch page and the Batches lines count the tasks the batch formed with, not the ones still in flight"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
 [feature.landing-land-now]
 description = "A Land now button on each landing item and each running batch (Home's landing queue, the Landing page and the Landing stage view, which also has Land now for all: one land_now_batch per running batch, one land_now per other queued task), on owner devices where the daemon offers land_now: a one-line confirm, then the pending states; the batch lands past its remaining tests, which run on the base after the merge as debts"
 swift = "done"

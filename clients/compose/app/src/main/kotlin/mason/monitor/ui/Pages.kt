@@ -658,7 +658,7 @@ fun LandingPage(model: MonitorModel) {
 /** One line per batch: where it is, who landed, who was parked, and why. */
 fun batchText(b: mason.v1.BatchLine): String {
     fun list(v: List<Long>) = v.joinToString(" ") { "#$it" }
-    var t = "Batch #${b.id} ${b.project} ${b.state_text.ifEmpty { b.phase }}${if (b.running) " (running)" else ""}: ${list(b.tasks)}"
+    var t = "Batch #${b.id} · ${mason.monitor.LandingCards.batchSizeText(b)} ${b.project} ${b.state_text.ifEmpty { b.phase }}${if (b.running) " (running)" else ""}: ${list(b.tasks)}"
     if (b.landed.isNotEmpty()) t += ", landed ${list(b.landed)}"
     if (b.parked.isNotEmpty()) t += ", parked ${list(b.parked)}"
     if (b.note.isNotEmpty()) t += ". ${b.note}"
@@ -964,9 +964,7 @@ fun landingLayout(items: List<mason.v1.TaskLanding>, batches: List<mason.v1.Batc
  */
 fun batchHeaderText(g: LandingBatchGroup): String {
     val parts = mutableListOf("Batch #${g.batch}")
-    val n = g.header?.members?.size ?: 0
-    val count = if (n > 0) n else g.members.size
-    parts += "$count task${if (count == 1) "" else "s"}"
+    parts += mason.monitor.LandingCards.batchSizeText(g.header, g.members.size)
     val b = g.header ?: return parts.joinToString(" · ")
     if (b.suites.isEmpty() || b.phase_words.isEmpty()) {
         parts += b.state_text.ifEmpty { b.phase }
