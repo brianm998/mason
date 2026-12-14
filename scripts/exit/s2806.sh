@@ -6,9 +6,5 @@ cd "$(dirname "$0")/../.."
 
 grep -q 'hasOwnerAction' clients/swift/Sources/MonitorUI/Pages.swift
 grep -q 'needs-you:open-checklist:' clients/swift/Sources/MonitorUI/Pages.swift
-python3 -I - <<'PY'
-import tomllib
-t = tomllib.load(open("clients/features.toml", "rb"))
-assert t["feature"]["owner-action-needs-you"]["swift"] == "done"
-PY
+awk '/^\[feature\.owner-action-needs-you\]/{f=1;next} /^\[/{f=0} f&&/^swift *= *"done"/{ok=1} END{exit !ok}' clients/features.toml
 echo "OK s2806"
