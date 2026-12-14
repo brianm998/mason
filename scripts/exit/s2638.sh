@@ -27,8 +27,8 @@ denied() {
     case "$out" in *'"permissionDecision":"deny"'*) ;; *) echo "FAILED: not refused: $1: $out" >&2; exit 1 ;; esac
 }
 
-denied 'cargo test -p x'
-allowed $'cat > s.sh <<\'EOF\'\ncargo test -p x\nEOF'
+denied 'cargo test -p mason-daemon'
+allowed $'cat > s.sh <<\'EOF\'\ncargo test -p mason-daemon\nEOF'
 allowed $'python3 - <<\'EOF\'\nprint("cargo test")\nEOF'
 denied $'bash <<\'EOF\'\ncargo test\nEOF'
 denied $'cat <<EOF\nx\nEOF\ncargo test'
