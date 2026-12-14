@@ -3,6 +3,9 @@
 # s2721 exit test: the phone tab root measures the space it is given, not its own content, so
 # rotating to landscape and back settles; the split's panes plus divider fit the width exactly.
 set -euo pipefail
+if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v swift >/dev/null; then
+    echo "s2721 skipped: needs macOS and Swift"; exit 0
+fi
 cd "$(dirname "$0")/../../clients/swift"
 for f in PhoneLandscapeTests PhoneRotationTests PhoneLandscapeSnapshotTests; do
     swift test --filter "$f" 2>&1 | tee /tmp/s2721.$$.log
