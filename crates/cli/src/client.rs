@@ -12,6 +12,9 @@ pub struct Daemon {
     pub port: u16,
     /// The loopback owner secret (`owner.secret` beside `daemon.json`).
     secret: String,
+    /// A step's run token (`MASON_RUN_TOKEN`). When it is set the CLI presents it and never reads
+    /// `owner.secret`: an agent acts as the agent it is, not as the owner (#2378).
+    token: String,
     data_dir: std::path::PathBuf,
 }
 
@@ -49,6 +52,19 @@ pub fn find(data_dir: &Path) -> Result<Daemon, CallError> {
             info.display()
         )));
     }
+    let token = std::env::var("MASON_RUN_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let port = v["port"].as_u64().unwrap_or(0) as u16;
+    if !token.is_empty() {
+        return Ok(Daemon {
+            port,
+            secret: String::new(),
+            token,
+            data_dir: data_dir.to_path_buf(),
+        });
+    }
     let secret_file = data_dir.join("owner.secret");
     let secret = std::fs::read_to_string(&secret_file)
         .map_err(|e| {
@@ -61,8 +77,9 @@ pub fn find(data_dir: &Path) -> Result<Daemon, CallError> {
         .trim()
         .to_string();
     Ok(Daemon {
-        port: v["port"].as_u64().unwrap_or(0) as u16,
+        port,
         secret,
+        token: String::new(),
         data_dir: data_dir.to_path_buf(),
     })
 }
@@ -82,7 +99,11 @@ impl Daemon {
         &self,
         enc: mason_protocol::Encoding,
     ) -> Result<mason_protocol::client::Client, String> {
-        mason_protocol::client::Client::connect_with(self.port, enc, &self.secret)
+        if self.token.is_empty() {
+            mason_protocol::client::Client::connect_with(self.port, enc, &self.secret)
+        } else {
+            mason_protocol::client::Client::connect_with_token(self.port, enc, &self.token)
+        }
     }
 
     /// One call, over the same WebSocket protocol the monitors use (Part 16):
