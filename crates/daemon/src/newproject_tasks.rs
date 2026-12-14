@@ -129,6 +129,9 @@ fn write(
 /// what the agent is told.
 pub fn propose(d: &Daemon, id: u64, a: &Value) -> Result<String, String> {
     let (brief, _, _) = crate::newproject::stored(d, id);
+    if crate::newproject_spec::mode_of(&brief) == "design" {
+        return Err("propose_tasks: this session is in design mode: the tasks come from the approved STARTUP.md after Create. Carry on with the spec".into());
+    }
     if let Some(why) = crate::newproject_assess::blocking_reason(&brief) {
         return Err(format!(
             "propose_tasks: {why}. Tasks that no machine can test would never pass; resolve that first"

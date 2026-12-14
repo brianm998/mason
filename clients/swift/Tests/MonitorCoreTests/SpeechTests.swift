@@ -33,6 +33,29 @@ final class FakeSink: SpeechSink {
 
 @MainActor
 final class SpeechTests: XCTestCase {
+    func testLandingSoundUsesDefaultWhenMissingFromSavedSettings() {
+        let prefs = MemoryPreferences()
+        prefs.setString("Glass", for: "speech.sound.decision")
+        XCTAssertEqual(Announcer(sink: FakeSink(), preferences: prefs).settings.sounds["decision"], "Ping")
+        prefs.setString("Hero", for: "speech.sound.decision")
+        let sink = FakeSink()
+        let a = Announcer(sink: sink, preferences: prefs)
+        XCTAssertEqual(SpeechSettings().sounds["decision"], "Ping")
+        XCTAssertEqual(SpeechSettings().sounds["landed"], "Glass")
+        XCTAssertEqual(a.settings.sounds["decision"], "Hero")
+        XCTAssertEqual(a.settings.sounds["landed"], "Glass")
+
+        a.handle(claim: """
+        {"speaker":true,"announcements":[{"key":"summary:1","kind":"landed","sound_name":"broke","sentence":"One task failed."}]}
+        """)
+        XCTAssertEqual(sink.log, ["sound:Basso"])
+        sink.finish()
+        XCTAssertEqual(sink.log.last, "say:One task failed.|")
+        a.enqueue(Announcement(id: "landed:1", kind: "landed", sentence: "It landed."))
+        sink.finish()
+        XCTAssertEqual(sink.log.last, "sound:Glass")
+    }
+
     func testTheVoiceListIsAskedOfTheSinkOnce() {
         let sink = FakeSink()
         let a = Announcer(sink: sink, preferences: nil)
@@ -54,10 +77,10 @@ final class SpeechTests: XCTestCase {
         a.enqueue(ann("1", "needs_you", "Web API 204 needs a decision on token format."))
         a.enqueue(ann("2", "failed", "Task 7 failed."))
         // Only the first sound has started; the second announcement waits.
-        XCTAssertEqual(sink.log, ["sound:Glass"])
+        XCTAssertEqual(sink.log, ["sound:Ping"])
         XCTAssertEqual(a.queue.count, 1)
         sink.finish()
-        XCTAssertEqual(sink.log, ["sound:Glass", "say:Web API 204 needs a decision on token format.|"])
+        XCTAssertEqual(sink.log, ["sound:Ping", "say:Web API 204 needs a decision on token format.|"])
         sink.finish()  // the sentence ends; now the second begins, with its own sound
         XCTAssertEqual(sink.log.last, "sound:Basso")
         sink.finish()
@@ -136,7 +159,7 @@ final class SpeechTests: XCTestCase {
         XCTAssertTrue(a.queue.isEmpty)
         a.enqueue(ann("3", "failed", "Three."))
         XCTAssertTrue(a.queue.isEmpty)
-        XCTAssertEqual(sink.log, ["sound:Glass"], "nothing new started while muted")
+        XCTAssertEqual(sink.log, ["sound:Ping"], "nothing new started while muted")
     }
 
     func testMutingLeavesTheVisualAlerts() {
@@ -192,13 +215,13 @@ final class SpeechTests: XCTestCase {
         let a = Announcer(sink: sink, preferences: prefs)
         XCTAssertEqual(a.availableVoices(), ["Samantha", "Daniel"])
         a.settings.voice = "Daniel"
-        a.settings.sounds["decision"] = "Ping"
+        a.settings.sounds["decision"] = "Hero"
         a.enqueue(ann("1", "needs_you", "Hello."))
         sink.finish()
-        XCTAssertEqual(sink.log, ["sound:Ping", "say:Hello.|Daniel"])
+        XCTAssertEqual(sink.log, ["sound:Hero", "say:Hello.|Daniel"])
         let again = Announcer(sink: sink, preferences: prefs)
         XCTAssertEqual(again.settings.voice, "Daniel")
-        XCTAssertEqual(again.settings.sounds["decision"], "Ping")
+        XCTAssertEqual(again.settings.sounds["decision"], "Hero")
     }
 
     func testDaemonDownSentenceIsSpokenAsMasonD() {
