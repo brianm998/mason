@@ -1540,6 +1540,7 @@ impl Daemon {
                             used,
                             resets_in: w.resets_at.map(|r| r.saturating_sub(now)),
                             runs_out_in: out.map(|o| o.saturating_sub(now)),
+                            length_secs: w.length_secs,
                         })
                     })
                     .collect();
