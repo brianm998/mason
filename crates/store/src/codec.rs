@@ -550,6 +550,15 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
                 .s(log_path);
             "release_build_created"
         }
+        ReleaseCiOverrideRecorded {
+            project,
+            train,
+            build,
+            reason,
+        } => {
+            w.key(project, train, *build).s(reason);
+            "release_ci_override_recorded"
+        }
         ReleaseStepStarted {
             project,
             train,
@@ -802,6 +811,7 @@ pub fn kinds() -> &'static [&'static str] {
         "release_asset_recorded",
         "release_build_created",
         "release_cancelled",
+        "release_ci_override_recorded",
         "release_notes_drafted",
         "release_notes_edited",
         "release_notes_recorded",
@@ -1093,6 +1103,15 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
                 landed: u32::try_from(r.n()?).map_err(|_| CodecError("bad count".into()))?,
                 incoming: u32::try_from(r.n()?).map_err(|_| CodecError("bad count".into()))?,
                 log_path: r.s()?,
+            }
+        }
+        "release_ci_override_recorded" => {
+            let (project, train, build) = r.key()?;
+            ReleaseCiOverrideRecorded {
+                project,
+                train,
+                build,
+                reason: r.s()?,
             }
         }
         "release_step_started" => {
@@ -1570,6 +1589,12 @@ mod tests {
                 incoming: 0,
                 log_path: nasty.into(),
             },
+            ReleaseCiOverrideRecorded {
+                project: ProjectId(1),
+                train: nasty.into(),
+                build: 4,
+                reason: nasty.into(),
+            },
             ReleaseStepStarted {
                 project: ProjectId(1),
                 train: "app".into(),
@@ -1777,6 +1802,7 @@ mod tests {
             EventKind::Revived { .. } => {}
             EventKind::TrackerEdited { .. } => {}
             EventKind::ReleaseBuildCreated { .. } => {}
+            EventKind::ReleaseCiOverrideRecorded { .. } => {}
             EventKind::ReleaseStepStarted { .. } => {}
             EventKind::ReleaseStepDone { .. } => {}
             EventKind::ReleaseStepFailed { .. } => {}

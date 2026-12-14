@@ -1462,6 +1462,9 @@ const STEPS: &[&str] = &[
         body BLOB NOT NULL,
         PRIMARY KEY (seq, reducer_hash)
     );",
+    // The owner's reason for starting a release build though CI was not green (#2548), kept so a
+    // retry can reuse it. Additive.
+    "ALTER TABLE releases ADD COLUMN ci_override TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

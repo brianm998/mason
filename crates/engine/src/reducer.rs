@@ -174,6 +174,7 @@ fn name(k: &EventKind) -> &'static str {
         Reopened { .. } => "Reopened",
         TrackerEdited { .. } => "TrackerEdited",
         ReleaseBuildCreated { .. } => "ReleaseBuildCreated",
+        ReleaseCiOverrideRecorded { .. } => "ReleaseCiOverrideRecorded",
         ReleaseStepStarted { .. } => "ReleaseStepStarted",
         ReleaseStepDone { .. } => "ReleaseStepDone",
         ReleaseStepFailed { .. } => "ReleaseStepFailed",
@@ -303,6 +304,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | IntakeDecided { .. }
         | Tick => None,
         ReleaseBuildCreated { .. }
+        | ReleaseCiOverrideRecorded { .. }
         | ReleaseStepStarted { .. }
         | ReleaseStepDone { .. }
         | ReleaseStepFailed { .. }
@@ -366,6 +368,12 @@ fn release_key(k: &EventKind) -> Option<(ProjectId, &str, u64)> {
     use EventKind::*;
     match k {
         ReleaseBuildCreated {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseCiOverrideRecorded {
             project,
             train,
             build,
@@ -1234,6 +1242,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                     landed: *landed,
                     incoming: *incoming,
                     log_path: log_path.clone(),
+                    ci_override: String::new(),
                     created_at: w.now,
                     steps: vec![],
                     runs: vec![],
@@ -1252,6 +1261,11 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                     observed: String::new(),
                 },
             );
+        }
+        E::ReleaseCiOverrideRecorded { reason, .. } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            r.ci_override = reason.clone();
         }
         E::ReleaseStepStarted { step, .. }
         | E::ReleaseStepDone { step, .. }

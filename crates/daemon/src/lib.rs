@@ -94,6 +94,7 @@ pub mod hostarchive;
 pub mod hostedcheck;
 pub mod hostloss;
 pub mod http;
+pub mod https_credentials;
 pub mod hung;
 pub mod improve;
 pub mod inflight;
