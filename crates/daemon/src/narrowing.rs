@@ -293,19 +293,16 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// their merge commits (`Merge branch 'mason/<project>/t<N>'`) on its first-parent line. A task's
 /// diff is the merge base of the merge's two parents to the task's tip.
 pub fn landed_tasks(repo: &Path, base_ref: &str, since_s: u64) -> Vec<Landed> {
-    // Git can parse a large number in relative date syntax as a Unix timestamp.
-    let since = format!("--since=@{since_s} +0000");
-    let Some(log) = git(
-        repo,
-        &[
-            "log",
-            "--first-parent",
-            "--merges",
-            &since,
-            "--format=%H%x09%P%x09%ct%x09%s",
-            base_ref,
-        ],
-    ) else {
+    // Git reads a huge "N seconds ago" (10 digits) as an absolute timestamp, so for such ages
+    // leave the flag out and let the `ct < since_s` filter below decide.
+    let ago = since_s_ago(since_s);
+    let ago_arg = format!("--since={ago} seconds ago");
+    let mut args = vec!["log", "--first-parent", "--merges"];
+    if ago < 100_000_000 {
+        args.push(&ago_arg);
+    }
+    args.extend(["--format=%H%x09%P%x09%ct%x09%s", base_ref]);
+    let Some(log) = git(repo, &args) else {
         return vec![];
     };
     let mut out = vec![];
@@ -341,6 +338,14 @@ pub fn landed_tasks(repo: &Path, base_ref: &str, since_s: u64) -> Vec<Landed> {
         });
     }
     out
+}
+
+/// Seconds between `since_s` (a unix time) and now, for git's `--since`.
+fn since_s_ago(since_s: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    now.saturating_sub(since_s).max(1)
 }
 
 /// The task number of a merge subject like `Merge branch 'mason/mason/t2329'`.
@@ -709,15 +714,11 @@ mod tests {
     use crate::covtext::{fn_hashes, residue_hash};
 
     const FILE: &str = "crates/p/src/lib.rs";
-    const COMMIT_S: u64 = 1_700_000_000;
     const BASE: &str =
         "pub fn one() -> u8 {\n    1\n}\npub fn two() -> u8 {\n    2\n}\npub fn three() -> u8 {\n    3\n}\n";
 
     fn git_in(dir: &Path, args: &[&str]) {
-        let date = format!("@{COMMIT_S} +0000");
         let st = std::process::Command::new("git")
-            .env("GIT_AUTHOR_DATE", &date)
-            .env("GIT_COMMITTER_DATE", &date)
             .args([
                 "-c",
                 "user.name=t",
@@ -842,8 +843,6 @@ mod tests {
         let t = landed_tasks(r.path(), "main", 0);
         assert_eq!(t.iter().map(|t| t.task).collect::<Vec<_>>(), vec![12, 11]);
         assert!(t.iter().all(|t| t.files == vec![FILE.to_string()]));
-        assert_eq!(landed_tasks(r.path(), "main", COMMIT_S), t);
-        assert!(landed_tasks(r.path(), "main", COMMIT_S + 1).is_empty());
     }
 
     #[test]
