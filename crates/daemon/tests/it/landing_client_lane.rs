@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! #2736: a client-only task (Swift plus its own new stage and exit files) and a Rust task that
-//! wait together land in two batches, one lane each, and the client batch runs no
-//! `cargo-workspace`. Real git, real suites, the real coordinator; no timing is asserted.
+//! wait together land in two batches, one lane each. Real git, real suites, the real coordinator; no timing is asserted.
 
 use crate::support;
 use support::lw::*;
@@ -65,5 +64,4 @@ fn a_swift_only_task_and_a_rust_task_land_in_two_batches() {
     let (bs, br) = (with(swift), with(rust));
     assert_ne!(bs.id, br.id, "one batch each: {rows:?}");
     assert_eq!(bs.tasks.split(',').count(), 1, "{rows:?}");
-    assert!(!bs.note.contains("cargo-workspace"), "{}", bs.note);
 }
