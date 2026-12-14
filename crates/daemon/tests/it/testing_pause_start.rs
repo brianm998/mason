@@ -27,7 +27,12 @@ fn open_debts(w: &W, t: TaskId) -> Vec<mason_store::DebtRow> {
         .collect()
 }
 
-fn start(w: &W, scope: &str, set: &str, ids: &[u64]) -> Result<mason_store::TestingPause, (u16, String)> {
+fn start(
+    w: &W,
+    scope: &str,
+    set: &str,
+    ids: &[u64],
+) -> Result<mason_store::TestingPause, (u16, String)> {
     testing_pause::start(
         &w.d,
         pid(w),
@@ -68,7 +73,17 @@ fn a_waiting_pause_fast_tracks_the_waiting_tasks_and_ends() {
 
     // Not the owner: refused, and nothing recorded.
     let now = mason_daemon::daemon::now_ms();
-    let refused = testing_pause::start(&w.d, pid(&w), "landing", "waiting", &[], 2, "x", "nobody", now);
+    let refused = testing_pause::start(
+        &w.d,
+        pid(&w),
+        "landing",
+        "waiting",
+        &[],
+        2,
+        "x",
+        "nobody",
+        now,
+    );
     assert_eq!(refused.unwrap_err().0, 403);
     assert!(w.d.store.latest_testing_pause(pid(&w).0).unwrap().is_none());
 
@@ -77,7 +92,9 @@ fn a_waiting_pause_fast_tracks_the_waiting_tasks_and_ends() {
     for x in &t {
         let debts = open_debts(&w, *x);
         assert_eq!(debts.len(), 1, "task {x:?}");
-        assert!(debts[0].reason.starts_with(&format!("testing pause #{}", p.id)));
+        assert!(debts[0]
+            .reason
+            .starts_with(&format!("testing pause #{}", p.id)));
     }
     // A second pause is refused while one is on.
     assert_eq!(start(&w, "landing", "waiting", &[]).unwrap_err().0, 409);
@@ -160,7 +177,14 @@ fn scope_landing_keeps_the_test_step_and_scope_all_skips_it() {
     // A queued task is not in landing: its own test step still runs its suites.
     assert!(suites::skip_for(&w.d, a, "alpha", "test").is_none());
     assert!(testing_pause::end(&w.d, pid(&w), Some(&owner(&w)), "owner").unwrap());
-    assert!(w.d.store.testing_pause(p.id).unwrap().unwrap().ended_at.is_some());
+    assert!(w
+        .d
+        .store
+        .testing_pause(p.id)
+        .unwrap()
+        .unwrap()
+        .ended_at
+        .is_some());
 
     let b = queued("b");
     start(&w, "all", "list", &[b.0]).unwrap();
