@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// The sound-player test is unix-only (shell scripts, file modes); on Windows its helpers are idle.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
 #[cfg_attr(not(unix), allow(unused_imports))]
 use crate::support::{wait_for, Scratch};
 use mason_core::{Entry, Event, EventKind, Priority, Route, State, TaskId, Timestamp, TrustSource};
