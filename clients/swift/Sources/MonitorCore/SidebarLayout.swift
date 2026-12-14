@@ -63,6 +63,7 @@ extension MonitorModel {
             out.append(.releasesRow(project: r.project, train: r.train, count: r.count))
         }
         out.append(.pageLink(title: "Landing", page: .landing))
+        out.append(.pageLink(title: "Timeline", page: .timeline))
         out.append(.pageLink(title: "LLM Providers", page: .usage))
         out.append(.pageLink(title: "Pipeline", page: .pipeline))
         out.append(.pageLink(title: "Health", page: .health))

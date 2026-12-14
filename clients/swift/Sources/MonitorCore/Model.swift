@@ -66,6 +66,8 @@ public final class MonitorModel {
     public var taskDetail: TaskDetailView? { didSet { linkRevision &+= 1 } }
     public var landing: LandingView?
     public var landed: LandedView?
+    /// The Timeline page's view (#2621); sent only while that page shows.
+    public var timeline: Mason_V1_TimelineView?
     /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
     public var taskGraph: TaskGraphView?
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
@@ -470,6 +472,7 @@ public final class MonitorModel {
         home = nil
         landing = nil
         landed = nil
+        timeline = nil
         releases = nil
         downloads = nil
         downloadsBy = "day"
@@ -1863,6 +1866,7 @@ public final class MonitorModel {
         case .home(let x)?: return x.project
         case .landing(let x)?: return x.project
         case .landed(let x)?: return x.project
+        case .timeline(let x)?: return x.project
         case .releases(let x)?: return x.project
         case .downloads(let x)?: return x.project
         case .taskGraph(let x)?: return x.project
@@ -1915,6 +1919,7 @@ public final class MonitorModel {
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
+        case .timeline(let x)?: if timeline != x { timeline = x }
         case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
         case .releases(let x)?: if releases != x { releases = x }
         case .downloads(let x)?:
