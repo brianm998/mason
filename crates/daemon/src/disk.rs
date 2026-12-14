@@ -348,6 +348,9 @@ impl Sizes {
 
 /// Is this store error the disk being full?
 pub fn is_disk_full(e: &mason_store::StoreError) -> bool {
+    if matches!(e, mason_store::StoreError::Full) {
+        return true;
+    }
     let t = format!("{e:?}").to_lowercase();
     t.contains("diskfull")
         || t.contains("database or disk is full")

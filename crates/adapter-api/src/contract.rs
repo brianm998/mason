@@ -491,7 +491,9 @@ const OWNER_STEPS_DESCRIPTION: &str =
      on a registered node must give `dir` and `expect` (what success looks like, and what to paste \
      back if it differs). Never filter output with `grep` so errors are hidden; prefer the suite's \
      own `command` with a filter added. A branch a step names must be on the remote (MASON pushes \
-     the task's branch, or refuses the card). Prefer run_check with a suite when one can do it.";
+     the task's branch, or refuses the card). Prefer run_check with a suite when one can do it. \
+     Say who acts: a label that needs the owner starts with \"You \", and work by hand counts as \
+     owner work, not only commands (leave `run` empty where it is only a judgement or labelling).";
 
 /// Name, description and JSON Schema for a tool, as shown to the agent.
 pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
@@ -1276,7 +1278,7 @@ pub fn check_quote(quote: &str, materials: &[(String, String)]) -> Result<(), St
 
 /// The problems of a `submit_diagnosis`: a card of 2 to 4 options, exactly one recommended,
 /// each with an action that carries what it needs. Every shape names a cause and its evidence.
-fn diagnosis_problems(a: &Value, p: &mut Vec<String>) {
+fn diagnosis_problems(a: &Value, p: &mut Vec<String>, task_less: bool) {
     text(a, "summary", 2000, p);
     if a.get("no_code_change").is_some_and(|c| !c.is_boolean()) {
         p.push("no_code_change: must be true or false".into());
@@ -1362,7 +1364,19 @@ fn diagnosis_problems(a: &Value, p: &mut Vec<String>) {
     for (i, o) in opts.iter().enumerate() {
         let mut q: Vec<String> = vec![];
         text(o, "label", crate::card::OPTION_MAX, &mut q);
-        crate::card::parse_steps(o.get("owner_steps"), "owner_steps", &mut q);
+        let has_open_session = match o.get("actions") {
+            None => o.get("action").and_then(Value::as_str) == Some("open_session"),
+            Some(Value::Array(l)) => l
+                .iter()
+                .any(|a| a.get("action").and_then(Value::as_str) == Some("open_session")),
+            Some(_) => false,
+        };
+        // Work by hand (a step with `run` empty) is owner work like a command is.
+        let steps =
+            crate::card::parse_steps_with(o.get("owner_steps"), "owner_steps", &mut q, true);
+        if o.get("who").is_some() {
+            q.push("who: MASON sets it from owner_steps and the actions; do not give it".into());
+        }
         if o.get("recommended").is_some_and(|r| !r.is_boolean()) {
             q.push("recommended: must be true or false".into());
         }
@@ -1379,6 +1393,31 @@ fn diagnosis_problems(a: &Value, p: &mut Vec<String>) {
             Some(_) => q.push(format!(
                 "actions: must be a list of 1 to {MAX_ACTIONS} actions, applied in order"
             )),
+        }
+        if has_open_session && steps.is_empty() {
+            q.push(
+                "owner_steps: an option with `open_session` needs `owner_steps` listing what the \
+                 owner does in the session (a step with `run` empty, `why` saying what to do by \
+                 hand and `expect` how to tell it is done, is allowed)"
+                    .into(),
+            );
+        }
+        let who = crate::card::option_who(!steps.is_empty(), &names);
+        if who.owner_acts()
+            && !task_less
+            && !names
+                .iter()
+                .any(|n| ["retry", "explore", "close", "cancel", "wait_for"].contains(&n.as_str()))
+        {
+            q.push(
+                "actions: an option the owner acts on must also hold `retry`, `explore`, `close`, \
+                 `cancel` or `wait_for`, applied when the owner presses Done, so the task goes on \
+                 after the hand work"
+                    .into(),
+            );
+        }
+        if let Some(label) = o.get("label").and_then(Value::as_str) {
+            q.extend(crate::card::who_label_problem(label, who));
         }
         if recommended_at(opts, i) {
             option_names.push(names.clone());
@@ -2301,6 +2340,12 @@ fn review_criteria(a: &Value, p: &mut Vec<String>) {
 
 /// Every problem with `args` for `tool`, or `Ok(())`. Pure.
 pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
+    validate_with(tool, a, false)
+}
+
+/// [`validate`]; `task_less`: the session has no task to move (a slowdown investigation), so an
+/// option the owner acts on needs no `retry`, `explore`, `close`, `cancel` or `wait_for`.
+pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<String>> {
     let mut p = vec![];
     if !a.is_object() {
         return Err(vec!["arguments must be a JSON object".into()]);
@@ -2362,7 +2407,7 @@ pub fn validate(tool: &str, a: &Value) -> Result<(), Vec<String>> {
             }
         }
         "submit_health" => health_problems(a, &mut p),
-        "submit_diagnosis" => diagnosis_problems(a, &mut p),
+        "submit_diagnosis" => diagnosis_problems(a, &mut p, task_less),
         "submit_validation" => match a.get("verdicts").and_then(Value::as_array) {
             Some(v) if !v.is_empty() => {
                 for (i, e) in v.iter().enumerate() {
@@ -2971,7 +3016,7 @@ pub type StepsHook = Arc<dyn Fn(&[crate::card::OwnerStep]) -> Vec<String> + Send
 /// The `owner_steps` a call carries, each list with the name it is reported under.
 fn steps_of(tool: &str, a: &Value) -> Vec<(String, Vec<crate::card::OwnerStep>)> {
     let read = |v: Option<&Value>, at: String| {
-        let steps = crate::card::parse_steps(v, &at, &mut vec![]);
+        let steps = crate::card::parse_steps_with(v, &at, &mut vec![], tool == "submit_diagnosis");
         (at, steps)
     };
     match tool {
@@ -3004,6 +3049,7 @@ struct Inner {
     on_tried: Mutex<Option<OnTried>>,
     on_unavailable: Mutex<Option<OnUnavailable>>,
     allowed: Mutex<Option<Vec<String>>>,
+    task_less: AtomicBool,
     validator: Option<Validator>,
     step: StepKind,
     state: Mutex<ContractState>,
@@ -3069,6 +3115,7 @@ impl ContractHandle {
             on_tried: Mutex::new(None),
             on_unavailable: Mutex::new(None),
             allowed: Mutex::new(None),
+            task_less: AtomicBool::new(false),
             validator,
             step,
             state: Mutex::new(ContractState::default()),
@@ -3083,6 +3130,12 @@ impl ContractHandle {
 
     pub fn step(&self) -> StepKind {
         self.0.step
+    }
+
+    /// This session has no task to move (a slowdown investigation): an option the owner acts on
+    /// is not required to hold a task move (task 2511).
+    pub fn set_task_less(&self) {
+        self.0.task_less.store(true, Ordering::SeqCst);
     }
 
     /// Offer only these tools, a subset of the step's. Others are refused.
@@ -3438,7 +3491,7 @@ impl ContractHandle {
                 ),
             };
         }
-        if let Err(problems) = validate(tool, args) {
+        if let Err(problems) = validate_with(tool, args, self.0.task_less.load(Ordering::SeqCst)) {
             return reject(&mut st, problems);
         }
         if matches!(tool, "submit_diagnosis" | "submit_health") {
@@ -3819,7 +3872,22 @@ mod tests {
         assert!(ok(card("flaky_test", vec![file.clone(), land.clone()])).is_ok());
         assert!(ok(card("base_red", vec![land.clone(), file.clone()])).is_ok());
         assert!(ok(card("pipeline_defect", vec![file.clone(), retry.clone()])).is_ok());
-        assert!(ok(card("environment", vec![file.clone(), open.clone()])).is_ok());
+        // An option with a session needs steps for the owner, a "You " label and a task move.
+        let with_session = |acts: Vec<Value>, label: &str, steps: bool| {
+            let mut o = json!({"label": label, "recommended": true, "actions": acts});
+            if steps {
+                o["owner_steps"] = json!([{"host": "any", "run": "", "why": "look at the takeover",
+                                           "expect": "you know the cause"}]);
+            }
+            json!({"summary": "s", "quote": "q", "cause": "environment", "cause_note": "n",
+                "evidence_lines": ["e"], "options": [o, cancel.clone()]})
+        };
+        assert!(ok(with_session(
+            vec![file.clone(), open.clone(), retry.clone()],
+            "You look at the takeover; then MASON retries",
+            true
+        ))
+        .is_ok());
         // A wait on an existing open task is both: it holds the task and the cause is covered.
         assert!(ok(card("environment", vec![wait.clone()])).is_ok());
         // Only Land now, or only the ticket: refused, and the words say which half is missing.
@@ -3856,6 +3924,102 @@ mod tests {
         // At most four actions, at least one.
         assert!(ok(card("code_defect", vec![retry.clone(); 5])).is_err());
         assert!(ok(card("code_defect", vec![])).is_err());
+    }
+
+    fn who_card(label: &str, steps: Option<Value>, acts: Vec<Value>) -> Value {
+        let mut o = json!({"label": label, "recommended": true, "actions": acts});
+        if let Some(st) = steps {
+            o["owner_steps"] = st;
+        }
+        json!({"summary": "s", "quote": "q", "cause": "code_defect", "evidence_lines": ["e"],
+            "options": [o, {"label": "Cancel the task", "recommended": false, "action": "cancel"}]})
+    }
+
+    fn hand_step() -> Value {
+        json!([{"host": "any", "run": "", "why": "label the trails by hand", "expect": "all labelled"}])
+    }
+
+    #[test]
+    fn an_open_session_option_needs_owner_steps_and_a_hand_step_is_one() {
+        let open = json!({"action": "open_session", "where": "task", "brief": "label"});
+        let retry = json!({"action": "retry", "note": "again"});
+        let acts = vec![open, retry];
+        let e = validate(
+            "submit_diagnosis",
+            &who_card("You label the trails", None, acts.clone()),
+        )
+        .unwrap_err()
+        .join("\n");
+        assert!(e.contains("owner_steps"), "{e}");
+        assert!(validate(
+            "submit_diagnosis",
+            &who_card("You label the trails", Some(hand_step()), acts.clone())
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn an_owner_option_must_also_move_the_task() {
+        let step = json!([{"host": "any", "run": "ls", "why": "look", "expect": "files"}]);
+        let ticket = json!({"action": "file_task", "project": "mason", "title": "t", "body": "b",
+                            "evidence": "x.rs:1"});
+        let open = json!({"action": "open_session", "where": "task", "brief": "b"});
+        let e = validate(
+            "submit_diagnosis",
+            &who_card("You look", Some(step.clone()), vec![ticket.clone(), open]),
+        )
+        .unwrap_err()
+        .join("\n");
+        assert!(e.contains("retry"), "{e}");
+        for mv in [
+            json!({"action": "retry", "note": "again"}),
+            json!({"action": "explore", "reason": "r"}),
+            json!({"action": "cancel"}),
+            json!({"action": "wait_for", "task": 7}),
+        ] {
+            assert!(
+                validate(
+                    "submit_diagnosis",
+                    &who_card("You look", Some(step.clone()), vec![mv.clone()])
+                )
+                .is_ok(),
+                "{mv}"
+            );
+        }
+        // MASON sets `who`; an agent that gives it is refused.
+        let mut c = who_card("You look", Some(step), vec![json!({"action": "cancel"})]);
+        c["options"][0]["who"] = json!("mason");
+        assert!(validate("submit_diagnosis", &c).is_err());
+    }
+
+    #[test]
+    fn the_label_says_who_acts() {
+        let step = json!([{"host": "any", "run": "ls", "why": "look", "expect": "files"}]);
+        let retry = vec![json!({"action": "retry", "note": "again"})];
+        let ok = |label: &str, steps: Option<Value>| {
+            validate("submit_diagnosis", &who_card(label, steps, retry.clone()))
+        };
+        assert!(ok(
+            "You run it on marmot; then MASON retries",
+            Some(step.clone())
+        )
+        .is_ok());
+        let e = ok("Run it on marmot and retry", Some(step))
+            .unwrap_err()
+            .join("\n");
+        assert!(e.contains("\"You \""), "{e}");
+        // A MASON option is untouched, and must not claim the owner.
+        assert!(ok("Run the task again from develop", None).is_ok());
+        let e = ok("You should run it again", None).unwrap_err().join("\n");
+        assert!(e.contains("must not start"), "{e}");
+    }
+
+    #[test]
+    fn a_task_less_session_needs_no_task_move() {
+        let open = json!({"action": "open_session", "where": "base", "brief": "b"});
+        let c = who_card("You look at it", Some(hand_step()), vec![open]);
+        assert!(validate("submit_diagnosis", &c).is_err());
+        assert!(validate_with("submit_diagnosis", &c, true).is_ok());
     }
 
     #[test]

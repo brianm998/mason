@@ -307,7 +307,7 @@ pub fn stop_leftovers(roots: &[PathBuf]) -> u32 {
     pids.len() as u32
 }
 
-/// One process as `ps` lists it, for the orphan sweep.
+/// One process as `ps` lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proc {
     pub pid: u32,
@@ -354,81 +354,6 @@ pub fn parse_ps(text: &str) -> Vec<Proc> {
             })
         })
         .collect()
-}
-
-/// The orphans to stop: processes whose parent is pid 1, whose process group is not one of
-/// `protected` (the groups of the running step hosts and their commands), and that are older
-/// than `older_than_s` (the run that is ending, so nothing it started is touched). Never `me`,
-/// its group, or a daemon of this tool.
-pub fn choose_orphans(
-    procs: &[Proc],
-    me: u32,
-    my_pgid: u32,
-    protected: &[u32],
-    older_than_s: u64,
-) -> Vec<u32> {
-    procs
-        .iter()
-        .filter(|p| {
-            p.ppid == 1
-                && p.pid > 1
-                && p.pgid > 1
-                && p.pid != me
-                && p.pgid != my_pgid
-                && !protected.contains(&p.pgid)
-                && !protected.contains(&p.pid)
-                && p.age_s > older_than_s
-                && !p.command.contains("masond")
-                && !p.command.contains("mason-step-host")
-        })
-        .map(|p| p.pid)
-        .collect()
-}
-
-/// Stop this user's orphans (parent pid 1, in the group of no running host, older than
-/// `older_than_s`): SIGTERM, then SIGKILL after a few seconds. Returns how many were stopped.
-#[cfg(unix)]
-pub fn stop_orphans(protected: &[u32], older_than_s: u64) -> u32 {
-    let Some(user) = command_text("/usr/bin/id", &["-un"]).map(|t| t.trim().to_string()) else {
-        return 0;
-    };
-    if user.is_empty() {
-        return 0;
-    }
-    let Some(text) = command_text(
-        "/bin/ps",
-        &["-u", &user, "-o", "pid=,ppid=,pgid=,etime=,command="],
-    ) else {
-        return 0;
-    };
-    let me = std::process::id();
-    let my_pgid = nix::unistd::getpgrp().as_raw() as u32;
-    let procs = parse_ps(&text);
-    let pids = choose_orphans(&procs, me, my_pgid, protected, older_than_s);
-    for p in procs.iter().filter(|p| pids.contains(&p.pid)) {
-        eprintln!(
-            "node: stopping orphan pid {} (group {}, parent 1): {}",
-            p.pid, p.pgid, p.command
-        );
-    }
-    if pids.is_empty() {
-        return 0;
-    }
-    signal(nix::sys::signal::Signal::SIGTERM, &pids);
-    for _ in 0..30 {
-        if !pids.iter().any(|p| alive(*p)) {
-            return pids.len() as u32;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let stubborn: Vec<u32> = pids.iter().copied().filter(|p| alive(*p)).collect();
-    signal(nix::sys::signal::Signal::SIGKILL, &stubborn);
-    pids.len() as u32
-}
-
-#[cfg(not(unix))]
-pub fn stop_orphans(_protected: &[u32], _older_than_s: u64) -> u32 {
-    0
 }
 
 /// Leftover stopping is Unix-only (process listing and signals): nothing is stopped.
@@ -497,20 +422,6 @@ mod tests {
             age_s,
             command: command.into(),
         }
-    }
-
-    #[test]
-    fn orphans_in_no_hosts_group_are_chosen_and_a_running_hosts_are_not() {
-        let procs = vec![
-            proc(10, 1, 5, 900, "sleep 900"),
-            proc(11, 1, 77, 900, "sleep 600"),
-            proc(12, 5, 5, 900, "sleep 1"),
-            proc(13, 1, 5, 10, "sleep 2"),
-            proc(14, 1, 99, 900, "/usr/bin/masond --x"),
-            proc(15, 1, 20, 900, "mine"),
-        ];
-        // Group 77 is a running host's; 20 is this node's.
-        assert_eq!(choose_orphans(&procs, 99, 20, &[77], 100), vec![10]);
     }
 
     #[test]
