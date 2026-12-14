@@ -45,8 +45,6 @@ pub struct Daemon {
     /// The release runner's owner commands: shared locks, the last attempt per train.
     pub release_cmds: crate::releases::commands::Service,
     pub store: Store,
-    /// Millisecond time of the last store write refused for want of disk; 0 if none since.
-    store_full: AtomicU64,
     /// `[order] unblock_credit_s` in ms (0: off), read at start.
     unblock_credit_ms: u64,
     /// `[owner_action] close_grace_s` in ms, read at start (#2328).
@@ -195,6 +193,8 @@ pub struct Daemon {
     pub(crate) paying: Mutex<()>,
     /// The idle debt pass is running.
     pub(crate) idle_run: AtomicBool,
+    /// New greens were recorded: the debt-settle loop looks at the open debts (s2700).
+    pub(crate) debt_settle_wake: AtomicBool,
     /// The daemon is stopping: waits that would never be serviced end.
     shutdown: AtomicBool,
     /// One fetch into the source mirror at a time.
@@ -438,7 +438,6 @@ impl Daemon {
             defs_ready: AtomicBool::new(false),
             stalls: AtomicU64::new(0),
             silent: Mutex::default(),
-            store_full: AtomicU64::new(0),
             unblock_credit_ms: rcfg.unblock_credit_s.saturating_mul(1000),
             owner_close_grace_ms: rcfg.owner_close_grace_s.saturating_mul(1000),
             owner_tick_at: Mutex::default(),
@@ -496,6 +495,7 @@ impl Daemon {
             update_now: AtomicBool::new(false),
             paying: Mutex::new(()),
             idle_run: AtomicBool::new(false),
+            debt_settle_wake: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             update_check: Default::default(),
             update_held: Default::default(),
@@ -566,6 +566,7 @@ impl Daemon {
             crate::autoretry::spawn(&d);
             crate::closer::spawn(&d);
             crate::suites::spawn_debts(&d);
+            crate::suites::spawn_debt_settle(&d);
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
@@ -1028,19 +1029,10 @@ impl Daemon {
         let failing = self.failing_task(&kind);
         let appended = {
             let _g = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            match self.store.append(Event {
+            self.store.append(Event {
                 at: Timestamp(now_ms()),
                 kind,
-            }) {
-                Ok(a) => {
-                    self.store_full.store(0, Ordering::SeqCst);
-                    a
-                }
-                Err(e) => {
-                    self.note_store_error(&e);
-                    return Err(e);
-                }
-            }
+            })?
         };
         self.crash.point(&format!("after_append:{name}"));
         if let EventKind::Canceled { task, .. } = &kind_for_release {
@@ -1074,17 +1066,11 @@ impl Daemon {
         }
     }
 
-    /// A store write failed. If the disk is full, say so in the alerts, not only in the log; the
-    /// alert clears when a write succeeds again.
-    fn note_store_error(&self, e: &StoreError) {
-        if crate::disk::is_disk_full(e) {
-            self.store_full.store(now_ms().max(1), Ordering::SeqCst);
-        }
-    }
-
-    /// When a store write last failed for want of disk, if none has succeeded since.
+    /// When a store write first failed for want of disk, if none has succeeded since. The store
+    /// keeps this state (#2404): while it is set, appends fail at once with `StoreError::Full`
+    /// and only a periodic probe reaches the writer; the alert clears when a probe succeeds.
     pub fn store_full_since(&self) -> Option<u64> {
-        Some(self.store_full.load(Ordering::SeqCst)).filter(|t| *t > 0)
+        self.store.full_since()
     }
 
     /// Emit a job's result, but only if its step run is still the task's open
@@ -1103,12 +1089,8 @@ impl Daemon {
                 at: Timestamp(now_ms()),
                 kind,
             }) {
-                Ok(a) => {
-                    self.store_full.store(0, Ordering::SeqCst);
-                    a
-                }
+                Ok(a) => a,
                 Err(e) => {
-                    self.note_store_error(&e);
                     tracing::warn!(%task, error = %e, "a job's event was refused");
                     return false;
                 }

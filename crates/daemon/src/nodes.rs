@@ -1695,12 +1695,24 @@ fn rooms_inner(
         .collect();
     let rooms = match (key.as_deref(), github_runs.as_ref()) {
         (Some(k), Some(gh)) => {
-            let (kept, said) = crate::placetimes::without_slow(
+            // A busy GitHub pool queues a request for its units: that wait is GitHub's too.
+            let busy = d.broker.gha_waiting() > 0
+                || d.broker
+                    .limit(mason_scheduler::GHA)
+                    .is_some_and(|l| l > 0 && d.broker.used(mason_scheduler::GHA) >= l);
+            let pool_wait = crate::placetimes::pool_wait_ms(
+                busy,
+                &d.store
+                    .wait_history(project, mason_scheduler::GHA)
+                    .unwrap_or_default(),
+            );
+            let (kept, said) = crate::placetimes::without_slow_waiting(
                 rooms,
                 k,
                 gh,
                 &|nid| crate::placetimes::samples(d, project, k, nid),
                 cfg.slower_max_pct,
+                pool_wait,
             );
             notes.extend(said);
             kept

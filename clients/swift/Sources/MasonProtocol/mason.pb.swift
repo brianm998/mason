@@ -3527,6 +3527,9 @@ public nonisolated struct Mason_V1_CardOption: Sendable {
   /// 0: the steps as the agent wrote them; each revision in a steps chat adds one.
   public var stepsVersion: UInt32 = 0
 
+  /// Who acts when it is picked: "owner", "mason" or "both" (set by the daemon).
+  public var who: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -13409,7 +13412,7 @@ nonisolated extension Mason_V1_OwnerStep: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Mason_V1_CardOption: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CardOption"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}label\0\u{1}recommended\0\u{1}steps\0\u{3}steps_version\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}label\0\u{1}recommended\0\u{1}steps\0\u{3}steps_version\0\u{1}who\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -13421,6 +13424,7 @@ nonisolated extension Mason_V1_CardOption: SwiftProtobuf.Message, SwiftProtobuf.
       case 2: try { try decoder.decodeSingularBoolField(value: &self.recommended) }()
       case 3: try { try decoder.decodeRepeatedMessageField(value: &self.steps) }()
       case 4: try { try decoder.decodeSingularUInt32Field(value: &self.stepsVersion) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.who) }()
       default: break
       }
     }
@@ -13439,6 +13443,9 @@ nonisolated extension Mason_V1_CardOption: SwiftProtobuf.Message, SwiftProtobuf.
     if self.stepsVersion != 0 {
       try visitor.visitSingularUInt32Field(value: self.stepsVersion, fieldNumber: 4)
     }
+    if !self.who.isEmpty {
+      try visitor.visitSingularStringField(value: self.who, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -13447,6 +13454,7 @@ nonisolated extension Mason_V1_CardOption: SwiftProtobuf.Message, SwiftProtobuf.
     if lhs.recommended != rhs.recommended {return false}
     if lhs.steps != rhs.steps {return false}
     if lhs.stepsVersion != rhs.stepsVersion {return false}
+    if lhs.who != rhs.who {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -19445,7 +19453,7 @@ nonisolated extension Mason_V1_PlanProgress: SwiftProtobuf.Message, SwiftProtobu
 
 nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TrainReleases"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}setup\0\u{3}last_public\0\u{1}drafts\0\u{1}superseded\0\u{1}next\0\u{1}counts\0\u{1}phase\0\u{1}outlook\0\u{1}triggers\0\u{1}plan\0\u{3}release_now\0\u{1}problem\0\u{1}downloads\0\u{1}projects\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}setup\0\u{3}last_public\0\u{1}drafts\0\u{1}superseded\0\u{1}next\0\u{1}counts\0\u{1}phase\0\u{1}outlook\0\u{1}triggers\0\u{1}plan\0\u{3}release_now\0\u{1}problem\0\u{1}downloads\0")
 
   fileprivate class _StorageClass {
     var _name: String = String()
@@ -19606,7 +19614,7 @@ nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_ReleasesView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReleasesView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}setup\0\u{1}trains\0\u{1}problem\0\u{1}downloads\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}setup\0\u{1}trains\0\u{1}problem\0\u{1}downloads\0\u{1}projects\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {

@@ -9,7 +9,10 @@ use mason_daemon::basecheck::{filer_alerts, record_red, Seen};
 use serde_json::json;
 use std::sync::Arc;
 
-fn daemon() -> Arc<mason_daemon::Daemon> {
+/// The scratch world and its daemon. The caller keeps the world for the test's length and lets
+/// it drop at the end: forgetting it leaked its world slot for the rest of the `it` binary, and
+/// once this file's tests had leaked them all, every later test waited the full slot patience.
+fn daemon() -> (Scratch, Arc<mason_daemon::Daemon>) {
     let card = json!({
         "ask": "Should the token expire after one hour or one day?",
         "why": "The ticket does not say and the security notes are silent on it.",
@@ -22,9 +25,7 @@ fn daemon() -> Arc<mason_daemon::Daemon> {
         json!({"steps": {"explore": [[{"call": {"tool": "ask", "args": card}}]]}}),
     );
     let d = s.start();
-    // Keep the scratch alive for the test's length.
-    std::mem::forget(s);
-    d
+    (s, d)
 }
 
 fn seen<'a>(d: &Arc<mason_daemon::Daemon>, base: &'a str, tail: &'a str) -> Seen<'a> {
@@ -47,7 +48,7 @@ fn tasks(d: &Arc<mason_daemon::Daemon>) -> Vec<Task> {
 
 #[test]
 fn twenty_failures_at_one_base_are_one_task_listing_them_all() {
-    let d = daemon();
+    let (_s, d) = daemon();
     let names: Vec<String> = (0..20).map(|i| format!("mod{i}::case")).collect();
     let out = record_red(
         &d,
@@ -71,7 +72,7 @@ fn twenty_failures_at_one_base_are_one_task_listing_them_all() {
 
 #[test]
 fn a_few_failures_with_output_are_still_filed_at_once() {
-    let d = daemon();
+    let (_s, d) = daemon();
     let names: Vec<String> = (0..3).map(|i| format!("few{i}::case")).collect();
     record_red(
         &d,
@@ -88,7 +89,7 @@ fn a_few_failures_with_output_are_still_filed_at_once() {
 
 #[test]
 fn no_kept_output_means_no_task_and_one_attention_line() {
-    let d = daemon();
+    let (_s, d) = daemon();
     let names = vec!["lonely::case".to_string()];
     let tail = "(none kept: filed because the known-red entry had no fix task)";
     record_red(&d, "tests", &seen(&d, "aaaaaaaaaa03", tail), &names);
@@ -103,7 +104,7 @@ fn no_kept_output_means_no_task_and_one_attention_line() {
 
 #[test]
 fn a_script_over_its_limit_is_a_normal_slow_task_and_not_in_the_ledger() {
-    let d = daemon();
+    let (_s, d) = daemon();
     let names = vec!["s06 (over 900 s)".to_string()];
     let out = record_red(&d, "tests", &seen(&d, "aaaaaaaaaa04", "killed"), &names);
     assert!(out[0].1.is_some());
