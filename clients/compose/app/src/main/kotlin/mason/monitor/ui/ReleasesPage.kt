@@ -89,6 +89,7 @@ internal fun UnconfiguredCard(model: MonitorModel, entries: List<Releases.Card>)
                 }
                 TextButton(onClick = { model.openReleaseSetupChat(e.project) }, modifier = Modifier.testTag(Releases.setupOpenId(e.project))) { Text("Open chat") }
             }
+            DownloadsLine(model, e.project, e.train, false)
         }
     }
 }

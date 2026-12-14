@@ -66,12 +66,12 @@ class ReleasesPageTest {
         val sent = mutableListOf<mason.v1.Command>()
         m.sender = { sent.add(it) }
         show(m)
-        onNodeWithTag("releases:setup:app").assertTextContains("Not set up")
-        onNodeWithTag(Releases.gearId("app")).assertIsEnabled()
-        onNodeWithTag(Releases.gearId("app")).performClick()
+        onNodeWithTag(Releases.UNCONFIGURED_CARD_ID).assertExists()
+        onNodeWithTag(Releases.setupButtonId("app")).assertIsEnabled()
+        onNodeWithTag(Releases.setupButtonId("app")).performClick()
         onNodeWithTag("releases-setup-no").performClick()
         assertTrue(sent.isEmpty())
-        onNodeWithTag(Releases.gearId("app")).performClick()
+        onNodeWithTag(Releases.setupButtonId("app")).performClick()
         onNodeWithTag("releases-setup-yes").performClick()
         assertEquals("setup-start", sent.single().release?.action)
     }
