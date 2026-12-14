@@ -4172,6 +4172,7 @@ fn main() {
                     let priority = a.opt("--priority").unwrap_or_else(|| "normal".into());
                     let proposed = a.flag("--proposed");
                     let explored = a.flag("--explored");
+                    let strict_after = a.flag("--strict-after");
                     let after: Vec<u64> = a
                         .opt("--after")
                         .map(|v| {
@@ -4235,12 +4236,15 @@ fn main() {
                     let r = if owner_action.is_some() {
                         or_die(d.call("POST", "/tasks", Some(&req)))
                     } else {
-                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on}))))
+                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on, "strict_after": strict_after}))))
                     };
                     if json_out {
                         return println!("{r:#}");
                     }
                     println!("Filed task #{} in {project}", r["task"]);
+                    if let Some(w) = r["warning"].as_str() {
+                        println!("warning: {w}");
+                    }
                 }
                 "list" => {
                     let state = a.opt("--state");

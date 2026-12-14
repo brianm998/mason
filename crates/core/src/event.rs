@@ -156,6 +156,14 @@ pub enum EventKind {
         reason: String,
         to_step: String,
     },
+    /// The agent reported that a task of the same project, which has not landed, must land
+    /// first (#2672). The task leaves its step and waits in the queue behind `blocker`; the
+    /// return to exploring is not counted.
+    HeldBehind {
+        task: TaskId,
+        blocker: TaskId,
+        reason: String,
+    },
     /// "Explore anyway": the owner wants exploring after all, either before the
     /// task starts or after it skipped it. Not a failure.
     ExploreAnyway {

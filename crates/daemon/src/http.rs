@@ -586,6 +586,32 @@ pub fn check_after(d: &Arc<Daemon>, ids: &[TaskId]) -> Result<(), String> {
     Ok(())
 }
 
+/// Tasks of the project that the body's Coordinate paragraph says to start after, that have not
+/// landed and are not in the request's `after`.
+fn unlisted_after_hint(d: &Arc<Daemon>, pid: ProjectId, b: &Value) -> Vec<TaskId> {
+    let ids = crate::afterhint::body_hint(b["body"].as_str().unwrap_or_default());
+    if ids.is_empty() {
+        return vec![];
+    }
+    let listed = parse_after(&b["after"]).unwrap_or_default();
+    d.world()
+        .map(|w| crate::afterhint::unlanded(&w, pid, &ids, &listed))
+        .unwrap_or_default()
+}
+
+fn hint_text(ids: &[TaskId]) -> String {
+    let list = ids
+        .iter()
+        .map(|t| format!("#{}", t.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "the body says to start after {list}, which has not landed, but the task was filed without --after {}; \
+         `mason task block` adds it, or file with --strict-after to refuse",
+        ids.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(",")
+    )
+}
+
 async fn add_task(
     Shared(d): Shared<Arc<Daemon>>,
     crate::principal::Caller(caller): crate::principal::Caller,
@@ -635,8 +661,18 @@ async fn add_task(
                     .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
                 return Ok(json!({"task": task.0}));
             }
+            // "Start after #N" in the Coordinate paragraph without `--after N` (#2672).
+            let hint = unlisted_after_hint(&d2, pid, &b);
+            if b["strict_after"].as_bool().unwrap_or(false) && !hint.is_empty() {
+                return Err(fail(StatusCode::BAD_REQUEST, hint_text(&hint)));
+            }
             let (task, seq) = file_request(&d2, pid, &b, trust)?;
-            Ok(json!({"task": task, "seq": seq}))
+            let mut r = json!({"task": task, "seq": seq});
+            if !hint.is_empty() {
+                r["warning"] = json!(hint_text(&hint));
+                r["after_hint"] = json!(hint.iter().map(|t| t.0).collect::<Vec<_>>());
+            }
+            Ok(r)
         })
         .await
         .map_err(pool_err)??;

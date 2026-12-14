@@ -8584,6 +8584,12 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
             }
             c.green();
         }
+        StepEnd::ExplorationRequested { reason }
+            if matches!(c.state, State::Exploring | State::Developing)
+                && hold_behind_named(c, task, &reason) =>
+        {
+            // Parked in the queue behind the unlanded task; the return is not counted (#2672).
+        }
         StepEnd::ExplorationRequested { reason } => match c.def.first_in(State::Exploring) {
             Some(_)
                 if c.d
@@ -11387,4 +11393,34 @@ fn reasked_card(
         problems: vec![],
         multi_select: false,
     }
+}
+
+/// An agent that asks to go back to exploring because a task of the same project has not landed
+/// yet: the task waits behind it instead (#2672). True when the hold was emitted.
+fn hold_behind_named(c: &Ctx, task: TaskId, reason: &str) -> bool {
+    let Ok(w) = c.d.world() else { return false };
+    let Some(t) = w.tasks.get(&task) else {
+        return false;
+    };
+    let mut ids = crate::afterhint::after_ids(reason);
+    for n in crate::afterhint::body_hint(&t.body) {
+        if reason.contains(&n.to_string()) && !ids.contains(&n) {
+            ids.push(n);
+        }
+    }
+    let skip: Vec<TaskId> = std::iter::once(task)
+        .chain(t.blockers.iter().copied())
+        .collect();
+    let Some(blocker) = crate::afterhint::unlanded(&w, t.project, &ids, &skip)
+        .first()
+        .copied()
+    else {
+        return false;
+    };
+    drop(w);
+    c.emit(EventKind::HeldBehind {
+        task,
+        blocker,
+        reason: reason.to_string(),
+    })
 }
