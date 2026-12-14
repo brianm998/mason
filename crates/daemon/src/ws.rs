@@ -15,6 +15,7 @@ use crate::views::{summarize, Ctx};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State as Shared;
 use axum::response::Response;
+use mason_core::access::Principal;
 use mason_core::*;
 use mason_protocol::{
     client_message::Body as C, command::Body as Cmd, server_message::Body as S, *,
@@ -29,13 +30,21 @@ use tower::ServiceExt;
 const RESUME_LIMIT: u64 = 2000;
 
 /// `peer` is set only on the LAN listener, where the token check has already run.
+///
+/// The principal is fixed here, at the upgrade, from what the guard derived (#2378), and every
+/// command in the session carries it. A call that reaches the handler with none came in-process,
+/// past every guard, and is the daemon's own.
 pub async fn handler(
     Shared(d): Shared<Arc<Daemon>>,
     peer: Option<axum::Extension<crate::lan::Peer>>,
+    principal: Option<axum::Extension<mason_core::access::Principal>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let peer = peer.map(|p| p.0);
-    ws.on_upgrade(move |sock| session(d, sock, peer))
+    let principal = principal
+        .map(|p| p.0)
+        .unwrap_or(mason_core::access::Principal::OwnerLocal);
+    ws.on_upgrade(move |sock| session(d, sock, peer, principal))
 }
 
 #[derive(Clone)]
@@ -221,7 +230,12 @@ fn records(d: &Daemon, after: u64, limit: usize) -> Vec<EventRecord> {
         .collect()
 }
 
-async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::Peer>) {
+async fn session(
+    d: Arc<Daemon>,
+    mut sock: WebSocket,
+    peer: Option<crate::lan::Peer>,
+    principal: mason_core::access::Principal,
+) {
     // The first frame must be a hello, and decides the encoding.
     let first = tokio::time::timeout(Duration::from_secs(10), sock.recv()).await;
     let Ok(Some(Ok(msg))) = first else { return };
@@ -327,9 +341,12 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
         demo: d.demo,
         version: d.cfg.runtime_sha.clone().unwrap_or_else(|| "dev".into()),
         min_protocol: mason_protocol::MIN_PROTOCOL,
-        owner: match &peer {
-            Some(p) => p.role == mason_core::access::Role::Owner,
-            None => crate::attention::is_owner(&d, &hello.actor),
+        // What the welcome tells a monitor is a hint for what to draw, not authority. On this Mac
+        // the owner's local process may say whom it shows the screen to (`--as`), so a monitor can
+        // be told to draw a non-owner's view; a device or an agent is what its credential says.
+        owner: match principal {
+            Principal::OwnerLocal => crate::attention::is_owner(&d, &hello.actor),
+            other => other.is_owner(),
         },
         role: peer.as_ref().map_or("", |p| p.role.as_str()).to_string(),
         now_ms: crate::daemon::now_ms(),
@@ -405,11 +422,11 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
     {
-        let (d2, peer2) = (d.clone(), peer.clone());
+        let d2 = d.clone();
         let client = crate::http::client_marker(&hello.client);
         let run = move |c: Command| {
-            let (d3, peer3, client) = (d2.clone(), peer2.clone(), client.clone());
-            async move { run_command_as(&d3, c, peer3.as_ref(), &client).await }
+            let (d3, client) = (d2.clone(), client.clone());
+            async move { run_command_as(&d3, c, &principal, &client).await }
         };
         let out = out_tx.clone();
         tokio::spawn(dispatch_commands(
@@ -1242,18 +1259,31 @@ async fn dispatch_commands<F, Fut>(
     }
 }
 
-/// Run a command through the same router the HTTP API uses, as a monitor would send it.
+/// Run a command through the same router the HTTP API uses, as a monitor would send it. For a call
+/// made in-process (tests): no credential was presented, so nothing is derived and the command's
+/// own actor is the identity, as before. A session never comes here: its principal was derived at
+/// the upgrade and every command carries it (`run_command_as`).
 pub async fn run_command(d: &Arc<Daemon>, c: Command) -> CommandResult {
-    run_command_as(d, c, None, "monitor").await
+    dispatch(d, c, None, "monitor").await
 }
 
-/// As `run_command`, for a LAN device: the actor is the token's, never the one the client
-/// names, and a viewer's token changes nothing. `client` is what the session's hello named
-/// (`http::client_marker`), recorded with an intervention.
+/// As `run_command`, for the session's principal: the route access table decides whether it may
+/// make the call, the actor is the one derived from it, never the one the client names (that is
+/// kept as a display note), and a viewer's token changes nothing. `client` is what the session's
+/// hello named (`http::client_marker`), recorded with an intervention.
 pub async fn run_command_as(
     d: &Arc<Daemon>,
-    mut c: Command,
-    peer: Option<&crate::lan::Peer>,
+    c: Command,
+    principal: &Principal,
+    client: &str,
+) -> CommandResult {
+    dispatch(d, c, Some(principal), client).await
+}
+
+async fn dispatch(
+    d: &Arc<Daemon>,
+    c: Command,
+    principal: Option<&Principal>,
     client: &str,
 ) -> CommandResult {
     let id = c.id.clone();
@@ -1261,16 +1291,14 @@ pub async fn run_command_as(
         Ok(x) => x,
         Err(e) => return result(&id, false, 400, e, String::new()),
     };
-    if let Some(p) = peer {
-        if let mason_core::access::Access::Refuse(code, why) =
-            mason_core::access::decide(p.role, call.method, &call.path)
-        {
-            return result(&id, false, u32::from(code), why, String::new());
+    if let Some(principal) = principal {
+        if !mason_core::access::is_self_push(call.method, &call.path) {
+            if let mason_core::access::Access::Refuse(code, why) =
+                mason_core::access::authorize(principal.kind(), call.method, &call.path)
+            {
+                return result(&id, false, u32::from(code), why, String::new());
+            }
         }
-        c.actor = match p.role {
-            mason_core::access::Role::Owner => crate::lan::owner_identity(d),
-            mason_core::access::Role::Viewer => format!("viewer:{}", p.device),
-        };
     }
     // A command outside the task's allowed actions is refused: the list in
     // the view is the one rule.
@@ -1308,10 +1336,8 @@ pub async fn run_command_as(
     if call.body.is_some() {
         req = req.header("content-type", "application/json");
     }
-    req = req.header("x-mason-client", client);
-    if peer.is_some() {
-        req = req.header("x-mason-paired", "1");
-    }
+    // What the client wrote as its actor is a note (`x-mason-display`); the identity the handlers
+    // check is the one derived from the principal.
     if !c.actor.is_empty() {
         req = req.header("x-mason-as", c.actor.replace(['\r', '\n'], " "));
     }
@@ -1319,9 +1345,17 @@ pub async fn run_command_as(
         req = req.header("x-mason-reason", c.reason.replace(['\r', '\n'], " "));
     }
     let body = call.body.map_or_else(String::new, |b| b.to_string());
-    let Ok(req) = req.body(axum::body::Body::from(body)) else {
+    let Ok(mut req) = req.body(axum::body::Body::from(body)) else {
         return result(&id, false, 400, "that is not a valid path", String::new());
     };
+    if let Some(principal) = principal {
+        crate::principal::rewrite_identity(req.headers_mut(), d, principal);
+        req.extensions_mut().insert(*principal);
+    }
+    // The client's name is for the intervention record only: nothing decides on it.
+    if let Ok(v) = axum::http::HeaderValue::from_str(client) {
+        req.headers_mut().insert("x-mason-client", v);
+    }
     let resp = match crate::http::api_router(d.clone()).oneshot(req).await {
         Ok(r) => r,
         Err(never) => match never {},

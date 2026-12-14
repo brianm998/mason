@@ -393,6 +393,11 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 held,
                 pool_wait: crate::remote_runs::pool_waiting(&d.cfg.hosts_dir(), t.id.0),
                 pool_only_wait: crate::remote_runs::pool_only_waiting(&d.cfg.hosts_dir(), t.id.0),
+                grant_wait: d
+                    .progress_of_task(t.id)
+                    .iter()
+                    .max_by_key(|p| p.updated_at_ms)
+                    .is_some_and(|p| p.message.contains(crate::remote::GRANT_WAIT_MARK)),
                 capacity_wait_ms: health::capacity_wait_ms(
                     &wait_events,
                     t.id,
@@ -427,6 +432,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     holders: hf.clone(),
                     pool_wait: false,
                     pool_only_wait: false,
+                    grant_wait: false,
                     capacity_wait_ms: 0,
                     held: false,
                     queued_to_land: false,

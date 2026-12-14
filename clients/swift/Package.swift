@@ -14,6 +14,7 @@ let package = Package(
     products: [
         .executable(name: "MasonMonitor", targets: ["MasonMonitor"]),
         .executable(name: "monitor-tool", targets: ["MonitorTool"]),
+        .executable(name: "asc-crashes", targets: ["AscCrashesTool"]),
         .library(name: "MonitorPhone", targets: ["MonitorPhone"]),
         .library(name: "MonitorUI", targets: ["MonitorUI"]),
         .library(name: "MonitorCore", targets: ["MonitorCore"]),
@@ -37,6 +38,10 @@ let package = Package(
         .target(name: "MonitorUI", dependencies: ["MonitorCore", "MasonTokens", "MasonMascot"]),
         .executableTarget(name: "MasonMonitor", dependencies: ["MonitorUI", "MonitorCore", "MasonMascot"]),
         .executableTarget(name: "MonitorTool", dependencies: ["MonitorUI", "MonitorCore", "MasonMascot"]),
+        // TestFlight crash feedback through the App Store Connect API (docs/ios-testflight.md).
+        .target(name: "AscCrashes"),
+        .executableTarget(name: "AscCrashesTool", dependencies: ["AscCrashes"]),
+        .testTarget(name: "AscCrashesTests", dependencies: ["AscCrashes"], exclude: ["Fixtures"]),
         .testTarget(name: "MonitorCoreTests", dependencies: ["MonitorCore", "MasonProtocol"]),
         .testTarget(name: "MasonMascotTests", dependencies: ["MasonMascot"]),
         .testTarget(name: "MonitorUITests", dependencies: ["MonitorUI", "MonitorCore", "MasonProtocol"]),
