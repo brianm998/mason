@@ -52,6 +52,8 @@ struct Sub {
     /// The bucket width and the other-releases switch of the Downloads view.
     downloads_by: String,
     downloads_other: bool,
+    /// The span of the Timeline view (0: 24 hours).
+    timeline_span_ms: u64,
     /// The monitor's selected projects, for the landing cards (empty: all).
     projects: Vec<String>,
     /// The owner chat session whose updates are pushed (0: none).
@@ -71,6 +73,7 @@ impl Default for Sub {
             release: 0,
             downloads_by: String::new(),
             downloads_other: false,
+            timeline_span_ms: 0,
             projects: vec![],
             session: 0,
         }
@@ -181,6 +184,7 @@ fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
     ctx.release = sub.release;
     ctx.downloads_by = sub.downloads_by.clone();
     ctx.downloads_other = sub.downloads_other;
+    ctx.timeline_span_ms = sub.timeline_span_ms;
     ctx.projects = sub.projects.clone();
     let views = sub
         .views
@@ -256,11 +260,14 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
     if !mason_protocol::accepts(hello.protocol) {
         // Too old (or newer than this daemon): say what is needed, in a Welcome the
         // client can still read, so that it can stay read-only and tell its user why.
-        let msg = format!(
+        let mut msg = format!(
             "this daemon serves protocols {} to {PROTOCOL}, not {}",
             mason_protocol::MIN_PROTOCOL,
             hello.protocol
         );
+        if hello.protocol < mason_protocol::MIN_PROTOCOL {
+            msg.push_str(": this monitor is too old for this daemon; update the monitor");
+        }
         let welcome = Welcome {
             protocol: PROTOCOL,
             seq: 0,
@@ -277,6 +284,18 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
         let _ = send(&d, &mut sock, server(S::Error(Error { message: msg })), enc).await;
         return;
     }
+    // Note this client for the update plan's lockout warning; the note ends with the connection.
+    static CONNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let _seen = hello.client.starts_with("mason-monitor").then(|| {
+        d.monitors.add(
+            CONNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            crate::monitor_lockout::Seen {
+                client: hello.client.clone(),
+                version: hello.client_version.clone(),
+                protocol: hello.protocol,
+            },
+        )
+    });
     // Subscribe to the bus before reading, so nothing slips between.
     let mut bus = d.bus.subscribe();
     let mut progress_bus = d.progress_bus.subscribe();
@@ -336,6 +355,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                     release: sub.release,
                     downloads_by: sub.downloads_by.clone(),
                     downloads_other: sub.downloads_other,
+                    timeline_span_ms: sub.timeline_span_ms,
                     projects: sub.projects.clone(),
                     session: sub.session,
                 },
@@ -498,6 +518,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                             release: s.release,
                             downloads_by: s.downloads_by,
                             downloads_other: s.downloads_other,
+                            timeline_span_ms: s.timeline_span_ms,
                             projects: s.projects,
                             session: s.session,
                         });
@@ -511,6 +532,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                                 || (*k == ViewKind::Downloads
                                     && (old.downloads_by != sub.downloads_by
                                         || old.downloads_other != sub.downloads_other))
+                                || (*k == ViewKind::Timeline && old.timeline_span_ms != sub.timeline_span_ms)
                                 || (*k == ViewKind::Editor && old.editor_step != sub.editor_step)
                                 || (*k == ViewKind::CpuHistory && old.cpu_span_ms != sub.cpu_span_ms)
                                 || (*k == ViewKind::DiskHistory && old.disk_span_ms != sub.disk_span_ms)
@@ -627,10 +649,12 @@ fn wants_progress(d: &Daemon, sub: &Sub, u: &crate::progress::Update) -> bool {
     if sub.task == u.task {
         return true;
     }
-    let lists = sub
-        .views
-        .iter()
-        .any(|v| matches!(v, ViewKind::Sidebar | ViewKind::Home | ViewKind::TaskGraph));
+    let lists = sub.views.iter().any(|v| {
+        matches!(
+            v,
+            ViewKind::Sidebar | ViewKind::Home | ViewKind::TaskGraph | ViewKind::Timeline
+        )
+    });
     lists
         && (sub.project.is_empty()
             || d.project(ProjectId(u.project))
@@ -810,6 +834,7 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             release: sub.release,
             downloads_by: sub.downloads_by.clone(),
             downloads_other: sub.downloads_other,
+            timeline_span_ms: sub.timeline_span_ms,
             projects: sub.projects.clone(),
             session: sub.session,
         },
@@ -926,6 +951,11 @@ fn call_for(c: &Command) -> Result<Call, String> {
             format!("/tasks/{}/approve", t.task),
             (!t.priority.is_empty()).then(|| json!({"priority": t.priority})),
             Some((t.task, "approve")),
+        ),
+        Cmd::SetTaskPriority(p) => post(
+            format!("/tasks/{}/priority", p.task),
+            Some(json!({"priority": p.priority})),
+            Some((p.task, "priority")),
         ),
         Cmd::Defer(t) => post(
             format!("/tasks/{}/defer", t.task),
@@ -1387,6 +1417,21 @@ mod tests {
             }),
         );
         assert!(call_for(&c).is_err());
+    }
+
+    #[test]
+    fn set_task_priority_posts_to_the_priority_route() {
+        let c = cmd(
+            "p",
+            Cmd::SetTaskPriority(mason_protocol::SetTaskPriority {
+                task: 12,
+                priority: "urgent".into(),
+            }),
+        );
+        let call = call_for(&c).unwrap();
+        assert_eq!(call.method, "POST");
+        assert_eq!(call.path, "/tasks/12/priority");
+        assert_eq!(call.body.unwrap()["priority"], "urgent");
     }
 
     fn approve(id: &str, task: u64) -> Command {

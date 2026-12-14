@@ -183,7 +183,9 @@ extension MonitorModel {
             row.detail = one.detail
             rows.append(row)
         }
-        if !connected {
+        if refusedStatus != nil {
+            client("monitor-refused", Self.refusedText, icon: "connection_lost")
+        } else if !connected {
             client("connection", linkStatus ?? (reconnecting ? "Daemon restarting, reconnecting…" : "Connection lost. Reconnecting…"), icon: "connection_lost")
         }
         if daemonDown { client("daemon-down", "Daemon down: MASON has lost its daemon. Check that masond is running.", icon: "daemon_down") }

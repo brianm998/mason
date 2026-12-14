@@ -397,6 +397,30 @@ impl Jobs {
         }
     }
 
+    /// The process groups of the running step hosts and their commands: pids and groups of
+    /// every host in the hosts directory whose host process is alive.
+    pub fn host_groups(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let Ok(rd) = std::fs::read_dir(self.hosts_dir()) else {
+            return out;
+        };
+        for e in rd.flatten() {
+            let Ok(i) = mason_step_host::registry::HostInfo::read(&e.path()) else {
+                continue;
+            };
+            if !mason_step_host::registry::pid_alive(i.host_pid) {
+                continue;
+            }
+            for pid in [i.host_pid, i.child_pid] {
+                out.push(pid);
+                if let Some(g) = mason_step_host::registry::proc_pgid(pid) {
+                    out.push(g);
+                }
+            }
+        }
+        out
+    }
+
     pub fn leftovers_stopped(&self) -> u64 {
         self.leftovers.load(Ordering::SeqCst)
     }
@@ -860,6 +884,10 @@ impl Jobs {
                     }
                     let n = crate::node_mem::stop_leftovers(&roots);
                     jobs.leftovers.fetch_add(n as u64, Ordering::SeqCst);
+                    // No sweep of "orphans" (any process of this user whose parent is pid 1):
+                    // that is every launchd agent and app on a Mac and the runner's own service
+                    // on a GitHub runner, which the in-process node tests then killed. Only what
+                    // ran under the job's own directories is stopped, above.
                     jobs.free_slot(&j);
                 }
             });
