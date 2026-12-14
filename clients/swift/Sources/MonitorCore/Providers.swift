@@ -277,7 +277,7 @@ public enum ProviderCards {
         case "preferred":
             return "The same, but starting earlier, at warn_at (80% by default, when its card turns yellow).\n\n" + all
         case "balanced":
-            return "Spread each provider's use evenly over its window, so its capacity lasts until the limit resets: the provider furthest behind its schedule takes the next task.\n\n" + all
+            return "Spread each provider's use evenly over its window, so its capacity lasts until the limit resets (it compares use with the reset time): the provider furthest behind its schedule takes the next task.\n\n" + all
         default:
             return all
         }
