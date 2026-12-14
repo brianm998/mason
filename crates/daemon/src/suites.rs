@@ -5323,6 +5323,10 @@ fn narrow_step(
     if let Some(own) = exit_own_step(c, suite, reds) {
         return own;
     }
+    // A landing split blamed this task for the suite alone: it runs whole once (decision 2502).
+    if crate::blamed_whole::batch_of(&c.task_dir(), &suite.name).is_some() {
+        return StepNarrow::Whole;
+    }
     if suite.narrow_packages {
         let red_since = since.and(reds);
         let mut not_run = None;
@@ -6913,7 +6917,14 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 outcomes.push((name, SuiteOutcome::NotSelected));
                 continue;
             }
-            StepNarrow::Whole => (suite, None),
+            StepNarrow::Whole => {
+                if let Some(b) = crate::blamed_whole::batch_of(&c.task_dir(), &name) {
+                    let note = crate::blamed_whole::note(&name, b);
+                    details.push(note.clone());
+                    notes.push(note);
+                }
+                (suite, None)
+            }
         };
         // A narrowed run of short targets takes the small lane; a whole run never does (s649).
         let small = groups
@@ -7579,6 +7590,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .set_closing(c.task.0, verdict.name(), &note, now_ms());
     let _ = std::fs::write(c.task_dir().join("test-notes.txt"), notes.join("\n"));
     let _ = std::fs::remove_file(c.task_dir().join("feedback.txt"));
+    crate::blamed_whole::clear(&c.task_dir());
     let _ = Closing::Verified; // (the verdict is recorded; it never blocks a green step)
                                // The next test step of this task starts from this tree (#1289).
     let _ = d
