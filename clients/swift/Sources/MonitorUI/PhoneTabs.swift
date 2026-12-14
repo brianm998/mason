@@ -129,7 +129,7 @@ struct PhoneTabRoot: View {
         case .split(let listWidth, _):
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    BannersView(model: model, windowHeight: windowHeight)
+                    PhoneNotificationBar(model: model, windowHeight: windowHeight)
                     root(tab)
                 }
                 .frame(width: listWidth)
@@ -143,7 +143,7 @@ struct PhoneTabRoot: View {
             }
         case .stack(let contentWidth):
             VStack(spacing: 0) {
-                BannersView(model: model, windowHeight: windowHeight)
+                PhoneNotificationBar(model: model, windowHeight: windowHeight)
                 root(tab)
             }
             .frame(maxWidth: contentWidth)
