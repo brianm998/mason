@@ -1590,7 +1590,7 @@ pub fn help_action(d: &Daemon, t: &Task, option: usize) -> Option<(u64, Value)> 
     let row = pending_card(d, t)?;
     let card: Value = serde_json::from_str(&row.card).ok()?;
     let o = card["options"].get(option.checked_sub(1)?)?;
-    if !o["owner_steps"].as_array().is_some_and(|l| !l.is_empty()) {
+    if o["owner_steps"].as_array().is_none_or(|l| l.is_empty()) {
         return None;
     }
     let act = &o["action"];
