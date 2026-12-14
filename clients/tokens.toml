@@ -34,6 +34,17 @@ cpu_monitor = "#8794A0"
 cpu_sccache = "#A9B3BC"
 cpu_other = "#C5CBD1"
 cpu_idle = "#E8EAED"
+# State colours of the Timeline page: Okabe-Ito based, waiting states quiet
+state_queued = "#A9B3BC"
+state_exploring = "#56B4E9"
+state_developing = "#0072B2"
+state_testing = "#E69F00"
+state_review = "#CC79A7"
+state_landing = "#009E73"
+state_needs_attention = "#D93A3A"
+state_failed = "#8E1B1B"
+state_proposed = "#D3D8DD"
+state_deferred = "#BDB5A6"
 
 [color.dark]
 background = "#101214"
@@ -62,6 +73,17 @@ cpu_monitor = "#707B86"
 cpu_sccache = "#56606A"
 cpu_other = "#3F464D"
 cpu_idle = "#23272C"
+# State colours of the Timeline page: Okabe-Ito based, waiting states quiet
+state_queued = "#56606A"
+state_exploring = "#7CC8F2"
+state_developing = "#4DA3E0"
+state_testing = "#F2B632"
+state_review = "#E39BC4"
+state_landing = "#2FC39A"
+state_needs_attention = "#FF6B6B"
+state_failed = "#B33A3A"
+state_proposed = "#3F464D"
+state_deferred = "#6B655A"
 
 [size]
 # Points on macOS and iOS, dp on Android, px elsewhere.

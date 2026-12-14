@@ -226,6 +226,9 @@ struct TaskGraphPage: View {
             HStack {
                 if !compact { Text("Task graph").font(theme.title()).foregroundStyle(theme.text) }
                 Spacer(minLength: 0)
+                Button { model.go(.timeline) } label: { Label("Timeline", systemImage: "chart.bar.xaxis") }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .accessibilityIdentifier("graph:timeline")
                 if shown { TaskGraphControls(model: model) }
             }
             .padding([.horizontal, .top], pad)

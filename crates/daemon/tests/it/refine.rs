@@ -318,7 +318,7 @@ fn approving_a_ready_brief_skips_explore_and_the_brief_is_the_plan() {
     // The brief is outside the fence, the issue inside it.
     let prompt = std::fs::read_to_string(w.rec.path().join("develop.txt")).unwrap();
     let brief = prompt.find("Owner-approved brief").unwrap();
-    let fence_end = prompt.find("=== end of TASK").unwrap();
+    let fence_end = prompt.find("=== END ").unwrap();
     assert!(fence_end < brief);
     assert!(prompt.find("other/file.rs").unwrap() < fence_end);
     assert!(

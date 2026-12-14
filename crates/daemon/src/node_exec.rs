@@ -942,7 +942,13 @@ impl<'a> Waiting<'a> {
                 None,
                 now,
             );
-            let text = if crate::place::coordinator_only(self.d) {
+            let text = if self
+                .id
+                .split_once('-')
+                .is_some_and(|(_, suffix)| suffix.starts_with("base-"))
+            {
+                format!("base check waits for a node: {text}")
+            } else if crate::place::coordinator_only(self.d) {
                 format!(
                     "waiting for a node or GitHub: {}; {text}",
                     crate::place::COORDINATES

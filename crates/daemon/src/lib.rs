@@ -29,6 +29,8 @@ pub mod bg;
 pub mod blamejudge;
 pub mod blockers;
 pub mod buildfeed;
+pub mod gitread;
+pub mod principal;
 mod cargo_targets;
 pub mod challenge;
 pub mod checkcmd;

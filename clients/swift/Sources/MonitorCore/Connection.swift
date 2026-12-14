@@ -223,6 +223,7 @@ public final class MonitorConnection {
         case .task(let id): views.append(.taskDetail); taskId = id
         case .landing: views.append(.landing)
         case .landed: views.append(.landed)
+        case .timeline: views.append(.timeline)
         case .releases: views.append(.releases)
         case .release(let id): views.append(.release); releaseId = id
         case .downloads: views.append(.downloads)
@@ -237,9 +238,9 @@ public final class MonitorConnection {
             model.loadSettings()
         default: break
         } }
-        // The sidebar's Releases block needs the selected project's releases on every page: its row
+        // The sidebar's Releases block needs the releases (of the selected project, or of all) on every page: its row
         // is the way onto the Releases page, so asking only from that page left it unreachable.
-        if model.visible, !model.project.isEmpty, !views.contains(.releases) { views.append(.releases) }
+        if model.visible, !views.contains(.releases) { views.append(.releases) }
         var s = Mason_V1_Subscribe()
         s.views = views
         s.project = model.project
@@ -247,6 +248,7 @@ public final class MonitorConnection {
         s.release = releaseId
         s.editorStep = model.editorStep
         s.cpuSpanMs = model.cpu.span.ms
+        s.timelineSpanMs = model.timelineSpanMs
         s.rowBodies = model.search.wantsRowBodies
         s.diskSpanMs = model.disk.span.ms
         s.session = model.ownerSessionDialog ?? 0

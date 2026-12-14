@@ -131,9 +131,27 @@ pub struct WindowLoad {
     pub resets_in: Option<u64>,
     /// Seconds until it reaches its limit at the rate it is filling (task 2186), if rising.
     pub runs_out_in: Option<u64>,
+    /// The window's length in seconds, if known (task 2676).
+    pub length_secs: Option<u64>,
 }
 
 impl WindowLoad {
+    /// The fraction of the window that has gone by, 0..=1; `None` unless the reset time and
+    /// the length are both known.
+    pub fn elapsed(&self) -> Option<f64> {
+        let (r, len) = (self.resets_in?, self.length_secs?);
+        if len == 0 {
+            return None;
+        }
+        Some((1.0 - r as f64 / len as f64).clamp(0.0, 1.0))
+    }
+
+    /// Used minus elapsed: positive is ahead of schedule (at its average rate so far it would
+    /// hit the limit before it resets), negative is headroom that would be wasted.
+    pub fn pace(&self) -> Option<f64> {
+        self.elapsed().map(|e| self.used - e)
+    }
+
     /// Does the window press on the account: at its rate it would reach the limit before it
     /// resets. A window that resets first, or has no rising trend, does not.
     pub fn pressures(&self) -> bool {
@@ -177,6 +195,21 @@ impl AccountState {
             .iter()
             .map(|w| if w.pressures() { w.used } else { w.used * 0.5 })
             .fold(0.0, f64::max)
+    }
+
+    /// What `balanced` compares (task 2676): the highest pace over the windows that have one;
+    /// a window without one counts as in `load()`. Any full window makes the account infinite.
+    pub fn pace_load(&self) -> f64 {
+        if self.windows.iter().any(|w| w.used >= 1.0) {
+            return f64::INFINITY;
+        }
+        self.windows
+            .iter()
+            .map(|w| {
+                w.pace()
+                    .unwrap_or(if w.pressures() { w.used } else { w.used * 0.5 })
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
     }
 }
 
@@ -549,7 +582,7 @@ fn route<'a>(
     if req.routing == Routing::Balanced {
         let mut best = candidates[0];
         for a in &candidates[1..] {
-            if st(a).load() < st(best).load() {
+            if st(a).pace_load() < st(best).pace_load() {
                 best = a;
             }
         }
@@ -558,7 +591,22 @@ fn route<'a>(
         } else if st(walk_first).extra {
             format!("{} would cost extra", walk_first.name)
         } else {
-            left_text(walk_first)
+            // Name the window furthest ahead of its schedule, when one has a pace.
+            let paced = st(walk_first)
+                .windows
+                .iter()
+                .filter(|w| w.pace().is_some())
+                .max_by(|a, b| a.pace().unwrap_or(0.0).total_cmp(&b.pace().unwrap_or(0.0)));
+            match paced {
+                Some(w) => format!(
+                    "{} {} of {} at {} elapsed",
+                    walk_first.name,
+                    pct(w.used),
+                    w.label,
+                    pct(w.elapsed().unwrap_or(0.0))
+                ),
+                None => left_text(walk_first),
+            }
         };
         return (best, why);
     }
@@ -1047,6 +1095,7 @@ mod tests {
             used,
             resets_in: Some(1000),
             runs_out_in: Some(100),
+            ..Default::default()
         }
     }
 
@@ -1201,6 +1250,7 @@ mod tests {
             used: 0.9,
             resets_in: Some(600),
             runs_out_in: Some(900),
+            ..Default::default()
         };
         let mut s = with_window(free(&["pref", "other"]), "pref", resets_first);
         s.get_mut("other").unwrap().windows.push(WindowLoad {
@@ -1208,6 +1258,7 @@ mod tests {
             used: 0.6,
             resets_in: Some(5 * 86400),
             runs_out_in: None,
+            ..Default::default()
         });
         let mut r = req();
         for mode in [Routing::PreferredNormally, Routing::Preferred] {
@@ -1220,6 +1271,130 @@ mod tests {
         }
         assert_eq!(s["pref"].pressure(), 0.0);
         assert_eq!(s["pref"].time_to_limit(), u64::MAX);
+    }
+
+    fn paced(label: &str, used: f64, left: u64, len: u64) -> WindowLoad {
+        WindowLoad {
+            label: label.into(),
+            used,
+            resets_in: Some(left),
+            length_secs: Some(len),
+            ..Default::default()
+        }
+    }
+
+    const WEEK: u64 = 7 * 86400;
+
+    fn balanced_pick(codex_used: f64) -> (Option<String>, String) {
+        let mut s = free(&["pref", "other"]);
+        // "pref" is claude: 5-hour 0.70 with 1 h left, weekly 0.55 with 4 of 7 days left.
+        let p = s.get_mut("pref").unwrap();
+        p.windows.push(paced("5-hour", 0.70, 3600, 5 * 3600));
+        p.windows.push(paced("weekly", 0.55, 4 * 86400, WEEK));
+        s.get_mut("other")
+            .unwrap()
+            .windows
+            .push(paced("weekly", codex_used, 4 * 86400, WEEK));
+        let mut r = req();
+        r.routing = Routing::Balanced;
+        let c = select(&two(), &s, &r);
+        (c.account().map(String::from), skipped_text(c.skipped()))
+    }
+
+    #[test]
+    fn pace_is_used_minus_elapsed_and_none_without_length() {
+        let w = paced("weekly", 0.12, 4 * 86400, WEEK);
+        assert!((w.pace().unwrap() - (0.12 - 3.0 / 7.0)).abs() < 1e-9);
+        let mut n = w.clone();
+        n.length_secs = None;
+        assert_eq!(n.pace(), None);
+        n = w.clone();
+        n.resets_in = None;
+        assert_eq!(n.pace(), None);
+    }
+
+    #[test]
+    fn balanced_prefers_the_account_behind_its_schedule() {
+        let (a, _) = balanced_pick(0.12);
+        assert_eq!(a.as_deref(), Some("other"));
+        let (a, text) = balanced_pick(0.60);
+        assert_eq!(a.as_deref(), Some("pref"));
+        assert_eq!(text, "");
+        // And the skip text names the pace when work moves away from the first account.
+        let (_, text) = balanced_pick(0.12);
+        assert!(text.contains("55% of weekly at 43% elapsed"), "{text}");
+    }
+
+    #[test]
+    fn balanced_spreads_a_weekly_account_over_its_window() {
+        let steps = 100u64;
+        let mut codex = 0.0_f64;
+        let mut codex_load = 0.0_f64;
+        let mut r = req();
+        r.routing = Routing::Balanced;
+        for i in 0..steps {
+            let left = WEEK - WEEK * i / steps;
+            let elapsed = i as f64 / steps as f64;
+            // claude's weekly window runs at a steady pace of 0.9 of the schedule.
+            let claude = 0.9 * elapsed;
+            let mut s = free(&["pref", "other"]);
+            s.get_mut("pref")
+                .unwrap()
+                .windows
+                .push(paced("weekly", claude, left, WEEK));
+            s.get_mut("other")
+                .unwrap()
+                .windows
+                .push(paced("weekly", codex, left, WEEK));
+            let c = select(&two(), &s, &r);
+            if c.account() == Some("other") {
+                codex += 0.02;
+            }
+            assert!(codex <= elapsed + 0.05 + 0.02, "{codex} at {elapsed}");
+            // load()-based picking: codex takes everything until its fraction meets claude's.
+            let sl = s.clone();
+            if sl["other"].load() < sl["pref"].load() {
+                codex_load += 0.02;
+            }
+        }
+        assert!(codex > 0.5, "codex was left idle: {codex}");
+        // At the first step load() picks codex though its schedule allows nothing yet.
+        let mut s = free(&["pref", "other"]);
+        s.get_mut("pref")
+            .unwrap()
+            .windows
+            .push(paced("weekly", 0.3, WEEK / 2, WEEK));
+        s.get_mut("other")
+            .unwrap()
+            .windows
+            .push(paced("weekly", 0.0, WEEK, WEEK));
+        assert!(s["other"].load() < s["pref"].load());
+        let _ = codex_load;
+    }
+
+    #[test]
+    fn a_window_without_length_falls_back_to_load() {
+        let mut a = AccountState::default();
+        a.windows.push(pressing("5-hour", 0.6));
+        assert!((a.pace_load() - a.load()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_full_window_is_never_picked_while_another_has_room() {
+        let mut s = free(&["pref", "other"]);
+        // "pref" is full yet far behind its schedule; "other" is well ahead of its own.
+        s.get_mut("pref")
+            .unwrap()
+            .windows
+            .push(paced("weekly", 1.0, WEEK, WEEK));
+        s.get_mut("other")
+            .unwrap()
+            .windows
+            .push(paced("weekly", 0.9, WEEK / 2, WEEK));
+        let mut r = req();
+        r.routing = Routing::Balanced;
+        assert_eq!(select(&two(), &s, &r).account(), Some("other"));
+        assert!(s["pref"].pace_load().is_infinite());
     }
 
     #[test]
@@ -1339,6 +1514,7 @@ mod tests {
                 used: c_used,
                 resets_in: Some(3600),
                 runs_out_in: Some(60),
+                ..Default::default()
             }];
         }
         st
