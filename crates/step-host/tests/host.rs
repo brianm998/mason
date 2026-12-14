@@ -520,6 +520,27 @@ fn cwd_and_environment_reach_the_child() {
 }
 
 #[test]
+fn pinned_gate_variables_are_removed_unless_the_daemon_sets_them() {
+    // One test for every variable: the process environment is shared, so they run in turn.
+    for k in mason_step_host::host::PINNED_ENV {
+        std::env::set_var(k, "from-outside");
+        let (_d, r) = root();
+        let script = format!("echo \"[${{{k}-unset}}]\"");
+        let info = spawn_host(&opts(&r, "a", &script)).unwrap();
+        let (bytes, _, _) = drain(&mut connect(&info.sock), 0);
+        assert_eq!(String::from_utf8(bytes).unwrap(), "[unset]\n", "{k} leaked");
+        // The daemon's own value for the child still arrives.
+        let (_d, r) = root();
+        let mut o = opts(&r, "b", &script);
+        o.env = vec![(k.to_string(), "from-daemon".into())];
+        let info = spawn_host(&o).unwrap();
+        let (bytes, _, _) = drain(&mut connect(&info.sock), 0);
+        assert_eq!(String::from_utf8(bytes).unwrap(), "[from-daemon]\n", "{k}");
+        std::env::remove_var(k);
+    }
+}
+
+#[test]
 fn large_output_streams_in_order() {
     let (_d, r) = root();
     let info = spawn_host(&opts(&r, "a", "head -c 3000000 /dev/zero | tr '\\0' 'x'")).unwrap();
