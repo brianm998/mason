@@ -4544,10 +4544,11 @@ fn run_suite(
                         // auto-quarantine inputs (#1499).
                         let (not_run, tests) = split_not_run(tests);
                         for t in &tests {
-                            let _ = d.store.record_flaky(
+                            let _ = d.store.record_flaky_in(
                                 &suite.name,
                                 t,
                                 who.task.map_or(0, |t| t.0 .0),
+                                Some(&who.project),
                                 now_ms(),
                                 own_failing.contains(t),
                             );
@@ -7497,10 +7498,11 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         let flaky = flaky_after_follow_up(&f.first, &second);
                         if !flaky.is_empty() {
                             for t in &flaky {
-                                let _ = d.store.record_flaky(
+                                let _ = d.store.record_flaky_in(
                                     &name,
                                     t,
                                     who.task.map_or(0, |t| t.0 .0),
+                                    Some(&who.project),
                                     now_ms(),
                                     !who.own_files.is_empty()
                                         && !gates::own_failing(
@@ -8221,9 +8223,14 @@ fn repeat_new(
         }
         let names: Vec<String> = verdict.flaky.iter().map(|(t, _)| t.clone()).collect();
         for t in &names {
-            let _ =
-                c.d.store
-                    .record_flaky(&suite.name, t, c.task.0, now_ms(), true);
+            let _ = c.d.store.record_flaky_in(
+                &suite.name,
+                t,
+                c.task.0,
+                c.d.task_project_name(c.task).as_deref(),
+                now_ms(),
+                true,
+            );
         }
         crate::autoquarantine::consider(&c.d, c.project_id, &suite.name, &names);
         match mode {

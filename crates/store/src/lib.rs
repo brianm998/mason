@@ -4229,13 +4229,54 @@ impl Store {
         now_ms: u64,
         own: bool,
     ) -> Result<(), StoreError> {
-        let (s, t) = (suite.to_string(), test.to_string());
+        self.record_flaky_in(suite, test, task, None, now_ms, own)
+    }
+
+    /// As [`Store::record_flaky`], with the project the flake was seen in.
+    pub fn record_flaky_in(
+        &self,
+        suite: &str,
+        test: &str,
+        task: u64,
+        project: Option<&str>,
+        now_ms: u64,
+        own: bool,
+    ) -> Result<(), StoreError> {
+        let (s, t, p) = (
+            suite.to_string(),
+            test.to_string(),
+            project.map(str::to_string),
+        );
         self.write(move |c| {
             c.execute(
-                "INSERT INTO flaky(at, suite, test, task, own) VALUES (?1,?2,?3,?4,?5)",
-                params![now_ms as i64, s, t, task as i64, own as i64],
+                "INSERT INTO flaky(at, suite, test, task, project, own) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![now_ms as i64, s, t, task as i64, p, own as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// `(suite, test, at_ms, task, project)` for every flake since `since_ms`; the project is
+    /// `None` on rows recorded before it was stored.
+    #[allow(clippy::type_complexity)]
+    pub fn flaky_since_with_project(
+        &self,
+        since_ms: u64,
+    ) -> Result<Vec<(String, String, u64, u64, Option<String>)>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT suite, test, at, task, project FROM flaky WHERE at >= ?1 ORDER BY id",
+            )?;
+            let rows = st.query_map(params![since_ms as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get(4)?,
+                ))
+            })?;
+            rows.collect()
         })
     }
 

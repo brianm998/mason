@@ -1465,6 +1465,9 @@ const STEPS: &[&str] = &[
     // The owner's reason for starting a release build though CI was not green (#2548), kept so a
     // retry can reuse it. Additive.
     "ALTER TABLE releases ADD COLUMN ci_override TEXT NOT NULL DEFAULT '';",
+    // The project a flake was seen in, so a per-project digest does not count another
+    // project's flakes. NULL on older rows (they are matched by the task's project).
+    "ALTER TABLE flaky ADD COLUMN project TEXT;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
