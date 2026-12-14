@@ -173,6 +173,7 @@ class MonitorConnection(
             Page.Settings -> model.loadSettings()
             else -> {}
         }
+        if (model.page == Page.Home) views += ViewKind.LANDING
         // The sidebar's Releases block needs the selected project's releases on every page: its row
         // is the way onto the Releases page, so asking only from that page left it unreachable.
         if (model.project.isNotEmpty() && ViewKind.RELEASES !in views) views += ViewKind.RELEASES
