@@ -136,6 +136,7 @@ mod host_loss;
 mod host_refusal;
 mod hostarchive;
 mod hosted_check;
+mod http_routes;
 mod idle;
 mod inflight_cap;
 mod intake;
