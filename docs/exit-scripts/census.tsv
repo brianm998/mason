@@ -948,10 +948,17 @@ s2700.sh	cargo+text	-p mason-daemon --lib anc:: ;; -p mason-daemon --test it deb
 s271.sh	e2e	-p mason-daemon --test it -- paying_a_debt_writes_in_the_projects_test_command	-	n	n	-	-
 s273.sh	e2e	-	RowView(model:	n	n	-	-
 s2731.sh	text-lint	-	^Summary:  ;; ^$n.sh	n	n	-	mentions docs/stages
+s2739.sh	cargo+text	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "idle build output reported and removed, sources kept" -p mason-daemon --test it a_waiting_developing_task_loses_idl	^Summary:	n	n	-	mentions docs/stages; cargo via helper function
 s274.sh	e2e	-	^PINNED_PUBKEY="\$PUBKEY_PLACEHOLDER"$ ;; ^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$ ;; $2 ;; signature ok ;; not a key	n	n	-	-
+s2740.sh	cargo-manifest	-p mason-daemon --test it -- newproject_spec ;; -p mason-daemon --lib newproject_spec	-	n	n	-	-
+s2741.sh	e2e	-p mason-daemon --test it diagnose_stale_wait	^Summary:	n	n	-	mentions docs/stages
+s2742.sh	e2e	-p mason-daemon --test it -- notify_sounds::the_daemon_plays_the_type_sound_before_speaking --exact	ForEach(.*("landed", "Landed").*id: ;; listOf(.*"landed" to "Landed".*\.forEach	n	n	-	-
 s275.sh	e2e	-	windows-cli-zip:windows-e2e ;; 3571d89e-2987-428c-a619-e8d01075c3a6 ;; crt-static	n	n	-	calls repo gate: actionlint .github/workflows/release.yml
 s2751.sh	e2e	-	3 report(s), newest first ;; No crash log came ;; ios-dsyms-7	n	n	-	-
+s2754.sh	text-lint	-	Xcode_\*.app ;; show-sdk-version ;; ITMS-90725 ;; ::warning::	n	n	-	-
+s2760.sh	cargo+text	-p mason-daemon --test it -- split_delta_after_early_land::	fn base_moved_only_by_early ;; the base moved only by	n	n	-	-
 s280.sh	text-lint	-	trim(), "6"	n	n	-	-
+s2802.sh	cargo+text	-p mason-daemon --lib -- whole_every::tests ;; -p mason-daemon --test it -- whole_once_per_split::	covers the forced whole_every run for this batch	n	n	-	-
 s281.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "every tool has a spec and is in a step" -p mason-adapter-api --lib -- every_tool_has_a_spec_and_belongs_to_some_ste ;; run "submit_diagnosis is validated" -p mason-adapter-api --lib -- diagnosis	-	n	n	-	cargo via helper function
 s286.sh	cargo-manifest	-p mason-daemon --lib -- results_file_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s287.sh	cargo-manifest	-p mason-daemon --lib -- review_diff_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only

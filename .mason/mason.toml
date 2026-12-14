@@ -329,11 +329,14 @@ min_tests = 1
 level = "unit"
 uses = { compile = 1 }
 
+# 2026-12-14, owner: check-exit-census.sh is out of this command until the 17 tasks queued before
+# #2729 (each adds an exit script without a census row) have landed; then develop's census is
+# regenerated in one commit and the check comes back here. The exit-census suite still has it.
 # Run by the landing `lint` tier (.mason/landing.toml) over every batch, not by the test step: six
 # lint errors and five unformatted files landed in two days because neither the batch's tests nor
 # the rebuild of a skipped batch ran them (s521).
 [suite.lint]
-command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && { out=$(bash "${MASON_GATES:-.}/scripts/check-exit-census.sh" 2>&1) || { printf 'error: %s\n' "$out"; false; }; } && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml'''
+command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml'''
 parser = "regex"
 pass_regex = '^$'
 fail_regex = '^error'

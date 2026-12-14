@@ -4928,6 +4928,52 @@ async fn newproject_create(
         .map_err(|(c, v)| (code(c), Json(v)))
 }
 
+/// `GET /newproject/{id}/spec`: the design-mode spec's state, text and problems.
+async fn newproject_spec_show(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "see a new project's spec")?;
+    crate::newproject_spec::show_spec(&d, id)
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /newproject/{id}/spec/approve`: the owner approves the proposed spec (owner only).
+async fn newproject_spec_approve(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "approve a new project's spec")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_spec::approve(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, v)| (code(c), Json(v)))
+}
+
+/// `POST /newproject/{id}/fallback`: leave design mode for a skeleton (owner only).
+async fn newproject_fallback(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "fall back to a skeleton")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_spec::fallback(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, v)| (code(c), Json(v)))
+}
+
 /// `POST /newproject/{id}/assess`: gather what this Mac and every paired node have, store it with
 /// the brief and give it to the agent (owner only; the agent's own call is the `assess_machines`
 /// tool).
@@ -7227,6 +7273,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/newproject/{id}", get(newproject_show))
         .route("/newproject/{id}/create", post(newproject_create))
         .route("/newproject/{id}/assess", post(newproject_assess))
+        .route("/newproject/{id}/spec", get(newproject_spec_show))
+        .route(
+            "/newproject/{id}/spec/approve",
+            post(newproject_spec_approve),
+        )
+        .route("/newproject/{id}/fallback", post(newproject_fallback))
         .route("/newproject/{id}/steps", get(newproject_steps))
         .route("/newproject/{id}/tasks", get(newproject_tasks))
         .route(
