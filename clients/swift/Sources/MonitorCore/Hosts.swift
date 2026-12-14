@@ -80,6 +80,28 @@ public enum Hosts {
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+    /// A host's cards: one per task (its runs on this host, in the daemon's order), ordered by the
+    /// earliest run start (a run with no start last, then by task id); the runs no task owns
+    /// (a batch, a debt payment, a lease) apart, in the daemon's order.
+    public static func cards(_ h: HostView) -> (tasks: [(row: TaskRow, runs: [HostRun])], other: [HostRun]) {
+        var order: [UInt64] = []
+        var groups: [UInt64: (row: TaskRow, runs: [HostRun])] = [:]
+        var other: [HostRun] = []
+        for r in h.runs {
+            guard hasLink(r) else { other.append(r); continue }
+            if groups[r.task.id] == nil { order.append(r.task.id); groups[r.task.id] = (r.task, []) }
+            groups[r.task.id]!.runs.append(r)
+        }
+        func start(_ g: (row: TaskRow, runs: [HostRun])) -> UInt64 {
+            g.runs.map { $0.sinceMs }.filter { $0 > 0 }.min() ?? UInt64.max
+        }
+        let tasks = order.compactMap { groups[$0] }.sorted {
+            let (a, b) = (start($0), start($1))
+            return a != b ? a < b : $0.row.id < $1.row.id
+        }
+        return (tasks, other)
+    }
+
     /// The task page's line: "Running on: marmot (agent develop, 4 min), GitHub (check x, 1 min)";
     /// "not running anywhere now" with none. Nil when the daemon is too old to say.
     public static func runningOn(_ runs: [HostRun], now: UInt64, known: Bool = true) -> String? {

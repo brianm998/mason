@@ -1068,7 +1068,7 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no task page step list yet"
 
 [feature.home-hosts]
-description = "Home's Hosts section: one block per host (this Mac, each node, GitHub) with its status line and the tasks running on it now, each a link to the task with its pipeline state, what runs and for how long, and the GitHub run link; 'idle' for a host with none; one line per host with a run count that opens to the rows on a phone. The task page has a 'Running on' line (#1156)"
+description = "Home's Hosts section: one card per host (this Mac, each node, GitHub) in the Landing page's project-card style, with its status line muted and a task card for each task running on it now (grouped by task, oldest run first; the card lists that task's runs there with their state and duration and an 'open on GitHub' link); a small plain card for a run no task owns; 'idle' for a host with none; cards stacked full width at size M on a phone. The task page has a 'Running on' line (#1156)"
 swift = "done"
 compose = "todo"
 ios = "done"
