@@ -4332,6 +4332,19 @@ impl Runner {
                                     })
                                     .collect::<Vec<_>>()
                                     .join("; ");
+                                // One member and nobody to split: the member is parked with
+                                // the note and lands as a round of its own later, instead of
+                                // the batch freezing the project's landing on the owner.
+                                if active.len() == 1 {
+                                    let id = active[0].id;
+                                    self.park(&mut parked, &mut active, &[id], batch_id, &vr);
+                                    let n = parked.len();
+                                    parked[n - 1].reason.push_str(&format!(
+                                        "; {TIMED_OUT_TWICE} in {} with no test running at both kills ({running})",
+                                        again.join(", ")
+                                    ));
+                                    continue 'outer;
+                                }
                                 let why = format!(
                                     "batch #{batch_id} {TIMED_OUT_TWICE} in {}; no test was still running at both kills, so nobody is blamed and the batch is held. Still running at the second kill: {running}",
                                     again.join(", ")
