@@ -3318,7 +3318,10 @@ fn pause_text(p: &mason_store::PauseRow) -> String {
         } else {
             &p.project
         },
-        crate::hostloss::utc_text(p.expires_at)
+        mason_core::local_time::date_hm(
+            p.expires_at,
+            crate::localtime::offset_min_at(p.expires_at)
+        )
     )
 }
 

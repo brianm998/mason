@@ -6212,7 +6212,7 @@ public nonisolated struct Mason_V1_UsageWindow: Sendable {
   /// epoch seconds
   public var resetsAt: UInt64 = 0
 
-  /// "resets in 2 h 14 m, at 15:00 UTC"
+  /// "resets in 2 h 14 m, at 15:00" (local time; "UTC" only on a UTC machine)
   public var resetsText: String = String()
 
   /// "ok" | "warning" | "blocked"
@@ -7239,7 +7239,7 @@ public nonisolated struct Mason_V1_ReleaseView: @unchecked Sendable {
   fileprivate var _storage = _StorageClass.defaultInstance
 }
 
-/// A train's downloads for the Releases card. Day and week figures are UTC; history starts at
+/// A train's downloads for the Releases card. Day and week figures are in the daemon machine's local days; history starts at
 /// MASON's first snapshot, so earlier downloads are not in last_7d, last_30d or daily_30.
 public nonisolated struct Mason_V1_DownloadsSummary: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -7252,7 +7252,7 @@ public nonisolated struct Mason_V1_DownloadsSummary: Sendable {
 
   public var last30D: UInt64 = 0
 
-  /// 30 entries, the oldest UTC day first, the last being the day of `as_of_ms`.
+  /// 30 entries, the oldest local day first, the last being the day of `as_of_ms`.
   public var daily30: [UInt32] = []
 
   /// The last poll of GitHub (0: none yet).
@@ -7340,7 +7340,7 @@ public nonisolated struct Mason_V1_DownloadRelease: @unchecked Sendable {
     set {_uniqueStorage()._legacy = newValue}
   }
 
-  /// `YYYY-MM-DD` (UTC), empty when GitHub gave none.
+  /// `YYYY-MM-DD` (local date), empty when GitHub gave none.
   public var published: String {
     get {_storage._published}
     set {_uniqueStorage()._published = newValue}
@@ -7492,7 +7492,7 @@ public nonisolated struct Mason_V1_BuildDownloads: Sendable {
 
   public var total: UInt64 = 0
 
-  /// Downloads gained in the UTC day, week (from Monday) and month of `as_of_ms`.
+  /// Downloads gained in the local day, week (from Monday) and month of `as_of_ms`.
   public var dayTotal: UInt64 = 0
 
   public var weekTotal: UInt64 = 0

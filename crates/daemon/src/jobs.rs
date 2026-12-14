@@ -1270,7 +1270,7 @@ fn wait_open(c: &Ctx) -> Result<(), ()> {
     wait_open_as(c, false)
 }
 
-/// The text a provider wait shows for a hold: "paused by brian since Sat 03:58 UTC", "budget".
+/// The text a provider wait shows for a hold: "paused by brian since Sat 03:58", "budget".
 fn hold_reason(h: &mason_store::AccountHold) -> String {
     match h.kind.as_str() {
         "manual" if !h.why.is_empty() => h.why.clone(),
