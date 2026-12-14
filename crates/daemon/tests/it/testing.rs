@@ -1546,6 +1546,8 @@ fn a_ci_run_with_every_mapped_job_green_records_the_suite_and_settles_a_debt_one
         ],
     };
     assert_eq!(mason_daemon::suites::record_ci_greens(&d, pid, &green), 1);
+    // The debt-settle loop pays it (s2700); this pass is the same work, run here.
+    mason_daemon::suites::settle_debts(&d);
     assert_eq!(open_debts(&d, t), 0);
     let how = d.store.debts(Some(t.0), false).unwrap()[0].how.clone();
     assert!(how.contains("checks green on"), "{how}");

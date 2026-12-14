@@ -81,7 +81,10 @@ fun EditorPage(model: MonitorModel) {
             OutlinedTextField(message, { message = it }, label = { Text("Message") }, singleLine = true, modifier = Modifier.width(220.dp))
             Button(onClick = { model.editorCall("apply", mapOf("message" to message)); message = "" }, enabled = e.dirty, modifier = Modifier.testTag("apply")) { Text("Apply") }
         }
-        Text(if (e.dirty) "Draft changed" else "Draft is the base", style = theme.body(color = theme.muted))
+        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+            Text(unappliedBanner(e.dirty), style = theme.body(color = if (e.dirty) theme.attention else theme.muted), modifier = Modifier.testTag("unapplied"))
+            if (e.dirty) Button(onClick = { model.editorCall("apply", mapOf("message" to message)); message = "" }, modifier = Modifier.testTag("apply-banner")) { Text("Apply") }
+        }
         e.last_error.forEach { Text("Refused: $it", style = theme.body(color = theme.attention)) }
         model.lastResult?.let { Text(it, style = theme.body(color = theme.attention)) }
         e.problems.forEachIndexed { i, p -> Text(p, style = theme.body(color = theme.attention), modifier = Modifier.testTag("problem:$i")) }
@@ -596,3 +599,7 @@ private fun PreviewTab(model: MonitorModel, e: EditorView) {
         SelectionContainer { Text(e.diff.ifEmpty { "No change." }, style = theme.mono()) }
     }
 }
+
+/** The line shown while the draft differs from the base: an edit is only a draft until Apply. */
+fun unappliedBanner(dirty: Boolean): String =
+    if (dirty) "Unapplied changes: press Apply to commit them to the base branch" else "Draft is the base"

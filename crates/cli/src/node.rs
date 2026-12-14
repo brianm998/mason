@@ -155,7 +155,7 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
                 );
             }
             if let Some(cmd) = signing_unlock_command(&r["signing"]) {
-                println!("to unlock it, run on this Mac as an administrator:\n{cmd}");
+                println!("to unlock it, on the node:\n{cmd}");
             }
             for sl in r["build_dirs"].as_array().into_iter().flatten() {
                 for dd in sl["dirs"].as_array().into_iter().flatten() {
@@ -501,6 +501,10 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
 /// its commit, saying so when the project's own base is not among them.
 /// The command that unlocks the first locked keychain a node's `signing` status names.
 fn signing_unlock_command(signing: &Value) -> Option<String> {
+    // The node says what to do (it knows its session and whether it has a password file).
+    if let Some(a) = signing["unlock"].as_str() {
+        return Some(a.to_string());
+    }
     let user = signing["user"].as_str().unwrap_or_default();
     let k = signing["keychains"]
         .as_array()?

@@ -1418,6 +1418,36 @@ const STEPS: &[&str] = &[
     // A self-change hold names the commit it was judged at (#2381): an approval is for one head
     // and one diff. Rows from before are empty and match no head. Additive.
     "ALTER TABLE self_holds ADD COLUMN head TEXT NOT NULL DEFAULT '';",
+    // The owner's lift of the nightly-red admission hold (#2425): one row per project, always
+    // with an expiry. Additive.
+    "CREATE TABLE nightly_lifts (
+         project    INTEGER PRIMARY KEY,
+         by         TEXT NOT NULL,
+         reason     TEXT NOT NULL,
+         at         INTEGER NOT NULL,
+         expires_at INTEGER NOT NULL
+     );",
+    // (#2616) What a batch reopened after a restart needs beyond its heads: the CI ref, commit,
+    // floor and run it waited on (so a finished or running run of the same commit is reused),
+    // and the members it held back (deferred to the next batch, or sent back) with the files and
+    // mates, so the reopened batch can say so. Additive.
+    "CREATE TABLE batch_ci (
+        batch INTEGER NOT NULL,
+        sha TEXT NOT NULL,
+        ref_name TEXT NOT NULL,
+        floor INTEGER NOT NULL,
+        run TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (batch, sha)
+     );
+     CREATE TABLE batch_held_back (
+        batch INTEGER NOT NULL,
+        task INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        files TEXT NOT NULL,
+        mates TEXT NOT NULL,
+        PRIMARY KEY (batch, task)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
