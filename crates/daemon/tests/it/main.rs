@@ -100,6 +100,7 @@ mod draft_cap;
 mod dropped_stale_base;
 mod duration_verdict;
 mod e2e;
+mod early_land_immune;
 mod early_owner_gate;
 mod editor;
 mod editor_apply_clean;
