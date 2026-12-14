@@ -17,7 +17,8 @@ use crate::claude::{
 use mason_adapter_api::contract::preamble;
 use mason_adapter_api::{
     netguard, AdapterError, AgentAdapter, AgentCaps, AgentEvent, BillingKind, Blocked, BlockedWhy,
-    SessionHandle, SessionSpec, TokenReport, UsageModel, UsageSnapshot,
+    SessionHandle, SessionSpec, TokenReport, UsageModel, UsageSnapshot, Window, WindowSpec,
+    WindowState,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -251,11 +252,34 @@ impl AgentAdapter for CodexAdapter {
         }
     }
 
-    /// `codex exec --json` emitted no limit figures where this was written (no
-    /// CLI was installed to capture from; see docs/stages/s62.md), so no window
-    /// is promised for either billing kind.
-    fn usage_model(&self, _billing: BillingKind) -> UsageModel {
-        UsageModel::default()
+    /// `codex exec --json` carries no limit figures; the CLI's session files do (decision
+    /// 2378), so a subscription promises the windows read from them. Api billing promises none.
+    fn usage_model(&self, billing: BillingKind) -> UsageModel {
+        match billing {
+            BillingKind::Subscription => UsageModel {
+                windows: vec![
+                    WindowSpec::new("seven_day", "Weekly", Some(7 * 86400)),
+                    WindowSpec::new("five_hour", "5-hour", Some(5 * 3600)),
+                ],
+                utilization: true,
+                overage: false,
+                spend: false,
+            },
+            BillingKind::Api => UsageModel::default(),
+        }
+    }
+
+    /// The last reading in the newest session file under `$CODEX_HOME/sessions`, with its own
+    /// `observed_at`. Files only; the CLI is not run.
+    fn probe_usage(&self, billing: BillingKind) -> Result<Option<UsageSnapshot>, AdapterError> {
+        if billing != BillingKind::Subscription {
+            return Ok(None);
+        }
+        let home = home_from(self.parent_env.as_deref().unwrap_or(&[]));
+        let Some(home) = home.or_else(default_home) else {
+            return Ok(None);
+        };
+        Ok(newest_session(&home.join("sessions")).and_then(|f| last_snapshot(&f, None)))
     }
 
     fn start(&self, spec: SessionSpec) -> Result<Box<dyn SessionHandle>, AdapterError> {
@@ -330,20 +354,194 @@ fn failure(msg: &str) -> ResultInfo {
     }
 }
 
-/// A limit message is the only usage signal this CLI gives (ADR 0043): no
-/// window, no utilization, only that work was refused and the text it came with.
+/// A limit message: the session file's reading when there is one (the window the CLI says is
+/// full), otherwise only that work was refused and the text it came with (ADR 0043). The
+/// message is kept as the reason when the file names none.
 fn limit_snapshot(st: &mut ParseState, msg: &str) -> Option<AgentEvent> {
     if failure(msg).api_error_status != Some(429) {
         return None;
     }
-    let snap = UsageSnapshot {
-        blocked: Some(Blocked {
-            why: BlockedWhy::Unreported(clip(msg, 300)),
-            until: None,
-        }),
+    let mut snap = session_snapshot(st).unwrap_or_else(|| UsageSnapshot {
         session_id: st.session_id.clone(),
         ..Default::default()
+    });
+    if snap.blocked.is_none() {
+        snap.blocked = Some(Blocked {
+            why: BlockedWhy::Unreported(clip(msg, 300)),
+            until: None,
+        });
+    }
+    if st.usage.as_ref() == Some(&snap) {
+        return None;
+    }
+    st.usage = Some(snap.clone());
+    Some(AgentEvent::Usage(snap))
+}
+
+/// `CODEX_HOME` from an environment list, when it names one.
+pub(crate) fn home_from(env: &[(String, String)]) -> Option<PathBuf> {
+    env.iter()
+        .find(|(k, v)| k == "CODEX_HOME" && !v.is_empty())
+        .map(|(_, v)| PathBuf::from(v))
+}
+
+fn default_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+}
+
+/// Subdirectory names of `dir`, newest (largest) first; day, month and year names sort by date.
+fn subdirs_desc(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return vec![];
     };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    v.sort();
+    v.reverse();
+    v
+}
+
+/// The session file of a thread: the name ending `-<thread_id>.jsonl`, newest days first.
+fn session_file(sessions: &std::path::Path, thread: &str) -> Option<PathBuf> {
+    let suffix = format!("-{thread}.jsonl");
+    for y in subdirs_desc(sessions) {
+        for m in subdirs_desc(&y) {
+            for d in subdirs_desc(&m) {
+                let Ok(rd) = std::fs::read_dir(&d) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    if e.file_name().to_string_lossy().ends_with(&suffix) {
+                        return Some(e.path());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The newest session file by name (names start with their timestamp), newest day first.
+fn newest_session(sessions: &std::path::Path) -> Option<PathBuf> {
+    for y in subdirs_desc(sessions) {
+        for m in subdirs_desc(&y) {
+            for d in subdirs_desc(&m) {
+                let Ok(rd) = std::fs::read_dir(&d) else {
+                    continue;
+                };
+                let mut names: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                    .collect();
+                names.sort();
+                if let Some(f) = names.pop() {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn window_of(w: &Value) -> Option<(Window, Option<u64>)> {
+    let mins = w["window_minutes"].as_u64()?;
+    let (id, label) = match mins {
+        300 => ("five_hour".to_string(), "5-hour".to_string()),
+        10080 => ("seven_day".to_string(), "Weekly".to_string()),
+        m => (format!("w{m}"), format!("{m}-minute")),
+    };
+    let resets = w["resets_at"].as_u64();
+    Some((
+        Window {
+            id,
+            label,
+            length_secs: Some(mins * 60),
+            utilization: w["used_percent"].as_f64().map(|p| p / 100.0),
+            resets_at: resets,
+            state: WindowState::Ok,
+        },
+        resets,
+    ))
+}
+
+/// Epoch seconds of an RFC 3339 UTC timestamp like `2026-12-12T22:33:11.447Z`.
+fn epoch_of(ts: &str) -> Option<u64> {
+    let (date, time) = ts.split_once('T')?;
+    let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let mut t = time.trim_end_matches('Z').split(':');
+    let h = t.next()?.parse::<u64>().ok()?;
+    let mi = t.next()?.parse::<u64>().ok()?;
+    let sec = t.next()?.split('.').next()?.parse::<u64>().ok()?;
+    // Days from civil (Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days)
+        .ok()
+        .map(|d| d * 86400 + h * 3600 + mi * 60 + sec)
+}
+
+/// The last `token_count` reading in a session file as a snapshot. A file that cannot be read
+/// or holds none gives `None`.
+fn last_snapshot(file: &std::path::Path, thread: Option<&str>) -> Option<UsageSnapshot> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let ev = text.lines().rev().find_map(|l| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        (v["type"] == "event_msg"
+            && v["payload"]["type"] == "token_count"
+            && v["payload"]["rate_limits"].is_object())
+        .then_some(v)
+    })?;
+    let rl = &ev["payload"]["rate_limits"];
+    let mut snap = UsageSnapshot {
+        observed_at: ev["timestamp"].as_str().and_then(epoch_of),
+        session_id: thread.map(String::from),
+        ..Default::default()
+    };
+    let blocked = rl["rate_limit_reached_type"].as_str().is_some();
+    // The window at 100% is the one reached; none at 100%: the primary.
+    let full = ["primary", "secondary"]
+        .into_iter()
+        .find(|s| rl[*s]["used_percent"].as_f64().is_some_and(|p| p >= 100.0))
+        .unwrap_or("primary");
+    for slot in ["primary", "secondary"] {
+        let Some((mut w, resets)) = window_of(&rl[slot]) else {
+            continue;
+        };
+        if blocked && slot == full {
+            w.state = WindowState::Blocked;
+            snap.blocked = Some(Blocked {
+                why: BlockedWhy::Window(w.id.clone()),
+                until: resets,
+            });
+        }
+        snap.windows.push(w);
+    }
+    (!snap.windows.is_empty()).then_some(snap)
+}
+
+/// The usage reading for the stream's thread from its session file, when there is one and it
+/// differs from the last one sent. Never an error.
+fn session_snapshot(st: &ParseState) -> Option<UsageSnapshot> {
+    let thread = st.session_id.clone()?;
+    let home = st.codex_home.clone().or_else(default_home)?;
+    let file = session_file(&home.join("sessions"), &thread)?;
+    last_snapshot(&file, Some(&thread))
+}
+
+fn session_usage(st: &mut ParseState) -> Option<AgentEvent> {
+    let snap = session_snapshot(st)?;
     if st.usage.as_ref() == Some(&snap) {
         return None;
     }
@@ -430,6 +628,7 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
             // The live figure arrives with the turn: Codex reports nothing before.
             st.add_turn(&report);
             out.push(AgentEvent::Tokens(report));
+            out.extend(session_usage(st));
             // A reconnect that worked leaves an earlier bare `error` behind: the
             // turn finishing is what counts.
             st.result = Some(ResultInfo {
@@ -857,5 +1056,135 @@ mod tests {
         let has = |k: &str| c.env.iter().any(|(e, _)| e == k);
         assert!(has("PATH") && has("OPENAI_API_KEY"));
         assert!(!has("ANTHROPIC_API_KEY") && !has("GITHUB_TOKEN"));
+    }
+
+    const THREAD: &str = "01a26c61-0000-7000-8000-000000000001";
+
+    /// A CODEX_HOME holding one session file with these lines.
+    fn home_with(name: &str, lines: &[String]) -> PathBuf {
+        let home = tmp(name);
+        let d = home.join("sessions/2026/12/12");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join(format!("rollout-2026-12-12T22-33-10-{THREAD}.jsonl")),
+            lines.join("\n"),
+        )
+        .unwrap();
+        home
+    }
+
+    fn rollout(rl: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-12-12T22:33:11.447Z","type":"event_msg","payload":{{"type":"token_count","rate_limits":{rl}}}}}"#
+        )
+    }
+
+    /// The stream fixture parsed with this home; the usage events and the final state.
+    fn run_stream(home: Option<PathBuf>) -> (Vec<UsageSnapshot>, ParseState) {
+        let text = std::fs::read_to_string(format!(
+            "{}/fixtures/codex/real_session_stream.jsonl",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let mut st = ParseState::new(Dialect::Codex);
+        st.codex_home = home;
+        let mut snaps = vec![];
+        for l in text.lines() {
+            for e in crate::claude::parse_line(l, &mut st) {
+                if let AgentEvent::Usage(u) = e {
+                    snaps.push(u);
+                }
+            }
+        }
+        (snaps, st)
+    }
+
+    #[test]
+    fn a_weekly_only_session_reading_gives_one_seven_day_window() {
+        let home = tmp("real");
+        let d = home.join("sessions/2026/12/12");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::copy(
+            format!(
+                "{}/fixtures/codex/real_session_rollout.jsonl",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+            d.join(format!("rollout-2026-12-12T22-33-10-{THREAD}.jsonl")),
+        )
+        .unwrap();
+        let (snaps, _) = run_stream(Some(home.clone()));
+        assert_eq!(snaps.len(), 1);
+        let s = &snaps[0];
+        assert_eq!(s.windows.len(), 1);
+        let w = s.window("seven_day").unwrap();
+        assert_eq!(w.utilization, Some(0.01));
+        assert_eq!(w.resets_at, Some(1797654039));
+        assert_eq!(w.length_secs, Some(7 * 86400));
+        assert_eq!(s.session_id.as_deref(), Some(THREAD));
+        assert_eq!(s.observed_at, Some(1797114791));
+        assert!(s.blocked.is_none());
+        // The idle probe reads the same file.
+        let mut a = adapter();
+        a.parent_env = Some(vec![("CODEX_HOME".into(), home.display().to_string())]);
+        let p = a.probe_usage(BillingKind::Subscription).unwrap().unwrap();
+        assert_eq!(p.window("seven_day").unwrap().utilization, Some(0.01));
+        assert_eq!(p.observed_at, Some(1797114791));
+        assert!(a.probe_usage(BillingKind::Api).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn two_windows_map_by_length_not_slot() {
+        let rl = r#"{"primary":{"used_percent":40.0,"window_minutes":300,"resets_at":1000},"secondary":{"used_percent":7.5,"window_minutes":10080,"resets_at":2000},"rate_limit_reached_type":null}"#;
+        let home = home_with("two", &[rollout(rl)]);
+        let (snaps, _) = run_stream(Some(home.clone()));
+        let s = &snaps[0];
+        assert_eq!(s.window("five_hour").unwrap().utilization, Some(0.4));
+        assert_eq!(s.window("seven_day").unwrap().resets_at, Some(2000));
+        let rl = r#"{"primary":{"used_percent":3.0,"window_minutes":60,"resets_at":5}}"#;
+        let h2 = home_with("odd", &[rollout(rl)]);
+        let (snaps, _) = run_stream(Some(h2.clone()));
+        assert_eq!(snaps[0].window("w60").unwrap().label, "60-minute");
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&h2);
+    }
+
+    #[test]
+    fn a_reached_limit_blocks_its_window_until_its_reset() {
+        let rl = r#"{"primary":{"used_percent":100.0,"window_minutes":10080,"resets_at":1797654039},"secondary":null,"rate_limit_reached_type":"primary"}"#;
+        let home = home_with("blocked", &[rollout(rl)]);
+        let (snaps, _) = run_stream(Some(home.clone()));
+        let s = &snaps[0];
+        assert_eq!(s.window("seven_day").unwrap().state, WindowState::Blocked);
+        let b = s.blocked.as_ref().unwrap();
+        assert_eq!(b.why, BlockedWhy::Window("seven_day".into()));
+        assert_eq!(b.until, Some(1797654039));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_missing_or_bad_session_file_gives_no_usage_and_keeps_the_outcome() {
+        let empty = tmp("none");
+        let junk = home_with("junk", &["not json".to_string(), "{".to_string()]);
+        for home in [Some(empty.clone()), Some(junk.clone())] {
+            let (snaps, st) = run_stream(home);
+            assert!(snaps.is_empty());
+            assert_eq!(final_outcome(&st, true, Some(0), ""), Outcome::Accepted);
+        }
+        let mut a = adapter();
+        a.parent_env = Some(vec![("CODEX_HOME".into(), empty.display().to_string())]);
+        assert!(a.probe_usage(BillingKind::Subscription).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&empty);
+        let _ = std::fs::remove_dir_all(&junk);
+    }
+
+    #[test]
+    fn a_subscription_lists_its_windows_and_an_api_account_none() {
+        let a = adapter();
+        let m = a.usage_model(BillingKind::Subscription);
+        let ids: Vec<&str> = m.windows.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, ["seven_day", "five_hour"]);
+        assert!(m.utilization && !m.overage && !m.spend);
+        assert!(a.usage_model(BillingKind::Api).windows.is_empty());
     }
 }

@@ -93,6 +93,8 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
             } else if attention {
                 if t.state == State::NeedsAttention {
                     one_line(t.failure.as_deref().unwrap_or("needs your attention"))
+                } else if ctx.waits_on_owner_action(t) {
+                    "waits for steps only you can do".to_string()
                 } else {
                     "waits for your approval".to_string()
                 }

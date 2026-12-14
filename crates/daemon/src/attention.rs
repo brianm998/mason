@@ -143,7 +143,7 @@ pub fn answer_with(
 
 /// [`answer_with`] that also says what the owner did with the picked option's owner steps
 /// (task 1622): `steps_run` is `{version, session?, steps: [{status, note?}]}`, where a status is
-/// `done`, `skipped` or `changed`. The note for the waiting agent lists them.
+/// `done`, `skipped`, `changed` or `pending` (not ticked). The note for the waiting agent lists them.
 pub fn answer_with_steps(
     d: &Arc<Daemon>,
     task: TaskId,
@@ -621,7 +621,11 @@ fn triage_may_answer(
         let stored: Value = serde_json::from_str(&row.card).unwrap_or(Value::Null);
         let opt = &stored["options"][i];
         let label = card.options.get(i).map_or("", |o| o.label.as_str());
-        if let Some(why) = crate::triageguard::option_refusal(label, &opt["action"]) {
+        if let Some(why) = crate::triageguard::option_refusal(
+            label,
+            card.options.get(i).map_or(Default::default(), |o| o.who),
+            &opt["action"],
+        ) {
             return refuse(why);
         }
     } else if let Some(why) = crate::triageguard::answer_refusal(text) {
@@ -1578,6 +1582,23 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
                 format!("Task #{} waits for your approval", t.id.0),
             ));
         }
+        if let Some((done, total, rows)) = crate::views::owner_action_open(d, &w, t) {
+            let next = rows
+                .iter()
+                .find(|r| !matches!(r.status, "present" | "ticked"))
+                .map_or("", |r| r.item.name.as_str());
+            out.push((
+                format!("owner_action:{}", t.id.0),
+                "needs_you".into(),
+                format!(
+                    "Task #{} waits for you: {} of {} steps left, next {}",
+                    t.id.0,
+                    total - done,
+                    total,
+                    next
+                ),
+            ));
+        }
         if t.state == State::Developing {
             if let Some(c) = crate::circling::of_task(d, t.id) {
                 out.push((
@@ -1687,6 +1708,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(fetch_alerts(d));
     out.extend(crate::ssh_keys::alerts(d));
     out.extend(crate::nodes::alerts(d));
+    out.extend(crate::nodewait::toolchain_alerts(d));
     out.extend(git_stuck_alert(d));
     out.extend(stalled_alert(d, &w));
     for p in d.store.pauses(now_ms()).unwrap_or_default() {
@@ -2187,6 +2209,7 @@ mod tests {
             refine: None,
             split_into: vec![],
             started_at: None,
+            state_log: vec![],
         }
     }
 

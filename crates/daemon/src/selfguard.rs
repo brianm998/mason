@@ -13,6 +13,9 @@
 //!   one goes back to the agent. The owner can approve a task's protected-only change in
 //!   advance (`mason task approve-protected`); that never covers a weakening finding or an
 //!   unreadable change. An unreadable change waits for the owner whatever `holds` says.
+//! - **Every other project** (task 2396). A project without `[self]` holds a change to
+//!   `.mason/**` or `.github/workflows/**` for the owner (`protect::MINIMAL_PROTECTED`), with no
+//!   weakening scan and no limits. The registration key `protect_minimal = false` turns it off.
 //! - **Limits.** Open self-tasks (not those held behind a blocker, nor proposed ones), tasks per week and agent steps per period are
 //!   capped for the work MASON starts for itself (agent proposals, self-filed fixes,
 //!   outside issues); filing past a cap is refused with the number and the limit.
@@ -33,6 +36,159 @@ use std::time::Duration;
 
 pub fn is_self(p: &ProjectCfg) -> bool {
     p.self_cfg.is_some()
+}
+
+/// The owner's live lift of the nightly-red admission hold (#2425).
+pub type Lift = mason_store::NightlyLift;
+
+/// The longest a lift of the nightly hold may last: switches expire.
+pub const LIFT_MAX_HOURS: u64 = 24;
+
+/// Why this queued task must wait while the nightly full test is red (#2425), or `None`.
+/// `rows` are the project's whole-suite records, newest first (every schedule's rows may be
+/// passed; only `nightly` ones count). A task of a project that is not MASON's own, an urgent
+/// task (the fix), and any task while a live lift stands are never held. One cut-off run leaves
+/// the previous verdict standing; two in a row count as red ("unfinished is not green").
+pub fn nightly_hold(
+    rows: &[mason_core::full_test::Tested],
+    task: &Task,
+    self_project: bool,
+    lift: Option<&Lift>,
+    now: u64,
+) -> Option<String> {
+    if !self_project || task.priority == Priority::Urgent {
+        return None;
+    }
+    if lift.is_some_and(|l| l.live_at(now)) {
+        return None;
+    }
+    let mut nightly: Vec<&mason_core::full_test::Tested> = rows
+        .iter()
+        .filter(|r| r.trigger == "nightly" && !r.running())
+        .collect();
+    nightly.sort_by_key(|r| std::cmp::Reverse(r.started_ms));
+    let cut = |r: &&mason_core::full_test::Tested| r.verdict == "cut off";
+    let leading = nightly.iter().take_while(|r| cut(r)).count();
+    let counted = nightly.iter().find(|r| !cut(r));
+    let (shown, red) = if leading >= 2 {
+        // Name the cut-off run: its red jobs are unknown, the last red one's stand in.
+        let jobs = counted
+            .filter(|r| r.verdict == "red")
+            .map_or(0, |r| r.red.len());
+        (nightly[0], jobs)
+    } else {
+        match counted {
+            Some(r) if r.verdict == "red" => (*r, r.red.len()),
+            _ => return None,
+        }
+    };
+    let what = if leading >= 2 {
+        "cut off twice running"
+    } else {
+        "red"
+    };
+    Some(format!(
+        "the nightly full test of {} on {} is {what} ({red} red jobs); only urgent fixes start",
+        mason_core::full_test::short(&shown.commit),
+        date_text(shown.started_ms)
+    ))
+}
+
+/// `YYYY-MM-DD` (UTC) of a time in ms.
+fn date_text(ms: u64) -> String {
+    let z = (ms / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The owner lifts the nightly-red admission hold of a project for `hours` (1 to 24).
+pub fn set_nightly_lift(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    hours: u64,
+    reason: &str,
+    who: &str,
+    now: u64,
+) -> Result<Lift, (u16, String)> {
+    if !crate::attention::is_owner(d, who) {
+        return Err(refuse_not_owner(d, who));
+    }
+    let p = d
+        .project(project)
+        .ok_or((404, "no such project".to_string()))?;
+    if !(1..=LIFT_MAX_HOURS).contains(&hours) {
+        return Err((400, format!("hours must be 1 to {LIFT_MAX_HOURS}")));
+    }
+    if reason.trim().is_empty() {
+        return Err((400, "say why the hold is lifted".to_string()));
+    }
+    let expires = now + hours * 3_600_000;
+    d.store
+        .set_nightly_lift(project.0, who, reason, now, expires)
+        .map_err(|e| (500, e.to_string()))?;
+    crate::attention::intervene(
+        d,
+        "nightly_lift",
+        None,
+        who,
+        &format!("{}: nightly hold lifted for {hours} h: {reason}", p.id),
+        "",
+    );
+    d.poke();
+    Ok(Lift {
+        project: project.0,
+        by: who.to_string(),
+        reason: reason.to_string(),
+        at: now,
+        expires_at: expires,
+    })
+}
+
+/// The owner ends a lift early. False if none was on.
+pub fn end_nightly_lift(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    who: &str,
+) -> Result<bool, (u16, String)> {
+    if !crate::attention::is_owner(d, who) {
+        return Err(refuse_not_owner(d, who));
+    }
+    let was = d
+        .store
+        .clear_nightly_lift(project.0)
+        .map_err(|e| (500, e.to_string()))?;
+    if was {
+        crate::attention::intervene(d, "nightly_lift_end", None, who, "nightly lift ended", "");
+        d.poke();
+    }
+    Ok(was)
+}
+
+/// The nightly hold's text for a queued task, read from the store (#2425).
+pub fn nightly_hold_of(d: &Daemon, t: &Task, now: u64) -> Option<String> {
+    let p = d.project(t.project)?;
+    if !is_self(p) {
+        return None;
+    }
+    let mut names: Vec<String> = p.schedules().into_iter().map(|s| s.name).collect();
+    if !names.iter().any(|n| n == "nightly") {
+        names.push("nightly".to_string());
+    }
+    let mut rows = vec![];
+    for name in names {
+        rows.extend(crate::ci_schedule::tested(
+            &d.store.full_tests(&p.id, &name).unwrap_or_default(),
+        ));
+    }
+    let lift = d.store.nightly_lift(t.project.0, now).ok().flatten();
+    nightly_hold(&rows, t, true, lift.as_ref(), now)
 }
 
 pub enum Gate {
@@ -268,10 +424,11 @@ pub fn set_protected_approval(
     // A submitted branch (`mason task submit`) is held for protected paths in any project.
     let submitted = crate::submit::is_submitted(d, task.0);
     let cfg = p.self_cfg.as_ref();
-    if cfg.is_none() && !submitted {
+    if cfg.is_none() && !submitted && !p.protect_minimal {
         return Err((
             409,
-            "this project has no protected files (no [self] section)".into(),
+            "this project has no protected files (no [self] section, and protect_minimal = false)"
+                .into(),
         ));
     }
     d.store
@@ -287,13 +444,13 @@ pub fn set_protected_approval(
     );
     d.landing().wake();
     d.poke();
-    Ok(
-        if submitted || cfg.is_some_and(|c| c.holds == crate::config::Holds::Owner) {
-            "in effect: holds = owner"
-        } else {
-            "none: holds = review (set explicitly)"
-        },
-    )
+    Ok(if cfg.is_none() && p.protect_minimal {
+        "in effect: minimal protected set"
+    } else if submitted || cfg.is_some_and(|c| c.holds == crate::config::Holds::Owner) {
+        "in effect: holds = owner"
+    } else {
+        "none: holds = review (set explicitly)"
+    })
 }
 
 /// The most hours a standing approval can be given for; longer means `None` (until turned off).
@@ -451,9 +608,31 @@ pub fn wait_for_resolution_hold(c: &Ctx, head: &str) -> Gate {
 /// job resolved once; the diff, the hold and the pin all use it.
 pub fn gate(c: &Ctx, head: &str) -> Gate {
     let Some(cfg) = c.project.self_cfg.clone() else {
-        return Gate::Go;
+        // Any other project: only the minimal set waits for the owner, with no weakening scan
+        // and no limits (task 2396). `protect_minimal = false` keeps the old "no guard".
+        if !c.project.protect_minimal {
+            return Gate::Go;
+        }
+        // A submitted branch keeps its own gate (decision 2019 as amended).
+        if crate::submit::is_submitted(&c.d, c.task.0) {
+            return Gate::Go;
+        }
+        return gate_with(c, minimal_cfg(), head, protect::ProtectSet::Minimal);
     };
-    gate_with(c, cfg, head)
+    gate_with(c, cfg, head, protect::ProtectSet::Full)
+}
+
+/// The settings a project without `[self]` is judged under: holds for the owner, no extra globs.
+fn minimal_cfg() -> SelfCfg {
+    SelfCfg {
+        protect: vec![],
+        max_open: 0,
+        per_week: 0,
+        max_steps: 0,
+        period_h: 0,
+        cooldown_h: 0,
+        holds: crate::config::Holds::Owner,
+    }
 }
 
 /// The gate for a branch handed over with `mason task submit` (task 2202), run before its test
@@ -465,19 +644,16 @@ pub fn gate(c: &Ctx, head: &str) -> Gate {
 /// A hold approved by "review" never lets the branch's own workflows run in its checks
 /// ([`crate::submit::workflows_from_branch`]): that still takes a person's approval (decision 2019).
 pub fn gate_submitted(c: &Ctx, head: &str) -> Gate {
+    // Unchanged by task 2396: the owner amended decision 2019 so that a project without `[self]`
+    // judges a submitted branch as `holds = "review"` with the full list.
     let cfg = c.project.self_cfg.clone().unwrap_or(SelfCfg {
-        protect: vec![],
-        max_open: 0,
-        per_week: 0,
-        max_steps: 0,
-        period_h: 0,
-        cooldown_h: 0,
         holds: crate::config::Holds::Review,
+        ..minimal_cfg()
     });
-    gate_with(c, cfg, head)
+    gate_with(c, cfg, head, protect::ProtectSet::Full)
 }
 
-fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str) -> Gate {
+fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str, set: protect::ProtectSet) -> Gate {
     let d = &c.d;
     let owner_decides = cfg.holds == crate::config::Holds::Owner;
     let ch = match change_of(&c.project, head) {
@@ -500,7 +676,7 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str) -> Gate {
             );
         }
     };
-    let found = protect::inspect_changed(&ch.files, &ch.diff, &cfg.protect);
+    let found = protect::inspect_changed_in(set, &ch.files, &ch.diff, &cfg.protect);
     if found.clean() {
         let _ = d.store.clear_hold(c.task.0);
         return Gate::Go;
@@ -623,11 +799,19 @@ pub(crate) fn wait_for_owner(
     let before = if early { " before its tests" } else { "" };
     let on = format!("waiting for your approval of {short}{before}: {why}");
     let key = format!("self-hold:{}", c.task.0);
+    let what = if c.project.self_cfg.is_some() {
+        "changes MASON's own rules".to_string()
+    } else {
+        format!(
+            "changes {}'s pipeline files (`.mason/**` or `.github/workflows/**`)",
+            c.project.id
+        )
+    };
     d.landing().raise(
         c.project_id,
         &key,
         "needs_you",
-        &format!("Task #{} changes MASON's own rules and waits for your approval of {short}{before}: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change, or `mason approve-protected-always --project {} --for 4h` for every one in the project.", c.task.0, c.task.0, c.task.0, c.project.id),
+        &format!("Task #{} {} and waits for your approval of {short}{before}: {why}. Approve with `mason task approve {}`, or turn on `mason task approve-protected {}` for a protected-only change, or `mason approve-protected-always --project {} --for 4h` for every one in the project.", c.task.0, what, c.task.0, c.task.0, c.project.id),
     );
     d.poke();
     let waited = c.emit(EventKind::WaitStarted {
@@ -1120,7 +1304,7 @@ mod tests {
         );
     }
 
-    fn task(trust: TrustSource, state: State, started: bool, at: u64) -> Task {
+    pub(super) fn task(trust: TrustSource, state: State, started: bool, at: u64) -> Task {
         let mut t = Task {
             approved_text: None,
             id: TaskId(0),
@@ -1156,6 +1340,7 @@ mod tests {
             refine: None,
             split_into: vec![],
             started_at: None,
+            state_log: vec![],
         };
         if started {
             t.attempts.insert(State::Developing, 1);
@@ -1235,5 +1420,128 @@ mod tests {
         // A cooldown after a rollback is not a count: it stops the owner too.
         let until = now_ms() + 3_600_000;
         assert!(check_as(&st(0, 0, 0, Some(until)), 0, &c, TrustSource::Owner).is_err());
+    }
+}
+
+#[cfg(test)]
+mod nightly_hold_tests {
+    use super::*;
+    use mason_core::full_test::{RedJob, Tested};
+
+    fn row(at: u64, verdict: &str) -> Tested {
+        Tested {
+            commit: "abcdef1234567".into(),
+            trigger: "nightly".into(),
+            started_ms: at,
+            finished_ms: at + 1,
+            verdict: verdict.into(),
+            red: if verdict == "red" {
+                vec![RedJob::default(); 2]
+            } else {
+                vec![]
+            },
+        }
+    }
+    fn task(p: Priority) -> Task {
+        let mut t = super::tests::task(TrustSource::Owner, State::Queued, false, 0);
+        t.priority = p;
+        t
+    }
+    fn lift(exp: u64) -> Lift {
+        Lift {
+            project: 1,
+            by: "o".into(),
+            reason: "r".into(),
+            at: 0,
+            expires_at: exp,
+        }
+    }
+    const NOW: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn green_is_none() {
+        let rows = [row(NOW - 10, "green")];
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Normal), true, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn red_holds_a_normal_task() {
+        let rows = [row(NOW - 10, "red"), row(NOW - 20, "green")];
+        let h = nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).unwrap();
+        assert!(
+            h.contains("is red (2 red jobs); only urgent fixes start"),
+            "{h}"
+        );
+        assert!(h.contains("abcdef1"), "{h}");
+    }
+    #[test]
+    fn red_lets_an_urgent_fix_start() {
+        let rows = [row(NOW - 10, "red")];
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Urgent), true, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn a_live_lift_admits() {
+        let rows = [row(NOW - 10, "red")];
+        let l = lift(NOW + 1);
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Normal), true, Some(&l), NOW),
+            None
+        );
+    }
+    #[test]
+    fn an_expired_lift_holds() {
+        let rows = [row(NOW - 10, "red")];
+        let l = lift(NOW);
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, Some(&l), NOW).is_some());
+    }
+    #[test]
+    fn one_cut_off_after_green_is_none() {
+        let rows = [row(NOW - 10, "cut off"), row(NOW - 20, "green")];
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Normal), true, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn one_cut_off_after_red_stays_red() {
+        let rows = [row(NOW - 10, "cut off"), row(NOW - 20, "red")];
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).is_some());
+    }
+    #[test]
+    fn two_cut_offs_hold() {
+        let rows = [
+            row(NOW - 10, "cut off"),
+            row(NOW - 20, "cut off"),
+            row(NOW - 30, "green"),
+        ];
+        let h = nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).unwrap();
+        assert!(h.contains("cut off twice running"), "{h}");
+    }
+    #[test]
+    fn not_a_self_project_is_none() {
+        let rows = [row(NOW - 10, "red")];
+        assert_eq!(
+            nightly_hold(&rows, &task(Priority::Normal), false, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn only_nightly_rows_count() {
+        let mut r = row(NOW - 10, "red");
+        r.trigger = "manual".into();
+        assert_eq!(
+            nightly_hold(&[r], &task(Priority::Normal), true, None, NOW),
+            None
+        );
+    }
+    #[test]
+    fn dates_read_right() {
+        assert_eq!(date_text(0), "1970-01-01");
+        assert_eq!(date_text(1_796_947_200_000), "2026-12-11");
     }
 }

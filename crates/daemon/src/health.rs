@@ -258,7 +258,12 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         let since_run = now.saturating_sub(t.state_entered_at.0.max(last_start));
         match t.state {
             State::Queued => {
-                if t.blockers.is_empty() && !t.paused && wait.is_none() {
+                // An owner-action task waits on the owner, not on a slot: it is never "queued, nothing started".
+                if t.blockers.is_empty()
+                    && !t.paused
+                    && wait.is_none()
+                    && !w.owner_actions.contains_key(&t.id)
+                {
                     x.queued += 1;
                     x.queued_oldest_ms = x.queued_oldest_ms.max(in_state);
                 }
@@ -400,6 +405,14 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     now,
                 ),
                 ci_progress_ms,
+                provider_pause: match &t.activity {
+                    Activity::Waiting(WaitReason::On(on))
+                        if health::provider_pause_of(on).is_some() =>
+                    {
+                        Some(on.clone())
+                    }
+                    _ => None,
+                },
             });
         } else if t.state == State::Queued {
             if let Some(r) = wait.clone() {
@@ -420,6 +433,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     queue_held: false,
                     suites_running: false,
                     ci_progress_ms: 0,
+                    provider_pause: None,
                 });
             }
         }

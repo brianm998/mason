@@ -549,6 +549,17 @@ fn ago_until(ms: u64, now: u64) -> String {
     }
 }
 
+/// How long a task stayed in a state: `42s`, `5m 03s`, `2h 10m`, `3d 4h`.
+fn state_span(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {:02}s", s / 60, s % 60),
+        3600..=86_399 => format!("{}h {:02}m", s / 3600, s / 60 % 60),
+        _ => format!("{}d {}h", s / 86_400, s / 3600 % 24),
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3683,11 +3694,18 @@ fn main() {
                 }
             }
             for f in r["freezes"].as_array().into_iter().flatten() {
+                // A fix that is over without landing holds nothing: say so.
+                let dead = f["fix_task_state"].as_str() == Some("canceled");
                 println!(
-                    "FROZEN {}: {} (fix: task #{})",
+                    "FROZEN {}: {} (fix: task #{}{})",
                     f["project"].as_str().unwrap_or("?"),
                     f["reason"].as_str().unwrap_or(""),
-                    f["fix_task"]
+                    f["fix_task"],
+                    if dead {
+                        " (canceled) \u{2014} waiting for a new fix"
+                    } else {
+                        ""
+                    }
                 );
             }
             for b in r["batches"].as_array().into_iter().flatten().take(15) {
@@ -4314,6 +4332,9 @@ fn main() {
                             }
                         );
                     }
+                    if let Some(w) = t["waits_for"]["text"].as_str() {
+                        println!("  waits     {w}");
+                    }
                     if let Some(w) = t["waiting_for_provider"]["text"].as_str() {
                         println!("  provider  {w}");
                         match t["waiting_for_provider"]["move_to"].as_str() {
@@ -4419,6 +4440,17 @@ fn main() {
                     }
                     if let Some(l) = t["landed"].as_str() {
                         println!("  landed    {l}");
+                    }
+                    if let Some(states) = t["states"].as_array().filter(|s| !s.is_empty()) {
+                        println!("  states:");
+                        for s in states {
+                            println!(
+                                "    {}  {:<16} {}",
+                                local_clock(s["at"].as_u64().unwrap_or(0)),
+                                s["state"].as_str().unwrap_or("?"),
+                                state_span(s["ms"].as_u64().unwrap_or(0))
+                            );
+                        }
                     }
                     println!(
                         "  filed     {}",
@@ -4579,8 +4611,9 @@ fn main() {
                             .enumerate()
                         {
                             println!(
-                                "  {}. {}{}",
+                                "  {}.{} {}{}",
                                 i + 1,
+                                who_marker(o["who"].as_str().unwrap_or("")),
                                 o["label"].as_str().unwrap_or(""),
                                 if o["recommended"].as_bool().unwrap_or(false) {
                                     "   (recommended)"
@@ -5868,6 +5901,15 @@ fn print_digest_projects(r: &serde_json::Value) {
     }
 }
 
+/// What `task show` prints after an option's number when someone besides MASON acts (task 2511).
+fn who_marker(who: &str) -> &'static str {
+    match who {
+        "owner" => " [you]",
+        "both" => " [you + MASON]",
+        _ => "",
+    }
+}
+
 /// An option's owner steps as the lines `task show` prints under it: each step's machine,
 /// directory, command, why and what to expect. Empty for an option with none.
 fn owner_steps_lines(option: &Value) -> Vec<String> {
@@ -6764,6 +6806,15 @@ mod triage_did_tests {
 #[cfg(test)]
 mod owner_steps_tests {
     use super::owner_steps_lines;
+    use super::who_marker;
+
+    #[test]
+    fn who_marks_owner_options_only() {
+        assert_eq!(who_marker("owner"), " [you]");
+        assert_eq!(who_marker("both"), " [you + MASON]");
+        assert_eq!(who_marker("mason"), "");
+        assert_eq!(who_marker(""), "");
+    }
     use serde_json::json;
 
     #[test]

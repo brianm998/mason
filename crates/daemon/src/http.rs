@@ -97,7 +97,21 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         "skipped_exploring": t.route.is_some_and(Route::skipped_exploring),
         "explore_returns": t.explore_returns,
     });
+    v["can_set_priority"] = json!(t.state.priority_changeable());
     if detail {
+        // Every state the task entered, with how long it stayed (the last: until now).
+        let now = w.now.0;
+        v["states"] = Value::Array(
+            t.state_log
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let end = t.state_log.get(i + 1).map_or(now, |n| n.at.0);
+                    json!({"state": state_name(m.state), "at": m.at.0,
+                           "ms": end.saturating_sub(m.at.0)})
+                })
+                .collect(),
+        );
         // The task health badge, from the same row every view carries (#2206).
         if let Some(b) = crate::views::Ctx::new(d, w).row(t).badge {
             v["badge"] = json!({
@@ -224,6 +238,26 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .unblock_credit_line(t.id)
             .map_or(Value::Null, |s| json!(s));
         v["held_line"] = crate::blockers::held_line(w, t).map_or(Value::Null, |s| json!(s));
+        // An open diagnosis wait: the task is held until another lands, then retried (#2744).
+        if let Some((_, blocker, then)) = d
+            .store
+            .diagnosis_waits()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|x| x.0 == t.id.0)
+        {
+            let then: Value = then
+                .and_then(|x| serde_json::from_str(&x).ok())
+                .unwrap_or(Value::Null);
+            v["waits_for"] = json!({
+                "task": blocker,
+                "then": then,
+                "text": format!(
+                    "waits for #{blocker} to land{}",
+                    crate::diagcause::then_words(&then)
+                ),
+            });
+        }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         let now = crate::daemon::now_ms();
         v["running_on"] = json!(crate::views::Ctx::new(d, w)
@@ -2121,6 +2155,71 @@ async fn standing_approval_off(
     Ok(Json(v))
 }
 
+/// A project's nightly-hold lift as clients read it (#2425).
+pub fn nightly_lift_json(d: &Daemon, pid: ProjectId, now: u64) -> Value {
+    match d.store.nightly_lift(pid.0, now).ok().flatten() {
+        Some(l) => json!({"on": true, "by": l.by, "reason": l.reason, "at": l.at,
+                          "expires_at": l.expires_at}),
+        None => json!({"on": false, "by": null, "reason": null, "at": null, "expires_at": null}),
+    }
+}
+
+async fn nightly_lift_get(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    let pid = project_of(&d, &name)?;
+    Ok(Json(nightly_lift_json(&d, pid, now_ms())))
+}
+
+/// `{"hours": 1..24, "reason": "..."}`; owner only.
+async fn nightly_lift_set(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let hours = body.get("hours").and_then(Value::as_u64).ok_or_else(|| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "say hours: N (1 to 24)".to_string(),
+        )
+    })?;
+    let reason = body
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            crate::selfguard::set_nightly_lift(&d2, pid, hours, &reason, &who, now_ms())
+                .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(nightly_lift_json(&d, pid, now_ms())))
+}
+
+async fn nightly_lift_off(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let d2 = d.clone();
+    let was = d
+        .pool
+        .run(move || {
+            crate::selfguard::end_nightly_lift(&d2, pid, &who).map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    let mut v = nightly_lift_json(&d, pid, now_ms());
+    v["was_on"] = json!(was);
+    Ok(Json(v))
+}
+
 /// The owner waives the weakening refusal for the branch's current diff (#1600).
 async fn waive_weakening(
     Shared(d): Shared<Arc<Daemon>>,
@@ -2651,7 +2750,7 @@ fn apply_priority(
         .tasks
         .get(&TaskId(id))
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no task #{id}")))?;
-    if t.state.is_terminal() {
+    if !t.state.priority_changeable() {
         return Err(fail(
             StatusCode::BAD_REQUEST,
             format!("task #{id} is over; its priority cannot change"),
@@ -3539,6 +3638,7 @@ async fn update_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "current": rt.current(),
                 "previous": rt.previous(),
                 "bad": rt.bad(),
+                "backups": rt.backups_json(),
                 "rollback_rule": rt.rollback_rule(),
                 "last_milestone": d2.cfg.runtime_sha.as_deref().and_then(|s| crate::update::last_milestone(&crate::update::Boots::new(&rt).all(), s)),
                 "alert": rt.alert(),
@@ -4842,6 +4942,52 @@ async fn newproject_create(
     let d2 = d.clone();
     d.pool
         .run(move || crate::newproject::create(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, v)| (code(c), Json(v)))
+}
+
+/// `GET /newproject/{id}/spec`: the design-mode spec's state, text and problems.
+async fn newproject_spec_show(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "see a new project's spec")?;
+    crate::newproject_spec::show_spec(&d, id)
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /newproject/{id}/spec/approve`: the owner approves the proposed spec (owner only).
+async fn newproject_spec_approve(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "approve a new project's spec")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_spec::approve(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, v)| (code(c), Json(v)))
+}
+
+/// `POST /newproject/{id}/fallback`: leave design mode for a skeleton (owner only).
+async fn newproject_fallback(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "fall back to a skeleton")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_spec::fallback(&d2, id, &who))
         .await
         .map_err(pool_err)?
         .map(Json)
@@ -6233,6 +6379,30 @@ async fn landed_view(
     Ok(Json(v))
 }
 
+/// The state history of the tasks (debugging and tooling): `?project=` filters, `?span_ms=` sets
+/// the window (default 24 hours).
+async fn timeline_view(
+    Shared(d): Shared<Arc<Daemon>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let project = q.get("project").cloned().unwrap_or_default();
+    let span: u64 = q.get("span_ms").and_then(|x| x.parse().ok()).unwrap_or(0);
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || {
+            let w = d2.world().map_err(store_err)?;
+            let mut ctx = crate::views::Ctx::new(&d2, &w);
+            ctx.timeline_span_ms = span;
+            let g = crate::timeline_view::timeline(&ctx, &project);
+            serde_json::to_value(&g)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
 /// The runs MASON has on GitHub (`mason remote runs`): the home view's GitHub section.
 async fn remote_runs_get(
     Shared(d): Shared<Arc<Daemon>>,
@@ -6263,6 +6433,7 @@ async fn resources(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 g.insert("runs".into(), crate::remote::holder_views(&d2).into());
             }
             if let Some(o) = v.as_object_mut() {
+                o.insert("nodes".into(), crate::nodes::count_views(&d2).into());
                 o.insert(
                     "github_api".into(),
                     mason_adapter_api::github_budget::snapshot(),
@@ -7041,6 +7212,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/tasks/{id}/run_on", post(task_run_on))
         .route("/projects/{name}/definition", get(project_definition))
         .route(
+            "/projects/{name}/nightly-lift",
+            get(nightly_lift_get)
+                .post(nightly_lift_set)
+                .delete(nightly_lift_off),
+        )
+        .route(
             "/projects/{name}/standing-approval",
             get(standing_approval_get)
                 .post(standing_approval_set)
@@ -7085,6 +7262,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/views/home", get(home_view))
         .route("/views/task_graph", get(task_graph_view))
         .route("/views/landed", get(landed_view))
+        .route("/views/timeline", get(timeline_view))
         .route("/targets", get(targets))
         .route("/health", get(health))
         .route("/digest", get(digest))
@@ -7115,6 +7293,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/newproject/{id}", get(newproject_show))
         .route("/newproject/{id}/create", post(newproject_create))
         .route("/newproject/{id}/assess", post(newproject_assess))
+        .route("/newproject/{id}/spec", get(newproject_spec_show))
+        .route(
+            "/newproject/{id}/spec/approve",
+            post(newproject_spec_approve),
+        )
+        .route("/newproject/{id}/fallback", post(newproject_fallback))
         .route("/newproject/{id}/steps", get(newproject_steps))
         .route("/newproject/{id}/tasks", get(newproject_tasks))
         .route(

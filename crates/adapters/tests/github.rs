@@ -1597,6 +1597,97 @@ fn trigger_dispatches_when_no_run_exists_or_the_one_there_was_cancelled() {
     assert!(g.http.unused().is_empty());
 }
 
+// ---- an adopted run counts although the floor is at it (#2610) ---------------------------------
+
+fn sha_runs(runs: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"method": "GET", "url": "/actions/runs?head_sha=c0ffee&per_page=100",
+        "response": ok(serde_json::json!({"workflow_runs": runs}))})
+}
+
+#[test]
+fn a_run_adopted_after_a_restart_counts_although_the_floor_is_at_its_id() {
+    use serde_json::json;
+    // The resumed batch reads the floor (9: the very run) and pushes nothing new.
+    let g = trigger_gh(
+        vec![ci_run(9, "c0ffee", "completed", json!("success"))],
+        vec![sha_runs(vec![ci_run(
+            9,
+            "c0ffee",
+            "completed",
+            json!("success"),
+        )])],
+    );
+    g.gh.trigger("mason/ci/p-b7-1", "c0ffee").unwrap();
+    assert_eq!(
+        g.gh.status_own("c0ffee", "mason/ci/p-b7-1", 9).unwrap(),
+        CiState::Green
+    );
+    assert!(posts(&g).is_empty());
+}
+
+#[test]
+fn an_earlier_run_on_a_reused_ref_stays_below_the_floor_beside_an_adopted_one() {
+    use serde_json::json;
+    // Run 8 (red, another attempt on the ref) is not adopted; run 9 is.
+    let g = trigger_gh(
+        vec![ci_run(9, "c0ffee", "completed", json!("success"))],
+        vec![sha_runs(vec![
+            ci_run(9, "c0ffee", "completed", json!("success")),
+            ci_run(8, "c0ffee", "completed", json!("failure")),
+        ])],
+    );
+    g.gh.trigger("mason/ci/p-b7-1", "c0ffee").unwrap();
+    assert_eq!(
+        g.gh.status_own("c0ffee", "mason/ci/p-b7-1", 9).unwrap(),
+        CiState::Green
+    );
+    // Nothing adopted for another sha: its runs at or below the floor are ignored.
+    let g = trigger_gh(vec![], vec![]);
+    let g2 = judged_gh(
+        json!([sha_runs(vec![ci_run(
+            8,
+            "c0ffee",
+            "completed",
+            json!("failure")
+        )])]),
+        false,
+    );
+    drop(g);
+    assert_eq!(
+        g2.gh.status_own("c0ffee", "mason/ci/p-b7-1", 9).unwrap(),
+        CiState::Pending
+    );
+}
+
+#[test]
+fn a_cancelled_run_of_the_same_commit_is_not_adopted_and_a_new_dispatch_counts() {
+    use serde_json::json;
+    let g = trigger_gh(
+        vec![ci_run(6, "c0ffee", "completed", json!("cancelled"))],
+        vec![
+            json!({"method": "POST", "url": "/actions/workflows/ci.yml/dispatches",
+                "response": {"status": 204, "headers": {}, "body": ""}}),
+            sha_runs(vec![ci_run(6, "c0ffee", "completed", json!("cancelled"))]),
+            sha_runs(vec![
+                ci_run(7, "c0ffee", "completed", json!("success")),
+                ci_run(6, "c0ffee", "completed", json!("cancelled")),
+            ]),
+        ],
+    );
+    g.gh.trigger("mason/ci/p-b7-1", "c0ffee").unwrap();
+    assert_eq!(posts(&g).len(), 1);
+    // The floor (6) hides the cancelled run: nothing is there yet.
+    assert_eq!(
+        g.gh.status_own("c0ffee", "mason/ci/p-b7-1", 6).unwrap(),
+        CiState::Pending
+    );
+    // The new dispatch's run (7) is above it.
+    assert_eq!(
+        g.gh.status_own("c0ffee", "mason/ci/p-b7-1", 6).unwrap(),
+        CiState::Green
+    );
+}
+
 // ---- a half of a split red batch is judged by the red jobs alone --------------------------------
 
 fn focus_script(

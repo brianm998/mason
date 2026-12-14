@@ -93,7 +93,9 @@ pub struct DaemonConfig {
     /// An agent quiet this long while a `mason run` of its task is queued or running gives its
     /// LLM session slot back (decision 1485).
     pub agent_run_park_after: Duration,
-    /// A speech command running longer than this for one sentence is killed.
+    /// The system sound player, when the platform has one. Tests can supply a fake.
+    pub speech_sound_player: Option<PathBuf>,
+    /// A sound or speech command running longer than this is killed.
     pub speech_timeout: Duration,
     /// How often alerts are brought up to date and notifications sent.
     pub attention_interval: Duration,
@@ -890,7 +892,17 @@ pub struct NodesCfg {
     /// node's median run time is at most this many times what GitHub would take (its median
     /// plus the wait for a runner). 0 turns the comparison off (#2029).
     pub slower_max_pct: u32,
+    /// `stale_hold_grace = 180`: how long a node has fewer running jobs than the units the
+    /// broker holds for it before the surplus units are released as held by no job (#2523).
+    pub stale_hold_grace_s: u64,
+    /// `queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this
+    /// long moves to a node that has room for it (#2523). 0 turns the move off.
+    pub queued_move_after_s: u64,
 }
+
+/// The defaults of [`NodesCfg::stale_hold_grace_s`] and [`NodesCfg::queued_move_after_s`].
+pub const STALE_HOLD_GRACE_S: u64 = 180;
+pub const QUEUED_MOVE_AFTER_S: u64 = 120;
 
 /// The default of [`NodesCfg::slower_max_pct`].
 pub const SLOWER_MAX_PCT: u32 = 150;
@@ -912,6 +924,8 @@ impl Default for NodesCfg {
             reconnect: std::collections::BTreeMap::new(),
             coordinator_only: false,
             slower_max_pct: SLOWER_MAX_PCT,
+            stale_hold_grace_s: STALE_HOLD_GRACE_S,
+            queued_move_after_s: QUEUED_MOVE_AFTER_S,
         }
     }
 }
@@ -1050,6 +1064,16 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
                     .filter(|x| (0.0..=1000.0).contains(x))
                     .ok_or(bad)?;
                 cfg.slower_max_pct = (x * 100.0).round() as u32;
+            }
+            "stale_hold_grace" => {
+                cfg.stale_hold_grace_s = v.as_integer().filter(|n| (0..=86_400).contains(n)).ok_or(
+                    "daemon.toml: nodes.stale_hold_grace must be a whole number of seconds from 0 to 86400",
+                )? as u64
+            }
+            "queued_move_after" => {
+                cfg.queued_move_after_s = v.as_integer().filter(|n| (0..=86_400).contains(n)).ok_or(
+                    "daemon.toml: nodes.queued_move_after must be a whole number of seconds from 0 to 86400 (0: never move a queued run)",
+                )? as u64
             }
             "coordinator_only" => {
                 cfg.coordinator_only = v
@@ -1735,6 +1759,8 @@ impl DaemonConfig {
             launch_frozen_alert: true,
             fetch_alert_after: Duration::from_secs(15 * 60),
             agent_run_park_after: Duration::from_secs(60),
+            speech_sound_player: cfg!(target_os = "macos")
+                .then(|| PathBuf::from("/usr/bin/afplay")),
             speech_timeout: Duration::from_secs(30),
             attention_interval: Duration::from_secs(5),
             env_retry: Duration::from_secs(30),
@@ -1952,6 +1978,9 @@ pub struct ProjectCfg {
     /// Present when this project is MASON's own repository (`[self]`): its changes
     /// to gates and the like stop for the owner, and its self-tasks are limited.
     pub self_cfg: Option<SelfCfg>,
+    /// A project without `[self]` holds changes to `.mason/**` and `.github/workflows/**` for
+    /// the owner (`protect_minimal`, default true; task 2396).
+    pub protect_minimal: bool,
     /// The provider account this project's agent steps use (`account` in the
     /// overlay). Filled for real by `load_projects`, which knows the accounts.
     pub account: String,
@@ -3728,6 +3757,10 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         overlay_text: text.to_string(),
         services: parse_services(id, &doc)?,
         self_cfg: parse_self(id, &doc)?,
+        protect_minimal: doc
+            .get("protect_minimal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
     })
 }
 

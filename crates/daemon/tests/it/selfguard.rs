@@ -334,13 +334,18 @@ fn a_rollback_files_one_proposal_for_the_owner_and_only_one() {
 }
 
 #[test]
-fn a_project_that_is_not_masons_own_has_no_holds_and_no_limits() {
+fn a_project_that_is_not_masons_own_holds_only_the_minimal_set_and_has_no_limits() {
+    // Changed on purpose (task 2396): "no holds" became "holds only .mason/** and workflows".
     let w = world(
         "mode = \"direct\"\nwindow = \"0s\"\n",
         &[("crates/testing/src/verdict.rs", "x\n")],
     );
     let t = w.task("edit anything", &[("crates/testing/src/verdict.rs", "y\n")]);
     wait_for("it to land", 60, || w.landed(t));
+    assert!(
+        !held(&w, t),
+        "a MASON-only path is not held in another project"
+    );
     let pid = w.d.project_id_by_name("scratch").unwrap();
     assert!(selfguard::check_filing(&w.d, pid).is_ok());
 }
@@ -637,7 +642,6 @@ mod scan {
     fn repository_config_cannot_change_prefixes_or_rewrite_lines() {
         let (_t, w) = repo();
         git(&w, &["config", "diff.noprefix", "true"]);
-        git(&w, &["config", "diff.x.textconv", "echo converted"]);
         put(&w, ".gitattributes", "*.txt diff=x\n");
         commit(&w, "a.txt", "one\n");
         git(&w, &["push", "-q", "origin", "develop"]);
@@ -646,6 +650,20 @@ mod scan {
         let c = change_in(&w, "origin/develop", "develop", "task").unwrap();
         assert!(c.diff.contains("--- a/a.txt\n+++ b/a.txt"), "{}", c.diff);
         assert!(c.diff.contains("-one\n+two"), "{}", c.diff);
+
+        // A code-running key in the local config is refused, never run.
+        let (_t2, w2) = repo();
+        git(&w2, &["config", "diff.x.textconv", "echo converted"]);
+        put(&w2, ".gitattributes", "*.txt diff=x\n");
+        commit(&w2, "a.txt", "one\n");
+        git(&w2, &["push", "-q", "origin", "develop"]);
+        git(&w2, &["checkout", "-q", "-b", "task"]);
+        commit(&w2, "a.txt", "two\n");
+        let e = match change_in(&w2, "origin/develop", "develop", "task") {
+            Ok(_) => panic!("a code-running key must be refused"),
+            Err(e) => e,
+        };
+        assert!(e.contains("diff.x.textconv"), "{e}");
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card;
+use mason_core::owner_action::OWNER_ACTION_WAIT;
 use mason_core::*;
 use mason_engine::World;
 use mason_protocol::*;
@@ -63,7 +64,7 @@ fn tile_label_of(s: State) -> String {
 fn tooltip_of(s: State) -> &'static str {
     match s {
         State::NeedsAttention => {
-            "A task has asked you a question, or waits for your approval of a change."
+            "A task has asked you a question, waits for your approval of a change, or waits for steps only you can do."
         }
         State::Queued => "Waiting for a free session or for its turn.",
         State::Exploring => "An agent is reading the repository to plan the work.",
@@ -104,6 +105,8 @@ pub struct Ctx<'a> {
     /// The bucket width for the Downloads view (empty: day) and whether it lists other releases.
     pub downloads_by: String,
     pub downloads_other: bool,
+    /// The span of the Timeline view in ms (0: 24 hours).
+    pub timeline_span_ms: u64,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// The same waits as data, with the queue-held summary (s527).
@@ -221,6 +224,28 @@ fn issue_page(d: &Daemon, pid: ProjectId, n: u64) -> String {
         })
 }
 
+/// `(done, total, rows)` of an owner-action task's checklist.
+pub(crate) type OwnerActionOpen = (u32, u32, Vec<crate::owneraction::Row>);
+
+/// The open items of an owner-action task that waits on the owner now. None for any other task,
+/// a paused one (the owner paused it on purpose) and one whose every item is done (it closes
+/// after the grace). Reads the presence cache, never a request.
+pub(crate) fn owner_action_open(d: &Daemon, w: &World, t: &Task) -> Option<OwnerActionOpen> {
+    if t.state != State::Queued
+        || t.activity != Activity::Waiting(WaitReason::On(OWNER_ACTION_WAIT.into()))
+    {
+        return None;
+    }
+    let items = w.owner_actions.get(&t.id)?;
+    let rows = crate::owneraction::rows(d, w, t.id, items);
+    let done = rows
+        .iter()
+        .filter(|r| matches!(r.status, "present" | "ticked"))
+        .count() as u32;
+    let total = rows.len() as u32;
+    (done < total).then_some((done, total, rows))
+}
+
 impl<'a> Ctx<'a> {
     pub fn new(d: &'a Daemon, w: &'a World) -> Ctx<'a> {
         let mut issues = std::collections::HashMap::new();
@@ -250,6 +275,7 @@ impl<'a> Ctx<'a> {
             release: 0,
             downloads_by: String::new(),
             downloads_other: false,
+            timeline_span_ms: 0,
             projects: vec![],
             wait_view: d.broker.wait_view(),
             run_on: d
@@ -407,13 +433,30 @@ impl<'a> Ctx<'a> {
             || self.pending_hold(t).is_some()
     }
 
+    /// See [`owner_action_open`].
+    pub(crate) fn owner_action_open(&self, t: &Task) -> Option<OwnerActionOpen> {
+        owner_action_open(self.d, self.w, t)
+    }
+
+    /// Does the task wait only for steps the owner must do by hand?
+    pub(crate) fn waits_on_owner_action(&self, t: &Task) -> bool {
+        self.owner_action_open(t).is_some()
+    }
+
+    /// Everything that wants the owner and is not a failed or proposed task: the one rule
+    /// behind the section, the stuck tile, the header count, Home's list and the task graph.
+    pub(crate) fn wants_owner(&self, t: &Task) -> bool {
+        t.state == State::NeedsAttention || self.needs_approval(t) || self.waits_on_owner_action(t)
+    }
+
     /// Is the task in the "Needs you" section: it asked a question, or it waits for the
-    /// owner's approval of a held change. (Proposed and failed tasks have their own
+    /// owner's approval of a held change, or for steps only the owner can do. (Proposed and failed tasks have their own
     /// sections, which are marked as wanting you.) A held task is in a step state, so
     /// without this it counted in the header but never showed in the section or the tile.
     pub(crate) fn needs_you(&self, t: &Task) -> bool {
         t.state == State::NeedsAttention
             || (t.state != State::Proposed && self.needs_approval(t))
+            || self.waits_on_owner_action(t)
             || self.circling(t)
     }
 
@@ -429,6 +472,27 @@ impl<'a> Ctx<'a> {
         } else {
             t.state == s && !self.needs_you(t)
         }
+    }
+
+    /// What an owner-action task waits for: its summary, the count and the first open item.
+    fn owner_action_need(&self, t: &Task) -> Option<OwnerActionNeed> {
+        let (done, total, rows) = self.owner_action_open(t)?;
+        let next = rows
+            .iter()
+            .find(|r| !matches!(r.status, "present" | "ticked"));
+        Some(OwnerActionNeed {
+            summary: crate::owneraction::summary_of(&t.body),
+            done,
+            total,
+            name: next.map_or_else(String::new, |r| r.item.name.clone()),
+            kind: next.map_or_else(String::new, |r| match &r.item.scope {
+                mason_core::owner_action::ActionScope::Env(_) => "env".to_string(),
+                sc => sc.text(),
+            }),
+            how: next.map_or_else(String::new, |r| {
+                r.item.how.lines().next().unwrap_or("").trim().to_string()
+            }),
+        })
     }
 
     /// What the task is waiting on for approval, in full.
@@ -926,6 +990,7 @@ impl<'a> Ctx<'a> {
                     t.state,
                     State::NeedsAttention | State::Failed | State::Proposed
                 ) || self.needs_approval(t)
+                    || self.waits_on_owner_action(t)
                     || self.circling(t)
             })
             .count() as u32;
@@ -1295,6 +1360,7 @@ impl<'a> Ctx<'a> {
                     CardOption {
                         label: o.label.clone(),
                         recommended: o.recommended,
+                        who: o.who.name().into(),
                         steps: cur
                             .as_ref()
                             .map(|c| c.steps.iter().map(crate::ownersteps::proto_step).collect())
@@ -1622,10 +1688,7 @@ impl<'a> Ctx<'a> {
             .values()
             .filter(|t| self.matches(t, project))
             .collect();
-        let mut attention: Vec<&&Task> = tasks
-            .iter()
-            .filter(|t| t.state == State::NeedsAttention || self.needs_approval(t))
-            .collect();
+        let mut attention: Vec<&&Task> = tasks.iter().filter(|t| self.wants_owner(t)).collect();
         attention.sort_by_key(|t| (t.enqueued_at, t.id));
         let (sessions_used, sessions_limit) = self.d.accounts.iter().fold((0, 0), |(u, l), a| {
             let r = crate::sched::llm_resource(&a.name);
@@ -1651,6 +1714,7 @@ impl<'a> Ctx<'a> {
                     task: Some(self.row(t)),
                     card: self.card(t),
                     approval: self.approval(t),
+                    owner_action: self.owner_action_need(t),
                 })
                 .collect(),
             active: tasks
@@ -1910,6 +1974,7 @@ impl<'a> Ctx<'a> {
             definition: t.def.clone(),
             failure: t.failure.clone().unwrap_or_default(),
             body: t.body.clone(),
+            can_set_priority: t.state.priority_changeable(),
             owner_action: crate::owneraction::items_proto(self.d, self.w, t.id),
             owner_action_closes_at_ms: crate::owneraction::closes_at_ms(self.d, self.w, t.id),
             owner_action_summary: if self.w.owner_actions.contains_key(&t.id) {
@@ -2634,10 +2699,12 @@ impl<'a> Ctx<'a> {
         let mut v = crate::usage::view(self.d, self.now / 1000, &title);
         // Task 2179: which tasks each account is serving now, from the broker's leases.
         let sessions = self.d.broker.llm_sessions();
+        let waits = self.d.provider_waits.all();
         for p in &mut v.providers {
-            let Some(rows) = sessions.get(&crate::sched::llm_resource(&p.name)) else {
-                continue;
-            };
+            let empty = vec![];
+            let rows = sessions
+                .get(&crate::sched::llm_resource(&p.name))
+                .unwrap_or(&empty);
             p.serving = rows
                 .iter()
                 .filter_map(|(id, since, waiting)| {
@@ -2654,6 +2721,26 @@ impl<'a> Ctx<'a> {
                     })
                 })
                 .collect();
+            // Task 2579: every step waiting at this account's gate is on its card, after the
+            // running ones.
+            for (id, w) in waits.iter().filter(|(_, w)| w.account == p.name) {
+                let id = TaskId(*id);
+                if p.serving.iter().any(|r| r.task == id.0) {
+                    continue;
+                }
+                let Some(t) = self.w.tasks.get(&id) else {
+                    continue;
+                };
+                p.serving.push(mason_protocol::ProviderTask {
+                    task: id.0,
+                    project: self.project_name(t),
+                    title: t.title.clone(),
+                    step: t.step.clone(),
+                    model: String::new(),
+                    since_ms: w.since_ms,
+                    waiting: true,
+                });
+            }
         }
         v
     }
@@ -2822,6 +2909,7 @@ impl<'a> Ctx<'a> {
                 Body::TaskGraph(crate::task_graph_view::task_graph(self, project))
             }
             ViewKind::Landed => Body::Landed(crate::landed_view::landed(self, project)),
+            ViewKind::Timeline => Body::Timeline(crate::timeline_view::timeline(self, project)),
             ViewKind::Home => Body::Home(self.home(project)),
             ViewKind::TaskDetail => Body::TaskDetail(self.task_detail(task)?),
             ViewKind::Landing => Body::Landing(self.landing(project)),
@@ -2844,23 +2932,36 @@ impl<'a> Ctx<'a> {
                 },
             )),
             ViewKind::Releases => {
-                let v = crate::releases::view::releases_view(
-                    self.w,
-                    project,
-                    self.d.release_accounts().get(project),
-                );
-                // A project with no releases whose setup chat is open is being set up.
-                let setting_up = (v.trains.is_empty()
-                    && v.setup == mason_protocol::SetupState::SetupNone as i32)
-                    .then(|| crate::release_setup::open_progress(self.d, self.w, project))
-                    .flatten();
-                Body::Releases(match setting_up {
-                    Some((_, items)) => {
-                        let mut sv = crate::releases::view::setting_up_view(project, &items);
-                        sv.downloads = v.downloads.clone();
-                        sv
+                let one = if project.is_empty() && self.projects.len() == 1 {
+                    Some(self.projects[0].as_str())
+                } else if project.is_empty() {
+                    None
+                } else {
+                    Some(project)
+                };
+                let snaps = self.d.release_accounts();
+                Body::Releases(match one {
+                    Some(p) => {
+                        crate::releases::view::project_releases(self.w, p, snaps.get(p), || {
+                            crate::release_setup::open_progress(self.d, self.w, p).map(|o| o.1)
+                        })
                     }
-                    None => v,
+                    // Every registered project, narrowed by the subscription's filter.
+                    None => {
+                        let names: Vec<String> = self
+                            .d
+                            .projects()
+                            .values()
+                            .map(|c| c.id.clone())
+                            .filter(|n| self.projects.is_empty() || self.projects.contains(n))
+                            .collect();
+                        crate::releases::view::all_projects_releases(
+                            self.w,
+                            &names,
+                            |n| snaps.get(n),
+                            |n| crate::release_setup::open_progress(self.d, self.w, n).map(|o| o.1),
+                        )
+                    }
                 })
             }
             ViewKind::Release => {
@@ -3876,6 +3977,7 @@ mod section_order_tests {
             refine: None,
             split_into: vec![],
             started_at: None,
+            state_log: vec![],
         }
     }
 
