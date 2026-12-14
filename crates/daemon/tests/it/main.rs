@@ -321,6 +321,7 @@ mod stall_hold;
 mod standing_approval;
 mod step_phases;
 mod stop;
+mod store_full;
 mod stuck;
 mod submit_branch;
 mod submit_gate;
