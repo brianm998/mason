@@ -2626,6 +2626,7 @@ fn run_batch(
                     forced_why: Default::default(),
                     forced_run: Default::default(),
                     whole_pending: Default::default(),
+                    whole_cover: Default::default(),
                     interacts: Default::default(),
                     sub_notes: Default::default(),
                     ci_red_first: Default::default(),
@@ -2824,6 +2825,9 @@ struct Runner {
     forced_run: std::sync::atomic::AtomicBool,
     /// What the latest forced whole run proved, lifted only after the batch has landed.
     whole_pending: Mutex<crate::whole_every::Pending>,
+    /// The forced whole run this batch already finished, and over which base tip: the other
+    /// sub-batches of a split are not forced whole again over that base.
+    whole_cover: Mutex<Option<crate::whole_every::Cover>>,
     /// Tasks of a split that break the red only together with tasks that landed ahead of them
     /// (the interaction of two halves that were each green): each with the tasks it breaks it
     /// with. Read by `settle_pin` for the message the task is sent back with.
@@ -3444,6 +3448,7 @@ impl Runner {
         let mut recheck_note = String::new();
         // Tasks that landed ahead of the rest of a red batch (#1396), and what to say of them.
         let mut early_ids: Vec<u64> = vec![];
+        let mut early_commits: Vec<String> = vec![];
         let mut early_note = String::new();
         // What assembling had to say (a recreated integration worktree), kept for the final note.
         let mut assemble_note = String::new();
@@ -4711,6 +4716,7 @@ impl Runner {
                                 };
                                 let _ = d.store.set_batch_base(batch_id, &onto);
                                 early_ids.extend_from_slice(ids);
+                                early_commits.push(c.clone());
                                 landed.extend_from_slice(ids);
                                 commit = c;
                                 let names = early_ids
@@ -4804,7 +4810,15 @@ impl Runner {
                                         n = format!("{early_note}; {n}");
                                     }
                                     carry = Some(self.split_carry(
-                                        &def, &vr, alone, &asm, &suites, &tested, &active,
+                                        &def,
+                                        &vr,
+                                        alone,
+                                        &asm,
+                                        &suites,
+                                        &tested,
+                                        &active,
+                                        &early_ids,
+                                        &early_commits,
                                     ));
                                     split_note = n.clone();
                                     note = n;
@@ -5820,6 +5834,11 @@ impl Runner {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .saw_run(r.green, &whole);
+                // A whole run that reached its verdict covers the batch's other runs over this
+                // base; one that was cut off, stopped or could not build does not.
+                if let Some(c) = crate::whole_every::Cover::of(&r, base, prefix) {
+                    *self.whole_cover.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+                }
             }
             r
         }
@@ -5919,16 +5938,33 @@ impl Runner {
         }
     }
 
-    /// `narrow` or `whole`, for the keys that keep a red result: they prove different things.
-    fn narrow_tag(&self) -> &'static str {
-        // A forced whole run (#2388) must not reuse a narrowed result kept under the same key.
-        let forced = crate::whole_every::forced_reason(
+    /// The round whose finished forced whole run covers runs over `base` (same base tip only).
+    fn whole_covered_by(&self, base: &str) -> Option<String> {
+        let g = self.whole_cover.lock().unwrap_or_else(|e| e.into_inner());
+        crate::whole_every::Cover::round_for(g.as_ref(), base)
+    }
+
+    /// Why a run over `base` is forced whole (`whole_every`), unless a whole run of this batch
+    /// over the same base already finished.
+    fn forced_reason_over(&self, base: &str) -> Option<String> {
+        if self.whole_covered_by(base).is_some() {
+            return None;
+        }
+        crate::whole_every::forced_reason(
             &self.d,
             self.project(),
             &self.cfg,
             crate::daemon::now_ms(),
         )
-        .is_some();
+    }
+
+    /// `narrow` or `whole`, for the keys that keep a red result: they prove different things.
+    fn narrow_tag(&self) -> &'static str {
+        // A forced whole run (#2388) must not reuse a narrowed result kept under the same key.
+        let tip = git::rev_parse(&self.project().path, &self.project().base_ref()).ok();
+        let forced = self
+            .forced_reason_over(tip.as_deref().unwrap_or(""))
+            .is_some();
         if self.cfg.narrows() && !forced {
             "narrow"
         } else {
@@ -5982,12 +6018,19 @@ impl Runner {
         // A due `whole_every` rule (#2388) runs the tier whole whatever the pick says, and
         // whatever the nightly's or the known-red record's state: being red is no reason to skip.
         if local.iter().any(|s| tier.contains(s)) {
-            if let Some(why) = crate::whole_every::forced_reason(
-                &self.d,
-                self.project(),
-                &self.cfg,
-                crate::daemon::now_ms(),
-            ) {
+            if let Some(round) = self.whole_covered_by(base) {
+                if crate::whole_every::forced_reason(
+                    &self.d,
+                    self.project(),
+                    &self.cfg,
+                    crate::daemon::now_ms(),
+                )
+                .is_some()
+                {
+                    notes.push(crate::whole_every::covered_note(&round));
+                }
+            }
+            if let Some(why) = self.forced_reason_over(base) {
                 notes.push(format!("forced whole run: {why}"));
                 *self.forced_why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
                 self.forced_run
@@ -7909,6 +7952,8 @@ impl Runner {
         suites: &[String],
         tested: &HashMap<u64, String>,
         active: &[BatchTask],
+        early: &[u64],
+        early_commits: &[String],
     ) -> SplitCarry {
         let project_test = self.legacy_cmd(def).map(|t| t.test);
         let why_not = if !vr.unfinished.is_empty() || !vr.timed_out.is_empty() {
@@ -7945,7 +7990,33 @@ impl Runner {
             suites: suites.to_vec(),
             failing: alone.cloned().unwrap_or_default(),
             why_not,
+            early: early.to_vec(),
+            early_commits: early_commits.to_vec(),
         }
+    }
+
+    /// Is every commit between the red round's base and `tip` (first-parent) a landing of an
+    /// early half of this batch (#2775)? Any other movement of the base is not.
+    fn base_moved_only_by_early(&self, c: &SplitCarry, tip: &str) -> bool {
+        if c.early_commits.is_empty() {
+            return false;
+        }
+        let range = format!("{}..{tip}", c.base_tip);
+        let Ok(out) = git::run(
+            &self.project().path,
+            &["rev-list", "--first-parent", &range],
+        ) else {
+            return false;
+        };
+        let commits: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        if commits.is_empty() {
+            return false;
+        }
+        commits.iter().all(|k| {
+            c.early_commits
+                .iter()
+                .any(|e| e == k || (e.len() >= 7 && k.starts_with(e.as_str())))
+        })
     }
 
     /// The re-check of the round after a split (#2262), or why this round verifies the union's
@@ -7965,8 +8036,17 @@ impl Runner {
         if let Some(why) = c.why_not {
             return Err(why);
         }
+        let mut moved_by = String::new();
         if asm.base_tip != c.base_tip {
-            return Err("the base moved since the red round".into());
+            if !self.base_moved_only_by_early(&c, &asm.base_tip) {
+                return Err("the base moved since the red round".into());
+            }
+            moved_by = c
+                .early
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
         }
         let mut now: Vec<(u64, String)> = active.iter().map(|t| (t.id, t.head.clone())).collect();
         now.sort();
@@ -8026,6 +8106,11 @@ impl Runner {
             format!(
                 "re-check narrowed to {groups} test groups over the parked tasks' {files} file(s), plus the {red} red test(s)"
             )
+        };
+        let summary = if moved_by.is_empty() {
+            summary
+        } else {
+            format!("{summary}: the base moved only by {moved_by} from this batch")
         };
         Ok(DeltaPlan {
             tested_head: c.tested_head,
@@ -10389,6 +10474,14 @@ impl Runner {
                             .take();
                         let r = self.verify(def, &remaining, int_wt, &a.base_tip, log_dir, &prefix);
                         *self.ci_focus.lock().unwrap_or_else(|e| e.into_inner()) = saved;
+                        // Whether this finish ran whole (#2388) or was covered by an earlier
+                        // whole run of the batch: the batch note says which.
+                        for n in r.notes.iter().filter(|n| {
+                            n.starts_with("forced whole run: ")
+                                || n.contains(crate::whole_every::COVERED)
+                        }) {
+                            note(n.clone());
+                        }
                         self.keep_run(&a.base_tip, &run_key, &filter, &r);
                         r
                     }
@@ -10436,6 +10529,11 @@ impl Runner {
             ) {
                 Some((commit, onto)) => {
                     gone.borrow_mut().extend_from_slice(&k);
+                    crate::whole_every::Cover::advance(
+                        &mut self.whole_cover.lock().unwrap_or_else(|e| e.into_inner()),
+                        &onto,
+                        &commit,
+                    );
                     on_early(&k, commit, onto);
                     F::Landed
                 }
@@ -11873,6 +11971,10 @@ struct SplitCarry {
     failing: BTreeMap<String, Vec<String>>,
     /// Why the red round vouches for nothing beyond what it ran, when it does not.
     why_not: Option<String>,
+    /// The members of this batch that landed early from the red round's split, and the
+    /// commits their landings made on the base (#2775).
+    early: Vec<u64>,
+    early_commits: Vec<String>,
 }
 
 /// The re-check after a split (#2262): each batch-tier suite's pick over what the parked tasks
