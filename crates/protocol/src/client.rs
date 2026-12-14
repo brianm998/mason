@@ -25,17 +25,27 @@ pub fn upgrade_request(
     port: u16,
     secret: &str,
 ) -> Result<tungstenite::handshake::client::Request, String> {
+    upgrade_request_with(port, "x-mason-secret", secret)
+}
+
+/// As `upgrade_request`, with the credential in `header`: `x-mason-secret` for the owner secret,
+/// `x-mason-run-token` for a step's run token (#2378).
+pub fn upgrade_request_with(
+    port: u16,
+    header: &'static str,
+    value: &str,
+) -> Result<tungstenite::handshake::client::Request, String> {
     use tungstenite::client::IntoClientRequest;
     let mut req = format!("ws://127.0.0.1:{port}/ws")
         .into_client_request()
         .map_err(io)?;
-    let secret = secret.trim();
-    if !secret.is_empty() {
+    let value = value.trim();
+    if !value.is_empty() {
         req.headers_mut().insert(
-            "x-mason-secret",
-            secret
+            header,
+            value
                 .parse()
-                .map_err(|_| "owner secret is not a header value".to_string())?,
+                .map_err(|_| format!("{header} is not a header value"))?,
         );
     }
     Ok(req)
@@ -50,10 +60,25 @@ impl Client {
     /// Connect to the daemon on loopback, presenting its owner secret (`owner.secret` beside
     /// `daemon.json`) as an upgrade header; an empty secret sends none. No `Origin` is sent: the daemon refuses any.
     pub fn connect_with(port: u16, enc: Encoding, secret: &str) -> Result<Client, String> {
+        Client::connect_credential(port, enc, "x-mason-secret", secret)
+    }
+
+    /// Connect as a step's agent: the run token (`MASON_RUN_TOKEN`) in place of the owner secret.
+    pub fn connect_with_token(port: u16, enc: Encoding, token: &str) -> Result<Client, String> {
+        Client::connect_credential(port, enc, "x-mason-run-token", token)
+    }
+
+    fn connect_credential(
+        port: u16,
+        enc: Encoding,
+        header: &'static str,
+        value: &str,
+    ) -> Result<Client, String> {
         let stream = TcpStream::connect(("127.0.0.1", port))
             .map_err(|e| format!("cannot reach masond on 127.0.0.1:{port}: {e}"))?;
         let _ = stream.set_nodelay(true);
-        let (ws, _) = tungstenite::client(upgrade_request(port, secret)?, stream).map_err(io)?;
+        let (ws, _) =
+            tungstenite::client(upgrade_request_with(port, header, value)?, stream).map_err(io)?;
         Ok(Client {
             ws,
             enc,

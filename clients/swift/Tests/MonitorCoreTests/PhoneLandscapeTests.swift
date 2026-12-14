@@ -12,9 +12,9 @@ final class PhoneLandscapeTests: XCTestCase {
             (375, 667, .stack(contentWidth: 375)),
             (667, 375, .stack(contentWidth: 667)),
             (736, 414, .stack(contentWidth: 720)),
-            (812, 375, .split(listWidth: 324.8, detailWidth: 487.2)),
-            (852, 393, .split(listWidth: 340.8, detailWidth: 511.2)),
-            (932, 430, .split(listWidth: 372.8, detailWidth: 559.2)),
+            (812, 375, .split(listWidth: 324.8, detailWidth: 486.2)),
+            (852, 393, .split(listWidth: 340.8, detailWidth: 510.2)),
+            (932, 430, .split(listWidth: 372.8, detailWidth: 558.2)),
             (800, 800, .stack(contentWidth: 720)),
         ]
         for (w, h, want) in table {
@@ -27,6 +27,18 @@ final class PhoneLandscapeTests: XCTestCase {
                 XCTAssertEqual(got, want, "\(w)x\(h)")
             }
         }
+    }
+
+    func testSplitFitsExactlyAndIsStable() {
+        for (w, h) in [(812.0, 375.0), (852, 393), (932, 430), (1000, 400)] {
+            guard case let .split(l, d) = PhoneLandscape.shape(width: w, height: h) else { return XCTFail("\(w)") }
+            let total = l + PhoneLandscape.dividerWidth + d
+            XCTAssertEqual(total, w, accuracy: 0.0001)
+            guard case let .split(l2, d2) = PhoneLandscape.shape(width: total, height: h) else { return XCTFail("again \(w)") }
+            XCTAssertEqual(l2, l, accuracy: 0.0001)
+            XCTAssertEqual(d2, d, accuracy: 0.0001)
+        }
+        XCTAssertEqual(PhoneLandscape.shape(width: 430, height: 932), .stack(contentWidth: 430))
     }
 
     func testDetailIsTopOfStack() {

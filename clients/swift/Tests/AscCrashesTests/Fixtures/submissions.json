@@ -1,0 +1,6 @@
+{"data":[
+ {"type":"betaFeedbackCrashSubmissions","id":"c-111","attributes":{"createdDate":"2026-12-13T09:15:30.123Z","comment":"Froze when I rotated the phone","deviceModel":"iPhone16,2","osVersion":"26.1","buildBundleId":"com.brianm998.mason.ios"},"relationships":{"build":{"data":{"type":"builds","id":"b-7"}}}},
+ {"type":"betaFeedbackCrashSubmissions","id":"c-222","attributes":{"createdDate":"2026-12-12T20:00:00Z","comment":"","deviceModel":"iPad14,3","osVersion":"26.0","buildBundleId":"com.brianm998.mason.ios"},"relationships":{"build":{"data":{"type":"builds","id":"b-6"}}}}
+],
+"included":[{"type":"builds","id":"b-7","attributes":{"version":"7"}},{"type":"builds","id":"b-6","attributes":{"version":"6"}}],
+"links":{"self":"https://api.appstoreconnect.apple.com/v1/apps/6700000001/betaFeedbackCrashSubmissions","next":"https://api.appstoreconnect.apple.com/v1/apps/6700000001/betaFeedbackCrashSubmissions?cursor=2&limit=200"}}

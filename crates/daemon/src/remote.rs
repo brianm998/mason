@@ -430,6 +430,8 @@ pub struct NodeMove {
 /// The start of the reason a run gives when it is moved to a node (#2523).
 pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
+const NO_RUNNER_PICKED_UP: &str = "no runner picked up ";
+
 /// The run made again for a grant of this many runner units.
 pub type ResplitFn = Arc<dyn Fn(RunSpec, u32) -> RunSpec + Send + Sync>;
 
@@ -1728,6 +1730,10 @@ pub enum Outcome {
     Stopped(StopWhy),
 }
 
+pub(crate) fn cancellation_pending(dir: &Path, id: &str) -> bool {
+    State::load(&record_path(dir, id)).is_some_and(|st| st.cancel_pending)
+}
+
 pub(crate) fn record_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.remote"))
 }
@@ -2392,7 +2398,7 @@ pub fn execute(
                     None => {
                         retire(site, &mut st, &rec);
                         return Err(Fail::Environmental(format!(
-                            "no runner picked up {} within {} s",
+                            "{NO_RUNNER_PICKED_UP}{} within {} s",
                             st.ref_name,
                             if gated {
                                 waited / 1000
@@ -3880,6 +3886,8 @@ pub struct BatchOwner {
     /// A wait ends when no member has an open run among `runs` (not for the post-land tier,
     /// whose tasks have left landing already).
     pub watch: bool,
+    /// The project's name, to read its freeze for Land now.
+    pub project: String,
 }
 
 impl BatchOwner {
@@ -5687,6 +5695,9 @@ enum Waited {
     NotNeeded,
 }
 
+/// The text every grant-wait note carries; the health judge finds a step in that wait by it.
+pub const GRANT_WAIT_MARK: &str = "waits on GitHub for at least";
+
 /// A run GitHub cannot take at the grant it has, and this machine cannot run either (limit 0,
 /// or held), waits on GitHub for a grant of at least `want` runner units instead of falling back
 /// into a queue that never starts it. The units it holds go back first and nothing is held while
@@ -5704,18 +5715,16 @@ fn wait_for_grant(
         return Waited::NotNeeded;
     };
     let note = match barred_here(site) {
-        Some(barred) => format!(
-            "{why}; this Mac can't run it ({barred}), so it waits on GitHub for at least {want}"
-        ),
+        Some(barred) => {
+            format!("{why}; this Mac can't run it ({barred}), so it {GRANT_WAIT_MARK} {want}")
+        }
         // No local fallback: GitHub is the only place it can run, so it waits for a grant
         // instead of ending as a failed check (#1222), unless the pool can never give it.
         None if !site.fallback_local => {
             if !grant.pool_fits(&units_for(&spec.runs_on, want)) {
                 return Waited::NotNeeded;
             }
-            format!(
-                "{why}; this run has no local fallback, so it waits on GitHub for at least {want}"
-            )
+            format!("{why}; this run has no local fallback, so it {GRANT_WAIT_MARK} {want}")
         }
         None => return Waited::NotNeeded,
     };
@@ -5818,6 +5827,19 @@ pub fn run_retrying(
     said: &dyn Fn(&str),
     grant: &Grant,
 ) -> Result<(Option<Outcome>, Vec<String>), String> {
+    run_retrying_check(site, spec, dir, stop, said, grant, false)
+}
+
+/// Hosted checks can choose a node again when GitHub gives up an unpicked run.
+pub(crate) fn run_retrying_check(
+    site: &Site,
+    spec: &RunSpec,
+    dir: &Path,
+    stop: &dyn Fn() -> Option<StopWhy>,
+    said: &dyn Fn(&str),
+    grant: &Grant,
+    hand_back_pickup: bool,
+) -> Result<(Option<Outcome>, Vec<String>), String> {
     let mut notes: Vec<String> = vec![];
     let mut whys: Vec<String> = vec![];
     let mut spec = spec.clone();
@@ -5878,6 +5900,11 @@ pub fn run_retrying(
                 Err(Fail::Error(e)) => Err(e),
             };
         };
+        if hand_back_pickup && why.starts_with(NO_RUNNER_PICKED_UP) {
+            said(&why);
+            grant.give_runners();
+            return Ok((None, notes));
+        }
         let cut_off = matches!(&r, Ok(Outcome::Done(f)) if f.timed_out);
         // A favor-remote run that came back here on purpose (#833) is the placement mode's
         // answer, not a miss to retry on GitHub.
@@ -11313,7 +11340,8 @@ mod tests {
                 said[0].contains("granted 1 of 8 runner units")
                     && said[0].contains("this Mac can't run it (")
                     && said[0].contains(why)
-                    && said[0].contains("so it waits on GitHub for at least 4"),
+                    && said[0].contains("so it waits on GitHub for at least 4")
+                    && said[0].contains(GRANT_WAIT_MARK),
                 "{said:?}"
             );
             assert_eq!(notes[0], said[0]);

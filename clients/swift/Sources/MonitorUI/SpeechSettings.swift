@@ -14,7 +14,7 @@ struct SpeechSettingsView: View {
         ("provider_outage", "Provider outage"), ("stalled", "Pipeline stalled"), ("landed", "Landed"), ("review", "Pipeline review"),
         ("disk", "Disk nearly full"), ("environment", "Environment problem"), ("blocked", "Task blocked"), ("host_lost", "Host lost"), ("runtime", "Runtime update failed"), ("definition", "Definition refused"), ("tracker", "Tracker problem"), ("provider_limit", "Provider limit"), ("provider_overage", "Provider overage"), ("provider_budget", "Provider budget"),
     ]
-    static let sounds = ["Glass", "Basso", "Tink", "Ping", "Pop", "Submarine", "Sosumi", "Funk"]
+    static let sounds = ["Glass", "Basso", "Tink", "Ping", "Pop", "Submarine", "Sosumi", "Funk", "Hero", "Blow"]
 
     var body: some View {
         let _ = model.announcerRevision
@@ -31,11 +31,12 @@ struct SpeechSettingsView: View {
                 ))
             }
             Divider()
-            ForEach([("decision", "Wants a decision"), ("broke", "Broke"), ("info", "Other")], id: \.0) { family, label in
+            ForEach([("decision", "Wants a decision"), ("broke", "Broke"), ("landed", "Landed"), ("info", "Other")], id: \.0) { family, label in
                 Picker(label, selection: Binding(
-                    get: { a.settings.sounds[family] ?? "Tink" },
+                    get: { a.settings.sounds[family] ?? SpeechSettings.defaultSounds[family] ?? "Tink" },
                     set: { a.settings.sounds[family] = $0; model.announcerSettingsChanged() }
                 )) { ForEach(Self.sounds, id: \.self) { Text($0).tag($0) } }
+                .accessibilityIdentifier("speech-sound:\(family)")
             }
             Picker("Voice", selection: Binding(
                 get: { a.settings.voice },

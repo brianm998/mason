@@ -25,15 +25,38 @@ class SpeechTest {
     private fun announcer(sink: FakeSink, muted: () -> Boolean = { false }, prefs: Preferences? = MemoryPreferences()) =
         Announcer(sink, muted, prefs)
 
+    @Test fun landingSoundUsesDefaultWhenMissingFromSavedSettings() {
+        val prefs = MemoryPreferences()
+        prefs.setString("speech.sound.decision", "Glass")
+        assertEquals("Ping", announcer(FakeSink(), prefs = prefs).settings.sounds["decision"])
+        prefs.setString("speech.sound.decision", "Hero")
+        val sink = FakeSink()
+        val a = announcer(sink, prefs = prefs)
+        assertEquals("Ping", SpeechSettings().sounds["decision"])
+        assertEquals("Glass", SpeechSettings().sounds["landed"])
+        assertEquals("Hero", a.settings.sounds["decision"])
+        assertEquals("Glass", a.settings.sounds["landed"])
+
+        a.handleClaim(
+            """{"speaker":true,"announcements":[{"key":"summary:1","kind":"landed","sound_name":"broke","sentence":"One task failed."}]}""",
+        )
+        assertEquals(listOf("sound:Basso"), sink.log)
+        sink.finish()
+        assertEquals("say:One task failed.|", sink.log.last())
+        a.enqueue(ann("landed:1", "landed", "It landed."))
+        sink.finish()
+        assertEquals("sound:Glass", sink.log.last())
+    }
+
     @Test fun twoAnnouncementsQueueAndNeverOverlap() {
         val sink = FakeSink()
         val a = announcer(sink)
         a.enqueue(ann("1", "needs_you", "Web API 204 needs a decision on token format."))
         a.enqueue(ann("2", "failed", "Task 7 failed."))
-        assertEquals(listOf("sound:Glass"), sink.log)
+        assertEquals(listOf("sound:Ping"), sink.log)
         assertEquals(1, a.queue.size)
         sink.finish()
-        assertEquals(listOf("sound:Glass", "say:Web API 204 needs a decision on token format.|"), sink.log)
+        assertEquals(listOf("sound:Ping", "say:Web API 204 needs a decision on token format.|"), sink.log)
         sink.finish()
         assertEquals("sound:Basso", sink.log.last())
         sink.finish()
@@ -111,7 +134,7 @@ class SpeechTest {
         assertTrue(a.queue.isEmpty())
         a.enqueue(ann("3", "failed", "Three."))
         assertTrue(a.queue.isEmpty())
-        assertEquals(listOf("sound:Glass"), sink.log)
+        assertEquals(listOf("sound:Ping"), sink.log)
     }
 
     @Test fun mutingLeavesTheVisualAlerts() {
@@ -161,13 +184,13 @@ class SpeechTest {
         val sink = FakeSink()
         val a = Announcer(sink, { false }, prefs)
         assertEquals(listOf("Samantha", "Daniel"), a.availableVoices())
-        a.update(a.settings.copy(voice = "Daniel", sounds = a.settings.sounds + ("decision" to "Ping")))
+        a.update(a.settings.copy(voice = "Daniel", sounds = a.settings.sounds + ("decision" to "Hero")))
         a.enqueue(ann("1", "needs_you", "Hello."))
         sink.finish()
-        assertEquals(listOf("sound:Ping", "say:Hello.|Daniel"), sink.log)
+        assertEquals(listOf("sound:Hero", "say:Hello.|Daniel"), sink.log)
         val again = Announcer(sink, { false }, prefs)
         assertEquals("Daniel", again.settings.voice)
-        assertEquals("Ping", again.settings.sounds["decision"])
+        assertEquals("Hero", again.settings.sounds["decision"])
     }
 
     @Test fun daemonDownSentenceIsSpokenAsMasonD() {

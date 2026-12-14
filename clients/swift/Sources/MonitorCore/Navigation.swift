@@ -9,6 +9,8 @@ public enum Page: Hashable, Sendable {
     case landing
     /// The landed tasks by project and release (#2139).
     case landed
+    /// Each task's state history as bars over time (#2621).
+    case timeline
     /// The release trains of the current project (#1691).
     case releases
     /// One release build (#1702), by its record id.
@@ -50,6 +52,7 @@ public enum Page: Hashable, Sendable {
         case .task(let id): return URL(string: "mason://task/\(id)")!
         case .landing: return URL(string: "mason://landing")!
         case .landed: return URL(string: "mason://landed")!
+        case .timeline: return URL(string: "mason://timeline")!
         case .releases: return URL(string: "mason://releases")!
         case .release(let id): return URL(string: "mason://release/\(id)")!
         case .downloads: return URL(string: "mason://downloads")!
@@ -81,6 +84,7 @@ public enum Page: Hashable, Sendable {
         case ("task", let id?): return UInt64(id).map(Page.task)
         case ("landing", nil): return .landing
         case ("landed", nil): return .landed
+        case ("timeline", nil): return .timeline
         case ("landing", "batch"?) where rest.count == 2: return UInt64(rest[1]).map(Page.landingBatch)
         case ("landing", "history"?) where rest.count == 2: return .landingHistory(rest[1])
         case ("landing", "debts"?) where rest.count == 2: return .landingDebts(rest[1])

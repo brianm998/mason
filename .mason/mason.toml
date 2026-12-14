@@ -329,11 +329,14 @@ min_tests = 1
 level = "unit"
 uses = { compile = 1 }
 
+# 2026-12-14, owner: check-exit-census.sh is out of this command until the 17 tasks queued before
+# #2729 (each adds an exit script without a census row) have landed; then develop's census is
+# regenerated in one commit and the check comes back here. The exit-census suite still has it.
 # Run by the landing `lint` tier (.mason/landing.toml) over every batch, not by the test step: six
 # lint errors and five unformatted files landed in two days because neither the batch's tests nor
 # the rebuild of a skipped batch ran them (s521).
 [suite.lint]
-command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && { out=$(bash "${MASON_GATES:-.}/scripts/check-exit-census.sh" 2>&1) || { printf 'error: %s\n' "$out"; false; }; } && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml'''
+command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml'''
 parser = "regex"
 pass_regex = '^$'
 fail_regex = '^error'
@@ -341,6 +344,23 @@ min_tests = 1
 # Not "unit": [binding.unit] would also bind it to run_check and the test step. No binding
 # names this level, so only the landing tier runs it.
 level = "landing"
+
+# The Windows build before landing (#2648): Unix-only APIs (`std::os::unix`, `/dev/urandom`) compiled on
+# the Linux and macOS suites and broke CI/windows and the release's windows-package job after the push
+# (#1723, #2047, #2060, #2068, #2162, #2559, #2605, #2618, #2633). `cargo check` only, no tests, on a
+# native Windows runner: it sees MSVC-specific errors that a `x86_64-pc-windows-gnu` cross check on
+# ubuntu would not (decision 2429). Run by the landing `clients` tier (.mason/landing.toml) once per
+# batch, only when the impact map picks it. Not measured: the runner minutes of one run.
+[suite.windows-check]
+command = "cargo check --workspace --all-targets"
+timeout = "40m"
+parser = "regex"
+pass_regex = '^$'
+fail_regex = '^error'
+min_tests = 1
+# No binding names this level, so only the landing tier runs it, as with `lint`.
+level = "landing"
+runs_on = "windows-2022"
 
 # The exit scripts the batch's members add or edit, plus those red for a member in its last round,
 # run once over the merged tree (the `exit` tier of .mason/landing.toml, s669; decision 2200). The
@@ -366,9 +386,9 @@ when = ["development", "test_step"]
 # select the cargo suite, which then runs only the smoke set per task (decisions 0173, 0539); the
 # landing batch runs it whole.
 [impact]
-"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit"]
-"crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance"]
-"Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit"]
+"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "windows-check"]
+"crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance", "windows-check"]
+"Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit", "windows-check"]
 "rust-toolchain.toml" = ["cargo-workspace", "cargo-build", "cargo-unit"]
 "scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards", "exit-census"]
 "clients/swift/**" = ["swift-clients", "guards", "swift-build", "swift-unit"]

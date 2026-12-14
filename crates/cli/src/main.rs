@@ -319,7 +319,8 @@ mason: command-line client for the MASON pipeline
   mason help filing                   how to say a task is already explored
 
 Global options: --data-dir D, --config-dir C (or MASON_DATA_DIR, MASON_CONFIG_DIR),
-  --as NAME and --reason TEXT (who is acting and why; both optional, recorded with overrides)";
+  --as NAME and --reason TEXT (a display name and why; both optional, noted with overrides. The
+  daemon decides who you are from your credential, never from --as or MASON_AS)";
 
 fn home() -> PathBuf {
     std::env::var_os("HOME")
@@ -4331,6 +4332,9 @@ fn main() {
                                 format!(" (also: {})", also.join(", "))
                             }
                         );
+                    }
+                    if let Some(w) = t["waits_for"]["text"].as_str() {
+                        println!("  waits     {w}");
                     }
                     if let Some(w) = t["waiting_for_provider"]["text"].as_str() {
                         println!("  provider  {w}");
