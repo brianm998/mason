@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The App Sandbox build of the macOS monitor for TestFlight (macOS), the reviewable source for
+# XcodeGen (`make macos-store`). The generated MasonMacStore.xcodeproj is not committed. The
+# notarized dmg is built by scripts/package/macos-dmg.sh and does not use this file. Decision 2534.
+name: MasonMacStore
+options:
+  bundleIdPrefix: com.brianm998.mason
+  deploymentTarget:
+    macOS: "14.0"
+packages:
+  MasonMonitor:
+    path: ..
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MASON_MAC_BUNDLE_ID: com.brianm998.mason.macos
+    DEVELOPMENT_TEAM: ""
+    # Signing, set per run by the macOS TestFlight workflow; they only reach the app target.
+    MASON_MAC_SIGN_STYLE: Automatic
+    MASON_MAC_SIGN_IDENTITY: "-"
+    MASON_MAC_PROFILE_SPECIFIER: ""
+targets:
+  MasonMacStore:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../Sources/MasonMonitor
+    dependencies:
+      - package: MasonMonitor
+        product: MonitorCore
+      - package: MasonMonitor
+        product: MonitorUI
+      - package: MasonMonitor
+        product: MasonMascot
+    settings:
+      base:
+        PRODUCT_NAME: MASON
+        PRODUCT_BUNDLE_IDENTIFIER: $(MASON_MAC_BUNDLE_ID)
+        INFOPLIST_FILE: MasonMacStore/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MASON_APP_STORE"
+        CODE_SIGN_ENTITLEMENTS: MasonMacStore/MasonMacStore.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_STYLE: $(MASON_MAC_SIGN_STYLE)
+        CODE_SIGN_IDENTITY: $(MASON_MAC_SIGN_IDENTITY)
+        PROVISIONING_PROFILE_SPECIFIER: $(MASON_MAC_PROFILE_SPECIFIER)
+schemes:
+  MasonMacStore:
+    build:
+      targets:
+        MasonMacStore: all

@@ -72,6 +72,9 @@ run naming each one that is missing, so nothing is built unsigned; a dry run onl
 The iOS TestFlight workflow also needs `IOS_DIST_CERT_P12_BASE64` and `IOS_DIST_CERT_PASSWORD` (the Apple
 Distribution certificate's .p12 and its password) and `IOS_PROVISION_PROFILE_BASE64` (an "App Store Connect"
 distribution profile for the iOS bundle id); see docs/ios-testflight.md.
+The macOS TestFlight workflow (`destinations:testflight-macos`, the App Sandbox monitor beside the dmg)
+needs `MAC_DIST_CERT_P12_BASE64`, `MAC_DIST_CERT_PASSWORD`, `MAC_PROVISION_PROFILE_BASE64` and the
+`MAC_BUNDLE_ID` variable; it skips with a warning without them. See docs/macos-testflight.md.
 
 To make `APPLE_CERTIFICATE_P12_BASE64`: in Keychain Access select both Developer ID identities
 (Application and Installer), File, Export Items, format .p12, set a password (that is

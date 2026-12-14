@@ -3,10 +3,13 @@
 //! Phone-initiated pairing. A phone that sees the daemon asks with `POST /pair/request {name}`
 //! on the LAN listener (open, because the phone has no token yet) and the connection is held.
 //! The request shows as a banner on the owner's monitors. Only the owner's allow (`POST
-//! /pair/requests/<id>/allow`, behind the token guard or on loopback) makes a code, by the same
-//! `Pairing::issue` as `POST /pair/codes`, and the code goes down the held connection and
-//! nowhere else: not to the monitors, not to a log. Deny, expiry and the phone hanging up leave
-//! no code. The request grants nothing by itself.
+//! /pair/requests/<id>/allow`, behind the token guard or on loopback) answers it, and the answer
+//! is a doorbell: `{"allowed": true, "scan": true}`. The request grants and returns nothing: no
+//! code is made, so none goes over a connection nothing has verified (the phone trusts only the
+//! fingerprint from mDNS, which anyone on the LAN can publish). The monitor where the owner
+//! clicked Allow issues a code itself (`POST /pair/codes`) and shows the "Pair a device" QR
+//! sheet; the phone scans that and pins the fingerprint from the QR. Deny, expiry and the phone
+//! hanging up leave no code. `POST /pair/requests/mute` pauses all requests (owner only).
 
 use crate::daemon::{now_ms, Daemon};
 use axum::extract::{Path, State};
@@ -36,7 +39,7 @@ pub struct Source(pub String);
 /// How a held request ended.
 #[derive(Debug)]
 pub enum Outcome {
-    Allowed { code: String, role: Role },
+    Allowed { role: Role },
     Denied,
 }
 
@@ -89,7 +92,7 @@ pub async fn request(
         let mut s = r.state.lock().map_err(|_| fail(500, "internal error"))?;
         let id = s
             .request(&source, &name, now_ms())
-            .map_err(|e| fail(429, e.message()))?;
+            .map_err(|e| fail(e.status(), e.message()))?;
         // Under the same lock, so a decision never finds a request without its waiter.
         r.waiters
             .lock()
@@ -102,18 +105,22 @@ pub async fn request(
     // The name is the phone's own word: the id is logged, never the code.
     tracing::info!(request = id, "pairing requested by a device");
     match tokio::time::timeout(Duration::from_millis(REQUEST_TTL_MS), rx).await {
-        Ok(Ok(Outcome::Allowed { code, role })) => {
-            Ok(Json(json!({"code": code, "role": role.as_str()})))
-        }
+        Ok(Ok(Outcome::Allowed { role })) => Ok(Json(
+            json!({"allowed": true, "scan": true, "role": role.as_str()}),
+        )),
         Ok(Ok(Outcome::Denied)) => Err(fail(403, "the owner declined the pairing request")),
         _ => Err(fail(410, "the pairing request expired; ask again")),
     }
 }
 
-fn waiter(d: &Daemon, id: u64) -> Result<oneshot::Sender<Outcome>, (StatusCode, Json<Value>)> {
+fn waiter(
+    d: &Daemon,
+    id: u64,
+) -> Result<(Req, oneshot::Sender<Outcome>), (StatusCode, Json<Value>)> {
     let r = &d.lan.requests;
     let gone = || fail(404, format!("no waiting pairing request #{id}"));
-    r.state
+    let req = r
+        .state
         .lock()
         .map_err(|_| fail(500, "internal error"))?
         .take(id, now_ms())
@@ -124,15 +131,16 @@ fn waiter(d: &Daemon, id: u64) -> Result<oneshot::Sender<Outcome>, (StatusCode, 
         .map_err(|_| fail(500, "internal error"))?
         .remove(&id)
         .ok_or_else(gone)?;
-    // The phone hung up while the owner was deciding: no code.
+    // The phone hung up while the owner was deciding.
     if tx.is_closed() {
         return Err(gone());
     }
-    Ok(tx)
+    Ok((req, tx))
 }
 
-/// `POST /pair/requests/<id>/allow {role}`: owner only. Issues an ordinary code and hands it to
-/// the held connection. `role` is `owner` or `viewer`; it defaults to `viewer`.
+/// `POST /pair/requests/<id>/allow {role}`: owner only. Tells the held connection to scan the QR
+/// code the owner's monitor now shows; issues no code. `role` is `owner` or `viewer`; it
+/// defaults to `viewer`.
 pub async fn allow(
     State(d): State<Arc<Daemon>>,
     Path(id): Path<u64>,
@@ -142,10 +150,8 @@ pub async fn allow(
         .and_then(|b| b.0["role"].as_str().map(String::from))
         .unwrap_or_else(|| "viewer".into());
     let role = Role::parse(&role).ok_or_else(|| fail(400, "role is `owner` or `viewer`"))?;
-    let tx = waiter(&d, id)?;
-    let code = crate::lan::new_code().map_err(|_| fail(500, "no randomness available"))?;
-    d.lan.issue(code.clone(), role, now_ms());
-    let _ = tx.send(Outcome::Allowed { code, role });
+    let (_, tx) = waiter(&d, id)?;
+    let _ = tx.send(Outcome::Allowed { role });
     d.poke();
     tracing::info!(
         request = id,
@@ -157,11 +163,40 @@ pub async fn allow(
 
 /// `POST /pair/requests/<id>/deny`: owner only.
 pub async fn deny(State(d): State<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
-    let tx = waiter(&d, id)?;
+    let (req, tx) = waiter(&d, id)?;
+    if let Ok(mut s) = d.lan.requests.state.lock() {
+        s.decline(&req.source, now_ms());
+    }
     let _ = tx.send(Outcome::Denied);
     d.poke();
     tracing::info!(request = id, "pairing request denied");
     Ok(Json(json!({"denied": id})))
+}
+
+/// The longest mute: a day.
+const MUTE_MAX_MINUTES: u64 = 24 * 60;
+
+/// `POST /pair/requests/mute {minutes}`: owner only. Refuses every new request for that long;
+/// 0 lifts the mute.
+pub async fn mute(State(d): State<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
+    let minutes = b["minutes"]
+        .as_u64()
+        .ok_or_else(|| fail(400, "minutes is a whole number"))?
+        .min(MUTE_MAX_MINUTES);
+    let until = if minutes == 0 {
+        0
+    } else {
+        now_ms().saturating_add(minutes * 60_000)
+    };
+    d.lan
+        .requests
+        .state
+        .lock()
+        .map_err(|_| fail(500, "internal error"))?
+        .mute(until);
+    d.poke();
+    tracing::info!(minutes, "pairing requests muted");
+    Ok(Json(json!({"muted_minutes": minutes})))
 }
 
 /// The banner text for the monitors; the name is cut and cleaned already. The name is the

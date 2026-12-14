@@ -410,6 +410,11 @@ fun BannersView(model: MonitorModel) {
         if (model.daemonUpdateText.isNotEmpty() && !model.daemonUpdateIsInfo) {
             updateRow(model, model.daemonUpdateText, if (model.canUpdateDaemon) (if (model.downloadUrl.isEmpty()) model.daemonUpdateButton else "Download") else null, "daemon-update", theme, sep = sep, daemonUpdate = model.canUpdateDaemon && model.downloadUrl.isEmpty()) { if (model.downloadUrl.isEmpty()) model.pressUpdateDaemon() else model.openDownloadPage() }
         }
+        model.pairSheetRole?.let { role ->
+            // Allow on a pairing request opens the same dialog as Settings > Devices > "Pair a
+            // device…"; the code and QR show only here.
+            PairDialog(model, startsAsViewer = role == "viewer", onClose = { model.closePairSheet() })
+        }
         if (model.confirmingDaemonUpdate) {
             AlertDialog(
                 onDismissRequest = { model.cancelDaemonUpdate() },

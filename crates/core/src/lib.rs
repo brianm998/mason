@@ -20,6 +20,7 @@ pub mod health;
 mod ids;
 pub mod intake;
 pub mod introspect;
+pub mod local_time;
 pub mod notify;
 pub mod owner_action;
 pub mod pair_request;

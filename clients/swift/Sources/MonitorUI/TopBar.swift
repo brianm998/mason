@@ -283,6 +283,11 @@ struct BannersView: View {
     var body: some View {
         bar
             .sessionSheets(model: model)
+            .sheet(isPresented: Binding(get: { model.pairSheetRole != nil }, set: { if !$0 { model.closePairSheet() } })) {
+                // Allow on a pairing request opens the same sheet as Settings > Devices > "Pair a
+                // device…"; the code and QR show only here.
+                PairSheet(model: model, close: { model.closePairSheet() }, startsAsViewer: model.pairSheetRole == "viewer")
+            }
             .sheet(isPresented: Binding(get: { detailRow != nil }, set: { if !$0 { model.notificationDetailKey = nil } })) {
                 if let row = detailRow { detailSheet(row) }
             }
@@ -584,6 +589,7 @@ struct BannersView: View {
                 Button("Owner") { model.allowPairRequest(id: id, role: "owner") }.accessibilityIdentifier("pair-request:\(id):owner")
                 Button("Viewer") { model.allowPairRequest(id: id, role: "viewer") }.accessibilityIdentifier("pair-request:\(id):viewer")
                 Button("Deny", role: .destructive) { model.denyPairRequest(id: id) }.accessibilityIdentifier("pair-request:\(id):deny")
+                Button("Mute 1 h") { model.mutePairRequests() }.accessibilityIdentifier("pair-request:\(id):mute")
             }
             if let button = row.button {
                 let working = row.uiID.hasPrefix("notice:") && model.noticeWorking
