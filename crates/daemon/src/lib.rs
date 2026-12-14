@@ -110,6 +110,7 @@ pub mod learning;
 pub mod livework;
 pub mod llmpolicy;
 pub mod localmodel;
+pub mod localtime;
 pub mod logfmt;
 pub mod longwait;
 pub mod loopback;
