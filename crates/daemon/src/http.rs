@@ -238,6 +238,26 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .unblock_credit_line(t.id)
             .map_or(Value::Null, |s| json!(s));
         v["held_line"] = crate::blockers::held_line(w, t).map_or(Value::Null, |s| json!(s));
+        // An open diagnosis wait: the task is held until another lands, then retried (#2744).
+        if let Some((_, blocker, then)) = d
+            .store
+            .diagnosis_waits()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|x| x.0 == t.id.0)
+        {
+            let then: Value = then
+                .and_then(|x| serde_json::from_str(&x).ok())
+                .unwrap_or(Value::Null);
+            v["waits_for"] = json!({
+                "task": blocker,
+                "then": then,
+                "text": format!(
+                    "waits for #{blocker} to land{}",
+                    crate::diagcause::then_words(&then)
+                ),
+            });
+        }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         let now = crate::daemon::now_ms();
         v["running_on"] = json!(crate::views::Ctx::new(d, w)
@@ -4928,6 +4948,52 @@ async fn newproject_create(
         .map_err(|(c, v)| (code(c), Json(v)))
 }
 
+/// `GET /newproject/{id}/spec`: the design-mode spec's state, text and problems.
+async fn newproject_spec_show(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    owner_only(&d, &who_of(&headers), "see a new project's spec")?;
+    crate::newproject_spec::show_spec(&d, id)
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /newproject/{id}/spec/approve`: the owner approves the proposed spec (owner only).
+async fn newproject_spec_approve(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "approve a new project's spec")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_spec::approve(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, v)| (code(c), Json(v)))
+}
+
+/// `POST /newproject/{id}/fallback`: leave design mode for a skeleton (owner only).
+async fn newproject_fallback(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "fall back to a skeleton")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_spec::fallback(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, v)| (code(c), Json(v)))
+}
+
 /// `POST /newproject/{id}/assess`: gather what this Mac and every paired node have, store it with
 /// the brief and give it to the agent (owner only; the agent's own call is the `assess_machines`
 /// tool).
@@ -7227,6 +7293,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/newproject/{id}", get(newproject_show))
         .route("/newproject/{id}/create", post(newproject_create))
         .route("/newproject/{id}/assess", post(newproject_assess))
+        .route("/newproject/{id}/spec", get(newproject_spec_show))
+        .route(
+            "/newproject/{id}/spec/approve",
+            post(newproject_spec_approve),
+        )
+        .route("/newproject/{id}/fallback", post(newproject_fallback))
         .route("/newproject/{id}/steps", get(newproject_steps))
         .route("/newproject/{id}/tasks", get(newproject_tasks))
         .route(

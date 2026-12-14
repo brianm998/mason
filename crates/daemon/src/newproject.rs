@@ -291,7 +291,7 @@ pub fn merge_brief(old: &Value, update: &Value) -> Value {
 }
 
 /// A session row of the kind, or why not.
-fn session_of(d: &Daemon, id: u64) -> Result<OwnerSessionRow, String> {
+pub(crate) fn session_of(d: &Daemon, id: u64) -> Result<OwnerSessionRow, String> {
     d.store
         .owner_session(id)
         .map_err(|e| e.to_string())?
@@ -353,6 +353,8 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
             "ready_to_create" => ready_to_create(&d, id, args),
             "record_assessment" => crate::newproject_assess::record(&d, id, args),
             "revise_steps" => crate::newproject_steps::revise(&d, id, args),
+            "spec_blocked" => crate::newproject_spec::spec_blocked(&d, id, args),
+            "spec_ready" => crate::newproject_spec::spec_ready(&d, id, args),
             "update_brief" => update_brief(&d, id, args),
             t if crate::usersession::is_chat_tool(t) => {
                 crate::usersession::chat_tool(&d, id, t, args)
@@ -443,6 +445,15 @@ fn draft_files(d: &Arc<Daemon>, id: u64, a: &Value) -> Result<String, String> {
 fn ready_to_create(d: &Arc<Daemon>, id: u64, a: &Value) -> Result<String, String> {
     open_session(d, id)?;
     let (brief, files, _) = stored(d, id);
+    if crate::newproject_spec::mode_of(&brief) == "design" {
+        let v = crate::newproject_spec::view(d, id);
+        if v.state != "approved" {
+            return Err(format!(
+                "the spec must be approved by the owner first: STARTUP.md is {} (call spec_ready when it is complete, then wait until the owner approves it)",
+                v.state
+            ));
+        }
+    }
     if let Err(problems) = check_brief(d, &brief) {
         return Err(format!(
             "the brief is not complete yet:\n- {}\nRecord these with update_brief first.",
@@ -503,6 +514,10 @@ pub fn seed(d: &Daemon, id: u64) -> String {
     if let Some(o) = brief.as_object_mut() {
         o.retain(|k, _| !k.starts_with('_'));
     }
+    if crate::newproject_spec::mode_of(&stored(d, id).0) == "design" {
+        t.push('\n');
+        t.push_str(crate::newproject_spec::instructions());
+    }
     t.push_str(&format!(
         "\n# The brief so far (data from the store)\n{brief}\nStarter files listed: {}. Ready: {ready}.\n",
         files.len()
@@ -515,6 +530,7 @@ pub fn seed(d: &Daemon, id: u64) -> String {
 /// `POST /newproject {account?, model?, effort?, prompt?}`: open a session and send its first
 /// message. Returns `{session}`.
 pub fn open(d: &Arc<Daemon>, who: &str, b: &Value) -> Result<Value, (u16, String)> {
+    let mode = crate::newproject_spec::parse_mode(b).map_err(|e| (400, e))?;
     if host_project(d).is_none() {
         return Err((
             409,
@@ -560,7 +576,9 @@ pub fn open(d: &Arc<Daemon>, who: &str, b: &Value) -> Result<Value, (u16, String
         return Err((400, e));
     }
     draft_dir(d, id);
-    if let Err(e) = save(d, id, &initial_brief(d), &[], false) {
+    let mut brief = initial_brief(d);
+    brief["_mode"] = json!(mode);
+    if let Err(e) = save(d, id, &brief, &[], false) {
         undo(d);
         return Err((500, e));
     }
@@ -576,7 +594,12 @@ pub fn open(d: &Arc<Daemon>, who: &str, b: &Value) -> Result<Value, (u16, String
         .as_str()
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .unwrap_or("I want to start a new project. Please begin the interview.");
+        .unwrap_or(if mode == "design" {
+            "I want to start a new project and work out a detailed specification with you. \
+             Please begin the design conversation."
+        } else {
+            "I want to start a new project. Please begin the interview."
+        });
     if let Err(e) = crate::usersession::post(d, id, prompt, who) {
         undo(d);
         return Err((409, e));
@@ -599,6 +622,8 @@ pub fn show(d: &Daemon, id: u64) -> Result<Value, (u16, String)> {
         "assessment": brief.get("_assessment"),
         "inventory": brief.get("_inventory"),
         "blocked": crate::newproject_assess::blocking_reason(&brief),
+        "mode": crate::newproject_spec::mode_of(&brief),
+        "spec": crate::newproject_spec::summary(d, id, &brief),
         "brief": brief,
         "files": files,
         "ready": ready,
@@ -897,6 +922,7 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
         ));
     }
     let (mut brief, files, ready) = stored(d, id);
+    crate::newproject_spec::gate(d, id, &brief)?;
     if !ready {
         return Err((
             409,
@@ -979,6 +1005,14 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
                 format!("the starter files are larger than {FILES_MAX} bytes together"),
             ),
         ));
+    }
+    if crate::newproject_spec::mode_of(&brief) == "design"
+        && !texts
+            .iter()
+            .any(|(p, _)| p == crate::newproject_spec::SPEC_FILE)
+    {
+        let f = crate::newproject_spec::startup_file(d, id).map_err(|e| fail(d, refuse(409, e)))?;
+        texts.push(f);
     }
     if !texts.iter().any(|(p, _)| p == "README.md") {
         texts.insert(

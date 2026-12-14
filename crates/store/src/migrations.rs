@@ -1448,6 +1448,9 @@ const STEPS: &[&str] = &[
         mates TEXT NOT NULL,
         PRIMARY KEY (batch, task)
      );",
+    // (#2744) What a diagnosis wait does when the task it waits for lands: the option's retry or
+    // explore, as JSON. NULL keeps the plain retry. Additive.
+    "ALTER TABLE diagnosis_waits ADD COLUMN then_json TEXT;",
     // The project a flake was seen in, so a per-project digest does not count another
     // project's flakes. NULL on older rows (they are matched by the task's project).
     "ALTER TABLE flaky ADD COLUMN project TEXT;",

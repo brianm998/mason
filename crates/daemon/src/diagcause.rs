@@ -535,7 +535,7 @@ pub fn prompt(
             format in CLAUDE.md \"Filing tasks\": the problem, **Cause** with file:line, **Change**, \
             **Coordinate**, **Trust**, **Tests**, **Exit test**);\n\
          5. say why the recommended option beats the others;\n\
-         6. if an open ticket below covers it, use `wait_for` on it instead of filing a duplicate.\n\
+         6. if an open ticket below covers it, use `wait_for` on it instead of filing a duplicate (only on a queued or started ticket; for a proposed one recommend queuing it, for a landed one `retry`).\n\
          Put the decisive lines that back the cause in `evidence_lines`. Set `no_code_change` \
          only if the code is right and running it again is expected to pass.\n\n\
          # Why this diagnosis started\n{why}\n\n{facts}",
@@ -956,7 +956,7 @@ pub fn held(d: &Daemon, task: u64) -> bool {
         .diagnosis_waits()
         .unwrap_or_default()
         .iter()
-        .any(|(t, _)| *t == task)
+        .any(|(t, _, _)| *t == task)
     {
         return true;
     }
@@ -1544,8 +1544,9 @@ pub fn pass(d: &Arc<Daemon>) {
 /// canceled, forgotten when they have moved on.
 pub fn pass_waits(d: &Arc<Daemon>) {
     crate::deferred::pass(d);
+    crate::diagnose::refresh_pending_cards(d);
     let Ok(w) = d.world() else { return };
-    for (task, blocker) in d.store.diagnosis_waits().unwrap_or_default() {
+    for (task, blocker, then) in d.store.diagnosis_waits().unwrap_or_default() {
         let Some(t) = w.tasks.get(&TaskId(task)) else {
             let _ = d.store.clear_diagnosis_wait(task);
             continue;
@@ -1558,7 +1559,24 @@ pub fn pass_waits(d: &Arc<Daemon>) {
             Some(State::Landed) => {
                 let _ = d.store.clear_diagnosis_wait(task);
                 let latest = crate::http::latest_run(&w, TaskId(task));
+                let then: Value = then
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or(Value::Null);
+                let to = match then["action"].as_str() {
+                    Some("explore") => w
+                        .tasks
+                        .get(&TaskId(task))
+                        .and_then(|t| crate::jobs::first_step_in(d, t, State::Exploring)),
+                    Some("retry") => then["step"].as_str().map(String::from),
+                    _ => None,
+                };
+                let message = then["note"]
+                    .as_str()
+                    .or(then["reason"].as_str())
+                    .map(String::from);
                 let ask = crate::http::RetryAsk {
+                    to,
+                    message,
                     seen: Some(latest),
                     forget_red: true,
                     ..Default::default()
@@ -2111,10 +2129,20 @@ pub fn apply_all(
     let primary = tasks.first().copied().unwrap_or(row.task);
     let mut said: Vec<String> = vec![];
     let mut filed: Option<u64> = None;
+    let held = held_after_wait(&acts);
     for (i, act) in acts.iter().enumerate() {
         let name = act["action"].as_str().unwrap_or("none").to_string();
+        // The retry after a `wait_for` is stored with the wait, not applied now (#2744).
+        if held.as_ref().is_some_and(|h| h.0 == i) {
+            continue;
+        }
         let mut act = act.clone();
         act["diagnosis"] = json!(row.id);
+        if name == "wait_for" {
+            if let Some((_, then)) = &held {
+                act["then"] = then.clone();
+            }
+        }
         // On a slowdown card `close` is the false alarm: it closes the finding, not a task.
         if name == "close" && a["slowdown"].is_object() {
             said.push(close_slowdown(d, &a, &act).map_err(|why| partial(&said, &acts, i, &why))?);
@@ -2360,7 +2388,21 @@ pub fn land_now(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String>
 /// `wait_for`: the task waits behind another open task; its automatic retry is held, and it is
 /// retried when that task lands.
 pub fn wait_for(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String> {
+    wait_for_by(d, task, a, None)
+}
+
+/// [`wait_for`] for an answer by `by`. An action marked `queue` first moves a proposed blocker to
+/// queued; only the owner's answer does that (task 2725).
+pub fn wait_for_by(
+    d: &Arc<Daemon>,
+    task: u64,
+    a: &Value,
+    by: Option<crate::attention::Actor>,
+) -> Result<String, String> {
     let blocker = a["task"].as_u64().ok_or("wait_for needs a task")?;
+    if a["queue"] == true {
+        queue_blocker(d, blocker, by)?;
+    }
     let w = d.world().map_err(|e| e.to_string())?;
     let me = w.tasks.get(&TaskId(task)).ok_or("no such task")?;
     if me.state != State::Failed {
@@ -2387,10 +2429,276 @@ pub fn wait_for(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String>
             blocker,
             a["diagnosis"].as_u64().unwrap_or(0),
             now_ms(),
+            a["then"]
+                .is_object()
+                .then(|| a["then"].to_string())
+                .as_deref(),
         )
         .map_err(|e| e.to_string())?;
     d.poke();
-    Ok(format!("waits for #{blocker} to land"))
+    Ok(format!(
+        "waits for #{blocker} to land{}",
+        then_words(&a["then"])
+    ))
+}
+
+/// The `retry` or `explore` that an option lists after its `wait_for`: it must not run until the
+/// task waited for lands (#2744). Says the index of that action, which the loops skip, and the
+/// action itself, which `wait_for` stores. Only the first one after a `wait_for` is held; a
+/// `wait_for` after it is not looked for.
+pub fn held_after_wait(acts: &[Value]) -> Option<(usize, Value)> {
+    let name = |x: &Value| x["action"].as_str().unwrap_or("").to_string();
+    let w = acts.iter().position(|x| name(x) == "wait_for")?;
+    let i = w
+        + 1
+        + acts[w + 1..]
+            .iter()
+            .position(|x| matches!(name(x).as_str(), "retry" | "explore"))?;
+    let mut then = json!({"action": name(&acts[i])});
+    for k in ["step", "note", "reason"] {
+        if let Some(v) = acts[i][k].as_str().filter(|v| !v.trim().is_empty()) {
+            then[k] = json!(v);
+        }
+    }
+    Some((i, then))
+}
+
+/// ", then retries from <step> with the note" for a stored `then` (empty without one).
+pub fn then_words(then: &Value) -> String {
+    if !then.is_object() {
+        return String::new();
+    }
+    let from = match then["action"].as_str() {
+        Some("explore") => "explore".to_string(),
+        _ => then["step"]
+            .as_str()
+            .unwrap_or("the failed step")
+            .to_string(),
+    };
+    let note = then["note"].as_str().or(then["reason"].as_str());
+    format!(
+        ", then retries from {from}{}",
+        if note.is_some() { " with the note" } else { "" }
+    )
+}
+
+/// Move a proposed task to queued for a `wait_for` that asked for it. Only the owner's answer
+/// may; a task of the pipeline itself is approved by the owner's identity elsewhere, never here.
+fn queue_blocker(
+    d: &Arc<Daemon>,
+    blocker: u64,
+    by: Option<crate::attention::Actor>,
+) -> Result<(), String> {
+    let w = d.world().map_err(|e| e.to_string())?;
+    let Some(t) = w.tasks.get(&TaskId(blocker)) else {
+        return Err(format!("no task #{blocker}"));
+    };
+    if t.state != State::Proposed {
+        // It moved on since the card was written: the wait decides.
+        return Ok(());
+    }
+    if by != Some(crate::attention::Actor::Owner) {
+        return Err(format!("queuing #{blocker} needs the owner's answer"));
+    }
+    if !can_queue(d, t) {
+        return Err(format!("#{blocker} cannot be queued from a card"));
+    }
+    drop(w);
+    let dir = d.task_dir(TaskId(blocker));
+    let kind = match crate::refine::approval(&dir) {
+        crate::refine::Approval::Stale => {
+            return Err(format!(
+                "the brief on #{blocker} is out of date: approve it by hand"
+            ))
+        }
+        crate::refine::Approval::Refined => {
+            crate::refine::write_plan(&dir)?;
+            EventKind::ApprovedRefined {
+                task: TaskId(blocker),
+            }
+        }
+        crate::refine::Approval::Plain => EventKind::Approved {
+            task: TaskId(blocker),
+        },
+    };
+    d.emit(kind).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Whether a card may queue the proposed task `t`: not a change to the pipeline itself.
+pub fn can_queue(d: &Daemon, t: &Task) -> bool {
+    d.project(t.project).is_none_or(|p| p.self_cfg.is_none())
+}
+
+/// The numbers a `wait_for` of an option names.
+pub fn waits_of(o: &Value) -> Vec<u64> {
+    let list: Vec<&Value> = match o["actions"].as_array().filter(|l| !l.is_empty()) {
+        Some(l) => l.iter().collect(),
+        None => vec![o],
+    };
+    list.into_iter()
+        .filter(|a| a["action"] == "wait_for")
+        .filter_map(|a| a["task"].as_u64())
+        .collect()
+}
+
+/// An option of a diagnosis card with each `wait_for` made right for its target's state now
+/// (task 2725). `None`: the option cannot be offered and is dropped.
+/// - landed: the wait goes; an option left without `retry`, `land_now` or `cancel` gets a `retry`
+///   from the step it names, or the failed step;
+/// - proposed: the wait stays and is marked `queue`, so the owner's answer queues the target
+///   first (dropped when `can_queue` says no); deferred: dropped, the owner deferred it;
+/// - canceled or failed: the wait goes, the other actions stay (dropped if none is left).
+///
+/// An action `land_now` stays and stays owner-only.
+pub fn fix_waits(
+    task: u64,
+    o: &Value,
+    w: &mason_engine::World,
+    can_queue: &dyn Fn(&Task) -> bool,
+) -> Option<Value> {
+    if waits_of(o).is_empty() {
+        return Some(o.clone());
+    }
+    let flat = o["actions"].as_array().is_none_or(|l| l.is_empty());
+    let mut acts: Vec<Value> = if flat {
+        vec![o.clone()]
+    } else {
+        o["actions"].as_array().cloned().unwrap_or_default()
+    };
+    let (mut landed, mut gone, mut queued): (Vec<u64>, Vec<(u64, &str)>, Vec<u64>) =
+        (vec![], vec![], vec![]);
+    let mut kept: Vec<Value> = vec![];
+    for mut act in acts.drain(..) {
+        let Some(n) = act["task"]
+            .as_u64()
+            .filter(|n| act["action"] == "wait_for" && *n != task)
+        else {
+            kept.push(act);
+            continue;
+        };
+        match w.tasks.get(&TaskId(n)) {
+            Some(t) if t.state == State::Landed => landed.push(n),
+            Some(t) if matches!(t.state, State::Canceled | State::Failed) => gone.push((
+                n,
+                if t.state == State::Canceled {
+                    "canceled"
+                } else {
+                    "failed"
+                },
+            )),
+            // A task that does not exist is for the refusal to say.
+            None => kept.push(act),
+            Some(t) if t.state == State::Proposed => {
+                if !can_queue(t) {
+                    tracing::info!(
+                        task = n,
+                        "a card option waits for a task it cannot queue; dropped"
+                    );
+                    return None;
+                }
+                if act["queue"] != true {
+                    act["queue"] = json!(true);
+                    queued.push(n);
+                }
+                kept.push(act);
+            }
+            Some(t) if t.state == State::Deferred => {
+                tracing::info!(task = n, "a card option waits for a deferred task; dropped");
+                return None;
+            }
+            Some(_) => kept.push(act),
+        }
+    }
+    if landed.is_empty() && gone.is_empty() && queued.is_empty() {
+        return Some(o.clone());
+    }
+    let mut label = o["label"].as_str().unwrap_or("").trim().to_string();
+    let list = |v: &[u64]| {
+        v.iter()
+            .map(|n| format!("#{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = o.clone();
+    let step = kept
+        .iter()
+        .find_map(|a| a["step"].as_str().map(String::from))
+        .or_else(|| o["step"].as_str().map(String::from));
+    let mut retried = false;
+    if !landed.is_empty() {
+        let has_fix = kept
+            .iter()
+            .any(|a| matches!(a["action"].as_str(), Some("retry" | "land_now" | "cancel")));
+        if !has_fix {
+            let mut r = json!({
+                "action": "retry",
+                "note": format!("{} landed; retrying on develop with its fix", list(&landed)),
+            });
+            if let Some(s) = &step {
+                r["step"] = json!(s);
+            }
+            kept.push(r);
+            retried = true;
+        }
+        label = if flat && retried {
+            format!(
+                "{} has landed: retry from the {} step",
+                list(&landed),
+                step.as_deref().unwrap_or("failed")
+            )
+        } else {
+            format!("{} has landed, so no wait: {label}", list(&landed))
+        };
+    }
+    for (n, what) in &gone {
+        label = format!("{label} (#{n} is {what}, so no wait)");
+    }
+    if !queued.is_empty() {
+        label = format!("Queue {} and wait for it, then: {label}", list(&queued));
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    if flat {
+        let mut one = kept.remove(0);
+        // Keep what the option carried besides its action: label, recommendation, owner steps.
+        if let (Some(m), Some(src)) = (one.as_object_mut(), o.as_object()) {
+            for (k, v) in src {
+                if !matches!(k.as_str(), "action" | "task" | "queue") && !m.contains_key(k) {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        out = one;
+    } else {
+        out["actions"] = json!(kept);
+    }
+    out["label"] = json!(label);
+    Some(out)
+}
+
+/// A submission's options through [`fix_waits`]; a recommendation that was dropped is gone.
+/// Returns the submission and whether it changed.
+pub fn fix_options(
+    task: u64,
+    a: &Value,
+    w: &mason_engine::World,
+    can_queue: &dyn Fn(&Task) -> bool,
+) -> (Value, bool) {
+    let Some(opts) = a["options"].as_array() else {
+        return (a.clone(), false);
+    };
+    let fixed: Vec<Value> = opts
+        .iter()
+        .filter_map(|o| fix_waits(task, o, w, can_queue))
+        .collect();
+    if fixed.is_empty() || fixed == *opts {
+        return (a.clone(), false);
+    }
+    let mut out = a.clone();
+    out["options"] = json!(fixed);
+    (out, true)
 }
 
 /// `open_session`: an owner session about the task, seeded with the diagnosis and its facts. In
@@ -2500,6 +2808,121 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wtask(id: u64, state: State) -> Task {
+        Task {
+            id: TaskId(id),
+            project: ProjectId(1),
+            title: String::new(),
+            body: String::new(),
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            enqueued_at: Timestamp(0),
+            state_entered_at: Timestamp(0),
+            state,
+            activity: Activity::Idle,
+            landed: None,
+            explored: false,
+            blockers: Default::default(),
+            needed: Default::default(),
+            not_before: None,
+            paused: false,
+            failures: 0,
+            attempts: Default::default(),
+            decision: None,
+            cancel_keeps_branch: false,
+            failure: None,
+            failure_class: None,
+            failure_cause: None,
+            def: String::new(),
+            step: String::new(),
+            step_attempts: Default::default(),
+            route: None,
+            explore_returns: 0,
+            approved: false,
+            force_explore: false,
+            refine: None,
+            split_into: vec![],
+            started_at: None,
+            state_log: vec![],
+        }
+    }
+
+    fn world_with(state: State) -> mason_engine::World {
+        let mut w = mason_engine::World::new();
+        w.tasks.insert(TaskId(9), wtask(9, state));
+        w
+    }
+
+    fn fix(o: &Value, state: State) -> Option<Value> {
+        fix_waits(1, o, &world_with(state), &|_| true)
+    }
+
+    fn compound(label: &str) -> Value {
+        json!({"label": label, "recommended": true, "actions": [
+            {"action": "wait_for", "task": 9}, {"action": "retry", "step": "test", "note": "n"}]})
+    }
+
+    #[test]
+    fn a_wait_for_a_landed_task_becomes_a_retry() {
+        let o = json!({"label": "wait_for #9", "recommended": true, "action": "wait_for",
+                       "task": 9, "step": "test"});
+        let f = fix(&o, State::Landed).unwrap();
+        assert_eq!(f["action"], "retry");
+        assert_eq!(f["step"], "test");
+        assert!(f["task"].is_null());
+        assert_eq!(f["recommended"], true);
+        assert_eq!(f["label"], "#9 has landed: retry from the test step");
+        assert!(f["note"].as_str().unwrap().contains("#9 landed"));
+        // Applying it again changes nothing.
+        assert_eq!(fix(&f, State::Landed).unwrap(), f);
+    }
+
+    #[test]
+    fn a_landed_wait_in_a_compound_keeps_land_now_and_drops_the_wait() {
+        let o = json!({"label": "Wait for #9, then land", "actions": [
+            {"action": "wait_for", "task": 9}, {"action": "land_now"}]});
+        let f = fix(&o, State::Landed).unwrap();
+        let acts = f["actions"].as_array().unwrap();
+        assert_eq!(acts.len(), 1);
+        assert_eq!(acts[0]["action"], "land_now");
+        assert!(f["label"].as_str().unwrap().starts_with("#9 has landed"));
+        // A compound with its own retry gets none added.
+        let f = fix(&compound("wait, then retry"), State::Landed).unwrap();
+        assert_eq!(f["actions"].as_array().unwrap().len(), 1);
+        assert_eq!(f["actions"][0]["action"], "retry");
+    }
+
+    #[test]
+    fn a_wait_for_a_proposed_task_queues_it_first() {
+        let f = fix(&compound("Wait for #9"), State::Proposed).unwrap();
+        assert_eq!(f["actions"][0]["queue"], true);
+        assert!(f["label"]
+            .as_str()
+            .unwrap()
+            .starts_with("Queue #9 and wait for it"));
+        assert_eq!(fix(&f, State::Proposed).unwrap(), f);
+        // Not from a card that may not queue: the option is dropped.
+        assert!(fix_waits(1, &compound("x"), &world_with(State::Proposed), &|_| false).is_none());
+        assert!(fix(&compound("x"), State::Deferred).is_none());
+    }
+
+    #[test]
+    fn a_wait_for_a_canceled_task_is_dropped() {
+        let f = fix(&compound("Wait for #9, retry"), State::Canceled).unwrap();
+        assert_eq!(f["actions"].as_array().unwrap().len(), 1);
+        assert!(f["label"].as_str().unwrap().contains("#9 is canceled"));
+        let alone = json!({"label": "wait", "action": "wait_for", "task": 9});
+        assert!(fix(&alone, State::Canceled).is_none());
+    }
+
+    #[test]
+    fn a_wait_for_an_open_task_is_unchanged() {
+        for st in [State::Queued, State::Developing] {
+            let o = compound("Wait for #9");
+            assert_eq!(fix(&o, st).unwrap(), o);
+        }
+    }
 
     #[test]
     fn a_cause_is_keyed_by_project_and_signature_or_by_batch() {

@@ -4210,7 +4210,7 @@ fn run_suite(
                     )],
                 }
             }
-            Verdict::Vacuous { .. } if ran_none(&j.results, &j.output) => {
+            Verdict::Vacuous { .. } | Verdict::Red { .. } if ran_none(&j.results, &j.output) => {
                 // The runner had no script to run and said so (`NONE`): nothing was selected, so
                 // nothing is proven and nothing recorded (#2374).
                 SuiteRun::Done {
@@ -13809,6 +13809,15 @@ mod executed_proof_tests {
         assert!(!ran_none(&ran, "PASS s1\nNONE\n"));
         let credited = Results::new(vec![Case::pass("s1 (cached)").credited()]);
         assert!(!ran_none(&credited, "NONE\n"));
+    }
+
+    #[test]
+    fn a_none_run_with_zero_counts_is_none_whatever_its_exit_status() {
+        // A kill after the runner printed NONE and its zero summary (#2789): nothing was
+        // selected, so there is nothing to fail.
+        let r = Results::new(vec![]);
+        let out = "NONE\nexit-scripts: 0 passed, 0 failed, 0 not run (time budget 5400 s)\n";
+        assert!(ran_none(&r, out));
     }
 
     #[test]

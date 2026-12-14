@@ -3829,23 +3829,31 @@ impl Store {
         blocker: u64,
         diagnosis: u64,
         now_ms: u64,
+        then: Option<&str>,
     ) -> Result<(), StoreError> {
+        let then = then.map(str::to_string);
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO diagnosis_waits(task, blocker, diagnosis, at_ms) VALUES (?1,?2,?3,?4)",
-                params![task as i64, blocker as i64, diagnosis as i64, now_ms as i64],
+                "INSERT OR REPLACE INTO diagnosis_waits(task, blocker, diagnosis, at_ms, then_json) VALUES (?1,?2,?3,?4,?5)",
+                params![task as i64, blocker as i64, diagnosis as i64, now_ms as i64, then],
             )
             .map(|_| ())
         })
     }
 
-    /// Every wait: `(task, blocker)`, oldest first.
-    pub fn diagnosis_waits(&self) -> Result<Vec<(u64, u64)>, StoreError> {
+    /// Every wait: `(task, blocker, then)`, oldest first. `then` is the JSON of what to do when
+    /// the blocker lands (`None`: the plain retry).
+    pub fn diagnosis_waits(&self) -> Result<Vec<(u64, u64, Option<String>)>, StoreError> {
         self.read(|c| {
-            let mut st =
-                c.prepare("SELECT task, blocker FROM diagnosis_waits ORDER BY at_ms, task")?;
+            let mut st = c.prepare(
+                "SELECT task, blocker, then_json FROM diagnosis_waits ORDER BY at_ms, task",
+            )?;
             let rows = st.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, Option<String>>(2)?,
+                ))
             })?;
             rows.collect()
         })

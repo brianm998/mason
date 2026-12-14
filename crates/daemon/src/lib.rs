@@ -119,6 +119,7 @@ pub mod narrowing;
 pub mod net;
 pub mod newproject;
 pub mod newproject_assess;
+pub mod newproject_spec;
 pub mod newproject_steps;
 pub mod newproject_tasks;
 pub mod newtests;
