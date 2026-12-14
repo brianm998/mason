@@ -160,6 +160,7 @@ mod landing_modes;
 mod landing_moved_base;
 mod landing_new_tests;
 mod landing_newer_config;
+mod landing_red_tests;
 mod landing_shard_width;
 mod landing_skip;
 mod landing_split;

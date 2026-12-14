@@ -3569,11 +3569,19 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .iter()
                 .map(|b| {
                     let (lines, warning) = suites.remove(&b.id).unwrap_or_default();
+                    let red_tests = crate::batch_red_tests::read(&d2.store, b.id);
+                    let splits = if red_tests.is_empty() {
+                        vec![]
+                    } else {
+                        crate::views::split_tree(&d2.store.batch_splits(b.id).unwrap_or_default())
+                    };
                     json!({
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,
                         "suites": lines,
+                        "red_tests": red_tests,
+                        "splits": splits,
                         "warning": warning,
                         // What a promoting batch is doing about a moving base (#2183).
                         "promote": crate::batch_progress::promote_of(b.id)
