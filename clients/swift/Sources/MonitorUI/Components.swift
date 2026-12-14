@@ -1861,7 +1861,24 @@ struct CopyIconButton: View {
     }
 }
 
-/// Monospace text in a bordered, rounded box: scrolls sideways, copy icon at the top right.
+/// Frames of a `CodeBox`'s text column and copy icon, in the box's own coordinate space.
+struct CodeBoxFrames: Equatable {
+    var text: CGRect = .zero
+    var icon: CGRect = .zero
+}
+
+struct CodeBoxFramesKey: PreferenceKey {
+    static var defaultValue = CodeBoxFrames()
+    static func reduce(value: inout CodeBoxFrames, nextValue: () -> CodeBoxFrames) {
+        let n = nextValue()
+        if n.text != .zero { value.text = n.text }
+        if n.icon != .zero { value.icon = n.icon }
+    }
+}
+
+/// Monospace text in a bordered, rounded box. The text is the leading column and the copy icon
+/// has its own trailing column, so the text never draws under it; a line longer than the column
+/// is cut with an ellipsis (the full text is in the hover hint, selectable and what Copy copies).
 struct CodeBox: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
@@ -1870,18 +1887,36 @@ struct CodeBox: View {
     var caption: String = ""
     var copyId: String = "code-copy"
 
+    /// The lines shown, one `Text` each so every line truncates on its own.
+    static func lines(_ text: String) -> [String] {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             if !caption.isEmpty { Text(caption).font(theme.small()).foregroundStyle(theme.muted) }
-            ZStack(alignment: .topTrailing) {
-                ScrollView(.horizontal) {
-                    Text(text).font(theme.mono()).textSelection(.enabled)
-                        .padding(theme.spacing).padding(.trailing, theme.spacingLarge)
-                        .fixedSize(horizontal: true, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .top, spacing: theme.spacingSmall) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(Self.lines(text).enumerated()), id: \.offset) { _, line in
+                        Text(line.isEmpty ? " " : line).font(theme.mono())
+                            .lineLimit(1).truncationMode(.tail)
+                    }
                 }
-                CopyIconButton(model: model, text: text, id: copyId).padding(theme.spacingSmall)
+                .textSelection(.enabled)
+                .hint(text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: CodeBoxFramesKey.self,
+                                           value: CodeBoxFrames(text: g.frame(in: .named("codebox")), icon: .zero))
+                })
+                CopyIconButton(model: model, text: text, id: copyId)
+                    .background(GeometryReader { g in
+                        Color.clear.preference(key: CodeBoxFramesKey.self,
+                                               value: CodeBoxFrames(text: .zero, icon: g.frame(in: .named("codebox"))))
+                    })
             }
+            .padding(theme.spacing)
+            .coordinateSpace(name: "codebox")
             .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.background))
             .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.border))
         }
