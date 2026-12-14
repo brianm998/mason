@@ -10,7 +10,6 @@ use mason_daemon::introspect::digest;
 use mason_store::UsageRun;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,14 +17,11 @@ type Requests = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// An OTLP/HTTP sink that keeps every `(path, body)` it is sent. Its thread ends with the test
 /// process.
-fn collector() -> (String, Requests) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+fn collector() -> (String, Requests, listener::Listener) {
     let seen: Requests = Requests::default();
     let keep = seen.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
+    let (addr, server) = listener::Listener::start(move |connections| {
+        for mut stream in connections {
             let mut r = BufReader::new(stream.try_clone().unwrap());
             let (mut first, mut len) = (String::new(), 0usize);
             r.read_line(&mut first).unwrap();
@@ -49,7 +45,7 @@ fn collector() -> (String, Requests) {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         }
     });
-    (url, seen)
+    (format!("http://{addr}"), seen, server)
 }
 
 fn spans(seen: &Requests) -> Vec<Value> {
@@ -131,7 +127,7 @@ fn tokens_per_landed(d: &Arc<mason_daemon::Daemon>) -> Value {
 #[test]
 fn a_task_exports_one_trace_and_its_agent_joins_it() {
     let (s, dir) = world();
-    let (url, seen) = collector();
+    let (url, seen, _server) = collector();
     let d = s.start_with(|c| {
         c.telemetry =
             parse_telemetry(&format!("[telemetry]\notlp_endpoint = \"{url}\"\n")).unwrap();
