@@ -122,6 +122,10 @@ pub struct Suite {
     /// in which no executed test matches one of them proved nothing about the change (#2374).
     /// Never read from a definition file.
     pub selected_tests: Vec<String>,
+    /// Set by the landing rerun of a cut-off run: tests that were running far past their recorded
+    /// time at the kill. A split run gives them a shard of their own (decision 2463). Never read
+    /// from a definition file.
+    pub isolate: Vec<String>,
     /// In a task's test step, run `dev_command` for the changed crates and their dependents
     /// (s396), as `run_check` does. The landing batch runs `command` whole.
     pub narrow_packages: bool,
@@ -287,6 +291,7 @@ impl Suite {
             narrow: None,
             narrowed: false,
             selected_tests: vec![],
+            isolate: vec![],
             narrow_packages: false,
             keep_on_skip: false,
             selects_by_change: false,

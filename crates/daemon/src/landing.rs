@@ -2570,6 +2570,8 @@ fn run_batch(
                     ci_infra: Default::default(),
                     ci_focus: Default::default(),
                     split_delta: Default::default(),
+                    picks: Default::default(),
+                    cut_rest: Default::default(),
                     forced_why: Default::default(),
                     forced_run: Default::default(),
                     whole_pending: Default::default(),
@@ -2762,6 +2764,12 @@ struct Runner {
     /// While the re-check after a split runs (#2262): each batch-tier suite's pick over what the
     /// parked tasks changed, or `None` for a suite with nothing to run but the red tests.
     split_delta: Mutex<Option<BTreeMap<String, Option<mason_testing::Suite>>>>,
+    /// What `narrowed_def` last picked for each narrowed batch-tier suite: the suite as it ran
+    /// and the groups of its pick. A cut-off run's rerun starts from these (decision 2463).
+    picks: Mutex<BTreeMap<String, (mason_testing::Suite, Vec<String>)>>,
+    /// While the rerun of a cut-off run goes: each suite's pick without the groups that had
+    /// finished green.
+    cut_rest: Mutex<BTreeMap<String, CutRest>>,
     /// Why the batch tier runs whole for this batch (`whole_every`, #2388), once a run was forced.
     forced_why: Mutex<Option<String>>,
     /// Set by `narrowed_def` when the run being set up is a forced whole one.
@@ -4191,10 +4199,25 @@ impl Runner {
                         Rung::RerunFailed if timeout_only => {
                             let again: Vec<String> = vr.failed.iter().cloned().collect();
                             let first = vr.unfinished.clone();
+                            // Only what did not finish runs again, where the cut-off run's log
+                            // says what did; a suite it cannot say for runs its whole pick.
+                            let plans = self.plan_cut_rerun(&def, &vr, &int_wt, &again);
+                            let cut_note = plans
+                                .values()
+                                .map(|p| p.note.clone())
+                                .collect::<Vec<_>>()
+                                .join("; ");
                             self.say(&format!(
-                                "batch #{batch_id} timed out in {}: rerunning it whole once",
-                                again.join(", ")
+                                "batch #{batch_id} timed out in {}: rerunning {} once",
+                                again.join(", "),
+                                if plans.is_empty() {
+                                    "it whole"
+                                } else {
+                                    "what did not finish"
+                                }
                             ));
+                            *self.cut_rest.lock().unwrap_or_else(|e| e.into_inner()) = plans;
+                            let _cut_guard = CutGuard(&self.cut_rest);
                             // The rerun takes the `test-suite` slot again, and taking a slot
                             // waits out the cpu and thermal gates: it starts when the load has
                             // dropped.
@@ -4214,6 +4237,9 @@ impl Runner {
                                     "{} {TIMED_OUT_ONCE} and was green on a rerun",
                                     again.join(", ")
                                 );
+                                if !cut_note.is_empty() {
+                                    note = format!("{note} ({cut_note})");
+                                }
                                 vr.green = true;
                                 resolved = true;
                                 break;
@@ -4313,6 +4339,9 @@ impl Runner {
                             ) {
                                 Settled::Parked(n) => {
                                     split_note = format!("{n} ({TIMED_OUT_TWICE}; bisected on the hanging test(s) alone)");
+                                    if !cut_note.is_empty() {
+                                        split_note = format!("{split_note} ({cut_note})");
+                                    }
                                     note = split_note.clone();
                                     continue 'outer;
                                 }
@@ -5753,6 +5782,31 @@ impl Runner {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
             };
+            // The rerun of a cut-off run: the pick without what finished.
+            let cut = self
+                .cut_rest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name)
+                .cloned();
+            if let Some(cr) = cut {
+                if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
+                    *slot = cr.suite;
+                    any = true;
+                    notes.push(cr.note);
+                    sized.push(crate::batch_progress::SuitePlan {
+                        suite: name.clone(),
+                        whole: false,
+                        expected: crate::batch_progress::narrowed_expected(
+                            &self.d.store,
+                            &self.project().id,
+                            &suite.name,
+                            &cr.rest,
+                        ),
+                    });
+                    continue;
+                }
+            }
             let medians = self
                 .d
                 .store
@@ -5767,6 +5821,10 @@ impl Runner {
                 medians.as_ref(),
             ) {
                 Ok((s, note, groups)) => {
+                    self.picks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(name.clone(), (s.clone(), groups.clone()));
                     if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
                         *slot = s;
                         any = true;
@@ -5792,6 +5850,72 @@ impl Runner {
             }
         }
         any.then_some(out)
+    }
+
+    /// What the rerun of a cut-off run needs to run, suite by suite (decision 2463): the batch's
+    /// own pick without the groups whose every test executable finished green in the cut-off run,
+    /// with the likely hang named and set apart. A suite whose log cannot say what finished is left
+    /// out, and runs its whole pick again.
+    fn plan_cut_rerun(
+        &self,
+        def: &mason_definition::Definition,
+        vr: &crate::suites::OverRun,
+        wt: &Path,
+        again: &[String],
+    ) -> BTreeMap<String, CutRest> {
+        let mut out = BTreeMap::new();
+        let picks = self.picks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut units: Option<Option<Vec<crate::resume::Unit>>> = None;
+        for name in again {
+            let (Some((picked, groups)), Some(path), Some(suite)) = (
+                picks.get(name),
+                vr.cut_logs.get(name),
+                def.testing.suite(name),
+            ) else {
+                continue;
+            };
+            let Ok(log) = crate::jobs::read_lossy(path) else {
+                continue;
+            };
+            let units = units.get_or_insert_with(|| crate::resume::units_at(wt));
+            let Some(units) = units.as_ref() else {
+                continue;
+            };
+            let Some(rest) = crate::cutrerun::rest_of_pick(units, &log, groups) else {
+                continue;
+            };
+            let id = &self.project().id;
+            let hang = crate::cutrerun::hang_tests(
+                &log,
+                &self.d.store.test_medians(id, name).unwrap_or_default(),
+            );
+            let medians = self.d.store.target_medians(id, name).ok();
+            let Ok(s) = crate::suites::narrow_for_cut_rest(
+                suite,
+                picked,
+                &rest.rest,
+                &hang,
+                medians.as_ref(),
+            ) else {
+                continue;
+            };
+            let mut note = format!("{name}: {}", rest.note());
+            if !hang.is_empty() {
+                note.push_str(&format!(
+                    "; still running at the kill, far past its recorded time, run in a shard of its own: {}",
+                    hang.join(", ")
+                ));
+            }
+            out.insert(
+                name.clone(),
+                CutRest {
+                    suite: s,
+                    rest: rest.rest,
+                    note,
+                },
+            );
+        }
+        out
     }
 
     /// Split off the suites the owner has already stopped for the whole batch (every member
@@ -7459,6 +7583,7 @@ impl Runner {
             // A run the network stopped is never kept (it is a service error).
             network: None,
             timed_out: strs(&v["timed_out"]).into_iter().collect(),
+            cut_logs: Default::default(),
             passed: Default::default(),
         };
         self.floor_red.store(
@@ -11285,6 +11410,25 @@ pub fn split_delta_filter(
         "split-delta|{}|from={tested_head}|failing={failing:?}|narrow={narrow}",
         suites.join(",")
     )
+}
+
+/// A suite's rerun of what a cut-off run did not finish (decision 2463).
+#[derive(Clone)]
+struct CutRest {
+    suite: mason_testing::Suite,
+    /// The groups it runs.
+    rest: Vec<String>,
+    /// For the batch note.
+    note: String,
+}
+
+/// Clears [`Runner::cut_rest`] when the rerun is over, however it ends.
+struct CutGuard<'a>(&'a Mutex<BTreeMap<String, CutRest>>);
+
+impl Drop for CutGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// Clears [`Runner::split_delta`] when the re-check is over, however it ends.
