@@ -1451,6 +1451,9 @@ const STEPS: &[&str] = &[
     // (#2744) What a diagnosis wait does when the task it waits for lands: the option's retry or
     // explore, as JSON. NULL keeps the plain retry. Additive.
     "ALTER TABLE diagnosis_waits ADD COLUMN then_json TEXT;",
+    // The project a flake was seen in, so a per-project digest does not count another
+    // project's flakes. NULL on older rows (they are matched by the task's project).
+    "ALTER TABLE flaky ADD COLUMN project TEXT;",
     // (#2390) A flake seen on the change's own test: recorded, but it never counts toward an
     // automatic quarantine. Additive.
     "ALTER TABLE flaky ADD COLUMN own INTEGER NOT NULL DEFAULT 0;",
@@ -1465,9 +1468,6 @@ const STEPS: &[&str] = &[
     // The owner's reason for starting a release build though CI was not green (#2548), kept so a
     // retry can reuse it. Additive.
     "ALTER TABLE releases ADD COLUMN ci_override TEXT NOT NULL DEFAULT '';",
-    // The project a flake was seen in, so a per-project digest does not count another
-    // project's flakes. NULL on older rows (they are matched by the task's project).
-    "ALTER TABLE flaky ADD COLUMN project TEXT;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
