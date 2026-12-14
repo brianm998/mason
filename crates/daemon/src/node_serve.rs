@@ -973,7 +973,11 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
         },
         "slots": g.slots,
         "build_dirs": d.node.jobs.build_dirs(),
-        "jobs": {"running": jobs_running, "max": s.max_jobs},
+        "jobs": {
+            "running": jobs_running, "max": s.max_jobs,
+            // Which jobs, for the coordinator's per-owner list (#2771).
+            "list": d.node.jobs.brief(crate::daemon::now_ms(), coord),
+        },
         "disk_free_gb": g.disk_free_gb,
         "memory": {
             "pressure": g.memory.pressure,

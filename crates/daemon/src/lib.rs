@@ -133,6 +133,7 @@ pub mod node_client;
 pub mod node_doctor;
 pub mod node_exec;
 pub mod node_fleet;
+pub mod node_jobs;
 pub mod node_marked;
 pub mod node_mem;
 pub mod node_pake;
