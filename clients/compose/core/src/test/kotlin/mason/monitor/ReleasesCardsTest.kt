@@ -141,6 +141,7 @@ class ReleasesCardsTest {
     @Test
     fun releasesAreAskedForFromEveryPage() {
         val m = MonitorModel()
+        assertTrue(ViewKind.RELEASES in MonitorConnection.subscribeMessage(m).subscribe!!.views, "asked for with no project picked")
         for (p in listOf(Page.Home, Page.Landing, Page.Pipeline, Page.Releases)) {
             m.go(p)
             assertEquals(1, MonitorConnection.subscribeMessage(m).subscribe!!.views.count { it == ViewKind.RELEASES }, "$p")
