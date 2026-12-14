@@ -353,6 +353,8 @@ pub struct Facts {
     pub failed: Vec<FailedFact>,
     /// Pending diagnoses: (diagnosis id, task, age ms).
     pub pending_diagnoses: Vec<(u64, u64, u64)>,
+    /// What each pending diagnosis asks of the owner: (diagnosis id, ask and step).
+    pub pending_diagnosis_asks: Vec<(u64, String)>,
     /// A red landing or base: (what, ms).
     pub red: Vec<(String, u64)>,
     pub update_failures: u32,
@@ -1029,7 +1031,13 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             Severity::Warn,
             format!("{} diagnoses wait for the owner", old.len()),
             old.iter()
-                .map(|(id, t, age)| format!("diagnosis #{id} of #{t}, {} min old", mins(*age)))
+                .map(|(id, t, age)| {
+                    let mut line = format!("diagnosis #{id} of #{t}, {} min old", mins(*age));
+                    if let Some((_, ask)) = x.pending_diagnosis_asks.iter().find(|(i, _)| i == id) {
+                        line.push_str(&format!("; it asks: {ask}"));
+                    }
+                    line
+                })
                 .collect(),
         ));
     }
@@ -2329,12 +2337,19 @@ mod tests {
                 failed(4, "other", false),
             ],
             pending_diagnoses: vec![(9, 2, 10 * H)],
+            pending_diagnosis_asks: vec![(9, "run star on a node".into())],
             red: vec![("landing:mason".into(), 5 * H), ("base:mason".into(), MIN)],
             update_failures: 3,
             ..Default::default()
         };
+        let found = judge(&x, &l());
+        let pd = found
+            .iter()
+            .find(|f| f.key == "failures:pending-diagnosis")
+            .expect("finding");
+        assert!(pd.evidence.iter().any(|e| e.contains("run star on a node")));
         assert_eq!(
-            keys(&judge(&x, &l())),
+            keys(&found),
             [
                 "failures:pending-diagnosis",
                 "failures:red:landing:mason",
