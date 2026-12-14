@@ -1472,7 +1472,13 @@ pub(crate) fn shard_lists(
         .unwrap_or_default();
     let mut names: std::collections::BTreeSet<String> = weights.keys().cloned().collect();
     names.extend(d.store.passing_names(&suite.name).unwrap_or_default());
-    crate::shards::assign(&names, &weights, shards)
+    // A test that was running far past its time at a cut-off has a shard of its own, so a real
+    // hang costs one shard (decision 2463).
+    names.extend(suite.isolate.iter().cloned());
+    crate::cutrerun::isolate(
+        crate::shards::assign(&names, &weights, shards),
+        &suite.isolate,
+    )
 }
 
 /// `suite`'s `dev_shard_command` filled in with the pick `n`, when one runner's share of it can be
@@ -1551,6 +1557,45 @@ pub fn dev_shard_noted(
         _ => None,
     };
     (cmd, note)
+}
+
+/// The rerun of a cut-off landing batch's suite (decision 2463): `picked`, the suite as the
+/// batch ran it, over `rest` alone (the groups that had not finished), split as any landing pick
+/// is. `hang`: tests that were running far past their recorded time at the kill; they run in a
+/// shard of their own, and a pick with some is split even when it would not be for its size.
+pub fn narrow_for_cut_rest(
+    suite: &Suite,
+    picked: &Suite,
+    rest: &[String],
+    hang: &[String],
+    medians: Option<&std::collections::BTreeMap<String, u64>>,
+) -> Result<Suite, String> {
+    let dc = suite
+        .dev_command
+        .as_ref()
+        .ok_or_else(|| "it has no dev_command".to_string())?;
+    if rest.is_empty() {
+        return Err("nothing is left to run".into());
+    }
+    let n = crate::scope::Narrow::Targets(rest.to_vec());
+    let mut s = picked.clone();
+    s.command = crate::scope::expand(dc, &n, false);
+    let (mut shard, _) = dev_shard_noted(suite, &n, medians, true);
+    if shard.is_none() && !hang.is_empty() {
+        shard = suite
+            .dev_shard_command
+            .as_deref()
+            .map(|t| crate::scope::expand(t, &n, false));
+    }
+    cap_landing_shards(&mut s, shard.is_some());
+    s.dev_shard_command = shard;
+    if let Some(db) = &suite.dev_build {
+        s.build = Some(crate::scope::expand(db, &n, true));
+    }
+    s.min_tests = 1;
+    s.narrowed = true;
+    s.isolate = hang.to_vec();
+    Ok(s)
 }
 
 /// A landing batch's narrowed run that is split takes at most [`crate::shard_width::LANDING_MAX_SHARDS`]
@@ -3658,6 +3703,11 @@ fn run_on_base(
             return None;
         }
         let j = judge_ran_with(suite, &ran, &wt, who.plugin_parser(suite).as_deref());
+        // A base run that could not reach the network says nothing about the base.
+        if network_failed_run(&ran, &j.output).is_some() {
+            who.d.net.note(now_ms(), who.task.map_or(0, |t| t.0 .0));
+            return None;
+        }
         let failed = j.results.failed_names();
         Some((
             failure_errors(&j.results, &j.output, &failed),
@@ -4197,6 +4247,24 @@ fn run_suite(
                 }
             }
             Verdict::Red { failures, why } => {
+                // The network was not there: whatever "failed" says nothing about the change or
+                // the base, so nothing is rerun, excused, recorded as known red or filed. This
+                // holds when scripts are named failing (an exit-scripts run that could not
+                // start them) and for results handed in after the outage (decision 2461).
+                if let Some(line) = network_failed_run(&ran, &j.output) {
+                    env_down(who, def, suite, cwd, dev.as_ref());
+                    if network_again(who, &suite.name, &mut network_reds, &line) {
+                        attempt += 1;
+                        continue;
+                    }
+                    if waiting {
+                        on_wait(None);
+                    }
+                    return SuiteRun::Network {
+                        line,
+                        feedback: out(""),
+                    };
+                }
                 // A red target is never reused on these inputs, even if a rerun is green (s707).
                 if let Some(plan) = &who.reuse {
                     plan.record_red(
@@ -4469,6 +4537,12 @@ fn run_suite(
                             };
                         }
                         let mut extra = format!("`{}` is red ({why}).", suite.name);
+                        if why == RAN_OUT_OF_TIME {
+                            let _ = std::fs::write(
+                                cut_log_path(&who.log_dir, &who.id_prefix, &suite.name),
+                                &j.output,
+                            );
+                        }
                         if why == RAN_OUT_OF_TIME && tests.is_empty() {
                             let still = still_running(&j.output);
                             if !still.is_empty() {
@@ -4691,7 +4765,7 @@ fn record_known_red(
     ran_on: Option<&str>,
     errors: &[(String, String)],
 ) -> String {
-    if tests.is_empty() {
+    if tests.is_empty() || crate::net::tool_failure(output).is_some() {
         return String::new();
     }
     let Some(pid) = who.d.project_id_by_name(&who.project) else {
@@ -4944,6 +5018,7 @@ pub fn run_alone(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        cut_logs: Default::default(),
         passed: Default::default(),
     };
     let mut ran_before = false;
@@ -6396,6 +6471,14 @@ fn network_red(failures: &[String], results: &Results, ran: &Ran, output: &str) 
         && (ran.code != 0 || ran.signal != 0);
     proves_nothing
         .then(|| crate::net::log_failure(output))
+        .flatten()
+}
+
+/// The network's line when a run that failed on its own says (by cargo's, git's or ssh's own
+/// error in its output, wherever the run happened or was judged) that the network was not there, whatever tests it names failing.
+fn network_failed_run(ran: &Ran, output: &str) -> Option<String> {
+    (!ran.timed_out && ran.stalled.is_none())
+        .then(|| crate::net::tool_failure(output))
         .flatten()
 }
 
@@ -8399,14 +8482,10 @@ fn base_tip(p: &crate::config::ProjectCfg) -> Option<String> {
     })
 }
 
-/// `git merge-base --is-ancestor`, kept by commit.
+/// `git merge-base --is-ancestor`, answered from the ancestor set of `b` that one `git
+/// rev-list` listed ([`crate::anc`]); no git process per pair.
 fn is_anc(repo: &std::path::Path, a: &str, b: &str) -> bool {
-    memo(
-        format!("anc\0{}\0{a}\0{b}", repo.display()),
-        &[a, b],
-        || git::is_ancestor(repo, a, b).then(String::new),
-    )
-    .is_some()
+    crate::anc::is_ancestor(repo, a, b)
 }
 
 /// The commit on the base's first-parent line that holds the task's commit `landed`: a merge
@@ -8801,10 +8880,71 @@ fn moot_reason(
 /// skipped counts too, unless the debt's own task touched a skipped test; the skipped tests
 /// are written in `how`. The proof is written on the debt. Returns how many were closed.
 pub fn settle_debts(d: &Arc<Daemon>) -> usize {
+    settle_debts_counting(d).0
+}
+
+/// What a debt's proof reads, as one number: the tip, the commit its task landed, its own
+/// record, and, per suite, the greens, the greens with skips, the red record, the known-red
+/// ledger and the landing batches' runs. `None` when a read failed (the debt is then looked at).
+fn proof_inputs(
+    d: &Arc<Daemon>,
+    row: &mason_store::DebtRow,
+    suites: &[Suite],
+    tip: &str,
+    landed: &str,
+) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        tip,
+        landed,
+        &row.reason,
+        row.red_streak,
+        &row.red_tests,
+        row.attempts,
+        row.tried_at,
+    )
+        .hash(&mut h);
+    for s in suites {
+        s.name.hash(&mut h);
+        d.store
+            .suite_green_bases(&row.project, &s.name)
+            .ok()?
+            .hash(&mut h);
+        d.store
+            .suite_skip_green_bases(&row.project, &s.name)
+            .ok()?
+            .hash(&mut h);
+        d.store.suite_red(&row.project, &s.name).ok()?.hash(&mut h);
+        for k in crate::knownred::known_for(&d.store, &s.name) {
+            k.test.hash(&mut h);
+        }
+    }
+    d.store
+        .green_batch_runs_with(&row.project, row.task)
+        .ok()?
+        .hash(&mut h);
+    Some(h.finish())
+}
+
+type SettleSeen = std::collections::HashMap<(usize, u64), (u64, std::time::Instant)>;
+
+/// The debts [`settle_debts_counting`] looked at, by daemon and debt, with the inputs of their
+/// last look that closed nothing and when it was. A debt whose inputs are the same is not
+/// looked at again until an hour has passed (the hour bounds what an input missed here could
+/// delay). Lost on a restart: the first pass looks at everything.
+static SETTLE_SEEN: Mutex<Option<SettleSeen>> = Mutex::new(None);
+const SETTLE_SEEN_FOR: Duration = Duration::from_secs(3600);
+
+/// [`settle_debts`], and how many open debts it skipped because nothing their proof reads
+/// changed since the last pass that found nothing to close.
+pub fn settle_debts_counting(d: &Arc<Daemon>) -> (usize, usize) {
     let Ok(rows) = d.store.debts(None, true) else {
-        return 0;
+        return (0, 0);
     };
-    let mut closed = 0;
+    let me = Arc::as_ptr(d) as usize;
+    let open: std::collections::HashSet<u64> = rows.iter().map(|r| r.id).collect();
+    let (mut closed, mut skipped) = (0, 0);
     for row in rows {
         let Some(pid) = d.project_id_by_name(&row.project) else {
             continue;
@@ -8840,11 +8980,33 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
         let Some(landed) = debt_landed(d, &p, &row, &tip) else {
             continue;
         };
+        let inputs = proof_inputs(d, &row, &suites, &tip, &landed);
+        let unchanged = inputs.is_some_and(|i| {
+            SETTLE_SEEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|m| m.get(&(me, row.id)))
+                .is_some_and(|(j, at)| *j == i && at.elapsed() < SETTLE_SEEN_FOR)
+        });
+        if unchanged {
+            skipped += 1;
+            continue;
+        }
         let mut proofs = vec![];
         for s in &suites {
             match suite_settled(d, &p, &row, &s.name, &landed, &tip) {
                 Some(x) => proofs.push(x),
                 None => break,
+            }
+        }
+        if proofs.len() != suites.len() {
+            if let Some(i) = inputs {
+                SETTLE_SEEN
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .insert((me, row.id), (i, std::time::Instant::now()));
             }
         }
         if proofs.len() == suites.len() {
@@ -8859,7 +9021,42 @@ pub fn settle_debts(d: &Arc<Daemon>) -> usize {
             }
         }
     }
-    closed
+    if let Some(m) = SETTLE_SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        m.retain(|(who, id), _| *who != me || open.contains(id));
+    }
+    (closed, skipped)
+}
+
+/// Ask the debt-settle loop to look at the open debts: new greens were recorded.
+pub fn request_settle(d: &Daemon) {
+    d.debt_settle_wake.store(true, Ordering::SeqCst);
+}
+
+/// The least time between two passes of the debt-settle loop.
+const SETTLE_GAP: Duration = Duration::from_secs(120);
+
+/// Settle the open debts on a thread of their own (s2700), after [`request_settle`]. The
+/// CI-watch thread records greens and moves on: with hundreds of debts a settling pass took
+/// half an hour there, and every project's CI freeze was set and lifted that late.
+pub fn spawn_debt_settle(d: &Arc<Daemon>) {
+    crate::bg::spawn_loop(d, "debt-settle", move |weak| {
+        crate::bg::sleep(Duration::from_millis(500));
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        if !d.debt_settle_wake.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        let (closed, skipped) = settle_debts_counting(&d);
+        tracing::info!(closed, skipped, "debt-settle pass");
+        drop(d);
+        crate::bg::sleep(SETTLE_GAP);
+        true
+    });
 }
 
 /// The error of a payment that stopped waiting because its daemon is shutting down or its debt
@@ -9272,8 +9469,8 @@ fn glob_match(pat: &str, text: &str) -> bool {
 /// Record suites green from the base branch's own CI runs (#774). A suite with `ci_jobs` is
 /// green at a finished run's commit when every listed job pattern matches at least one job of
 /// that run and every job it matches succeeded. Looks at the newest ten finished runs, skips a
-/// commit already recorded, and settles the debts the new greens cover. Returns how many greens
-/// it recorded.
+/// commit already recorded, and asks the debt-settle loop to settle the debts the new greens
+/// cover. Returns how many greens it recorded.
 pub fn record_ci_greens(
     d: &Arc<Daemon>,
     pid: ProjectId,
@@ -9337,7 +9534,8 @@ pub fn record_ci_greens(
         }
     }
     if recorded > 0 {
-        settle_debts(d);
+        // The debts they cover are settled by the debt-settle loop, not on this thread.
+        request_settle(d);
     }
     recorded
 }
@@ -10668,6 +10866,11 @@ fn split_unrun_names(failing: &[String]) -> (Vec<String>, Vec<String>) {
         .partition(|n| crate::exhausted::ran(n))
 }
 
+/// Where the whole log of a suite's cut-off run is kept for the rerun (decision 2463).
+pub fn cut_log_path(log_dir: &Path, id_prefix: &str, suite: &str) -> PathBuf {
+    log_dir.join(format!("{id_prefix}-cut-{suite}.log"))
+}
+
 /// Whether a red suite's feedback is a timeout's: its run was stopped at its time limit.
 fn ran_out_of_time(feedback: &str) -> bool {
     feedback
@@ -10722,6 +10925,9 @@ pub struct OverRun {
     /// Every suite stopped at its time limit, whether it named failing tests or not: its run
     /// did not reach the tests after the kill (#2262).
     pub timed_out: std::collections::BTreeSet<String>,
+    /// For each suite stopped at its time limit: the whole log of the cut-off run, which the
+    /// rerun reads to leave out what finished (decision 2463).
+    pub cut_logs: std::collections::BTreeMap<String, PathBuf>,
     /// For each suite that ran green over the tree (proven or reused): the tests that passed. A
     /// forced whole batch lifts known-red entries by it once the batch has landed (#2388).
     pub passed: std::collections::BTreeMap<String, Vec<String>>,
@@ -10891,6 +11097,7 @@ pub fn run_over(
         unfinished: Default::default(),
         network: None,
         timed_out: Default::default(),
+        cut_logs: Default::default(),
         passed: Default::default(),
     };
     // The suites of one round that run off this Mac (GitHub or a node) and take nothing of the
@@ -11111,6 +11318,10 @@ pub fn run_over(
                 out.failed.insert(name.clone());
                 if ran_out_of_time(&feedback) {
                     out.timed_out.insert(name.clone());
+                    let log = cut_log_path(&who.log_dir, &who.id_prefix, name);
+                    if log.exists() {
+                        out.cut_logs.insert(name.clone(), log);
+                    }
                 }
                 // Scripts that never started are no failure: red only for those that ran.
                 let (ran, not_run) = split_unrun_names(&failing);
@@ -12839,6 +13050,29 @@ mod narrowed_shard_tests {
                 .into(),
         );
         s
+    }
+
+    #[test]
+    fn the_rerun_of_a_cut_off_pick_runs_the_rest_and_a_named_hang_forces_a_split_of_its_own() {
+        let mut base = gated_suite();
+        base.dev_command = Some("cargo test {tests_for_change}".into());
+        let mut picked = base.clone();
+        picked.narrowed = true;
+        picked.command = "cargo test -p a --lib".into();
+        let rest = vec!["-p a --lib -- one::".to_string()];
+        // A small filtered pick with no recorded time stays on one runner.
+        let s = narrow_for_cut_rest(&base, &picked, &rest, &[], None).unwrap();
+        assert_eq!(s.command, "cargo test -p a --lib -- one::");
+        assert!(s.narrowed && s.dev_shard_command.is_none() && s.isolate.is_empty());
+        // With a hang named it is split, and the hang is set apart.
+        let hang = vec!["one::slow".to_string()];
+        let s = narrow_for_cut_rest(&base, &picked, &rest, &hang, None).unwrap();
+        assert!(s
+            .dev_shard_command
+            .as_deref()
+            .is_some_and(|c| c.contains("test-shard.py") && c.contains("-p a --lib")));
+        assert_eq!((s.isolate.clone(), s.shards), (hang, 4));
+        assert!(narrow_for_cut_rest(&base, &picked, &[], &[], None).is_err());
     }
 
     #[test]
