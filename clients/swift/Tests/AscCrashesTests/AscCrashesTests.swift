@@ -64,12 +64,14 @@ final class AscCrashesTests: XCTestCase {
     }
 
     func testTopFrames() async throws {
-        let log = try XCTUnwrap(try await client.crashLog(id: "c-111"))
+        let log1 = try await client.crashLog(id: "c-111")
+        let log = try XCTUnwrap(log1)
         let frames = topFrames(log, count: 2)
         XCTAssertEqual(frames.count, 2)
         XCTAssertTrue(frames[0].hasPrefix("0 MasonIOS 0x0000000104a1b2c4"))
         XCTAssertTrue(isUnsymbolicated(frames))
-        let sym = try XCTUnwrap(try await client.crashLog(id: "c-222"))
+        let log2 = try await client.crashLog(id: "c-222")
+        let sym = try XCTUnwrap(log2)
         let f2 = topFrames(sym)
         XCTAssertEqual(f2.count, 2)  // "Crashed Thread: 2" form, stops at the blank line
         XCTAssertTrue(f2[0].contains("Connection.read()"))
@@ -94,6 +96,18 @@ final class AscCrashesTests: XCTestCase {
         for f in ["crash-log.txt", "comment.txt", "report.md"] {
             XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(f).path), f)
         }
+    }
+
+    static func allFiles(_ dir: URL) throws -> [URL] {
+        let fm = FileManager.default
+        var urls: [URL] = []
+        for name in try fm.contentsOfDirectory(atPath: dir.path) {
+            let u = dir.appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            fm.fileExists(atPath: u.path, isDirectory: &isDir)
+            if isDir.boolValue { urls += try allFiles(u) } else { urls.append(u) }
+        }
+        return urls
     }
 
     // MARK: token
@@ -138,8 +152,8 @@ final class AscCrashesTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: out) }
         let index = try writeReports(subs, bundleID: bundle, to: out)
         var all = index
-        for e in FileManager.default.enumerator(at: out, includingPropertiesForKeys: nil)! {
-            if let u = e as? URL, let s = try? String(contentsOf: u, encoding: .utf8) { all += s }
+        for u in try Self.allFiles(out) {
+            if let s = try? String(contentsOf: u, encoding: .utf8) { all += s }
         }
         XCTAssertFalse(all.contains(body))
         XCTAssertFalse(all.contains(token))
