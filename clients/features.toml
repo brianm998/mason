@@ -578,8 +578,8 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.phone-notification-bar]
 description = "On a phone the notifications are one compact bar (the single title, or a count) that opens the full list with every row's actions"
 platform_reason = "The desktop and iPad keep the stacked notification bar; the phone alone collapses it (#2732)"
-swift = "na"
-compose = "na"
+swift = "n/a"
+compose = "n/a"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
