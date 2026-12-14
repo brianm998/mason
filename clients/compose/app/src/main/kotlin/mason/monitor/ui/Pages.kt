@@ -212,6 +212,7 @@ fun HomePage(model: MonitorModel) {
         if (adding) AddTaskDialog(model) { adding = false }
         Section("Task graph", open = { model.go(Page.Graph) }) { MiniTaskGraph(model) }
         h?.queue_hold?.let { QueueHoldBanner(model, it) }
+        if (model.standingApprovals.isNotEmpty()) StandingNotice(model, rememberDaemonNow(model))
         val attention = h?.attention.orEmpty()
         if (attention.isNotEmpty()) {
             Section("Needs you") {
@@ -533,7 +534,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
         )
     }
     d.card?.let { DecisionCardView(model, r.id, it) }
-    d.approval?.let { ApprovalView(model, r.id, it) }
+    d.approval?.let { ApprovalView(model, r.id, it, r.project) }
     if (d.holds == "owner" && model.canAct) ProtectedApprovalToggle(model, r.id, d.protected_approval)
     d.proposal?.let { ProposalView(model, r, it) }
     if (d.failure.isNotEmpty()) LinkedText(model, "Failed: ${d.failure}", theme.body(color = theme.attention), Modifier.testTag("detail:failure"))
@@ -1078,6 +1079,15 @@ fun SettingsPage(model: MonitorModel) {
                 else RemotePlacementBody(r, s.project, { model.changeGlobalMode(it) }, { model.changeProjectMode(it) })
             }
         }
+        Section("Approvals") {
+            LaunchedEffect(model) { model.refreshStandingApprovals() }
+            val now = rememberDaemonNow(model)
+            model.standingNotice?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("settings:approvals:notice")) }
+            if (model.standingApprovals.isEmpty()) {
+                Text("No standing approval is on: changes to MASON's own rules ask you each time.", style = theme.body(color = theme.muted), modifier = Modifier.testTag("settings:approvals:none"))
+            }
+            model.standingApprovals.forEach { g -> StandingRow(model, g, now) }
+        }
         model.notifySettings?.let { n ->
             Section("Notifications") {
                 n.routes.forEach { r ->
@@ -1290,7 +1300,7 @@ fun NeedsYouQuestions(model: MonitorModel, items: List<AttentionItem>) {
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("needs-you:${t.id}")) {
             Link("${t.project} ${t.key}: ${t.title}", theme.body(FontWeight.SemiBold)) { model.go(Page.Task(t.id)) }
             a.card?.let { DecisionCardView(model, t.id, it) }
-            a.approval?.let { ApprovalView(model, t.id, it) }
+            a.approval?.let { ApprovalView(model, t.id, it, t.project) }
         }
     }
 }

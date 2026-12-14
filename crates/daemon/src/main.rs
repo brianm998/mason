@@ -390,7 +390,13 @@ fn main() {
     mason_daemon::stable_app::check_at_start(&cfg);
     if let Some(sha) = &cfg.runtime_sha {
         // Healthy is marked by the running daemon, after its milestones (#2382).
-        mason_daemon::update::track_health(&cfg.data_dir, sha, cfg.healthy_after, cfg.store_path());
+        mason_daemon::update::track_health(
+            &cfg.data_dir,
+            sha,
+            cfg.healthy_after,
+            cfg.store_path(),
+            cfg.config_dir.clone(),
+        );
         spawn_serving_probe(cfg.info_path());
     }
     // One event loop, as the design says (Part 2): it only dispatches. Anything
