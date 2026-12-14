@@ -1698,6 +1698,14 @@ fn collect(
     with_node_failure(r, node_failed)
 }
 
+/// How long a check that no node and no GitHub runner can take is waited for before it is an
+/// outage (#2792).
+const NO_RUNNER_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+fn no_runner_wait_over(waited: Duration) -> bool {
+    waited >= NO_RUNNER_WAIT
+}
+
 fn collect_placed(
     d: &Arc<Daemon>,
     spec: &CheckSpec,
@@ -1723,6 +1731,7 @@ fn collect_placed(
     let step = crate::node_exec::poll_interval();
     let (mut rest, mut since) = (Duration::ZERO, std::time::Instant::now());
     let mut failed = 0u32;
+    let mut no_runner_since: Option<std::time::Instant> = None;
     loop {
         if since.elapsed() >= rest {
             if let Some(r) = node_check(d, spec, id, progress, grant.node(), grant, node_failed) {
@@ -1835,11 +1844,42 @@ fn collect_placed(
                     }
                     break;
                 }
-                return Err(crate::remote::env_err(
-                    "no GitHub runner could take the check, and this project's mode does not \
-                     run it on this Mac",
-                ));
+                // No node has room and GitHub gave the check back: wait for either, with the
+                // node-gave-back backoff, up to a bound; only then is it an outage (#2792).
+                let began = *no_runner_since.get_or_insert_with(std::time::Instant::now);
+                if no_runner_wait_over(began.elapsed()) {
+                    return Err(crate::remote::env_err(
+                        "no GitHub runner could take the check, and this project's mode does not \
+                         run it on this Mac",
+                    ));
+                }
+                if let Some(p) = progress {
+                    d.check_edit(p.run, p.check, |c, _| {
+                        c.current = "waiting for a node or runner".to_string();
+                    });
+                }
+                tracing::warn!(check = %id, "no node or GitHub runner can take the check; waiting");
+                rest = step * (1u32 << failed.min(6));
+                failed += 1;
+                since = std::time::Instant::now();
+                if let Some(note) = spec.stop.as_ref().and_then(|f| f()) {
+                    return Ok(CheckOutcome {
+                        passed: false,
+                        timed_out: false,
+                        output: String::new(),
+                        full: String::new(),
+                        id: id.to_string(),
+                        stopped: Some(note),
+                        phase: None,
+                    });
+                }
+                if d.is_shutting_down() {
+                    return Err("the daemon is stopping; run the check again".into());
+                }
+                std::thread::sleep(step);
+                continue;
             }
+            no_runner_since = None;
             tracing::warn!(check = %id, "the node gave the check back; waiting for a node (this project does not run checks here)");
             rest = step * (1u32 << failed.min(6));
             failed += 1;
@@ -2127,5 +2167,16 @@ mod build_choice_tests {
         }
         let rs = check_run_spec("mason", "t1r1-check0", &check(None), "ubuntu-latest");
         assert_eq!(rs.suite, "");
+    }
+}
+
+#[cfg(test)]
+mod no_runner_wait_tests {
+    use super::*;
+
+    #[test]
+    fn no_runner_wait_is_bounded() {
+        assert!(!no_runner_wait_over(Duration::ZERO));
+        assert!(no_runner_wait_over(NO_RUNNER_WAIT));
     }
 }
