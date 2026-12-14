@@ -42,6 +42,14 @@ HAND = {
     PREFIX + "TESTS_ALREADY_RAN": ("gate", "set by the daemon for a child so a step does not run the tests twice; a step that sets it skips tests; checked by hand", "keep"),
     PREFIX + "TASK": ("trust", "set by the daemon for an agent; shims (xcodebuild, caffeinate) key on it; a step that unsets it escapes the shims; checked by hand", "keep"),
     PREFIX + "GITHUB_TOKEN": ("trust", "credential for GitHub calls; never to reach a step's environment; checked by hand", "keep"),
+    PREFIX + "NODE_SECURITY_BIN": ("test hook", "a test's own `security` program for the node signing-keychain check (node_doctor.rs doc comment); checked by hand", "make test-only"),
+    PREFIX + "NODE_SESSION": ("test hook", "fakes the launchd session kind (daemon or Aqua) in the node signing check; set by the s2596 exit test only; checked by hand", "make test-only"),
+    PREFIX + "NODE_SIGNING_PASS_FILE": ("path", "overrides where the node reads the signing-keychain password; read in production code, a step that sets it redirects the unlock; checked by hand", "make test-only"),
+    PREFIX + "TEST_HOLD_BEFORE_FINISH": ("test hook", "landing batch waits before its final row while the named file exists (landing.rs doc comment, #2597); unset in production; checked by hand", "make test-only"),
+    PREFIX + "IOS_SIGN_STYLE": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
+    PREFIX + "IOS_SIGN_IDENTITY": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
+    PREFIX + "IOS_PROFILE_SPECIFIER": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
+    PREFIX + "IOS_BUNDLE_ID": ("build", "iOS bundle id set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
 }
 HAND_PREFIX = {
     PREFIX + "CARGO_ONLY_": ("gate", "scripts/cargo-only.sh family; T2's manifest replaces cargo-only.sh; checked by hand", "retired by T2's plan"),

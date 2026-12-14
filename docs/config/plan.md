@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Config and environment census: plan (#2424)
 
-Data: `docs/config/census.tsv`, 501 rows (271 config fields of the pub structs in
-`crates/daemon/src/config.rs`, 230 `MASON_*` names found in .rs, .sh, .py, .yml, .toml files).
+Data: `docs/config/census.tsv`, 510 rows (273 config rows of the pub structs in
+`crates/daemon/src/config.rs`, 237 `MASON_*` names found in .rs, .sh, .py, .yml, .toml files).
 Made by `docs/config/config-census.py` (`python3 -I`; `--check` tells what is missing). The
 script lives under docs/config/, not scripts/, because `scripts/*.py` is PROTECTED.
-This task changes no behaviour. Rows whose stated reason says "checked by hand": **72** (the
+This task changes no behaviour. Rows whose stated reason says "checked by hand": **80** (the
 script's HAND tables plus the DaemonConfig fields, which have no TOML key). Every other row's
-`affects` and `proposal` is a keyword guess. 155 rows state "none found" as their reason.
+`affects` and `proposal` is a keyword guess. 154 rows state "none found" as their reason.
 
 ## 1. Deletion target (the owner confirms N and M)
 
@@ -20,10 +20,10 @@ surface by 2027-03-01. Rows behind it:
   candidates for M the same way.
 - **merge**: `MASON_AS` into the principal of P2's plan (one source of authority, not a header
   and a variable).
-- **test-only** (37 variables, proposal `make test-only`): read in production code, set only
+- **test-only** (41 variables, proposal `make test-only`): read in production code, set only
   by tests or exit scripts. Hand-checked: MASON_CPU_FILE, MASON_DISK_FILE, MASON_DISK_EVERY_MS,
   MASON_HOST_GRACE_MS, MASON_LAUNCH_FROZEN_MS, MASON_ADHOC_EXIT_START, MASON_TEST_MIN_WAIT_S,
-  MASON_NODE_CLI, MASON_NO_OPEN, MASON_GIT. The rest are the scan's guess.
+  MASON_NODE_CLI, MASON_NO_OPEN, MASON_GIT, MASON_NODE_SECURITY_BIN, MASON_NODE_SESSION, MASON_NODE_SIGNING_PASS_FILE, MASON_TEST_HOLD_BEFORE_FINISH. The rest are the scan's guess.
   They move to one `MASON_TEST_CONFIG` file path read only under `cfg(test)` or a test feature
   (#2640), so a step's environment cannot set a gate in a production daemon.
 - **retired by T2's plan** (6): the `MASON_CARGO_ONLY_*` family (BUDGET_S, CARGO_ARGS, DEFER,
