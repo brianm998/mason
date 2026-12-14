@@ -55,6 +55,8 @@ import mason.monitor.optionPendingLabel
 import mason.monitor.isBusy
 import mason.monitor.pendingCommand
 import mason.monitor.pendingLabel
+import mason.monitor.pendingNamed
+import mason.monitor.namedError
 import mason.monitor.countText
 import mason.monitor.fill
 import mason.monitor.isStale
@@ -329,6 +331,19 @@ fun Pill(text: String, prominent: Boolean = false, modifier: Modifier = Modifier
     ) {
         if (working) androidx.compose.material3.CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
         Text(text, style = theme.body(if (prominent) FontWeight.SemiBold else FontWeight.Normal, if (prominent) Color.White else theme.text))
+    }
+}
+
+/**
+ * A pill for a command about a named target (a provider, device, setting): while pending it is disabled and says
+ * what is happening ("Resuming…"); a refusal or timeout shows under it. Same rule as [PendingPill].
+ */
+@Composable
+fun NamedPill(model: MonitorModel, kind: String, name: String, text: String, prominent: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val p = model.pendingNamed(kind, name)
+    Column {
+        Pill(p?.label ?: text, prominent, modifier, enabled = p == null, working = p?.stage == PendingStage.SENDING, onClick = onClick)
+        model.namedError(kind, name)?.let { Text(it, style = LocalTheme.current.small(), modifier = Modifier.testTag("pending-error:$kind:$name")) }
     }
 }
 

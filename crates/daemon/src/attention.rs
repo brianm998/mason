@@ -621,7 +621,11 @@ fn triage_may_answer(
         let stored: Value = serde_json::from_str(&row.card).unwrap_or(Value::Null);
         let opt = &stored["options"][i];
         let label = card.options.get(i).map_or("", |o| o.label.as_str());
-        if let Some(why) = crate::triageguard::option_refusal(label, &opt["action"]) {
+        if let Some(why) = crate::triageguard::option_refusal(
+            label,
+            card.options.get(i).map_or(Default::default(), |o| o.who),
+            &opt["action"],
+        ) {
             return refuse(why);
         }
     } else if let Some(why) = crate::triageguard::answer_refusal(text) {

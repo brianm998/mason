@@ -61,6 +61,60 @@ pub enum Verdict {
 /// The batch's phases: forming, integrating, running suites, landing.
 const PHASES: u64 = 4;
 
+/// Does a red run's summary say it was cancelled (a run cut off is no verdict)?
+fn cancelled_summary(summary: &str) -> bool {
+    let s = summary.to_ascii_lowercase();
+    s.contains("cancel") || s.contains("cut off")
+}
+
+/// Remember a member the batch held back (replacing an earlier entry for it).
+fn note_held_back(
+    rows: &mut Vec<mason_store::HeldBackRow>,
+    task: u64,
+    kind: &str,
+    files: &str,
+    mates: &[u64],
+) {
+    rows.retain(|r| r.task != task);
+    rows.push(mason_store::HeldBackRow {
+        task,
+        kind: kind.into(),
+        files: files.into(),
+        mates: mates
+            .iter()
+            .map(|m| format!("#{m}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    });
+}
+
+/// The batch note's line for the members it held back (#2616), or none.
+fn held_back_note(rows: &[mason_store::HeldBackRow]) -> Option<String> {
+    let line = |kind: &str| {
+        rows.iter()
+            .filter(|r| r.kind == kind)
+            .map(|r| {
+                let with = if r.mates.is_empty() {
+                    String::new()
+                } else {
+                    format!("conflicts with {} in ", r.mates)
+                };
+                format!("#{} ({with}{})", r.task, r.files.trim().replace('\n', ", "))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (d, e) = (line("deferred"), line("ejected"));
+    let mut parts = vec![];
+    if !d.is_empty() {
+        parts.push(format!("deferred to the next batch: {d}"));
+    }
+    if !e.is_empty() {
+        parts.push(format!("sent back for a conflict: {e}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 #[derive(Clone, Debug)]
 struct Wait {
     task: TaskId,
@@ -2084,11 +2138,24 @@ fn form_and_start(
                 d.landing.remove_offer(pid, o.batch);
             }
             crate::reopen::Decision::Reopen => {
+                // A member the batch held back is never one of its members, whatever the record
+                // of its heads says (#2616).
                 let members: Vec<Wait> = o
                     .tasks
                     .iter()
+                    .filter(|(t, _)| !o.held_back.iter().any(|h| h.task == *t))
                     .filter_map(|(t, _)| waiting.iter().find(|w| w.task.0 == *t).cloned())
                     .collect();
+                // The deferred ones wait in the queue for a later batch: say so again.
+                for h in o.held_back.iter().filter(|h| h.kind == "deferred") {
+                    if let Some(w) = waiting.iter().find(|w| w.task.0 == h.task) {
+                        let text = format!(
+                            "waits: conflicts with {} in batch #{} ({})",
+                            h.mates, o.batch, h.files
+                        );
+                        d.progress_report(w.run, |p, now| p.set_message(&text, now));
+                    }
+                }
                 for w in &members {
                     take(d, pid, w.task);
                 }
@@ -3333,6 +3400,12 @@ impl Runner {
         // Tasks that conflict only with batch-mates: they stay in landing and wait for
         // the next batch (decision 0162).
         let mut deferred: Vec<u64> = vec![];
+        // The members held back (deferred or sent back) with their files and mates, kept with
+        // the reopen record so a reopened batch reports them again (#2616).
+        let mut held_back: Vec<mason_store::HeldBackRow> = reopen
+            .as_ref()
+            .map(|o| o.held_back.clone())
+            .unwrap_or_default();
         // Set when the base kept moving under the batch: contention, not a fault of the change.
         let mut base_busy: Option<String> = None;
         let mut keep_now: Vec<u64> = vec![];
@@ -3541,6 +3614,7 @@ impl Runner {
                 landed.push(*t);
             }
             for e in &asm.ejected {
+                note_held_back(&mut held_back, e.id, "ejected", &e.files, &[]);
                 parked.push(Parked {
                     task: e.id,
                     reason: format!("conflicts with the rest of its batch in {}", e.files),
@@ -3569,6 +3643,7 @@ impl Runner {
                     .map(|m| format!("#{m}"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                note_held_back(&mut held_back, df.id, "deferred", &df.files, &df.with);
                 if let Some(w) = self.waits.iter().find(|w| w.task.0 == df.id) {
                     self.d.progress_report(w.run, |p, now| {
                         p.set_message(
@@ -3713,6 +3788,7 @@ impl Runner {
                     self.slot as u64,
                     now_ms(),
                 );
+                let _ = d.store.put_batch_held_back(batch_id, &held_back);
             }
             self.real_ci_red
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -3783,6 +3859,8 @@ impl Runner {
                     ),
                 ),
             };
+            // The reopened batch's first verification is over: nothing after it reuses a green.
+            d.landing.lock().green_reuse.remove(&batch_id);
             if !force {
                 vr.notes.extend(self.clients_not_selected(&suites));
             }
@@ -5140,6 +5218,7 @@ impl Runner {
             Ok(()) => false,
         };
         self.link.end();
+        d.landing.lock().green_reuse.remove(&batch_id);
         d.landing.wake();
         if self.cfg.speculate > 0 && !force && !went_red && !commit.is_empty() {
             d.landing.note_outcome(self.pid, self.cfg.speculate, false);
@@ -5164,6 +5243,10 @@ impl Runner {
             format!("{final_note}; reused {reused} run result(s) from an earlier batch over the same base and task heads")
         } else {
             final_note
+        };
+        let final_note = match held_back_note(&held_back) {
+            Some(n) if !final_note.contains(&n) => format!("{final_note}; {n}"),
+            _ => final_note,
         };
         let final_note = if early_note.is_empty() || final_note.contains(&early_note) {
             final_note
@@ -7600,12 +7683,23 @@ impl Runner {
         // A batch reopened after a restart may reuse its own green first verification over the
         // same tree (#2033); nothing else reuses a green here.
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
-        let again = self.d.landing.lock().green_reuse.remove(&batch);
+        // The mark holds for every suite and tier of that first verification; `run` clears it
+        // when the verification is over (#2616).
+        let again = self.d.landing.lock().green_reuse.contains(&batch);
         if let Some(r) = self.cached_run(base, key, filter, again) {
-            self.say(&format!(
-                "batch #{batch}: reusing the {} result of an earlier run over the same tree",
+            let text = format!(
+                "reusing the {} result of an earlier run over the same tree",
                 if r.green { "green" } else { "red" }
-            ));
+            );
+            self.say(&format!("batch #{batch}: {text}"));
+            if again {
+                let note = format!("reopened batch: {text}");
+                let _ = self.d.store.append_batch_note(batch, &note);
+                let mut g = self.sub_notes.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.contains(&note) {
+                    g.push(note);
+                }
+            }
             return r;
         }
         let r = self.verify(def, suites, wt, base, log_dir, prefix);
@@ -8234,6 +8328,30 @@ impl Runner {
     /// A run that got no runner for `stuck_after_s` is cancelled and the same commit is pushed
     /// and triggered under the next `<n>`, once per batch (s1470, decision 1460). `timeout_s`
     /// counts from the first push.
+    /// The CI record a reopened batch may carry on from for the commit `head` (#2616), or none
+    /// when a new push and trigger are due: no record, a run not yet named (the trigger adopts
+    /// it, under the recorded ref and floor), a run that cannot be read or was cancelled. A
+    /// finished run is read again for its verdict by the wait itself.
+    fn recorded_ci(
+        &self,
+        ci: &dyn mason_adapter_api::service::BuildSystemAdapter,
+        rule: &mason_adapter_api::service::CiRule,
+        batch: u64,
+        head: &str,
+    ) -> Option<mason_store::CiRecord> {
+        let rec = self.d.store.batch_ci(batch, head).ok()??;
+        if rec.run.is_empty() {
+            return None;
+        }
+        match ci.verdict(&rec.run, &rec.ref_name, rec.floor, rule) {
+            Ok(CiVerdict::State(CiState::Green | CiState::Pending)) => Some(rec),
+            Ok(CiVerdict::State(CiState::Red { summary, .. })) if !cancelled_summary(&summary) => {
+                Some(rec)
+            }
+            _ => None,
+        }
+    }
+
     fn ci_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
         let (ci, cfg) = self.ci.clone().ok_or("the project has no [ci] section")?;
         self.real_ci_red
@@ -8249,11 +8367,50 @@ impl Runner {
         // What the configured workflow and required jobs must show, and the newest run already on
         // the ref (read before the push, so only this push's runs count).
         let rule = ci_rule(&cfg);
-        let mut floor = self
-            .ci_read(|| ci.runs_floor(&name))
-            .map_err(|e| format!("CI: could not read the runs on {name}: {}", e.detail))?;
+        // A batch reopened after a restart finds the run it waited on for this commit (#2616):
+        // finished green or red it is the verdict, still going it is waited on under its own
+        // floor. A missing, cancelled or other-commit run means a new push and trigger.
+        let reopened = self.d.landing.lock().green_reuse.contains(&batch);
+        let prior = if reopened && focus.is_none() {
+            self.recorded_ci(ci.as_ref(), &rule, batch, head)
+        } else {
+            None
+        };
+        let mut reused_run: Option<String> = None;
+        let mut known_run: Option<String> = None;
+        let mut floor = match &prior {
+            Some(rec) => {
+                name.clone_from(&rec.ref_name);
+                if !rec.run.is_empty() {
+                    reused_run = Some(rec.run.clone());
+                    known_run = Some(rec.run.clone());
+                }
+                rec.floor
+            }
+            None => self
+                .ci_read(|| ci.runs_floor(&name))
+                .map_err(|e| format!("CI: could not read the runs on {name}: {}", e.detail))?,
+        };
         let unverified_key = self.alert_key("ci-unverified");
         let (sha, mut ref_id) = self.push_candidate(wt, head, "ci", &name)?;
+        let _ = self.d.store.put_batch_ci(
+            batch,
+            &sha,
+            &name,
+            floor,
+            known_run.as_deref().unwrap_or(""),
+            now_ms(),
+        );
+        if let Some(run) = &reused_run {
+            let note =
+                format!("reusing CI run {run} of the same commit (reopened after a restart)");
+            let _ = self.d.store.append_batch_note(batch, &note);
+            self.say(&format!("batch #{batch}: {note}"));
+            self.sub_notes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(note);
+        }
         let started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
         match &focus {
@@ -8273,13 +8430,20 @@ impl Runner {
         // The commit until the trigger names the run.
         let mut run_id = sha.clone();
         let r = loop {
-            let run = match self.ask("CI trigger", started, cfg.timeout_s, cfg.poll_s, || {
-                ci.trigger(&name, &sha).map(Some)
-            }) {
-                Ok(run) => run,
-                Err(e) => break Err(e),
+            let run = match known_run.take() {
+                Some(run) => run,
+                None => match self.ask("CI trigger", started, cfg.timeout_s, cfg.poll_s, || {
+                    ci.trigger(&name, &sha).map(Some)
+                }) {
+                    Ok(run) => run,
+                    Err(e) => break Err(e),
+                },
             };
             run_id.clone_from(&run);
+            let _ = self
+                .d
+                .store
+                .put_batch_ci(batch, &sha, &name, floor, &run, now_ms());
             // `Pending` as the answer: no job of the run got a runner, and the batch may
             // dispatch it again. The closure keeps the type of a plain verdict.
             let waited = self.ask("CI", started, cfg.timeout_s, cfg.poll_s, || {
@@ -8360,6 +8524,7 @@ impl Runner {
             // Cancel while the ref is there, then leave its runs out of the commit's state.
             let cancelled = self.cancel_ci(&run, &name);
             ci.disown(&run, &name);
+            reused_run = None;
             let next = next_name();
             floor = match self.ci_read(|| ci.runs_floor(&next)) {
                 Ok(f) => f,
@@ -8392,6 +8557,10 @@ impl Runner {
                     *self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
                     name = next;
                     ref_id = id;
+                    let _ = self
+                        .d
+                        .store
+                        .put_batch_ci(batch, &sha, &name, floor, "", now_ms());
                 }
                 Err(e) => break Err(e),
             }
@@ -8452,14 +8621,22 @@ impl Runner {
         Ok(match r? {
             CiState::Green => {
                 self.d.landing.clear(self.pid, "redbase");
-                (true, vec![format!("CI on {name}: green")], vec![])
+                let reuse = reused_run
+                    .as_ref()
+                    .map(|r| format!(" (reusing CI run {r} of the same commit)"))
+                    .unwrap_or_default();
+                (true, vec![format!("CI on {name}: green{reuse}")], vec![])
             }
             CiState::Red {
                 failed,
                 summary,
                 jobs,
             } => {
-                let mut notes = vec![format!("CI on {name}: {summary}")];
+                let reuse = reused_run
+                    .as_ref()
+                    .map(|r| format!(" (reusing CI run {r} of the same commit)"))
+                    .unwrap_or_default();
+                let mut notes = vec![format!("CI on {name}: {summary}{reuse}")];
                 // Nothing but infrastructure failed: the run says nothing about the change.
                 if !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some()) {
                     *self.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = Some(
@@ -11803,6 +11980,39 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_batch_note_lists_what_the_batch_held_back() {
+        let mut rows = vec![];
+        assert_eq!(held_back_note(&rows), None);
+        note_held_back(
+            &mut rows,
+            2490,
+            "deferred",
+            "PROCESSING_DESCRIPTION.md",
+            &[2472],
+        );
+        note_held_back(&mut rows, 5, "ejected", "a.rs", &[]);
+        note_held_back(
+            &mut rows,
+            2490,
+            "deferred",
+            "PROCESSING_DESCRIPTION.md",
+            &[2472],
+        );
+        assert_eq!(rows.len(), 2);
+        let n = held_back_note(&rows).unwrap();
+        assert!(n.contains(
+            "deferred to the next batch: #2490 (conflicts with #2472 in PROCESSING_DESCRIPTION.md)"
+        ));
+        assert!(n.contains("sent back for a conflict: #5 (a.rs)"));
+    }
+
+    #[test]
+    fn a_cancelled_ci_run_is_no_verdict() {
+        assert!(cancelled_summary("run was Cancelled"));
+        assert!(!cancelled_summary("trd failed"));
+    }
+
     #[test]
     fn test_names_come_from_added_test_functions() {
         let diff = "+++ b/a.rs\n+    #[test]\n+    fn load_warning_clears() {\n+        helper();\n+    }\n+    fn helper() {}\n+    func testSwift() {}\n";

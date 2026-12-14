@@ -1358,6 +1358,7 @@ impl<'a> Ctx<'a> {
                     CardOption {
                         label: o.label.clone(),
                         recommended: o.recommended,
+                        who: o.who.name().into(),
                         steps: cur
                             .as_ref()
                             .map(|c| c.steps.iter().map(crate::ownersteps::proto_step).collect())
