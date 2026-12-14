@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: iOS crash reports
+
+# Fetches the TestFlight crash feedback of an app from App Store Connect (read only) with the
+# existing ASC_* secrets and uploads it as an artifact: one folder per report plus index.md.
+# Manual trigger only:  gh workflow run ios-crashes.yml -f since=2026-12-13
+on:
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Only reports on or after this date (ISO 8601, e.g. 2026-12-13); empty for all"
+        required: false
+        type: string
+        default: ""
+      build:
+        description: "Only reports for this build number; empty for all"
+        required: false
+        type: string
+        default: ""
+      bundle_id:
+        description: "App bundle id; empty for the repository variable IOS_BUNDLE_ID"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  crashes:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      IN_SINCE: ${{ inputs.since }}
+      IN_BUILD: ${{ inputs.build }}
+      IN_BUNDLE: ${{ inputs.bundle_id }}
+      VAR_BUNDLE: ${{ vars.IOS_BUNDLE_ID }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/ios-setup
+      - name: Fetch the crash reports
+        working-directory: clients/swift
+        run: |
+          set -euo pipefail
+          args=(--out "$RUNNER_TEMP/crash-reports")
+          bundle="${IN_BUNDLE:-$VAR_BUNDLE}"
+          [ -z "$bundle" ] || args+=(--bundle-id "$bundle")
+          [ -z "$IN_SINCE" ] || args+=(--since "$IN_SINCE")
+          [ -z "$IN_BUILD" ] || args+=(--build "$IN_BUILD")
+          swift run -c release asc-crashes "${args[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ios-crash-reports
+          path: ${{ runner.temp }}/crash-reports
+          retention-days: 30
