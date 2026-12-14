@@ -886,6 +886,18 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         Selection::All => all.into_iter().collect(),
         Selection::Some(v) => v.into_iter().collect(),
     };
+    let lane = {
+        let base = mason_landing::git::run(
+            &c.project.path,
+            &["merge-base", &c.project.base_ref(), &c.branch],
+        )
+        .ok()
+        .map(|b| b.trim().to_string());
+        let wt = c.project.path.clone();
+        lane_of_paths(&paths, &def.testing.impact, &def_suites(&def), |p| {
+            crate::scope::only_new_own_files_since(&wt, base.as_deref(), &[p.to_string()])
+        })
+    };
     let priority = d
         .world()
         .ok()
@@ -902,6 +914,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
             files: paths.into_iter().collect(),
             suites,
             tests: test_names(&c.project.path, &c.project.base_ref(), &c.branch),
+            lane,
         },
     };
     {
@@ -1763,6 +1776,13 @@ fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
 /// Say on each later task of an overlapping pair that it overlaps an earlier one, so a
 /// duplicate is visible before it costs a round (#2493).
 fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
+    for (later, _, note) in plan::lane_waits(normal) {
+        if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
+            d.progress_report(w.run, |p, now| {
+                p.set_message(&format!("waits: {note}"), now)
+            });
+        }
+    }
     for (later, earlier) in plan::overlaps_of(normal) {
         if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
             d.progress_report(w.run, |p, now| {
@@ -1770,6 +1790,37 @@ fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
             });
         }
     }
+}
+
+/// The names of the definition's suites.
+fn def_suites(def: &mason_definition::Definition) -> Vec<String> {
+    def.testing.suites.iter().map(|s| s.name.clone()).collect()
+}
+
+/// The landing lane of a change (#2736): the task's own new stage, decision and exit files are
+/// set aside (`is_own_new` says a path is one of them); it is `Clients` when every path left
+/// selects no cargo suite and at least one is a `clients/` path. A path the map leaves unmapped selects every suite, so it is `Rust`.
+pub fn lane_of_paths(
+    paths: &[String],
+    impact: &mason_testing::ImpactMap,
+    all: &[String],
+    is_own_new: impl Fn(&str) -> bool,
+) -> plan::Lane {
+    // A change that touches no client path is never `Clients`: only client work is split off.
+    if !paths.iter().any(|p| p.starts_with("clients/")) {
+        return plan::Lane::Rust;
+    }
+    let sel: Vec<Option<Vec<String>>> = paths
+        .iter()
+        .filter(|p| {
+            !(crate::scope::OWN_FILE_DIRS.iter().any(|d| p.starts_with(d)) && is_own_new(p))
+        })
+        .map(|p| match impact.select(std::slice::from_ref(p), all) {
+            Selection::All => None,
+            Selection::Some(v) => Some(v),
+        })
+        .collect();
+    plan::lane_of(sel.iter().map(|o| o.as_deref()))
 }
 
 /// Names of the tests a branch adds or changes against the base: the `fn`/`func` after a test
@@ -1858,6 +1909,7 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
             ready_at: w.ready_at,
             footprint: w.footprint.clone(),
             apart_from: apart_of(d, pid, w.task.0),
+            lane: w.footprint.lane,
         });
     }
     let moving = moving_tasks(d, pid);
@@ -2232,6 +2284,7 @@ fn form_and_start(
                     ready_at: w.ready_at,
                     footprint: w.footprint.clone(),
                     apart_from: apart_of(d, pid, w.task.0),
+                    lane: w.footprint.lane,
                 });
             }
         }
@@ -12082,6 +12135,66 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    fn lane_map() -> (mason_testing::ImpactMap, Vec<String>) {
+        let e = |g: &str, v: &[&str]| (g.to_string(), v.iter().map(|s| s.to_string()).collect());
+        let m = mason_testing::ImpactMap {
+            entries: vec![
+                e("crates/**", &["cargo-workspace", "clippy"]),
+                e("scripts/exit/**", &["cargo-workspace", "exit-scripts"]),
+                e("docs/**", &["cargo-workspace"]),
+                e("clients/swift/**", &["swift-clients"]),
+                e(
+                    "clients/features.toml",
+                    &["client-conformance", "swift-clients"],
+                ),
+            ],
+            overrides: vec![],
+        };
+        let all = [
+            "cargo-workspace",
+            "clippy",
+            "exit-scripts",
+            "swift-clients",
+            "client-conformance",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        (m, all)
+    }
+
+    fn lane(paths: &[&str], new: &[&str]) -> plan::Lane {
+        let (m, all) = lane_map();
+        let p: Vec<String> = paths.iter().map(|s| s.to_string()).collect();
+        lane_of_paths(&p, &m, &all, |x| new.contains(&x))
+    }
+
+    #[test]
+    fn own_new_files_with_swift_are_the_clients_lane() {
+        let own = [
+            "docs/stages/s1.md",
+            "docs/decisions/0001-x.md",
+            "scripts/exit/s1.sh",
+        ];
+        let mut paths = vec!["clients/swift/App.swift"];
+        paths.extend(own);
+        assert_eq!(lane(&paths, &own), plan::Lane::Clients);
+    }
+
+    #[test]
+    fn an_edited_exit_script_features_or_a_crate_path_is_the_rust_lane() {
+        let own = ["docs/stages/s1.md", "scripts/exit/s1.sh"];
+        for extra in [
+            "scripts/exit/s9.sh",
+            "clients/features.toml",
+            "crates/core/src/a.rs",
+        ] {
+            let mut paths = vec!["clients/swift/App.swift", extra];
+            paths.extend(own);
+            assert_eq!(lane(&paths, &own), plan::Lane::Rust, "{extra}");
+        }
+    }
+
     #[test]
     fn the_batch_note_lists_what_the_batch_held_back() {
         let mut rows = vec![];
@@ -12398,6 +12511,7 @@ mod tests {
             ready_at: clock.saturating_sub(age_s),
             footprint: Footprint::default(),
             apart_from: Default::default(),
+            lane: Default::default(),
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
