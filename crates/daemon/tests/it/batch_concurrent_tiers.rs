@@ -56,7 +56,7 @@ level = "unit"
 
 #[test]
 fn two_suites_placed_off_this_mac_are_both_out_while_the_first_has_no_answer() {
-    let (url, _n) = crate::landing::silent_github();
+    let (url, _n, _server) = crate::landing::silent_github();
     std::env::set_var("MASON_BCT_TOKEN", "x");
     let extra = move |_: &support::Scratch| {
         format!(
