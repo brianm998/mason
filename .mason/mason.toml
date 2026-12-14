@@ -335,7 +335,7 @@ level = "landing"
 # the Linux and macOS suites and broke CI/windows and the release's windows-package job after the push
 # (#1723, #2047, #2060, #2068, #2162, #2559, #2605, #2618, #2633). `cargo check` only, no tests, on a
 # native Windows runner: it sees MSVC-specific errors that a `x86_64-pc-windows-gnu` cross check on
-# ubuntu would not (decision 2429). Run by the landing `windows` tier (.mason/landing.toml) once per
+# ubuntu would not (decision 2429). Run by the landing `clients` tier (.mason/landing.toml) once per
 # batch, only when the impact map picks it. Not measured: the runner minutes of one run.
 [suite.windows-check]
 command = "cargo check --workspace --all-targets"
