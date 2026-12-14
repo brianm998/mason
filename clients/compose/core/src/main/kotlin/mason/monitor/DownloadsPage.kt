@@ -2,7 +2,7 @@
 package mason.monitor
 
 import java.time.Instant
-import java.time.ZoneOffset
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import mason.v1.DownloadAsset
 import mason.v1.DownloadBucket
@@ -68,12 +68,7 @@ object DownloadsRules {
 
     fun trackingLine(d: Downloads): String? = if (d.tracking_since.isEmpty()) null else "tracking since ${d.tracking_since}"
 
-    fun asOfText(d: Downloads): String {
-        if (d.as_of_ms == 0L) return "not polled yet"
-        return "as of ${ReleaseDownloads.utcDate(d.as_of_ms)} ${TIME.format(Instant.ofEpochMilli(d.as_of_ms))} UTC"
-    }
-
-    private val TIME = DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneOffset.UTC)
+    fun asOfText(d: Downloads, zone: ZoneId = ZoneId.systemDefault()): String = ReleaseDownloads.asOf(d.as_of_ms, zone)
 
     /** The honest figure for what GitHub kept no history of; null at zero or with no tracking date. */
     fun beforeNote(d: Downloads): String? {

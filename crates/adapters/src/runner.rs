@@ -265,6 +265,8 @@ pub struct StepReport {
     pub elapsed_ms: u64,
     /// Each CLI run's own figures, oldest first; `tokens` is their sum (task 2182).
     pub runs: Vec<RunUsage>,
+    /// Efforts the provider refused and the adapter replaced: `(asked, used, detail)` (task 2793).
+    pub effort_retries: Vec<(String, String, String)>,
 }
 
 impl StepReport {
@@ -284,6 +286,7 @@ impl StepReport {
             denied: vec![],
             elapsed_ms: 0,
             runs: vec![],
+            effort_retries: vec![],
         }
     }
 }
@@ -445,6 +448,11 @@ impl<'a> StepRunner<'a> {
                         r.usage = Some(u);
                     }
                     Some(AgentEvent::ApiRetry { .. }) => r.api_retries += 1,
+                    Some(AgentEvent::EffortRetry {
+                        asked,
+                        used,
+                        detail,
+                    }) => r.effort_retries.push((asked, used, detail)),
                     Some(ev @ AgentEvent::ToolCall { .. }) => {
                         go_live(&spec);
                         if let Some(f) = &spec.on_agent_event {

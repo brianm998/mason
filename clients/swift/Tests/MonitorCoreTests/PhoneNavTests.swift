@@ -10,7 +10,7 @@ import XCTest
 @MainActor
 final class PhoneNavTests: XCTestCase {
     private let pages: [Page] = [.home, .task(7), .landing, .usage, .health, .settings,
-                                 .section("active_models"), .section("cpu"), .section("compilation"),
+                                 .section("needs_attention"), .section("cpu"), .section("compilation"),
                                  .section("queued"), .section("exploring"), .section("developing"),
                                  .section("testing"), .section("review")]
 

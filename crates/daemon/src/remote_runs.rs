@@ -34,6 +34,8 @@ pub struct Job {
     /// The shown step's place among the job's steps (1 first, 0 none) and how many it has.
     pub step_index: u32,
     pub steps_total: u32,
+    /// The job's page on GitHub (http or https), empty when not known.
+    pub url: String,
 }
 
 /// An unfinished run as the landing view reads it ([`seen`]).
@@ -45,6 +47,12 @@ pub struct Seen {
     pub jobs: Vec<Job>,
     /// When a poll last got an answer and found it still going.
     pub polled_ms: Option<u64>,
+    /// The GitHub run's page, empty until the run is made (or for a node run).
+    pub url: String,
+    /// The ref the run was pushed on (empty before it is pushed, or for a request waiting).
+    pub ref_name: String,
+    /// It runs on a node, not on GitHub.
+    pub node: bool,
 }
 
 /// The unfinished runs under `scope` whose id begins with `prefix`.
@@ -53,16 +61,35 @@ pub fn seen(scope: &Path, prefix: &str) -> Vec<Seen> {
     reg()
         .iter()
         .filter(|e| e.scope == scope && e.finished_ms.is_none() && e.id.starts_with(prefix))
-        .map(|e| Seen {
-            id: e.id.clone(),
-            waiting: e.waiting,
-            jobs: e.jobs.clone(),
-            polled_ms: e.polled_ms,
+        .map(|e| {
+            let (url, ref_name) = record_facts(e);
+            Seen {
+                id: e.id.clone(),
+                waiting: e.waiting,
+                jobs: e.jobs.clone(),
+                polled_ms: e.polled_ms,
+                url,
+                ref_name,
+                node: is_node_run(e),
+            }
         })
         .collect()
 }
 
-/// An unfinished agent check of one task in the registry ([`of_task`]).
+/// The GitHub run's address and the ref it went out on, from the entry's record (empty for a
+/// node run, a request still waiting, or a run not made yet).
+fn record_facts(e: &Entry) -> (String, String) {
+    if is_node_run(e) || e.waiting {
+        return Default::default();
+    }
+    e.record
+        .as_deref()
+        .and_then(crate::remote::record_url_ref)
+        .map(|(u, r)| (crate::batch_ci::safe_url(&u), r))
+        .unwrap_or_default()
+}
+
+/// An unfinished run of a task (agent check, test step or debt payment) of one task in the registry ([`of_task`]).
 #[derive(Clone, Debug, Default)]
 pub struct TaskRun {
     pub id: String,
@@ -71,22 +98,35 @@ pub struct TaskRun {
     pub waiting: bool,
     pub jobs: Vec<Job>,
     pub polled_ms: Option<u64>,
+    /// `agent check`, `test step` or `debt payment`.
+    pub kind: String,
+    /// The GitHub run's page, empty until the run is made (or for a node run).
+    pub url: String,
+    /// The ref the run was pushed on (empty before it is pushed, or for a request waiting).
+    pub ref_name: String,
+    /// It runs on a node, not on GitHub.
+    pub node: bool,
 }
 
-/// The unfinished agent checks of `task` under `scope`.
+/// The unfinished runs of `task` under `scope`: agent checks, test steps and debt payments.
 pub fn of_task(scope: &Path, task: u64) -> Vec<TaskRun> {
     let scope = scope.display().to_string();
     reg()
         .iter()
-        .filter(|e| {
-            e.scope == scope && e.task == task && e.finished_ms.is_none() && e.kind == "agent check"
-        })
-        .map(|e| TaskRun {
-            id: e.id.clone(),
-            suite: e.suite.clone(),
-            waiting: e.waiting,
-            jobs: e.jobs.clone(),
-            polled_ms: e.polled_ms,
+        .filter(|e| e.scope == scope && e.task == task && e.finished_ms.is_none())
+        .map(|e| {
+            let (url, ref_name) = record_facts(e);
+            TaskRun {
+                id: e.id.clone(),
+                suite: e.suite.clone(),
+                waiting: e.waiting,
+                jobs: e.jobs.clone(),
+                polled_ms: e.polled_ms,
+                kind: e.kind.clone(),
+                url,
+                ref_name,
+                node: is_node_run(e),
+            }
         })
         .collect()
 }
@@ -506,6 +546,7 @@ pub fn view(
                     state: j.state.clone(),
                     conclusion: j.conclusion.clone(),
                     step: j.step.clone(),
+                    url: j.url.clone(),
                 })
                 .collect();
             let done = e.jobs.iter().filter(|j| j.state == "done").count();

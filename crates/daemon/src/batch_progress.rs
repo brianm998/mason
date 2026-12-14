@@ -348,6 +348,10 @@ pub struct Inputs<'a> {
     pub whole: &'a dyn Fn(&str) -> Option<u64>,
     /// The group each multi-group run is in: `(run id, k, n)`.
     pub groups: &'a [(String, u32, u32)],
+    /// The project's GitHub web base (empty: not on GitHub, so no link) and the runner pool's
+    /// `(used, limit)`, for the link a suite on GitHub carries (#2663).
+    pub web_base: &'a str,
+    pub pool: (u32, u32),
 }
 
 /// How landing runs one suite of a batch: whole, or narrowed to a selection of about
@@ -713,6 +717,7 @@ pub fn assemble(i: &Inputs) -> Live {
             // No output reaches this machine while the run is going, so no test count: one
             // left on the record is an earlier run's.
             let seen = i.remote.iter().find(|r| r.id == run.id);
+            crate::github_links::decorate_suite(&mut s, i.web_base, seen, i.pool);
             s.activity = seen.map_or_else(
                 || "waiting for a runner".into(),
                 |r| github_activity(&r.jobs, r.waiting),
@@ -881,6 +886,8 @@ pub fn collect(
         expected: &expected,
         whole: &whole,
         groups: &groups,
+        web_base: &crate::github_links::base_for(d, project),
+        pool: crate::github_links::pool_of(d, remote.iter().any(|r| r.waiting)),
     });
     if let Some(p) = promote {
         // Each move of the base restarts the quiet clock: the batch is working on it.
@@ -1235,6 +1242,65 @@ mod tests {
         p
     }
 
+    fn github_run(id: &str) -> Run {
+        Run {
+            host: Host::GitHub("ubuntu-latest".into()),
+            ..node_run(id)
+        }
+    }
+
+    fn suite_link(seen: Vec<Seen>, pool: (u32, u32)) -> (String, String) {
+        let live = assemble(&Inputs {
+            entered_ms: 0,
+            records: &[],
+            runs: &[github_run("b9-r2-0-u-cargo-workspace")],
+            remote: &seen,
+            node_waits: &[],
+            slot_wait: None,
+            expected: &|_| None,
+            whole: &|_| None,
+            groups: &[],
+            web_base: "https://github.com/o/r",
+            pool,
+        });
+        (live.suites[0].url.clone(), live.suites[0].url_label.clone())
+    }
+
+    #[test]
+    fn a_suite_on_github_links_the_job_the_run_the_branch_list_or_the_runners_page() {
+        let seen = |url: &str, jobs: Vec<Job>, waiting: bool| Seen {
+            id: "b9-r2-0-u-cargo-workspace".into(),
+            waiting,
+            jobs,
+            url: url.into(),
+            ref_name: "mason/run/p/b9".into(),
+            ..Default::default()
+        };
+        let running = |n: u32| Job {
+            name: "run".into(),
+            state: "running".into(),
+            url: format!("https://github.com/o/r/actions/runs/1/job/{n}"),
+            ..Default::default()
+        };
+        let run = "https://github.com/o/r/actions/runs/1";
+        let (u, _) = suite_link(vec![seen(run, vec![running(1)], false)], (0, 0));
+        assert_eq!(u, "https://github.com/o/r/actions/runs/1/job/1");
+        let (u, _) = suite_link(vec![seen(run, vec![running(1), running(2)], false)], (0, 0));
+        assert_eq!(u, run);
+        let (u, l) = suite_link(vec![seen("", vec![], false)], (0, 0));
+        assert_eq!(
+            u,
+            "https://github.com/o/r/actions?query=branch%3Amason%2Frun%2Fp%2Fb9"
+        );
+        assert_eq!(l, "queued on GitHub");
+        let (u, l) = suite_link(vec![seen("", vec![], true)], (3, 4));
+        assert_eq!(u, "https://github.com/o/r/actions/runners");
+        assert_eq!(l, "waiting for a runner unit (3/4)");
+        // Not in the registry yet: the Actions list.
+        let (u, _) = suite_link(vec![], (0, 0));
+        assert_eq!(u, "https://github.com/o/r/actions");
+    }
+
     #[test]
     fn a_narrowed_run_counts_against_its_selections_expected_total() {
         let live = assemble(&Inputs {
@@ -1247,6 +1313,8 @@ mod tests {
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &[],
+            web_base: "",
+            pool: (0, 0),
         });
         assert_eq!(count_text(&live.suites[0]), "120 of ~400 tests");
         assert_eq!(live.warnings, Vec::<String>::new());
@@ -1264,6 +1332,8 @@ mod tests {
             expected: &|_| Some(5354),
             whole: &|_| Some(5354),
             groups: &[],
+            web_base: "",
+            pool: (0, 0),
         });
         assert_eq!(count_text(&live.suites[0]), "6,000 of ~5,354 tests");
         assert_eq!(
@@ -1281,6 +1351,8 @@ mod tests {
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &[],
+            web_base: "",
+            pool: (0, 0),
         });
         assert_eq!(count_text(&live.suites[0]), "900 of ~400 tests");
         assert_eq!(live.warnings.len(), 1, "{:?}", live.warnings);
@@ -1320,6 +1392,8 @@ mod tests {
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &groups,
+            web_base: "",
+            pool: (0, 0),
         });
         assert_eq!(
             line(&live.suites[0]),
@@ -1371,6 +1445,8 @@ mod tests {
             expected: &|_| Some(1100),
             whole: &|_| Some(1100),
             groups: &[],
+            web_base: "",
+            pool: (0, 0),
         });
         assert_eq!(
             line(&live.suites[0]),
