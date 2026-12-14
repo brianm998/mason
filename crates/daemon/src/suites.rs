@@ -2153,6 +2153,9 @@ pub struct BatchPool {
     /// What the lease was granted of the pool.
     units: std::collections::BTreeMap<String, u32>,
     out: std::sync::atomic::AtomicBool,
+    /// The runner units a flexible lease was granted: the run splits into that many shards.
+    /// `None`: not a flexible lease, so the run keeps all its shards.
+    granted: Option<u32>,
 }
 
 impl BatchPool {
@@ -2163,6 +2166,7 @@ impl BatchPool {
                 giver: lease.giver(),
                 units,
                 out: std::sync::atomic::AtomicBool::new(true),
+                granted: None,
             })
         })
     }
@@ -2177,6 +2181,7 @@ impl BatchPool {
             giver: lease.giver(),
             out: std::sync::atomic::AtomicBool::new(!units.is_empty()),
             units,
+            granted: lease.granted_runners(),
         })
     }
     pub fn out(&self) -> bool {
@@ -2269,7 +2274,8 @@ impl BatchCover {
         // A bounded split asks for the runners it can start now, not for all its shards at once
         // (decision 2423): the batch never waits for the whole set while task checks starve, and
         // the shards beyond the width start as these finish and give their units back.
-        if suite.narrowed && crate::remote::shard_command(suite, &suite.command).is_some() {
+        let sharded = crate::remote::shard_command(suite, &suite.command).is_some();
+        if suite.narrowed && sharded {
             let w = crate::shard_width::width_now(d, &runs_on, suite.shards);
             units.values_mut().for_each(|u| *u = (*u).min(w));
         }
@@ -2281,6 +2287,15 @@ impl BatchCover {
             exclusive: false,
             amounts: units,
             flex: false,
+        };
+        // A whole sharded run asks for 1 to N runner units and splits into what it is granted,
+        // as a task check does, so the batch (which ranks first) never waits for all N to be
+        // free at once while smaller checks take the units as they free up. A bounded split
+        // (`narrowed`) keeps its width cap and all its shards.
+        let needs = if sharded && !suite.narrowed && suite.shards > 1 {
+            needs.flexible()
+        } else {
+            needs
         };
         let alive = || owner.alive(d) && members.stop_running(d, &suite.name).is_none();
         let hop = crate::sched::HopTarget {
@@ -2314,6 +2329,7 @@ impl Cover {
     /// This run's runner units are the ones of `pool`, the lease its own request was granted.
     fn with_runner_pool(mut self, pool: Arc<BatchPool>) -> Cover {
         self.giver = Some(pool.giver.clone());
+        self.runners = pool.granted;
         self.pool = Some(pool);
         self
     }
