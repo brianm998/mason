@@ -243,11 +243,44 @@ pub fn glob(pattern: &str, path: &str) -> bool {
     go(&p, &s)
 }
 
+/// The minimal protected set that applies to every project (task 2396): the pipeline definition
+/// and landing rules, and CI. MASON's own repository uses the full [`PROTECTED`] list instead.
+pub const MINIMAL_PROTECTED: &[(&str, &str)] = &[
+    (
+        ".mason/**",
+        "gates: the pipeline definition and landing rules",
+    ),
+    (".github/workflows/**", "gates: CI"),
+];
+
+/// Which compiled list judges a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectSet {
+    /// MASON's own list ([`PROTECTED`]), with the weakening scan.
+    Full,
+    /// [`MINIMAL_PROTECTED`] only, with no weakening scan.
+    Minimal,
+}
+
+impl ProtectSet {
+    fn list(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            ProtectSet::Full => PROTECTED,
+            ProtectSet::Minimal => MINIMAL_PROTECTED,
+        }
+    }
+}
+
 /// Why `path` is protected, if it is (the compiled list, plus extra globs the
 /// owner added in the project file; the owner can add, a change cannot remove).
 pub fn protected_because(path: &str, extra: &[String]) -> Option<String> {
+    protected_because_in(ProtectSet::Full, path, extra)
+}
+
+/// [`protected_because`] against the chosen list.
+pub fn protected_because_in(set: ProtectSet, path: &str, extra: &[String]) -> Option<String> {
     let path = path.trim_start_matches("./");
-    for (g, why) in PROTECTED {
+    for (g, why) in set.list() {
         if glob(g, path) {
             return Some((*why).to_string());
         }
@@ -966,7 +999,21 @@ pub fn inspect(paths: &[String], diff: &str, extra: &[String]) -> Inspection {
 }
 
 pub fn inspect_changed(files: &[Changed], diff: &str, extra: &[String]) -> Inspection {
-    let (weakening, notes, first_lines) = scan_full(diff);
+    inspect_changed_in(ProtectSet::Full, files, diff, extra)
+}
+
+/// [`inspect_changed`] against the chosen list. `Minimal` runs no weakening scan: only the
+/// protected-path check applies.
+pub fn inspect_changed_in(
+    set: ProtectSet,
+    files: &[Changed],
+    diff: &str,
+    extra: &[String],
+) -> Inspection {
+    let (weakening, notes, first_lines) = match set {
+        ProtectSet::Full => scan_full(diff),
+        ProtectSet::Minimal => Default::default(),
+    };
     Inspection {
         protected: files
             .iter()
@@ -976,7 +1023,7 @@ pub fn inspect_changed(files: &[Changed], diff: &str, extra: &[String]) -> Inspe
                         .iter()
                         .any(|g| glob(g, c.path.trim_start_matches("./"))))
             })
-            .filter_map(|c| protected_because(&c.path, extra).map(|w| (c.path.clone(), w)))
+            .filter_map(|c| protected_because_in(set, &c.path, extra).map(|w| (c.path.clone(), w)))
             .collect(),
         weakening,
         notes,
@@ -1062,6 +1109,43 @@ mod tests {
         let changed = base.replace("+let a = 1;", "+let a = 2;");
         assert_ne!(h, protected_diff_hash(&changed, &prot));
         assert_ne!(h, diff_hash(base));
+    }
+
+    #[test]
+    fn the_minimal_set_protects_only_the_pipeline_definition_and_ci() {
+        for p in [".mason/landing.toml", ".github/workflows/ci.yml"] {
+            assert!(
+                protected_because_in(ProtectSet::Minimal, p, &[]).is_some(),
+                "{p}"
+            );
+        }
+        for p in [
+            "crates/landing/src/lib.rs",
+            "scripts/exit/s1.sh",
+            "src/lib.rs",
+        ] {
+            assert!(
+                protected_because_in(ProtectSet::Minimal, p, &[]).is_none(),
+                "{p}"
+            );
+            assert_eq!(
+                protected_because_in(ProtectSet::Full, p, &[]),
+                protected_because(p, &[]),
+                "{p}"
+            );
+        }
+        assert!(protected_because_in(ProtectSet::Full, "crates/landing/src/lib.rs", &[]).is_some());
+    }
+
+    #[test]
+    fn the_minimal_set_runs_no_weakening_scan() {
+        let diff = "diff --git a/crates/x/tests/t.rs b/crates/x/tests/t.rs\n--- a/crates/x/tests/t.rs\n+++ b/crates/x/tests/t.rs\n@@ -1,2 +1,1 @@\n-    assert_eq!(a, 1);\n+    let _ = 1;\n";
+        let files = [Changed {
+            path: "crates/x/tests/t.rs".into(),
+            added: false,
+        }];
+        assert!(inspect_changed_in(ProtectSet::Minimal, &files, diff, &[]).clean());
+        assert!(!inspect_changed_in(ProtectSet::Full, &files, diff, &[]).clean());
     }
 
     #[test]

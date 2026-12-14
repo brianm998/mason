@@ -890,6 +890,7 @@ s2557.sh	e2e	-	func describeNamed ;; feature.control-pending ;; pendingLabel(kin
 s256.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the admission decision" -p mason-daemon --lib -- admission_tests ;; run "the definition key" -p mason-definition --lib -- an_admission_table	-	n	n	-	cargo via helper function
 s2563.sh	cargo-manifest	-p mason-daemon --lib gates	-	n	n	-	-
 s2567.sh	cargo-manifest	-p mason-adapters --test github -- a_run_adopted_after_a_restart an_earlier_run_on_a_reused_ref a_cancelled_run_of_the_s	-	n	n	-	-
+s2568.sh	cargo-manifest	-p mason-daemon --test it minimal_protect:: ;; -p mason-daemon --lib protect::tests::the_minimal_set	-	n	n	-	-
 s2576.sh	cargo+text	-p mason-daemon --test it -- weakening_reask ;; -p mason-daemon --test it -- reask_hold	^Summary:	n	n	-	mentions docs/stages; calls repo gate: bash scripts/check-exit-guards.sh
 s2579.sh	cargo+text	-p mason-daemon --lib nightly_hold_tests ;; -p mason-daemon --test it nightly_red_hold	^Summary:	n	n	-	mentions docs/stages
 s2580.sh	text-lint	-	^platform_reason ;; fun NeedsYouList ;; fun NeedsYouQuestions ;; "needs_attention" -> NeedsYouList(model)	n	n	-	-
