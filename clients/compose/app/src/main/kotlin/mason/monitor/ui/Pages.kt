@@ -741,7 +741,7 @@ fun UsageAccount(p: mason.v1.ProviderStatus) {
                     )
                 }
                 if (w.reported) {
-                    Text(if (w.has_reset) w.resets_text else "no reset time reported", style = theme.small(color = theme.muted))
+                    Text(if (w.has_reset) mason.monitor.ProviderUsage.resetText(w) else "no reset time reported", style = theme.small(color = theme.muted))
                     if (w.trend.isNotEmpty()) Text(w.trend, style = theme.small(color = theme.muted))
                     Text(w.age, style = theme.small(color = theme.muted))
                 }
