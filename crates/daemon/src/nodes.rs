@@ -364,6 +364,9 @@ struct Inner {
     /// Since when a node has run fewer jobs than the broker holds units for it, by node id
     /// (#2523); gone when the two agree.
     surplus_since: BTreeMap<String, u64>,
+    /// For how many polls in a row a node has run more jobs than the broker holds units for, by
+    /// node id (#2771); gone when the two agree.
+    gap_polls: BTreeMap<String, u32>,
     /// The latest units released for having no job on the node (#2523), newest last.
     released: Vec<ReleasedHold>,
     /// `[nodes]` as last read, by configuration directory, with the file's stamp.
@@ -1284,6 +1287,7 @@ pub fn release_stale_holds(d: &Daemon, now: u64) -> Vec<ReleasedHold> {
         let name = resource(&r.nid);
         let holders = d.broker.resource_holders(&name);
         let held: u32 = holders.iter().map(|h| h.units).sum();
+        note_gap(d, &r.nid, &r.name, running, held);
         let mut since = d.nodes.lock().surplus_since.get(&r.nid).copied();
         let due = surplus_due(
             &mut since,
@@ -1352,16 +1356,68 @@ pub fn release_stale_holds(d: &Daemon, now: u64) -> Vec<ReleasedHold> {
     out
 }
 
+/// How many polls in a row a gap must last before it is a notice: more than one poll cycle.
+pub const GAP_NOTICE_POLLS: u32 = 2;
+
+/// Count the polls a node has run more jobs than the broker holds (#2771), and log the gap once
+/// it has lasted past one poll cycle.
+fn note_gap(d: &Daemon, nid: &str, name: &str, running: u32, held: u32) {
+    let n = {
+        let mut g = d.nodes.lock();
+        if running <= held {
+            g.gap_polls.remove(nid);
+            return;
+        }
+        let n = g.gap_polls.entry(nid.to_string()).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if n == GAP_NOTICE_POLLS {
+        let jobs = node_job_list(d, nid);
+        let text = crate::node_jobs::gap_text(name, running, held, &jobs).unwrap_or_default();
+        tracing::warn!(
+            node = name,
+            "node runs more jobs than the broker holds: {text}"
+        );
+    }
+}
+
+/// The jobs a node reports, matched to the broker's units for it.
+pub fn node_job_list(d: &Daemon, nid: &str) -> Vec<crate::node_jobs::NodeJob> {
+    let reported = d
+        .nodes
+        .lock()
+        .views
+        .get(nid)
+        .and_then(|v| v.status.as_ref())
+        .and_then(|s| s["jobs"]["list"].as_array().cloned())
+        .unwrap_or_default();
+    crate::node_jobs::classify_jobs(&reported, &d.broker.resource_holders(&resource(nid)))
+}
+
 /// Per node, the broker's count and the node's own, and the units released for having no job
 /// (`mason resources`, #2523).
 pub fn count_views(d: &Daemon) -> Vec<Value> {
-    let (rows, views, released) = {
+    let (rows, views, released, gaps) = {
         let g = d.nodes.lock();
-        (g.paired.clone(), g.views.clone(), g.released.clone())
+        (
+            g.paired.clone(),
+            g.views.clone(),
+            g.released.clone(),
+            g.gap_polls.clone(),
+        )
     };
     rows.iter()
         .map(|r| {
             let name = resource(&r.nid);
+            let list = node_job_list(d, &r.nid);
+            let held = d.broker.used(&name);
+            let running = views
+                .get(&r.nid)
+                .and_then(|v| v.status.as_ref())
+                .and_then(node_jobs)
+                .map_or(0, |j| j.0);
+            let gap = crate::node_jobs::gap_text(&r.name, running, held, &list);
             let jobs = views
                 .get(&r.nid)
                 .and_then(|v| v.status.as_ref())
@@ -1374,6 +1430,10 @@ pub fn count_views(d: &Daemon) -> Vec<Value> {
                 "broker_limit": d.broker.limit(&name),
                 "node_running": jobs.map(|j| j.0),
                 "node_max": jobs.map(|j| j.1),
+                "jobs": list.iter().map(crate::node_jobs::job_json).collect::<Vec<_>>(),
+                "gap": gap,
+                // A notice, not an alert: once the gap has outlasted a poll cycle.
+                "gap_notice": gaps.get(&r.nid).is_some_and(|n| *n >= GAP_NOTICE_POLLS),
                 "released": released.iter().filter(|x| x.nid == r.nid).map(|x| serde_json::json!({
                     "holder": x.holder, "task": x.task, "units": x.units, "why": x.why, "at_ms": x.at_ms,
                 })).collect::<Vec<_>>(),

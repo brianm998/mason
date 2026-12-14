@@ -749,6 +749,34 @@ pub fn node_count_lines(nodes: &Value, resource: &str) -> Vec<String> {
         n["name"].as_str().unwrap_or("?"),
         n["broker_used"]
     )];
+    if let Some(g) = n["gap"].as_str() {
+        out.push(format!(
+            "{}{g}",
+            if n["gap_notice"] == true {
+                "notice: "
+            } else {
+                ""
+            }
+        ));
+    }
+    for j in n["jobs"].as_array().into_iter().flatten() {
+        let task = j["task"]
+            .as_u64()
+            .map_or(String::new(), |t| format!(" #{t}"));
+        out.push(format!(
+            "  {}{task} {} {} ({}){}{}",
+            j["kind"].as_str().unwrap_or("?"),
+            j["phase"].as_str().unwrap_or(""),
+            j["project"].as_str().unwrap_or(""),
+            j["id"].as_str().unwrap_or("?"),
+            if j["held"] == true { "" } else { " not held" },
+            if j["quiet"] == true {
+                format!(" quiet {} s", j["quiet_s"])
+            } else {
+                String::new()
+            },
+        ));
+    }
     for r in n["released"].as_array().into_iter().flatten() {
         out.push(format!(
             "released {} unit(s) held by {}: {}",
@@ -1165,6 +1193,29 @@ pub(crate) fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_node_that_runs_more_than_the_broker_holds_lists_its_jobs_and_the_gap() {
+        let nodes = serde_json::json!([{
+            "name": "marmot", "resource": "node:n1", "broker_used": 1,
+            "node_running": 3, "node_max": 10,
+            "gap": "marmot runs 3 jobs, broker holds 1: 2 not held (suite #2651 cargo-workspace)",
+            "gap_notice": true,
+            "jobs": [
+                {"id": "t2650r1", "kind": "suite", "task": 2650, "phase": "cargo-workspace",
+                 "project": "mason", "held": true, "quiet": false},
+                {"id": "t2651r1", "kind": "suite", "task": 2651, "phase": "cargo-workspace",
+                 "project": "mason", "held": false, "quiet": true, "quiet_s": 700},
+            ],
+        }]);
+        let l = node_count_lines(&nodes, "node:n1");
+        assert!(
+            l[1].starts_with("notice: marmot runs 3 jobs, broker holds 1: 2 not held"),
+            "{l:?}"
+        );
+        assert!(l[2].ends_with("(t2650r1)"), "{l:?}");
+        assert!(l[3].contains("not held quiet 700 s"), "{l:?}");
+    }
+
     use super::*;
 
     #[test]
