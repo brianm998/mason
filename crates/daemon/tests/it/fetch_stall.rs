@@ -6,21 +6,15 @@
 
 use crate::support;
 use serde_json::json;
-use std::net::TcpListener;
 use std::time::{Duration, Instant};
 use support::*;
 
 /// A listener that holds every connection open and says nothing.
-fn silent_remote() -> (String, std::thread::JoinHandle<()>) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://127.0.0.1:{}/x.git", l.local_addr().unwrap().port());
-    let h = std::thread::spawn(move || {
-        let mut held = vec![];
-        for c in l.incoming().take(16) {
-            held.push(c);
-        }
+fn silent_remote() -> (String, listener::Listener) {
+    let (addr, server) = listener::Listener::start(|connections| {
+        let _held: Vec<_> = connections.collect();
     });
-    (url, h)
+    (format!("http://{addr}/x.git"), server)
 }
 
 const ENV: [(&str, &str); 2] = [

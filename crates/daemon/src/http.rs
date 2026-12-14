@@ -266,6 +266,13 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .map(|r| crate::running::run_json(r, now))
             .collect::<Vec<_>>());
         v["run_on"] = crate::place::effective_line(d, t.id.0);
+        // The live GitHub runs of its step and of its landing batch, each with a link (#2663).
+        v["active_github"] = json!(crate::views::Ctx::new(d, w)
+            .row(t)
+            .active_github
+            .iter()
+            .map(|l| json!({"label": l.label, "url": l.url, "kind": l.kind}))
+            .collect::<Vec<_>>());
         // A session waiting at a provider limit, and where a move would go (task 1645).
         if let Some(w) = d.provider_waits.get(t.id.0) {
             let mut j = w.json(crate::daemon::now_ms());
@@ -424,6 +431,9 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "pid": std::process::id(),
                 "uptime_s": d2.started.elapsed().as_secs(),
                 "seq": d2.store.last_seq().unwrap_or(0),
+                // Events the start-up reduced to rebuild the world: the tail after a world
+                // snapshot, or the whole log when there was none to use.
+                "replayed_events": d2.store.replayed_events(),
                 "git_spawns": mason_landing::git::spawns_per_minute()
                     .into_iter()
                     .take(8)
@@ -1305,9 +1315,17 @@ async fn releases_retry(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Res {
     owner_only(&d, &who_of(&headers), "retry a release build")?;
-    release_cmd(d, move |d| crate::releases::commands::retry(d, &id)).await
+    // An optional `{ci_override}` body; an empty or unreadable one means none.
+    let why = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v["ci_override"].as_str().map(String::from));
+    release_cmd(d, move |d| {
+        crate::releases::commands::retry(d, &id, why.as_deref())
+    })
+    .await
 }
 
 /// `POST /releases/{id}/notes-edit` `{text}`: the owner's own words for a build's notes.
@@ -3430,7 +3448,10 @@ fn pause_text(p: &mason_store::PauseRow) -> String {
         } else {
             &p.project
         },
-        crate::hostloss::utc_text(p.expires_at)
+        mason_core::local_time::date_hm(
+            p.expires_at,
+            crate::localtime::offset_min_at(p.expires_at)
+        )
     )
 }
 
@@ -3662,7 +3683,8 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .collect();
             // What each live batch's suites are doing, as the monitor's header says it, and what
             // looks wrong with it, as its badge says (a count past the whole suite, #2258).
-            let mut suites: std::collections::HashMap<u64, (Vec<String>, String)> = d2
+            type Shown = (Vec<String>, String, Vec<Value>, Value);
+            let mut suites: std::collections::HashMap<u64, Shown> = d2
                 .world()
                 .map(|w| {
                     crate::views::Ctx::new(&d2, &w)
@@ -3676,7 +3698,17 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                             } else {
                                 b.severity_reason.clone()
                             };
-                            (b.id, (lines.collect(), warning))
+                            let links = b
+                                .github_links
+                                .iter()
+                                .map(|l| json!({"label": l.label, "url": l.url, "kind": l.kind}))
+                                .collect();
+                            let ci = b
+                                .ci
+                                .as_ref()
+                                .and_then(|c| serde_json::to_value(c).ok())
+                                .unwrap_or(Value::Null);
+                            (b.id, (lines.collect(), warning, links, ci))
                         })
                         .collect()
                 })
@@ -3687,7 +3719,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .unwrap_or_default()
                 .iter()
                 .map(|b| {
-                    let (lines, warning) = suites.remove(&b.id).unwrap_or_default();
+                    let (lines, warning, links, ci) = suites.remove(&b.id).unwrap_or_default();
                     // Land now pressed on a member of a live batch (#2536): shown from the click
                     // until the batch lands or gives the task back.
                     let land_now_at = if b.finished_at.is_none() {
@@ -3706,6 +3738,9 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     };
                     json!({
                         "land_now_at": land_now_at,
+                        // Every live GitHub piece of the batch, each with a link (#2663).
+                        "github_links": links,
+                        "ci": ci,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,
@@ -5178,6 +5213,32 @@ async fn newproject_tasks_approve(
         .map_err(pool_err)?
         .map(Json)
         .map_err(|(c, v)| (code(c), Json(v)))
+}
+
+/// `POST /newproject/{id}/plan/retry`: open a fresh planning session after a failed plan (owner
+/// only).
+async fn newproject_plan_retry(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "retry a new project's planning session")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_plan::retry(&d2, id, &who))
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `GET /projects/{name}/plan`: the plan a planning session filed, with each task's milestone and
+/// state.
+async fn project_plan(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    crate::newproject_plan::project_plan(&d, &name)
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
 }
 
 /// `GET /newproject/{id}/steps`: the setup steps with each one's state and last check.
@@ -7433,6 +7494,8 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
             post(newproject_spec_approve),
         )
         .route("/newproject/{id}/fallback", post(newproject_fallback))
+        .route("/newproject/{id}/plan/retry", post(newproject_plan_retry))
+        .route("/projects/{name}/plan", get(project_plan))
         .route("/newproject/{id}/steps", get(newproject_steps))
         .route("/newproject/{id}/tasks", get(newproject_tasks))
         .route(
@@ -7730,6 +7793,7 @@ pub async fn serve_until(
     tokio::spawn(crate::watchdog::run(d.clone()));
     tracing::info!(port, "masond listening on loopback");
     let again = d.clone();
+    let lifecycle = d.shutdown.clone();
     let guard = Arc::new(crate::loopback::Guard {
         secret: (!d.demo).then_some(secret),
         port,
@@ -7742,7 +7806,10 @@ pub async fn serve_until(
     ));
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown.await;
+            tokio::select! {
+                _ = shutdown => {}
+                _ = lifecycle.notified() => {}
+            }
             again.shut_down();
         })
         .await

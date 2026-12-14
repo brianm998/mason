@@ -1726,20 +1726,24 @@ pub fn slowdown_finding(
     s: &Slowdown,
     causes: &[Change],
     th: &Thresholds,
+    tz_min: i32,
 ) -> Finding {
     let unit = series_unit(&s.series);
     let f = |v: u64| fmt_value(v, unit);
+    // The body is read back by an agent and a parser, so it stays UTC; the title is for the
+    // owner, in their zone.
     let since = utc_minute(s.start);
+    let since_local = crate::local_time::date_hm(s.start, tz_min);
     let mut title = match s.shape {
         Shape::Slower => format!(
-            "Slower {} `{}`: median {} to {} since {since}",
+            "Slower {} `{}`: median {} to {} since {since_local}",
             s.series,
             s.key,
             f(s.before.median),
             f(s.after.median)
         ),
         Shape::Mix => format!(
-            "The mix of {} moved: median {} to {} since {since}",
+            "The mix of {} moved: median {} to {} since {since_local}",
             s.series,
             f(s.before.median),
             f(s.after.median)
@@ -2431,13 +2435,31 @@ mod tests {
         ];
         let causes = candidates(&changes, f.start);
         assert_eq!(causes.len(), 1);
-        let finding = slowdown_finding("p", f, &causes, &th);
+        let finding = slowdown_finding("p", f, &causes, &th, 0);
         assert!(finding.check().is_ok(), "{:?}", finding.check());
         assert_eq!(
             (finding.rule.as_str(), finding.subject.as_str()),
             ("slowdown", "step:test")
         );
         assert_eq!(finding.metric, "duration_median_ms");
+        // The title is in the owner's zone; at offset 0 it says UTC.
+        assert!(
+            finding.title.ends_with("since 2026-12-09 10:00 UTC"),
+            "{}",
+            finding.title
+        );
+        let local = slowdown_finding("p", f, &causes, &th, -480);
+        assert!(
+            local.title.ends_with("since 2026-12-09 02:00"),
+            "{}",
+            local.title
+        );
+        // The body stays UTC for the agent and the parser, whatever the offset.
+        assert!(
+            local.body.contains("**2026-12-09 10:00 UTC**"),
+            "{}",
+            local.body
+        );
         assert!(
             finding.body.contains("2026-12-09 10:00 UTC"),
             "{}",
@@ -2481,7 +2503,7 @@ mod tests {
         let b = f.keys.iter().find(|k| k.key == "b@n").unwrap();
         assert_eq!((b.before.n, b.after.n), (28, 12));
         assert_eq!((b.before.median, b.after.median), (3_600_000, 3_600_000));
-        let finding = slowdown_finding("p", f, &[], &Thresholds::default());
+        let finding = slowdown_finding("p", f, &[], &Thresholds::default(), 0);
         assert_eq!(finding.subject, "suite_run:*");
         assert!(finding.body.contains("the mix moved"), "{}", finding.body);
         assert!(

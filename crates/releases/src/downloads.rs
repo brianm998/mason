@@ -146,7 +146,7 @@ pub struct Snap {
     pub seen_at: u64,
 }
 
-/// The width of a bucket, in UTC.
+/// The width of a bucket, in the local days the caller's offset defines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grain {
     Day,
@@ -191,6 +191,8 @@ pub struct Opts<'a> {
     pub since: u64,
     /// The last poll time (ms): the end of the 7 and 30 day windows.
     pub as_of: u64,
+    /// The local offset from UTC in minutes: days, weeks and months begin at local midnight.
+    pub tz_min: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,9 +279,14 @@ fn ymd(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// The `YYYY-MM-DD` start of the bucket that holds `ms`.
-pub fn bucket_start(ms: u64, grain: Grain) -> String {
-    let days = (ms / DAY_MS) as i64;
+/// The local day number (days since 1970-01-01) of `ms` at offset `tz_min`.
+fn local_day(ms: u64, tz_min: i32) -> i64 {
+    (ms as i64 + i64::from(tz_min) * 60_000).div_euclid(DAY_MS as i64)
+}
+
+/// The `YYYY-MM-DD` start of the bucket that holds `ms`, in local days.
+pub fn bucket_start(ms: u64, grain: Grain, tz_min: i32) -> String {
+    let days = local_day(ms, tz_min);
     match grain {
         Grain::Day => ymd(days),
         // 1970-01-01 was a Thursday, three days after a Monday.
@@ -291,9 +298,9 @@ pub fn bucket_start(ms: u64, grain: Grain) -> String {
     }
 }
 
-/// The date of `ms` as `YYYY-MM-DD` (UTC).
-pub fn date_of(ms: u64) -> String {
-    ymd((ms / DAY_MS) as i64)
+/// The local date of `ms` as `YYYY-MM-DD`.
+pub fn date_of(ms: u64, tz_min: i32) -> String {
+    ymd(local_day(ms, tz_min))
 }
 
 /// Totals, tracked gains and buckets from the snapshot rows of one project. `starts` is each
@@ -356,8 +363,9 @@ pub fn report(
                 d30 += step;
             }
             if step > 0 && s.seen_at >= o.since {
-                buckets.entry(bucket_start(s.seen_at, o.grain)).or_default()
-                    [platform_index(platform)] += step;
+                buckets
+                    .entry(bucket_start(s.seen_at, o.grain, o.tz_min))
+                    .or_default()[platform_index(platform)] += step;
             }
         }
         let total = last.count;
@@ -376,7 +384,7 @@ pub fn report(
             published: if last.published_at == 0 {
                 String::new()
             } else {
-                date_of(last.published_at)
+                date_of(last.published_at, o.tz_min)
             },
             total: 0,
             before_tracking: 0,
@@ -446,9 +454,9 @@ pub fn hidden_other(snaps: &[Snap], classify: &dyn Fn(&str) -> Classified) -> u3
         .count() as u32
 }
 
-/// The 30 UTC days ending with the day of `as_of`, oldest first, from day buckets.
-pub fn daily_30(day_buckets: &[Bucket], as_of: u64) -> Vec<u32> {
-    let today = (as_of / DAY_MS) as i64;
+/// The 30 local days ending with the day of `as_of`, oldest first, from day buckets.
+pub fn daily_30(day_buckets: &[Bucket], as_of: u64, tz_min: i32) -> Vec<u32> {
+    let today = local_day(as_of, tz_min);
     (0..30)
         .map(|i| {
             let start = ymd(today - 29 + i);
@@ -460,13 +468,13 @@ pub fn daily_30(day_buckets: &[Bucket], as_of: u64) -> Vec<u32> {
         .collect()
 }
 
-/// Downloads gained in the UTC day, week (from Monday) and month that hold `as_of`, from
+/// Downloads gained in the local day, week (from Monday) and month that hold `as_of`, from
 /// day buckets.
-pub fn period_totals(day_buckets: &[Bucket], as_of: u64) -> (u64, u64, u64) {
+pub fn period_totals(day_buckets: &[Bucket], as_of: u64, tz_min: i32) -> (u64, u64, u64) {
     let (day, week, month) = (
-        bucket_start(as_of, Grain::Day),
-        bucket_start(as_of, Grain::Week),
-        bucket_start(as_of, Grain::Month),
+        bucket_start(as_of, Grain::Day, tz_min),
+        bucket_start(as_of, Grain::Week, tz_min),
+        bucket_start(as_of, Grain::Month, tz_min),
     );
     let sum = |from: &str| -> u64 {
         day_buckets
@@ -478,9 +486,10 @@ pub fn period_totals(day_buckets: &[Bucket], as_of: u64) -> (u64, u64, u64) {
     (sum(&day), sum(&week), sum(&month))
 }
 
-/// The first ms of the UTC day 29 days before the day of `as_of`: where `daily_30` starts.
-pub fn daily_30_since(as_of: u64) -> u64 {
-    (as_of / DAY_MS).saturating_sub(29) * DAY_MS
+/// The first ms of the local day 29 days before the day of `as_of`: where `daily_30` starts.
+pub fn daily_30_since(as_of: u64, tz_min: i32) -> u64 {
+    let off = i64::from(tz_min) * 60_000;
+    ((local_day(as_of, tz_min) - 29).max(0) * DAY_MS as i64 - off).max(0) as u64
 }
 
 #[cfg(test)]
@@ -615,6 +624,7 @@ mod tests {
                 release: None,
                 since: 0,
                 as_of,
+                tz_min: 0,
             },
         )
     }
@@ -723,10 +733,10 @@ mod tests {
     #[test]
     fn buckets_start_on_utc_days_mondays_and_first_of_month() {
         let ms = at(2026, 12, 6, 23); // a Sunday
-        assert_eq!(bucket_start(ms, Grain::Day), "2026-12-06");
-        assert_eq!(bucket_start(ms, Grain::Week), "2026-11-30");
-        assert_eq!(bucket_start(ms, Grain::Month), "2026-12-01");
-        assert_eq!(bucket_start(0, Grain::Week), "1969-12-29");
+        assert_eq!(bucket_start(ms, Grain::Day, 0), "2026-12-06");
+        assert_eq!(bucket_start(ms, Grain::Week, 0), "2026-11-30");
+        assert_eq!(bucket_start(ms, Grain::Month, 0), "2026-12-01");
+        assert_eq!(bucket_start(0, Grain::Week, 0), "1969-12-29");
     }
 
     fn day(start: &str, n: u64) -> Bucket {
@@ -740,12 +750,30 @@ mod tests {
     fn daily_30_runs_oldest_first_and_ends_today() {
         // 2026-12-02 12:00 UTC.
         let as_of = 20_789 * DAY_MS + 12 * 3_600_000;
-        let v = daily_30(&[day("2026-12-02", 4), day("2026-11-03", 2)], as_of);
+        let v = daily_30(&[day("2026-12-02", 4), day("2026-11-03", 2)], as_of, 0);
         assert_eq!(v.len(), 30);
         assert_eq!(v[29], 4);
         assert_eq!(v[0], 2);
         assert_eq!(v.iter().sum::<u32>(), 6);
-        assert_eq!(date_of(daily_30_since(as_of)), "2026-11-03");
+        assert_eq!(date_of(daily_30_since(as_of, 0), 0), "2026-11-03");
+    }
+
+    #[test]
+    fn a_download_at_local_2330_and_one_at_0030_fall_in_different_days() {
+        // Local zone UTC-8: 23:30 on 2026-12-01 local is 07:30 UTC on 12-02; 00:30 local on
+        // 12-02 is 08:30 UTC. Both are on 12-02 in UTC, but two days locally.
+        let tz = -480;
+        let a = 20_789 * DAY_MS + 7 * 3_600_000 + 30 * 60_000;
+        let b = 20_789 * DAY_MS + 8 * 3_600_000 + 30 * 60_000;
+        assert_eq!(
+            bucket_start(a, Grain::Day, 0),
+            bucket_start(b, Grain::Day, 0)
+        );
+        assert_eq!(bucket_start(a, Grain::Day, tz), "2026-12-01");
+        assert_eq!(bucket_start(b, Grain::Day, tz), "2026-12-02");
+        assert_eq!(date_of(daily_30_since(b, tz), tz), "2026-11-03");
+        // 08:30 UTC is local midnight + 30 min: the local day's first ms is 08:00 UTC.
+        assert_eq!(daily_30_since(b, tz) % DAY_MS, 8 * 3_600_000);
     }
 
     #[test]
@@ -759,8 +787,8 @@ mod tests {
             day("2026-11-29", 8),
             day("2026-10-31", 16),
         ];
-        assert_eq!(period_totals(&b, as_of), (1, 7, 3));
-        assert_eq!(period_totals(&[], as_of), (0, 0, 0));
+        assert_eq!(period_totals(&b, as_of, 0), (1, 7, 3));
+        assert_eq!(period_totals(&[], as_of, 0), (0, 0, 0));
     }
 
     #[test]

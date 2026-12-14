@@ -179,10 +179,13 @@ pub fn lost_cause(v: &View) -> String {
     t
 }
 
-/// `HH:MM` (UTC) of a time in ms since the epoch.
+/// `HH:MM` local time of a time in ms since the epoch (`HH:MM UTC` on a UTC machine).
 fn clock_hm(ms: u64) -> String {
-    let m = ms / 60_000 % 1440;
-    format!("{:02}:{:02}Z", m / 60, m % 60)
+    clock_hm_tz(ms, crate::localtime::offset_min_at(ms))
+}
+
+fn clock_hm_tz(ms: u64, tz_min: i32) -> String {
+    mason_core::local_time::hm(ms, tz_min)
 }
 
 /// Run `cmd` through `sh -c` with the limit; how it ended, as text. Blocking.
@@ -1601,11 +1604,7 @@ pub fn keychain_alerts(
             let command = sg.unlock()?;
             let restarted = note_boot(&r.nid, sg.boot_secs);
             let since = if sg.locked_since > 0 {
-                format!(
-                    " since {:02}:{:02} UTC",
-                    sg.locked_since / 3600 % 24,
-                    sg.locked_since / 60 % 60
-                )
+                format!(" since {}", crate::node_doctor::hhmm(sg.locked_since))
             } else {
                 String::new()
             };
@@ -2433,6 +2432,13 @@ pub async fn settings(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_since_clock_follows_the_offset() {
+        assert_eq!(super::clock_hm_tz(15 * 3_600_000, 0), "15:00 UTC");
+        assert_eq!(super::clock_hm_tz(15 * 3_600_000, 330), "20:30");
+        assert_eq!(super::clock_hm_tz(15 * 3_600_000, -480), "07:00");
+    }
+
+    #[test]
     fn a_suite_waits_for_the_first_poll_only_with_nodes_paired_and_inside_the_bound() {
         assert!(must_wait_for_first_poll(1, false, 0));
         assert!(!must_wait_for_first_poll(0, false, 0), "no nodes");
@@ -2730,7 +2736,9 @@ mod tests {
             "{a:?}"
         );
         assert!(a[0].2.contains("connection refused") && a[0].2.contains("local relay"));
-        assert!(a[0].2.contains("since 18:58"), "{a:?}");
+        // The clock is the owner's local time (whatever zone the test runs in).
+        let since = format!("since {}", super::clock_hm(18 * 3_600_000 + 58 * 60_000));
+        assert!(a[0].2.contains(&since), "{a:?}");
         let far = View {
             addr: Some("10.0.0.5:7425".into()),
             ..View::default()

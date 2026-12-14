@@ -12,6 +12,36 @@ pub fn world_clones() -> usize {
     CLONES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+thread_local! {
+    static ACTIVITY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many tasks `World::refresh` has recomputed on this thread. For tests that
+/// prove an event does not walk every task.
+pub fn activity_checks() -> usize {
+    ACTIVITY_CHECKS.with(|c| c.get())
+}
+
+/// Where `refresh` looks, so it need not walk every task. Both maps may hold
+/// stale entries (extra candidates are harmless) but never miss a live one.
+/// Never part of a world's identity: two worlds are equal whatever they index.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RefreshIndex {
+    /// Blocker to the tasks that name it as a blocker.
+    blocked_by: BTreeMap<TaskId, BTreeSet<TaskId>>,
+    /// Not-before time to the tasks waiting for it.
+    waking: BTreeMap<Timestamp, BTreeSet<TaskId>>,
+}
+
+impl PartialEq for RefreshIndex {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for RefreshIndex {}
+
+type Update = (TaskId, Option<BTreeSet<TaskId>>, Activity);
+
 impl Clone for World {
     fn clone(&self) -> Self {
         CLONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -32,6 +62,7 @@ impl Clone for World {
             next_plan: self.next_plan,
             owner_actions: self.owner_actions.clone(),
             owner_ticks: self.owner_ticks.clone(),
+            index: self.index.clone(),
         }
     }
 }
@@ -60,11 +91,50 @@ pub struct World {
     pub owner_actions: BTreeMap<TaskId, Vec<ActionItem>>,
     /// The checklist item names the owner ticked by hand, per owner-action task.
     pub owner_ticks: BTreeMap<TaskId, BTreeSet<String>>,
+    pub(crate) index: RefreshIndex,
+}
+
+/// The counters a world allocates ids from, so a snapshot can carry them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldCounters {
+    pub next_task: u64,
+    pub next_run: u64,
+    pub next_decision: u64,
+    pub next_release: u64,
+    pub next_plan: u64,
 }
 
 impl World {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The id counters, for a snapshot.
+    pub fn counters(&self) -> WorldCounters {
+        WorldCounters {
+            next_task: self.next_task,
+            next_run: self.next_run,
+            next_decision: self.next_decision,
+            next_release: self.next_release,
+            next_plan: self.next_plan,
+        }
+    }
+
+    /// Task to its open step run, for a snapshot.
+    pub fn open_runs(&self) -> &BTreeMap<TaskId, StepRunId> {
+        &self.open_runs
+    }
+
+    /// Put back the state a snapshot carries and rebuild the refresh index. The
+    /// open-run index must agree with the step runs; `check_invariants` says.
+    pub fn restore(&mut self, counters: WorldCounters, open_runs: BTreeMap<TaskId, StepRunId>) {
+        self.next_task = counters.next_task;
+        self.next_run = counters.next_run;
+        self.next_decision = counters.next_decision;
+        self.next_release = counters.next_release;
+        self.next_plan = counters.next_plan;
+        self.open_runs = open_runs;
+        self.reindex();
     }
 
     /// The one place activity is decided. Called for every task after every
@@ -91,12 +161,28 @@ impl World {
         }
     }
 
-    /// Release landed blockers and recompute every activity, changing only the
-    /// tasks that differ (no task is copied). Returns the queued tasks that just
-    /// became claimable, and every task it changed.
-    pub(crate) fn refresh(&mut self, changed: &mut Vec<TaskId>) -> Vec<TaskId> {
-        let mut updates: Vec<(TaskId, Option<BTreeSet<TaskId>>, Activity)> = vec![];
+    /// Rebuild the refresh index from the tasks. A world that was not built by
+    /// reducing events from empty (a loaded snapshot) must call this once.
+    pub fn reindex(&mut self) {
+        let mut idx = RefreshIndex::default();
         for t in self.tasks.values() {
+            for b in &t.blockers {
+                idx.blocked_by.entry(*b).or_default().insert(t.id);
+            }
+            if let Some(nb) = t.not_before {
+                if nb > self.now {
+                    idx.waking.entry(nb).or_default().insert(t.id);
+                }
+            }
+        }
+        self.index = idx;
+    }
+
+    /// What a refresh would change for `ids` (every task when `None`): the
+    /// blockers to drop and the new activity, for each task that differs.
+    fn updates(&self, ids: Option<&BTreeSet<TaskId>>) -> Vec<Update> {
+        let mut updates: Vec<Update> = vec![];
+        let mut one = |t: &Task| {
             let released = if t
                 .blockers
                 .iter()
@@ -119,11 +205,72 @@ impl World {
             if released.is_some() || act != t.activity {
                 updates.push((t.id, released, act));
             }
+        };
+        match ids {
+            None => self.tasks.values().for_each(&mut one),
+            Some(ids) => {
+                ACTIVITY_CHECKS.with(|c| c.set(c.get() + ids.len()));
+                ids.iter()
+                    .filter_map(|id| self.tasks.get(id))
+                    .for_each(&mut one)
+            }
         }
+        updates
+    }
+
+    /// Release landed blockers and recompute the activity of the tasks an event
+    /// can have changed, changing only the tasks that differ (no task is
+    /// copied). On entry `changed` holds the tasks the event itself touched; the
+    /// tasks that wait on one of them as a blocker, and the queued tasks whose
+    /// not-before time has now passed, are recomputed too. Returns the queued
+    /// tasks that just became claimable, and every task it changed. A debug
+    /// build checks the result against a walk of every task.
+    pub(crate) fn refresh(&mut self, changed: &mut Vec<TaskId>) -> Vec<TaskId> {
+        let mut cand: BTreeSet<TaskId> = changed.iter().copied().collect();
+        for id in changed.iter() {
+            if let Some(t) = self.tasks.get(id) {
+                for b in &t.blockers {
+                    self.index.blocked_by.entry(*b).or_default().insert(*id);
+                }
+                if let Some(nb) = t.not_before {
+                    if nb > self.now {
+                        self.index.waking.entry(nb).or_default().insert(*id);
+                    }
+                }
+            }
+            if let Some(deps) = self.index.blocked_by.get(id) {
+                cand.extend(deps.iter().copied());
+            }
+        }
+        let due: Vec<Timestamp> = self
+            .index
+            .waking
+            .range(..=self.now)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in due {
+            if let Some(ids) = self.index.waking.remove(&k) {
+                cand.extend(ids);
+            }
+        }
+        let updates = self.updates(Some(&cand));
+        debug_assert_eq!(
+            updates,
+            self.updates(None),
+            "narrowed refresh differs from the full walk"
+        );
         let mut woken = vec![];
         for (id, released, act) in updates {
             let t = self.tasks.get_mut(&id).expect("id from tasks");
             if let Some(kept) = released {
+                for b in t.blockers.iter().filter(|b| !kept.contains(b)) {
+                    if let Some(set) = self.index.blocked_by.get_mut(b) {
+                        set.remove(&id);
+                        if set.is_empty() {
+                            self.index.blocked_by.remove(b);
+                        }
+                    }
+                }
                 t.blockers = kept;
             }
             if t.state == State::Queued

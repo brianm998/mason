@@ -69,7 +69,7 @@ uses = { compile = 1 }
 "#;
 
 fn github_batch(suites: &str) -> (W, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    let (url, n) = crate::landing::silent_github();
+    let (url, n, _server) = crate::landing::silent_github();
     std::env::set_var("MASON_T943_TOKEN", "x");
     let extra = move |_: &support::Scratch| {
         format!(

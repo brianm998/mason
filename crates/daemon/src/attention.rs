@@ -1801,6 +1801,8 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
             .unwrap_or_default(),
     ));
     out.extend(crate::downtime::alerts(d));
+    out.extend(crate::clock::alerts(d));
+    out.extend(crate::announce::alerts(d));
     out.extend(crate::covmap::alerts(d));
     out.extend(crate::exitcov_job::alerts(d));
     out.extend(crate::update_plan::alerts(d));

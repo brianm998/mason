@@ -156,6 +156,17 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.owner-work-badge]
+description = "A decision-card option whose who is owner or both shows a red filled YOU DO THIS badge before its number and a red outline while not selected; a card with one shows the line \"Options marked YOU DO THIS are work you do yourself. Picking one opens instructions and a chat for help; MASON waits until you press Done.\" above its options; picking one (click, Return or number key) always opens the Instructions dialog and never sends an answer, with a Get help chat from the start and a Done that sends the plain answer when the option has no steps; while the dialog was opened and not sent the task's sidebar row and the Needs-you list say \"waiting on you: <label>\" in red with Open instructions"
+platform_reason = "The phone and iPad apps have no agent sessions, and the Compose monitor has not drawn the badge yet"
+swift = "done"
+compose = "todo"
+ios = "difference"
+ios_ipad = "ipad.agent-sessions"
+ios_iphone = "phone.agent-sessions"
+android = "todo"
+android_reason = "The Android monitor shares the Compose card"
+
 [feature.decision-card-refusals]
 description = "A decision card never swallows a click: a refused answer shows its reason under the options and above the evidence, the pressed option's row shows Sending answer... while the other options and send controls are disabled, a second command for a task with one pending says Still waiting for <label> on this task, and a command with no result after 30 s becomes an error and frees the control"
 platform_reason = "Only the Android monitor is left: its phone card still draws no refusal"
@@ -775,6 +786,15 @@ compose = "done"
 ios = "done"
 android = "n/a"
 android_reason = "A phone has no side panel to drag wider: the sidebar is its own screen"
+
+[feature.sidebar-toggle]
+description = "The left panel is hidden and shown again by a sidebar button at the leading edge of the top bar and by View > Hide Sidebar / Show Sidebar (Ctrl+Cmd+S on a Mac, Ctrl+B elsewhere); the choice and the panel width are remembered, and a tile click or search shows the panel first"
+swift = "done"
+compose = "done"
+ios = "n/a"
+android = "n/a"
+platform_reason = "The iPad's NavigationSplitView already has the system sidebar button and the iPhone has no sidebar"
+android_reason = "A phone has no side panel: the sidebar is its own screen"
 
 [feature.phone-tab-layout]
 description = "On an iPhone the app is a tab bar (Home, Tasks, Landing, More) with search and an attention badge on the tab"

@@ -230,11 +230,11 @@ fn the_digest_counts_only_the_projects_own_flaky_suites() {
         })
         .unwrap();
     d.store
-        .record_flaky("own-suite", "a", mine.0, now_ms())
+        .record_flaky("own-suite", "a", mine.0, now_ms(), false)
         .unwrap();
     // A flake from a task that belongs to no project of this name.
     d.store
-        .record_flaky("cargo-workspace", "b", 999_999, now_ms())
+        .record_flaky("cargo-workspace", "b", 999_999, now_ms(), false)
         .unwrap();
     let dg = introspect::digest(d, Some("scratch"), 0, now_ms() + 1000);
     let text = dg.to_string();
@@ -279,7 +279,7 @@ fn a_projects_digest_leaves_out_other_projects_triage_flakes_and_global_blocks()
         .unwrap();
     // A flake a landing batch of the other project recorded under this task's id.
     d.store
-        .record_flaky_in("test-gui", "T", task.0, Some("star"), now_ms())
+        .record_flaky_in("test-gui", "T", task.0, Some("star"), now_ms(), false)
         .unwrap();
     let to = now_ms() + 1000;
     let other = introspect::digest(d, Some("star"), 0, to);

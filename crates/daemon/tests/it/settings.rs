@@ -8,7 +8,6 @@ use crate::support;
 use mason_daemon::{attention, notify, Daemon};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::*;
@@ -16,14 +15,11 @@ use support::*;
 type Received = Arc<Mutex<Vec<(String, String)>>>;
 
 /// A webhook receiver on loopback: records each body and its signature header.
-fn receiver() -> (String, Received) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/hook", l.local_addr().unwrap());
+fn receiver() -> (String, Received, listener::Listener) {
     let got: Received = Arc::default();
     let g = got.clone();
-    std::thread::spawn(move || {
-        for s in l.incoming() {
-            let Ok(mut s) = s else { continue };
+    let (addr, server) = listener::Listener::start(move |connections| {
+        for mut s in connections {
             let mut buf = vec![];
             let mut chunk = [0u8; 4096];
             loop {
@@ -57,7 +53,7 @@ fn receiver() -> (String, Received) {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
     });
-    (url, got)
+    (format!("http://{addr}/hook"), got, server)
 }
 
 fn call(
@@ -283,7 +279,7 @@ fn a_valid_change_keeps_comments_and_is_live_for_what_is_admitted_next() {
 
 #[test]
 fn a_notify_route_change_is_used_by_the_next_tick() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let (s, d, owner) = world();
     std::fs::write(
         s.config_dir.join("notify.toml"),

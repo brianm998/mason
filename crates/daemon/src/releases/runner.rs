@@ -439,6 +439,19 @@ impl Runner {
             incoming: 0,
             log_path: String::new(),
         })?;
+        if let Some(reason) = job
+            .ci_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+        {
+            self.emit(EventKind::ReleaseCiOverrideRecorded {
+                project: job.project,
+                train: job.train.name.clone(),
+                build,
+                reason: reason.to_string(),
+            })?;
+        }
         let d = self.drive_to(job, build, verdict.err(), pause)?;
         Ok((build, version, tag, d))
     }
@@ -761,6 +774,17 @@ impl Runner {
         let base_red = self.host.base_red().map_err(before)?;
         let remote_sha = self.host.remote_sha().map_err(before)?;
         let reading = self.host.ci_reading(&local_sha).map_err(before)?;
+        // What MASON did to read it (a rerun of jobs that never got a runner) goes on record
+        // even when the gate then waits.
+        for line in &reading.notes {
+            self.emit(EventKind::ReleaseNotesDrafted {
+                project: r.project,
+                train: r.train.clone(),
+                build: r.build,
+                text: line.clone(),
+            })
+            .map_err(|e| before(e.to_string()))?;
+        }
         let facts = GateFacts {
             base_red,
             remote_sha,
