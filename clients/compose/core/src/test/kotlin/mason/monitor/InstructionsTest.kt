@@ -159,13 +159,25 @@ class InstructionsTest {
     }
 
     @Test
+    fun theStepsChatOpensOnTheCardsOneBasedOptionForALaterOption() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        val c = card()
+        val two = c.copy(options = c.options.map { it.copy(steps_version = 1, steps = listOf(step("marmot", "kick"))) })
+        m.openInstructions(3, two, 1)
+        m.writeToStepsChat("this step is wrong")
+        assertEquals("/cards/3/2/steps-session", sent.single().raw!!.path)
+    }
+
+    @Test
     fun theStepsChatOpensOnTheFirstMessage() {
         val m = MonitorModel()
         val sent = mutableListOf<mason.v1.Command>()
         m.sender = { sent += it }
         m.openInstructions(3, card(), 0)
         m.writeToStepsChat("this step is wrong")
-        assertEquals("/cards/3/0/steps-session", sent.single().raw!!.path)
+        assertEquals("/cards/3/1/steps-session", sent.single().raw!!.path)
         m.apply(ServerMessage(result = CommandResult(id = "steps-session:3", ok = true, json = """{"session":{"id":41}}""")))
         assertEquals(41L, m.instructions?.session)
         assertEquals(41L, m.ownerSessionDialog)
