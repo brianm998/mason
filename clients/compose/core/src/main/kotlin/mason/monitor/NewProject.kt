@@ -40,6 +40,10 @@ object NewProjectWords {
 
     fun steps(n: Int): String = "$n step${if (n == 1) "" else "s"} for you"
 
+    /** The Setup label: the open steps, or that all are done. */
+    fun stepsLabel(total: Int, open: Int): String =
+        if (open > 0) steps(open) else if (total == 1) "Step done" else "All $total steps done"
+
     fun checks(passed: Int, failed: Int): String = if (failed > 0) "$passed passed, $failed failed" else "$passed passed"
 
     /** The composer text a field's pencil puts in. */
@@ -157,6 +161,12 @@ data class NewProjectSteps(val version: Int = 0, val why: String = "", val steps
 
     /** Steps that are settled: passed, or skipped. */
     val passedCount: Int get() = steps.count { it.passed }
+
+    /** Steps still open: not passed and not skipped. */
+    val openCount: Int get() = steps.count { !it.passed }
+
+    /** The Setup label for these steps. */
+    val label: String get() = NewProjectWords.stepsLabel(steps.size, openCount)
 
     /** The steps with a check that keep Create from going ahead. */
     val blocking: List<NewProjectStep> get() = steps.filter { it.hasCheck && !it.passed }

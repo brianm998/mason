@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android
 
+import mason.monitor.PairRequest
 import mason.monitor.PairUrl
 import mason.monitor.PairedDaemon
 import mason.monitor.ServiceRecord
@@ -113,5 +114,29 @@ class PairingScreenTest {
         val e = assertFailsWith<PairingRefused> { parsePairAnswer(400, """{"error":"wrong code"}""", u) }
         assertEquals(400, e.status)
         assertEquals("wrong code", e.daemon)
+    }
+
+    @Test fun anAllowedRequestGoesToScanWithTheScanNowText() {
+        val s = PairingScreenState().choose(svc).requestAnswered(PairRequest.Answer.Allowed("viewer"))
+        assertEquals(PairingScreenState.Path.Scan, s.path)
+        assertEquals("Allowed. Scan the QR code now showing on your Mac.", s.notice)
+        assertEquals("", s.code)
+        assertFalse(s.canSubmit)
+    }
+
+    @Test fun aResponseWithACodeDoesNotPairAndSaysToUpdate() {
+        val s = PairingScreenState().choose(svc).requestAnswered(PairRequest.Answer.UpdateNeeded)
+        assertEquals("", s.code)
+        assertFalse(s.canSubmit)
+        assertEquals("Update MASON on the Mac, then scan the QR code from Settings > Devices > Pair a device…", s.error)
+    }
+
+    @Test fun theScanAndNearbyHelpStringsAppear() {
+        assertTrue(PairingScreenState.SCAN_HELP.contains("MASON > Settings > Devices > Pair a device…"))
+        assertTrue(PairingScreenState.SCAN_HELP.contains("`mason pair`"))
+        assertNull(PairingScreenState.nearbyHelp(0, 1))
+        assertNull(PairingScreenState.nearbyHelp(1, 30))
+        assertEquals(PairingScreenState.LAN_OFF_HELP, PairingScreenState.nearbyHelp(0, 6))
+        assertTrue(PairingScreenState.LAN_OFF_HELP.contains("LAN access may be off"))
     }
 }

@@ -11,6 +11,7 @@ static NO_KNOWN: mason_landing::resolve::Resolvers = mason_landing::resolve::Res
     migrations: Vec::new(),
     sorted_lines: Vec::new(),
     append_lines: Vec::new(),
+    sorted_rows: Vec::new(),
 };
 
 struct Fx {

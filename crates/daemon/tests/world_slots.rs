@@ -369,3 +369,94 @@ fn holder_lines_round_trip_through_the_lock_file() {
     drop(h);
     assert!(slots::holders(dir.path(), 2).is_empty());
 }
+
+/// A waiter outlasts the watchdog: its patience is the longest a holder may hold a world plus
+/// its margin, so a hung holder is killed before its waiters give up.
+#[test]
+fn a_waiters_patience_outlasts_the_hold_limit() {
+    use std::time::Duration;
+    let margin = support::WORLD_PATIENCE;
+    for max in [1, 60, 600, 3600] {
+        let max = Duration::from_secs(max);
+        assert!(slots::patience(margin, max) >= max + margin);
+    }
+    assert!(slots::patience(margin, slots::max_hold()) >= slots::max_hold() + margin);
+}
+
+#[test]
+fn the_hung_line_has_a_stable_format() {
+    assert_eq!(
+        slots::hung_line(1500, "it::a::b", 1),
+        "mason-world-hung 1500 it::a::b killed after 1 s"
+    );
+}
+
+/// A holder that exceeds the hold limit has its recorded child killed; one under it is left
+/// alone. The limit is a parameter, so the test needs no real minutes.
+#[test]
+fn a_hung_holder_has_its_recorded_child_killed_and_a_young_one_does_not() {
+    use std::time::Duration;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("hung::holder".into())
+        .spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let held = slots::try_take(dir.path(), 1).unwrap();
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("600");
+            let mut child = support::GroupChild::spawn(&mut cmd).unwrap();
+            slots::note_child(child.id());
+            // Under the limit: left alone.
+            let young = slots::kill_hung(Duration::from_secs(24 * 3600));
+            let alive = child.try_wait().unwrap().is_none();
+            // Past a tiny limit: killed, and only once.
+            std::thread::sleep(Duration::from_millis(20));
+            let first = slots::kill_hung(Duration::from_millis(1));
+            let status = child.wait().unwrap();
+            let second = slots::kill_hung(Duration::from_millis(1));
+            drop(held);
+            let _ = tx.send((young, alive, first, !status.success(), second));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(rx.recv().unwrap(), (0, true, 1, true, 0));
+}
+
+/// Run as a child of `the_hung_line_reaches_the_log`.
+#[test]
+fn hung_child() {
+    if std::env::var_os("MASON_HUNG_CHILD").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let _held = slots::try_take(dir.path(), 1).unwrap();
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("600");
+    let mut child = support::GroupChild::spawn(&mut cmd).unwrap();
+    slots::note_child(child.id());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(slots::kill_hung(std::time::Duration::from_millis(1)), 1);
+    let _ = child.wait();
+}
+
+#[test]
+fn the_hung_line_reaches_the_log() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "hung_child", "--test-threads=1"])
+        .env("MASON_HUNG_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let line = err
+        .lines()
+        .find(|l| l.starts_with("mason-world-hung "))
+        .unwrap_or_else(|| panic!("no hung line in {err}"));
+    let f: Vec<_> = line.split(' ').collect();
+    assert_eq!(f.len(), 7, "{line}");
+    assert!(f[1].parse::<u64>().is_ok(), "{line}");
+    assert_eq!(f[2], "hung_child", "{line}");
+    assert_eq!(&f[3..5], ["killed", "after"], "{line}");
+    assert!(f[5].parse::<u64>().is_ok() && f[6] == "s", "{line}");
+}

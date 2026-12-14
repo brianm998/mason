@@ -114,9 +114,27 @@ pub fn run_url(c: &CiNow) -> String {
 }
 
 pub fn to_proto(c: &CiNow) -> BatchCi {
+    to_proto_with(c, "")
+}
+
+/// [`to_proto`] for a project whose GitHub web base is `base`: the address is always set (the
+/// run's page once a workflow has one, else the Actions list of the CI ref), with its kind.
+pub fn to_proto_with(c: &CiNow, base: &str) -> BatchCi {
+    let found = run_url(c);
+    let (url, url_kind) = if !found.is_empty() {
+        (found, crate::github_links::RUN)
+    } else if !base.is_empty() {
+        (
+            crate::github_links::actions_url(base, &c.ci_ref),
+            crate::github_links::ACTIONS,
+        )
+    } else {
+        (String::new(), "")
+    };
     BatchCi {
         ci_ref: c.ci_ref.clone(),
-        url: run_url(c),
+        url,
+        url_kind: url_kind.into(),
         started_ms: c.started_ms,
         state: c.state.clone(),
         workflows: c
@@ -220,6 +238,32 @@ mod tests {
         assert_eq!(c.workflows[0].failed, 1);
         assert_eq!(to_proto(&c).url, "https://gh/run/1");
         assert!(b.get(8).is_none());
+    }
+
+    #[test]
+    fn the_address_is_always_set_with_a_base_and_becomes_the_run_page_once_found() {
+        let mut c = CiNow {
+            ci_ref: "mason/ci/star-b7-1".into(),
+            state: "queued".into(),
+            ..Default::default()
+        };
+        let b = "https://github.com/o/r";
+        let p = to_proto_with(&c, b);
+        assert_eq!(p.url_kind, "actions");
+        assert_eq!(
+            p.url,
+            "https://github.com/o/r/actions?query=branch%3Amason%2Fci%2Fstar-b7-1"
+        );
+        c.workflows = vec![w(1, 0, 0, 0, "https://github.com/o/r/actions/runs/5")];
+        let p = to_proto_with(&c, b);
+        assert_eq!(
+            (p.url_kind.as_str(), p.url.as_str()),
+            ("run", "https://github.com/o/r/actions/runs/5")
+        );
+        // A project that is not on GitHub has no link before the run is found.
+        c.workflows.clear();
+        assert_eq!(to_proto_with(&c, ""), to_proto(&c));
+        assert_eq!(to_proto(&c).url, "");
     }
 
     #[test]

@@ -11,5 +11,8 @@ publish = false
 mason-workspace-hack = { path = "../workspace-hack" }
 mason-core = { path = "../core" }
 
+[dev-dependencies]
+proptest = "1"
+
 [lints]
 workspace = true
