@@ -57,6 +57,10 @@ pub enum Decision {
     Drop(String),
 }
 
+/// Prefix of a resume row's `heads` that says why the batch kept nothing to resume from
+/// (`skipped:forced`, `skipped:stacked on #N`).
+pub const SKIPPED: &str = "skipped:";
+
 /// `task:head,task:head` as kept by the store.
 pub fn parse_heads(s: &str) -> Option<Vec<(u64, String)>> {
     let v: Vec<(u64, String)> = s
@@ -85,8 +89,12 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
             b.phase
         ));
     }
-    let r =
-        resume.ok_or("it kept no record to resume from (stacked, forced, or an older daemon)")?;
+    let r = resume.ok_or(
+        "it has no resume record (none was written by this or an older daemon, or it was pruned)",
+    )?;
+    if let Some(why) = r.heads.strip_prefix(SKIPPED) {
+        return Err(format!("it was {why}, so it kept no record to resume from"));
+    }
     let tasks = parse_heads(&r.heads).ok_or("its resume record could not be read")?;
     Ok(Offer {
         batch: b.id,
@@ -256,7 +264,15 @@ mod tests {
         );
         assert!(classify(&row("verifying", 1), None, 5)
             .unwrap_err()
-            .contains("no record"));
+            .contains("no resume record"));
+        let sk = ResumeRow {
+            heads: format!("{SKIPPED}stacked on #4"),
+            base: "b".into(),
+            slot: 1,
+        };
+        let e = classify(&row("verifying", 1), Some(&sk), 5).unwrap_err();
+        assert!(e.contains("stacked on #4"), "{e}");
+        assert!(!e.contains("older daemon"), "{e}");
     }
 
     #[test]

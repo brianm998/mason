@@ -83,6 +83,10 @@ fn repo_release_toml_build_and_workflows() {
                 file: ".github/workflows/ios-testflight.yml".into(),
                 required: true
             },
+            Workflow {
+                file: ".github/workflows/macos-testflight.yml".into(),
+                required: false
+            },
         ]
     );
     assert_eq!(g.version_input.as_deref(), Some("version"));

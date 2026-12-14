@@ -85,10 +85,21 @@ pub fn report_json(project: &str, as_of: Option<u64>, by: Grain, r: &Report) -> 
     }
     json!({
         "project": project, "as_of": as_of, "by": by.name(),
-        "tracking_since": r.tracking_since.map(date_of),
+        "tracking_since": r.tracking_since.map(local_date),
         "releases": releases, "buckets": buckets, "platforms": platforms,
         "before_tracking": r.before_tracking, "notes": r.notes,
     })
+}
+
+/// The local offset the day buckets use: the one at the last poll, so "today" is the owner's
+/// today. (Days either side of a DST change keep that offset; they shift by an hour at most.)
+fn tz_of(as_of: Option<u64>) -> i32 {
+    crate::localtime::offset_min_at(as_of.unwrap_or_else(crate::daemon::now_ms))
+}
+
+/// `YYYY-MM-DD` of `ms` in the local zone at that instant.
+fn local_date(ms: u64) -> String {
+    date_of(ms, crate::localtime::offset_min_at(ms))
 }
 
 fn classifier(cfg: Option<&Config>) -> impl Fn(&str) -> Classified + '_ {
@@ -177,6 +188,7 @@ pub fn load_report(d: &Daemon, project: &str, q: &Query) -> Result<Loaded, Error
             release: q.release.as_deref(),
             since: q.since,
             as_of: as_of.unwrap_or(0),
+            tz_min: tz_of(as_of),
         },
     );
     Ok(Loaded {
@@ -236,7 +248,7 @@ pub fn downloads_view(d: &Daemon, project: &str, by: &str, other: bool) -> pb::D
         project: project.into(),
         by: l.by.name().into(),
         as_of_ms: l.as_of.unwrap_or(0),
-        tracking_since: r.tracking_since.map(date_of).unwrap_or_default(),
+        tracking_since: r.tracking_since.map(local_date).unwrap_or_default(),
         releases: r
             .releases
             .iter()
@@ -334,7 +346,8 @@ pub fn numbers(d: &Daemon, project: &str) -> Option<Numbers> {
     let l = load_report(d, project, &all).ok()?;
     let as_of = l.as_of.unwrap_or(0);
     let tracking = l.report.tracking_since.unwrap_or(0);
-    let since = daily_30_since(as_of);
+    let tz = tz_of(l.as_of);
+    let since = daily_30_since(as_of, tz);
     // The project line counts what the Downloads page lists by default: CI data and prebuilt
     // libraries ("other") are left out.
     let mut out = Numbers::default();
@@ -347,7 +360,7 @@ pub fn numbers(d: &Daemon, project: &str) -> Option<Numbers> {
             total: one.report.releases.iter().map(|r| r.total).sum(),
             last_7d: one.report.releases.iter().map(|r| r.last_7d).sum(),
             last_30d: one.report.releases.iter().map(|r| r.last_30d).sum(),
-            daily_30: daily_30(&one.report.buckets, as_of),
+            daily_30: daily_30(&one.report.buckets, as_of, tz),
             as_of,
             tracking_since: tracking,
         };
@@ -361,7 +374,7 @@ pub fn numbers(d: &Daemon, project: &str) -> Option<Numbers> {
         let Ok(one) = load_report(d, project, &q) else {
             continue;
         };
-        let (day, week, month) = period_totals(&one.report.buckets, as_of);
+        let (day, week, month) = period_totals(&one.report.buckets, as_of, tz);
         out.tags.insert(
             rel.tag.clone(),
             TagNumbers {
@@ -401,7 +414,7 @@ pub fn numbers(d: &Daemon, project: &str) -> Option<Numbers> {
                 total: one.report.releases.iter().map(|r| r.total).sum(),
                 last_7d: one.report.releases.iter().map(|r| r.last_7d).sum(),
                 last_30d: one.report.releases.iter().map(|r| r.last_30d).sum(),
-                daily_30: daily_30(&one.report.buckets, as_of),
+                daily_30: daily_30(&one.report.buckets, as_of, tz),
                 as_of,
                 tracking_since: tracking,
             },

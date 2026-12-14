@@ -402,14 +402,15 @@ fn relabelling_a_split_issue_imports_nothing_and_it_is_not_a_candidate() {
 }
 
 #[test]
-fn closing_the_issue_cancels_the_children_that_have_not_landed() {
+fn closing_the_issue_leaves_the_outside_children_for_the_owner_to_cancel() {
     let w = setup(false);
     let k = approve(&w);
     land(&w.d, k[0]);
     sync(&w.d, w.pid, false, &[issue(7, false, &["mason"])]);
     assert_eq!(st(&w.d, k[0]), State::Landed);
-    assert_eq!(st(&w.d, k[1]), State::Canceled);
-    assert_eq!(st(&w.d, k[2]), State::Canceled);
+    // The children are outside-trust: a close by the reporter is an alert, not a cancel.
+    assert_ne!(st(&w.d, k[1]), State::Canceled);
+    assert_ne!(st(&w.d, k[2]), State::Canceled);
 }
 
 #[test]
