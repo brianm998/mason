@@ -1040,6 +1040,17 @@ impl SuiteSpec {
 
 /// The template's `landing.toml` with the chosen mode and base.
 pub fn render_landing_toml(workflow: Workflow, landing: Landing, base: &str) -> String {
+    render_landing_toml_with(workflow, landing, base, &[])
+}
+
+/// As [`render_landing_toml`], and when the template has no `[[tier]]` and suites were kept, a
+/// `[[tier]] name = "batch"` naming them, so the landing tests the merged tree.
+pub fn render_landing_toml_with(
+    workflow: Workflow,
+    landing: Landing,
+    base: &str,
+    suites: &[SuiteSpec],
+) -> String {
     let mut out = String::new();
     let mut wrote = false;
     for l in workflow.landing_toml().lines() {
@@ -1059,6 +1070,13 @@ pub fn render_landing_toml(workflow: Workflow, landing: Landing, base: &str) -> 
             out.push_str(l);
             out.push('\n');
         }
+    }
+    if !suites.is_empty() && !workflow.landing_toml().contains("[[tier]]") {
+        let names: Vec<String> = suites.iter().map(|s| format!("{:?}", s.name)).collect();
+        out.push_str(&format!(
+            "\n# Tests the merged tree before the base branch moves.\n[[tier]]\nname = \"batch\"\nsuites = [{}]\n",
+            names.join(", ")
+        ));
     }
     out
 }
@@ -1724,6 +1742,28 @@ mod tests {
                 assert_eq!(c.base.as_deref(), Some("develop"));
             }
         }
+    }
+
+    #[test]
+    fn a_direct_landing_gets_a_batch_tier_naming_the_kept_suites() {
+        let suite = SuiteSpec {
+            name: "unit".into(),
+            command: "true".into(),
+            parser: "exit".into(),
+            pass_regex: None,
+            fail_regex: None,
+            min_tests: 0,
+        };
+        let t = render_landing_toml_with(
+            Workflow::SoloFast,
+            Landing::Direct,
+            "main",
+            std::slice::from_ref(&suite),
+        );
+        let c = mason_landing::config::parse(&t).unwrap();
+        assert_eq!(c.batch_suites().unwrap(), ["unit"]);
+        let none = render_landing_toml_with(Workflow::SoloFast, Landing::Direct, "main", &[]);
+        assert!(!none.contains("[[tier]]"));
     }
 
     #[test]

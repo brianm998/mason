@@ -55,7 +55,18 @@ final class HostsSnapshotTests: XCTestCase {
         XCTAssertNil(render(HostsSection(model: MonitorModel()), name: "hosts-none", bare: true))
     }
 
-    func testThePhoneLayoutRendersAndExpandingChangesIt() throws {
+    func testTheCardsAreOnePerTaskAndPlainForARunNoTaskOwns() throws {
+        let m = try model()
+        let cards = Hosts.cards(m.home!.hosts[1])
+        XCTAssertEqual(cards.tasks.count, 1)
+        XCTAssertEqual(cards.other.count, 1)
+        XCTAssertTrue(Hosts.cards(m.home!.hosts[0]).tasks.isEmpty)
+        let h = m.home!.hosts
+        XCTAssertEqual("hosts:card:\(h[1].name):\(cards.tasks[0].row.id)", "hosts:card:marmot:7")
+        XCTAssertNotNil(render(HostsSection(model: m), name: "hosts-cards"))
+    }
+
+    func testThePhoneLayoutRendersCardsNotDisclosures() throws {
         let m = try model()
         let phone = render(HostsSection(model: m, compact: true), name: "hosts-phone", width: 375)
         XCTAssertNotNil(phone)

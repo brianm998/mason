@@ -100,6 +100,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var lanStatus by mutableStateOf<LanStatus?>(null)
     var devices by mutableStateOf<DeviceList?>(null)
     var pairOffer by mutableStateOf<PairOffer?>(null)
+    /** Set when this monitor's Allow on a pairing request worked: the role the "Pair a device" dialog opens with. */
+    var pairSheetRole by mutableStateOf<String?>(null)
     var devicesNotice by mutableStateOf<String?>(null)
     var lastSeq by mutableStateOf(0L)
     /** Highest seq of a view update actually applied; events and stale views never move it. */
@@ -361,6 +363,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
     /** The panel's width before text-zoom scaling; always inside the token limits. */
     var sidebarBase by mutableStateOf(clampSidebar(prefs.double(KEY_SIDEBAR) ?: MasonTokens.sizeSidebarWidth.toDouble()))
+        private set
+    /** The left panel is hidden (View > Hide Sidebar); the stored width is kept. */
+    var sidebarHidden by mutableStateOf(prefs.bool(KEY_SIDEBAR_HIDDEN) ?: false)
         private set
     var muted by mutableStateOf(prefs.bool(KEY_MUTE) ?: false)
         private set
@@ -691,6 +696,20 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         prefs.setDouble(KEY_SIDEBAR, c)
     }
 
+    /** Hides or shows the left panel and stores the choice; the width is untouched. */
+    fun toggleSidebar() {
+        sidebarHidden = !sidebarHidden
+        prefs.setBool(KEY_SIDEBAR_HIDDEN, sidebarHidden)
+    }
+
+    /** The menu item and tooltip text for the toggle. */
+    val sidebarToggleTitle: String get() = if (sidebarHidden) "Show Sidebar" else "Hide Sidebar"
+
+    /** Shows the panel before an action that navigates inside it. */
+    fun showSidebar() {
+        if (sidebarHidden) toggleSidebar()
+    }
+
     private var cardWidths by mutableStateOf(mapOf<String, Double>())
 
     /** A landing card's width: the project's own when it was dragged, else a bit wider than the panel. */
@@ -773,6 +792,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** Clicking a tile expands its section and scrolls to it. */
     fun reveal(state: String) {
         setExpanded(state, true)
+        showSidebar()
         scrollTarget = state
     }
 
@@ -1570,6 +1590,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     }
 
     fun closePairing() { pairOffer = null }
+    /** The dialog an Allow on a pairing request opened was dismissed. */
+    fun closePairSheet() { pairSheetRole = null; pairOffer = null }
 
     fun revokeDevice(id: Long) {
         devicesNotice = null
@@ -1761,6 +1783,14 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             if (r.id == "lan" && r.ok) lanStatus = LanStatus.parse(r.json)
             LandingPageData.onResult(this, r)
             if (r.id == "devices" && r.ok) devices = DeviceList.parse(r.json)
+            if (r.id.startsWith("pair-allow:")) {
+                if (r.ok) {
+                    // The request is a doorbell: this monitor makes the code and shows the QR.
+                    pairSheetRole = if (r.id.removePrefix("pair-allow:") == "owner") "owner" else "viewer"
+                    issuePairCode(pairSheetRole ?: "viewer")
+                } else devicesNotice = r.error
+            }
+            if (r.id == "pair-mute") devicesNotice = if (r.ok) PairRequest.MUTED_NOTICE else r.error
             if (r.id == "pair-code") {
                 if (r.ok) {
                     pairOffer = PairOffer.parse(r.json, System.currentTimeMillis())
@@ -1927,6 +1957,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val KEY_GRAPH_VERTICAL = "graphVertical"
         const val KEY_HIDDEN_VOLUMES = "disk.hidden"
         const val KEY_SIDEBAR = "sidebarWidth"
+        const val KEY_SIDEBAR_HIDDEN = "sidebarHidden"
         /** Text zoom stops scaling the panel here, as before. */
         const val SIDEBAR_SCALE_CAP = 1.5
         fun clampSidebar(w: Double): Double =

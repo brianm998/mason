@@ -85,14 +85,15 @@ fun DevicesSection(model: MonitorModel) {
 
 /** The pairing dialog: a role, a QR code, the code in large type, the hosts and a countdown that offers a new code when it runs out. While it is open the device list is re-read every 3 s. */
 @Composable
-private fun PairDialog(model: MonitorModel, onClose: () -> Unit) {
+internal fun PairDialog(model: MonitorModel, startsAsViewer: Boolean = false, onClose: () -> Unit) {
     val theme = LocalTheme.current
-    var viewer by remember { mutableStateOf(false) }
+    var viewer by remember { mutableStateOf(startsAsViewer) }
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     val clipboard = LocalClipboardManager.current
     val role = if (viewer) "viewer" else "owner"
     LaunchedEffect(Unit) {
-        if (model.pairOffer == null) model.issuePairCode(role)
+        // An Allow on a pairing request already asked for the code this dialog shows.
+        if (model.pairOffer == null && model.pairSheetRole == null) model.issuePairCode(role)
         var tick = 0
         while (true) {
             delay(1000)
