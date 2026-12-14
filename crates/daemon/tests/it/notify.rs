@@ -61,6 +61,7 @@ fn start(s: &Scratch) -> Arc<Daemon> {
         c.owner_names = vec!["brian".into()];
         // The watcher is not what is under test: the dispatcher is ticked by hand.
         c.reload_interval = Duration::from_secs(3600);
+        c.speech_sound_player = None;
     })
 }
 
@@ -415,6 +416,7 @@ fn a_speech_command_that_hangs_is_killed_and_does_not_delay_the_tick() {
     let d = s.start_with(|c| {
         c.owner_names = vec!["brian".into()];
         c.reload_interval = Duration::from_secs(3600);
+        c.speech_sound_player = None;
         c.speech_timeout = Duration::from_millis(500);
     });
     let started = s.root.path().join("started.txt");
