@@ -28,11 +28,17 @@ pub struct Resolvers {
     pub sorted_lines: Vec<String>,
     /// Append-only text lists (`scripts/exit/weights.txt`).
     pub append_lines: Vec<String>,
+    /// Tab-separated tables with a header line and rows sorted by their first column
+    /// (`docs/exit-scripts/census.tsv`).
+    pub sorted_rows: Vec<String>,
 }
 
 impl Resolvers {
     pub fn is_empty(&self) -> bool {
-        self.migrations.is_empty() && self.sorted_lines.is_empty() && self.append_lines.is_empty()
+        self.migrations.is_empty()
+            && self.sorted_lines.is_empty()
+            && self.append_lines.is_empty()
+            && self.sorted_rows.is_empty()
     }
 }
 
@@ -154,6 +160,52 @@ pub fn sorted_union(base: &str, ours: &str, theirs: &str) -> Option<String> {
     Some(out.concat())
 }
 
+/// Merge a table with a header line and rows keyed by their first tab-separated column. The
+/// header must be the same on all three sides (else `None`). Rows either side added, changed
+/// or removed since `base` are applied; when both changed the same key differently the
+/// task's row wins (`task_ours`: stage 2 is the task), which is a regenerated row anyway.
+/// The rows come out sorted by key.
+pub fn sorted_rows(base: &str, ours: &str, theirs: &str, task_ours: bool) -> Option<String> {
+    use std::collections::BTreeMap;
+    let split = |s: &'_ str| -> Option<(String, BTreeMap<String, String>)> {
+        let mut it = s.lines();
+        let head = it.next()?.to_string();
+        let mut m = BTreeMap::new();
+        for l in it.filter(|l| !l.trim().is_empty()) {
+            m.insert(l.split('\t').next()?.to_string(), l.to_string());
+        }
+        Some((head, m))
+    };
+    let (hb, b) = if base.is_empty() {
+        split(ours).map(|(h, _)| (h, BTreeMap::new()))?
+    } else {
+        split(base)?
+    };
+    let (ho, o) = split(ours)?;
+    let (ht, t) = split(theirs)?;
+    if ho != hb || ht != hb {
+        return None;
+    }
+    let (first, second) = if task_ours { (&t, &o) } else { (&o, &t) };
+    let mut out = b.clone();
+    for side in [first, second] {
+        for (k, v) in side {
+            if b.get(k) != Some(v) {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        for k in b.keys().filter(|k| !side.contains_key(*k)) {
+            out.remove(k);
+        }
+    }
+    let mut text = format!("{hb}\n");
+    for v in out.values() {
+        text.push_str(v);
+        text.push('\n');
+    }
+    Some(text)
+}
+
 /// Every non-blank line either side added to `base` is in `merged` (the resolver's own
 /// dropped-lines check; the pipeline's audit still runs after it).
 pub fn keeps_added(base: &str, ours: &str, theirs: &str, merged: &str) -> bool {
@@ -192,6 +244,10 @@ pub fn merge_file(
         BaseSide::Ours => (ours, theirs),
         BaseSide::Theirs => (theirs, ours),
     };
+    if matches(&r.sorted_rows, path) {
+        // A row both sides changed keeps the task's: the other is regenerated, not lost.
+        return sorted_rows(base, ours, theirs, side == BaseSide::Theirs);
+    }
     let merged = if matches(&r.migrations, path) || matches(&r.append_lines, path) {
         append_both(base, b_first, b_second)?
     } else if matches(&r.sorted_lines, path) {
@@ -264,6 +320,40 @@ pub fn session_prompt(wt: &Path, merge_base: &str, base_ref: &str, files: &[Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const H: &str = "script\tclass\n";
+
+    #[test]
+    fn census_rows_from_two_branches_merge_under_one_header() {
+        let base = format!("{H}s1.sh\ta\ns9.sh\ta\n");
+        let task = format!("{H}s1.sh\ta\ns5.sh\tb\ns9.sh\ta\n");
+        let dev = format!("{H}s1.sh\ta\ns3.sh\tc\ns9.sh\ta\n");
+        let want = format!("{H}s1.sh\ta\ns3.sh\tc\ns5.sh\tb\ns9.sh\ta\n");
+        assert_eq!(sorted_rows(&base, &task, &dev, true), Some(want.clone()));
+        assert_eq!(sorted_rows(&base, &dev, &task, false), Some(want));
+    }
+
+    #[test]
+    fn the_same_census_key_keeps_one_row_the_tasks() {
+        let base = H.to_string();
+        let task = format!("{H}s5.sh\tmine\n");
+        let dev = format!("{H}s5.sh\ttheirs\n");
+        assert_eq!(
+            sorted_rows(&base, &task, &dev, true),
+            Some(format!("{H}s5.sh\tmine\n"))
+        );
+        assert_eq!(
+            sorted_rows(&base, &dev, &task, false),
+            Some(format!("{H}s5.sh\tmine\n"))
+        );
+    }
+
+    #[test]
+    fn a_changed_census_header_is_not_resolved() {
+        let base = format!("{H}s1.sh\ta\n");
+        let task = "script\tclass\textra\ns1.sh\ta\n".to_string();
+        assert_eq!(sorted_rows(&base, &task, &base, true), None);
+    }
 
     #[test]
     fn migrations_keep_the_base_first_and_the_branch_after() {

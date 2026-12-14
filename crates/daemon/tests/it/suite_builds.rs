@@ -559,15 +559,28 @@ fn fast_track_check(build: &str, rerun: &str, body: &str) -> String {
         )
         .unwrap();
     std::fs::write(&go, "go").unwrap();
+    // Wait for the check's answer, then until the journals stop growing (the step host writes
+    // them asynchronously, so the last lines can trail the answer).
     let mut logs = String::new();
-    for _ in 0..600 {
-        logs = render_logs(&d, t.0);
-        if logs.contains("Not run: the owner skipped testing") {
-            break;
+    let mut answered = false;
+    let mut stable = 0;
+    for _ in 0..1500 {
+        let now = render_logs(&d, t.0);
+        if now.contains("Not run: the owner skipped testing") {
+            answered = true;
+            if now == logs {
+                stable += 1;
+                if stable >= 5 {
+                    return now;
+                }
+            } else {
+                stable = 0;
+            }
         }
+        logs = now;
         std::thread::sleep(Duration::from_millis(200));
     }
-    logs
+    panic!("fast-track check did not finish (answered: {answered}): {logs}");
 }
 
 #[test]

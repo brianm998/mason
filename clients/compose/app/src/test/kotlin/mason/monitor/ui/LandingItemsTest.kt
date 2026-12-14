@@ -65,6 +65,16 @@ class LandingItemsTest {
     }
 
     @Test
+    fun batchHeaderCountsTasksNotMembers() {
+        val h = BatchLine(
+            id = 8, running = true, phase = "verifying", tasks = (1L..12L).toList(),
+            landed = (1L..4L).toList(), parked = listOf(5L, 6L),
+            members = (7L..12L).map { mason.v1.BatchMember(task = it) },
+        )
+        assertTrue(batchHeaderText(LandingBatchGroup(8, h, emptyList())).startsWith("Batch #8 · 12 tasks"))
+    }
+
+    @Test
     fun batchHeaderNamesTheSuitesInFlight() {
         val gh = mason.v1.BatchSuiteProgress(name = "cargo-workspace", place = "GitHub", activity = "step 4 of 7 (cargo test)")
         val h = BatchLine(

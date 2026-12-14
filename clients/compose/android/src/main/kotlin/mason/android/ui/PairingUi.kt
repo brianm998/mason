@@ -50,6 +50,7 @@ fun PairingScreen(flow: PairingFlow, nearby: ServiceSource) {
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
             modifier = Modifier.fillMaxWidth(),
         )
+        s.notice?.let { Text(it, style = MaterialTheme.typography.titleSmall) }
         s.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Button(onClick = { flow.submit() }, enabled = s.canSubmit, modifier = Modifier.fillMaxWidth()) {
             Text(if (s.busy) "Pairing…" else "Pair")
@@ -68,6 +69,7 @@ private fun ScanPath(s: PairingScreenState, onText: (String) -> Unit) {
         }
         return
     }
+    Text(PairingScreenState.SCAN_HELP, style = MaterialTheme.typography.bodySmall)
     val ctx = LocalContext.current
     var allowed by remember { mutableStateOf(ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) }
     var asked by remember { mutableStateOf(false) }
@@ -88,7 +90,12 @@ private fun ScanPath(s: PairingScreenState, onText: (String) -> Unit) {
 @Composable
 private fun NearbyPath(s: PairingScreenState, services: List<mason.android.ResolvedService>, flow: PairingFlow) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (services.isEmpty()) Text("Looking for daemons on this network…")
+        if (services.isEmpty()) {
+            Text("Looking for daemons on this network…")
+            var seconds by remember { mutableStateOf(0) }
+            LaunchedEffect(Unit) { while (true) { kotlinx.coroutines.delay(1000); seconds++ } }
+            PairingScreenState.nearbyHelp(0, seconds)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        }
         for (r in services) {
             val picked = s.chosen?.record?.instance == r.record.instance
             OutlinedButton(onClick = { flow.update { it.choose(r) } }, modifier = Modifier.fillMaxWidth()) {

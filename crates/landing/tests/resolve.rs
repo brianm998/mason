@@ -27,6 +27,7 @@ fn known() -> Resolvers {
         migrations: vec!["migrations.rs".into(), "migrations.lock".into()],
         sorted_lines: vec!["lib.rs".into()],
         append_lines: vec![],
+        sorted_rows: vec![],
     }
 }
 

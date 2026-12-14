@@ -32,6 +32,7 @@ struct MainPane: View {
             case .pipeline: EditorPage(model: model)
             case .health: HealthPage(model: model)
             case .graph: TaskGraphPage(model: model)
+            case .timeline: TimelinePage(model: model)
             case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model) }
             case .section(let name): SectionPage(model: model, name: name)
             }
@@ -69,14 +70,11 @@ func section<Content: View>(_ title: String, theme: Theme, state: String? = nil,
     }
 }
 
-/// Home: the overall status, the attention queue, the active models with
-/// their task and step, the session-limit stepper, the landing queue, and
-/// detail for the tasks in each stage. (Counts and task lists live in the top
-/// bar and the sidebar, not here.)
+/// Home puts questions and stage rows above landing and machine status.
 struct HomePage: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
-    /// A phone: the two side-by-side sections stack and each stage row is a column.
+    /// A phone: the machine sections stack and each stage row is a column.
     var compact = false
     @State private var adding = false
 
@@ -121,90 +119,21 @@ struct HomePage: View {
                 }
                 versionLine
 
-                section("Task graph", theme: theme, open: { model.go(.graph) }) {
-                    TaskGraphMiniView(model: model)
-                }
-
-                if let h = model.home, h.hasQueueHold {
-                    QueueHoldBanner(model: model, hold: h.queueHold)
+                let questions = model.home?.attention.count ?? 0
+                if questions > 0 {
+                    HStack(spacing: theme.spacingSmall) {
+                        StateIcon(state: "needs_attention")
+                        Text(questions == 1 ? "1 question needs you" : "\(questions) questions need you")
+                            .font(theme.body()).foregroundStyle(theme.attention)
+                            .accessibilityIdentifier("home:question-count")
+                        Button("Open Needs you ›") { model.go(.section("needs_attention")) }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("home:needs-you")
+                    }
                 }
 
                 if !model.standingApprovals.isEmpty {
                     StandingNotice(model: model)
-                }
-
-                if let attention = model.home?.attention, !attention.isEmpty {
-                    section("Needs you", theme: theme) {
-                        NeedsYouQuestions(model: model, items: attention)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                    PlacementControl(model: model, scope: .global)
-                    if let p = model.home?.project, !p.isEmpty { PlacementControl(model: model, scope: .project(p)) }
-                }
-                // Read in views of their own, so the polling does not redraw this page.
-                NodeAcceptToggle(model: model)
-                NodesPoller(model: model)
-                let pair = compact
-                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacingLarge))
-                    : AnyLayout(HStackLayout(alignment: .top, spacing: theme.spacingLarge * 2))
-                pair {
-                    section("Active models", theme: theme, open: { model.go(.section("active_models")) }) {
-                        let active = model.home?.active ?? []
-                        if let head = ActiveSummary.header(active) {
-                            Text(head).font(theme.body(.semibold)).accessibilityIdentifier("active:header")
-                        } else {
-                            Text("Nothing is running.").font(theme.body()).foregroundStyle(theme.muted)
-                        }
-                        if let gh = ActiveSummary.github(model.home?.hasRemote == true ? model.home?.remote : nil) {
-                            Text("On GitHub: \(gh)").font(theme.body()).foregroundStyle(theme.muted)
-                                .accessibilityIdentifier("active:github")
-                        }
-                        ForEach(active, id: \.task) { a in
-                            let line = compact
-                                ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacingSmall))
-                                : AnyLayout(HStackLayout(spacing: theme.spacing))
-                            line {
-                                Text(a.display.isEmpty ? a.model : a.display).font(theme.body(.semibold))
-                                TaskLink(title: "\(a.project) #\(a.task)") { model.go(.task(a.task)) }
-                                Text(a.step).foregroundStyle(theme.muted)
-                                Text(ActiveSummary.state(a)).foregroundStyle(theme.muted)
-                            }
-                            .font(theme.body())
-                            .accessibilityIdentifier("active:\(a.task)")
-                        }
-                        if compact { PhoneSessionStepper(model: model) } else { SessionStepper(model: model) }
-                    }
-                    section("Landing queue", theme: theme, open: { model.go(.landing) }) {
-                        let items = model.landing?.items ?? []
-                        if !items.isEmpty {
-                            LandingItems(model: model, items: items, batches: model.landing?.batches ?? [])
-                        } else {
-                            let queue = model.home?.stages.first { $0.state == "landing" }?.rows ?? []
-                            if queue.isEmpty { Text("Nothing is landing.").font(theme.body()).foregroundStyle(theme.muted) }
-                            ForEach(queue, id: \.id) { r in
-                                TaskLink(title: "\(r.key) \(r.title)", font: theme.body()) { model.go(.task(r.id)) }
-                            }
-                        }
-                    }
-                }
-
-                CpuDiskRow(stacked: compact, spacing: theme.spacingLarge) {
-                    CpuSection(model: model, cpu: model.cpu, open: { model.go(.section("cpu")) })
-                    DiskSection(model: model, disk: model.disk, open: { model.go(.section("disk")) })
-                }
-
-                if let g = model.home?.github, g.enabled {
-                    GitHubSection(model: model, g: g, open: { model.go(.section("github")) })
-                }
-
-                NodesSection(model: model)
-
-                HostsSection(model: model, compact: compact)
-
-                if let h = model.home, h.hasCompilation {
-                    CompilationSection(model: model, c: h.compilation, open: { model.go(.section("compilation")) })
                 }
 
                 ForEach(model.home?.stages ?? [], id: \.state) { st in
@@ -230,6 +159,44 @@ struct HomePage: View {
                             .accessibilityAddTraits(.isButton)
                         }
                     }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("home:stage:\(st.state)")
+                }
+
+                section("Task graph", theme: theme, open: { model.go(.graph) }) {
+                    TaskGraphMiniView(model: model)
+                }
+
+                if let h = model.home, h.hasQueueHold {
+                    QueueHoldBanner(model: model, hold: h.queueHold)
+                }
+
+                section("Landing", theme: theme, open: { model.go(.landing) }) {
+                    HomeLandingPreview(model: model, compact: compact)
+                    Button("Open landing queue ›") { model.go(.landing) }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("home:open-landing")
+                }
+
+                VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                    PlacementControl(model: model, scope: .global)
+                    if let p = model.home?.project, !p.isEmpty { PlacementControl(model: model, scope: .project(p)) }
+                }
+                // Read in views of their own, so the polling does not redraw this page.
+                NodeAcceptToggle(model: model)
+                NodesPoller(model: model)
+
+                CpuDiskRow(stacked: compact, spacing: theme.spacingLarge) {
+                    CpuSection(model: model, cpu: model.cpu, open: { model.go(.section("cpu")) })
+                    DiskSection(model: model, disk: model.disk, open: { model.go(.section("disk")) })
+                }
+
+                NodesSection(model: model)
+
+                HostsSection(model: model, compact: compact)
+
+                if let h = model.home, h.hasCompilation {
+                    CompilationSection(model: model, c: h.compilation, open: { model.go(.section("compilation")) })
                 }
             }
             .padding(theme.spacingLarge)
@@ -423,19 +390,6 @@ struct CompilationSection: View {
                 }
                 .font(theme.body())
                 .accessibilityIdentifier("compile:pending:\(w.position)")
-            }
-
-            if !c.leases.isEmpty {
-                Text("Commands with no task").font(theme.body(.semibold)).padding(.top, theme.spacingSmall)
-            }
-            ForEach(Array(c.leases.enumerated()), id: \.offset) { i, l in
-                HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
-                    who(l.label, task: 0, command: l.command)
-                    LinkedText(model: model, text: QueueWait.leaseDetail(l, now: model.daemonNow()),
-                               font: theme.body(), color: theme.muted)
-                }
-                .font(theme.body())
-                .accessibilityIdentifier("compile:lease:\(i)")
             }
 
             ForEach(Array(c.notes.enumerated()), id: \.offset) { i, n in
@@ -786,8 +740,18 @@ struct LandingPage: View {
     let model: MonitorModel
     /// The phone: one column of full-width cards, no sideways scroll, no drag edges.
     var compact = false
+    /// False where a parent already scrolls this page (the phone's Landing tab holds two pages in one scroll).
+    var scrolls = true
 
     var body: some View {
+        if scrolls {
+            RestoringScroll(model: model, ready: model.landing != nil) { content }
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text("Landing").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
             if let l = model.landing {
@@ -813,6 +777,7 @@ struct LandingPage: View {
                     VStack(alignment: .leading, spacing: theme.spacing) {
                         ForEach(lay.cards, id: \.project) { c in
                             LandingCardFrame(model: model, key: c.project, compact: true) { ProjectLandingCard(model: model, card: c, compact: true) }
+                                .id("landing-card:\(c.project)")
                         }
                         if !lay.waiting.isEmpty || lay.cards.isEmpty {
                             LandingCardFrame(model: model, key: LandingCards.waitingKey, compact: true) {
@@ -822,21 +787,37 @@ struct LandingPage: View {
                     }
                     .padding(theme.spacing)
                 } else {
-                    ScrollView(.horizontal) {
-                        HStack(alignment: .top, spacing: theme.spacingLarge) {
-                            ForEach(lay.cards, id: \.project) { c in
-                                LandingCardFrame(model: model, key: c.project) { ProjectLandingCard(model: model, card: c) }
-                            }
-                            if !lay.waiting.isEmpty || lay.cards.isEmpty {
-                                LandingCardFrame(model: model, key: LandingCards.waitingKey) {
-                                    WaitingCard(model: model, projects: lay.waiting)
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal) {
+                            HStack(alignment: .top, spacing: theme.spacingLarge) {
+                                ForEach(lay.cards, id: \.project) { c in
+                                    LandingCardFrame(model: model, key: c.project) { ProjectLandingCard(model: model, card: c) }
+                                        .id("landing-card:\(c.project)")
+                                }
+                                if !lay.waiting.isEmpty || lay.cards.isEmpty {
+                                    LandingCardFrame(model: model, key: LandingCards.waitingKey) {
+                                        WaitingCard(model: model, projects: lay.waiting)
+                                    }
                                 }
                             }
+                            .padding(theme.spacingLarge)
                         }
-                        .padding(theme.spacingLarge)
+                        .scrollToLandingFocus(model: model, proxy: proxy, anchor: .leading)
                     }
                 }
             }
+        }
+    }
+}
+
+extension View {
+    /// Reveal the preview's project once the Landing cards are available.
+    func scrollToLandingFocus(model: MonitorModel, proxy: ScrollViewProxy, anchor: UnitPoint) -> some View {
+        let focus = model.landing == nil ? nil : model.landingFocus
+        return task(id: focus) {
+            guard let focus, model.landingFocus == focus else { return }
+            proxy.scrollTo("landing-card:\(focus)", anchor: anchor)
+            model.landingFocus = nil
         }
     }
 }
@@ -921,7 +902,7 @@ struct LandingCardFrame<Content: View>: View {
     }
 }
 
-/// The inner width of the project card a view sits in (nil outside one: Home's list).
+/// The inner width of the project card a view sits in.
 private struct LandingInnerWidthKey: EnvironmentKey { static let defaultValue: Double? = nil }
 /// Set inside a phone's Landing card: its task cards use the M size.
 private struct LandingCompactKey: EnvironmentKey { static let defaultValue = false }
@@ -1047,7 +1028,7 @@ struct ProjectLandingCard: View {
     @ViewBuilder private func batch(_ b: Mason_V1_BatchLine) -> some View {
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             let color = batchSeverityColor(b.severity, theme)
-            Text("Batch #\(b.id)").font(theme.body(.semibold)).foregroundStyle(color)
+            Text("Batch #\(b.id) · \(LandingCardText.batchSizeText(b))").font(theme.body(.semibold)).foregroundStyle(color)
             Text(b.stateText.isEmpty ? b.phase : b.stateText).font(theme.body()).foregroundStyle(color)
             Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
             if !b.severityReason.isEmpty && b.severity != "ok" {
@@ -1121,7 +1102,7 @@ struct ProjectLandingCard: View {
 /// One line per batch: where it is, who landed, who was parked, and why.
 func batchText(_ b: Mason_V1_BatchLine) -> String {
     func list(_ v: [UInt64]) -> String { v.map { "#\($0)" }.joined(separator: " ") }
-    var t = "Batch #\(b.id) \(b.project) \(b.stateText.isEmpty ? b.phase : b.stateText)\(b.running ? " (running)" : ""): \(list(b.tasks))"
+    var t = "Batch #\(b.id) · \(LandingCardText.batchSizeText(b)) \(b.project) \(b.stateText.isEmpty ? b.phase : b.stateText)\(b.running ? " (running)" : ""): \(list(b.tasks))"
     if !b.landed.isEmpty { t += ", landed \(list(b.landed))" }
     if !b.parked.isEmpty { t += ", parked \(list(b.parked))" }
     if !b.note.isEmpty { t += ". \(b.note)" }
@@ -1201,7 +1182,7 @@ struct UsageAccount: View {
                             .tint(w.state == "blocked" ? theme.attention : nil)
                     }
                     if w.reported {
-                        Text(w.hasReset_p ? w.resetsText : "no reset time reported").font(theme.small()).foregroundStyle(theme.muted)
+                        Text(ProviderUsage.resetText(w) ?? "no reset time reported").font(theme.small()).foregroundStyle(theme.muted)
                         if !w.trend.isEmpty { Text(w.trend).font(theme.small()).foregroundStyle(theme.muted) }
                         Text(w.age).font(theme.small()).foregroundStyle(theme.muted)
                     }
@@ -1374,53 +1355,6 @@ struct HealthConnectionLine: View {
     }
 }
 
-/// "Landing now" (in a batch) above "Queued", one line per task.
-struct LandingItems: View {
-    let model: MonitorModel
-    let items: [Mason_V1_TaskLanding]
-    /// The batches whose Land now is drawn here too (Home; the Landing page lists its own).
-    let batches: [Mason_V1_BatchLine]
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        let g = landingGroups(items)
-        let layout = landingLayout(items, batches)
-        VStack(alignment: .leading, spacing: theme.spacing) {
-            if !g.landing.isEmpty {
-                Text("Landing now").font(theme.body()).foregroundStyle(theme.muted)
-                ForEach(layout.groups, id: \.batch) { grp in
-                    VStack(alignment: .leading, spacing: theme.spacing) {
-                        HStack(spacing: theme.spacing) {
-                            LinkedText(model: model, text: batchHeaderText(grp), color: batchSeverityColor(grp.header?.severity ?? "", theme))
-                            if let b = grp.header {
-                                LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
-                            }
-                        }
-                        .accessibilityIdentifier("batchheader:\(grp.batch)")
-                        if let why = grp.header?.severityReason, !why.isEmpty, grp.header?.severity != "ok" {
-                            Text(why).font(theme.body()).foregroundStyle(batchSeverityColor(grp.header?.severity ?? "", theme))
-                        }
-                        ForEach(grp.members, id: \.task) { i in
-                            LandingTaskCard(model: model, item: i, size: .s)
-                        }
-                        .padding(.leading, theme.spacingLarge)
-                    }
-                }
-                ForEach(layout.loose, id: \.task) { i in
-                    LandingTaskCard(model: model, item: i, size: .s)
-                }
-            }
-            if !g.queued.isEmpty {
-                Text("Queued").font(theme.body()).foregroundStyle(theme.muted)
-                ForEach(g.queued, id: \.task) { i in
-                    LandingTaskCard(model: model, item: i, size: .s)
-                }
-                .padding(.leading, theme.spacingLarge)
-            }
-        }
-    }
-}
-
 /// The running batches that offer Land now.
 func landNowBatches(_ batches: [Mason_V1_BatchLine]) -> [Mason_V1_BatchLine] {
     batches.filter { $0.running && $0.allowedActions.contains("land_now") }
@@ -1531,9 +1465,7 @@ func landingLayout(_ items: [Mason_V1_TaskLanding], _ batches: [Mason_V1_BatchLi
 /// (cargo test) · 19 min".
 func batchHeaderText(_ g: LandingBatchGroup) -> String {
     var parts = ["Batch #\(g.batch)"]
-    let n = g.header?.members.count ?? 0
-    let count = n > 0 ? n : g.members.count
-    parts.append("\(count) task\(count == 1 ? "" : "s")")
+    parts.append(LandingCardText.batchSizeText(g.header, rows: g.members.count))
     guard let b = g.header else { return parts.joined(separator: " · ") }
     if b.suites.isEmpty || b.phaseWords.isEmpty {
         parts.append(b.stateText.isEmpty ? b.phase : b.stateText)
@@ -1612,50 +1544,10 @@ struct SectionPage: View {
         RestoringScroll(model: model, ready: model.home != nil) {
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
                 switch name {
-                case "active_models":
-                    section(MonitorModel.sectionTitle(name), theme: theme) {
-                        let active = model.home?.active ?? []
-                        if let head = ActiveSummary.header(active) {
-                            Text(head).font(theme.body(.semibold))
-                        } else {
-                            Text("Nothing is running.").font(theme.body()).foregroundStyle(theme.muted)
-                        }
-                        ForEach(active, id: \.task) { a in
-                            HStack(spacing: theme.spacing) {
-                                Text(a.display.isEmpty ? a.model : a.display).font(theme.body(.semibold))
-                                TaskLink(title: "\(a.project) #\(a.task)") { model.go(.task(a.task)) }
-                                Text(a.step).foregroundStyle(theme.muted)
-                                Text(ActiveSummary.state(a)).foregroundStyle(theme.muted)
-                                if let u = URL(string: a.runURL), !a.runURL.isEmpty { Link("run", destination: u) }
-                            }
-                            .font(theme.body())
-                            .accessibilityIdentifier("active:\(a.task)")
-                        }
-                        if let r = model.home?.remote, model.home?.hasRemote == true,
-                           let gh = ActiveSummary.github(r) {
-                            Text("On GitHub: \(gh)").font(theme.body(.semibold))
-                            ForEach(Array(r.runs.enumerated()), id: \.offset) { _, run in
-                                HStack(spacing: theme.spacing) {
-                                    Text(ActiveSummary.runLine(run)).font(theme.body())
-                                    if let u = URL(string: run.url), !run.url.isEmpty { Link("run", destination: u) }
-                                    else { Text("starting").foregroundStyle(theme.muted) }
-                                }
-                            }
-                        }
-                        SessionStepper(model: model)
-                    }
                 case "cpu":
                     CpuSection(model: model, cpu: model.cpu)
                 case "disk":
                     DiskSection(model: model, disk: model.disk)
-                case "github":
-                    if let g = model.home?.github, g.enabled {
-                        GitHubSection(model: model, g: g, detail: true)
-                    } else {
-                        section(MonitorModel.sectionTitle(name), theme: theme) {
-                            Text(GitHubRuns.empty).font(theme.body()).foregroundStyle(theme.muted)
-                        }
-                    }
                 case "compilation":
                     if let h = model.home, h.hasCompilation {
                         CompilationSection(model: model, c: h.compilation)
@@ -1679,7 +1571,6 @@ struct SectionPage: View {
 }
 
 /// One block per task that needs the owner: its link line, then the question with its options.
-/// Shared by Home's Needs you section and the Needs you page so the two cannot drift.
 struct NeedsYouQuestions: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
@@ -1707,15 +1598,15 @@ struct NeedsYouList: View {
     var compact = false
 
     var body: some View {
-        let items = model.needsYouItems
+        let attention = model.needsYouItems
         section(MonitorModel.sectionTitle("needs_attention"), theme: theme, state: "needs_attention") {
             if let c = model.sectionCountText("needs_attention") {
                 Text(c).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("section-count:needs_attention")
             }
-            if items.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
+            if attention.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
-                NeedsYouQuestions(model: model, items: items)
+                NeedsYouQuestions(model: model, items: attention)
             }
         }
     }

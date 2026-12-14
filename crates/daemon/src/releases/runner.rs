@@ -50,6 +50,11 @@ pub trait Host: Send + Sync {
     /// The base branch is red now.
     fn base_red(&self) -> Result<bool, String>;
     fn local_sha(&self) -> Result<String, String>;
+    /// Bring the local base up to the remote's by fast-forward before the gate compares them.
+    /// `Some(why)`: it could not, and the local base is not the remote's for that reason.
+    fn sync_local_base(&self) -> Option<String> {
+        None
+    }
     /// `None`: the remote cannot be read.
     fn remote_sha(&self) -> Result<Option<String>, String>;
     fn ci(&self, sha: &str) -> Result<Ci, String>;
@@ -434,6 +439,19 @@ impl Runner {
             incoming: 0,
             log_path: String::new(),
         })?;
+        if let Some(reason) = job
+            .ci_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+        {
+            self.emit(EventKind::ReleaseCiOverrideRecorded {
+                project: job.project,
+                train: job.train.name.clone(),
+                build,
+                reason: reason.to_string(),
+            })?;
+        }
         let d = self.drive_to(job, build, verdict.err(), pause)?;
         Ok((build, version, tag, d))
     }
@@ -751,6 +769,7 @@ impl Runner {
                     && !x.finished()
             })
             .map(|x| x.build);
+        let unsynced = self.host.sync_local_base();
         let local_sha = self.host.local_sha().map_err(before)?;
         let base_red = self.host.base_red().map_err(before)?;
         let remote_sha = self.host.remote_sha().map_err(before)?;
@@ -763,7 +782,12 @@ impl Runner {
             running,
             ci_override: job.ci_override.clone(),
         };
-        let log = gate(&facts).map_err(|g| {
+        let log = gate(&facts).map_err(|mut g| {
+            if g.gate == Gate::BaseNotRemote {
+                if let Some(why) = &unsynced {
+                    g.reason = format!("{why} ({})", g.reason);
+                }
+            }
             let more = if g.gate == mason_releases::release_run::Gate::CiNotGreen {
                 super::ci_read::suffix(&reading)
             } else {
@@ -1109,6 +1133,20 @@ impl Runner {
                 outcome,
                 errors,
             })?;
+        }
+        // The cap on the train's drafts runs after a ready build and never fails it.
+        if outcome == ReleaseOutcome::Ready {
+            let (_, errs) = super::drafts::enforce(
+                self.ledger.as_ref(),
+                self.provider.as_ref(),
+                self.host.as_ref(),
+                r.project,
+                &r.train,
+                job.train.drafts.keep,
+            );
+            for e in errs {
+                tracing::warn!(train = %r.train, build = r.build, "draft cap: {e}");
+            }
         }
         Ok(finished(&self.record(job, build)?))
     }

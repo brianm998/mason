@@ -2261,6 +2261,8 @@ pub struct ActionJob {
     pub labels: Vec<String>,
     /// The job's steps, in order, as far as GitHub reports them.
     pub steps: Vec<ActionStep>,
+    /// The job's page on GitHub (`html_url`), empty when the answer has none.
+    pub html_url: String,
 }
 
 /// A step of a job: what a runner is doing now.
@@ -2280,6 +2282,7 @@ fn action_jobs(v: &Value) -> Vec<ActionJob> {
         .flatten()
         .map(|j| ActionJob {
             id: j["id"].as_u64().unwrap_or(0),
+            html_url: j["html_url"].as_str().unwrap_or_default().to_string(),
             name: j["name"].as_str().unwrap_or_default().to_string(),
             status: j["status"].as_str().unwrap_or_default().to_string(),
             started_at: j["started_at"].as_str().map(String::from),

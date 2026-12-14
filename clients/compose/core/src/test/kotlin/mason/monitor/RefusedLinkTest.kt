@@ -2,6 +2,7 @@
 package mason.monitor
 
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 
@@ -59,22 +60,30 @@ class RefusedLinkTest {
         val factory = object : SocketFactory {
             override fun open(port: Int, events: SocketEvents): MonitorSocket = error("unused")
             override fun open(info: DaemonInfo, events: SocketEvents): MonitorSocket {
-                opened.incrementAndGet(); signal.signal()
-                return Sock(info, events, 401).also { Thread { events.onClosed() }.start() }
+                val refusal = if (opened.getAndIncrement() == 0) 401 else null
+                events.onClosed()
+                return Sock(info, events, refusal)
             }
         }
         val model = MonitorModel(MemoryPreferences())
-        val c = MonitorConnection(model, { DaemonInfo(7000) }, timing, factory)
+        // Apply one connection result at a time, as a UI executor would.
+        val updates = LinkedBlockingQueue<Runnable>()
+        val c = MonitorConnection(model, { DaemonInfo(7000) }, timing, factory, ui = { updates.add(it) })
         c.start()
-        waitFor("a refused attempt") { model.refusedStatus == 401 }
-        assertFalse(model.reconnecting)
-        assertTrue(model.announcer.daemonDown.not())
-        c.stop()
-        // No answer at all: it is a lost connection, and the refusal state is gone.
-        model.disconnected(0L)
-        assertNull(model.refusedStatus)
-        assertTrue(model.reconnecting)
-        assertTrue(MonitorModel.isClientRefusal(426) && !MonitorModel.isClientRefusal(500))
+        try {
+            updates.take().run()
+            assertEquals(401, model.refusedStatus)
+            assertFalse(model.reconnecting)
+            assertFalse(model.announcer.daemonDown)
+
+            // The next socket closes without an HTTP answer.
+            updates.take().run()
+            assertNull(model.refusedStatus)
+            assertTrue(model.reconnecting)
+            assertTrue(MonitorModel.isClientRefusal(426) && !MonitorModel.isClientRefusal(500))
+        } finally {
+            c.stop()
+        }
     }
 
     @Test fun anotherHostIsAReplacement() {

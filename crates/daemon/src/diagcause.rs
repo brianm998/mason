@@ -38,6 +38,7 @@ use crate::ci_watch::Source;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapters::github::{ActionsJob, ActionsRun};
 use mason_core::*;
+use mason_store::owner_sessions::OwnerSessionRow;
 use mason_store::DiagnosisRow;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -956,7 +957,7 @@ pub fn held(d: &Daemon, task: u64) -> bool {
         .diagnosis_waits()
         .unwrap_or_default()
         .iter()
-        .any(|(t, _)| *t == task)
+        .any(|(t, _, _)| *t == task)
     {
         return true;
     }
@@ -1546,7 +1547,7 @@ pub fn pass_waits(d: &Arc<Daemon>) {
     crate::deferred::pass(d);
     crate::diagnose::refresh_pending_cards(d);
     let Ok(w) = d.world() else { return };
-    for (task, blocker) in d.store.diagnosis_waits().unwrap_or_default() {
+    for (task, blocker, then) in d.store.diagnosis_waits().unwrap_or_default() {
         let Some(t) = w.tasks.get(&TaskId(task)) else {
             let _ = d.store.clear_diagnosis_wait(task);
             continue;
@@ -1559,7 +1560,24 @@ pub fn pass_waits(d: &Arc<Daemon>) {
             Some(State::Landed) => {
                 let _ = d.store.clear_diagnosis_wait(task);
                 let latest = crate::http::latest_run(&w, TaskId(task));
+                let then: Value = then
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or(Value::Null);
+                let to = match then["action"].as_str() {
+                    Some("explore") => w
+                        .tasks
+                        .get(&TaskId(task))
+                        .and_then(|t| crate::jobs::first_step_in(d, t, State::Exploring)),
+                    Some("retry") => then["step"].as_str().map(String::from),
+                    _ => None,
+                };
+                let message = then["note"]
+                    .as_str()
+                    .or(then["reason"].as_str())
+                    .map(String::from);
                 let ask = crate::http::RetryAsk {
+                    to,
+                    message,
                     seen: Some(latest),
                     forget_red: true,
                     ..Default::default()
@@ -2112,10 +2130,20 @@ pub fn apply_all(
     let primary = tasks.first().copied().unwrap_or(row.task);
     let mut said: Vec<String> = vec![];
     let mut filed: Option<u64> = None;
+    let held = held_after_wait(&acts);
     for (i, act) in acts.iter().enumerate() {
         let name = act["action"].as_str().unwrap_or("none").to_string();
+        // The retry after a `wait_for` is stored with the wait, not applied now (#2744).
+        if held.as_ref().is_some_and(|h| h.0 == i) {
+            continue;
+        }
         let mut act = act.clone();
         act["diagnosis"] = json!(row.id);
+        if name == "wait_for" {
+            if let Some((_, then)) = &held {
+                act["then"] = then.clone();
+            }
+        }
         // On a slowdown card `close` is the false alarm: it closes the finding, not a task.
         if name == "close" && a["slowdown"].is_object() {
             said.push(close_slowdown(d, &a, &act).map_err(|why| partial(&said, &acts, i, &why))?);
@@ -2402,10 +2430,57 @@ pub fn wait_for_by(
             blocker,
             a["diagnosis"].as_u64().unwrap_or(0),
             now_ms(),
+            a["then"]
+                .is_object()
+                .then(|| a["then"].to_string())
+                .as_deref(),
         )
         .map_err(|e| e.to_string())?;
     d.poke();
-    Ok(format!("waits for #{blocker} to land"))
+    Ok(format!(
+        "waits for #{blocker} to land{}",
+        then_words(&a["then"])
+    ))
+}
+
+/// The `retry` or `explore` that an option lists after its `wait_for`: it must not run until the
+/// task waited for lands (#2744). Says the index of that action, which the loops skip, and the
+/// action itself, which `wait_for` stores. Only the first one after a `wait_for` is held; a
+/// `wait_for` after it is not looked for.
+pub fn held_after_wait(acts: &[Value]) -> Option<(usize, Value)> {
+    let name = |x: &Value| x["action"].as_str().unwrap_or("").to_string();
+    let w = acts.iter().position(|x| name(x) == "wait_for")?;
+    let i = w
+        + 1
+        + acts[w + 1..]
+            .iter()
+            .position(|x| matches!(name(x).as_str(), "retry" | "explore"))?;
+    let mut then = json!({"action": name(&acts[i])});
+    for k in ["step", "note", "reason"] {
+        if let Some(v) = acts[i][k].as_str().filter(|v| !v.trim().is_empty()) {
+            then[k] = json!(v);
+        }
+    }
+    Some((i, then))
+}
+
+/// ", then retries from <step> with the note" for a stored `then` (empty without one).
+pub fn then_words(then: &Value) -> String {
+    if !then.is_object() {
+        return String::new();
+    }
+    let from = match then["action"].as_str() {
+        Some("explore") => "explore".to_string(),
+        _ => then["step"]
+            .as_str()
+            .unwrap_or("the failed step")
+            .to_string(),
+    };
+    let note = then["note"].as_str().or(then["reason"].as_str());
+    format!(
+        ", then retries from {from}{}",
+        if note.is_some() { " with the note" } else { "" }
+    )
 }
 
 /// Move a proposed task to queued for a `wait_for` that asked for it. Only the owner's answer
@@ -2627,12 +2702,15 @@ pub fn fix_options(
     (out, true)
 }
 
-/// `open_session`: an owner session about the task, seeded with the diagnosis and its facts. In
-/// the task's worktree (`task`), or after a fresh worktree of the project at its base on
-/// `claude/diag-<id>` has been made for it (`base`). It pushes and lands nothing.
-pub fn open_session(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String> {
+/// Where the fresh base worktree of a diagnosis' `open_session` is.
+pub fn diag_worktree(d: &Daemon, id: u64) -> std::path::PathBuf {
+    d.cfg.data_dir.join("diag-wt").join(format!("diag-{id}"))
+}
+
+/// The seed of an `open_session` action and the place it works in. For `where: base` the fresh
+/// worktree at the project's base on `claude/diag-<id>` is made first (once).
+fn seed_and_place(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<(String, String), String> {
     let id = a["diagnosis"].as_u64().unwrap_or(0);
-    let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
     let brief = s_of(a, "brief").unwrap_or_default();
     let facts = d
         .store
@@ -2649,23 +2727,24 @@ pub fn open_session(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, Str
             let w = d.world().map_err(|e| e.to_string())?;
             let t = w.tasks.get(&TaskId(task)).ok_or("no such task")?;
             let p = d.project(t.project).ok_or("no such project")?.clone();
-            let wt = d.cfg.data_dir.join("diag-wt").join(format!("diag-{id}"));
-            (p, wt)
+            (p, diag_worktree(d, id))
         };
         let _ = std::fs::create_dir_all(wt.parent().unwrap_or(&wt));
         let branch = format!("claude/diag-{id}");
-        mason_landing::git::run(
-            &p.path,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                &branch,
-                &wt.to_string_lossy(),
-                &p.base_ref(),
-            ],
-        )
-        .map_err(|e| format!("the worktree could not be made: {e}"))?;
+        if !wt.exists() {
+            mason_landing::git::run(
+                &p.path,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &branch,
+                    &wt.to_string_lossy(),
+                    &p.base_ref(),
+                ],
+            )
+            .map_err(|e| format!("the worktree could not be made: {e}"))?;
+        }
         seed.push_str(&format!(
             "\n\nA fresh worktree of the project at its base is at {} on branch {branch}. Nothing is pushed or landed from it by itself.",
             wt.display()
@@ -2675,6 +2754,22 @@ pub fn open_session(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, Str
     if !facts.is_empty() {
         seed.push_str(&format!("\n\n{facts}"));
     }
+    Ok((seed, place))
+}
+
+/// `open_session`: an owner session about the task, seeded with the diagnosis and its facts. In
+/// the task's worktree (`task`), or after a fresh worktree of the project at its base on
+/// `claude/diag-<id>` has been made for it (`base`). It pushes and lands nothing. When the
+/// owner's Instructions dialog has opened that session already (task 2514), it is not opened
+/// again.
+pub fn open_session(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String> {
+    let id = a["diagnosis"].as_u64().unwrap_or(0);
+    let base = a["where"].as_str() == Some("base");
+    if let Some(s) = crate::ownersteps::help_session(d, TaskId(task), id, None, Some(base)) {
+        return Ok(format!("help chat #{} is already open", s.id));
+    }
+    let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
+    let (seed, place) = seed_and_place(d, task, a)?;
     let opened =
         crate::usersession::open_for_task(d, TaskId(task), &who, true).map_err(|e| match e {
             crate::usersession::OpenError::StepRunning => "the task's step is running".to_string(),
@@ -2688,6 +2783,68 @@ pub fn open_session(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, Str
         "opened owner session #{} in {place}",
         opened.session.id
     ))
+}
+
+/// The help chat of an option that has `open_session` and `owner_steps` (task 2514): the same
+/// session `open_session` opens, opened when the owner opens the Instructions dialog, seeded
+/// with the brief, the facts and the steps, with write access. Returns the session and whether
+/// it was made now.
+#[allow(clippy::too_many_arguments)]
+pub fn open_help(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    a: &Value,
+    diagnosis: u64,
+    option: usize,
+    hash: &str,
+    card: &mason_adapter_api::card::Card,
+    cur: &crate::ownersteps::Current,
+    who: &str,
+) -> Result<(OwnerSessionRow, bool), (u16, String)> {
+    let base = a["where"].as_str() == Some("base");
+    if let Some(s) = crate::ownersteps::help_session(d, task, diagnosis, Some(option), Some(base)) {
+        return Ok((s, false));
+    }
+    let mut act = a.clone();
+    act["diagnosis"] = json!(diagnosis);
+    let (seed, _) = seed_and_place(d, task.0, &act).map_err(|e| (500, e))?;
+    let prompt =
+        crate::ownersteps::help_prompt(&seed, task.0, card, option, cur.version, &cur.steps);
+    let write = crate::usersession::Settings {
+        access: Some("write".into()),
+        ..Default::default()
+    };
+    let opened = crate::usersession::open_for_task_with(d, task, who, true, &write).map_err(
+        |e| match e {
+            crate::usersession::OpenError::StepRunning => {
+                (409, "the task's step is running".to_string())
+            }
+            crate::usersession::OpenError::Other(e) => (500, e),
+        },
+    )?;
+    let marker = crate::ownersteps::help_marker(option, hash, diagnosis, base);
+    let _ = d.store.add_owner_message(
+        opened.session.id,
+        "tool",
+        &format!("{marker}\n{prompt}"),
+        now_ms(),
+    );
+    crate::attention::intervene(
+        d,
+        "open_help_session",
+        Some(task),
+        who,
+        &option.to_string(),
+        "",
+    );
+    d.poke();
+    let s = d
+        .store
+        .owner_session(opened.session.id)
+        .ok()
+        .flatten()
+        .ok_or((500, "the session was not stored".to_string()))?;
+    Ok((s, true))
 }
 
 // ---- reading --------------------------------------------------------------------------------
@@ -2766,6 +2923,7 @@ mod tests {
             route: None,
             explore_returns: 0,
             approved: false,
+            approved_text: None,
             force_explore: false,
             refine: None,
             split_into: vec![],

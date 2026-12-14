@@ -6,11 +6,15 @@
 //! found" would be a lie about a file that could not be read.
 
 use crate::model::{ParserKind, Suite};
-use crate::results::{Case, Results, Status};
+use crate::results::{Case, Results, Starved, Status};
 use regex::Regex;
 use serde_json::Value;
 
 pub fn parse(kind: ParserKind, text: &str, suite: &Suite) -> Result<Results, String> {
+    if kind == ParserKind::Regex {
+        let (cases, starved) = world_starvation(regex_lines(text, suite)?, text);
+        return Ok(Results::new(subtract_world_waits(cases, text)).with_starved(starved));
+    }
     Ok(Results::new(match kind {
         ParserKind::Junit => junit(text),
         ParserKind::Tap => tap(text),
@@ -21,7 +25,7 @@ pub fn parse(kind: ParserKind, text: &str, suite: &Suite) -> Result<Results, Str
         ParserKind::Gradle => gradle(text),
         ParserKind::Playwright => playwright(text)?,
         ParserKind::Cucumber => cucumber(text)?,
-        ParserKind::Regex => subtract_world_waits(regex_lines(text, suite)?, text),
+        ParserKind::Regex => unreachable!("handled above"),
     }))
 }
 
@@ -29,6 +33,7 @@ pub fn parse(kind: ParserKind, text: &str, suite: &Suite) -> Result<Results, Str
 /// stderr (#778). Its reported time includes that wait, so the recorded time is the reported
 /// time minus the wait, for that test only. A wait longer than the time leaves 0.
 fn subtract_world_waits(mut cases: Vec<Case>, text: &str) -> Vec<Case> {
+    cases.extend(world_leaks(text));
     let mut waits: std::collections::BTreeMap<&str, u64> = Default::default();
     for l in text.lines() {
         let Some(rest) = l.trim().strip_prefix("mason-world-wait ") else {
@@ -51,6 +56,105 @@ fn subtract_world_waits(mut cases: Vec<Case>, text: &str) -> Vec<Case> {
         }
     }
     cases
+}
+
+/// A test that ran out of patience while every world slot was held by finished tests prints
+/// `mason-world-leak <test that leaked>`. Each such test is a failed case
+/// `world_slot_leak::<test>`, so the run goes red and names the leak instead of only being slow.
+fn world_leaks(text: &str) -> Vec<Case> {
+    let mut seen = std::collections::BTreeSet::new();
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("mason-world-leak "))
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && seen.insert(*n))
+        .map(|n| {
+            Case::fail(
+                format!("world_slot_leak::{n}"),
+                format!(
+                    "`{n}` finished without releasing its world slot (a forgotten Scratch?), so \
+                     later tests waited out their patience"
+                ),
+            )
+        })
+        .collect()
+}
+
+/// One `mason-world-timeout <ms> <test> held by: <holder> (<s> s), ...` line, read.
+struct WorldTimeout<'a> {
+    waited_s: u64,
+    test: &'a str,
+    /// Each holder's name and how long it had held its world, when the line said.
+    holders: Vec<(&'a str, Option<u64>)>,
+}
+
+fn world_timeout(l: &str) -> Option<WorldTimeout<'_>> {
+    let rest = l.trim().strip_prefix("mason-world-timeout ")?;
+    let (ms, rest) = rest.split_once(' ')?;
+    let (test, held) = rest.split_once(" held by:")?;
+    let holders = held
+        .split("), ")
+        .map(|h| h.trim().trim_end_matches(')'))
+        .filter(|h| !h.is_empty() && *h != "unknown" && !h.starts_with('?'))
+        .map(|h| match h.rsplit_once(" (") {
+            Some((n, s)) => (
+                n.trim(),
+                s.trim().strip_suffix(" s").and_then(|s| s.parse().ok()),
+            ),
+            None => (h, None),
+        })
+        .collect();
+    Some(WorldTimeout {
+        waited_s: ms.parse::<u64>().ok()? / 1000,
+        test: test.trim(),
+        holders,
+    })
+}
+
+/// A test that failed only because it waited out its patience for a test world (`mason-world-timeout
+/// <ms> <test> held by: ...`) did not run: it becomes a skipped case, noted in the returned
+/// [`Starved`] list, and is never a failure. The culprit is the test that held a world and hung:
+/// `mason-world-hung <ms> <test> killed after <s> s` names it, and so does a timeout line's holder
+/// that had held its world longer than the starved test waited. Each culprit is one failed case
+/// `world_slot_hung::<test>`, once however many tests it starved. A FAILED test with no timeout
+/// line stays failed.
+fn world_starvation(mut cases: Vec<Case>, text: &str) -> (Vec<Case>, Vec<Starved>) {
+    let timeouts: Vec<WorldTimeout> = text.lines().filter_map(world_timeout).collect();
+    let mut culprits: std::collections::BTreeSet<String> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("mason-world-hung "))
+        .filter_map(|r| r.split(' ').nth(1))
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut starved: Vec<Starved> = vec![];
+    for c in &mut cases {
+        if !matches!(c.status, Status::Fail(_)) {
+            continue;
+        }
+        let Some(t) = timeouts.iter().find(|t| t.test == c.name) else {
+            continue;
+        };
+        for (h, held_s) in &t.holders {
+            if held_s.is_some_and(|s| s > t.waited_s) {
+                culprits.insert(h.to_string());
+            }
+        }
+        starved.push(Starved {
+            name: c.name.clone(),
+            holders: t.holders.iter().map(|(h, _)| h.to_string()).collect(),
+        });
+        *c = Case::skip(c.name.clone());
+    }
+    cases.extend(culprits.into_iter().map(|n| {
+        Case::fail(
+            format!("world_slot_hung::{n}"),
+            format!(
+                "`{n}` held a test world past every other test's patience (it hung), so \
+                 other tests starved waiting for a world"
+            ),
+        )
+    }));
+    (cases, starved)
 }
 
 /// The cases a results-parser plugin answered with: `{"tests": [{"name", "passed"?, "status"?,
@@ -719,6 +823,79 @@ mod report_time {
         let r = parse(ParserKind::Regex, log, &suite()).unwrap();
         let got: Vec<_> = r.cases.iter().map(|c| (c.name.as_str(), c.ms)).collect();
         assert_eq!(got, [("a::b", Some(500)), ("a::c", Some(1000))]);
+    }
+
+    #[test]
+    fn a_world_leak_line_is_one_failed_test_naming_the_leaker() {
+        let log =
+            "test a::c ... ok <1.000s>\nmason-world-timeout 120000 a::d held by: a::b (130 s)\n\
+                   mason-world-leak a::b\nmason-world-leak a::b\n";
+        let r = parse(ParserKind::Regex, log, &suite()).unwrap();
+        assert_eq!(r.failed_names(), ["world_slot_leak::a::b"]);
+        assert_eq!(r.cases.len(), 2);
+        // Waits and timeouts alone leave the results as they were.
+        let log = "mason-world-wait 5 a::c\nmason-world-timeout 5 a::c held by: x (1 s)\n\
+                   test a::c ... ok <1.000s>\n";
+        let r = parse(ParserKind::Regex, log, &suite()).unwrap();
+        assert!(r.failed_names().is_empty());
+        assert_eq!(r.cases.len(), 1);
+    }
+
+    #[test]
+    fn a_test_that_only_timed_out_for_a_world_is_starved_and_its_holder_is_the_red() {
+        let log = "test a::b ... ok\ntest a::d ... FAILED <120.000s>\n\
+                   mason-world-timeout 120000 a::d held by: a::b (900 s)\n";
+        let r = parse(ParserKind::Regex, log, &suite()).unwrap();
+        assert_eq!(r.failed_names(), ["world_slot_hung::a::b"]);
+        assert_eq!(r.starved.len(), 1);
+        assert_eq!(r.starved[0].name, "a::d");
+        assert_eq!(r.starved[0].holders, ["a::b"]);
+        // The starved test is listed but did not run.
+        assert_eq!(r.skipped(), 1);
+        // The passing a::b and the failed culprit case ran; the starved a::d did not.
+        assert_eq!(r.executed(), 2);
+        assert!(r.starved_note().unwrap().contains("a::b"));
+    }
+
+    #[test]
+    fn a_holder_that_held_less_than_the_wait_is_not_blamed() {
+        let log = "test a::d ... FAILED\nmason-world-timeout 120000 a::d held by: a::b (5 s)\n";
+        let r = parse(ParserKind::Regex, log, &suite()).unwrap();
+        assert!(r.failed_names().is_empty());
+        assert_eq!(r.starved.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_test_without_a_world_timeout_stays_failed() {
+        let log = "test a::d ... FAILED\ntest a::e ... FAILED\n\
+                   mason-world-timeout 120000 a::e held by: a::b (900 s)\n";
+        let r = parse(ParserKind::Regex, log, &suite()).unwrap();
+        assert_eq!(r.failed_names(), ["a::d", "world_slot_hung::a::b"]);
+        assert_eq!(r.starved.len(), 1);
+    }
+
+    #[test]
+    fn a_world_hung_line_is_one_failed_test_however_many_starved() {
+        let mut log = String::from("mason-world-hung 600000 a::b killed after 600 s\n");
+        for i in 0..50 {
+            log += &format!(
+                "test t::n{i} ... FAILED\nmason-world-timeout 120000 t::n{i} held by: a::b (600 s), a::c (700 s)\n"
+            );
+        }
+        let r = parse(ParserKind::Regex, &log, &suite()).unwrap();
+        assert_eq!(r.starved.len(), 50);
+        assert_eq!(
+            r.failed_names(),
+            ["world_slot_hung::a::b", "world_slot_hung::a::c"]
+        );
+        // The hung line alone, with no starved test.
+        let r = parse(
+            ParserKind::Regex,
+            "mason-world-hung 600000 a::b killed after 600 s\n",
+            &suite(),
+        )
+        .unwrap();
+        assert_eq!(r.failed_names(), ["world_slot_hung::a::b"]);
     }
 
     #[test]

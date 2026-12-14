@@ -36,6 +36,12 @@ public enum NewProjectWords {
 
     public static func steps(_ n: Int) -> String { "\(n) step\(n == 1 ? "" : "s") for you" }
 
+    /// The Setup label: the open steps, or that all are done.
+    public static func stepsLabel(total: Int, open: Int) -> String {
+        if open > 0 { return steps(open) }
+        return total == 1 ? "Step done" : "All \(total) steps done"
+    }
+
     public static func checks(passed: Int, failed: Int) -> String {
         failed > 0 ? "\(passed) passed, \(failed) failed" : "\(passed) passed"
     }
@@ -205,6 +211,10 @@ public struct NewProjectSteps: Equatable, Sendable {
     public var failed: Int { steps.filter { $0.checkStatus == "failed" }.count }
     /// Steps that are settled: passed, or skipped.
     public var passedCount: Int { steps.filter { $0.passed }.count }
+    /// Steps still open: not passed and not skipped.
+    public var openCount: Int { steps.filter { !$0.passed }.count }
+    /// The Setup label for these steps.
+    public var label: String { NewProjectWords.stepsLabel(total: steps.count, open: openCount) }
     /// The steps with a check that keep Create from going ahead.
     public var blocking: [NewProjectStep] { steps.filter { $0.hasCheck && !$0.passed } }
 }

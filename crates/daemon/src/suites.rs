@@ -1974,6 +1974,27 @@ fn missing_results_why(file: &str, err: &str, ran: &Ran) -> String {
 
 /// [`judge_ran`], reading the output with `plugin` when the suite names a parser plugin
 /// (`Who::plugin_parser`). The verdict is judged from the cases exactly as for a built-in parser.
+/// The "Compiler errors" block of a red that names no test: every distinct error line of the
+/// whole output (up to 20, each with the line after it), so the agent sees what the tail hides.
+/// `cut_log` is the full log's file when the output held here is only a tail (a GitHub run).
+fn compiler_errors_block(output: &str, cut_log: Option<&Path>) -> String {
+    let errors = basered::compiler_errors(output, 20);
+    let mut b = String::new();
+    if !errors.is_empty() {
+        b.push_str(&format!("Compiler errors:\n{errors}\n"));
+    }
+    if let Some(p) = cut_log {
+        b.push_str(&format!(
+            "(This output is cut to its tail; the full log is `{}`: `Read` it for the errors above the tail.)\n",
+            p.display()
+        ));
+    }
+    if !b.is_empty() {
+        b.push('\n');
+    }
+    b
+}
+
 fn judge_ran_with(suite: &Suite, ran: &Ran, cwd: &Path, plugin: Option<&PluginParse>) -> Judged {
     // A tree the stall watcher killed is red for that reason, whatever the partial
     // output parses to.
@@ -2092,6 +2113,10 @@ struct Who {
     /// What a landing batch's lease holds of this machine for the suite now running (s911,
     /// s943); nothing for a task's or a debt's run.
     cover: Cover,
+    /// The files a task's change adds or edits (empty for a landing batch, a debt or a base
+    /// run): a failing test that belongs to them is the change's own and must pass repeated
+    /// reruns, not one, to count as flaky (#2390).
+    own_files: Vec<String>,
 }
 
 /// What the caller holds of this machine for a run, so that `run_hosted_resuming` takes only
@@ -3924,6 +3949,9 @@ fn run_suite(
     let mut recovered: Option<Recovered> = None;
     let mut remote_env_fails = 0u32;
     let mut network_reds = 0usize;
+    let mut base_unknown_reds = 0usize;
+    // Runs repeated because tests starved for a test world; once.
+    let mut starved_reruns = 0usize;
     let mut waiting = false;
     // The lease whose runner units a run gives back when GitHub fails it, and asks for again at
     // its place in line (#822). It holds what was asked again until this function returns.
@@ -4210,7 +4238,7 @@ fn run_suite(
                     )],
                 }
             }
-            Verdict::Vacuous { .. } if ran_none(&j.results, &j.output) => {
+            Verdict::Vacuous { .. } | Verdict::Red { .. } if ran_none(&j.results, &j.output) => {
                 // The runner had no script to run and said so (`NONE`): nothing was selected, so
                 // nothing is proven and nothing recorded (#2374).
                 SuiteRun::Done {
@@ -4235,6 +4263,21 @@ fn run_suite(
                     )],
                 }
             }
+            Verdict::Vacuous { .. } if starved_reruns == 0 && !j.results.starved.is_empty() => {
+                // Tests that only waited out their patience for a test world did not run: not a
+                // red. Run the suite once more; the test that hung holding a world is a failed
+                // case of its own, so it is not here.
+                starved_reruns += 1;
+                let note = j.results.starved_note().unwrap_or_default();
+                tracing::warn!(suite = %suite.name, %note, "tests starved for a world: running it again");
+                if let Some(run) = who.run() {
+                    d.progress_report(run, |p, now| {
+                        p.set_message(&format!("{}: {note}", suite.name), now)
+                    });
+                }
+                attempt += 1;
+                continue;
+            }
             Verdict::Vacuous { executed, needed } => {
                 // The machine's fault takes precedence even here.
                 if let RedClass::Environmental { signature, advice } = classify(&Inputs {
@@ -4245,6 +4288,7 @@ fn run_suite(
                     baseline_failing: None,
                     failing_errors: &[],
                     quarantined: &[],
+                    own_selected: &[],
                     finished: run_finished(&ran),
                 }) {
                     env_down(who, def, suite, cwd, dev.as_ref());
@@ -4255,10 +4299,16 @@ fn run_suite(
                     continue;
                 }
                 SuiteRun::Product {
-                    feedback: out(&format!(
-                        "`{}` proved nothing: {executed} test(s) ran and at least {needed} must. A run that executes no tests is not a pass; make the suite run the tests (or fix what stopped it).\n",
-                        suite.name
-                    )),
+                    feedback: out(&match j.results.starved_note() {
+                        Some(note) => format!(
+                            "`{}` proved nothing: {note}, and a second run starved again. The test holding the world is the failure to fix, not the starved tests.\n",
+                            suite.name
+                        ),
+                        None => format!(
+                            "`{}` proved nothing: {executed} test(s) ran and at least {needed} must. A run that executes no tests is not a pass; make the suite run the tests (or fix what stopped it).\n",
+                            suite.name
+                        ),
+                    }),
                     red: Some((RedKind::Vacuous, String::new())),
                     failing: vec![],
                 }
@@ -4305,6 +4355,67 @@ fn run_suite(
                     note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                     r
                 };
+                // A failing test of the change's own that passed the one rerun is run again
+                // `OWN_RERUNS` times: it is flaky only if it passed them all, else it is the
+                // change's (#2390). A landing batch, a debt and a base run have no own files.
+                let own_failing: Vec<String> = if who.own_files.is_empty() || rerun.is_none() {
+                    vec![]
+                } else {
+                    let base_names = d
+                        .store
+                        .baseline(&tree.base, &suite.name)
+                        .ok()
+                        .flatten()
+                        .map(|b| b.1);
+                    gates::own_failing(failures, &who.own_files, base_names.as_deref())
+                };
+                let mut own_selected: Vec<String> = vec![];
+                let mut own_note = String::new();
+                {
+                    let own_passed: Vec<String> = rerun.as_ref().map_or(vec![], |again| {
+                        own_failing
+                            .iter()
+                            .filter(|t| !again.contains(t))
+                            .cloned()
+                            .collect()
+                    });
+                    if !own_passed.is_empty() {
+                        let mut failed = vec![0usize; own_passed.len()];
+                        let mut done = 0usize;
+                        for k in 0..gates::OWN_RERUNS {
+                            let from = now_ms();
+                            let r = rerun_failing(
+                                who,
+                                suite,
+                                cwd,
+                                &own_passed,
+                                attempt + 1 + k as u32,
+                                dev.as_ref(),
+                            );
+                            note_phase(who, &suite.name, "rerun", from, now_ms(), None);
+                            let Some(still) = r else { break };
+                            done += 1;
+                            for (i, t) in own_passed.iter().enumerate() {
+                                if still.contains(t) {
+                                    failed[i] += 1;
+                                }
+                            }
+                            if failed.iter().all(|f| *f > 0) {
+                                break;
+                            }
+                        }
+                        for (i, t) in own_passed.iter().enumerate() {
+                            if failed[i] > 0 || done < gates::OWN_RERUNS {
+                                own_selected.push(t.clone());
+                                own_note.push_str(&format!(
+                                    " `{t}` is this change's own test: it failed, passed one rerun, then failed {} of {done} further reruns (it counts as flaky only if it passes {} in a row).",
+                                    failed[i],
+                                    gates::OWN_RERUNS
+                                ));
+                            }
+                        }
+                    }
+                }
                 // Baseline only when something still fails after a rerun.
                 let persistent: Vec<String> = match &rerun {
                     Some(again) => failures
@@ -4414,6 +4525,7 @@ fn run_suite(
                     baseline_failing: base.as_deref(),
                     failing_errors: &errors,
                     quarantined: &quarantined,
+                    own_selected: &own_selected,
                     // A run cut off never reached most of its tests: what it named as red being
                     // base-red, quarantined or flaky does not make it pass (decision 2437).
                     finished: run_finished(&ran),
@@ -4455,11 +4567,13 @@ fn run_suite(
                         // auto-quarantine inputs (#1499).
                         let (not_run, tests) = split_not_run(tests);
                         for t in &tests {
-                            let _ = d.store.record_flaky(
+                            let _ = d.store.record_flaky_in(
                                 &suite.name,
                                 t,
                                 who.task.map_or(0, |t| t.0 .0),
+                                Some(&who.project),
                                 now_ms(),
+                                own_failing.contains(t),
                             );
                         }
                         // Three tasks in a week make it a quarantine and a task (s253).
@@ -4536,21 +4650,36 @@ fn run_suite(
                             };
                         }
                         // develop's answer is unknown (the run on it did not finish twice):
-                        // the round is not the task's to answer for (#494).
+                        // that is the machine's, not an answer. The whole attempt is run again a
+                        // bounded number of times; then the step fails outside the code, and is
+                        // retried. It is never excused (#2390).
                         if tests.iter().any(|t| unknown_at_base.contains(t)) {
                             env_down(who, def, suite, cwd, dev.as_ref());
+                            let line = format!(
+                                "{BASE_UNKNOWN_MARK}`{}` failed and the run of those tests on develop ({}) did not finish twice",
+                                tests.join("`, `"),
+                                &tree.base[..tree.base.len().min(10)]
+                            );
+                            if base_unknown_reds < BASE_UNKNOWN_RERUNS {
+                                base_unknown_reds += 1;
+                                tracing::warn!(suite = %suite.name, %line, "base unknown: running it again");
+                                if let Some(run) = who.run() {
+                                    let note = format!(
+                                        "{}: {line}; running it again ({base_unknown_reds} of {BASE_UNKNOWN_RERUNS})",
+                                        suite.name
+                                    );
+                                    d.progress_report(run, |p, now| p.set_message(&note, now));
+                                }
+                                attempt += 1;
+                                std::thread::sleep(d.cfg.env_retry);
+                                continue;
+                            }
                             if waiting {
                                 on_wait(None);
                             }
-                            return SuiteRun::Done {
-                                outcome: SuiteOutcome::Excused,
-                                results: None,
-                                notes: vec![format!(
-                                    "{}: red on `{}`, but the run of those tests on develop ({}) did not finish twice, so this round is not counted against the task",
-                                    suite.name,
-                                    tests.join("`, `"),
-                                    &tree.base[..tree.base.len().min(10)]
-                                )],
+                            return SuiteRun::Network {
+                                line,
+                                feedback: out(""),
                             };
                         }
                         let mut extra = format!("`{}` is red ({why}).", suite.name);
@@ -4587,6 +4716,7 @@ fn run_suite(
                                 flaky.join(", ")
                             ));
                         }
+                        extra.push_str(&own_note);
                         if let Some(n) = &reuse_note {
                             extra.push_str(&format!(" {n}."));
                         }
@@ -4599,6 +4729,13 @@ fn run_suite(
                                 if e.is_empty() { why.clone() } else { e },
                             )
                         });
+                        if red.is_some() {
+                            let full = ran
+                                .ran_on
+                                .is_some()
+                                .then(|| who.log_dir.join(format!("{id}.log")));
+                            extra.push_str(&compiler_errors_block(&j.output, full.as_deref()));
+                        }
                         SuiteRun::Product {
                             feedback: out(&extra),
                             red,
@@ -4714,6 +4851,31 @@ fn failure_tail(output: &str, tests: &[String]) -> String {
     tail(output, 30)
 }
 
+/// `tail` with each failing exit script's first output line next to its name, so a reader can tell
+/// an outage from a real red without the whole log.
+fn with_first_errors(tail: String, output: &str, tests: &[String]) -> String {
+    let lines: Vec<String> = tests
+        .iter()
+        .filter_map(|t| {
+            let block = crate::net::script_block(output, t);
+            let first = block
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())?
+                .chars()
+                .take(200)
+                .collect::<String>();
+            Some(format!("{t}: {first}"))
+        })
+        .take(20)
+        .collect();
+    if lines.is_empty() {
+        tail
+    } else {
+        format!("{}\n{tail}", lines.join("\n"))
+    }
+}
+
 /// How each of `tests` failed: `(test, first error)`. The message of the parsed failure when it
 /// says more than "failed", else the first error in the test's own `---- name stdout ----`
 /// block (a panic line is joined with the message under it). Empty when none can be read.
@@ -4788,7 +4950,7 @@ fn record_known_red(
     let Some(pid) = who.d.project_id_by_name(&who.project) else {
         return String::new();
     };
-    let tail = failure_tail(output, tests);
+    let tail = with_first_errors(failure_tail(output, tests), output, tests);
     let seen = crate::basecheck::Seen {
         project: pid,
         project_name: &who.project,
@@ -4800,7 +4962,7 @@ fn record_known_red(
         run: ran_on.filter(|r| r.contains("GitHub")),
         follows: None,
     };
-    let fixes = crate::basecheck::record_red_with_errors(&who.d, &suite.name, &seen, tests, errors);
+    let fixes = crate::basecheck::record_red_in(&who.d, &suite.name, &seen, tests, errors, output);
     let named: Vec<String> = fixes
         .iter()
         .filter_map(|(t, f)| f.as_ref().map(|f| format!("{t}: {}", f.text())))
@@ -5020,6 +5182,7 @@ pub fn run_alone(
         reuse: None,
         fail_first: false,
         stop: None,
+        own_files: vec![],
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
@@ -5294,6 +5457,10 @@ fn narrow_step(
     // The exit scripts of a task's test step are its own (decision 1762), not the coverage map's.
     if let Some(own) = exit_own_step(c, suite, reds) {
         return own;
+    }
+    // A landing split blamed this task for the suite alone: it runs whole once (decision 2502).
+    if crate::blamed_whole::batch_of(&c.task_dir(), &suite.name).is_some() {
+        return StepNarrow::Whole;
     }
     if suite.narrow_packages {
         let red_since = since.and(reds);
@@ -6478,6 +6645,11 @@ fn held_env(c: &Ctx, held: &Needs) -> Vec<(String, String)> {
 /// How often a suite that is red only for want of the network is run again.
 const NETWORK_RERUNS: usize = 2;
 
+/// How many times a suite is run again when the run of its failing tests at the base did not
+/// finish (#2390). The line of a `SuiteRun::Network` that starts with the mark is that case.
+const BASE_UNKNOWN_RERUNS: usize = 2;
+const BASE_UNKNOWN_MARK: &str = "base unknown: ";
+
 /// The log line that makes a red the network's: the command ran to its own end, failed, no
 /// test is reported failing, and the end of its log says the network was not there.
 fn network_red(failures: &[String], results: &Results, ran: &Ran, output: &str) -> Option<String> {
@@ -6658,6 +6830,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         reuse: None,
         fail_first: false,
         stop: None,
+        own_files: vec![],
         cover: Cover::default(),
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
@@ -6672,6 +6845,9 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         tree: tree_hash,
         base: base.clone(),
     };
+    who.own_files = git::run(&c.wt, &["diff", "--name-only", &format!("{base}..HEAD")])
+        .map(|o| o.lines().map(str::to_string).collect())
+        .unwrap_or_default();
     let lock = d.repo_lock(c.project_id);
 
     let mut sels = plan(&c.project, &c.def, &c.step, &c.branch);
@@ -6885,7 +7061,14 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 outcomes.push((name, SuiteOutcome::NotSelected));
                 continue;
             }
-            StepNarrow::Whole => (suite, None),
+            StepNarrow::Whole => {
+                if let Some(b) = crate::blamed_whole::batch_of(&c.task_dir(), &name) {
+                    let note = crate::blamed_whole::note(&name, b);
+                    details.push(note.clone());
+                    notes.push(note);
+                }
+                (suite, None)
+            }
         };
         // A narrowed run of short targets takes the small lane; a whole run never does (s649).
         let small = groups
@@ -7308,6 +7491,10 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // Not a red round: the step fails outside the code, and is retried (#1185).
             SuiteRun::Network { line, feedback } => {
                 let _ = std::fs::write(c.task_dir().join("network-failure.txt"), feedback);
+                // develop's answer never came: a check without a result, outside the code.
+                if line.starts_with(BASE_UNKNOWN_MARK) {
+                    return c.fail_cause(FailCause::CheckNoResult, network_reason(&name, &line));
+                }
                 return c.fail(network_reason(&name, &line));
             }
             SuiteRun::Done {
@@ -7334,11 +7521,19 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         let flaky = flaky_after_follow_up(&f.first, &second);
                         if !flaky.is_empty() {
                             for t in &flaky {
-                                let _ = d.store.record_flaky(
+                                let _ = d.store.record_flaky_in(
                                     &name,
                                     t,
                                     who.task.map_or(0, |t| t.0 .0),
+                                    Some(&who.project),
                                     now_ms(),
+                                    !who.own_files.is_empty()
+                                        && !gates::own_failing(
+                                            std::slice::from_ref(t),
+                                            &who.own_files,
+                                            None,
+                                        )
+                                        .is_empty(),
                                 );
                             }
                             notes.push(format!(
@@ -7551,6 +7746,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .set_closing(c.task.0, verdict.name(), &note, now_ms());
     let _ = std::fs::write(c.task_dir().join("test-notes.txt"), notes.join("\n"));
     let _ = std::fs::remove_file(c.task_dir().join("feedback.txt"));
+    crate::blamed_whole::clear(&c.task_dir());
     let _ = Closing::Verified; // (the verdict is recorded; it never blocks a green step)
                                // The next test step of this task starts from this tree (#1289).
     let _ = d
@@ -8050,7 +8246,14 @@ fn repeat_new(
         }
         let names: Vec<String> = verdict.flaky.iter().map(|(t, _)| t.clone()).collect();
         for t in &names {
-            let _ = c.d.store.record_flaky(&suite.name, t, c.task.0, now_ms());
+            let _ = c.d.store.record_flaky_in(
+                &suite.name,
+                t,
+                c.task.0,
+                c.d.task_project_name(c.task).as_deref(),
+                now_ms(),
+                true,
+            );
         }
         crate::autoquarantine::consider(&c.d, c.project_id, &suite.name, &names);
         match mode {
@@ -9820,6 +10023,7 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         reuse: None,
         fail_first: false,
         stop: Some(yield_flag.clone()),
+        own_files: vec![],
         cover: Cover {
             giver: _lease.as_ref().map(|l| l.giver()),
             runners: _lease.as_ref().and_then(|l| l.granted_runners()),
@@ -10171,6 +10375,7 @@ pub fn run_whole_ranked(
         reuse: None,
         fail_first: false,
         stop: None,
+        own_files: vec![],
         cover: Cover::default(),
     };
     let tree_hash = git::run(&wt, &["rev-parse", "HEAD^{tree}"])
@@ -10401,20 +10606,107 @@ fn owe_scopes(d: &Daemon, project: &str, tasks: &[u64], scopes: &[String], reaso
     }
 }
 
+/// The `~ledger` re-runs this process started: the fix task and when (ms). A re-run that is
+/// still running is not started twice, and one that settled nothing waits an hour.
+static LEDGER_RERUNS: Mutex<Vec<(usize, u64, u64, bool)>> = Mutex::new(Vec::new());
+
+const LEDGER_RETRY_MS: u64 = 3_600_000;
+
+/// The note [`ledger_run`] leaves on an entry whose fix landed and whose test is still red.
+fn reopened_note_of(fix: u64) -> String {
+    format!("task #{fix} landed but this test is still red")
+}
+
+/// The fix tasks whose landed fix still owes a ledger re-run: a base or exhausted entry naming a
+/// landed task, not already reopened by a re-run of that task, oldest entry first (#2655).
+pub fn owed_reruns(d: &Daemon) -> Vec<(u64, String, String)> {
+    let Ok(w) = d.world() else { return vec![] };
+    let mut rows: Vec<_> = d
+        .store
+        .ledger()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.source != "owner" && r.source != "flaky")
+        .filter_map(|r| {
+            let n = r.fix_task?;
+            let landed = w
+                .tasks
+                .get(&TaskId(n))
+                .is_some_and(|t| t.state == State::Landed);
+            (landed && !r.note.starts_with(&reopened_note_of(n))).then_some((r.at, n, r))
+        })
+        .collect();
+    rows.sort_by_key(|(at, n, _)| (*at, *n));
+    rows.into_iter()
+        .map(|(_, n, r)| (n, r.suite, r.test))
+        .collect()
+}
+
+/// Start the re-run of `task`'s ledger entries on its own thread, unless one is running or (when
+/// not `fresh`) one was tried within the last hour. Whether a thread was started.
+fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> bool {
+    // One daemon's record: several run in one process in tests.
+    let me = Arc::as_ptr(d) as usize;
+    {
+        let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        if let Some(r) = l.iter().find(|r| r.0 == me && r.1 == task.0) {
+            if r.3 || (!fresh && now.saturating_sub(r.2) < LEDGER_RETRY_MS) {
+                return false;
+            }
+        }
+        l.retain(|r| !(r.0 == me && r.1 == task.0));
+        l.push((me, task.0, now, true));
+    }
+    let d2 = d.clone();
+    let started = std::thread::Builder::new()
+        .name(format!("ledger-{}", task.0))
+        .spawn(move || {
+            match ledger_run(&d2, task) {
+                Ok(m) => tracing::info!(task = task.0, "{m}"),
+                Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
+            }
+            let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = l.iter_mut().find(|r| r.0 == me && r.1 == task.0) {
+                r.2 = now_ms();
+                r.3 = false;
+            }
+        })
+        .is_ok();
+    if !started {
+        LEDGER_RERUNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|r| !(r.0 == me && r.1 == task.0));
+    }
+    started
+}
+
+/// Start every owed ledger re-run that is not running. Called from the sweep, so a daemon that
+/// restarted mid-re-run picks them up again (#2655). Returns the tasks started.
+pub fn resume_owed_reruns(d: &Arc<Daemon>) -> Vec<u64> {
+    if d.is_shutting_down() {
+        return vec![];
+    }
+    let mut tasks: Vec<u64> = owed_reruns(d).into_iter().map(|(n, ..)| n).collect();
+    tasks.dedup();
+    let mut seen = std::collections::BTreeSet::new();
+    tasks.retain(|n| seen.insert(*n));
+    tasks
+        .into_iter()
+        .filter(|n| start_ledger_rerun(d, TaskId(*n), false))
+        .collect()
+}
+
 /// After a task lands, run what it skipped and asked to have run later.
 pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
-    // The ledger's tests this task was filed for run once at the new base.
+    // The ledger's tests this task was filed for run once at the new base. The re-run is owed
+    // until it settles, so a restart that kills it is made up for by `resume_owed_reruns`.
     if d.store.ledger().is_ok_and(|l| {
         l.iter()
             .any(|r| r.fix_task == Some(task.0) && r.source != "owner")
     }) {
-        let d2 = d.clone();
-        let _ = std::thread::Builder::new()
-            .name(format!("ledger-{}", task.0))
-            .spawn(move || match ledger_run(&d2, task) {
-                Ok(m) => tracing::info!(task = task.0, "{m}"),
-                Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
-            });
+        start_ledger_rerun(d, task, true);
     }
     // The commit this task landed, kept on each of its open debts: the task's branch may be
     // gone by the time a later green could close them.
@@ -10602,6 +10894,9 @@ fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
 /// ordinary run. `MASON_LEDGER_MIN_WAIT_S` in the daemon's environment overrides it.
 const LEDGER_MIN_WAIT_S: u64 = 120;
 
+/// How many runs one suite of a `~ledger` re-run may make while scripts are still not run.
+const LEDGER_CONTINUE_ROUNDS: u32 = 8;
+
 /// The floor [`LEDGER_MIN_WAIT_S`] stands for, given the override's value: anything but a
 /// whole number of seconds above zero leaves the default, as the tests' `floor_from` does.
 fn ledger_floor(over: Option<&str>) -> u64 {
@@ -10664,6 +10959,8 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         &format!("debt ledger re-run for #{}", task.0),
         &|| !d.is_shutting_down(),
     )?;
+    // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).
+    let _running = crate::update_plan::ledger_rerun_started();
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
     }
@@ -10704,6 +11001,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         reuse: None,
         fail_first: false,
         stop: Some(yield_flag.clone()),
+        own_files: vec![],
         cover: Cover {
             giver: _lease.as_ref().map(|l| l.giver()),
             runners: _lease.as_ref().and_then(|l| l.granted_runners()),
@@ -10736,38 +11034,73 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         let mut s = suite.clone();
         s.name = format!("{name}~ledger");
         s.min_tests = 1;
-        if let Some(t) = &suite.rerun {
-            s.command = t.replace(
-                "{tests}",
-                &tests.iter().map(|f| quote(f)).collect::<Vec<_>>().join(" "),
+        // What this suite still has to answer; an exit-scripts run that stops `out of time`
+        // continues with the scripts it never ran (#2655).
+        let mut remaining = tests.clone();
+        let mut early_red: Vec<String> = vec![];
+        let mut rounds = 0u32;
+        let r = loop {
+            // The exit scripts run only the ledger's scripts, not the suite's whole pick.
+            s.command = rerun_command(suite, &remaining, false);
+            tracing::info!(
+                task = task.0,
+                suite = %s.name,
+                "ledger run with MASON_TEST_MIN_WAIT_S={floor_s}"
             );
-        }
-        tracing::info!(
-            task = task.0,
-            suite = %s.name,
-            "ledger run with MASON_TEST_MIN_WAIT_S={floor_s}"
-        );
-        let began = std::time::Instant::now();
-        let r = run_suite(&who, &p.path, &lock, &def, &s, &wt, &tree, &mut |_| {});
-        // Only a run that ran and finished has a wall time to report: not one stopped, cut off
-        // by the network, or answered from the evidence of an earlier run.
-        let ran = match &r {
-            SuiteRun::Done { outcome, .. } => {
-                !matches!(outcome, SuiteOutcome::Reused | SuiteOutcome::Skipped)
+            let began = std::time::Instant::now();
+            let r = run_suite(&who, &p.path, &lock, &def, &s, &wt, &tree, &mut |_| {});
+            // Only a run that ran and finished has a wall time to report: not one stopped, cut
+            // off by the network, or answered from the evidence of an earlier run.
+            let ran = match &r {
+                SuiteRun::Done { outcome, .. } => {
+                    !matches!(outcome, SuiteOutcome::Reused | SuiteOutcome::Skipped)
+                }
+                SuiteRun::Product { .. } => true,
+                SuiteRun::Gone | SuiteRun::Network { .. } => false,
+            };
+            if ran {
+                let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if let Err(e) =
+                    d.store
+                        .record_ledger_run(&p.id, task.0, &s.name, ms, floor_s, now_ms())
+                {
+                    tracing::warn!(task = task.0, "ledger run time not recorded: {e}");
+                }
             }
-            SuiteRun::Product { .. } => true,
-            SuiteRun::Gone | SuiteRun::Network { .. } => false,
-        };
-        if ran {
-            let ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if let Err(e) = d
-                .store
-                .record_ledger_run(&p.id, task.0, &s.name, ms, floor_s, now_ms())
+            rounds += 1;
+            if let (true, SuiteRun::Product { failing, .. }) =
+                (is_exit_runner(suite) && rounds < LEDGER_CONTINUE_ROUNDS, &r)
             {
-                tracing::warn!(task = task.0, "ledger run time not recorded: {e}");
+                let (ran_red, not_run) = split_unrun_names(failing);
+                let unrun: Vec<&str> = not_run.iter().map(|n| exit_id(n)).collect();
+                if !unrun.is_empty() {
+                    let (still, answered): (Vec<String>, Vec<String>) = remaining
+                        .iter()
+                        .cloned()
+                        .partition(|t| unrun.contains(&exit_id(t)));
+                    if !still.is_empty() {
+                        // A script that was asked for, ran and is not named failed nothing.
+                        let (red, passed): (Vec<String>, Vec<String>) = answered
+                            .into_iter()
+                            .partition(|t| ran_red.iter().any(|f| exit_id(f) == exit_id(t)));
+                        if !passed.is_empty() {
+                            let _ = d.store.ledger_lift(&name, &passed);
+                        }
+                        early_red.extend(red);
+                        report.push(format!(
+                            "{name}: {} script(s) not run (out of time), continuing",
+                            still.len()
+                        ));
+                        remaining = still;
+                        continue;
+                    }
+                }
             }
-        }
-        let reopen = reopened(&tests, &r);
+            break r;
+        };
+        let tests: Vec<String> = remaining.iter().chain(early_red.iter()).cloned().collect();
+        let mut reopen = reopened(&remaining, &r);
+        reopen.extend(early_red.iter().cloned());
         let red = match r {
             SuiteRun::Done {
                 outcome: SuiteOutcome::Proven,
@@ -10778,7 +11111,13 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
                 report.push(format!("{name}: green"));
                 continue;
             }
-            SuiteRun::Done { notes, .. } => notes.join("; "),
+            SuiteRun::Done { notes, results, .. } => {
+                // A red run still answers for the tests that passed in it (#2655).
+                if let Some(res) = &results {
+                    lift_proven(d, &name, res);
+                }
+                notes.join("; ")
+            }
             SuiteRun::Product { feedback, .. } => feedback,
             SuiteRun::Gone => {
                 report.push(format!("{name}: stopped"));
@@ -10810,8 +11149,8 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         }
         for t in tests.iter().filter(|t| reopen.contains(t)) {
             let note = format!(
-                "task #{} landed but this test is still red at {}",
-                task.0,
+                "{} at {}",
+                reopened_note_of(task.0),
                 &tip[..tip.len().min(10)]
             );
             let _ = d.store.ledger_reopen(&name, t, &note, now_ms());
@@ -10914,6 +11253,12 @@ fn timeout_names(feedback: &str) -> Option<Vec<String>> {
 }
 
 fn network_reason(suite: &str, line: &str) -> String {
+    if let Some(rest) = line.strip_prefix(BASE_UNKNOWN_MARK) {
+        return format!(
+            "suite `{suite}` is red and develop's answer for it is unknown, in {} runs: {rest}",
+            BASE_UNKNOWN_RERUNS + 1,
+        );
+    }
     format!(
         "suite `{suite}` {} in {} runs and no test failed: {line}",
         crate::net::SUITE_REASON,
@@ -11103,6 +11448,7 @@ pub fn run_over(
         reuse: None,
         fail_first: false,
         stop: None,
+        own_files: vec![],
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
@@ -13804,6 +14150,15 @@ mod executed_proof_tests {
     }
 
     #[test]
+    fn a_none_run_with_zero_counts_is_none_whatever_its_exit_status() {
+        // A kill after the runner printed NONE and its zero summary (#2789): nothing was
+        // selected, so there is nothing to fail.
+        let r = Results::new(vec![]);
+        let out = "NONE\nexit-scripts: 0 passed, 0 failed, 0 not run (time budget 5400 s)\n";
+        assert!(ran_none(&r, out));
+    }
+
+    #[test]
     fn credited_passes_alone_are_reused_not_proof() {
         let cached = Results::new(vec![
             Case::pass("s1 (cached)").credited(),
@@ -13859,6 +14214,50 @@ mod executed_proof_tests {
             "{:?}",
             j.verdict
         );
+    }
+
+    #[test]
+    fn a_run_whose_only_failures_are_starved_for_a_world_is_not_red() {
+        let mut s = Suite::new("cargo-workspace", "x", mason_testing::ParserKind::Regex);
+        s.pass_regex = Some(r"^test (.+) \.\.\. ok$".into());
+        s.fail_regex = Some(r"^test (.+) \.\.\. FAILED$".into());
+        let ran = |output: &str| Ran {
+            code: 101,
+            signal: 0,
+            output: output.into(),
+            stop: Stop::No,
+            timed_out: false,
+            stalled: None,
+            ran_ms: None,
+            narrowed: false,
+            resumed: None,
+            step: None,
+            ran_on: None,
+        };
+        let starved = "test a::ok ... ok\ntest a::d ... FAILED\n\
+                       mason-world-timeout 120000 a::d held by: ? (? s)\n";
+        let j = judge_ran_with(&s, &ran(starved), Path::new("."), None);
+        assert!(
+            matches!(j.verdict, Verdict::Vacuous { .. }),
+            "{:?}",
+            j.verdict
+        );
+        assert_eq!(j.results.failed_names(), Vec::<String>::new());
+        assert!(j.results.starved_note().unwrap().contains("starved"));
+        // The holder that hung is the red, and it names itself and not the starved test.
+        let hung = format!("{starved}mason-world-hung 600000 a::b killed after 600 s\n");
+        let j = judge_ran_with(&s, &ran(&hung), Path::new("."), None);
+        match j.verdict {
+            Verdict::Red { failures, .. } => assert_eq!(failures, ["world_slot_hung::a::b"]),
+            v => panic!("{v:?}"),
+        }
+        // A real failure stays red.
+        let real = format!("{starved}test a::e ... FAILED\n");
+        let j = judge_ran_with(&s, &ran(&real), Path::new("."), None);
+        match j.verdict {
+            Verdict::Red { failures, .. } => assert_eq!(failures, ["a::e"]),
+            v => panic!("{v:?}"),
+        }
     }
 }
 
@@ -13916,5 +14315,28 @@ mod landing_exit_tests {
             .starts_with("MASON_EXIT_ONLY='scripts/exit/s1.sh' "));
         assert!(s.narrowed);
         assert_eq!(s.min_tests, 1);
+    }
+}
+
+#[cfg(test)]
+mod compiler_errors_block_tests {
+    use super::*;
+
+    #[test]
+    fn a_swiftpm_compile_failure_shows_its_error_before_the_tail() {
+        let mut log = String::from("[1/9] Compiling StarCore\nSources/StarCore/A.swift:12:9: error: expression is 'async' but is not marked with 'await'\n  foo()\n");
+        for i in 0..300 {
+            log.push_str(&format!("[{i}] Compiling file{i}\n"));
+        }
+        log.push_str("error: fatalError\n");
+        let tail = crate::jobs::tail(&log, 40);
+        assert!(!tail.contains("not marked with 'await'"));
+        let block = compiler_errors_block(&log, None);
+        assert_eq!(block.matches("not marked with 'await'").count(), 1);
+        assert!(block.starts_with("Compiler errors:\n"));
+        assert!(!block.contains("full log"));
+        let cut = compiler_errors_block(&log, Some(Path::new("/logs/x.log")));
+        assert!(cut.contains("`/logs/x.log`"));
+        assert_eq!(compiler_errors_block("ok\n", None), "");
     }
 }

@@ -4,7 +4,7 @@ import MasonProtocol
 import MonitorCore
 import SwiftUI
 
-/// The Releases page (#1691): one card per train of the selected project, laid out like the
+/// The Releases page (#1691): one card per train of every project (or the selected one), then a Not set up card, laid out like the
 /// Landing page. `readOnly` is the phone's view: no Release now and no gear.
 struct ReleasesPage: View {
     @Environment(\.theme) var theme
@@ -17,29 +17,27 @@ struct ReleasesPage: View {
         let ask = model.releaseSetupAsk
         return VStack(alignment: .leading, spacing: theme.spacing) {
             Text("Releases").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
-            if model.project.isEmpty {
-                Text("Pick a project to see its releases").font(theme.body()).foregroundStyle(theme.muted)
-                    .padding(.horizontal, theme.spacingLarge).accessibilityIdentifier("releases:pick")
-            } else if let r = model.releases {
-                if !r.problem.isEmpty {
-                    Text(r.problem).font(theme.body()).foregroundStyle(theme.attention)
-                        .padding(.horizontal, theme.spacingLarge)
-                }
-                ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: theme.spacingLarge) {
-                        ForEach(Releases.trains(r), id: \.name) { t in
-                            ScrollView {
-                                ReleasesCard(model: model, project: r.project, train: t, readOnly: isReadOnly)
-                                    .padding(theme.spacing).frame(maxWidth: .infinity, alignment: .topLeading)
-                            }
-                            .frame(width: CGFloat(LandingCards.initialWidth))
-                            .background(RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06)))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
-                            .accessibilityIdentifier(Releases.cardId(r.project))
+            let views = Releases.projectViews(model.releases, selected: model.project)
+            let cards = Releases.cards(views)
+            let unconfigured = Releases.unconfigured(views)
+            ForEach(views.filter { !$0.problem.isEmpty }, id: \.project) { v in
+                Text(v.problem).font(theme.body()).foregroundStyle(theme.attention)
+                    .padding(.horizontal, theme.spacingLarge)
+            }
+            ScrollView(.horizontal) {
+                HStack(alignment: .top, spacing: theme.spacingLarge) {
+                    ForEach(cards, id: \.train.name) { c in
+                        card(Releases.cardId(c.project)) {
+                            ReleasesCard(model: model, project: c.project, train: c.train, readOnly: isReadOnly)
                         }
                     }
-                    .padding(theme.spacingLarge)
+                    if !unconfigured.isEmpty {
+                        card(Releases.unconfiguredCardId) {
+                            UnconfiguredCard(model: model, entries: unconfigured, readOnly: isReadOnly)
+                        }
+                    }
                 }
+                .padding(theme.spacingLarge)
             }
         }
         .sheet(isPresented: Binding(get: { model.releaseSettingsOpen }, set: { model.releaseSettingsOpen = $0 })) {
@@ -54,6 +52,59 @@ struct ReleasesPage: View {
         ) {
             Button("Yes") { model.confirmReleaseSetup(true) }.accessibilityIdentifier("releases-setup-yes")
             Button("No", role: .cancel) { model.confirmReleaseSetup(false) }.accessibilityIdentifier("releases-setup-no")
+        }
+    }
+}
+
+extension ReleasesPage {
+    fileprivate func card<C: View>(_ id: String, @ViewBuilder _ content: () -> C) -> some View {
+        ScrollView {
+            content().padding(theme.spacing).frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .frame(width: CGFloat(LandingCards.initialWidth))
+        .background(RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// The final card: every project with no release train, each with its Set up release button (or,
+/// while a setup runs, its progress and Open chat). Read-only: the names alone.
+struct UnconfiguredCard: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let entries: [(project: String, train: Mason_V1_TrainReleases)]
+    let readOnly: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text(Releases.unconfiguredTitle).font(theme.title())
+            ForEach(entries, id: \.project) { e in
+                VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                    HStack {
+                        Text(e.project).font(theme.body(.semibold))
+                        Spacer(minLength: 0)
+                        if e.train.setup == .setupSettingUp {
+                            Text(Releases.statusText(e.train.setup)).font(theme.small()).foregroundStyle(theme.muted)
+                        } else if !readOnly {
+                            Button("Set up release") { model.openReleaseSetup(project: e.project) }
+                                .disabled(!model.canAct)
+                                .accessibilityIdentifier(Releases.setupButtonId(e.project))
+                        }
+                    }
+                    if e.train.setup == .setupSettingUp {
+                        ForEach(Releases.setupProgress(e.train), id: \.step) { item in
+                            Text("\(item.state == "done" ? "✓" : item.state == "doing" ? "…" : "·") \(item.step)")
+                                .font(theme.small()).foregroundStyle(item.state == "pending" ? theme.muted : theme.accent)
+                        }
+                        .accessibilityIdentifier(Releases.setupProgressId(e.project))
+                        if !readOnly {
+                            Button("Open chat") { model.openReleaseSetupChat(project: e.project) }
+                                .accessibilityIdentifier(Releases.setupOpenId(e.project))
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -148,7 +199,7 @@ struct ReleasesCard: View {
 
     private var gear: some View {
         let g = Releases.gear(train.setup)
-        return Button { model.openReleaseSetup(train.setup) } label: { Image(systemName: "gearshape") }
+        return Button { model.openReleaseSetup(train.setup, project: project) } label: { Image(systemName: "gearshape") }
             .buttonStyle(.plain).disabled(!g.enabled)
             .accessibilityLabel(g.label)
             .accessibilityIdentifier(Releases.gearId(project))
