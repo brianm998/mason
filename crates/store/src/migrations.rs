@@ -1427,6 +1427,30 @@ const STEPS: &[&str] = &[
          at         INTEGER NOT NULL,
          expires_at INTEGER NOT NULL
      );",
+    // (#2616) What a batch reopened after a restart needs beyond its heads: the CI ref, commit,
+    // floor and run it waited on (so a finished or running run of the same commit is reused),
+    // and the members it held back (deferred to the next batch, or sent back) with the files and
+    // mates, so the reopened batch can say so. Additive.
+    "CREATE TABLE batch_ci (
+        batch INTEGER NOT NULL,
+        sha TEXT NOT NULL,
+        ref_name TEXT NOT NULL,
+        floor INTEGER NOT NULL,
+        run TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (batch, sha)
+     );
+     CREATE TABLE batch_held_back (
+        batch INTEGER NOT NULL,
+        task INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        files TEXT NOT NULL,
+        mates TEXT NOT NULL,
+        PRIMARY KEY (batch, task)
+     );",
+    // (#2744) What a diagnosis wait does when the task it waits for lands: the option's retry or
+    // explore, as JSON. NULL keeps the plain retry. Additive.
+    "ALTER TABLE diagnosis_waits ADD COLUMN then_json TEXT;",
     // The canonical landing steps a batch passes through, one row per entry (#2657). `left_at`
     // and `outcome` stay NULL while the step is open. Additive; `batch_phases` is unchanged.
     "CREATE TABLE batch_steps (

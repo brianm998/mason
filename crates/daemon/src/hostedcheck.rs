@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct CheckSpec {
     /// `t5r7-check`, `b3-retest`: the run's number is appended.
@@ -534,6 +534,16 @@ pub fn run_with(
     progress: Option<&CheckProgress>,
     grant: &crate::remote::Grant,
 ) -> Shared {
+    run_observed(d, spec, progress, grant, &|_| {})
+}
+
+pub(crate) fn run_observed(
+    d: &Arc<Daemon>,
+    spec: &CheckSpec,
+    progress: Option<&CheckProgress>,
+    grant: &crate::remote::Grant,
+    waiting: &dyn Fn(&str),
+) -> Shared {
     let _ = std::fs::create_dir_all(&spec.log_dir);
     let key = run_key(spec);
     // Find or allocate, one caller at a time, so two calls never take one number.
@@ -633,7 +643,7 @@ pub fn run_with(
         }
         return g.clone().unwrap_or_else(|| Err("no result".into()));
     }
-    let res = collect(d, spec, &id, progress, grant);
+    let res = collect(d, spec, &id, progress, grant, waiting);
     // A `favor-local` placement stood for this run only (#832).
     if let (Some((t, s)), Some(project)) = (
         spec.place.as_ref(),
@@ -896,7 +906,7 @@ pub fn goes_remote(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
 fn build_choice<'a>(suite: Option<&'a mason_testing::Suite>, cmd: &str) -> Option<&'a str> {
     suite
         .and_then(|s| s.build.as_deref())
-        .filter(|b| !b.contains('{') && !cmd.starts_with(b))
+        .filter(|b| !crate::remote::unfilled(b) && !cmd.starts_with(b))
 }
 
 /// The suite as a landing check's place: its placement rules, but no build step of its own.
@@ -938,6 +948,7 @@ fn remote_check(
     id: &str,
     progress: Option<&CheckProgress>,
     grant: &crate::remote::Grant,
+    pickup_left: Option<Duration>,
 ) -> Option<Shared> {
     use crate::remote as rm;
     let runs_on = runs_on_github(d, spec)?;
@@ -955,6 +966,9 @@ fn remote_check(
         &spec.holds,
         false,
     )?;
+    if let Some(left) = pickup_left {
+        site.pickup_timeout = site.pickup_timeout.min(left);
+    }
     let mut rs = rm::with_site_env(
         rm::with_build(check_run_spec(&project, id, spec, &runs_on), build),
         &site,
@@ -968,7 +982,7 @@ fn remote_check(
             .dev_shard_command
             .as_deref()
             // A narrowed check's own shard command (filled in, #880); else the whole suite's.
-            .filter(|c| !c.contains('{'))
+            .filter(|c| !crate::remote::unfilled(c))
             .or(ps.shard_command.as_deref())
         {
             Some(sc) => {
@@ -1060,7 +1074,15 @@ fn remote_check(
         }));
     }
     Some(
-        match rm::run_retrying(&site, &rs, &spec.log_dir, &stop, &said, grant) {
+        match rm::run_retrying_check(
+            &site,
+            &rs,
+            &spec.log_dir,
+            &stop,
+            &said,
+            grant,
+            stays_off_this_mac(d, spec),
+        ) {
             Ok((None, _)) => return None,
             Ok((Some(rm::Outcome::Stopped(_)), _)) => Ok(CheckOutcome {
                 passed: false,
@@ -1077,6 +1099,7 @@ fn remote_check(
                         d,
                         &project,
                         crate::nodes::refusal_key(&ps.name, &ps.command),
+                        crate::placetimes::is_whole(&ps.command, &spec.cmd, !kept.is_empty()),
                         f.ran_ms,
                         f.timed_out,
                         &f.ran_on,
@@ -1432,7 +1455,7 @@ fn github_shards(
     let sc = ps
         .dev_shard_command
         .as_deref()
-        .filter(|c| !c.contains('{'))
+        .filter(|c| !crate::remote::unfilled(c))
         .or(ps.shard_command.as_deref())
         .ok_or_else(|| env("the suite has no shard command"))?;
     let stopped = || {
@@ -1608,7 +1631,7 @@ fn node_split_plan(
     let sc = ps
         .dev_shard_command
         .as_deref()
-        .filter(|c| !c.contains('{'))
+        .filter(|c| !crate::remote::unfilled(c))
         .or(ps.shard_command.as_deref())?;
     let (max, running) = node_jobs(d, spec, project, rs, nid);
     let jobs = crate::node_split::split(
@@ -1685,15 +1708,198 @@ pub(crate) fn stays_off_for(
             == Mode::Remote
 }
 
+/// A placement wait reports the coordinator's runner pool and the nodes' own job counts.
+pub(crate) fn placement_wait_line(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
+    let mut pools = Vec::new();
+    if let Some(project) = crate::remote::project_of(d, &spec.cwd) {
+        let (name, needs) = spec.place.as_ref().map_or(("", &[][..]), |(_, s)| {
+            (s.name.as_str(), s.needs.as_slice())
+        });
+        let cfg = d.nodes.cfg(&d.cfg.config_dir);
+        if cfg.enabled && cfg.allows(&project) {
+            for (node, _, _, status) in d.nodes.usable(&cfg, &project, name, &spec.cmd, needs) {
+                let jobs = &status["jobs"];
+                if let (Some(running), Some(max)) = (jobs["running"].as_u64(), jobs["max"].as_u64())
+                {
+                    let leased = d.broker.used(&crate::nodes::resource(&node.nid));
+                    pools.push(format!(
+                        "{} {}/{max}",
+                        node.name,
+                        running.max(u64::from(leased))
+                    ));
+                }
+            }
+        }
+    }
+    let gha = mason_scheduler::GHA;
+    if let Some(max) = d.broker.limit(gha) {
+        pools.push(format!("GitHub {}/{max}", d.broker.used(gha)));
+    }
+    let label = if spec.label.is_empty() {
+        "check"
+    } else {
+        &spec.label
+    };
+    let line = format!("{label}: waiting for a node slot or GitHub runner");
+    if pools.is_empty() {
+        line
+    } else {
+        format!("{line} ({})", pools.join(", "))
+    }
+}
+
+fn placement_interrupted(d: &Daemon, spec: &CheckSpec, id: &str) -> Option<Shared> {
+    if d.is_shutting_down() {
+        return Some(Err("the daemon is stopping; run the check again".into()));
+    }
+    let requested = cancel_requests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .cloned();
+    let note = requested.or_else(|| spec.stop.as_ref().and_then(|f| f()))?;
+    Some(Ok(CheckOutcome {
+        passed: false,
+        timed_out: false,
+        output: String::new(),
+        full: String::new(),
+        id: id.to_string(),
+        stopped: Some(note),
+        phase: None,
+    }))
+}
+
+/// Poll the two places with backoff. Each nap is interruptible at the regular node poll, even
+/// during the longest backoff. The remaining pickup budget also bounds the runner's next wait.
+fn poll_pickup<T>(
+    step: Duration,
+    remaining: impl Fn() -> Duration,
+    mut node: impl FnMut() -> Option<T>,
+    mut github: impl FnMut(Duration) -> Option<T>,
+    mut interrupt: impl FnMut() -> Option<T>,
+    mut waiting: impl FnMut(),
+    mut sleep: impl FnMut(Duration),
+) -> Option<T> {
+    let mut failed = 0u32;
+    let mut rest = Duration::ZERO;
+    loop {
+        if let Some(result) = interrupt() {
+            return Some(result);
+        }
+        let left = remaining();
+        if left.is_zero() {
+            return None;
+        }
+        if rest.is_zero() {
+            if let Some(result) = node().or_else(|| github(remaining())) {
+                return Some(result);
+            }
+            waiting();
+            rest = crate::remote::env_backoff(step, failed);
+            failed = failed.saturating_add(1);
+        }
+        let nap = step.min(rest).min(remaining());
+        sleep(nap);
+        rest -= nap;
+    }
+}
+
+fn wait_after_pickup(
+    d: &Arc<Daemon>,
+    spec: &CheckSpec,
+    id: &str,
+    progress: Option<&CheckProgress>,
+    grant: &crate::remote::Grant,
+    waiting: &dyn Fn(&str),
+) -> Shared {
+    use crate::remote as rm;
+    let project = rm::project_of(d, &spec.cwd).unwrap_or_default();
+    let pickup = rm::remote_cfg(d, &project)
+        .map_or(spec.limit, |cfg| Duration::from_secs(cfg.pickup_timeout_s));
+    let deadline = Instant::now() + spec.limit.min(pickup);
+    let suite = spec.place.as_ref().map(|(_, s)| &**s);
+    let node = || {
+        let nid = crate::nodes::best_room(d, &project, suite)?.nid;
+        let mut base_failure = None;
+        let result = node_check(d, spec, id, progress, Some(nid), grant, &mut base_failure);
+        result.or_else(|| base_failure.map(|why| Err(format!("{OUTAGE_PREFIX}{why}"))))
+    };
+    let github = |left: Duration| {
+        let runs_on = runs_on_github(d, spec)?;
+        if left.is_zero() || gha_free(d, &runs_on) == 0 {
+            return None;
+        }
+        // A retired run whose cancellation is pending still owns this record. Let the reaper
+        // settle it before dispatching the same check again.
+        if rm::cancellation_pending(&spec.log_dir, id) {
+            return None;
+        }
+        let stop = || Instant::now() >= deadline || placement_interrupted(d, spec, id).is_some();
+        let units = rm::units_for(&runs_on, 1);
+        let own = if grant.giver().is_some() {
+            if !grant.ask_again(units, &|| stop().then_some(rm::StopWhy::Gone)) {
+                return None;
+            }
+            None
+        } else {
+            let task = spec
+                .place
+                .as_ref()
+                .and_then(|(task, _)| *task)
+                .or_else(|| check_owner(id).map(|(t, _)| mason_core::TaskId(t)));
+            Some(rm::Grant::of(
+                rm::fallback_lease_flexible(d, &project, task, &units, &spec.label, grant, &stop)
+                    .ok()
+                    .flatten()?,
+            ))
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        remote_check(
+            d,
+            spec,
+            id,
+            progress,
+            own.as_ref().unwrap_or(grant),
+            Some(left),
+        )
+    };
+    let report = || {
+        let message = placement_wait_line(d, spec);
+        waiting(&message);
+        if let Some(p) = progress {
+            d.check_edit(p.run, p.check, |c, _| c.current = message.clone());
+        }
+    };
+    report();
+    poll_pickup(
+        crate::node_exec::poll_interval(),
+        || deadline.saturating_duration_since(Instant::now()),
+        node,
+        github,
+        || placement_interrupted(d, spec, id),
+        report,
+        std::thread::sleep,
+    )
+    .unwrap_or_else(|| {
+        Err(rm::env_err(
+            "pickup deadline expired while waiting for a node slot or GitHub runner",
+        ))
+    })
+}
+
 fn collect(
     d: &Arc<Daemon>,
     spec: &CheckSpec,
     id: &str,
     progress: Option<&CheckProgress>,
     grant: &crate::remote::Grant,
+    waiting: &dyn Fn(&str),
 ) -> Shared {
     let mut node_failed = None;
-    let r = collect_placed(d, spec, id, progress, grant, &mut node_failed);
+    let r = collect_placed(d, spec, id, progress, grant, &mut node_failed, waiting);
     with_node_failure(r, node_failed)
 }
 
@@ -1704,6 +1910,7 @@ fn collect_placed(
     progress: Option<&CheckProgress>,
     grant: &crate::remote::Grant,
     node_failed: &mut Option<String>,
+    waiting: &dyn Fn(&str),
 ) -> Shared {
     // A GitHub run of this tree that was collected and never answered is the answer: nothing is
     // placed, pushed or dispatched (#1244).
@@ -1794,7 +2001,8 @@ fn collect_placed(
                     }
                 }
             }
-            if let Some(r) = remote_check(d, spec, id, progress, own.as_ref().unwrap_or(grant)) {
+            let active_grant = own.as_ref().unwrap_or(grant);
+            if let Some(r) = remote_check(d, spec, id, progress, active_grant, None) {
                 return r;
             }
             // GitHub gave the check back (it waited too long for a runner): a node with room takes it
@@ -1812,7 +2020,7 @@ fn collect_placed(
             }
             // Nothing took it. Where this project may not run a check here (`remote` mode with a
             // `[remote_runs]`, fallback none), it does not: a node that gave it back is asked
-            // again, and a GitHub that cannot take it is an outage, not a verdict.
+            // again, and an unpicked GitHub run goes back to placement.
             let coordinator = crate::place::coordinator_only(d);
             if !coordinator && (!bound_remote || !stays_off_this_mac(d, spec)) {
                 break;
@@ -1822,41 +2030,24 @@ fn collect_placed(
             if let Some(why) = node_failed.take() {
                 return Err(format!("{OUTAGE_PREFIX}{why}"));
             }
-            if node_for(d, spec).is_none() {
-                if runs_on_github(d, spec).is_none() {
-                    if coordinator {
-                        // Nothing can place it (no project to name a node or a runner for): it
-                        // is not run here either, and it is no verdict on the code.
-                        return Err(crate::remote::env_err(&format!(
-                            "no node or GitHub runner can take the check yet: {}",
-                            crate::place::COORDINATES
-                        )));
-                    }
-                    break;
-                }
-                return Err(crate::remote::env_err(
-                    "no GitHub runner could take the check, and this project's mode does not \
-                     run it on this Mac",
-                ));
+            if runs_on_github(d, spec).is_some() {
+                return wait_after_pickup(d, spec, id, progress, active_grant, waiting);
             }
-            tracing::warn!(check = %id, "the node gave the check back; waiting for a node (this project does not run checks here)");
-            rest = step * (1u32 << failed.min(6));
-            failed += 1;
-            since = std::time::Instant::now();
+            if node_for(d, spec).is_none() {
+                if coordinator {
+                    return Err(crate::remote::env_err(&format!(
+                        "no node or GitHub runner can take the check yet: {}",
+                        crate::place::COORDINATES
+                    )));
+                }
+                break;
+            }
+            rest = crate::remote::env_backoff(step, failed);
+            failed = failed.saturating_add(1);
+            since = Instant::now();
         }
-        if let Some(note) = spec.stop.as_ref().and_then(|f| f()) {
-            return Ok(CheckOutcome {
-                passed: false,
-                timed_out: false,
-                output: String::new(),
-                full: String::new(),
-                id: id.to_string(),
-                stopped: Some(note),
-                phase: None,
-            });
-        }
-        if d.is_shutting_down() {
-            return Err("the daemon is stopping; run the check again".into());
+        if let Some(r) = placement_interrupted(d, spec, id) {
+            return r;
         }
         std::thread::sleep(step);
     }
@@ -2106,6 +2297,37 @@ mod build_choice_tests {
             }),
             global: false,
         }
+    }
+
+    #[test]
+    fn a_check_github_gave_back_waits_then_runs_on_the_node() {
+        use std::cell::Cell;
+        let elapsed = Cell::new(Duration::ZERO);
+        let node_has_room = Cell::new(false);
+        let attempts = Cell::new(0);
+        let waits = Cell::new(0);
+        let result = poll_pickup(
+            Duration::from_secs(1),
+            || Duration::from_secs(60).saturating_sub(elapsed.get()),
+            || node_has_room.get().then_some("node command passed"),
+            |_| {
+                attempts.set(attempts.get() + 1);
+                None
+            },
+            || None,
+            || {
+                waits.set(waits.get() + 1);
+                node_has_room.set(true);
+            },
+            |nap| elapsed.set(elapsed.get() + nap),
+        );
+        assert_eq!(result, Some("node command passed"));
+        assert_eq!(waits.get(), 1);
+        assert_eq!(
+            attempts.get(),
+            1,
+            "no second GitHub attempt once a node can take it"
+        );
     }
 
     #[test]

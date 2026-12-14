@@ -659,6 +659,8 @@ fn the_acceptance_gate_wants_evidence_for_every_criterion() {
         commit("mkdir -p .mason && echo '{\"hello.txt exists\": [\"hello\"]}' > .mason/acceptance.json", "add the table"),
     ]}});
     let s = Scratch::new("false", script);
+    // The task adds `.mason/acceptance.json`; the test is about the gate, not the hold (task 2396).
+    s.write_project("scratch", "false", "protect_minimal = false\n");
     s.push_files(
         &[(".mason/mason.toml", &definition), ("checks.sh", CHECKS)],
         "setup",
@@ -1546,6 +1548,8 @@ fn a_ci_run_with_every_mapped_job_green_records_the_suite_and_settles_a_debt_one
         ],
     };
     assert_eq!(mason_daemon::suites::record_ci_greens(&d, pid, &green), 1);
+    // The debt-settle loop pays it (s2700); this pass is the same work, run here.
+    mason_daemon::suites::settle_debts(&d);
     assert_eq!(open_debts(&d, t), 0);
     let how = d.store.debts(Some(t.0), false).unwrap()[0].how.clone();
     assert!(how.contains("checks green on"), "{how}");
