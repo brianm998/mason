@@ -199,7 +199,7 @@ struct Tool {
     /// The Instructions dialog as the monitor drives it, against a real daemon with a scripted
     /// agent: open the option's dialog (1-based `--option`), tick the second step, write to the
     /// steps chat so the agent revises the steps, follow the revision (ticks stay for steps whose
-    /// command did not change), tick the rest, and send "Done: send answer".
+    /// command did not change), tick the rest, and send "Send".
     @MainActor
     static func instructions(_ model: MonitorModel, _ args: [String]) async {
         func opt(_ n: String) -> String? {

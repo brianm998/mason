@@ -988,7 +988,8 @@ public final class MonitorModel {
         if ownerSessionDialog != nil { closeOwnerSession() }
     }
 
-    /// "Done: send answer": the answer with `steps_run`. Nothing is sent until every step is ticked.
+    /// "Send": the answer with `steps_run`, and the box text (or `context`) as its context. Nothing is
+    /// sent until every step is settled or the box has text; an unticked step goes as `pending`.
     public func sendInstructionsAnswer(context: String = "") {
         guard let s = instructions, s.canSend else { return }
         finishInstructions(s, withSteps: true, context: context)
