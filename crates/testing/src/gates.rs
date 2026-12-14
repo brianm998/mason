@@ -36,6 +36,39 @@ pub fn negative_control(new: &[String], at_base: &Results) -> Vec<String> {
         .collect()
 }
 
+// ---- a task's own tests (#2390) ----------------------------------------------
+
+/// How many more times a failing test of the change's own is run after it passed the single
+/// immediate rerun. It counts as flaky only if it passed every one of them.
+pub const OWN_RERUNS: usize = 5;
+
+/// Which of `failing` belong to the change: a test the base does not have (`base_names`, when
+/// known), or one whose module path has a segment equal to the stem of a file the change adds
+/// or edits (`crates/daemon/src/suites.rs` -> `suites`; `tests/it/a_b.rs` -> `a_b`). A name
+/// that matches neither is not the change's, and keeps the single rerun.
+pub fn own_failing(
+    failing: &[String],
+    changed_files: &[String],
+    base_names: Option<&[String]>,
+) -> Vec<String> {
+    let stems: Vec<&str> = changed_files
+        .iter()
+        .filter_map(|f| {
+            let name = f.rsplit('/').next()?;
+            let stem = name.rsplit_once('.').map_or(name, |x| x.0);
+            (!matches!(stem, "mod" | "lib" | "main" | "")).then_some(stem)
+        })
+        .collect();
+    failing
+        .iter()
+        .filter(|t| {
+            let new = base_names.is_some_and(|b| !b.contains(t));
+            new || t.split("::").any(|seg| stems.contains(&seg))
+        })
+        .cloned()
+        .collect()
+}
+
 // ---- repeating new tests ---------------------------------------------------
 
 /// A change that adds more new tests than this is a bulk change: none of them is repeated.
@@ -398,6 +431,24 @@ pub fn quarantine_candidates(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn own_failing_takes_new_tests_and_tests_of_changed_files() {
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let failing = f(&["suites::tests::a", "other::tests::b", "brand_new"]);
+        let files = f(&["crates/daemon/src/suites.rs", "crates/daemon/src/lib.rs"]);
+        let base = f(&["suites::tests::a", "other::tests::b"]);
+        assert_eq!(
+            super::own_failing(&failing, &files, Some(&base)),
+            f(&["suites::tests::a", "brand_new"])
+        );
+        // No baseline known: only the file stems decide.
+        assert_eq!(
+            super::own_failing(&failing, &files, None),
+            f(&["suites::tests::a"])
+        );
+        assert!(super::own_failing(&failing, &[], Some(&base)).len() == 1);
+    }
+
     use super::*;
     use crate::results::Case;
 

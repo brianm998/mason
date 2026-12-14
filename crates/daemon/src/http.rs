@@ -266,6 +266,13 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .map(|r| crate::running::run_json(r, now))
             .collect::<Vec<_>>());
         v["run_on"] = crate::place::effective_line(d, t.id.0);
+        // The live GitHub runs of its step and of its landing batch, each with a link (#2663).
+        v["active_github"] = json!(crate::views::Ctx::new(d, w)
+            .row(t)
+            .active_github
+            .iter()
+            .map(|l| json!({"label": l.label, "url": l.url, "kind": l.kind}))
+            .collect::<Vec<_>>());
         // A session waiting at a provider limit, and where a move would go (task 1645).
         if let Some(w) = d.provider_waits.get(t.id.0) {
             let mut j = w.json(crate::daemon::now_ms());
@@ -424,6 +431,9 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "pid": std::process::id(),
                 "uptime_s": d2.started.elapsed().as_secs(),
                 "seq": d2.store.last_seq().unwrap_or(0),
+                // Events the start-up reduced to rebuild the world: the tail after a world
+                // snapshot, or the whole log when there was none to use.
+                "replayed_events": d2.store.replayed_events(),
                 "git_spawns": mason_landing::git::spawns_per_minute()
                     .into_iter()
                     .take(8)
@@ -586,6 +596,32 @@ pub fn check_after(d: &Arc<Daemon>, ids: &[TaskId]) -> Result<(), String> {
     Ok(())
 }
 
+/// Tasks of the project that the body's Coordinate paragraph says to start after, that have not
+/// landed and are not in the request's `after`.
+fn unlisted_after_hint(d: &Arc<Daemon>, pid: ProjectId, b: &Value) -> Vec<TaskId> {
+    let ids = crate::afterhint::body_hint(b["body"].as_str().unwrap_or_default());
+    if ids.is_empty() {
+        return vec![];
+    }
+    let listed = parse_after(&b["after"]).unwrap_or_default();
+    d.world()
+        .map(|w| crate::afterhint::unlanded(&w, pid, &ids, &listed))
+        .unwrap_or_default()
+}
+
+fn hint_text(ids: &[TaskId]) -> String {
+    let list = ids
+        .iter()
+        .map(|t| format!("#{}", t.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "the body says to start after {list}, which has not landed, but the task was filed without --after {}; \
+         `mason task block` adds it, or file with --strict-after to refuse",
+        ids.iter().map(|t| t.0.to_string()).collect::<Vec<_>>().join(",")
+    )
+}
+
 async fn add_task(
     Shared(d): Shared<Arc<Daemon>>,
     crate::principal::Caller(caller): crate::principal::Caller,
@@ -635,8 +671,18 @@ async fn add_task(
                     .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
                 return Ok(json!({"task": task.0}));
             }
+            // "Start after #N" in the Coordinate paragraph without `--after N` (#2672).
+            let hint = unlisted_after_hint(&d2, pid, &b);
+            if b["strict_after"].as_bool().unwrap_or(false) && !hint.is_empty() {
+                return Err(fail(StatusCode::BAD_REQUEST, hint_text(&hint)));
+            }
             let (task, seq) = file_request(&d2, pid, &b, trust)?;
-            Ok(json!({"task": task, "seq": seq}))
+            let mut r = json!({"task": task, "seq": seq});
+            if !hint.is_empty() {
+                r["warning"] = json!(hint_text(&hint));
+                r["after_hint"] = json!(hint.iter().map(|t| t.0).collect::<Vec<_>>());
+            }
+            Ok(r)
         })
         .await
         .map_err(pool_err)??;
@@ -1269,9 +1315,17 @@ async fn releases_retry(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Res {
     owner_only(&d, &who_of(&headers), "retry a release build")?;
-    release_cmd(d, move |d| crate::releases::commands::retry(d, &id)).await
+    // An optional `{ci_override}` body; an empty or unreadable one means none.
+    let why = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v["ci_override"].as_str().map(String::from));
+    release_cmd(d, move |d| {
+        crate::releases::commands::retry(d, &id, why.as_deref())
+    })
+    .await
 }
 
 /// `POST /releases/{id}/notes-edit` `{text}`: the owner's own words for a build's notes.
@@ -3394,7 +3448,10 @@ fn pause_text(p: &mason_store::PauseRow) -> String {
         } else {
             &p.project
         },
-        crate::hostloss::utc_text(p.expires_at)
+        mason_core::local_time::date_hm(
+            p.expires_at,
+            crate::localtime::offset_min_at(p.expires_at)
+        )
     )
 }
 
@@ -3626,7 +3683,8 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .collect();
             // What each live batch's suites are doing, as the monitor's header says it, and what
             // looks wrong with it, as its badge says (a count past the whole suite, #2258).
-            let mut suites: std::collections::HashMap<u64, (Vec<String>, String)> = d2
+            type Shown = (Vec<String>, String, Vec<Value>, Value);
+            let mut suites: std::collections::HashMap<u64, Shown> = d2
                 .world()
                 .map(|w| {
                     crate::views::Ctx::new(&d2, &w)
@@ -3640,7 +3698,17 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                             } else {
                                 b.severity_reason.clone()
                             };
-                            (b.id, (lines.collect(), warning))
+                            let links = b
+                                .github_links
+                                .iter()
+                                .map(|l| json!({"label": l.label, "url": l.url, "kind": l.kind}))
+                                .collect();
+                            let ci = b
+                                .ci
+                                .as_ref()
+                                .and_then(|c| serde_json::to_value(c).ok())
+                                .unwrap_or(Value::Null);
+                            (b.id, (lines.collect(), warning, links, ci))
                         })
                         .collect()
                 })
@@ -3651,8 +3719,28 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .unwrap_or_default()
                 .iter()
                 .map(|b| {
-                    let (lines, warning) = suites.remove(&b.id).unwrap_or_default();
+                    let (lines, warning, links, ci) = suites.remove(&b.id).unwrap_or_default();
+                    // Land now pressed on a member of a live batch (#2536): shown from the click
+                    // until the batch lands or gives the task back.
+                    let land_now_at = if b.finished_at.is_none() {
+                        b.tasks
+                            .split(|c: char| !c.is_ascii_digit())
+                            .filter_map(|t| t.parse::<u64>().ok())
+                            .filter_map(|t| {
+                                d2.store
+                                    .landing_flag_at(t, crate::suites::LAND_NOW_RUNNING)
+                                    .ok()
+                                    .flatten()
+                            })
+                            .min()
+                    } else {
+                        None
+                    };
                     json!({
+                        "land_now_at": land_now_at,
+                        // Every live GitHub piece of the batch, each with a link (#2663).
+                        "github_links": links,
+                        "ci": ci,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,
@@ -6446,18 +6534,22 @@ async fn home_view(
     Ok(Json(v))
 }
 
-/// The task dependency graph, laid out (debugging and tooling): `?project=` filters.
+/// The task dependency graph, laid out (debugging and tooling): `?project=` filters, `?layout=`
+/// is `auto`, `timeline` or `board`.
 async fn task_graph_view(
     Shared(d): Shared<Arc<Daemon>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Res {
     let project = q.get("project").cloned().unwrap_or_default();
+    let layout = q.get("layout").cloned().unwrap_or_default();
     let d2 = d.clone();
     let v = d
         .view_pool
         .run(move || {
             let w = d2.world().map_err(store_err)?;
-            let g = crate::task_graph_view::task_graph(&crate::views::Ctx::new(&d2, &w), &project);
+            let mut ctx = crate::views::Ctx::new(&d2, &w);
+            ctx.graph_layout = layout;
+            let g = crate::task_graph_view::task_graph(&ctx, &project);
             serde_json::to_value(&g)
                 .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         })
@@ -7247,6 +7339,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
             post(crate::pair_request::allow),
         )
         .route("/pair/requests/{id}/deny", post(crate::pair_request::deny))
+        .route("/pair/requests/mute", post(crate::pair_request::mute))
         .route("/devices", get(crate::lan::devices))
         .route("/devices/{id}/revoke", post(crate::lan::revoke))
         .route(

@@ -1903,6 +1903,14 @@ fn collect(
     with_node_failure(r, node_failed)
 }
 
+/// How long a check that no node and no GitHub runner can take is waited for before it is an
+/// outage (#2792).
+const NO_RUNNER_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+fn no_runner_wait_over(waited: Duration) -> bool {
+    waited >= NO_RUNNER_WAIT
+}
+
 fn collect_placed(
     d: &Arc<Daemon>,
     spec: &CheckSpec,
@@ -1929,6 +1937,7 @@ fn collect_placed(
     let step = crate::node_exec::poll_interval();
     let (mut rest, mut since) = (Duration::ZERO, std::time::Instant::now());
     let mut failed = 0u32;
+    let mut no_runner_since: Option<Instant> = None;
     loop {
         if since.elapsed() >= rest {
             if let Some(r) = node_check(d, spec, id, progress, grant.node(), grant, node_failed) {
@@ -2035,13 +2044,30 @@ fn collect_placed(
             }
             if node_for(d, spec).is_none() {
                 if coordinator {
-                    return Err(crate::remote::env_err(&format!(
-                        "no node or GitHub runner can take the check yet: {}",
-                        crate::place::COORDINATES
-                    )));
+                    // No node has room and GitHub gave the check back: wait for either, with the
+                    // node-gave-back backoff, up to a bound. Only then is it an outage (#2792).
+                    let began = *no_runner_since.get_or_insert_with(Instant::now);
+                    if no_runner_wait_over(began.elapsed()) {
+                        return Err(crate::remote::env_err(&format!(
+                            "no node or GitHub runner can take the check yet: {}",
+                            crate::place::COORDINATES
+                        )));
+                    }
+                    waiting("waiting for a node or runner");
+                    if let Some(p) = progress {
+                        d.check_edit(p.run, p.check, |c, _| {
+                            c.current = "waiting for a node or runner".to_string();
+                        });
+                    }
+                    tracing::warn!(check = %id, "no node or GitHub runner can take the check; waiting");
+                    rest = crate::remote::env_backoff(step, failed);
+                    failed = failed.saturating_add(1);
+                    since = Instant::now();
+                    continue;
                 }
                 break;
             }
+            no_runner_since = None;
             rest = crate::remote::env_backoff(step, failed);
             failed = failed.saturating_add(1);
             since = Instant::now();
@@ -2348,5 +2374,16 @@ mod build_choice_tests {
         }
         let rs = check_run_spec("mason", "t1r1-check0", &check(None), "ubuntu-latest");
         assert_eq!(rs.suite, "");
+    }
+}
+
+#[cfg(test)]
+mod no_runner_wait_tests {
+    use super::*;
+
+    #[test]
+    fn no_runner_wait_is_bounded() {
+        assert!(!no_runner_wait_over(Duration::ZERO));
+        assert!(no_runner_wait_over(NO_RUNNER_WAIT));
     }
 }

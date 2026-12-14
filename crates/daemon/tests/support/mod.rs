@@ -84,7 +84,8 @@ pub fn world_limit() -> usize {
         })
 }
 
-/// How long a test waits for a world slot before it goes ahead without one.
+/// The margin a test waits for a world slot beyond the longest a holder may hold one
+/// (`MASON_TEST_WORLD_MAX_S`, see [`slots::patience`]), before it goes ahead without one.
 ///
 /// Going ahead is what the wait always ends in when it ends badly: a test that makes two worlds
 /// cannot deadlock on its own slot, and a slot held by a leaked or hung process cannot stop the
@@ -102,7 +103,10 @@ struct Slot(#[allow(dead_code)] slots::Claim);
 impl Slot {
     fn take() -> Slot {
         let t = std::time::Instant::now();
-        let claim = slots::claim(&slots::shared_dir(), world_limit(), WORLD_PATIENCE);
+        // Outlast the watchdog: a hung holder is killed after `slots::max_hold()`, and its
+        // waiters must still be waiting then.
+        let patience = slots::patience(WORLD_PATIENCE, slots::max_hold());
+        let claim = slots::claim(&slots::shared_dir(), world_limit(), patience);
         // The wait counts in libtest's `--report-time`; say how long it was so the parser can
         // take it off (#778). The thread's name is the test's name.
         let ms = t.elapsed().as_millis();
@@ -145,7 +149,15 @@ static PROCESS_WORLD: std::sync::OnceLock<Slot> = std::sync::OnceLock::new();
 /// to its whole patience ([`WORLD_PATIENCE`]) for it with the lock held while other binaries held every slot, and the
 /// waits of the tests queued behind added up. Call it with the lock held.
 pub fn hold_world_for_process() {
-    PROCESS_WORLD.get_or_init(Slot::take);
+    PROCESS_WORLD.get_or_init(|| {
+        let slot = Slot::take();
+        // Held on purpose for the whole process, so not a hang.
+        #[cfg(unix)]
+        if let Some(h) = &slot.0.held {
+            h.unwatch();
+        }
+        slot
+    });
 }
 
 /// What the scripted agent commits. Every task's worktree also gets a file of its
@@ -939,6 +951,21 @@ thread_local! {
     static DAEMONS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Tell the world-hang watchdog that this test started daemon `pid` (see [`slots::note_child`]).
+fn note_daemon(pid: u32) {
+    #[cfg(unix)]
+    slots::note_child(pid);
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn forget_daemon(pid: u32) {
+    #[cfg(unix)]
+    slots::forget_child(pid);
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 /// A test daemon of this thread that has exited and is still waiting to be reaped: it died
 /// on its own (a panic, a crash), because a test that stops one reaps it at once. A daemon
 /// already reaped is not reported.
@@ -1104,6 +1131,7 @@ impl Drop for Masond {
     fn drop(&mut self) {
         let pid = self.child.id();
         DAEMONS.with(|d| d.borrow_mut().retain(|p| *p != pid));
+        forget_daemon(pid);
         let _ = self.child.kill();
         let _ = self.child.wait();
         kill_hosts(&self.data_dir);
@@ -1191,6 +1219,7 @@ impl Scratch {
         }
         let child = cmd.spawn().expect("masond starts");
         DAEMONS.with(|d| d.borrow_mut().push(child.id()));
+        note_daemon(child.id());
         Masond {
             child,
             data_dir: self.data_dir.clone(),

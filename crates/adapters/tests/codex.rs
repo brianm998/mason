@@ -197,3 +197,70 @@ fn a_restarted_controller_picks_the_codex_session_up_again() {
     assert!(c2.flag().is_set());
     assert!(adapter.reattach("never-started", spec).unwrap().is_none());
 }
+
+/// Run one scripted explore session at `effort`; the report and the argv log of the stand-in.
+fn effort_run(effort: &str, supported: &[&str]) -> (mason_adapters::runner::StepReport, String) {
+    use mason_adapters::runner::{RunnerConfig, StepRunner};
+    let h = CodexHarness::new(false);
+    let adapter = h.adapter(Scenario::Accepted);
+    let turn = json!([
+        {"supported_efforts": supported},
+        {"call": {"tool": "submit_plan", "args": valid_plan()}}
+    ]);
+    let script = h.dir.path().join("effort.json");
+    std::fs::write(&script, json!({"turns": [turn.clone(), turn]}).to_string()).unwrap();
+    let c = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
+    c.serve(&h.dir.path().join("e.sock")).unwrap();
+    let mut spec = SessionSpec::new(StepKind::Explore, "explore this", h.dir.path());
+    spec.effort = Some(effort.into());
+    spec.env = vec![
+        ("FAKE_CODEX_SCRIPT".into(), script.display().to_string()),
+        ("OPENAI_BASE_URL".into(), "http://127.0.0.1:9".into()),
+    ];
+    spec.run_key = Some("effort".into());
+    let r = StepRunner::new(adapter.as_ref(), RunnerConfig::default()).run(spec, &c);
+    let argv = std::fs::read_to_string(format!("{}.argv", script.display())).unwrap_or_default();
+    (r, argv)
+}
+
+const CURRENT: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+#[test]
+fn a_refused_effort_is_retried_once_at_the_nearest_supported_one_and_is_not_a_code_failure() {
+    let (r, argv) = effort_run("minimal", &CURRENT);
+    assert!(
+        matches!(r.end, mason_adapters::runner::StepEnd::Accepted { .. }),
+        "{:?}",
+        r.end
+    );
+    assert_eq!(r.effort_retries.len(), 1, "{:?}", r.effort_retries);
+    assert_eq!(r.effort_retries[0].0, "minimal");
+    assert_eq!(r.effort_retries[0].1, "low");
+    let lines: Vec<&str> = argv.lines().collect();
+    assert_eq!(lines.len(), 2, "{argv}");
+    assert!(lines[0].contains("model_reasoning_effort=\"minimal\""));
+    assert!(lines[1].contains("model_reasoning_effort=\"low\""));
+}
+
+#[test]
+fn a_supported_effort_is_never_retried() {
+    let (r, argv) = effort_run("high", &CURRENT);
+    assert!(matches!(
+        r.end,
+        mason_adapters::runner::StepEnd::Accepted { .. }
+    ));
+    assert!(r.effort_retries.is_empty());
+    assert_eq!(argv.lines().count(), 1);
+}
+
+#[test]
+fn a_second_refusal_is_not_retried_again() {
+    // Nothing the scale knows is supported: no nearest effort, so the 400 stays a failure.
+    let (r, argv) = effort_run("minimal", &["turbo"]);
+    assert!(r.effort_retries.is_empty());
+    assert!(matches!(
+        r.end,
+        mason_adapters::runner::StepEnd::Failed(mason_adapters::runner::FailReason::Crash { .. })
+    ));
+    assert_eq!(argv.lines().count(), 1);
+}

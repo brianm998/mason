@@ -207,6 +207,12 @@ extension MonitorModel {
 
 /// The words on a card's current batch.
 public enum LandingCardText {
+    /// "12 tasks" / "1 task": every task the batch formed with; an older daemon sends only `members`, then `rows`.
+    public static func batchSizeText(_ b: Mason_V1_BatchLine?, rows: Int = 0) -> String {
+        let n = [b?.tasks.count ?? 0, b?.members.count ?? 0, rows].first { $0 > 0 } ?? 0
+        return "\(n) task\(n == 1 ? "" : "s")"
+    }
+
     /// "17 min", "45 s".
     public static func duration(_ ms: UInt64) -> String {
         ms >= 60_000 ? "\(ms / 60_000) min" : "\(ms / 1000) s"

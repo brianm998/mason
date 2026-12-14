@@ -36,7 +36,8 @@ final class DownloadsPageTests: XCTestCase {
             let e = c["expect"] as! [String: Any]
             XCTAssertEqual(DownloadsRules.headerLine(d, other: other), e["header"] as? String, name)
             XCTAssertEqual(DownloadsRules.trackingLine(d), e["tracking"] as? String, name)
-            XCTAssertEqual(DownloadsRules.asOfText(d), e["asOf"] as? String, name)
+            XCTAssertEqual(DownloadsRules.asOfText(d, timeZone: TimeZone(identifier: "UTC")!),
+                           e["asOf"] as? String, name)
             XCTAssertEqual(DownloadsRules.beforeNote(d), e["beforeNote"] as? String, name)
             XCTAssertEqual(DownloadsRules.toggleLabel(hidden: d.hiddenOther, on: other), e["toggleLabel"] as? String, name)
             XCTAssertEqual(DownloadsRules.emptyText(d, other: other), e["empty"] as? String, name)
@@ -63,6 +64,12 @@ final class DownloadsPageTests: XCTestCase {
                            wantGroups.map { ($0["rows"] as! [[String: Any]]).map { $0["cells"] as! [String] } }, name)
             XCTAssertEqual(groups.flatMap(\.rows).flatMap(\.assets).map(DownloadsRules.assetLine), e["assetLines"] as! [String], name)
         }
+    }
+
+    func testAsOfTextUsesDeviceDate() {
+        let d = Mason_V1_Downloads.with { $0.asOfMs = 1_796_369_400_000 }
+        let zone = TimeZone(identifier: "America/Los_Angeles")!
+        XCTAssertEqual(DownloadsRules.asOfText(d, timeZone: zone), "as of 2026-12-03 23:30")
     }
 
     func testNoBarIsDrawnBeforeTrackingBegan() throws {

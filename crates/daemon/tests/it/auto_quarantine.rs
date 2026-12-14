@@ -21,7 +21,7 @@ fn flake(
     days_ago: u64,
 ) {
     d.store
-        .record_flaky(suite, test, task, now_ms() - days_ago * DAY)
+        .record_flaky(suite, test, task, now_ms() - days_ago * DAY, false)
         .unwrap();
 }
 
