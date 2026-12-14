@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use support::*;
 
 /// A demo daemon (manual stepping) with its socket served on a free port.
-fn demo() -> (Arc<Daemon>, u16, tempfile::TempDir) {
+fn demo() -> (Arc<Daemon>, u16, DaemonDir) {
     let dir = tempfile::tempdir().unwrap();
     let cfg = DaemonConfig::new(
         dir.path().join("d"),
@@ -28,12 +28,13 @@ fn demo() -> (Arc<Daemon>, u16, tempfile::TempDir) {
     );
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
     let d = Daemon::start_demo(cfg).unwrap();
+    let dir = DaemonDir::new(&d, dir);
     let port = serve(&d);
     (d, port, dir)
 }
 
 /// A non-demo daemon, whose dedupe of unchanged views is the production one.
-fn live() -> (Arc<Daemon>, u16, tempfile::TempDir) {
+fn live() -> (Arc<Daemon>, u16, DaemonDir) {
     let dir = tempfile::tempdir().unwrap();
     let cfg = DaemonConfig::new(
         dir.path().join("d"),
@@ -43,6 +44,7 @@ fn live() -> (Arc<Daemon>, u16, tempfile::TempDir) {
     );
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
     let d = Daemon::start(cfg).unwrap();
+    let dir = DaemonDir::new(&d, dir);
     let port = serve(&d);
     (d, port, dir)
 }

@@ -153,6 +153,8 @@ pub struct SessionSpec {
     /// Names this step run so a restarted controller can find its session
     /// again (see [`AgentAdapter::reattach`]). Required for hosted launches.
     pub run_key: Option<String>,
+    /// Detach this controller from a hosted invocation during daemon shutdown.
+    pub detach: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Narrow the step's contract tools to these (a definition's `tools`).
     pub tools: Option<Vec<String>>,
     /// Told of every chunk of a step host's output as it arrives, with the host's
@@ -271,6 +273,7 @@ impl SessionSpec {
             contract: None,
             accepted: SubmissionFlag::default(),
             run_key: None,
+            detach: None,
             tools: None,
             progress: None,
             on_model: None,

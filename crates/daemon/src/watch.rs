@@ -166,6 +166,7 @@ pub fn kill_group(pgid: u32) {
 /// A watcher on one step host's tree. Dropping it stops the watching.
 pub struct Watch {
     done: Arc<AtomicBool>,
+    thread: std::thread::Thread,
     stalled: Arc<Mutex<Option<String>>>,
     d: Arc<Daemon>,
     host: String,
@@ -201,12 +202,12 @@ impl Watch {
             host_id.to_string(),
         );
         let watched_log = log.clone();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let dir = d2.cfg.hosts_dir().join(&id);
             let mut st = State::new(now_ms());
             while !done2.load(Ordering::SeqCst) {
-                std::thread::sleep(d2.cfg.watch_tick);
-                if done2.load(Ordering::SeqCst) {
+                std::thread::park_timeout(d2.cfg.watch_tick);
+                if done2.load(Ordering::SeqCst) || d2.is_shutting_down() {
                     return;
                 }
                 let root = match mason_step_host::registry::HostInfo::read(&dir) {
@@ -254,6 +255,7 @@ impl Watch {
         });
         Some(Watch {
             done,
+            thread: thread.thread().clone(),
             stalled,
             d: d.clone(),
             host: host_id.to_string(),
@@ -273,6 +275,7 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         self.done.store(true, Ordering::SeqCst);
+        self.thread.unpark();
         self.d
             .watched
             .lock()

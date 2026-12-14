@@ -30,7 +30,7 @@ use mason_definition::layers::{resolve, Resolved, RuntimeOverride};
 use mason_definition::validate::contract_kind;
 use mason_definition::{Definition, Step, StepType};
 use mason_landing::git::{self, CatchUp};
-use mason_step_host::client::{collect_to_file_observed, ClientError};
+use mason_step_host::client::{collect_to_file_until, ClientError};
 use mason_step_host::launcher::{spawn_host, SpawnOptions};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -804,7 +804,7 @@ pub fn run(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
 fn run_inner(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
     // A test hook (`MASON_PANIC_AT=job`): the job's thread panics, as a pipeline bug would.
     d.crash.panic_point("job");
-    loop {
+    while !d.is_shutting_down() {
         let c = match ctx(d, task, run) {
             Ok(c) => c,
             Err(why) => {
@@ -848,7 +848,9 @@ fn wait_for_agent(c: &Ctx) -> Result<(), ()> {
                 return Err(());
             }
         }
-        std::thread::sleep(HOLD_POLL);
+        if c.d.wait_for_shutdown(HOLD_POLL) {
+            return Err(());
+        }
         n += 1;
         if n.is_multiple_of(5) && !still_open(c) {
             return Err(());
@@ -1212,12 +1214,7 @@ fn wait_while_paused(c: &Ctx) -> Result<(), ()> {
                 return Err(());
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
-        let alive =
-            c.d.world()
-                .map(|w| w.open_run(c.task) == Some(c.run))
-                .unwrap_or(true);
-        if !alive {
+        if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
             return Err(());
         }
     }
@@ -1243,8 +1240,7 @@ fn wait_while_owner_replies(c: &Ctx) -> Result<(), ()> {
                 return Err(());
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
-        if !still_open(c) {
+        if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
             return Err(());
         }
     }
@@ -1258,9 +1254,11 @@ fn wait_while_owner_replies(c: &Ctx) -> Result<(), ()> {
 const HOLD_POLL: Duration = Duration::from_millis(100);
 
 fn still_open(c: &Ctx) -> bool {
-    c.d.world()
-        .map(|w| w.open_run(c.task) == Some(c.run))
-        .unwrap_or(true)
+    !c.d.is_shutting_down()
+        && c.d
+            .world()
+            .map(|w| w.open_run(c.task) == Some(c.run))
+            .unwrap_or(true)
 }
 
 /// Wait while the step's account is held (see `holds`). Says why in the task's
@@ -1332,7 +1330,9 @@ fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
                 if c.d.provider_waits.moving(c.task.0).is_some() {
                     return Err(());
                 }
-                std::thread::sleep(HOLD_POLL);
+                if c.d.wait_for_shutdown(HOLD_POLL) {
+                    return Err(());
+                }
                 n += 1;
                 if n.is_multiple_of(5) {
                     if !still_open(c) {
@@ -1562,13 +1562,10 @@ fn acquire_needs_as(
         Some(t) => d.rank_for(&t, &c.def, &c.step.name),
         None => return Err(crate::sched::Cancelled),
     };
-    let (d2, task, run) = (d.clone(), c.task, c.run);
-    let alive = move || {
-        d2.world()
-            .map(|w| w.open_run(task) == Some(run))
-            .unwrap_or(true)
-            && wanted()
-    };
+    let alive = || still_open(c) && wanted();
+    if d.is_shutting_down() {
+        return Err(crate::sched::Cancelled);
+    }
     let mut waited = false;
     let asked = needs.clone();
     let mut on_wait = |why: &str| {
@@ -2070,13 +2067,9 @@ pub(crate) fn wait_out_environment<T>(
                         return Err(format!("{what}: the step was superseded while waiting"));
                     }
                 }
-                std::thread::sleep(delay);
+                let stopping = c.d.wait_for_shutdown(delay);
                 delay = (delay * 2).min(Duration::from_secs(30));
-                let alive =
-                    c.d.world()
-                        .map(|w| w.open_run(c.task) == Some(c.run))
-                        .unwrap_or(true);
-                if !alive {
+                if stopping || !still_open(c) {
                     return Err(format!("{what}: the step was superseded while waiting"));
                 }
             }
@@ -5638,12 +5631,14 @@ impl CheckSlots {
             .filter(|_| end_on_skip && !self.light.load(std::sync::atomic::Ordering::SeqCst));
         // A skip of the task's test step ends a check's wait too: the check then says so.
         let wanted = move || {
-            newer.as_ref().is_none_or(|(calls, n)| {
-                calls.latest.load(std::sync::atomic::Ordering::SeqCst) == *n
-            }) && d2
-                .world()
-                .map(|w| w.open_run(task) == Some(run))
-                .unwrap_or(true)
+            !d2.is_shutting_down()
+                && newer.as_ref().is_none_or(|(calls, n)| {
+                    calls.latest.load(std::sync::atomic::Ordering::SeqCst) == *n
+                })
+                && d2
+                    .world()
+                    .map(|w| w.open_run(task) == Some(run))
+                    .unwrap_or(true)
                 && test_step
                     .as_deref()
                     .is_none_or(|s| crate::suites::skip_for(&d2, task, "", s).is_none())
@@ -7716,6 +7711,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // Wired before any reattach, so a session found again sees what was already accepted.
     spec.accepted = contract.flag();
     spec.contract = Some(contract.clone());
+    let shutdown = c.d.shutdown.clone();
+    spec.detach = Some(Arc::new(move || shutdown.stopped()));
 
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     let recovered = !c.alt
@@ -7762,9 +7759,15 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             runner.run(spec.clone(), &contract)
         }
     };
+    if c.d.is_shutting_down() {
+        contract.shutdown();
+        return None;
+    }
     let Some(mut report) = settle_all(c, &runner, first, &spec, &contract, &rec) else {
         if c.agent_wait.load(Ordering::SeqCst) {
             keep_note();
+        }
+        if c.agent_wait.load(Ordering::SeqCst) || c.d.is_shutting_down() {
             contract.shutdown();
         }
         return None;
@@ -8321,7 +8324,9 @@ fn settle_all(
                 );
                 c.d.progress_report(c.run, |p, now| p.set_message(&note, now));
                 c.release_lease();
-                std::thread::sleep(wait);
+                if c.d.wait_for_shutdown(wait) {
+                    return None;
+                }
                 api_waited += wait;
                 api_waits += 1;
                 api_lost = true;
@@ -9350,7 +9355,9 @@ fn run_placed(
                     "{what}: {} (waited {waited} s)",
                     e.trim_start_matches(crate::hostedcheck::OUTAGE_PREFIX)
                 ));
-                std::thread::sleep(Duration::from_secs(nap));
+                if c.d.wait_for_shutdown(Duration::from_secs(nap)) {
+                    return Err("the daemon is stopping".into());
+                }
                 waited += nap;
                 nap = (nap * 2).min(300);
             }
@@ -9642,13 +9649,17 @@ fn run_command_on(
             d.progress_report(run, |p, now| p.apply_report(&r, now))
         })
     };
-    let result = collect_to_file_observed(
+    let result = collect_to_file_until(
         &dir,
         &log,
         &c.task_dir().join(format!("{name}.exit")),
         &mut |off, b| c.d.progress_observe(c.run, &stream, off, b),
+        Some(&|| c.d.is_shutting_down()),
     );
     done.store(true, Ordering::SeqCst);
+    if matches!(result, Err(ClientError::Detached)) {
+        return Err("the daemon is stopping".to_string().into());
+    }
     // The writer has closed the log: take the secrets out of it before anything reads it
     // again (the feedback below quotes its tail). Task 2415.
     crate::redactfile::file_or_note(&log);
@@ -9746,8 +9757,7 @@ fn approval_job(c: &Ctx) {
     }
     // What the step waits on, and since when (its start), for the monitor to show.
     c.d.progress_report(c.run, |p, now| p.set_message("waiting for the owner", now));
-    loop {
-        std::thread::sleep(Duration::from_millis(250));
+    while !c.d.wait_for_shutdown(Duration::from_millis(250)) {
         match c.d.world() {
             Ok(w) if w.open_run(c.task) == Some(c.run) => {}
             _ => return, // approved, rejected, cancelled or retried

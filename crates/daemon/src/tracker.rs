@@ -76,6 +76,11 @@ pub struct Hub {
 }
 
 impl Hub {
+    pub(crate) fn wake(&self) {
+        let _g = self.pollers.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
+    }
+
     /// The last listing the tracker gave for `pid` (empty before the first look).
     pub fn seen_items(&self, pid: ProjectId) -> Vec<Item> {
         self.seen
@@ -438,9 +443,14 @@ pub fn spawn(d: &Arc<Daemon>) {
                 let _ = poll_once(&d, *pid, adapter.as_ref(), &cfg);
             }
         }
-        let g = d.tracker.pollers.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = d.tracker.cv.wait_timeout(g, Duration::from_millis(500));
-        true
+        let tracker = d.tracker.clone();
+        let shutdown = d.shutdown.clone();
+        drop(d);
+        let g = tracker.pollers.lock().unwrap_or_else(|e| e.into_inner());
+        if !shutdown.stopped() {
+            let _ = tracker.cv.wait_timeout(g, Duration::from_millis(500));
+        }
+        !shutdown.stopped()
     });
 }
 

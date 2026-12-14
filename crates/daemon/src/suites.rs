@@ -21,7 +21,7 @@ use mason_definition::graph::Outcome;
 use mason_definition::{Definition, RepeatMode, Step};
 use mason_landing::git;
 use mason_scheduler::Needs;
-use mason_step_host::client::{collect_to_file, collect_to_file_observed, ClientError, HostClient};
+use mason_step_host::client::{collect_to_file_until, ClientError, HostClient};
 use mason_step_host::launcher::{spawn_host, SpawnOptions};
 use mason_step_host::protocol::{CURRENT, PREVIOUS};
 use mason_testing::basered::{self, RedKind};
@@ -1792,7 +1792,7 @@ fn run_hosted_once(
                 let (d, name) = (d.clone(), name.clone());
                 FileTail::start(cwd.join(f), move |r| suite_report(&d, run, &name, &r))
             });
-            collect_to_file_observed(&dir, &log, &exit, &mut |off, b| {
+            let observe = &mut |off, b: &[u8]| {
                 d.progress_observe(run, id, off, b);
                 if let Some(bf) = building.as_mut() {
                     bf.feed(b);
@@ -1804,9 +1804,16 @@ fn run_hosted_once(
                     l.feed(b);
                     suite_counts(d, run, &name, l);
                 }
-            })
+            };
+            collect_to_file_until(&dir, &log, &exit, observe, Some(&|| d.is_shutting_down()))
         }
-        None => collect_to_file(&dir, &log, &exit),
+        None => collect_to_file_until(
+            &dir,
+            &log,
+            &exit,
+            &mut |_, _| {},
+            Some(&|| d.is_shutting_down()),
+        ),
     };
     done.store(true, Ordering::SeqCst);
     let rec = match rec {

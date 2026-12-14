@@ -32,36 +32,25 @@ mod capture {
     use std::fs::File;
     use std::io::Read;
     use std::process::Stdio;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static N: AtomicU64 = AtomicU64::new(0);
-
     pub struct Sink {
         reader: File,
     }
 
-    /// A file for the child to write to, and the [`Sink`] that reads it back.
+    /// Separate file descriptions keep the child's write offset independent of our reads.
     pub fn open() -> std::io::Result<(Stdio, Sink)> {
-        let path = std::env::temp_dir().join(format!(
-            "mason-proc-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let writer = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        let reader = File::open(&path);
-        // The name is not needed any more: both handles keep the file alive.
-        let _ = std::fs::remove_file(&path);
-        Ok((Stdio::from(writer), Sink { reader: reader? }))
+        let file = tempfile::NamedTempFile::new()?;
+        let reader = file.reopen()?;
+        let writer = file.into_file();
+        Ok((Stdio::from(writer), Sink { reader }))
     }
 
     impl Sink {
         /// Everything written so far.
         pub fn take(&mut self) -> Vec<u8> {
             let mut v = Vec::new();
-            let _ = self.reader.read_to_end(&mut v);
+            if let Ok(meta) = self.reader.metadata() {
+                let _ = (&mut self.reader).take(meta.len()).read_to_end(&mut v);
+            }
             v
         }
     }
@@ -190,6 +179,28 @@ pub fn output(cmd: &mut Command, limit: Duration) -> Result<Output, ProcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn captures_output_while_a_helper_still_holds_the_streams_open() {
+        use mason_platform::process::{exists, signal_process, Signal};
+
+        let o = output(
+            Command::new("sh").args(["-c", "sleep 60 & echo $!; echo error >&2"]),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let pid = std::str::from_utf8(&o.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let helper_was_alive = exists(pid);
+        let _ = signal_process(pid, Signal::Kill);
+        assert!(helper_was_alive, "output waited for the helper to exit");
+        assert!(o.status.success());
+        assert_eq!(o.stderr, b"error\n");
+    }
 
     #[test]
     fn runs_and_times_out() {

@@ -11,12 +11,9 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 
 /// A stand-in Ollama on loopback: lists one model for every request.
-fn stand_in(model: &'static str) -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for c in l.incoming() {
-            let Ok(mut c) = c else { return };
+fn stand_in(model: &'static str) -> (String, listener::Listener) {
+    let (addr, server) = listener::Listener::start(move |connections| {
+        for mut c in connections {
             let mut buf = [0u8; 2048];
             let _ = c.read(&mut buf);
             let _ = write!(
@@ -25,7 +22,7 @@ fn stand_in(model: &'static str) -> String {
             );
         }
     });
-    url
+    (format!("http://{addr}"), server)
 }
 
 fn local_account(s: &Scratch, endpoint: &str) {
@@ -52,7 +49,7 @@ fn a_task_lands_on_a_local_account_and_the_session_is_pointed_at_it() {
         {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD"}}}
     ]]}});
     let s = Scratch::new("test -f hello.txt", script);
-    let url = stand_in("qwen3-coder:30b");
+    let (url, _server) = stand_in("qwen3-coder:30b");
     // A `/v1` on the endpoint is not passed on.
     local_account(&s, &format!("{url}/v1"));
     let d = s.start();

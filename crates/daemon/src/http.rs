@@ -7524,6 +7524,7 @@ pub async fn serve_until(
     tokio::spawn(crate::watchdog::run(d.clone()));
     tracing::info!(port, "masond listening on loopback");
     let again = d.clone();
+    let lifecycle = d.shutdown.clone();
     let guard = Arc::new(crate::loopback::Guard {
         secret: (!d.demo).then_some(secret),
         port,
@@ -7535,7 +7536,10 @@ pub async fn serve_until(
     ));
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown.await;
+            tokio::select! {
+                _ = shutdown => {}
+                _ = lifecycle.notified() => {}
+            }
             again.shut_down();
         })
         .await

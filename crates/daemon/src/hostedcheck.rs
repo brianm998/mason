@@ -19,7 +19,7 @@
 use crate::daemon::{now_ms, Daemon};
 use mason_core::StepRunId;
 use mason_landing::git;
-use mason_step_host::client::{collect_to_file, collect_to_file_observed, ClientError};
+use mason_step_host::client::{collect_to_file_until, ClientError};
 use mason_step_host::launcher::{spawn_host, SpawnOptions};
 use mason_step_host::registry::{read_kv, write_kv, HostInfo};
 use sha2::{Digest, Sha256};
@@ -1964,14 +1964,26 @@ fn collect_placed(
     let log = spec.log_dir.join(format!("{id}.log"));
     let exit = spec.log_dir.join(format!("{id}.exit"));
     let rec = match progress {
-        None => collect_to_file(&dir, &log, &exit),
+        None => collect_to_file_until(
+            &dir,
+            &log,
+            &exit,
+            &mut |_, _| {},
+            Some(&|| d.is_shutting_down()),
+        ),
         Some(pr) => {
             let mut feed = pr.feeder(d);
             // After a restart the log is read again from its start, so the counts are exact.
             if let Ok(old) = std::fs::read(&log) {
                 feed(&old);
             }
-            collect_to_file_observed(&dir, &log, &exit, &mut |_, b| feed(b))
+            collect_to_file_until(
+                &dir,
+                &log,
+                &exit,
+                &mut |_, b| feed(b),
+                Some(&|| d.is_shutting_down()),
+            )
         }
     };
     done.store(true, Ordering::SeqCst);
