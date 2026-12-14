@@ -1046,6 +1046,7 @@ fun CopyIconButton(model: MonitorModel, text: String, tag: String, modifier: Mod
 }
 
 /** Monospace text in a bordered, rounded box: long lines end in an ellipsis; copy icon in its own trailing slot. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CodeBox(model: MonitorModel, text: String, copyTag: String = "code-copy", caption: String = "", modifier: Modifier = Modifier) {
     val theme = LocalTheme.current
