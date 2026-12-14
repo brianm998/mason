@@ -10,6 +10,7 @@
 mod support;
 
 mod abandoned_run;
+mod after_hint;
 mod agent_bin;
 mod announce;
 mod apns;

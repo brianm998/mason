@@ -3279,6 +3279,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         | EventKind::StepSucceeded { task, .. }
         | EventKind::SentBack { task, .. }
         | EventKind::ExplorationRequested { task, .. }
+        | EventKind::HeldBehind { task, .. }
         | EventKind::ExploreAnyway { task, .. }
         | EventKind::QuestionAsked { task, .. }
         | EventKind::Answered { task, .. }
@@ -3324,6 +3325,12 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
             .to_string(),
         EventKind::StepFailed { reason, .. } => format!("failed: {reason}"),
         EventKind::SentBack { reason, .. } => format!("sent back: {reason}"),
+        EventKind::HeldBehind { blocker, .. } => {
+            format!(
+                "held behind #{}: the agent reports it has not landed",
+                blocker.0
+            )
+        }
         EventKind::Reopened { reason, .. } => format!("reopened: {reason}"),
         EventKind::Repinned {
             from, to, changed, ..

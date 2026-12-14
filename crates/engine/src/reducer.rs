@@ -159,6 +159,7 @@ fn name(k: &EventKind) -> &'static str {
         StepFailed { .. } => "StepFailed",
         Retried { .. } => "Retried",
         Repinned { .. } => "Repinned",
+        HeldBehind { .. } => "HeldBehind",
         ExploreAnyway { .. } => "ExploreAnyway",
         Canceled { .. } => "Canceled",
         ClosedNoChange { .. } => "ClosedNoChange",
@@ -342,6 +343,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | StepFailed { task, .. }
         | Retried { task, .. }
         | Repinned { task, .. }
+        | HeldBehind { task, .. }
         | ExploreAnyway { task, .. }
         | ApprovedRefined { task }
         | RefineMarked { task, .. }
@@ -841,6 +843,25 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             fx.push(Effect::ReleaseLeases { task: *task });
             w.tasks.get_mut(task).expect("exists").explore_returns += 1;
             w.enter(*task, S::Exploring, to_step, fx); // no failure charged
+        }
+        E::HeldBehind { task, blocker, .. } => {
+            let from = get(w, *task)?.state;
+            get(w, *blocker)?;
+            if !matches!(from, S::Exploring | S::Developing) {
+                return Err(illegal(from, k));
+            }
+            if let Some(path) = would_cycle(w, *task, *blocker) {
+                return Err(ReduceError::BlockerCycle(path));
+            }
+            if w.leave(*task, StepOutcome::Superseded) {
+                fx.push(Effect::StopStepHost { task: *task });
+            }
+            fx.push(Effect::ReleaseLeases { task: *task });
+            w.waits.remove(task);
+            let t = w.tasks.get_mut(task).expect("exists");
+            t.blockers.insert(*blocker);
+            t.needed.insert(*blocker);
+            t.state = S::Queued;
         }
         E::ExploreAnyway { task, step } => {
             let t = get(w, *task)?;
