@@ -1017,7 +1017,7 @@ public final class MonitorModel {
         guard let s = instructions, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if let id = s.session, ownerSessionDialog == id { sendOwnerMessage(text); return }
         stepsChatFirstMessage = text
-        raw("POST", "/cards/\(s.task)/\(s.option)/steps-session", json: "{}", id: "steps-session:\(s.task)")
+        raw("POST", "/cards/\(s.task)/\(s.cardOption)/steps-session", json: "{}", id: "steps-session:\(s.task)")
     }
 
     func handleInstructions(result r: Mason_V1_CommandResult) {

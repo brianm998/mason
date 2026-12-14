@@ -1260,7 +1260,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         val open = s.session
         if (open != null && ownerSessionDialog == open) { sendOwnerMessage(text); return }
         stepsChatFirstMessage = text
-        raw("POST", "/cards/${s.task}/${s.option}/steps-session", id = "steps-session:${s.task}", json = "{}")
+        raw("POST", "/cards/${s.task}/${s.option + 1}/steps-session", id = "steps-session:${s.task}", json = "{}")
     }
 
     private fun handleInstructions(r: CommandResult) {

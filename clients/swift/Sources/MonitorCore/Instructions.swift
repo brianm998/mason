@@ -99,6 +99,9 @@ public struct InstructionsState: Equatable, Sendable {
     /// The answer box: pasted output or a problem report, kept with the ticks for the card.
     public var draft = ""
 
+    /// The option number the daemon routes use: cards count options from 1.
+    public var cardOption: Int { option + 1 }
+
     public static func == (a: InstructionsState, b: InstructionsState) -> Bool {
         a.task == b.task && a.option == b.option && a.cardHash == b.cardHash && a.version == b.version
             && a.steps == b.steps && a.progress == b.progress && a.session == b.session && a.draft == b.draft
@@ -195,7 +198,7 @@ public struct InstructionsState: Equatable, Sendable {
     public func answer(context: String = "", withSteps: Bool = true) -> Mason_V1_Answer {
         .with {
             $0.task = task
-            $0.answer = String(option + 1)
+            $0.answer = String(cardOption)
             $0.cardHash = cardHash
             $0.context = contextText(context.isEmpty ? draft : context) ?? ""
             if withSteps { $0.stepsRun = stepsRunJSON() }
