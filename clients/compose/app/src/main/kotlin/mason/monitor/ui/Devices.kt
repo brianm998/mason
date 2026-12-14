@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import mason.monitor.DeviceList
 import mason.monitor.LanStatus
 import mason.monitor.MonitorModel
+import mason.monitor.isPending
 import mason.monitor.PairOffer
 import mason.monitor.PairedDevice
 import mason.monitor.QrCode
@@ -75,7 +76,7 @@ fun DevicesSection(model: MonitorModel) {
             onDismissRequest = { revoking = null },
             title = { Text("Revoke this device?", style = theme.title()) },
             text = { Text("${d.name} will be signed out and must pair again.", style = theme.body()) },
-            confirmButton = { TextButton(onClick = { model.revokeDevice(d.id); revoking = null }, modifier = Modifier.testTag("devices:revoke-confirm")) { Text("Revoke") } },
+            confirmButton = { TextButton(enabled = !model.isPending("device", d.id.toString()), onClick = { model.revokeDevice(d.id); revoking = null }, modifier = Modifier.testTag("devices:revoke-confirm")) { Text("Revoke") } },
             dismissButton = { TextButton(onClick = { revoking = null }) { Text("Cancel") } },
         )
     }

@@ -413,6 +413,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** The daemon's refusal of the last command about a task, by task id (0: not about a task). */
     var actionErrors by mutableStateOf<Map<Long, String>>(emptyMap())
         internal set
+    /** The daemon's refusal of the last command about a named target (`kind:name`), shown beside its control. */
+    var namedErrors by mutableStateOf<Map<String, String>>(emptyMap())
+        internal set
     internal var nextActionId = 0
     /** A long command opened from a Compilation row; null: the dialog is closed. */
     var commandDialog by mutableStateOf<CommandDialog?>(null)
@@ -1807,7 +1810,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.downloads?.let { if (it.by_ == downloadsBy && it.other == downloadsOther && downloads != it) downloads = it }
         // Only the build the page shows; a view for another id is dropped.
         v.release?.let { x -> (page as? Page.Release)?.takeIf { it.id == x.id }?.let { if (releaseBuild != x) releaseBuild = x } }
-        v.usage?.let { usage = it }
+        v.usage?.let { usage = it; settleAfterView(usage = true) }
         v.editor?.let { editor = it }
     }
 
