@@ -11394,7 +11394,7 @@ fn reasked_card(
     let option = |label: &str, recommended| CardOption {
         label: label.into(),
         recommended,
-        owner_steps: vec![],
+        ..Default::default()
     };
     Card {
         ask: short(

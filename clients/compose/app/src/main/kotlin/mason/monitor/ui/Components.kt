@@ -48,6 +48,9 @@ import mason.monitor.MonitorModel
 import mason.monitor.PendingCommand
 import mason.monitor.PendingStage
 import mason.monitor.RestartAsk
+import mason.monitor.StandingApproval
+import mason.monitor.StandingDuration
+import mason.monitor.StandingRules
 import mason.monitor.actionError
 import mason.monitor.answerPendingLabel
 import mason.monitor.cardRefusal
@@ -55,6 +58,8 @@ import mason.monitor.optionPendingLabel
 import mason.monitor.isBusy
 import mason.monitor.pendingCommand
 import mason.monitor.pendingLabel
+import mason.monitor.pendingNamed
+import mason.monitor.namedError
 import mason.monitor.countText
 import mason.monitor.fill
 import mason.monitor.isStale
@@ -333,6 +338,19 @@ fun Pill(text: String, prominent: Boolean = false, modifier: Modifier = Modifier
 }
 
 /**
+ * A pill for a command about a named target (a provider, device, setting): while pending it is disabled and says
+ * what is happening ("Resuming…"); a refusal or timeout shows under it. Same rule as [PendingPill].
+ */
+@Composable
+fun NamedPill(model: MonitorModel, kind: String, name: String, text: String, prominent: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val p = model.pendingNamed(kind, name)
+    Column {
+        Pill(p?.label ?: text, prominent, modifier, enabled = p == null, working = p?.stage == PendingStage.SENDING, onClick = onClick)
+        model.namedError(kind, name)?.let { Text(it, style = LocalTheme.current.small(), modifier = Modifier.testTag("pending-error:$kind:$name")) }
+    }
+}
+
+/**
  * A pill for a command about [task]: while the command is pending it says what is happening
  * (a progress indicator while sent, the accepted label once masond said yes), and every control
  * for the task is disabled so a second click cannot send a second command (task #522).
@@ -605,9 +623,79 @@ fun ProtectedApprovalToggle(model: MonitorModel, task: Long, on: Boolean) {
     }
 }
 
+/**
+ * "Always allow" with its duration menu on the change-approval card (#2498); where the wait cannot
+ * be covered, the sentence that says why. Pressing it asks; nothing is granted before the confirmation.
+ */
+@Composable
+fun StandingOffer(model: MonitorModel, task: Long, project: String, approval: Approval) {
+    val theme = LocalTheme.current
+    var duration by remember { mutableStateOf(StandingDuration.DEFAULT) }
+    var menu by remember { mutableStateOf(false) }
+    val why = StandingRules.whyNot(approval)
+    if (why != null) {
+        Text("Always allow is not offered: $why.", style = theme.small(color = theme.muted), modifier = Modifier.testTag("detail:$task:always-allow-why"))
+        return
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+        Pill("Always allow", modifier = Modifier.testTag("detail:$task:always-allow")) { model.askStandingApproval(project, duration) }
+        Box {
+            Pill("For ${duration.label}", modifier = Modifier.testTag("detail:$task:always-allow-duration")) { menu = true }
+            androidx.compose.material3.DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                StandingDuration.values().forEach { d ->
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Text(d.label, style = theme.body()) },
+                        onClick = { duration = d; menu = false },
+                        modifier = Modifier.testTag("detail:$task:always-allow-duration:${d.name.lowercase()}"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** The confirmation of Always allow: names the project, the time and where to undo. */
+@Composable
+fun StandingConfirmation(model: MonitorModel) {
+    val theme = LocalTheme.current
+    val ask = model.standingAsk ?: return
+    AlertDialog(
+        onDismissRequest = { model.cancelStandingApproval() },
+        title = { Text("Always allow?", style = theme.title()) },
+        text = { Text(ask.confirmText(model.daemonNow()), style = theme.body(), modifier = Modifier.testTag("standing:confirm:text")) },
+        confirmButton = { TextButton(onClick = { model.confirmStandingApproval() }, modifier = Modifier.testTag("standing:confirm")) { Text("Always allow") } },
+        dismissButton = { TextButton(onClick = { model.cancelStandingApproval() }, modifier = Modifier.testTag("standing:cancel")) { Text("Cancel") } },
+    )
+}
+
+/** One Settings > Approvals row: the project, who set it, how long is left, and Turn off (no confirmation). */
+@Composable
+fun StandingRow(model: MonitorModel, grant: StandingApproval, nowMs: Long) {
+    val theme = LocalTheme.current
+    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+        Text(grant.project, style = theme.body(FontWeight.SemiBold))
+        Text("set by ${grant.by}, ${grant.remaining(nowMs)}", style = theme.body(color = theme.muted), modifier = Modifier.testTag("settings:approvals:${grant.project}:text"))
+        if (model.canAct) Pill("Turn off", modifier = Modifier.testTag("settings:approvals:${grant.project}:off")) { model.clearStandingApproval(grant.project) }
+    }
+}
+
+/** The small notice on Home while any standing approval is on, with Turn off, so it is never forgotten. */
+@Composable
+fun StandingNotice(model: MonitorModel, now: Long) {
+    val theme = LocalTheme.current
+    Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+        model.standingApprovals.forEach { g ->
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                Text(g.notice(now), style = theme.small(FontWeight.SemiBold, color = theme.attention), modifier = Modifier.testTag("home:standing:${g.project}"))
+                if (model.canAct) Pill("Turn off", modifier = Modifier.testTag("home:standing:${g.project}:off")) { model.clearStandingApproval(g.project) }
+            }
+        }
+    }
+}
+
 /** What a task waiting for the owner's approval waits on, in full, with Approve and Reject. */
 @Composable
-fun ApprovalView(model: MonitorModel, task: Long, approval: Approval) {
+fun ApprovalView(model: MonitorModel, task: Long, approval: Approval, project: String = "") {
     val theme = LocalTheme.current
     var reason by remember { mutableStateOf("") }
     var rejecting by remember { mutableStateOf(false) }
@@ -642,6 +730,10 @@ fun ApprovalView(model: MonitorModel, task: Long, approval: Approval) {
                     PendingPill(model, task, "defer", "Defer", modifier = Modifier.testTag("approval:$task:defer")) { model.deferTask(task) }
                 }
                 PendingPill(model, task, "reject", "Reject", modifier = Modifier.testTag("approval:$task:reject")) { rejecting = !rejecting }
+            }
+            if (approval.kind == "hold" && project.isNotEmpty()) {
+                StandingOffer(model, task, project, approval)
+                StandingConfirmation(model)
             }
             if (rejecting) Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
                 androidx.compose.foundation.text.BasicTextField(

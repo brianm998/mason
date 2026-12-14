@@ -27,6 +27,7 @@ use mason_core::*;
 use mason_engine::{reduce_in_place, ReduceError, Touched, World};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -54,6 +55,9 @@ pub enum StoreError {
     },
     /// Projections disagree with the log.
     Inconsistent(String),
+    /// The disk is full: the last write failed with SQLITE_FULL and no probe has succeeded
+    /// since. Nothing was written and the world is unchanged.
+    Full,
     WriterGone,
     /// The database was migrated by a newer build than this one (#2376). Nothing was written.
     NewerSchema {
@@ -401,6 +405,25 @@ pub struct BatchRow {
     pub base_tip: String,
 }
 
+/// The CI ref, floor and run a batch waited on for a commit (#2616).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiRecord {
+    pub ref_name: String,
+    pub floor: u64,
+    /// Empty until the trigger named the run.
+    pub run: String,
+}
+
+/// A member a batch held back: `deferred` to the next batch or `ejected` (sent back).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldBackRow {
+    pub task: u64,
+    pub kind: String,
+    pub files: String,
+    /// The batch-mates it conflicts with, `#1, #2`.
+    pub mates: String,
+}
+
 /// What a batch in its first verification kept so a restarted daemon can reopen it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeRow {
@@ -720,8 +743,33 @@ pub struct Appended {
     pub effects: Vec<Effect>,
 }
 
+/// How long a full store goes between probe appends, in milliseconds. While the store is
+/// known full, one append per interval is let through to find out whether room came back.
+pub const FULL_PROBE_INTERVAL_MS: u64 = 30_000;
+
+/// State the writer thread and the callers of `append` share: whether the last write failed
+/// for want of disk, and how often the log was replayed.
+#[derive(Default)]
+struct Shared {
+    /// Milliseconds when a write first failed with SQLITE_FULL; 0 when the store is not full.
+    full_since: AtomicU64,
+    /// Milliseconds of the last append let through while full.
+    last_probe: AtomicU64,
+    replays: AtomicU64,
+    /// The probe interval in force; `FULL_PROBE_INTERVAL_MS` unless a test changed it.
+    probe_interval: AtomicU64,
+}
+
+fn is_sqlite_full(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(f, _))
+            if f.code == rusqlite::ErrorCode::DiskFull
+    )
+}
+
 enum Cmd {
-    Append(Event, Sender<Result<Appended, StoreError>>),
+    Append(Event, u64, Sender<Result<Appended, StoreError>>),
     World(Sender<Arc<World>>),
     Rebuild(Sender<Result<Arc<World>, StoreError>>),
     Bug(u64, String, String, Sender<Result<(), StoreError>>),
@@ -735,6 +783,7 @@ pub struct Store {
     reader: Mutex<Connection>,
     writer: Option<JoinHandle<()>>,
     path: PathBuf,
+    shared: Arc<Shared>,
 }
 
 fn open_write(path: &Path) -> Result<Connection, StoreError> {
@@ -751,6 +800,37 @@ fn open_write(path: &Path) -> Result<Connection, StoreError> {
     }
     migrations::migrate_to(&mut conn, migrations::SCHEMA_VERSION)?;
     Ok(conn)
+}
+
+/// `PRAGMA quick_check` on the database file at `path`: empty when it is sound, else the
+/// first lines of the report (at most 5). A file that cannot be read as a database is
+/// reported as one line.
+pub fn quick_check_file(path: impl AsRef<Path>) -> Result<Vec<String>, StoreError> {
+    let conn = Connection::open_with_flags(
+        path.as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    let mut st = match conn.prepare("PRAGMA quick_check(5)") {
+        Ok(st) => st,
+        Err(e) => return Ok(vec![e.to_string()]),
+    };
+    let rows = match st.query_map([], |r| r.get::<_, String>(0)) {
+        Ok(r) => r,
+        Err(e) => return Ok(vec![e.to_string()]),
+    };
+    let mut out = vec![];
+    for r in rows {
+        match r {
+            Ok(l) if l == "ok" => {}
+            Ok(l) => out.push(l),
+            Err(e) => {
+                out.push(e.to_string());
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// What a database needs from a build that reads it (#2376): its schema `user_version` and the
@@ -1093,8 +1173,15 @@ fn rebuild(conn: &mut Connection) -> Result<Arc<World>, StoreError> {
 /// every `world()` would fail for the life of the process while the daemon still answers),
 /// so it ends the process: launchd restarts it, recovery runs, and a build that keeps doing
 /// this is rolled back by the existing rule.
-fn writer_loop(conn: Connection, world: Arc<World>, rx: std::sync::mpsc::Receiver<Cmd>) {
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer_run(conn, world, rx)));
+fn writer_loop(
+    conn: Connection,
+    world: Arc<World>,
+    rx: std::sync::mpsc::Receiver<Cmd>,
+    shared: Arc<Shared>,
+) {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        writer_run(conn, world, rx, shared)
+    }));
     if let Err(e) = r {
         let what = e
             .downcast_ref::<&str>()
@@ -1111,7 +1198,12 @@ fn writer_loop(conn: Connection, world: Arc<World>, rx: std::sync::mpsc::Receive
 /// The exit status when the writer thread panics (EX_SOFTWARE).
 pub const WRITER_PANIC_EXIT: i32 = 70;
 
-fn writer_run(mut conn: Connection, mut world: Arc<World>, rx: std::sync::mpsc::Receiver<Cmd>) {
+fn writer_run(
+    mut conn: Connection,
+    mut world: Arc<World>,
+    rx: std::sync::mpsc::Receiver<Cmd>,
+    shared: Arc<Shared>,
+) {
     let mut kinds = load_kinds(&conn).expect("read the recorded event kinds");
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -1120,6 +1212,7 @@ fn writer_run(mut conn: Connection, mut world: Arc<World>, rx: std::sync::mpsc::
                 let _ = reply.send(Arc::clone(&world));
             }
             Cmd::Rebuild(reply) => {
+                shared.replays.fetch_add(1, Ordering::SeqCst);
                 let r = rebuild(&mut conn);
                 if let Ok(w) = &r {
                     world = Arc::clone(w);
@@ -1137,35 +1230,51 @@ fn writer_run(mut conn: Connection, mut world: Arc<World>, rx: std::sync::mpsc::
                     .map_err(StoreError::from);
                 let _ = reply.send(r);
             }
-            Cmd::Append(ev, reply) => {
-                let _ = reply.send(append_one(&mut conn, &mut world, &mut kinds, &ev));
+            Cmd::Append(ev, now_ms, reply) => {
+                let r = append_one(&mut conn, &mut world, &mut kinds, &ev);
+                match &r {
+                    Ok(_) => shared.full_since.store(0, Ordering::SeqCst),
+                    Err(e) if is_sqlite_full(e) => {
+                        let _ = shared.full_since.compare_exchange(
+                            0,
+                            now_ms.max(1),
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        shared.last_probe.store(now_ms, Ordering::SeqCst);
+                    }
+                    Err(_) => {}
+                }
+                let r = r.map_err(|e| {
+                    if is_sqlite_full(&e) {
+                        StoreError::Full
+                    } else {
+                        e
+                    }
+                });
+                let _ = reply.send(r);
             }
         }
     }
 }
 
-/// Apply `ev` to the writer's world in place (`Arc::make_mut` copies only when a reader
-/// still holds a snapshot) and persist it. A refused event changes nothing. If the
-/// transaction fails after the world changed, the world is rebuilt from the log, which
-/// is rare and correct; a failure of that too ends the process (see `writer_loop`).
+/// Reduce `ev` into a copy of the writer's world, persist it, and swap the copy in only after
+/// the transaction commits. A refused event or a failed write changes nothing: the live world
+/// is never touched, so a failure needs no replay of the log (#2404).
 ///
-/// Chosen over cheap-to-clone `Task`/`StepRun` because it removes the copy altogether
-/// instead of making it cheaper: an append costs the touched rows, not a walk of every task.
+/// This trades the per-append copy that the earlier in-place reduce avoided for a failure path
+/// that is cheap and cannot panic. The copy cost was not measured against the live store.
 fn append_one(
     conn: &mut Connection,
     world: &mut Arc<World>,
     kinds: &mut std::collections::BTreeSet<String>,
     ev: &Event,
 ) -> Result<Appended, StoreError> {
-    let (effects, touched) =
-        reduce_in_place(Arc::make_mut(world), ev).map_err(StoreError::Rejected)?;
-    match persist(conn, world, kinds, ev, &touched) {
-        Ok(seq) => Ok(Appended { seq, effects }),
-        Err(e) => {
-            *world = Arc::new(replay(conn).expect("replay after a failed append"));
-            Err(e)
-        }
-    }
+    let mut next = World::clone(world);
+    let (effects, touched) = reduce_in_place(&mut next, ev).map_err(StoreError::Rejected)?;
+    let seq = persist(conn, &next, kinds, ev, &touched)?;
+    *world = Arc::new(next);
+    Ok(Appended { seq, effects })
 }
 
 fn persist(
@@ -1233,6 +1342,11 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Store, StoreError> {
         let path = path.as_ref().to_path_buf();
         let mut conn = open_write(&path)?;
+        let shared = Arc::new(Shared::default());
+        shared
+            .probe_interval
+            .store(FULL_PROBE_INTERVAL_MS, Ordering::SeqCst);
+        shared.replays.fetch_add(1, Ordering::SeqCst);
         let world = if projected_seq(&conn)? != last_seq(&conn)? {
             rebuild(&mut conn)?
         } else {
@@ -1246,14 +1360,52 @@ impl Store {
         let (tx, rx) = channel();
         let writer = std::thread::Builder::new()
             .name("mason-store-writer".into())
-            .spawn(move || writer_loop(conn, world, rx))
+            .spawn({
+                let shared = Arc::clone(&shared);
+                move || writer_loop(conn, world, rx, shared)
+            })
             .expect("spawn writer thread");
         Ok(Store {
             tx,
             reader: Mutex::new(reader),
             writer: Some(writer),
             path,
+            shared,
         })
+    }
+
+    /// When a write first failed for want of disk, if none has succeeded since.
+    pub fn full_since(&self) -> Option<u64> {
+        Some(self.shared.full_since.load(Ordering::SeqCst)).filter(|t| *t > 0)
+    }
+
+    /// Cap the database at `pages_over_now` pages beyond its present size on the writer's
+    /// connection, so the next growing write fails with SQLITE_FULL exactly as a full disk
+    /// does; `None` lifts the cap. Used by tests and the daemon's `MASON_STORE_PAGE_CAP`.
+    pub fn cap_pages(&self, pages_over_now: Option<u64>) -> Result<(), StoreError> {
+        self.write(move |c| {
+            let n = match pages_over_now {
+                Some(extra) => {
+                    let now: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+                    now as u64 + extra
+                }
+                None => 4_294_967_294,
+            };
+            c.query_row(&format!("PRAGMA max_page_count = {n}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|_| ())
+        })
+    }
+
+    /// Change how long a full store goes between probes (tests only).
+    pub fn set_full_probe_interval_ms(&self, ms: u64) {
+        self.shared.probe_interval.store(ms, Ordering::SeqCst);
+    }
+
+    /// How many times the whole log was replayed: once at open, and once per rebuild. For tests.
+    pub fn replay_count(&self) -> u64 {
+        self.shared.replays.load(Ordering::SeqCst)
     }
 
     pub fn path(&self) -> &Path {
@@ -1263,9 +1415,34 @@ impl Store {
     /// Append an event. Returns once it is durably committed together with
     /// its projection rows. A refused event writes nothing.
     pub fn append(&self, event: Event) -> Result<Appended, StoreError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.append_at(event, now)
+    }
+
+    /// `append` with the clock given: `now_ms` decides whether a probe is due while the store
+    /// is full. While it is full, only one append per `FULL_PROBE_INTERVAL_MS` is let through;
+    /// the rest get `StoreError::Full` at once, without queueing behind the writer.
+    pub fn append_at(&self, event: Event, now_ms: u64) -> Result<Appended, StoreError> {
+        if self.shared.full_since.load(Ordering::SeqCst) > 0 {
+            let last = self.shared.last_probe.load(Ordering::SeqCst);
+            let due =
+                now_ms.saturating_sub(last) >= self.shared.probe_interval.load(Ordering::SeqCst);
+            if !due
+                || self
+                    .shared
+                    .last_probe
+                    .compare_exchange(last, now_ms, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+            {
+                return Err(StoreError::Full);
+            }
+        }
         let (rtx, rrx) = channel();
         self.tx
-            .send(Cmd::Append(event, rtx))
+            .send(Cmd::Append(event, now_ms, rtx))
             .map_err(|_| StoreError::WriterGone)?;
         rrx.recv().map_err(|_| StoreError::WriterGone)?
     }
@@ -4573,11 +4750,96 @@ impl Store {
         })
     }
 
+    /// Keep the CI ref, floor and run a batch waits on for the commit `sha` (#2616), so a batch
+    /// reopened after a restart finds the run again. `run` is empty until the trigger names it.
+    pub fn put_batch_ci(
+        &self,
+        batch: u64,
+        sha: &str,
+        ref_name: &str,
+        floor: u64,
+        run: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (s, n, r) = (sha.to_string(), ref_name.to_string(), run.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO batch_ci(batch, sha, ref_name, floor, run, at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![batch as i64, s, n, floor as i64, r, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// What [`Store::put_batch_ci`] kept for the batch's commit `sha`.
+    pub fn batch_ci(&self, batch: u64, sha: &str) -> Result<Option<CiRecord>, StoreError> {
+        let s = sha.to_string();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT ref_name, floor, run FROM batch_ci WHERE batch = ?1 AND sha = ?2",
+                params![batch as i64, s],
+                |r| {
+                    Ok(CiRecord {
+                        ref_name: r.get(0)?,
+                        floor: r.get::<_, i64>(1)? as u64,
+                        run: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Replace the members a batch held back (kind `deferred` or `ejected`), with the files and
+    /// the batch-mates they conflict with (#2616).
+    pub fn put_batch_held_back(&self, batch: u64, rows: &[HeldBackRow]) -> Result<(), StoreError> {
+        let rows = rows.to_vec();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM batch_held_back WHERE batch = ?1",
+                params![batch as i64],
+            )?;
+            for r in &rows {
+                c.execute(
+                    "INSERT OR REPLACE INTO batch_held_back(batch, task, kind, files, mates) VALUES (?1,?2,?3,?4,?5)",
+                    params![batch as i64, r.task as i64, r.kind, r.files, r.mates],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What [`Store::put_batch_held_back`] kept for a batch, by task.
+    pub fn batch_held_back(&self, batch: u64) -> Result<Vec<HeldBackRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT task, kind, files, mates FROM batch_held_back WHERE batch = ?1 ORDER BY task",
+            )?;
+            let rows = st.query_map(params![batch as i64], |r| {
+                Ok(HeldBackRow {
+                    task: r.get::<_, i64>(0)? as u64,
+                    kind: r.get(1)?,
+                    files: r.get(2)?,
+                    mates: r.get(3)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     /// Forget the resume rows of batches that are finished (or gone).
     pub fn prune_batch_resume(&self) -> Result<(), StoreError> {
         self.write(|c| {
             c.execute(
                 "DELETE FROM batch_resume WHERE batch NOT IN (SELECT id FROM batches WHERE finished_at IS NULL)",
+                [],
+            )?;
+            c.execute(
+                "DELETE FROM batch_ci WHERE batch NOT IN (SELECT id FROM batches WHERE finished_at IS NULL)",
+                [],
+            )?;
+            c.execute(
+                "DELETE FROM batch_held_back WHERE batch NOT IN (SELECT id FROM batches WHERE finished_at IS NULL)",
                 [],
             )
             .map(|_| ())
@@ -7244,7 +7506,21 @@ impl Store {
     pub fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
         let d = dest.display().to_string();
         let _ = std::fs::remove_file(dest);
-        self.read(move |c| c.execute("VACUUM INTO ?1", params![d]).map(|_| ()))
+        // Its own read-only connection: the copy can take seconds, and must not hold the
+        // shared reader's mutex while every other read in the daemon waits.
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.execute("VACUUM INTO ?1", params![d])?;
+        Ok(())
+    }
+
+    /// `PRAGMA quick_check` on the live database, on a connection of its own. Empty when the
+    /// database is sound; otherwise the first lines of what it reported.
+    pub fn quick_check(&self) -> Result<Vec<String>, StoreError> {
+        quick_check_file(&self.path)
     }
 
     pub fn verify(&self) -> Result<(), StoreError> {

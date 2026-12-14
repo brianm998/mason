@@ -74,7 +74,12 @@ pub fn takeable(card: &Card, diagnosis: Option<&Value>) -> Option<usize> {
                 return None;
             }
             let opt = &stored["options"][i];
-            if crate::triageguard::option_refusal(&card.options[i].label, &opt["action"]).is_some()
+            if crate::triageguard::option_refusal(
+                &card.options[i].label,
+                card.options[i].who,
+                &opt["action"],
+            )
+            .is_some()
             {
                 return None;
             }
@@ -324,6 +329,39 @@ mod tests {
         assert_eq!(decide(None, 0, H, H, false), Due::Remind);
         assert_eq!(decide(None, 0, 5 * H, H, true), Due::Nothing);
         assert_eq!(decide(Some(0), 0, 5 * H, 0, false), Due::Nothing);
+    }
+
+    #[test]
+    fn the_clock_never_takes_an_owner_option() {
+        use mason_adapter_api::card::{CardOption, Origin, Who};
+        use serde_json::json;
+        let card = |who| Card {
+            ask: "What now?".into(),
+            why: String::new(),
+            options: vec![
+                CardOption {
+                    label: "Run it again".into(),
+                    recommended: true,
+                    who,
+                    ..Default::default()
+                },
+                CardOption {
+                    label: "Cancel it".into(),
+                    ..Default::default()
+                },
+            ],
+            evidence: vec![],
+            links: vec![],
+            key: "diagnosis:1".into(),
+            origin: Origin::Agent,
+            problems: vec![],
+            multi_select: false,
+        };
+        let stored =
+            json!({"options": [{"action": {"action": "retry"}}, {"action": {"action": "cancel"}}]});
+        assert_eq!(takeable(&card(Who::Mason), Some(&stored)), Some(0));
+        assert_eq!(takeable(&card(Who::Owner), Some(&stored)), None);
+        assert_eq!(takeable(&card(Who::Both), Some(&stored)), None);
     }
 
     #[test]

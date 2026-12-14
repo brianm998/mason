@@ -43,7 +43,11 @@ fn develop(manifest: &str) -> Value {
 
 fn world(manifest: &str) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>) {
     let s = Scratch::new("true", json!({"steps": {"develop": [develop(manifest)]}}));
-    s.write_project("scratch", "true", "auto_retry = false\n");
+    s.write_project(
+        "scratch",
+        "true",
+        "auto_retry = false\nprotect_minimal = false\n",
+    );
     s.push_files(&[(".mason/mason.toml", DEF)], "project setup");
     let d = s.start();
     (s, d)
