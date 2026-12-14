@@ -174,12 +174,15 @@ fn usage_models_follow_the_billing_kind() {
     let api = c.usage_model(BillingKind::Api);
     assert!(api.windows.is_empty() && api.spend && !api.utilization);
     let x = CodexAdapter::new("/bin/codex", "/bin/mcp", std::env::temp_dir());
-    for b in [BillingKind::Subscription, BillingKind::Api] {
-        assert!(
-            x.usage_model(b).windows.is_empty(),
-            "no Codex capture shows windows"
-        );
-    }
+    // Decision 2378: a subscription reads its windows from the CLI's session files.
+    let ids: Vec<_> = x
+        .usage_model(BillingKind::Subscription)
+        .windows
+        .iter()
+        .map(|w| w.id.clone())
+        .collect();
+    assert_eq!(ids, ["seven_day", "five_hour"]);
+    assert!(x.usage_model(BillingKind::Api).windows.is_empty());
 }
 
 #[test]

@@ -51,6 +51,10 @@
 //!   repository in `origin-path` that points at SHA), so a test edits the file to let a workflow
 //!   show up or finish. Their jobs are `jobs-N.json`; a job's `workflow_id`/`path` come from the run.
 //!
+//! - `runs-floor-fault`: `drop:N` (or `drop:*`) closes the connection without an answer for the
+//!   next N reads of a ref's runs (`GET .../actions/runs?branch=B`), so curl says "Empty reply
+//!   from server"; `status:CODE` answers them with that HTTP status.
+//!
 //! A comment is appended to `comments.log`; closing an issue (`PATCH`) marks it
 //! closed in `issues.json`. Every request is appended to `requests.log`.
 
@@ -198,6 +202,32 @@ fn reply(out: &mut impl Write, status: &str, headers: &[(&str, String)], body: &
     let _ = out.write_all(r.as_bytes());
 }
 
+enum Fault {
+    Drop,
+    Status(u16),
+}
+
+/// What `runs-floor-fault` makes of this read; a counted drop uses itself up.
+fn fault(dir: &Path) -> Option<Fault> {
+    let file = dir.join("runs-floor-fault");
+    let text = std::fs::read_to_string(&file).ok()?;
+    let text = text.trim();
+    if let Some(c) = text.strip_prefix("status:") {
+        return c.parse().ok().map(Fault::Status);
+    }
+    match text.strip_prefix("drop:")? {
+        "*" => Some(Fault::Drop),
+        n => {
+            let n: u32 = n.parse().ok()?;
+            if n == 0 {
+                return None;
+            }
+            let _ = std::fs::write(&file, format!("drop:{}", n - 1));
+            Some(Fault::Drop)
+        }
+    }
+}
+
 fn serve(dir: &Path, stream: std::net::TcpStream) {
     let mut reader = BufReader::new(&stream);
     let mut line = String::new();
@@ -322,6 +352,22 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
             }
             let _ = std::fs::write(&issues_path, issues.to_string());
             reply(&mut out, "200 OK", &[], "{}");
+        }
+        // `runs-floor-fault`: `drop:N` closes the connection without an answer for the next N
+        // reads of a ref's runs (`drop:*`: every one), `status:CODE` answers them with CODE.
+        ("GET", ["repos", _, _, "actions", "runs"])
+            if target.contains("branch=") && dir.join("runs-floor-fault").exists() =>
+        {
+            match fault(dir) {
+                Some(Fault::Drop) => {}
+                Some(Fault::Status(c)) => reply(
+                    &mut out,
+                    &format!("{c} Error"),
+                    &[],
+                    "{\"message\":\"recorded error\"}",
+                ),
+                None => reply(&mut out, "200 OK", &[], "{\"workflow_runs\":[]}"),
+            }
         }
         ("GET", ["repos", _, _, "actions", "runs"])
             if target.contains("head_sha=") && dir.join("ci-runs.json").exists() =>

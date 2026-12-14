@@ -1858,6 +1858,7 @@ mod tests {
             refine: None,
             split_into: vec![],
             started_at: None,
+            state_log: vec![],
         };
         assert!(still_needs_you(Some(&t), 2_000), "failed, diagnosed after");
         assert!(
