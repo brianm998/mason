@@ -880,6 +880,7 @@ s2537.sh	cargo+text	-p mason-daemon --test it integration_lock 2>&1) || { echo "
 s2538.sh	cargo+text	-p mason-adapters read_only_sessions_load_user_settings_only ;; -p mason-step-host env_arg_tests ;; -p mason-step-host --test host no_env_value_is_a_host_argument ;; -p mason-daemon --test it session_sources	^Summary:	n	n	-	mentions docs/stages
 s2539.sh	cargo+text	-p mason-core access:: ;; -p mason-daemon --lib conn_limits:: ;; -p mason-daemon --lib pair_request:: ;; -p mason-daemon --test it pair_backoff	^Summary:	n	n	-	mentions docs/stages
 s254.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "submit_close is validated and is an explore terminal" -p mason-adapter-api --lib -- a_close_needs ;; run "the card and the closing reason" -p mason-daemon --lib -- closer	-	n	n	-	cargo via helper function
+s2540.sh	cargo+text	-p mason-daemon --test it prompt_fence:: ;; -p mason-daemon --lib prompts::tests::a_body_cannot_close_the_fence_in_any_builder	^Summary:	n	n	-	mentions docs/stages
 s2542.sh	cargo+text	-p mason-daemon --lib ci_read::tests ;; -p mason-adapters --test github commit_runs ;; -p mason-daemon --test it release_ci_gate::exit_ -- --test-threads 1	^Summary:  ;; Not verified	n	n	-	mentions docs/stages
 s2543.sh	cargo-manifest	-p mason-core redact:: ;; -p mason-daemon --test it redact_sinks	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s2545.sh	e2e	-p mason-daemon --test it exit_census::	-	n	n	-	-
