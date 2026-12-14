@@ -1616,13 +1616,48 @@ pub fn live_run_refs(roots: &[PathBuf]) -> std::collections::HashSet<String> {
     out
 }
 
+/// What the run records say about each run ref, for the sweep: the refs of runs still out
+/// (`live`) and, for the others, when the ref was pushed (`finished`, seconds). A run is out
+/// until its record says it was collected, released, completed or its ref deleted; a run whose
+/// cancel is pending stays out, since the reaper still has to cancel it. Any running record of
+/// a ref makes the ref live.
+#[derive(Debug, Default)]
+pub struct RunRefRecords {
+    pub live: std::collections::HashSet<String>,
+    pub finished: std::collections::HashMap<String, u64>,
+}
+
+pub fn run_ref_records(roots: &[PathBuf]) -> RunRefRecords {
+    let mut out = RunRefRecords::default();
+    for rec in run_records(roots) {
+        let Some(st) = State::load(&rec) else {
+            continue;
+        };
+        if st.ref_name.is_empty() {
+            continue;
+        }
+        let ended = st.collected || st.released || st.completed || st.ref_deleted;
+        if !ended || (st.cancel_pending && !st.ref_deleted) {
+            out.live.insert(st.ref_name);
+        } else {
+            let t = out.finished.entry(st.ref_name).or_insert(0);
+            *t = (*t).max(st.pushed_ms / 1000);
+        }
+    }
+    let live = out.live.clone();
+    out.finished.retain(|r, _| !live.contains(r));
+    out
+}
+
 /// Delete the stale run refs among `refs` (`(ref name, sha)` as the remote lists them): older
-/// than [`STALE_REF_AGE_S`] by `time_of` (the commit's time, `None` when unknown, which keeps
-/// the ref) and not in `live`. `delete` removes one and says whether it did. Each deletion is
-/// logged. Returns the refs deleted.
+/// than [`STALE_REF_AGE_S`] and not in `live`. The age is `time_of` (the commit's time); when
+/// that is unknown, a ref whose record says the run ended (`finished`, ref -> push time) is aged
+/// by the record, and a ref with no record is kept. `delete` removes one and says whether it
+/// did. Each deletion is logged. Returns the refs deleted.
 pub fn sweep_run_refs(
     refs: &[(String, String)],
     live: &std::collections::HashSet<String>,
+    finished: &std::collections::HashMap<String, u64>,
     now_s: u64,
     time_of: &dyn Fn(&str) -> Option<u64>,
     delete: &mut dyn FnMut(&str) -> bool,
@@ -1630,7 +1665,7 @@ pub fn sweep_run_refs(
     let aged: Vec<(String, Option<u64>)> = refs
         .iter()
         .filter(|(r, _)| !live.contains(r))
-        .map(|(r, sha)| (r.clone(), time_of(sha)))
+        .map(|(r, sha)| (r.clone(), time_of(sha).or_else(|| finished.get(r).copied())))
         .collect();
     let mut gone = vec![];
     for r in mason_adapters::runref::stale_refs(&aged, live, now_s, STALE_REF_AGE_S) {
@@ -1640,6 +1675,101 @@ pub fn sweep_run_refs(
         }
     }
     gone
+}
+
+/// A branch on the remote that the pipeline did not create, reported and never deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignBranch {
+    pub name: String,
+    /// `Some(true)` merged into the base, `Some(false)` not, `None` when the commit is not here.
+    pub merged: Option<bool>,
+    /// The command the owner can run to delete it.
+    pub delete_command: String,
+}
+
+/// The branches in `heads` (`(name, sha)`) that are neither the base nor under `mason/`.
+pub fn foreign_branches(
+    heads: &[(String, String)],
+    base_branch: &str,
+    remote: &str,
+    merged: &dyn Fn(&str) -> Option<bool>,
+) -> Vec<ForeignBranch> {
+    heads
+        .iter()
+        .filter(|(n, _)| {
+            n != base_branch && n != "develop" && n != "main" && !n.starts_with("mason/")
+        })
+        .map(|(n, sha)| ForeignBranch {
+            name: n.clone(),
+            merged: merged(sha),
+            delete_command: format!("git push {remote} --delete {n}"),
+        })
+        .collect()
+}
+
+/// What one pass over a remote did.
+#[derive(Debug, Default)]
+pub struct RemoteSweep {
+    pub deleted: Vec<String>,
+    pub foreign: Vec<ForeignBranch>,
+}
+
+/// One pass over the remote at `cwd`: delete its stale run refs ([`sweep_run_refs`]) and list the
+/// branches that are not the pipeline's. `None` when the remote cannot be listed.
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_remote(
+    cwd: &Path,
+    remote: &str,
+    base_ref: &str,
+    records: &RunRefRecords,
+    now_s: u64,
+    time_of: &dyn Fn(&str) -> Option<u64>,
+    after_delete: &dyn Fn(&str),
+) -> Option<RemoteSweep> {
+    let listing = git::run(cwd, &["ls-remote", "--heads", remote]).ok()?;
+    let heads: Vec<(String, String)> = listing
+        .lines()
+        .filter_map(|l| {
+            let (sha, r) = l.split_once('\t')?;
+            Some((r.strip_prefix("refs/heads/")?.to_string(), sha.to_string()))
+        })
+        .collect();
+    let runs: Vec<(String, String)> = heads
+        .iter()
+        .filter(|(n, _)| n.starts_with("mason/run/"))
+        .cloned()
+        .collect();
+    let deleted = sweep_run_refs(
+        &runs,
+        &records.live,
+        &records.finished,
+        now_s,
+        time_of,
+        &mut |r| {
+            let ok = git::run(
+                cwd,
+                &["push", remote, "--delete", &format!("refs/heads/{r}")],
+            )
+            .is_ok();
+            if ok {
+                after_delete(r);
+            }
+            ok
+        },
+    );
+    let base_branch = base_ref.rsplit('/').next().unwrap_or(base_ref);
+    let foreign = foreign_branches(&heads, base_branch, remote, &|sha| {
+        let o = git::command_in(cwd)
+            .args(["merge-base", "--is-ancestor", sha, base_ref])
+            .output()
+            .ok()?;
+        match o.status.code() {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        }
+    });
+    Some(RemoteSweep { deleted, foreign })
 }
 
 /// The safety sweep's part: for each project with `[remote_runs]`, delete its stale run refs. At most
@@ -1664,17 +1794,18 @@ pub fn sweep_stale_refs(d: &Arc<Daemon>) {
 }
 
 fn sweep_stale_refs_now(d: &Daemon, now: u64) {
-    let mut roots = vec![d.cfg.landing_dir()];
+    let mut roots = vec![d.cfg.landing_dir(), d.cfg.data_dir.join("checks")];
     if let Ok(rd) = std::fs::read_dir(d.cfg.data_dir.join("t")) {
         roots.extend(rd.flatten().map(|e| e.path()));
     }
-    let live = live_run_refs(&roots);
+    let records = run_ref_records(&roots);
     let projects: Vec<String> = d
         .projects()
         .values()
         .filter(|p| p.services.remote.is_some())
         .map(|p| p.id.clone())
         .collect();
+    let mut report = String::new();
     for id in projects {
         let Some(p) = project_cfg(d, &id) else {
             continue;
@@ -1682,43 +1813,34 @@ fn sweep_stale_refs_now(d: &Daemon, now: u64) {
         let Some(site) = site_for(d, &id, &p.path) else {
             continue;
         };
-        let Ok(listing) = git::run(
+        let Some(out) = sweep_remote(
             &site.cwd,
-            &["ls-remote", &site.remote, "refs/heads/mason/run/*"],
+            &site.remote,
+            &site.base_ref,
+            &records,
+            now / 1000,
+            &|sha| site.gh.commit_time(sha),
+            &|r| delete_ref_caches(&site, &format!("refs/heads/{r}")),
         ) else {
             continue;
         };
-        let refs: Vec<(String, String)> = listing
-            .lines()
-            .filter_map(|l| {
-                let (sha, r) = l.split_once('\t')?;
-                Some((r.strip_prefix("refs/heads/")?.to_string(), sha.to_string()))
-            })
-            .collect();
-        if refs.is_empty() {
-            continue;
+        if !out.deleted.is_empty() {
+            tracing::info!(project = %id, count = out.deleted.len(), "swept stale run refs");
         }
-        let gone = sweep_run_refs(
-            &refs,
-            &live,
-            now / 1000,
-            &|sha| site.gh.commit_time(sha),
-            &mut |r| {
-                let gone = git::run(
-                    &site.cwd,
-                    &["push", &site.remote, "--delete", &format!("refs/heads/{r}")],
-                )
-                .is_ok();
-                if gone {
-                    delete_ref_caches(&site, &format!("refs/heads/{r}"));
-                }
-                gone
-            },
-        );
-        if !gone.is_empty() {
-            tracing::info!(project = %id, count = gone.len(), "swept stale run refs");
+        for f in &out.foreign {
+            let state = match f.merged {
+                Some(true) => "merged into the base",
+                Some(false) => "not merged",
+                None => "merge state unknown",
+            };
+            report.push_str(&format!(
+                "{id}: {} ({state}): {}\n",
+                f.name, f.delete_command
+            ));
         }
     }
+    // Housekeeping report for the owner: never deleted by the pipeline.
+    let _ = std::fs::write(d.cfg.data_dir.join("foreign-branches.txt"), report);
 }
 
 // ---- running ----------------------------------------------------------------------------------
@@ -6004,6 +6126,7 @@ mod tests {
         let gone = sweep_run_refs(
             &refs,
             &live,
+            &HashMap::new(),
             now,
             &|sha| times.get(sha).copied(),
             &mut |r| {
@@ -6013,6 +6136,69 @@ mod tests {
         );
         assert_eq!(gone, vec!["mason/run/p/old"]);
         assert_eq!(deleted, vec!["mason/run/p/old"]);
+    }
+
+    #[test]
+    fn records_split_into_running_and_finished() {
+        let d = tempfile::tempdir().unwrap();
+        let mk = |id: &str, name: &str, f: &dyn Fn(&mut State)| {
+            let mut st = State {
+                ref_name: name.into(),
+                sha: "abc".into(),
+                pushed_ms: 5000,
+                ..State::default()
+            };
+            f(&mut st);
+            st.save(&record_path(d.path(), id));
+        };
+        mk("a", "mason/run/p/running", &|_| {});
+        mk("b", "mason/run/p/released", &|s| s.released = true);
+        mk("c", "mason/run/p/completed", &|s| s.completed = true);
+        mk("d", "mason/run/p/collected", &|s| s.collected = true);
+        mk("e", "mason/run/p/pending", &|s| {
+            s.completed = true;
+            s.cancel_pending = true;
+        });
+        let r = run_ref_records(&[d.path().to_path_buf()]);
+        assert!(r.live.contains("mason/run/p/running"));
+        assert!(r.live.contains("mason/run/p/pending"));
+        for n in ["released", "completed", "collected"] {
+            assert_eq!(r.finished.get(&format!("mason/run/p/{n}")), Some(&5));
+        }
+        assert_eq!(r.finished.len(), 3);
+    }
+
+    #[test]
+    fn unknown_time_is_judged_by_the_record() {
+        use std::collections::{HashMap, HashSet};
+        let day = 24 * 3600;
+        let now = 100 * day;
+        let refs: Vec<(String, String)> = ["fin", "none", "live"]
+            .iter()
+            .map(|n| (format!("mason/run/p/{n}"), "s".to_string()))
+            .collect();
+        let live: HashSet<String> = ["mason/run/p/live".to_string()].into();
+        let finished: HashMap<String, u64> = [("mason/run/p/fin".to_string(), 1)].into();
+        let gone = sweep_run_refs(&refs, &live, &finished, now, &|_| None, &mut |_| true);
+        assert_eq!(gone, vec!["mason/run/p/fin"]);
+    }
+
+    #[test]
+    fn foreign_branches_are_listed_not_the_pipelines() {
+        let heads: Vec<(String, String)> = [
+            ("develop", "1"),
+            ("mason/run/p/x", "2"),
+            ("stage/a", "3"),
+            ("claude/b", "4"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let f = foreign_branches(&heads, "develop", "origin", &|s| Some(s == "3"));
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].delete_command, "git push origin --delete stage/a");
+        assert_eq!(f[0].merged, Some(true));
+        assert_eq!(f[1].merged, Some(false));
     }
 
     #[test]

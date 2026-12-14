@@ -320,6 +320,7 @@ mod run_check_beside;
 mod run_check_diagnostic;
 mod run_check_kinds;
 mod run_check_own_exits;
+mod run_ref_sweep;
 mod runner_limit;
 mod s1746_short_grant;
 mod schema_rollback;
