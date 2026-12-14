@@ -281,7 +281,7 @@ private fun UsagePage(model: MonitorModel, open: (Page) -> Unit) {
         }
         for (w in p.windows) {
             val pct = if (w.has_percent) "${w.percent.toInt()}%" else if (w.reported) "" else "not reported"
-            Text("${w.label} $pct  ${w.resets_text}".trim(), Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodyMedium)
+            Text("${w.label} $pct  ${mason.monitor.ProviderUsage.resetText(w)}".trim(), Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodyMedium)
         }
         if (p.blocked_text.isNotEmpty()) Text(p.blocked_text, Modifier.padding(horizontal = 24.dp), color = MaterialTheme.colorScheme.error)
     }

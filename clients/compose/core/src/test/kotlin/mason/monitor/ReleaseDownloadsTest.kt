@@ -23,7 +23,7 @@ class ReleaseDownloadsTest {
     @Test
     fun trackingRule() {
         val day = 86_400_000L
-        assertEquals("tracking since 2026-11-30", ReleaseDownloads.trackingLine(summary(1)))
+        assertEquals("tracking since 2026-11-30", ReleaseDownloads.trackingLine(summary(1), java.time.ZoneOffset.UTC))
         assertNotNull(ReleaseDownloads.trackingLine(summary(1, since = asOfMs - 29 * day)))
         assertNull(ReleaseDownloads.trackingLine(summary(1, since = asOfMs - 30 * day)))
         assertNull(ReleaseDownloads.trackingLine(summary(1, since = 0)))
@@ -31,10 +31,17 @@ class ReleaseDownloadsTest {
 
     @Test
     fun asOfText() {
-        assertEquals("as of 2026-12-03 12:00 UTC", ReleaseDownloads.asOfText(summary(1)))
-        assertEquals("not polled yet", ReleaseDownloads.asOfText(summary(1, asOf = 0)))
-        assertEquals("1970-01-01", ReleaseDownloads.utcDate(0))
-        assertEquals("2024-02-29", ReleaseDownloads.utcDate(1_709_164_800_000L))
+        val utc = java.time.ZoneOffset.UTC
+        val la = java.time.ZoneId.of("America/Los_Angeles")
+        assertEquals("as of 2026-12-03 12:00 UTC", ReleaseDownloads.asOfText(summary(1), utc))
+        assertEquals("as of 2026-12-03 04:00", ReleaseDownloads.asOfText(summary(1), la))
+        assertEquals("not polled yet", ReleaseDownloads.asOfText(summary(1, asOf = 0), la))
+        assertEquals("1970-01-01", ReleaseDownloads.localDate(0, utc))
+        assertEquals("2024-02-29", ReleaseDownloads.localDate(1_709_164_800_000L, utc))
+        // 2026-12-04 07:30 UTC is 23:30 on the 3rd in Los Angeles.
+        val late = 1_796_369_400_000L
+        assertEquals("as of 2026-12-03 23:30", ReleaseDownloads.asOfText(summary(1, asOf = late), la))
+        assertEquals("as of 2026-12-04 07:30 UTC", ReleaseDownloads.asOfText(summary(1, asOf = late), utc))
     }
 
     @Test
