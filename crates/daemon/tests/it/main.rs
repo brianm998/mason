@@ -91,6 +91,7 @@ mod disk_history;
 mod dispatched_units;
 mod downloads_view;
 mod downtime;
+mod draft_cap;
 mod dropped_stale_base;
 mod duration_verdict;
 mod e2e;
