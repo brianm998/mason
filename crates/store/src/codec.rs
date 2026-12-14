@@ -389,6 +389,14 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0).s(reason).s(to_step);
             "exploration_requested"
         }
+        HeldBehind {
+            task,
+            blocker,
+            reason,
+        } => {
+            w.n(task.0).n(blocker.0).s(reason);
+            "held_behind"
+        }
         ExploreAnyway { task, step } => {
             w.n(task.0).s(step);
             "explore_anyway"
@@ -549,6 +557,15 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
                 .n(u64::from(*incoming))
                 .s(log_path);
             "release_build_created"
+        }
+        ReleaseCiOverrideRecorded {
+            project,
+            train,
+            build,
+            reason,
+        } => {
+            w.key(project, train, *build).s(reason);
+            "release_ci_override_recorded"
         }
         ReleaseStepStarted {
             project,
@@ -787,6 +804,7 @@ pub fn kinds() -> &'static [&'static str] {
         "deferred",
         "exploration_requested",
         "explore_anyway",
+        "held_behind",
         "intake_decided",
         "owner_action_filed",
         "owner_action_item_revised",
@@ -802,6 +820,7 @@ pub fn kinds() -> &'static [&'static str] {
         "release_asset_recorded",
         "release_build_created",
         "release_cancelled",
+        "release_ci_override_recorded",
         "release_notes_drafted",
         "release_notes_edited",
         "release_notes_recorded",
@@ -992,6 +1011,11 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             reason: r.s()?,
             to_step: r.opt_s()?,
         },
+        "held_behind" => HeldBehind {
+            task: t(&mut r)?,
+            blocker: t(&mut r)?,
+            reason: r.s()?,
+        },
         "explore_anyway" => ExploreAnyway {
             task: t(&mut r)?,
             step: r.s()?,
@@ -1093,6 +1117,15 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
                 landed: u32::try_from(r.n()?).map_err(|_| CodecError("bad count".into()))?,
                 incoming: u32::try_from(r.n()?).map_err(|_| CodecError("bad count".into()))?,
                 log_path: r.s()?,
+            }
+        }
+        "release_ci_override_recorded" => {
+            let (project, train, build) = r.key()?;
+            ReleaseCiOverrideRecorded {
+                project,
+                train,
+                build,
+                reason: r.s()?,
             }
         }
         "release_step_started" => {
@@ -1452,6 +1485,11 @@ mod tests {
                 reason: String::new(),
                 to_step: String::new(),
             },
+            HeldBehind {
+                task: t,
+                blocker: TaskId(2),
+                reason: "needs #2".into(),
+            },
             ExploreAnyway {
                 task: t,
                 step: "explore".into(),
@@ -1569,6 +1607,12 @@ mod tests {
                 landed: 2,
                 incoming: 0,
                 log_path: nasty.into(),
+            },
+            ReleaseCiOverrideRecorded {
+                project: ProjectId(1),
+                train: nasty.into(),
+                build: 4,
+                reason: nasty.into(),
             },
             ReleaseStepStarted {
                 project: ProjectId(1),
@@ -1756,6 +1800,7 @@ mod tests {
             EventKind::StepSucceeded { .. } => {}
             EventKind::SentBack { .. } => {}
             EventKind::ExplorationRequested { .. } => {}
+            EventKind::HeldBehind { .. } => {}
             EventKind::ExploreAnyway { .. } => {}
             EventKind::QuestionAsked { .. } => {}
             EventKind::Answered { .. } => {}
@@ -1777,6 +1822,7 @@ mod tests {
             EventKind::Revived { .. } => {}
             EventKind::TrackerEdited { .. } => {}
             EventKind::ReleaseBuildCreated { .. } => {}
+            EventKind::ReleaseCiOverrideRecorded { .. } => {}
             EventKind::ReleaseStepStarted { .. } => {}
             EventKind::ReleaseStepDone { .. } => {}
             EventKind::ReleaseStepFailed { .. } => {}

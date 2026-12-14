@@ -199,6 +199,10 @@ fn every_golden_decodes_as_a_timeline_view() {
     let mut n = 0;
     for e in std::fs::read_dir(&dir).unwrap() {
         let p = e.unwrap().path();
+        // `*.expected.json` is the clients' row packing of the golden beside it, not a view.
+        if p.to_string_lossy().ends_with(".expected.json") {
+            continue;
+        }
         let text = std::fs::read_to_string(&p).unwrap();
         let v: TimelineView =
             serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));

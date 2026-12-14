@@ -16,7 +16,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
-use mason_core::access::{decide, Access, PairError, Pairing, Role};
+use mason_core::access::{authorize, Access, PairError, Pairing, Principal, Role};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -66,11 +66,16 @@ impl LanState {
             revoked: tokio::sync::broadcast::channel(64).0,
         }
     }
-    /// Record a code the owner approved (the same record `POST /pair/codes` makes).
-    pub(crate) fn issue(&self, code: String, role: Role, now_ms: u64) {
+    /// Record a code as `POST /pair/codes` does (made by the caller). A pairing request never
+    /// calls this; tests use it where there is no listener for the route to read.
+    pub fn issue(&self, code: String, role: Role, now_ms: u64) {
         if let Ok(mut p) = self.pairing.lock() {
             p.issue(code, role, now_ms);
         }
+    }
+    /// How many codes wait to be used (a pairing request makes none).
+    pub fn codes_waiting(&self) -> usize {
+        self.pairing.lock().map(|p| p.waiting()).unwrap_or(0)
     }
     pub fn info(&self) -> Option<Info> {
         self.info.lock().ok().and_then(|g| g.clone())
@@ -432,27 +437,24 @@ async fn guard(State(d): State<Arc<Daemon>>, mut req: Request, next: Next) -> Re
     let Some(role) = Role::parse(&dev.role) else {
         return unauthorized();
     };
-    if let Access::Refuse(code, why) = decide(role, req.method().as_str(), req.uri().path()) {
-        return fail(code, why).into_response();
+    let principal = Principal::Device { id: dev.id, role };
+    // The one exception to "a viewer changes nothing": a device clears or sets its own push token.
+    if !mason_core::access::is_self_push(req.method().as_str(), req.uri().path()) {
+        if let Access::Refuse(code, why) =
+            authorize(principal.kind(), req.method().as_str(), req.uri().path())
+        {
+            return fail(code, why).into_response();
+        }
     }
     let now = now_ms();
     if dev.last_seen.is_none_or(|t| now.saturating_sub(t) > 30_000) {
         let (d2, id) = (d.clone(), dev.id);
         let _ = d.pool.run(move || d2.store.touch_device(id, now)).await;
     }
-    let as_who = match role {
-        Role::Owner => owner_identity(&d),
-        Role::Viewer => format!("viewer:{}", dev.id),
-    };
-    req.headers_mut().remove("x-mason-as");
     // Everything past this guard came through a paired device, an owner's included: the
     // Project page refuses the keys that run a program or weaken a guard to it.
-    req.headers_mut().remove("x-mason-paired");
-    req.headers_mut()
-        .insert("x-mason-paired", HeaderValue::from_static("1"));
-    if let Ok(v) = HeaderValue::from_str(&as_who) {
-        req.headers_mut().insert("x-mason-as", v);
-    }
+    crate::principal::rewrite_identity(req.headers_mut(), &d, &principal);
+    req.extensions_mut().insert(principal);
     req.extensions_mut().insert(Peer {
         device: dev.id,
         name: dev.name,

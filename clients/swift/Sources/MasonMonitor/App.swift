@@ -30,6 +30,10 @@ final class Session: ObservableObject {
             if let s = NSSound(named: NSSound.Name("Glass")) { s.play() } else { NSSound.beep() }
         }
         model.copier = { copyToPasteboard($0) }
+        #if MASON_APP_STORE
+        // The sandbox cannot run the CLI or replace the app: copy the line, and let the store update.
+        model.flavour = .store
+        #else
         model.launcher = { [weak model] argv in
             Self.openTerminal(running: argv) { line in
                 // Terminal refused the file after the launcher said yes: fall back to copying.
@@ -37,8 +41,11 @@ final class Session: ObservableObject {
                 model?.sessionNotice = OpenSession.copiedNotice(line)
             }
         }
+        #endif
         activity.hold()
+        #if !MASON_APP_STORE
         Self.claimURLScheme()
+        #endif
         MainThreadWatchdog.shared.start()
         pulse = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak model] _ in
             Task { @MainActor in model?.pulse() }
@@ -86,6 +93,7 @@ final class Session: ObservableObject {
         return true
     }
 
+#if !MASON_APP_STORE
     /// The daemon has built a new monitor at `path`: put it where this one is, so
     /// that the Dock and `mason://` links get it too, start it, and close this one.
     func install(_ path: String) {
@@ -145,17 +153,34 @@ final class Session: ObservableObject {
         }
     }
 
+#endif
+
+    /// The daemon's info: by the saved bookmark in the store build, else daemon.json as before.
+    nonisolated static func discover(_ args: [String]) -> DaemonInfo? {
+        #if MASON_APP_STORE
+        if args.contains("--port") { return Discovery.info(arguments: args, environment: [:]) }
+        return StoreBookmark.discovery.info()
+        #else
+        return Discovery.info(arguments: args)
+        #endif
+    }
+
     func start() {
+        #if !MASON_APP_STORE
         model.onInstall = { [weak self] in self?.install($0) }
+        #endif
         model.onOpenURL = { NSWorkspace.shared.open($0) }
         guard connection == nil, finder == nil else { return }
+        #if MASON_APP_STORE
+        if StoreBookmark.discovery.load() == nil { StoreBookmark.choose() }
+        #endif
         // The daemon may not be up yet: look for it until it is.
         finder = Task { @MainActor in
             while !Task.isCancelled {
                 // daemon.json is read off the main actor.
                 let args = CommandLine.arguments
-                if await Task.detached(operation: { Discovery.info(arguments: args) }).value != nil {
-                    let c = MonitorConnection(model: model, discover: { Discovery.info(arguments: CommandLine.arguments) })
+                if await Task.detached(operation: { Self.discover(args) }).value != nil {
+                    let c = MonitorConnection(model: model, discover: { Self.discover(CommandLine.arguments) })
                     connection = c
                     c.start()
                     return
@@ -199,7 +224,15 @@ struct MasonMonitorApp: App {
                     .disabled(!session.model.canAddProject)
                 NewProjectMenuItem(model: session.model)
             }
+            #if MASON_APP_STORE
+            CommandGroup(after: .newItem) {
+                Button("Choose MASON Data Folder…") { StoreBookmark.choose() }
+            }
+            #endif
             CommandMenu("View") {
+                Button(session.model.sidebarToggleTitle) { session.model.toggleSidebar() }
+                    .keyboardShortcut("s", modifiers: [.command, .control])
+                Divider()
                 Button("Bigger Text") { session.model.zoomIn() }.keyboardShortcut("+", modifiers: .command)
                 Button("Bigger Text") { session.model.zoomIn() }.keyboardShortcut("=", modifiers: .command)
                 Button("Smaller Text") { session.model.zoomOut() }.keyboardShortcut("-", modifiers: .command)
@@ -228,3 +261,31 @@ struct NewProjectMenuItem: View {
             .disabled(!model.canStartNewProject)
     }
 }
+
+#if MASON_APP_STORE
+/// The data directory the owner picked once, kept as an app-scoped security bookmark.
+enum StoreBookmark {
+    static let key = "MasonDataDirBookmark"
+    static let discovery = StoreDiscovery(
+        load: { UserDefaults.standard.data(forKey: key) },
+        resolve: { data in
+            var stale = false
+            return try? URL(resolvingBookmarkData: data, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale)
+        },
+        startAccess: { $0.startAccessingSecurityScopedResource() },
+        stopAccess: { $0.stopAccessingSecurityScopedResource() })
+
+    /// Ask for `~/Library/Application Support/mason` and save the bookmark.
+    @MainActor static func choose() {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true
+        p.canChooseFiles = false
+        p.message = "Choose the MASON data folder (~/Library/Application Support/mason)"
+        p.directoryURL = URL(fileURLWithPath: NSHomeDirectory()).deletingLastPathComponent()
+        guard p.runModal() == .OK, let url = p.url,
+              let data = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+        else { return }
+        UserDefaults.standard.set(data, forKey: key)
+    }
+}
+#endif

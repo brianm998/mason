@@ -440,7 +440,11 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
             if v["status"].as_str() == Some("success") {
                 let s = &v["stats"];
                 let report = TokenReport {
-                    input: num(s, "input_tokens"),
+                    // `input_tokens` includes the cached part.
+                    input: crate::claude::input_without_cache(
+                        num(s, "input_tokens"),
+                        num(s, "cached"),
+                    ),
                     output: num(s, "output_tokens"),
                     cache_read: num(s, "cached"),
                     cache_create: None,
@@ -507,7 +511,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (t.input, t.output, t.cache_read),
-            (Some(120), Some(4), Some(100))
+            (Some(20), Some(4), Some(100))
         );
         assert_eq!(t.cost_usd, None);
         assert_eq!(final_outcome(&st, false, Some(0), ""), Outcome::NoResult);

@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Census of config keys and environment variables (#2424). Stdlib only; run with `python3 -I`.
+
+  python3 -I docs/config/config-census.py [--root DIR] [--out FILE]   write docs/config/census.tsv
+  python3 -I docs/config/config-census.py --check [--root DIR]         exit 1 if a name has no row
+  python3 -I docs/config/config-census.py --self-test
+
+Rows: every `pub` field of every `pub struct` in crates/daemon/src/config.rs (name
+`Struct.field`), and every distinct environment-variable name that starts with the project prefix
+found in a .rs, .sh, .py, .yml, .yaml or .toml file. A regex scan, not a judgement: columns
+`affects` and `proposal` come from a keyword guess unless HAND below overrides the row, and every
+HAND row says "checked by hand" in its stated reason. Nothing here changes behaviour.
+"""
+import os
+import re
+import subprocess
+import sys
+
+COLS = ["name", "kind", "read at", "set by", "default", "affects", "stated reason", "proposal"]
+PREFIX = "MASON" + "_"
+VAR = re.compile(PREFIX + r"[A-Z0-9_]+")
+EXTS = (".rs", ".sh", ".py", ".yml", ".yaml", ".toml")
+SKIP_DIRS = {".git", "target", "node_modules", ".build", ".claude", "__pycache__", "worktrees"}
+SKIP_PREFIX = ("docs/config/",)  # this script and its fixtures name variables on purpose
+CONFIG_RS = "crates/daemon/src/config.rs"
+
+# Rows checked by hand: name -> (affects, stated reason, proposal). The reason keeps the doc
+# comment's gist and ends "checked by hand" so the count in docs/config/plan.md can be grepped.
+HAND = {
+    PREFIX + "CPU_FILE": ("gate", "replaces the CPU reading of the compile gate (config.rs doc comment); checked by hand", "make test-only"),
+    PREFIX + "DISK_FILE": ("gate", "replaces the free-disk reading of the disk floor (config.rs doc comment); checked by hand", "make test-only"),
+    PREFIX + "DISK_EVERY_MS": ("gate", "sets how often the volume is read, for an exit script (config.rs doc comment); checked by hand", "make test-only"),
+    PREFIX + "HOST_GRACE_MS": ("gate", "shortens the host grace period before a host counts as lost; checked by hand", "make test-only"),
+    PREFIX + "LAUNCH_FROZEN_MS": ("gate", "shortens the launching time before `launch-frozen` is raised; checked by hand", "make test-only"),
+    PREFIX + "ADHOC_EXIT_START": ("gate", "starts an ad-hoc exit run earlier; checked by hand", "make test-only"),
+    PREFIX + "TEST_MIN_WAIT_S": ("test hook", "minimum wait of a test step; checked by hand", "make test-only"),
+    PREFIX + "NODE_CLI": ("path", "names the CLI a node run uses, \"for tests\" (node_run.rs doc comment); checked by hand", "make test-only"),
+    PREFIX + "NO_OPEN": ("test hook", "stops `init` opening the monitor; set by tests and an exit script only; checked by hand", "make test-only"),
+    PREFIX + "GIT": ("path", "overrides the git program landing runs (git.rs doc comment); set by one test only; checked by hand", "make test-only"),
+    PREFIX + "AS": ("trust", "CLI identity sent with a request, beside the `x-mason-as` header review section A says must stop being authority; read in crates/cli; checked by hand", "merge into the principal of P2's plan"),
+    PREFIX + "TESTS_ALREADY_RAN": ("gate", "set by the daemon for a child so a step does not run the tests twice; a step that sets it skips tests; checked by hand", "keep"),
+    PREFIX + "TASK": ("trust", "set by the daemon for an agent; shims (xcodebuild, caffeinate) key on it; a step that unsets it escapes the shims; checked by hand", "keep"),
+    PREFIX + "GITHUB_TOKEN": ("trust", "credential for GitHub calls; never to reach a step's environment; checked by hand", "keep"),
+    PREFIX + "NODE_SECURITY_BIN": ("test hook", "a test's own `security` program for the node signing-keychain check (node_doctor.rs doc comment); checked by hand", "make test-only"),
+    PREFIX + "NODE_SESSION": ("test hook", "fakes the launchd session kind (daemon or Aqua) in the node signing check; set by the s2596 exit test only; checked by hand", "make test-only"),
+    PREFIX + "NODE_SIGNING_PASS_FILE": ("path", "overrides where the node reads the signing-keychain password; read in production code, a step that sets it redirects the unlock; checked by hand", "make test-only"),
+    PREFIX + "TEST_HOLD_BEFORE_FINISH": ("test hook", "landing batch waits before its final row while the named file exists (landing.rs doc comment, #2597); unset in production; checked by hand", "make test-only"),
+    PREFIX + "IOS_SIGN_STYLE": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
+    PREFIX + "IOS_SIGN_IDENTITY": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
+    PREFIX + "IOS_PROFILE_SPECIFIER": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
+    PREFIX + "IOS_BUNDLE_ID": ("build", "iOS bundle id set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
+}
+HAND_PREFIX = {
+    PREFIX + "CARGO_ONLY_": ("gate", "scripts/cargo-only.sh family; T2's manifest replaces cargo-only.sh; checked by hand", "retired by T2's plan"),
+}
+HAND_CONFIG = {
+    "ProjectCfg.test_env": ("trust", "injects variables into every run's environment (config.rs ProjectCfg); checked by hand", "keep"),
+}
+
+
+def doc_before(lines, i):
+    """The contiguous comment block directly above line i (0-based), joined; '' if none."""
+    out = []
+    j = i - 1
+    while j >= 0:
+        s = lines[j].strip()
+        if s.startswith(("///", "//!", "//", "#")) and not s.startswith(("#[", "#!")):
+            out.append(s.lstrip("/#! ").strip())
+            j -= 1
+        elif s.startswith("#[") and out == []:
+            j -= 1
+        else:
+            break
+    return " ".join(reversed(out)).strip()
+
+
+def config_rows(text):
+    """Rows for every pub field of every pub struct in `text` (the config.rs source)."""
+    lines = text.split("\n")
+    rows = []
+    cur = None
+    for i, line in enumerate(lines):
+        m = re.match(r"^pub struct (\w+)\s*\{", line)
+        if m:
+            cur = m.group(1)
+            continue
+        if cur and line.startswith("}"):
+            cur = None
+            continue
+        if cur:
+            f = re.match(r"^\s+pub (\w+): ", line)
+            if f:
+                rows.append((cur, f.group(1), i + 1, doc_before(lines, i)))
+    out = []
+    for struct, field, ln, doc in rows:
+        literal = ('"%s"' % field) in text
+        name = "%s.%s" % (struct, field)
+        d = re.search(r"impl Default for %s \{.*?\n\}" % struct, text, re.S)
+        default = "typed default"
+        if d:
+            m = re.search(r"\b%s: ([^\n]+?),\s*\n" % field, d.group(0))
+            if m:
+                default = m.group(1)
+        out.append({
+            "name": name, "kind": "config", "read at": "%s:%d" % (CONFIG_RS, ln),
+            "set by": "owner config" if literal else (
+                "daemon flag, test or typed default" if struct == "DaemonConfig" else "unknown (no key literal)"),
+            "default": default, "affects": guess_affects(field),
+            "stated reason": doc or "none found", "proposal": "keep",
+        })
+    return out
+
+
+def guess_affects(field):
+    f = field.lower()
+    for words, what in (
+        (("max", "limit", "budget", "cap", "cost", "tokens", "timeout", "after", "grace"), "budget"),
+        (("token", "secret", "key", "trust", "env", "protect"), "trust"),
+        (("path", "dir", "file", "root", "home"), "path"),
+        (("name", "label", "title", "color", "icon", "display", "notify", "announce"), "display"),
+    ):
+        if any(w in f for w in words):
+            return what
+    return "gate" if any(w in f for w in ("enabled", "off", "only", "require", "allow")) else "display"
+
+
+def site_kind(path, line):
+    """'read' or 'set' for one line that names a variable."""
+    if path.endswith(".rs"):
+        if re.search(r"\.envs?\(|set_var|\.env_set|\benv_pairs?\b|\.insert\(\s*\"" + PREFIX, line):
+            return "set"
+        if re.search(r"\(\s*\"" + PREFIX + r"[A-Z0-9_]+\"(\.into\(\)|\.to_string\(\)|\.to_owned\(\))?\s*,", line):
+            return "set"  # a (name, value) pair for a child's environment
+        return "read"
+    if path.endswith(".py"):
+        if re.search(r"environ\[[^\]]+\]\s*=[^=]|\benv\[[^\]]+\]\s*=[^=]|\.setdefault\(", line):
+            return "set"
+        return "read"
+    if path.endswith(".sh"):
+        if re.search(r"(^|\s|;|&&)(export\s+)?" + PREFIX + r"[A-Z0-9_]+=", line):
+            return "set"
+        return "read"
+    return "set"  # yml, toml: an env block or a table key
+
+
+def set_class(path):
+    if path.startswith(".github/"):
+        return "CI"
+    if path.endswith("build.rs"):
+        return "the build"
+    if "/tests/" in path or path.endswith("tests.rs") or path.startswith(("scripts/exit/", "scripts/tests/")):
+        return "tests only"
+    if path.startswith(".mason/"):
+        return "owner config"
+    if path.startswith("crates/"):
+        return "the daemon for a child"
+    return "scripts"
+
+
+def is_test_path(path):
+    return set_class(path) == "tests only"
+
+
+def env_rows(files):
+    """files: list of (path, text). One row per distinct variable name."""
+    sites = {}
+    for path, text in files:
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            for m in VAR.finditer(line):
+                sites.setdefault(m.group(0), []).append((path, i + 1, site_kind(path, line), doc_before(lines, i)))
+    rows = []
+    for name in sorted(sites):
+        s = sites[name]
+        reads = [x for x in s if x[2] == "read"]
+        sets = [x for x in s if x[2] == "set"]
+        kind = "env-read" if reads else "env-set"
+        pick = sorted(reads or sets, key=lambda x: (is_test_path(x[0]), x[0], x[1]))[0]
+        by = sorted({set_class(x[0]) for x in sets}) or ["not set in the tree"]
+        src_read = any(x[0].startswith("crates/") and not is_test_path(x[0]) for x in reads)
+        doc = next((x[3] for x in sorted(s, key=lambda x: (x[0], x[1])) if x[3]), "")
+        if name.endswith("_"):
+            doc = (doc + " (prefix of a family of names)").strip()
+        affects = "test hook" if re.search("TEST|FAKE|STUB|MOCK|_FOR_", name) else "path"
+        proposal = "keep"
+        if src_read and by == ["tests only"]:
+            proposal = "make test-only"
+            affects = "test hook"
+        rows.append({
+            "name": name, "kind": kind, "read at": "%s:%d" % (pick[0], pick[1]),
+            "set by": " + ".join(by), "default": "unset", "affects": affects,
+            "stated reason": doc or "none found", "proposal": proposal,
+        })
+    for r in rows:
+        h = HAND.get(r["name"])
+        if h is None:
+            for p, v in HAND_PREFIX.items():
+                if r["name"].startswith(p):
+                    h = v
+        if h:
+            r["affects"], r["stated reason"], r["proposal"] = h
+    return rows
+
+
+def apply_hand_config(rows):
+    for r in rows:
+        h = HAND_CONFIG.get(r["name"])
+        if h:
+            r["affects"], r["stated reason"], r["proposal"] = h
+        if r["name"].startswith("DaemonConfig.") and r["set by"].startswith("daemon flag"):
+            # DaemonConfig is built by main.rs from flags and by tests; it is not a TOML table
+            r["stated reason"] = r["stated reason"] + "; checked by hand (no TOML key)"
+    return rows
+
+
+def list_files(root):
+    names = []
+    try:
+        out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+                             cwd=root, capture_output=True, text=True, check=True).stdout
+        names = [n for n in out.split("\n") if n]
+    except (OSError, subprocess.CalledProcessError):
+        for d, dirs, fs in os.walk(root):
+            dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+            names += [os.path.relpath(os.path.join(d, f), root) for f in fs]
+    return sorted(n for n in names if n.endswith(EXTS) and not n.startswith(SKIP_PREFIX)
+                  and os.path.isfile(os.path.join(root, n)))
+
+
+def read_all(root):
+    files = []
+    for n in list_files(root):
+        try:
+            with open(os.path.join(root, n), encoding="utf-8") as f:
+                files.append((n, f.read()))
+        except (OSError, UnicodeDecodeError):
+            pass
+    return files
+
+
+def build(root):
+    files = read_all(root)
+    cfg = next((t for p, t in files if p == CONFIG_RS), "")
+    rows = apply_hand_config(config_rows(cfg)) + env_rows(files)
+    return rows
+
+
+def clean(s):
+    return s.replace("\t", " ").replace("\n", " ")
+
+
+def render(rows):
+    out = ["\t".join(COLS)]
+    for r in rows:
+        out.append("\t".join(clean(r[c]) for c in COLS))
+    return "\n".join(out) + "\n"
+
+
+def read_census(path):
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    return [l.split("\t") for l in lines[1:] if l]
+
+
+def check(root):
+    """Names the tree has and the census file lacks, and rows it has twice."""
+    have = {}
+    for r in read_census(os.path.join(root, "docs/config/census.tsv")):
+        have[r[0]] = have.get(r[0], 0) + 1
+    want = [r["name"] for r in build(root)]
+    problems = ["missing: " + n for n in want if n not in have]
+    problems += ["duplicate: " + n for n, c in have.items() if c > 1]
+    problems += ["stale: " + n for n in have if n not in set(want)]
+    return problems
+
+
+FIXTURE_CONFIG = """\
+/// First.
+pub struct AaaCfg {
+    /// How many.
+    pub count: u64,
+    pub label: String,
+}
+
+impl Default for AaaCfg {
+    fn default() -> Self {
+        Self { count: 3, label: String::new() }
+    }
+}
+
+pub struct BbbCfg {
+    pub enabled: bool,
+}
+fn parse(t: &str) { t.get("count"); t.get("enabled"); }
+"""
+FIXTURE_SRC = 'fn f() { let _ = std::env::var("' + PREFIX + 'X"); }\n'
+
+
+def self_test():
+    rows = config_rows(FIXTURE_CONFIG)
+    assert [r["name"] for r in rows] == ["AaaCfg.count", "AaaCfg.label", "BbbCfg.enabled"], rows
+    assert rows[0]["stated reason"] == "How many." and rows[1]["stated reason"] == "none found"
+    assert rows[0]["set by"] == "owner config" and rows[1]["set by"].startswith("unknown"), rows
+    assert rows[2]["read at"] == CONFIG_RS + ":15"
+    er = env_rows([("crates/x/src/lib.rs", FIXTURE_SRC),
+                   ("scripts/a.sh", "export " + PREFIX + "Y=1\n"),
+                   ("crates/x/tests/t.rs", 'cmd.env("' + PREFIX + 'Z", "1");\n' + 'std::env::var("' + PREFIX + 'Z")\n')])
+    by = {r["name"]: r for r in er}
+    x = by[PREFIX + "X"]
+    assert x["kind"] == "env-read" and x["read at"] == "crates/x/src/lib.rs:1" and x["set by"] == "not set in the tree"
+    y = by[PREFIX + "Y"]
+    assert y["kind"] == "env-set" and y["set by"] == "scripts"
+    z = by[PREFIX + "Z"]
+    assert z["set by"] == "tests only" and z["proposal"] == "keep"  # read only by a test: not a production hook
+    z2 = env_rows([("crates/x/src/lib.rs", FIXTURE_SRC), ("crates/x/tests/t.rs", 'c.env("' + PREFIX + 'X", "1");\n')])[0]
+    assert z2["proposal"] == "make test-only" and z2["affects"] == "test hook", z2
+    text = render(rows + er)
+    assert text.split("\n")[0].split("\t") == COLS
+    assert all(len(l.split("\t")) == 8 for l in text.strip().split("\n"))
+    print("OK self-test")
+
+
+def main(argv):
+    root = "."
+    if "--root" in argv:
+        root = argv[argv.index("--root") + 1]
+    if "--self-test" in argv:
+        self_test()
+        return 0
+    if "--check" in argv:
+        problems = check(root)
+        for p in problems:
+            print(p)
+        print("config census: %d problem(s)" % len(problems))
+        return 1 if problems else 0
+    out = os.path.join(root, "docs/config/census.tsv")
+    if "--out" in argv:
+        out = argv[argv.index("--out") + 1]
+    rows = build(root)
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(render(rows))
+    print("wrote %d rows to %s" % (len(rows), out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

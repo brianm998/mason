@@ -179,10 +179,13 @@ pub fn lost_cause(v: &View) -> String {
     t
 }
 
-/// `HH:MM` (UTC) of a time in ms since the epoch.
+/// `HH:MM` local time of a time in ms since the epoch (`HH:MM UTC` on a UTC machine).
 fn clock_hm(ms: u64) -> String {
-    let m = ms / 60_000 % 1440;
-    format!("{:02}:{:02}Z", m / 60, m % 60)
+    clock_hm_tz(ms, crate::localtime::offset_min_at(ms))
+}
+
+fn clock_hm_tz(ms: u64, tz_min: i32) -> String {
+    mason_core::local_time::hm(ms, tz_min)
 }
 
 /// Run `cmd` through `sh -c` with the limit; how it ended, as text. Blocking.
@@ -364,6 +367,9 @@ struct Inner {
     /// Since when a node has run fewer jobs than the broker holds units for it, by node id
     /// (#2523); gone when the two agree.
     surplus_since: BTreeMap<String, u64>,
+    /// For how many polls in a row a node has run more jobs than the broker holds units for, by
+    /// node id (#2771); gone when the two agree.
+    gap_polls: BTreeMap<String, u32>,
     /// The latest units released for having no job on the node (#2523), newest last.
     released: Vec<ReleasedHold>,
     /// `[nodes]` as last read, by configuration directory, with the file's stamp.
@@ -1284,6 +1290,7 @@ pub fn release_stale_holds(d: &Daemon, now: u64) -> Vec<ReleasedHold> {
         let name = resource(&r.nid);
         let holders = d.broker.resource_holders(&name);
         let held: u32 = holders.iter().map(|h| h.units).sum();
+        note_gap(d, &r.nid, &r.name, running, held);
         let mut since = d.nodes.lock().surplus_since.get(&r.nid).copied();
         let due = surplus_due(
             &mut since,
@@ -1352,16 +1359,68 @@ pub fn release_stale_holds(d: &Daemon, now: u64) -> Vec<ReleasedHold> {
     out
 }
 
+/// How many polls in a row a gap must last before it is a notice: more than one poll cycle.
+pub const GAP_NOTICE_POLLS: u32 = 2;
+
+/// Count the polls a node has run more jobs than the broker holds (#2771), and log the gap once
+/// it has lasted past one poll cycle.
+fn note_gap(d: &Daemon, nid: &str, name: &str, running: u32, held: u32) {
+    let n = {
+        let mut g = d.nodes.lock();
+        if running <= held {
+            g.gap_polls.remove(nid);
+            return;
+        }
+        let n = g.gap_polls.entry(nid.to_string()).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if n == GAP_NOTICE_POLLS {
+        let jobs = node_job_list(d, nid);
+        let text = crate::node_jobs::gap_text(name, running, held, &jobs).unwrap_or_default();
+        tracing::warn!(
+            node = name,
+            "node runs more jobs than the broker holds: {text}"
+        );
+    }
+}
+
+/// The jobs a node reports, matched to the broker's units for it.
+pub fn node_job_list(d: &Daemon, nid: &str) -> Vec<crate::node_jobs::NodeJob> {
+    let reported = d
+        .nodes
+        .lock()
+        .views
+        .get(nid)
+        .and_then(|v| v.status.as_ref())
+        .and_then(|s| s["jobs"]["list"].as_array().cloned())
+        .unwrap_or_default();
+    crate::node_jobs::classify_jobs(&reported, &d.broker.resource_holders(&resource(nid)))
+}
+
 /// Per node, the broker's count and the node's own, and the units released for having no job
 /// (`mason resources`, #2523).
 pub fn count_views(d: &Daemon) -> Vec<Value> {
-    let (rows, views, released) = {
+    let (rows, views, released, gaps) = {
         let g = d.nodes.lock();
-        (g.paired.clone(), g.views.clone(), g.released.clone())
+        (
+            g.paired.clone(),
+            g.views.clone(),
+            g.released.clone(),
+            g.gap_polls.clone(),
+        )
     };
     rows.iter()
         .map(|r| {
             let name = resource(&r.nid);
+            let list = node_job_list(d, &r.nid);
+            let held = d.broker.used(&name);
+            let running = views
+                .get(&r.nid)
+                .and_then(|v| v.status.as_ref())
+                .and_then(node_jobs)
+                .map_or(0, |j| j.0);
+            let gap = crate::node_jobs::gap_text(&r.name, running, held, &list);
             let jobs = views
                 .get(&r.nid)
                 .and_then(|v| v.status.as_ref())
@@ -1374,6 +1433,10 @@ pub fn count_views(d: &Daemon) -> Vec<Value> {
                 "broker_limit": d.broker.limit(&name),
                 "node_running": jobs.map(|j| j.0),
                 "node_max": jobs.map(|j| j.1),
+                "jobs": list.iter().map(crate::node_jobs::job_json).collect::<Vec<_>>(),
+                "gap": gap,
+                // A notice, not an alert: once the gap has outlasted a poll cycle.
+                "gap_notice": gaps.get(&r.nid).is_some_and(|n| *n >= GAP_NOTICE_POLLS),
                 "released": released.iter().filter(|x| x.nid == r.nid).map(|x| serde_json::json!({
                     "holder": x.holder, "task": x.task, "units": x.units, "why": x.why, "at_ms": x.at_ms,
                 })).collect::<Vec<_>>(),
@@ -1541,11 +1604,7 @@ pub fn keychain_alerts(
             let command = sg.unlock()?;
             let restarted = note_boot(&r.nid, sg.boot_secs);
             let since = if sg.locked_since > 0 {
-                format!(
-                    " since {:02}:{:02} UTC",
-                    sg.locked_since / 3600 % 24,
-                    sg.locked_since / 60 % 60
-                )
+                format!(" since {}", crate::node_doctor::hhmm(sg.locked_since))
             } else {
                 String::new()
             };
@@ -1602,6 +1661,25 @@ pub struct Rooms {
 /// times for the suite are clearly worse than GitHub's (`[nodes] slower_max`). The run-time rule
 /// applies only to a suite that may also run on GitHub, and only with history for both hosts.
 pub fn rooms_with_notes(d: &Daemon, project: &str, suite: Option<&mason_testing::Suite>) -> Rooms {
+    rooms_inner(d, project, suite, false)
+}
+
+/// The nodes that cover `suite` and are usable but have every unit held (`free` is 0): where a
+/// landing batch's request may queue at its own rank, ahead of the work that holds them.
+pub fn rooms_with_full(
+    d: &Daemon,
+    project: &str,
+    suite: Option<&mason_testing::Suite>,
+) -> Vec<crate::place::NodeRoom> {
+    rooms_inner(d, project, suite, true).rooms
+}
+
+fn rooms_inner(
+    d: &Daemon,
+    project: &str,
+    suite: Option<&mason_testing::Suite>,
+    only_full: bool,
+) -> Rooms {
     let cfg = d.nodes.cfg(&d.cfg.config_dir);
     let remote = d
         .project_id_by_name(project)
@@ -1662,7 +1740,7 @@ pub fn rooms_with_notes(d: &Daemon, project: &str, suite: Option<&mason_testing:
                 Some(l) => reconciled_free(l, d.broker.used(&name), node_jobs(s)),
                 None => 0,
             };
-            if free == 0 {
+            if (free == 0) != only_full || (only_full && d.broker.limit(&name).is_none()) {
                 return None;
             }
             Some(crate::place::NodeRoom {
@@ -2354,6 +2432,13 @@ pub async fn settings(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_since_clock_follows_the_offset() {
+        assert_eq!(super::clock_hm_tz(15 * 3_600_000, 0), "15:00 UTC");
+        assert_eq!(super::clock_hm_tz(15 * 3_600_000, 330), "20:30");
+        assert_eq!(super::clock_hm_tz(15 * 3_600_000, -480), "07:00");
+    }
+
+    #[test]
     fn a_suite_waits_for_the_first_poll_only_with_nodes_paired_and_inside_the_bound() {
         assert!(must_wait_for_first_poll(1, false, 0));
         assert!(!must_wait_for_first_poll(0, false, 0), "no nodes");
@@ -2651,7 +2736,9 @@ mod tests {
             "{a:?}"
         );
         assert!(a[0].2.contains("connection refused") && a[0].2.contains("local relay"));
-        assert!(a[0].2.contains("since 18:58"), "{a:?}");
+        // The clock is the owner's local time (whatever zone the test runs in).
+        let since = format!("since {}", super::clock_hm(18 * 3_600_000 + 58 * 60_000));
+        assert!(a[0].2.contains(&since), "{a:?}");
         let far = View {
             addr: Some("10.0.0.5:7425".into()),
             ..View::default()

@@ -89,4 +89,20 @@ final class HostsTests: XCTestCase {
                        "Running on: GitHub (check cargo-workspace, 1 min)")
         XCTAssertEqual(Hosts.runningOn([], now: 0), "Running on: not running anywhere now")
     }
+
+    func testCardsGroupRunsByTaskAndKeepOtherRunsApart() throws {
+        let json = #"""
+        {"status": "ok", "hosts": [{"kind": "node", "name": "m", "runs": [
+          {"task": {"id": "9", "key": "mason #9"}, "kind": "check", "name": "a", "sinceMs": "5000"},
+          {"kind": "batch", "name": "b12"},
+          {"task": {"id": "7", "key": "mason #7"}, "kind": "agent", "name": "develop", "sinceMs": "1000"},
+          {"task": {"id": "9", "key": "mason #9"}, "kind": "check", "name": "b", "sinceMs": "2000"}]}]}
+        """#
+        let c = Hosts.cards(try HomeView(jsonString: json).hosts[0])
+        XCTAssertEqual(c.tasks.map { $0.row.id }, [7, 9])
+        XCTAssertEqual(c.tasks[1].runs.map { $0.name }, ["a", "b"])
+        XCTAssertEqual(c.other.map { $0.name }, ["b12"])
+        let idle = Hosts.cards(try Self.home().hosts[0])
+        XCTAssertTrue(idle.tasks.isEmpty && idle.other.isEmpty)
+    }
 }

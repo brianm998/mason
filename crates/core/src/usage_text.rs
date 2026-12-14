@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The words used for LLM usage figures, so both monitors and the CLI say the
-//! same thing. Pure: the clock arrives as an argument. Clock times are UTC
-//! (decision 0045).
+//! same thing. Pure: the clock arrives as an argument. Clock times are local, by an offset the
+//! caller passes (decision 0045).
 
 /// A length of time in the two largest useful units: "3 d 4 h", "2 h 14 m",
 /// "12 min", "under a minute".
@@ -30,18 +30,18 @@ pub fn age(now: u64, at: u64) -> String {
     }
 }
 
-/// "15:00 UTC".
-pub fn clock(at: u64) -> String {
-    let m = (at % 86400) / 60;
-    format!("{:02}:{:02} UTC", m / 60, m % 60)
+/// "15:00" in the zone `tz_min` minutes from UTC ("15:00 UTC" at 0); `at` is epoch seconds.
+pub fn clock(at: u64, tz_min: i32) -> String {
+    crate::local_time::hm(at.saturating_mul(1000), tz_min)
 }
 
-/// "resets in 2 h 14 m, at 15:00 UTC"; "reset time has passed" once it has.
-pub fn resets(now: u64, at: u64) -> String {
+/// "resets in 2 h 14 m, at 15:00"; "reset time has passed" once it has. `tz_min` is the local
+/// offset at `at`.
+pub fn resets(now: u64, at: u64, tz_min: i32) -> String {
     if at <= now {
         "reset time has passed".into()
     } else {
-        format!("resets in {}, at {}", span(at - now), clock(at))
+        format!("resets in {}, at {}", span(at - now), clock(at, tz_min))
     }
 }
 
@@ -94,9 +94,13 @@ pub fn overage_in_use(now: u64, since: Option<u64>, cost: Option<f64>) -> String
     t
 }
 
-pub fn blocked(why: &str, now: u64, until: Option<u64>) -> String {
+pub fn blocked(why: &str, now: u64, until: Option<u64>, tz_min: i32) -> String {
     match until {
-        Some(u) if u > now => format!("blocked: {why}, until {} (in {})", clock(u), span(u - now)),
+        Some(u) if u > now => format!(
+            "blocked: {why}, until {} (in {})",
+            clock(u, tz_min),
+            span(u - now)
+        ),
         Some(_) => format!("blocked: {why}, until its reset time (passed)"),
         None => format!("blocked: {why}, until unknown"),
     }
@@ -130,10 +134,14 @@ mod tests {
         assert_eq!(age(1000 + 720, 1000), "as of 12 min ago");
         let at = 15 * 3600;
         assert_eq!(
-            resets(at - (2 * 3600 + 14 * 60), at),
+            resets(at - (2 * 3600 + 14 * 60), at, 0),
             "resets in 2 h 14 m, at 15:00 UTC"
         );
-        assert_eq!(resets(at + 1, at), "reset time has passed");
+        assert_eq!(
+            resets(at - (2 * 3600 + 14 * 60), at, -480),
+            "resets in 2 h 14 m, at 07:00"
+        );
+        assert_eq!(resets(at + 1, at, 0), "reset time has passed");
         assert_eq!(resets_short(at - 4200, at), "resets 1 h 10 m");
     }
 
@@ -161,8 +169,11 @@ mod tests {
             overage_in_use(7200, Some(0), Some(1.5)),
             "overage: in use since 2 h 0 m ago, cost $1.50"
         );
-        assert!(blocked("5h window full", 0, Some(3600)).contains("until 01:00 UTC (in 1 h 0 m)"));
-        assert!(blocked("x", 0, None).ends_with("until unknown"));
+        assert!(
+            blocked("5h window full", 0, Some(3600), 0).contains("until 01:00 UTC (in 1 h 0 m)")
+        );
+        assert!(blocked("5h window full", 0, Some(3600), -480).contains("until 17:00 (in 1 h 0 m)"));
+        assert!(blocked("x", 0, None, 0).ends_with("until unknown"));
         assert_eq!(count(12345), "12.3k");
         assert_eq!(percent(0.824), "82%");
     }

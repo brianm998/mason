@@ -228,4 +228,13 @@ class NewProjectTest {
         assertNotNull(f.model.newProject)
         assertEquals(7L, f.model.ownerSessionDialog)
     }
+
+    @Test fun setupLabelCountsOpenSteps() {
+        fun steps(vararg passed: Boolean) = NewProjectSteps(steps = passed.mapIndexed { i, p -> NewProjectStep(n = i + 1, passed = p) })
+        assertEquals("2 steps for you", steps(false, false).label)
+        assertEquals("1 step for you", steps(true, false).label)
+        assertEquals("All 2 steps done", steps(true, true).label)
+        assertEquals("Step done", steps(true).label)
+        assertFalse(steps(true, true).label.contains("for you"))
+    }
 }

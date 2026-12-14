@@ -8,12 +8,12 @@ import XCTest
 final class PhoneTabsTests: XCTestCase {
     private let pages: [Page] = [
         .home, .task(1), .landing, .landed, .releases, .release(2), .downloads, .usage, .pipeline, .health,
-        .settings, .graph, .landingBatch(3), .landingHistory("p"), .landingDebts("p"), .section("failed"),
+        .settings, .graph, .timeline, .landingBatch(3), .landingHistory("p"), .landingDebts("p"), .section("failed"),
     ]
 
     func testEveryPageHasOneTab() {
         let expected: [Page: PhoneTab] = [
-            .home: .home, .task(1): .tasks, .graph: .tasks, .section("failed"): .tasks,
+            .home: .home, .task(1): .tasks, .graph: .tasks, .timeline: .tasks, .section("failed"): .tasks,
             .landing: .landing, .landed: .landing, .landingBatch(3): .landing,
             .landingHistory("p"): .landing, .landingDebts("p"): .landing,
             .usage: .more, .releases: .more, .release(2): .more, .downloads: .more,

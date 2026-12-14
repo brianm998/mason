@@ -239,28 +239,7 @@ fn check_remote_access(p: &ProjectCfg, out: &mut Vec<Finding>) {
     git::set_ssh_command(&p.path, p.ssh_command.clone());
     let url =
         git::run(&p.path, &["remote", "get-url", remote]).unwrap_or_else(|_| remote.to_string());
-    if let Some(origin) = git::credential_origin(&url) {
-        match p.credential_helper.as_deref().filter(|h| !h.trim().is_empty()) {
-            None => out.push(warn(format!(
-                "project {name}: the remote {url} is http(s) and masond ignores the system git config, so no credential helper applies and pushes fail (could not read Username); {}",
-                mason_daemon::ssh_keys::credential_advice(name)
-            ))),
-            Some(h) => {
-                // The daemon's own config, as masond writes it, with only this project's helper.
-                let file = std::env::temp_dir().join(format!("mason-doctor-{}.gitconfig", std::process::id()));
-                if git::write_global_config(&file, &[(url.clone(), h.to_string())]).is_ok() {
-                    git::set_global_config(Some(file.clone()));
-                    if git::credential_available(&origin) {
-                        out.push(ok(format!("project {name}: the credential helper gives a password for {origin}")));
-                    } else {
-                        out.push(warn(format!("project {name}: the credential helper gives no password for {origin}, so pushes will fail; check the helper (for `gh`: `gh auth status`)")));
-                    }
-                    git::set_global_config(None);
-                    let _ = std::fs::remove_file(&file);
-                }
-            }
-        }
-    }
+    check_https_credentials(p, &url, None, out);
     match git::run(&p.path, &["ls-remote", remote, "HEAD"]) {
         Ok(_) => out.push(ok(format!("project {name}: the remote {remote} accepts our credentials"))),
         Err(e) => match git::auth_failure(&e.stderr) {
@@ -273,6 +252,59 @@ fn check_remote_access(p: &ProjectCfg, out: &mut Vec<Finding>) {
                 e.stderr.lines().next().unwrap_or("").trim()
             ))),
         },
+    }
+}
+
+/// An https remote needs a `credential_helper` in the registration, and that helper must hand
+/// out a login through masond's own git config. The suggestion is the helper the owner's own git
+/// uses for the host (`user_config` stands in for their `~/.gitconfig` in tests).
+fn check_https_credentials(
+    p: &ProjectCfg,
+    url: &str,
+    user_config: Option<&Path>,
+    out: &mut Vec<Finding>,
+) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    let name = &p.id;
+    let suggested = mason_daemon::https_credentials::suggestion(url, user_config);
+    match p.credential_helper.as_deref() {
+        None => out.push(warn(format!(
+            "project {name}: the remote {url} is https and masond ignores the system git config, so no credential helper applies; set `credential_helper = \"{suggested}\"` in the registration and reload"
+        ))),
+        Some(h) if !mason_daemon::https_credentials::helper_works(Some(h), url) => {
+            out.push(fail(format!(
+                "project {name}: `credential_helper = \"{h}\"` gives no username or password for {url}; pushes would fail. Your own git uses `{suggested}` for this host: set `credential_helper = \"{suggested}\"` in the registration and reload"
+            )));
+        }
+        Some(h) => out.push(ok(format!(
+            "project {name}: credential helper `{h}` provides a login for {url}"
+        ))),
+    }
+}
+
+/// Two https projects naming different helpers: the daemon-owned git config carries one.
+fn check_helper_conflict(ps: &[ProjectCfg], out: &mut Vec<Finding>) {
+    let urls: Vec<(&ProjectCfg, String)> = ps
+        .iter()
+        .filter_map(|p| {
+            let r = p.remote.as_deref()?;
+            let url =
+                git::run(&p.path, &["remote", "get-url", r]).unwrap_or_else(|_| r.to_string());
+            url.starts_with("https://").then_some((p, url))
+        })
+        .collect();
+    let probes: Vec<mason_daemon::https_credentials::Probe> = urls
+        .iter()
+        .map(|(p, url)| mason_daemon::https_credentials::Probe {
+            project: &p.id,
+            url,
+            helper: p.credential_helper.as_deref(),
+        })
+        .collect();
+    if let Some(text) = mason_daemon::https_credentials::conflict(&probes) {
+        out.push(warn(text));
     }
 }
 
@@ -493,6 +525,35 @@ fn remote_run_findings(
     out
 }
 
+/// A registered checkout whose base branch is behind the remote's (or has commits the remote
+/// lacks) makes the release gate refuse. Reads the remote-tracking ref as it is; fetches nothing.
+fn check_local_base(p: &ProjectCfg, remote: &str, out: &mut Vec<Finding>) {
+    let name = &p.id;
+    let base = &p.base;
+    let (Ok(local), Ok(theirs)) = (
+        git::rev_parse(&p.path, &format!("refs/heads/{base}")),
+        git::rev_parse(&p.path, &format!("refs/remotes/{remote}/{base}")),
+    ) else {
+        return;
+    };
+    if local == theirs {
+        return;
+    }
+    let behind = git::commits_ahead(&p.path, &local, &theirs).unwrap_or(0);
+    let ahead = git::commits_ahead(&p.path, &theirs, &local).unwrap_or(0);
+    let path = p.path.display();
+    if ahead > 0 {
+        out.push(warn(format!(
+            "project {name}: the local {base} in {path} has {ahead} commits {remote}/{base} lacks{}; a release build is refused until they are pushed or dropped",
+            if behind > 0 { format!(" and is {behind} behind it") } else { String::new() }
+        )));
+    } else {
+        out.push(warn(format!(
+            "project {name}: the local {base} in {path} is {behind} commits behind {remote}/{base}; a release build is refused until it is current: `git -C {path} fetch {remote} && git -C {path} merge --ff-only {remote}/{base}` (landing keeps it current after the next landing)"
+        )));
+    }
+}
+
 fn check_project(p: &ProjectCfg, agents: Option<&serde_json::Value>, out: &mut Vec<Finding>) {
     let name = &p.id;
     if !p.path.join(".git").exists() && !p.path.is_dir() {
@@ -530,6 +591,7 @@ fn check_project(p: &ProjectCfg, agents: Option<&serde_json::Value>, out: &mut V
             )));
         } else {
             out.push(ok(format!("project {name}: remote {r:?} is configured")));
+            check_local_base(p, r, out);
         }
     } else {
         out.push(warn(format!("project {name}: no remote; `direct` landing needs one (or the base branch checked out nowhere)")));
@@ -737,6 +799,11 @@ fn check_landing(p: &ProjectCfg, base: &str, out: &mut Vec<Finding>) {
         out.push(warn(format!(
             "project {name}: landing mode `{}` has no `[[tier]] name = \"batch\"`, so the batch union gets no local verification and a defect that exists only in the combination reaches CI",
             cfg.mode.name()
+        )));
+    }
+    if matches!(cfg.mode, mason_landing::config::Mode::Direct) && cfg.batch_suites().is_none() {
+        out.push(warn(format!(
+            "project {name}: landing mode `direct` has no `[[tier]] name = \"batch\"`: landing runs no test on the merged tree"
         )));
     }
     let github_ci = p
@@ -1012,6 +1079,7 @@ pub fn run(data_dir: &Path, config_dir: &Path) -> Vec<Finding> {
                 check_remote_access(p, &mut out);
                 check_remote_run(p, &mut out);
             }
+            check_helper_conflict(&ps, &mut out);
         }
         Err(errs) => errs
             .into_iter()
@@ -1244,6 +1312,83 @@ mod tests {
     const GH_CI: &str =
         "[ci]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:GH_TOKEN\"\n";
 
+    #[cfg(unix)]
+    fn helper_script(dir: &Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        format!("!{}", p.display())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_suggests_the_owners_helper_and_fails_a_silent_one() {
+        let repo = repo_with(&[("a", "x")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let url = "https://github.com/o/r.git";
+        let good = helper_script(
+            tmp.path(),
+            "good.sh",
+            "cat >/dev/null; [ \"$1\" = get ] && printf 'username=u\\npassword=p\\n'; exit 0",
+        );
+        let silent = helper_script(tmp.path(), "silent.sh", "cat >/dev/null");
+        let user = tmp.path().join("user");
+        std::fs::write(
+            &user,
+            format!("[credential \"https://github.com\"]\n\thelper =\n\thelper = {good}\n"),
+        )
+        .unwrap();
+        let run = |extra: &str| {
+            let p = project(repo.path(), extra);
+            let mut out = vec![];
+            super::check_https_credentials(&p, url, Some(&user), &mut out);
+            out
+        };
+        // No helper set: the owner's own is suggested, not a hard-coded one.
+        let out = run("");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].level, super::Level::Warn);
+        assert!(out[0].text.contains(&good), "{}", out[0].text);
+        assert!(!out[0].text.contains("osxkeychain"), "{}", out[0].text);
+        // A helper that prints nothing fails the check and names the owner's.
+        let out = run(&format!("credential_helper = \"{silent}\"\n"));
+        assert_eq!(out[0].level, super::Level::Fail);
+        assert!(
+            out[0].text.contains(&silent) && out[0].text.contains(&good),
+            "{}",
+            out[0].text
+        );
+        // One that prints a login passes.
+        let out = run(&format!("credential_helper = \"{good}\"\n"));
+        assert_eq!(out[0].level, super::Level::Ok, "{}", out[0].text);
+    }
+
+    #[test]
+    fn doctor_warns_when_https_projects_name_different_helpers() {
+        let repo = repo_with(&[("a", "x")]);
+        let mk = |id: &str, helper: &str| {
+            let mut p = project(repo.path(), &format!("credential_helper = \"{helper}\"\n"));
+            p.id = id.to_string();
+            p.remote = Some("https://github.com/o/r.git".into());
+            p
+        };
+        let mut out = vec![];
+        super::check_helper_conflict(
+            &[mk("a", "osxkeychain"), mk("b", "!gh auth git-credential")],
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].text.contains("different credential helpers"),
+            "{}",
+            out[0].text
+        );
+        let mut out = vec![];
+        super::check_helper_conflict(&[mk("a", "osxkeychain"), mk("b", "osxkeychain")], &mut out);
+        assert!(out.is_empty());
+    }
+
     #[test]
     fn doctor_checks_that_ci_can_run_on_a_candidate_ref() {
         let landing = ".mason/landing.toml";
@@ -1324,9 +1469,9 @@ mod tests {
             assert!(warned(&format!("mode = \"{m}\"\n")), "{m}");
             assert!(!warned(&format!("mode = \"{m}\"\n{tier}")), "{m} with tier");
         }
-        for m in ["direct", "local-only"] {
-            assert!(!warned(&format!("mode = \"{m}\"\n")), "{m}");
-        }
+        assert!(warned("mode = \"direct\"\n"), "direct without tier");
+        assert!(!warned(&format!("mode = \"direct\"\n{tier}")));
+        assert!(!warned("mode = \"local-only\"\n"));
     }
 
     #[test]

@@ -151,6 +151,10 @@ pub struct TaskFact {
     /// Every open remote request waits for a pool unit and none is granted: the step host has
     /// nothing running to be silent about, so stuck:host leaves it to stuck:wait.
     pub pool_only_wait: bool,
+    /// A test step waiting for GitHub runner units through a grant it was given too few of (its
+    /// progress says so): no progress is expected, stuck:host and stuck:task leave it to
+    /// stuck:wait.
+    pub grant_wait: bool,
     /// Of `in_state_ms`, the time spent waiting for rationed capacity ([`capacity_wait_ms`]):
     /// `stuck:long` does not count it.
     pub capacity_wait_ms: u64,
@@ -349,6 +353,8 @@ pub struct Facts {
     pub failed: Vec<FailedFact>,
     /// Pending diagnoses: (diagnosis id, task, age ms).
     pub pending_diagnoses: Vec<(u64, u64, u64)>,
+    /// What each pending diagnosis asks of the owner: (diagnosis id, ask and step).
+    pub pending_diagnosis_asks: Vec<(u64, String)>,
     /// A red landing or base: (what, ms).
     pub red: Vec<(String, u64)>,
     pub update_failures: u32,
@@ -661,9 +667,14 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             } else {
                 0
             };
+            let capacity_wait = if t.grant_wait {
+                t.in_state_ms
+            } else {
+                t.capacity_wait_ms
+            };
             let working = t
                 .in_state_ms
-                .saturating_sub(t.capacity_wait_ms)
+                .saturating_sub(capacity_wait)
                 .saturating_sub(ci_progress);
             let too_long = working > long && !t.pool_wait;
             let too_many = rounds > l.checks_max;
@@ -742,9 +753,26 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                     )],
                 ));
             }
+            if t.grant_wait && t.in_state_ms > l.wait_ms {
+                out.push(f(
+                    format!("stuck:wait:{}", t.id),
+                    "stuck",
+                    Severity::Warn,
+                    format!(
+                        "#{} has waited {} min for GitHub runner units",
+                        t.id,
+                        mins(t.in_state_ms)
+                    ),
+                    vec![format!(
+                        "#{} is {}; it waits for GitHub runner units",
+                        t.id, t.state
+                    )],
+                ));
+            }
             if t.in_state_ms > limit
                 && t.silent_ms >= l.stuck_min_ms
                 && !t.pool_wait
+                && !t.grant_wait
                 && !frozen
                 && !t.queued_to_land
             {
@@ -807,6 +835,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 || k.held
                 || k.queued_to_land
                 || k.pool_only_wait
+                || k.grant_wait
                 || k.provider_pause.is_some()
         });
         let limit = if task.is_some_and(|k| k.suites_running) {
@@ -1002,7 +1031,13 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             Severity::Warn,
             format!("{} diagnoses wait for the owner", old.len()),
             old.iter()
-                .map(|(id, t, age)| format!("diagnosis #{id} of #{t}, {} min old", mins(*age)))
+                .map(|(id, t, age)| {
+                    let mut line = format!("diagnosis #{id} of #{t}, {} min old", mins(*age));
+                    if let Some((_, ask)) = x.pending_diagnosis_asks.iter().find(|(i, _)| i == id) {
+                        line.push_str(&format!("; it asks: {ask}"));
+                    }
+                    line
+                })
                 .collect(),
         ));
     }
@@ -1235,6 +1270,7 @@ mod tests {
             holders: None,
             pool_wait: false,
             pool_only_wait: false,
+            grant_wait: false,
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
@@ -1293,6 +1329,7 @@ mod tests {
                 holders: None,
                 pool_wait,
                 pool_only_wait: false,
+                grant_wait: false,
                 capacity_wait_ms: capacity_min * MIN,
                 held: false,
                 queued_to_land: false,
@@ -1337,6 +1374,7 @@ mod tests {
                 waiting: Some(("a GitHub runner".into(), 850 * MIN)),
                 pool_wait: true,
                 pool_only_wait: false,
+                grant_wait: false,
                 ..Default::default()
             }],
             ..Default::default()
@@ -1409,6 +1447,7 @@ mod tests {
                 holders: None,
                 pool_wait: false,
                 pool_only_wait: false,
+                grant_wait: false,
                 capacity_wait_ms: 0,
                 held: false,
                 queued_to_land: false,
@@ -1464,6 +1503,7 @@ mod tests {
                 holders: None,
                 pool_wait: false,
                 pool_only_wait: false,
+                grant_wait: false,
                 capacity_wait_ms: 0,
                 held: false,
                 queued_to_land: false,
@@ -1491,6 +1531,7 @@ mod tests {
             holders: None,
             pool_wait: false,
             pool_only_wait: false,
+            grant_wait: false,
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
@@ -1512,6 +1553,36 @@ mod tests {
             ..Default::default()
         };
         assert!(keys(&judge(&x, &l())).contains(&"stuck:host:9".to_string()));
+    }
+
+    #[test]
+    fn a_step_waiting_for_grant_units_is_not_stuck_but_stays_a_wait() {
+        let run = |grant_wait: bool, in_state: u64| {
+            let x = Facts {
+                tasks: vec![TaskFact {
+                    id: 9,
+                    state: "testing".into(),
+                    is_step: true,
+                    in_state_ms: in_state,
+                    silent_ms: in_state,
+                    typical_hi_ms: Some(10 * MIN),
+                    grant_wait,
+                    ..Default::default()
+                }],
+                silent_hosts: vec![(9, in_state)],
+                ..Default::default()
+            };
+            keys(&judge(&x, &l()))
+        };
+        let waiting = run(true, 5 * H);
+        for p in ["stuck:host:9", "stuck:task:9", "stuck:long:9"] {
+            assert!(!waiting.contains(&p.to_string()), "{p}: {waiting:?}");
+        }
+        assert!(waiting.contains(&"stuck:wait:9".to_string()), "{waiting:?}");
+        assert!(!run(true, 30 * MIN).contains(&"stuck:wait:9".to_string()));
+        let silent = run(false, 5 * H);
+        assert!(silent.contains(&"stuck:host:9".to_string()), "{silent:?}");
+        assert!(silent.contains(&"stuck:task:9".to_string()), "{silent:?}");
     }
 
     #[test]
@@ -1670,6 +1741,7 @@ mod tests {
             holders: None,
             pool_wait: false,
             pool_only_wait: false,
+            grant_wait: false,
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
@@ -1712,6 +1784,7 @@ mod tests {
             holders: None,
             pool_wait: true,
             pool_only_wait: false,
+            grant_wait: false,
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
@@ -1988,6 +2061,7 @@ mod tests {
             holders: h,
             pool_wait: false,
             pool_only_wait: false,
+            grant_wait: false,
             capacity_wait_ms: 0,
             held: false,
             queued_to_land: false,
@@ -2263,12 +2337,19 @@ mod tests {
                 failed(4, "other", false),
             ],
             pending_diagnoses: vec![(9, 2, 10 * H)],
+            pending_diagnosis_asks: vec![(9, "run star on a node".into())],
             red: vec![("landing:mason".into(), 5 * H), ("base:mason".into(), MIN)],
             update_failures: 3,
             ..Default::default()
         };
+        let found = judge(&x, &l());
+        let pd = found
+            .iter()
+            .find(|f| f.key == "failures:pending-diagnosis")
+            .expect("finding");
+        assert!(pd.evidence.iter().any(|e| e.contains("run star on a node")));
         assert_eq!(
-            keys(&judge(&x, &l())),
+            keys(&found),
             [
                 "failures:pending-diagnosis",
                 "failures:red:landing:mason",

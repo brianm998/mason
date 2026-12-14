@@ -266,7 +266,10 @@ fn a_red_base_files_one_task_and_retries_after_it_lands() {
     drop(w);
     // The failed task waits for it, so the wait's own retry runs when it lands.
     let waits = d.store.diagnosis_waits().unwrap();
-    assert!(waits.contains(&(t.0, filed.0)), "{waits:?}");
+    assert!(
+        waits.iter().any(|w| (w.0, w.1) == (t.0, filed.0)),
+        "{waits:?}"
+    );
     assert_eq!(
         task_of(&d, t).state,
         State::Failed,

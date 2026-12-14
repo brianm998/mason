@@ -46,6 +46,7 @@ floor = 0
 workflows = [
   { file = ".github/workflows/release.yml", required = true },
   { file = ".github/workflows/ios-testflight.yml", required = true },
+  { file = ".github/workflows/macos-testflight.yml", required = false },
 ]
 version = "version"
 build = "build"

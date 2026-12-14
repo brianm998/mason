@@ -21,6 +21,8 @@ window   = "10m"
 # 2026-12-11, owner: down to 4. A red 7-task batch (#1443) spent 9 h splitting and re-running
 # while nothing landed. 2026-12-12, owner: up to 6, now that the sub-batch split (503d2d145)
 # lands green halves as they are found instead of re-verifying the survivors as a new round.
+# 2026-12-14, owner: 12 for a few hours while many queued tasks were red; back to 32 while the
+# queued tasks land on the fast track (lint and the build floor only).
 max_size = 32
 parallel = 1
 # At most this many unexpired known-red entries (tests red at the base, each with a fix task and a
@@ -63,7 +65,9 @@ suites = ["cargo-workspace"]
 # entries it proved. A queue idle for `max_age` gets the same run on the base tip. The exit tier
 # keeps its own selection.
 narrow = true
-whole_every = { landings = 10, max_age = "24h" }
+# 2026-12-14, owner: off while the landing queue drains (each split part ran all ~6,200 cargo
+# tests, 30-48 min each); the nightly full CI is the backstop meanwhile. Put it back after.
+# whole_every = { landings = 10, max_age = "24h" }
 
 # The monitor clients (#2234): before this tier no landing compiled them, so two client tasks green
 # in their own test steps, or a client file the conflict resolver rewrote, landed a tree that did not
@@ -71,7 +75,10 @@ whole_every = { landings = 10, max_age = "24h" }
 # only for a batch whose union touches their paths; a red goes down the same ladder.
 [[tier]]
 name   = "clients"
-suites = ["swift-clients", "compose-clients"]
+# The Windows build (#2648) rides here: one `cargo check` on a Windows runner per batch, picked by
+# the impact map only when the union touches crates/ or a Cargo manifest. (The tier names landing
+# runs are fixed, see unrun_tier_problems.) A red goes down the same ladder.
+suites = ["swift-clients", "compose-clients", "windows-check"]
 
 # The exit scripts the batch can have broken, once on the merged tree (s669).
 [[tier]]
@@ -102,3 +109,4 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_lines = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
+sorted_rows  = ["docs/exit-scripts/census.tsv"]

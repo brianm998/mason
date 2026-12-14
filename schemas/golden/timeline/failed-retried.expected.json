@@ -1,0 +1,24 @@
+{
+  "_comment": "Expected packing: one list of 'taskId:state' per row, bars in time order, window [fromMs, nowMs]. Tests: Swift TimelineGeometryTests, Compose #2622.",
+  "all": {
+    "rows": [
+      [
+        "16:queued",
+        "16:developing",
+        "16:failed",
+        "16:developing",
+        "16:testing"
+      ]
+    ]
+  },
+  "queuedHidden": {
+    "rows": [
+      [
+        "16:developing",
+        "16:failed",
+        "16:developing",
+        "16:testing"
+      ]
+    ]
+  }
+}

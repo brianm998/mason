@@ -22,11 +22,22 @@ use std::time::{Duration, Instant};
 /// One held slot; dropping it releases the lock and this process's claim on it.
 pub struct Held {
     dir: PathBuf,
+    id: u64,
     _lock: Flock<File>,
+}
+
+impl Held {
+    /// Take this slot out of the hang watchdog's sight, for a slot a whole test process holds
+    /// on purpose for as long as it runs.
+    pub fn unwatch(&self) {
+        let id = self.id;
+        watched().retain(|w| w.id != id);
+    }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        self.unwatch();
         let mut st = state();
         let s = entry(&mut st, &self.dir);
         s.own = s.own.saturating_sub(1);
@@ -41,6 +52,10 @@ impl Drop for Held {
 /// by everybody, so whoever comes first does not lock the rest out.
 fn open_lock(path: &Path) -> Option<File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Writable when we may, so a slot taken through it can record its holder.
+    if let Ok(f) = OpenOptions::new().read(true).write(true).open(path) {
+        return Some(f);
+    }
     if let Ok(f) = OpenOptions::new().read(true).open(path) {
         return Some(f);
     }
@@ -210,10 +225,13 @@ pub fn try_take(dir: &Path, limit: usize) -> Option<Held> {
     };
     match lock {
         Some(lock) => {
+            record_holder(&lock);
             s.own += 1;
+            let id = watch_new();
             // The `enter` above stays counted for as long as the slot is held.
             Some(Held {
                 dir: dir.to_path_buf(),
+                id,
                 _lock: lock,
             })
         }
@@ -235,6 +253,260 @@ fn lock_free_slot(dir: &Path, limit: usize) -> Option<Flock<File>> {
         }
     }
     None
+}
+
+/// Who holds a slot: the process, the test (thread) and since when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub pid: u32,
+    pub name: String,
+    /// Milliseconds since the Unix epoch when it took the slot.
+    pub since_ms: u128,
+}
+
+impl Holder {
+    /// The lock file's text: `pid TAB since_ms TAB name`.
+    fn encode(&self) -> String {
+        format!("{}\t{}\t{}\n", self.pid, self.since_ms, self.name)
+    }
+
+    fn decode(text: &str) -> Option<Holder> {
+        let mut it = text.trim_end().splitn(3, '\t');
+        Some(Holder {
+            pid: it.next()?.parse().ok()?,
+            since_ms: it.next()?.parse().ok()?,
+            name: it.next()?.to_string(),
+        })
+    }
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+thread_local! {
+    /// Dropped when the thread ends (a forgotten `Claim` does not hold it), so its `Weak` in
+    /// [`LIVE`] says whether the test that took a slot is still running.
+    static ALIVE: Arc<()> = Arc::new(());
+}
+
+static LIVE: Mutex<Option<HashMap<String, std::sync::Weak<()>>>> = Mutex::new(None);
+
+fn thread_name() -> String {
+    std::thread::current().name().unwrap_or("?").to_string()
+}
+
+/// Write this thread and process into the lock file just taken, and note the thread as live.
+/// Best effort: a lock file opened read-only (another user's) keeps no record.
+fn record_holder(lock: &Flock<File>) {
+    use std::io::Write;
+    let name = thread_name();
+    let weak = ALIVE.with(Arc::downgrade);
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(name.clone(), weak);
+    let h = Holder {
+        pid: std::process::id(),
+        name,
+        since_ms: now_ms(),
+    };
+    let f: &File = lock;
+    let _ = f.set_len(0);
+    let _ = (&*f).write_all(h.encode().as_bytes());
+}
+
+/// Is the test thread `name` of this process still running?
+fn thread_running(name: &str) -> bool {
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(name))
+        .is_some_and(|w| w.strong_count() > 0)
+}
+
+/// The holders of the slots held right now. A slot held with no readable record shows as `?`.
+pub fn holders(dir: &Path, limit: usize) -> Vec<Holder> {
+    let mut out = vec![];
+    for i in 0..limit {
+        let path = dir.join(format!("slot-{i}.lock"));
+        let Ok(f) = OpenOptions::new().read(true).open(&path) else {
+            continue;
+        };
+        if Flock::lock(f, FlockArg::LockExclusiveNonblock).is_ok() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        out.push(Holder::decode(&text).unwrap_or(Holder {
+            pid: 0,
+            name: "?".into(),
+            since_ms: 0,
+        }));
+    }
+    out
+}
+
+/// `mason-world-timeout <ms> <test> held by: <test> (<s> s), ...`
+pub fn timeout_line(ms: u128, test: &str, holders: &[Holder], now_ms: u128) -> String {
+    let who = if holders.is_empty() {
+        "unknown".to_string()
+    } else {
+        holders
+            .iter()
+            .map(|h| {
+                if h.since_ms == 0 {
+                    format!("{} (? s)", h.name)
+                } else {
+                    format!(
+                        "{} ({} s)",
+                        h.name,
+                        now_ms.saturating_sub(h.since_ms) / 1000
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!("mason-world-timeout {ms} {test} held by: {who}")
+}
+
+/// The tests that leaked: when all `limit` slots are held by threads of this process that have
+/// finished, their names; otherwise none.
+pub fn leakers(holders: &[Holder], limit: usize) -> Vec<String> {
+    let me = std::process::id();
+    let leaked = |h: &Holder| h.pid == me && h.name != "?" && !thread_running(&h.name);
+    if holders.len() < limit || !holders.iter().all(leaked) {
+        return vec![];
+    }
+    let mut names: Vec<String> = holders.iter().map(|h| h.name.clone()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+static LEAK_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say in the log, on stderr itself (libtest swallows a passing test's own), why a wait ran
+/// out of patience: who holds the slots, and the first time in this binary, who leaked them.
+fn report_timeout(dir: &Path, limit: usize, ms: u128) {
+    use std::io::Write;
+    let hs = holders(dir, limit);
+    let mut err = std::io::stderr();
+    let _ = writeln!(err, "{}", timeout_line(ms, &thread_name(), &hs, now_ms()));
+    let names = leakers(&hs, limit);
+    if !names.is_empty() && !LEAK_REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        for n in names {
+            let _ = writeln!(err, "mason-world-leak {n}");
+        }
+    }
+}
+
+/// A held slot the hang watchdog looks at: which test took it, since when, and the scratch
+/// daemons that test started while it held it.
+struct Watched {
+    id: u64,
+    test: String,
+    since: Instant,
+    pids: Vec<u32>,
+    killed: bool,
+}
+
+static WATCHED: Mutex<Vec<Watched>> = Mutex::new(Vec::new());
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn watched() -> MutexGuard<'static, Vec<Watched>> {
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long a test may hold a world before the watchdog kills its daemons:
+/// `MASON_TEST_WORLD_MAX_S` seconds, 600 by default.
+pub fn max_hold() -> Duration {
+    let s = std::env::var("MASON_TEST_WORLD_MAX_S")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(600);
+    Duration::from_secs(s)
+}
+
+/// How long a test waits for a world: `margin` on top of the longest a holder may hold one,
+/// so a hung holder is killed (and its slot freed) before its waiters give up.
+pub fn patience(margin: Duration, max_hold: Duration) -> Duration {
+    max_hold + margin
+}
+
+fn watch_new() -> u64 {
+    use std::sync::atomic::Ordering;
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("world-watchdog".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_secs(2));
+                kill_hung(max_hold());
+            });
+    });
+    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    watched().push(Watched {
+        id,
+        test: thread_name(),
+        since: Instant::now(),
+        pids: vec![],
+        killed: false,
+    });
+    id
+}
+
+/// Record that the current test thread started the scratch daemon `pid`, so the watchdog can
+/// kill it if the test hangs holding its world.
+pub fn note_child(pid: u32) {
+    let me = thread_name();
+    for w in watched().iter_mut().filter(|w| w.test == me) {
+        w.pids.push(pid);
+    }
+}
+
+/// The daemon `pid` is gone (stopped or dropped): the watchdog must not signal it any more.
+pub fn forget_child(pid: u32) {
+    for w in watched().iter_mut() {
+        w.pids.retain(|p| *p != pid);
+    }
+}
+
+/// Kill the daemons (and their process groups) of every test that has held a world for longer
+/// than `max`, so its own waits fail quickly and its slot is released. Says so once per test
+/// on stderr: `mason-world-hung <held_ms> <test> killed after <s> s`. Returns how many tests
+/// it killed. A holder with no daemon recorded has nothing to kill and is left alone.
+pub fn kill_hung(max: Duration) -> usize {
+    use nix::sys::signal::{kill, killpg, Signal};
+    use nix::unistd::Pid;
+    use std::io::Write;
+    let mut hung = vec![];
+    for w in watched().iter_mut() {
+        let held = w.since.elapsed();
+        if w.killed || held < max || w.pids.is_empty() {
+            continue;
+        }
+        w.killed = true;
+        for pid in &w.pids {
+            let pid = Pid::from_raw(*pid as i32);
+            let _ = killpg(pid, Signal::SIGKILL);
+            let _ = kill(pid, Signal::SIGKILL);
+        }
+        hung.push((held, w.test.clone()));
+    }
+    let mut err = std::io::stderr();
+    for (held, test) in &hung {
+        let _ = writeln!(err, "{}", hung_line(held.as_millis(), test, held.as_secs()));
+    }
+    hung.len()
+}
+
+/// `mason-world-hung <held_ms> <test> killed after <s> s`
+pub fn hung_line(held_ms: u128, test: &str, secs: u64) -> String {
+    format!("mason-world-hung {held_ms} {test} killed after {secs} s")
 }
 
 /// Wait up to `patience` for a slot, counted as present the whole time so the processes
@@ -274,7 +546,12 @@ pub fn claim(dir: &Path, limit: usize, patience: Duration) -> Claim {
     let held = if Arc::strong_count(&mark) > 2 {
         try_take(dir, limit)
     } else {
-        take(dir, limit, patience)
+        let t = Instant::now();
+        let h = take(dir, limit, patience);
+        if h.is_none() {
+            report_timeout(dir, limit, t.elapsed().as_millis());
+        }
+        h
     };
     Claim { held, _mark: mark }
 }

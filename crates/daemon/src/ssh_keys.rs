@@ -97,6 +97,7 @@ pub fn alert_text(d: &Daemon, project: &str, seen_as: Option<&str>, landing_held
 /// The `push-auth:<project>` alerts that are true now: a hold, with what the host said.
 pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let mut out = upgrade_alerts(d);
+    out.extend(crate::https_credentials::alerts());
     out.extend(credential_alerts(d));
     for p in d.store.pauses(now_ms()).unwrap_or_default() {
         if p.mode != "landing" || p.owner != PAUSE_OWNER {
@@ -177,6 +178,16 @@ pub fn repo_remote_url(repo: &Path, remote: &str) -> Option<String> {
 
 /// The line to add to the registration: the `gh` form when `gh` is on PATH.
 pub fn credential_advice(project: &str) -> String {
+    credential_advice_for(project, None)
+}
+
+/// Like [`credential_advice`], suggesting the helper the owner's own git uses for `url` first.
+pub fn credential_advice_for(project: &str, url: Option<&str>) -> String {
+    if let Some(h) = url.and_then(|u| crate::https_credentials::owners_helper(u, None)) {
+        return format!(
+            "add `credential_helper = \"{h}\"` to ~/.config/mason/projects/{project}.toml and run `mason project reload --project {project}`"
+        );
+    }
     let gh = std::env::var_os("PATH").and_then(|p| {
         std::env::split_paths(&p)
             .map(|d| d.join("gh"))
@@ -214,7 +225,7 @@ fn credential_problem(p: &crate::config::ProjectCfg, probe: bool) -> Option<Stri
         None => Some(format!(
             "{}: the remote {shown} is http(s) and the registration names no `credential_helper`, so MASON's git has no credentials and every push will fail (could not read Username). {}",
             p.id,
-            credential_advice(&p.id)
+            credential_advice_for(&p.id, Some(&url))
         )),
         Some(_) if probe && !git::credential_available(&origin) => Some(format!(
             "{}: the registration's `credential_helper` gives no password for {origin}, so pushes will fail. Check the helper (for `gh`: `gh auth status`), then run `mason project reload --project {}`",
