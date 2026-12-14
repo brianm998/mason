@@ -109,6 +109,9 @@ message Subscribe {
   bool downloads_other = 12;
   // The span for TIMELINE, in ms (0: 24 hours; at most 7 days). Additive (#2620).
   uint64 timeline_span_ms = 13;
+  // The task graph's layout: empty or `auto` (board above 20 cards), `timeline` or `board`.
+  // Additive (#2755).
+  string graph_layout = 14;
 }
 
 message Ping {
@@ -1186,6 +1189,25 @@ message TaskGraphView {
   uint32 landed_count = 6;
   // One band per priority that has a card, Urgent first; together they cover every lane with a card.
   repeated GraphBand bands = 7;
+  // The layout used: `timeline` (bands, one slot per card) or `board` (groups, shared slots).
+  string layout = 8;
+  // Board layout only: the strips of lanes, one per dependency cluster and one per project's pool
+  // of tasks with no edge. Empty in timeline layout. Additive (#2755).
+  repeated GraphGroup groups = 9;
+}
+
+// A strip of lanes in the board layout.
+message GraphGroup {
+  // "#2111 · 6" for a cluster (its lowest task and size); the project name for a pool.
+  string label = 1;
+  uint32 first_lane = 2;
+  uint32 last_lane = 3;
+  // Cards in the strip.
+  uint32 count = 4;
+  // The projects of its cards.
+  repeated string projects = 5;
+  // `cluster` or `pool`.
+  string kind = 6;
 }
 
 // The landed tasks, one column per project that has any, grouped by release.

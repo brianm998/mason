@@ -106,6 +106,8 @@ pub struct Ctx<'a> {
     pub downloads_other: bool,
     /// The span of the Timeline view in ms (0: 24 hours).
     pub timeline_span_ms: u64,
+    /// The task graph's layout choice: empty or `auto`, `timeline`, `board`.
+    pub graph_layout: String,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// The same waits as data, with the queue-held summary (s527).
@@ -253,6 +255,7 @@ impl<'a> Ctx<'a> {
             downloads_by: String::new(),
             downloads_other: false,
             timeline_span_ms: 0,
+            graph_layout: String::new(),
             projects: vec![],
             wait_view: d.broker.wait_view(),
             run_on: d

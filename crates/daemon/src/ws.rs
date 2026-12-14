@@ -54,6 +54,8 @@ struct Sub {
     downloads_other: bool,
     /// The span of the Timeline view (0: 24 hours).
     timeline_span_ms: u64,
+    /// The task graph's layout choice (empty: auto).
+    graph_layout: String,
     /// The monitor's selected projects, for the landing cards (empty: all).
     projects: Vec<String>,
     /// The owner chat session whose updates are pushed (0: none).
@@ -74,6 +76,7 @@ impl Default for Sub {
             downloads_by: String::new(),
             downloads_other: false,
             timeline_span_ms: 0,
+            graph_layout: String::new(),
             projects: vec![],
             session: 0,
         }
@@ -185,6 +188,7 @@ fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
     ctx.downloads_by = sub.downloads_by.clone();
     ctx.downloads_other = sub.downloads_other;
     ctx.timeline_span_ms = sub.timeline_span_ms;
+    ctx.graph_layout = sub.graph_layout.clone();
     ctx.projects = sub.projects.clone();
     let views = sub
         .views
@@ -356,6 +360,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                     downloads_by: sub.downloads_by.clone(),
                     downloads_other: sub.downloads_other,
                     timeline_span_ms: sub.timeline_span_ms,
+                    graph_layout: sub.graph_layout.clone(),
                     projects: sub.projects.clone(),
                     session: sub.session,
                 },
@@ -519,6 +524,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                             downloads_by: s.downloads_by,
                             downloads_other: s.downloads_other,
                             timeline_span_ms: s.timeline_span_ms,
+                            graph_layout: s.graph_layout,
                             projects: s.projects,
                             session: s.session,
                         });
@@ -533,6 +539,7 @@ async fn session(d: Arc<Daemon>, mut sock: WebSocket, peer: Option<crate::lan::P
                                     && (old.downloads_by != sub.downloads_by
                                         || old.downloads_other != sub.downloads_other))
                                 || (*k == ViewKind::Timeline && old.timeline_span_ms != sub.timeline_span_ms)
+                                || (*k == ViewKind::TaskGraph && old.graph_layout != sub.graph_layout)
                                 || (*k == ViewKind::Editor && old.editor_step != sub.editor_step)
                                 || (*k == ViewKind::CpuHistory && old.cpu_span_ms != sub.cpu_span_ms)
                                 || (*k == ViewKind::DiskHistory && old.disk_span_ms != sub.disk_span_ms)
@@ -835,6 +842,7 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             downloads_by: sub.downloads_by.clone(),
             downloads_other: sub.downloads_other,
             timeline_span_ms: sub.timeline_span_ms,
+            graph_layout: sub.graph_layout.clone(),
             projects: sub.projects.clone(),
             session: sub.session,
         },
