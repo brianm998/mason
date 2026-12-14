@@ -89,9 +89,8 @@ class ReleasesCardsTest {
         val m = MonitorModel()
         val sent = mutableListOf<mason.v1.Command>()
         m.sender = { sent.add(it) }
-        assertFalse(m.openReleaseSetup(SetupState.SETUP_NONE), "no project is picked")
-        m.project = "app"
-        assertTrue(m.openReleaseSetup(SetupState.SETUP_NONE))
+        assertFalse(m.openReleaseSetup(SetupState.SETUP_NONE, ""), "no project named")
+        assertTrue(m.openReleaseSetup(project = "app"))
         assertEquals("app", m.releaseSetupAsk)
         assertEquals(Page.Home, m.page)
         assertEquals(
@@ -101,7 +100,7 @@ class ReleasesCardsTest {
         m.confirmReleaseSetup(false)
         assertNull(m.releaseSetupAsk)
         assertTrue(sent.isEmpty())
-        assertTrue(m.openReleaseSetup(SetupState.SETUP_NONE))
+        assertTrue(m.openReleaseSetup(SetupState.SETUP_NONE, "app"))
         m.confirmReleaseSetup(true)
         assertEquals(1, sent.size)
         assertEquals("setup-start", sent[0].release?.action)
@@ -140,10 +139,8 @@ class ReleasesCardsTest {
     /** The sidebar's Releases row is the way onto the Releases page, so the monitor asks for the
      *  selected project's releases from every page, not only from the Releases page. */
     @Test
-    fun releasesAreAskedForFromEveryPageOnceAProjectIsPicked() {
+    fun releasesAreAskedForFromEveryPage() {
         val m = MonitorModel()
-        assertFalse(ViewKind.RELEASES in MonitorConnection.subscribeMessage(m).subscribe!!.views)
-        m.project = "app"
         for (p in listOf(Page.Home, Page.Landing, Page.Pipeline, Page.Releases)) {
             m.go(p)
             assertEquals(1, MonitorConnection.subscribeMessage(m).subscribe!!.views.count { it == ViewKind.RELEASES }, "$p")
@@ -153,7 +150,7 @@ class ReleasesCardsTest {
     @Test
     fun theSidebarCarriesTheBlockForTheCurrentProjectOnly() {
         val m = MonitorModel()
-        assertTrue(m.sidebarEntries().any { it is SidebarEntry.ReleasesHint })
+        assertTrue(m.sidebarEntries().none { it is SidebarEntry.ReleasesRow })
         m.project = "app"
         m.apply(View(releases = view("idle-train")))
         val rows = m.sidebarEntries().filterIsInstance<SidebarEntry.ReleasesRow>().map { Releases.sidebarId(it.project) }
@@ -167,5 +164,60 @@ class ReleasesCardsTest {
     fun theReleasesAddressRoundTrips() {
         assertEquals("mason://releases", Page.Releases.url)
         assertEquals(Page.Releases, Page.from(Page.Releases.url))
+    }
+
+    private fun pv(project: String, setup: SetupState) = ReleasesView(
+        project = project, setup = setup,
+        trains = if (setup == SetupState.SETUP_CONFIGURED) listOf(mason.v1.TrainReleases(name = project, setup = setup)) else emptyList(),
+    )
+
+    private fun all(vararg ps: ReleasesView) = ReleasesView(projects = ps.toList())
+
+    @Test
+    fun allProjectsCardsAndTheNotSetUpCard() {
+        val v = all(pv("a", SetupState.SETUP_CONFIGURED), pv("b", SetupState.SETUP_NONE), pv("c", SetupState.SETUP_SETTING_UP), pv("d", SetupState.SETUP_CONFIGURED))
+        val views = Releases.projectViews(v, "")
+        assertEquals(listOf("a", "d"), Releases.cards(views).map { it.project })
+        assertEquals(listOf("b", "c"), Releases.unconfigured(views).map { it.project })
+        assertEquals(listOf(SetupState.SETUP_NONE, SetupState.SETUP_SETTING_UP), Releases.unconfigured(views).map { it.train.setup })
+    }
+
+    @Test
+    fun aSelectedProjectNarrowsThePage() {
+        val v = all(pv("a", SetupState.SETUP_CONFIGURED), pv("b", SetupState.SETUP_NONE))
+        assertEquals(listOf("a"), Releases.cards(Releases.projectViews(v, "a")).map { it.project })
+        assertTrue(Releases.unconfigured(Releases.projectViews(v, "a")).isEmpty())
+        assertEquals(listOf("b"), Releases.unconfigured(Releases.projectViews(v, "b")).map { it.project })
+        assertEquals(listOf("a"), Releases.cards(Releases.projectViews(pv("a", SetupState.SETUP_CONFIGURED), "a")).map { it.project })
+    }
+
+    @Test
+    fun noneConfiguredAndAllConfigured() {
+        val none = Releases.projectViews(all(pv("a", SetupState.SETUP_NONE), pv("b", SetupState.SETUP_NONE)), "")
+        assertTrue(Releases.cards(none).isEmpty())
+        assertEquals(2, Releases.unconfigured(none).size)
+        val done = Releases.projectViews(all(pv("a", SetupState.SETUP_CONFIGURED), pv("b", SetupState.SETUP_CONFIGURED)), "")
+        assertEquals(2, Releases.cards(done).size)
+        assertTrue(Releases.unconfigured(done).isEmpty(), "no final card")
+        assertTrue(Releases.projectViews(null, "").isEmpty())
+    }
+
+    @Test
+    fun theSidebarListsConfiguredProjectsWithNoSelection() {
+        val m = MonitorModel()
+        m.releases = all(pv("a", SetupState.SETUP_CONFIGURED), pv("b", SetupState.SETUP_NONE))
+        val rows = m.sidebarEntries().filterIsInstance<SidebarEntry.ReleasesRow>().map { it.project }
+        assertEquals(listOf("a"), rows)
+    }
+
+    @Test
+    fun theSetUpReleaseButtonAsksForThatProject() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent.add(it) }
+        assertTrue(m.openReleaseSetup(project = "b"))
+        assertEquals("b", m.releaseSetupAsk)
+        m.confirmReleaseSetup(true)
+        assertEquals("b", sent.single().release?.project)
     }
 }

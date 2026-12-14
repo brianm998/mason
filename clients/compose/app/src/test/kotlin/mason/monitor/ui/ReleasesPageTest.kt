@@ -100,4 +100,24 @@ class ReleasesPageTest {
         assertEquals(listOf("sidebar:releases:app"), rows.map { Releases.sidebarId(it.project) })
         assertEquals(Page.Releases.url, "mason://releases")
     }
+
+    @Test
+    fun withNoProjectTheFinalCardListsProjectsWithoutATrain() = runComposeUiTest {
+        val m = MonitorModel()
+        m.isOwner = true
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent.add(it) }
+        m.releases = mason.v1.ReleasesView(projects = listOf(
+            mason.v1.ReleasesView(project = "a", setup = mason.v1.SetupState.SETUP_CONFIGURED, trains = listOf(mason.v1.TrainReleases(name = "a", setup = mason.v1.SetupState.SETUP_CONFIGURED))),
+            mason.v1.ReleasesView(project = "b", setup = mason.v1.SetupState.SETUP_NONE, trains = listOf(mason.v1.TrainReleases(name = "b", setup = mason.v1.SetupState.SETUP_NONE))),
+        ))
+        show(m)
+        onNodeWithTag("releases:pick").assertDoesNotExist()
+        onNodeWithTag(Releases.cardId("a")).assertExists()
+        onNodeWithTag(Releases.UNCONFIGURED_CARD_ID).assertExists()
+        onNodeWithTag(Releases.setupButtonId("a")).assertDoesNotExist()
+        onNodeWithTag(Releases.setupButtonId("b")).performClick()
+        onNodeWithTag("releases-setup-yes").performClick()
+        assertEquals("b", sent.single().release?.project)
+    }
 }
