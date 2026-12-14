@@ -715,14 +715,18 @@ impl Scratch {
 /// Lifetime guard for an in-process daemon fixture with its own temporary directory.
 pub struct DaemonDir {
     daemon: std::sync::Weak<Daemon>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl DaemonDir {
     pub fn new(daemon: &Arc<Daemon>, dir: tempfile::TempDir) -> Self {
         let daemon = Arc::downgrade(daemon);
         sample_live_daemons(daemon.clone());
-        Self { daemon, _dir: dir }
+        Self { daemon, dir }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
     }
 }
 
