@@ -1000,7 +1000,8 @@ s2759.sh	e2e	-	^Summary:  ;; MASON_APP_STORE ;; ^s2759.sh	n	n	-	mentions docs/st
 s2775.sh	cargo+text	-p mason-daemon --lib net::tests::a_script_block_naming_dns	^Summary:	n	n	-	mentions docs/stages
 s2776.sh	text-lint	-	^Summary:  ;; SKIPPED ;; stacked, forced, or an older daemon	n	n	-	mentions docs/stages
 s2779.sh	cargo+text	-p mason-daemon --lib no_runner_wait_is_bounded	^Summary:	n	n	-	mentions docs/stages
->s280.sh	text-lint	-	trim(), "6"	n	n	-	-
+s2780.sh	cargo+text	-p mason-adapters --test codex -- a_refused_effort a_supported_effort a_second_refusal ;; -p mason-adapters --lib -- refused_effort the_efforts_are_the_current	^Summary:  ;; "minimal"	n	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
+s280.sh	text-lint	-	trim(), "6"	n	n	-	-
 s2802.sh	cargo+text	-p mason-daemon --lib -- whole_every::tests ;; -p mason-daemon --test it -- whole_once_per_split::	covers the forced whole_every run for this batch	n	n	-	-
 s2807.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s281.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "every tool has a spec and is in a step" -p mason-adapter-api --lib -- every_tool_has_a_spec_and_belongs_to_some_ste ;; run "submit_diagnosis is validated" -p mason-adapter-api --lib -- diagnosis	-	n	n	-	cargo via helper function

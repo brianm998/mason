@@ -7996,6 +7996,10 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
     if let Some(u) = &report.usage {
         crate::usage::record_snapshot(&c.d, &c.project.account, u);
     }
+    if let Some((asked, used, _)) = report.effort_retries.first() {
+        crate::effort_refusal::note(&c.project.account, asked, used);
+        crate::attention::sync_alerts(&c.d);
+    }
     if let Some(key) = &spec.run_key {
         // The model as the stream reported it, else the one asked for.
         let reported =
