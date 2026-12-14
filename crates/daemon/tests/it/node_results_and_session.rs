@@ -56,9 +56,9 @@ async fn a_viewer_socket_call_with_a_query_is_still_refused() {
         actor: "brian".into(),
         reason: String::new(),
     };
-    let p = Principal::Device {
+    let p = mason_core::access::Principal::Device {
         id: 1,
-        role: Role::Viewer,
+        role: mason_core::access::Role::Viewer,
     };
     let r = mason_daemon::ws::run_command_as(&d, c, &p, "test").await;
     assert!(!r.ok);
