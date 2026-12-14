@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # #2548: https remotes suggest and verify the owner's real credential helper; a release retry
 # keeps the CI reason.
-# mason: cargo-only
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
