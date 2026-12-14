@@ -70,6 +70,7 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
   timing assertions), **Exit test**, then the "How to work in this repository" footer (copy it from
   `mason task show 54`).
 - Use `--after` only where two tasks change the same function or one needs the other's result.
+- A body that says to start after #N (in Coordinate or anywhere) must be filed with --after N; MASON does not read the body, and the task otherwise starts at once and fails after three returns to exploring.
 - A task for another project (e.g. `--project star`) uses that project's own format and has no
   footer.
 - The shell is bash 3.2, so file a batch from a Python script, not a bash function with arrays.
