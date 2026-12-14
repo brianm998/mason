@@ -75,6 +75,9 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
             crate::health::remove_checkout(d, s.id);
             crate::owneraction_help::remove_checkout(d, s.id);
             crate::newproject::remove_scratch(d, s.id);
+            if s.kind == crate::newproject_plan::KIND {
+                crate::newproject_plan::on_end(d, s.id);
+            }
             ended.push(s.id);
         }
     }
@@ -321,6 +324,7 @@ fn advises_only(kind: &str) -> bool {
         || kind == crate::owneraction_help::KIND
         || kind == crate::reviewchat::KIND
         || kind == crate::release_setup::KIND
+        || kind == crate::newproject_plan::KIND
 }
 
 /// The access an owner chat's agent is started with: none for a kind that is read-only by its
@@ -1355,6 +1359,18 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
             )
         }),
+        // A planning session reads the new repository itself and changes nothing in it.
+        None if s.kind == crate::newproject_plan::KIND => s
+            .project
+            .and_then(|p| d.project(ProjectId(p)).cloned())
+            .map(|p| {
+                let wt = p.path.clone();
+                (
+                    p,
+                    wt,
+                    Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
+                )
+            }),
         None if s.kind == crate::release_setup::KIND => crate::release_setup::project_of(d, &s)
             .map(|p| {
                 let wt = crate::release_setup::checkout(d, id, &p);
@@ -1383,6 +1399,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let setup_chat = s.kind == crate::release_setup::KIND;
     let review_chat = s.kind == crate::reviewchat::KIND;
     let new_project_chat = s.kind == crate::newproject::KIND;
+    let plan_chat = s.kind == crate::newproject_plan::KIND;
     let help_chat = s.kind == crate::owneraction_help::KIND;
     let mut owned_text = text.to_string();
     let contract = if new_project_chat {
@@ -1403,6 +1420,16 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             owned_text = format!("{owned_text}\n\n{tasks}");
         }
         crate::newproject::contract(d, id, s.turns)
+    } else if plan_chat {
+        // Every fresh adapter session of the planning chat starts from the seed, never from the
+        // design conversation.
+        if before.is_none() {
+            owned_text = format!(
+                "{}\n\n# The owner writes\n{text}",
+                crate::newproject_plan::seed(d, id)
+            );
+        }
+        crate::newproject_plan::contract(d, id, s.turns)
     } else if setup_chat {
         if s.adapter_session.is_empty() && s.turns == 0 {
             owned_text = format!(
@@ -1474,6 +1501,8 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             StepKind::PipelineReview
         } else if new_project_chat {
             StepKind::NewProject
+        } else if plan_chat {
+            StepKind::NewProjectPlan
         } else {
             StepKind::Chat
         },
@@ -1791,7 +1820,8 @@ pub fn tool_line(name: &str, summary: &str) -> String {
 
 /// End a session. A turn in flight is stopped. Idempotent.
 pub fn end(d: &Arc<Daemon>, id: u64, _who: &str) -> Result<(), String> {
-    d.store
+    let row = d
+        .store
         .owner_session(id)
         .map_err(|e| e.to_string())?
         .ok_or("no such session")?;
@@ -1802,6 +1832,9 @@ pub fn end(d: &Arc<Daemon>, id: u64, _who: &str) -> Result<(), String> {
     crate::release_setup::remove_checkout(d, id);
     crate::owneraction_help::remove_checkout(d, id);
     crate::newproject::remove_scratch(d, id);
+    if row.kind == crate::newproject_plan::KIND && row.state != "ended" {
+        crate::newproject_plan::on_end(d, id);
+    }
     if let Some(c) = d
         .owner_turns
         .lock()

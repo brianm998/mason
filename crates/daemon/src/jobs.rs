@@ -6777,7 +6777,10 @@ fn agent_job(c: &Ctx) {
         StepKind::Refine => "refine",
         StepKind::Judge => "judge",
         StepKind::Challenge => "challenge",
-        StepKind::ReleaseSetup | StepKind::NewProject | StepKind::OwnerActionHelp => "chat",
+        StepKind::ReleaseSetup
+        | StepKind::NewProject
+        | StepKind::NewProjectPlan
+        | StepKind::OwnerActionHelp => "chat",
     };
     // Only while the feedback it was written with is still there.
     let round_reason = if conflicts.is_some() {
@@ -6883,6 +6886,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Steps
             | StepKind::ReleaseSetup
             | StepKind::NewProject
+            | StepKind::NewProjectPlan
             | StepKind::OwnerActionHelp
             | StepKind::PipelineReview => String::new(),
         }
