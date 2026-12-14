@@ -25,6 +25,10 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
 ## Tests
 
 - **No timing assertions.** They go red when the machine is busy, which it usually is.
+- Deleting or renaming a test trips the weakening scan: in the same commit message and in the one
+  weakening question, name each removed test and the test (or deleted code) that replaces it; after
+  the owner waives, make no further commit or develop merge before `submit_change`, because a new
+  diff voids the waiver.
 - **Test fixtures must ad-hoc sign any binary they copy** (`codesign -s -`). If an unsigned
   Mach-O is deleted while macOS is scanning it, `syspolicyd` segfaults, and until launchd
   restarts it every new non-Apple process hangs at 0% CPU.
