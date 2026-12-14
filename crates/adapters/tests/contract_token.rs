@@ -23,6 +23,16 @@ fn spec(dir: &std::path::Path) -> (SessionSpec, ContractHandle) {
     c.serve(&dir.join("c.sock")).unwrap();
     let mut s = SessionSpec::new(StepKind::Explore, "go", dir);
     s.contract = Some(c.clone());
+    // A model endpoint on the loopback, which the netguard accepts in test mode.
+    for k in [
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_BASE_URL",
+        "OPENCODE_BASE_URL",
+        "COPILOT_PROVIDER_BASE_URL",
+        "GOOGLE_GEMINI_BASE_URL",
+    ] {
+        s.env.push((k.into(), "http://127.0.0.1:9".into()));
+    }
     (s, c)
 }
 
