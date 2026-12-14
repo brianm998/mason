@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s2822 exit test: the testing pause fast-tracks the tasks waiting in landing (#2811).
-# A real masond on a fake-host project with a long landing window and two tasks waiting in
+# A real masond on a fake-host project with landing paused and two tasks waiting in
 # landing; then, by the CLI:
 #  1. `mason testing-pause start` puts both tasks on the fast track (`test_immune` in `task show`);
 #  2. `mason testing-pause status` says it is on, with both tasks in the set;
@@ -104,6 +104,8 @@ TOML
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 
+# Landing is paused, so the tasks stay in the landing state, waiting.
+m pause --project alpha --mode landing --for 1h > /dev/null
 m task add "One" --project alpha --body "x" > /dev/null
 m task add "Two" --project alpha --body "x" > /dev/null
 end=$((SECONDS + 300))
