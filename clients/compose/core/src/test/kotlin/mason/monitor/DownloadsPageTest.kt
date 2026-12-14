@@ -29,7 +29,7 @@ class DownloadsPageTest {
             val e = c["expect"] as Map<String, Any?>
             assertEquals(e["header"], DownloadsRules.headerLine(d, other), name)
             assertEquals(e["tracking"], DownloadsRules.trackingLine(d), name)
-            assertEquals(e["asOf"], DownloadsRules.asOfText(d), name)
+            assertEquals(e["asOf"], DownloadsRules.asOfText(d, java.time.ZoneOffset.UTC), name)
             assertEquals(e["beforeNote"], DownloadsRules.beforeNote(d), name)
             assertEquals(e["toggleLabel"], DownloadsRules.toggleLabel(d.hidden_other, other), name)
             assertEquals(e["empty"], DownloadsRules.emptyText(d, other), name)
