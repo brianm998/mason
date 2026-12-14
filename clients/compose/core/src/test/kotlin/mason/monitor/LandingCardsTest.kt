@@ -124,4 +124,13 @@ class LandingCardsTest {
         assertEquals(2, LandingCards.holdLines(c).size)
         assertTrue(!LandingCards.isIdle(c))
     }
+
+    @Test
+    fun batchSizeCountsTheTasksTheBatchFormedWith() {
+        assertEquals("1 task", LandingCards.batchSizeText(BatchLine(id = 1, tasks = listOf(1L))))
+        assertEquals("12 tasks", LandingCards.batchSizeText(BatchLine(id = 1, tasks = (1L..12L).toList())))
+        val old = BatchLine(id = 1, members = (1L..3L).map { mason.v1.BatchMember(task = it) })
+        assertEquals("3 tasks", LandingCards.batchSizeText(old))
+        assertEquals("2 tasks", LandingCards.batchSizeText(BatchLine(id = 1), rows = 2))
+    }
 }

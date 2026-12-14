@@ -63,6 +63,24 @@ pub fn run(mut rest: Vec<String>, config_dir: &Path, data_dir: &Path) -> i32 {
     }
 }
 
+/// The distinct efforts the provider's tier mapping (built in, overlaid by its provider file)
+/// can send, in the order they are first used.
+pub(crate) fn configured_efforts(
+    p: mason_daemon::config::Provider,
+    config_dir: &Path,
+) -> Vec<String> {
+    let eff = mason_daemon::tiermap::effective(config_dir, p, "");
+    let mut out: Vec<String> = vec![];
+    for (_, _, e, _) in eff.mapping.rows() {
+        if let Some(x) = &e.effort {
+            if !out.contains(x) {
+                out.push(x.clone());
+            }
+        }
+    }
+    out
+}
+
 /// The adapter of `acct` for a session run by hand: `cli` is the agent's binary, `place` where
 /// a model account's server is.
 pub(crate) fn build(
@@ -255,9 +273,26 @@ fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32,
         desc.name,
         acct.billing.name()
     );
-    let report = smoke::run(adapter.as_ref(), &opts, Path::new("/tmp"))?;
-    print!("{}", report.render());
-    Ok(if report.accepted { 0 } else { 1 })
+    // Each effort the account's tier mapping can send (task 2793): a refused one is found here,
+    // not by a task. A mapping that names none runs the one session at the CLI's own effort.
+    let efforts = configured_efforts(acct.adapter, config_dir);
+    let mut code = 0;
+    if efforts.is_empty() {
+        let report = smoke::run(adapter.as_ref(), &opts, Path::new("/tmp"))?;
+        print!("{}", report.render());
+        return Ok(if report.accepted { 0 } else { 1 });
+    }
+    for e in &efforts {
+        opts.effort = Some(e.clone());
+        println!("--- effort {e}");
+        let report = smoke::run(adapter.as_ref(), &opts, Path::new("/tmp"))?;
+        print!("{}", report.render());
+        if !report.accepted || !report.effort_refused.is_empty() {
+            println!("effort {e}: FAIL (refused or not accepted)");
+            code = 1;
+        }
+    }
+    Ok(code)
 }
 
 #[cfg(test)]
