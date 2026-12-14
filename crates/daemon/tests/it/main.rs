@@ -191,6 +191,7 @@ mod loopback_secret;
 mod mason_check;
 mod minimal_protect;
 mod multi_agent;
+mod narrow_unmodelled;
 mod narrow_vacuous_whole;
 mod nested_run;
 mod net_outage;
