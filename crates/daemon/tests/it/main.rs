@@ -366,6 +366,7 @@ mod update_release;
 mod usage;
 mod usage_resumed;
 mod version_flag;
+mod wait_then_retry;
 mod waits_snapshot;
 mod weakening_answer;
 mod weakening_reask;
