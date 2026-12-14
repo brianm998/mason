@@ -485,6 +485,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.monitor-macos-store]
+description = "An App Sandbox build of the macOS monitor for TestFlight for macOS beside the notarized dmg: it finds the daemon through a bookmark to the data folder the owner picks once, the store updates it (no in-app monitor update), and Open session copies the mason task open line"
+swift = "done"
+compose = "n/a"
+platform_reason = "The App Sandbox and TestFlight for macOS are Apple platform features; Compose ships as .deb and .msi"
+ios = "n/a"
+android = "n/a"
+android_reason = "A Mac App Store build has no Android counterpart"
+
 [feature.daemon-update]
 description = "A banner when masond is behind its update channel, with an owner's button that updates it and says how far along it is"
 swift = "done"
