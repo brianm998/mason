@@ -10,7 +10,9 @@ The rule (every `src/*.rs` but `lib.rs`/`main.rs` and every `src/<dir>/mod.rs`; 
 `tests/it/*.rs` but `main.rs`) lives in `mason-modlist`, which the build scripts and
 `affected::dir_target` share. The generated file defines a macro that expands to the `mod` items,
 so the files are found next to `lib.rs`/`main.rs` and a file's own submodules keep their place
-(`#[path]` would make `jobs.rs` look for its children beside itself). `it` has its own crate
-because a daemon build script that watches `tests/it` reruns on every test edit and cargo then
-rebuilds the daemon library. Rejected: a proc macro (a new file would not rebuild the target).
-`fold_recheck_beats.rs` moved out of `tests/it/` so the rule needs no exclusion list.
+(`#[path]` would make `jobs.rs` look for its children beside itself). The generator for `it` is
+a dev-dependency of the daemon, so its watch on `tests/it` belongs to a separate Cargo package.
+The integration target and its existing `cargo test -p mason-daemon --test it` callers stay in
+place. The build script watches the directory for additions and removals. A proc macro would
+need a separate way to tell Cargo when a file appears. `fold_recheck_beats.rs` moved beside
+its standalone target so discovery has no per-file exclusions.

@@ -6,7 +6,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -p mason-modlist
 cargo test -p mason-daemon --test it module_list::
-cargo test -p mason-daemon --test fold_recheck_beats --no-run
+standalone=$(cargo test -p mason-daemon --test fold_recheck_beats -- --list --format terse)
+if ! grep -Eq '^fold_recheck_beats::a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall: test$' <<< "$standalone"; then
+  echo "FAIL: standalone fold_recheck_beats target did not register its test" >&2
+  exit 1
+fi
 # No hand-kept `mod` line is left in either list.
 if grep -Eq '^(pub )?mod [a-z0-9_]+;' crates/daemon/src/lib.rs; then
   echo "FAIL: crates/daemon/src/lib.rs has a hand-written mod line" >&2

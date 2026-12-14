@@ -25,26 +25,33 @@ fn every_file_in_tests_it_is_a_module_of_the_it_binary() {
         .iter()
         .map(|s| s.to_string())
         .collect();
+    assert_eq!(generated.len(), mason_it_modules::MODULES.len());
     assert_eq!(generated, files, "the generated list and the directory differ");
-    // The compiled binary: the module of every test it lists is a file, and `main.rs` is no module.
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--list", "--format", "terse"])
         .output()
         .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "listing integration tests failed with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
     let listed: BTreeSet<String> = text
         .lines()
         .filter_map(|l| l.strip_suffix(": test"))
-        .filter_map(|n| n.split("::").next())
+        .map(|n| n.split_once("::").expect("test must belong to a module").0)
+        .filter(|m| *m != "support")
         .map(String::from)
         .collect();
-    assert!(listed.contains("module_list"), "{text}");
-    for m in &listed {
-        // `support` is the shared harness, which holds no tests of its own to run here.
-        assert!(
-            files.contains(m) || m == "support",
-            "module `{m}` is compiled but is no file of tests/it"
-        );
+    let unexpected: Vec<_> = listed.difference(&files).collect();
+    assert!(unexpected.is_empty(), "unexpected test modules: {unexpected:?}");
+    // Unix-only suites are present in the generated inventory on every platform.
+    #[cfg(unix)]
+    {
+        let missing: Vec<_> = files.difference(&listed).collect();
+        assert!(missing.is_empty(), "missing compiled test modules: {missing:?}");
     }
 }
 
@@ -63,5 +70,6 @@ fn every_source_file_of_the_daemon_is_a_module_of_the_library() {
         .iter()
         .map(|s| s.to_string())
         .collect();
+    assert_eq!(generated.len(), mason_daemon::DAEMON_MODULES.len());
     assert_eq!(generated, files, "the generated list and src/ differ");
 }

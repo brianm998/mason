@@ -12,7 +12,7 @@ use std::path::Path;
 
 /// Text that a directory target's `main.rs` holds when its module list is generated. Narrowing
 /// then lists the modules from the directory instead of from `mod` lines.
-pub const GENERATED_MARKER: &str = "mason_it_modules::it_modules!";
+pub const GENERATED_MARKER: &str = "mason_it_modules::it_modules!();";
 
 /// The modules of a library's `src/`, given paths relative to it: every `name.rs` except `lib.rs`
 /// and `main.rs`, and every `name/mod.rs`. Sorted, without duplicates.
@@ -57,11 +57,12 @@ fn listing(dir: &Path) -> io::Result<Vec<String>> {
         let Some(name) = e.file_name().to_str().map(String::from) else {
             continue;
         };
-        if e.file_type()?.is_dir() {
-            if e.path().join("mod.rs").is_file() {
+        let path = e.path();
+        if path.is_dir() {
+            if path.join("mod.rs").is_file() {
                 out.push(format!("{name}/mod.rs"));
             }
-        } else {
+        } else if path.is_file() {
             out.push(name);
         }
     }

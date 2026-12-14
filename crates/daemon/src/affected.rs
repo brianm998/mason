@@ -208,7 +208,10 @@ fn dir_target(
     let dir = t.src.strip_suffix("/main.rs")?;
     let main = read(&t.src)?;
     let mut names: Vec<String> = vec![];
-    if main.contains(mason_modlist::GENERATED_MARKER) {
+    if main
+        .lines()
+        .any(|line| line.trim() == mason_modlist::GENERATED_MARKER)
+    {
         let prefix = format!("{dir}/");
         names = mason_modlist::test_modules_of(
             files.iter().filter_map(|f| f.strip_prefix(&prefix)),
@@ -2663,8 +2666,9 @@ mod tests {
         // No `mod` line anywhere in `main.rs`: the modules are the files beside it.
         assert_eq!(names, ["a", "b"]);
         // A new file is a module with no other edit.
+        let map = with_dir_map(&fx);
         let new = "crates/top/tests/it/c.rs";
-        fx.files.insert(new.into(), "#[test]\nfn three() {}\n".into());
+        fx.edit(new, "#[test]\nfn three() {}\n");
         let files: Vec<String> = fx.files.keys().cloned().collect();
         let read = |p: &str| fx.files.get(p).cloned();
         let names: Vec<String> = module_texts(&t, &files, &read)
@@ -2672,8 +2676,8 @@ mod tests {
             .map(|(n, _)| n)
             .collect();
         assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(fx.lines(&[new], Some(&map)), ["-p top --test it -- c::"]);
         // A changed `a.rs` selects module `a` only, not the binary whole.
-        let map = with_dir_map(&fx);
         fx.edit(
             "crates/top/tests/it/a.rs",
             "#[test]\nfn one() {\n    leaf::shapes::area();\n    let _x = 1;\n}\n",
