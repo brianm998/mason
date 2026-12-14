@@ -306,6 +306,7 @@ fn enc_task(w: &mut W, t: &Task) {
         route,
         explore_returns,
         approved,
+        approved_text,
         force_explore,
         refine,
         split_into,
@@ -347,6 +348,10 @@ fn enc_task(w: &mut W, t: &Task) {
     w.opt(route, enc_route);
     w.u32(*explore_returns);
     w.bool(*approved);
+    w.opt(approved_text, |w, (t, b)| {
+        w.str(t);
+        w.str(b);
+    });
     w.bool(*force_explore);
     w.opt(refine, enc_refine);
     w.seq(split_into.len(), split_into.iter(), |w, t| w.u64(t.0));
@@ -391,6 +396,7 @@ fn dec_task(r: &mut Rd) -> R<Task> {
         route: r.opt(dec_route)?,
         explore_returns: r.u32()?,
         approved: r.bool()?,
+        approved_text: r.opt(|r| Ok((r.str()?, r.str()?)))?,
         force_explore: r.bool()?,
         refine: r.opt(dec_refine)?,
         split_into: r.vec(|r| Ok(TaskId(r.u64()?)))?,
@@ -466,6 +472,7 @@ fn enc_build(w: &mut W, b: &BuildRecord) {
         cancel_reason,
         visibility,
         observed,
+        ci_override,
     } = b;
     w.u64(id.0);
     w.u64(project.0);
@@ -536,6 +543,7 @@ fn enc_build(w: &mut W, b: &BuildRecord) {
     w.str(cancel_reason);
     enc_vis(w, visibility);
     w.str(observed);
+    w.str(ci_override);
 }
 
 fn dec_build(r: &mut Rd) -> R<BuildRecord> {
@@ -597,6 +605,7 @@ fn dec_build(r: &mut Rd) -> R<BuildRecord> {
         cancel_reason: r.str()?,
         visibility: dec_vis(r)?,
         observed: r.str()?,
+        ci_override: r.str()?,
     })
 }
 
