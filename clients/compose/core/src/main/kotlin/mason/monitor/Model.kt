@@ -364,6 +364,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** The panel's width before text-zoom scaling; always inside the token limits. */
     var sidebarBase by mutableStateOf(clampSidebar(prefs.double(KEY_SIDEBAR) ?: MasonTokens.sizeSidebarWidth.toDouble()))
         private set
+    /** The left panel is hidden (View > Hide Sidebar); the stored width is kept. */
+    var sidebarHidden by mutableStateOf(prefs.bool(KEY_SIDEBAR_HIDDEN) ?: false)
+        private set
     var muted by mutableStateOf(prefs.bool(KEY_MUTE) ?: false)
         private set
     /** The task graph's card size step and orientation; both are kept in the preferences. */
@@ -693,6 +696,20 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         prefs.setDouble(KEY_SIDEBAR, c)
     }
 
+    /** Hides or shows the left panel and stores the choice; the width is untouched. */
+    fun toggleSidebar() {
+        sidebarHidden = !sidebarHidden
+        prefs.setBool(KEY_SIDEBAR_HIDDEN, sidebarHidden)
+    }
+
+    /** The menu item and tooltip text for the toggle. */
+    val sidebarToggleTitle: String get() = if (sidebarHidden) "Show Sidebar" else "Hide Sidebar"
+
+    /** Shows the panel before an action that navigates inside it. */
+    fun showSidebar() {
+        if (sidebarHidden) toggleSidebar()
+    }
+
     private var cardWidths by mutableStateOf(mapOf<String, Double>())
 
     /** A landing card's width: the project's own when it was dragged, else a bit wider than the panel. */
@@ -775,6 +792,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** Clicking a tile expands its section and scrolls to it. */
     fun reveal(state: String) {
         setExpanded(state, true)
+        showSidebar()
         scrollTarget = state
     }
 
@@ -1942,6 +1960,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val KEY_GRAPH_VERTICAL = "graphVertical"
         const val KEY_HIDDEN_VOLUMES = "disk.hidden"
         const val KEY_SIDEBAR = "sidebarWidth"
+        const val KEY_SIDEBAR_HIDDEN = "sidebarHidden"
         /** Text zoom stops scaling the panel here, as before. */
         const val SIDEBAR_SCALE_CAP = 1.5
         fun clampSidebar(w: Double): Double =

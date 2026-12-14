@@ -380,33 +380,80 @@ fn pr_batch_red_checks_go_to_the_ladder_and_a_required_approval_is_waited_for() 
     let w = pr_world("pr-batch", true, false);
     let ok = w.task("fine", &[("x/ok.txt", "1")]);
     let bad = w.task("breaks checks", &[("red.integration", "x")]);
-    // The culprit is found by bisection over pull requests; then the clean one waits for an approval.
-    wait_for("the culprit to be sent back", 120, || {
-        w.sent_back(bad).is_some()
-    });
-    wait_for("the alert that an approval is wanted", 60, || {
-        mason_daemon::attention::alerts_now(&w.d)
-            .iter()
-            .any(|(_, k, t)| k == "needs_you" && t.contains("waiting for an approval"))
-    });
-    assert!(!w.landed(ok), "it must wait for the approval");
-    // The reviewer approves the open pull request.
     let dir = w.s.root.path().join("host-state");
-    wait_for("the good PR to be approved and merged", 60, || {
-        for n in 1..=prs(&w) as u64 {
-            mason_adapters::fakehost::FakeHost::approve(&dir, n);
-        }
-        w.landed(ok)
-    });
-    assert!(w.on_main("x/ok.txt") && !w.on_main("red.integration"));
-    wait_for("every branch to be deleted", 30, || {
-        remote_branches(&w.s).is_empty()
-    });
-    wait_for("the alert to clear", 30, || {
-        !mason_daemon::attention::alerts_now(&w.d)
+    let report = || {
+        let mut records: Vec<_> = std::fs::read_dir(dir.join("prs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        records.sort();
+        let records: Vec<_> = records
             .iter()
-            .any(|(_, _, t)| t.contains("waiting for an approval"))
-    });
+            .map(|path| (path.file_name(), std::fs::read_to_string(path)))
+            .collect();
+        format!(
+            "{}\n{}\nalerts: {:?}\nrefs: {:?}\nfake host PR files: {records:#?}",
+            describe_task(&w.d, ok),
+            describe_task(&w.d, bad),
+            mason_daemon::attention::alerts_now(&w.d),
+            remote_branches(&w.s),
+        )
+    };
+    // The culprit is found by bisection over pull requests; then the clean one waits for an approval.
+    wait_for_reporting(
+        "the culprit to be sent back",
+        120,
+        || w.sent_back(bad).is_some(),
+        report,
+    );
+    let mut review_alert = None;
+    wait_for_reporting(
+        "the alert that an approval is wanted",
+        60,
+        || {
+            review_alert = mason_daemon::attention::alerts_now(&w.d)
+                .into_iter()
+                .find_map(|(key, kind, text)| {
+                    if kind != "needs_you" {
+                        return None;
+                    }
+                    let number = text
+                        .strip_prefix("scratch: pull request #")?
+                        .strip_suffix(" is waiting for an approval")?
+                        .parse::<u64>()
+                        .ok()?;
+                    Some((key, number))
+                });
+            review_alert.is_some()
+        },
+        report,
+    );
+    let (alert_key, number) = review_alert.unwrap();
+    assert!(w.sent_back(ok).is_none(), "{}", report());
+    assert!(!w.landed(ok), "it must wait for the approval");
+    assert!(!w.on_main("x/ok.txt"), "{}", report());
+    mason_adapters::fakehost::FakeHost::approve(&dir, number);
+    wait_for_reporting("the good PR to land", 60, || w.landed(ok), report);
+    assert!(w.sent_back(ok).is_none(), "{}", report());
+    assert!(w.on_main("x/ok.txt") && !w.on_main("red.integration"));
+    wait_for_reporting(
+        "every candidate ref to clear",
+        30,
+        || remote_branches(&w.s).is_empty() && w.d.store.open_refs("scratch").unwrap().is_empty(),
+        report,
+    );
+    wait_for_reporting(
+        "the review alert to clear",
+        30,
+        || {
+            !mason_daemon::attention::alerts_now(&w.d)
+                .iter()
+                .any(|(key, _, _)| key == &alert_key)
+        },
+        report,
+    );
 }
 
 /// A red batch pull request reaches the task's detail as links: the pull request and each

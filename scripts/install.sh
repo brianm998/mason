@@ -7,11 +7,12 @@
 #   bash install.sh [--version X.Y.Z] [--prefix DIR] [--base-url URL] [--profile|--no-profile]
 #
 # --base-url (or MASON_RELEASE_URL) is a folder holding mason-<version>-<target>.tar.gz and
-# SHA256SUMS; https://, http:// and file:// all work, which is how the test runs against a local
-# fake release. A checksum that does not match stops the install before anything is copied.
+# SHA256SUMS; https:// and file:// work (http:// is refused), and file:// is how the test runs
+# against a local fake release. A checksum that does not match stops the install before anything is copied.
 #
 # Signatures: the release publishes SHA256SUMS.minisig, made with the owner's minisign key. Once
-# that key is pinned below (PINNED_PUBKEY), or given as MASON_MINISIGN_PUBKEY, the install is
+# that key is pinned below (PINNED_PUBKEY), or, for a file:// base URL only, given as
+# MASON_MINISIGN_PUBKEY (ignored with any other base URL), the install is
 # REFUSED unless minisign is installed and the signature verifies; an unsigned release, a bad
 # signature and a missing minisign all stop it. While the placeholder is still pinned and no key
 # is given, it says plainly that the signature was NOT verified. The placeholder is never used as
@@ -176,6 +177,10 @@ maybe_profile() {
   esac
 }
 
+case "$base_url" in
+  http://*) die "an http:// base URL is refused: use https:// (or file:// for a local release)" ;;
+esac
+
 t=$(target)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/mason-install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -199,8 +204,13 @@ fetch "$release_dir/$archive" "$tmp/$archive" || die "could not download $releas
 fetch "$release_dir/SHA256SUMS" "$tmp/SHA256SUMS" || die "could not download $release_dir/SHA256SUMS; refusing to install what cannot be checked"
 
 # The signature comes first: nothing in SHA256SUMS is believed until it verifies.
-key="${MASON_MINISIGN_PUBKEY:-$PINNED_PUBKEY}"
-if [ "$key" = "$PUBKEY_PLACEHOLDER" ] && [ -z "${MASON_MINISIGN_PUBKEY:-}" ]; then
+override="${MASON_MINISIGN_PUBKEY:-}"
+case "$base_url" in
+  file://*) ;;
+  *) [ -z "$override" ] || say "MASON_MINISIGN_PUBKEY is ignored: it counts only with a file:// base URL"; override="" ;;
+esac
+key="${override:-$PINNED_PUBKEY}"
+if [ "$key" = "$PUBKEY_PLACEHOLDER" ] && [ -z "$override" ]; then
   say "signature NOT verified: no signing key is pinned yet. The checksum below only matches the release's own checksum file"
 else
   case "$key" in

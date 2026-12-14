@@ -1270,7 +1270,7 @@ fn wait_open(c: &Ctx) -> Result<(), ()> {
     wait_open_as(c, false)
 }
 
-/// The text a provider wait shows for a hold: "paused by brian since Sat 03:58 UTC", "budget".
+/// The text a provider wait shows for a hold: "paused by brian since Sat 03:58", "budget".
 fn hold_reason(h: &mason_store::AccountHold) -> String {
     match h.kind.as_str() {
         "manual" if !h.why.is_empty() => h.why.clone(),
@@ -6224,7 +6224,7 @@ fn change_validator(
                     && w.holds == crate::config::Holds::Review
                     && w.waived.as_ref().is_some_and(|f| {
                         crate::selfguard::submission_hash(&wt, &base_ref, &w.base, "HEAD")
-                            .is_ok_and(|h| f(&h))
+                            .is_ok_and(|h| f(&h, &found))
                     });
                 if waived {
                     // The owner waived exactly this diff (#1600): accepted, findings kept.
@@ -6234,17 +6234,14 @@ fn change_validator(
                         .collect();
                     let _ = std::fs::write(
                         &w.note_file,
-                        format!(
-                            "Findings the owner waived for this exact diff:\n{}\n",
-                            list.join("\n")
-                        ),
+                        format!("Findings the owner waived:\n{}\n", list.join("\n")),
                     );
                 } else if !found.is_empty() {
                     match w.holds {
                         crate::config::Holds::Review => {
                             for f in &found {
                                 problems.push(format!(
-                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive this exact diff (any later commit, including a merge from the base, voids the waiver and needs a new one; after a waiver submit without merging unless a conflict needs it)",
+                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive these findings (a waiver covers exactly the removals it listed: a merge from the base or a commit that adds no new or larger removal keeps it, a new or larger removal needs a new answer)",
                                     crate::selfguard::describe_finding(f)
                                 ));
                             }
@@ -6392,13 +6389,17 @@ struct WeakeningCheck {
     waived: Option<Waived>,
 }
 
-/// Asked with the hash of the submitted diff: is there an owner-approved waiver for exactly it?
-type Waived = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Asked with the hash of the submitted diff and its findings: does an owner-approved waiver
+/// cover them (the same diff, or every finding listed in the waiver, #2794)?
+type Waived = Arc<dyn Fn(&str, &[crate::protect::Finding]) -> bool + Send + Sync>;
 
 /// The waiver lookup for a task: the owner-approved hold for the same diff hash.
 fn waiver_of(d: &Arc<Daemon>, task: TaskId) -> Waived {
     let d = d.clone();
-    Arc::new(move |hash| crate::selfguard::waiver_covers(&d, task, hash))
+    Arc::new(move |hash, found| {
+        crate::selfguard::waiver_covers(&d, task, hash)
+            || crate::selfguard::waiver_covers_findings(&d, task, found)
+    })
 }
 
 /// The agent CLI for this project's provider, under the step host and, if the
@@ -7121,6 +7122,27 @@ fn agent_job(c: &Ctx) {
 
 /// Conclude the step with how its session ended.
 fn conclude_session(c: &Ctx, kind: StepKind, done: Session, dir: &Path) {
+    // Stopped at the task's budget: not a failure. The session's tokens are recorded; the task
+    // waits on the budget card. A review cannot ask, so its step ends and the next
+    // question-capable start is held.
+    if let Some(hit) = done.budget {
+        if !matches!(
+            done.report.end,
+            StepEnd::Accepted { .. } | StepEnd::Asked { .. }
+        ) && !crate::task_budget::hold_after_stop(c, hit)
+        {
+            return c.fail(format!(
+                "stopped: the task's budget was reached ({}: {} of {})",
+                hit.0, hit.1, hit.2
+            ));
+        }
+        if !matches!(
+            done.report.end,
+            StepEnd::Accepted { .. } | StepEnd::Asked { .. }
+        ) {
+            return;
+        }
+    }
     match done.timeout {
         Some(note) => {
             if kind == StepKind::Develop {
@@ -7154,6 +7176,8 @@ struct SessionInput<'a> {
 struct Session {
     report: StepReport,
     timeout: Option<String>,
+    /// The session was stopped at a task-budget limit (task 2416).
+    budget: Option<crate::task_budget::Hit>,
 }
 
 /// The name of a session's socket and hosts: one per step run, and one more for a second
@@ -7669,12 +7693,19 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             }
         }));
     }
-    if !c.alt {
-        let (d, run) = (c.d.clone(), c.run);
+    // The task's budget, enforced while the session runs (task 2416): alt sessions count too.
+    let budget_guard = crate::task_budget::Guard::for_task(&c.d, c.task);
+    {
+        let (d, run, alt) = (c.d.clone(), c.run, c.alt);
+        let guard = budget_guard.clone();
         let api = c.d.accounts.iter().any(|a| {
             a.name == c.project.account && matches!(a.billing, crate::providers::Billing::Api)
         });
         spec.on_tokens = Some(Arc::new(move |stream, t| {
+            guard.watch(&d, stream, t);
+            if alt {
+                return;
+            }
             d.progress_tokens(
                 run,
                 stream,
@@ -7774,7 +7805,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             runner.run(spec.clone(), &contract)
         }
     };
-    let Some(mut report) = settle_all(c, &runner, first, &spec, &contract, &rec) else {
+    let Some(mut report) = settle_all(c, &runner, first, &spec, &contract, &rec, &budget_guard)
+    else {
         if c.agent_wait.load(Ordering::SeqCst) {
             keep_note();
             contract.shutdown();
@@ -7788,7 +7820,10 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // after a timeout (more model would not be more time), a hold (a wait) or a
     // question (the owner's turn). An empty ladder never retries.
     let mut tries = 0;
-    while tries < agent.max_retries && worth_a_stronger_model(&report.end) {
+    while tries < agent.max_retries
+        && budget_guard.tripped().is_none()
+        && worth_a_stronger_model(&report.end)
+    {
         let Some(next) = mason_definition::builtin::next_up(&agent.ladder, spec.model.as_deref())
         else {
             break;
@@ -7804,7 +7839,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         }
         rec.write(c, "retry", &spec);
         let again = runner.run(spec.clone(), &contract);
-        let Some(r) = settle_all(c, &runner, again, &spec, &contract, &rec) else {
+        let Some(r) = settle_all(c, &runner, again, &spec, &contract, &rec, &budget_guard) else {
             if c.agent_wait.load(Ordering::SeqCst) {
                 keep_note();
                 contract.shutdown();
@@ -7849,11 +7884,13 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         return Some(Session {
             report,
             timeout: Some(note),
+            budget: None,
         });
     }
     Some(Session {
         report,
         timeout: None,
+        budget: budget_guard.tripped(),
     })
 }
 
@@ -8173,6 +8210,7 @@ fn settle_all(
     spec: &SessionSpec,
     contract: &ContractHandle,
     rec: &LaunchRec,
+    budget: &crate::task_budget::Guard,
 ) -> Option<StepReport> {
     use crate::hostloss as hl;
     let root = c.d.cfg.hosts_dir();
@@ -8204,6 +8242,11 @@ fn settle_all(
     // What a lost session's commands were waiting on, for the note that continues it.
     let mut queued_note: Option<String> = None;
     loop {
+        // Stopped at the task's budget (task 2416): the loss is the stop's, not a failure to
+        // restart from.
+        if budget.tripped().is_some() {
+            return Some(report);
+        }
         // The CLI never ran (s1287): not an attempt, not a failure, nothing to retry. The
         // project is held, and the step waits for it (`run_inner`).
         if let Some(said) = crate::agentbin::could_not_start(&report.end) {
@@ -9197,6 +9240,7 @@ fn record_flaky(c: &Ctx, tests: &[String], except: &[String]) {
             c.task.0,
             c.d.task_project_name(c.task).as_deref(),
             crate::daemon::now_ms(),
+            false,
         );
     }
     let flaked: Vec<String> = tests
@@ -10643,7 +10687,9 @@ mod tests {
                 base: "main".into(),
                 holds: crate::config::Holds::Review,
                 note_file: note.clone(),
-                waived: Some(Arc::new(move |h| w.lock().unwrap().as_deref() == Some(h))),
+                waived: Some(Arc::new(move |h, _| {
+                    w.lock().unwrap().as_deref() == Some(h)
+                })),
             }),
             None,
             Default::default(),
@@ -11332,6 +11378,16 @@ fn stale_weakening_why(c: &Ctx) -> Option<String> {
     .ok()?;
     if crate::selfguard::waiver_covers_at(&c.d, c.task, &head, &hash) {
         return None;
+    }
+    if let Ok((found, _)) = crate::selfguard::submission_scan(
+        &c.project.path,
+        &c.project.base_ref(),
+        &c.project.base,
+        &head,
+    ) {
+        if crate::selfguard::waiver_covers_findings(&c.d, c.task, &found) {
+            return None;
+        }
     }
     let hold =
         c.d.store

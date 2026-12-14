@@ -385,7 +385,13 @@ pub fn pass(d: &Arc<Daemon>, now: u64) -> Pass {
             .collect();
         for s in slowdowns(&mine, now, &cfg.th) {
             p.found += 1;
-            let f = slowdown_finding(&owner, &s, &candidates(&changes, s.start), &cfg.th);
+            let f = slowdown_finding(
+                &owner,
+                &s,
+                &candidates(&changes, s.start),
+                &cfg.th,
+                crate::localtime::offset_min_at(s.start),
+            );
             let same = |r: &&FindingRow| {
                 r.project == f.project && r.rule == f.rule && r.subject == f.subject
             };
