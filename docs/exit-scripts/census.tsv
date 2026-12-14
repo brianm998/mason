@@ -889,6 +889,7 @@ s2553.sh	cargo+text	-p mason-adapters --lib "$t" 2>&1) || { echo "$out"; exit 1;
 s2554.sh	cargo-manifest	-p mason-core --lib -- provider_pause a_paused_provider 2>&1) || { echo "$out" >&2; exit 1; }	-	n	n	-	-
 s2557.sh	e2e	-	func describeNamed ;; feature.control-pending ;; pendingLabel(kind: "provider"	n	n	-	-
 s256.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the admission decision" -p mason-daemon --lib -- admission_tests ;; run "the definition key" -p mason-definition --lib -- an_admission_table	-	n	n	-	cargo via helper function
+s2560.sh	cargo-manifest	-p mason-daemon --test it narrow_unmodelled ;; -p mason-daemon --lib covtext::tests::a_pub_use_swap ;; -p mason-daemon --lib exitcov::tests::a_use_or_mod_hunk	-	n	n	-	-
 s2561.sh	text-lint	-	fun setStandingApproval ;; fun clearStandingApproval ;; Settings > Approvals ;; detail:\$task:always-allow ;; settings:approvals:\${grant.project}:off ;; Section("Approvals")	n	n	-	-
 s2563.sh	cargo-manifest	-p mason-daemon --lib gates	-	n	n	-	-
 s2567.sh	cargo-manifest	-p mason-adapters --test github -- a_run_adopted_after_a_restart an_earlier_run_on_a_reused_ref a_cancelled_run_of_the_s	-	n	n	-	-
