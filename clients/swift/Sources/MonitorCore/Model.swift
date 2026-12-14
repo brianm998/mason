@@ -65,6 +65,8 @@ public final class MonitorModel {
     public let disk: DiskModel
     public var taskDetail: TaskDetailView? { didSet { linkRevision &+= 1 } }
     public var landing: LandingView?
+    /// The project to reveal on the next visit from the Home preview.
+    public var landingFocus: String?
     public var landed: LandedView?
     /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
     public var taskGraph: TaskGraphView?
@@ -643,11 +645,18 @@ public final class MonitorModel {
     private func navigate(_ f: (inout NavHistory, Double) -> Void) {
         let before = history.visit
         f(&history, liveScroll)
-        if history.visit != before { liveScroll = history.restore }
+        if history.visit != before {
+            liveScroll = history.restore
+            if page != .landing { landingFocus = nil }
+        }
         subscribe?()
     }
 
     public func go(_ p: Page) { navigate { $0.go(p, scroll: $1) } }
+    public func openLanding(project: String) {
+        landingFocus = project
+        go(.landing)
+    }
     public func goBack() { navigate { $0.goBack(scroll: $1) } }
     public func goForward() { navigate { $0.goForward(scroll: $1) } }
     public func goHome() { navigate { $0.goHome(scroll: $1) } }
