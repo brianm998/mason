@@ -351,6 +351,7 @@ mod state_shows_wait;
 mod step_phases;
 mod stop;
 mod store_full;
+mod store_snapshot;
 mod stuck;
 mod submit_branch;
 mod submit_gate;
