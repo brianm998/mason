@@ -64,7 +64,11 @@ fn an_open_owner_action_task_is_stuck_counted_listed_and_alerted() {
     assert_eq!(a.len(), 1, "{a:?}");
     assert_eq!(a[0].0, format!("owner_action:{}", t.0));
     assert_eq!(a[0].1, "needs_you");
-    assert!(a[0].2.contains("2 of 2 steps left, next SECRETS"), "{}", a[0].2);
+    assert!(
+        a[0].2.contains("2 of 2 steps left, next SECRETS"),
+        "{}",
+        a[0].2
+    );
     let g = mason_daemon::task_graph_view::task_graph(&ctx, "scratch");
     let node = g.nodes.iter().find(|n| n.id == t.0).unwrap();
     assert_eq!(node.status, "problem", "{node:?}");
@@ -80,7 +84,11 @@ fn a_ticked_task_leaves_the_pile_in_the_grace_and_a_paused_one_is_never_in_it() 
         let ctx = Ctx::new(&d, &w);
         assert_eq!(stuck_count(&ctx), 1);
         assert_eq!(
-            ctx.home("").attention[0].owner_action.as_ref().unwrap().done,
+            ctx.home("").attention[0]
+                .owner_action
+                .as_ref()
+                .unwrap()
+                .done,
             1
         );
     }
