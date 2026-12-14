@@ -312,7 +312,7 @@ impl Drop for RunMark {
 }
 
 /// The keys an option's action carries.
-const ACTION_KEYS: [&str; 21] = [
+const ACTION_KEYS: [&str; 22] = [
     "action",
     "step",
     "note",
@@ -334,6 +334,7 @@ const ACTION_KEYS: [&str; 21] = [
     "old",
     "new",
     "hash",
+    "queue",
 ];
 
 fn pick_keys(o: &Value) -> Value {
@@ -454,9 +455,10 @@ pub fn build_card_with(
                 };
                 CardOption {
                     label: format!(
-                        "{}{}",
+                        "{}{}{}",
                         truncate(o["label"].as_str().unwrap_or("").trim(), OPTION_MAX),
-                        dup_mark(o, open)
+                        dup_mark(o, open),
+                        wait_mark(o)
                     ),
                     recommended: o["recommended"].as_bool() == Some(true),
                     who: mason_adapter_api::card::option_who(!owner_steps.is_empty(), &names),
@@ -492,6 +494,30 @@ pub const NO_VERDICT: &str = "the session ended without a verdict";
 /// submission with options reads as the card; an older one as its single verdict.
 pub fn card_text(task: u64, id: u64, verdict: &str, a: &Value) -> String {
     card_text_with(task, id, verdict, a, &[])
+}
+
+/// A compound option's `wait_for` the label does not name: " (after #N lands)" (task 2725).
+fn wait_mark(o: &Value) -> String {
+    if o["actions"].as_array().is_none_or(|l| l.len() <= 1) {
+        return String::new();
+    }
+    let label = o["label"].as_str().unwrap_or("");
+    crate::diagcause::waits_of(o)
+        .into_iter()
+        .filter(|n| !label_names(label, *n))
+        .map(|n| format!(" (after #{n} lands)"))
+        .collect()
+}
+
+/// Whether `label` names task `n` (`#n` not followed by another digit).
+fn label_names(label: &str, n: u64) -> bool {
+    let key = format!("#{n}");
+    label.match_indices(&key).any(|(i, _)| {
+        !label[i + key.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    })
 }
 
 /// What a `file_task` option says when it duplicates an open task.
@@ -722,7 +748,10 @@ pub fn prompt(
          # git diff --stat against the base\n{diffstat}\n\n\
          # Open or recently landed tasks that may cover this (wait on one instead of filing a duplicate)\n{related}\n\n\
          If one of them covers the cause, the fix-later action is `wait_for` on it (or a `retry` \
-         whose note names it), not `file_task`.\n",
+         whose note names it), not `file_task`. The state of each is in brackets: `wait_for` only a task \
+         that is queued or started; for a proposed one recommend queuing it (a `wait_for` on a \
+         proposed task is marked so that the owner's answer queues it first); for a landed one, \
+         just `retry`; a canceled or failed one is never waited for.\n",
         related = if related.is_empty() {
             "(none)".to_string()
         } else {
@@ -1166,9 +1195,12 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
         crate::recovery::record_handoff(d, task, &a);
         return;
     }
-    let (verdict, rec_args) = recommended(&a);
     let now = now_ms();
     let Ok(w) = d.world() else { return };
+    // A `wait_for` on a task that cannot be waited for is made right before the card is built
+    // and before the recommendation is decided (task 2725).
+    let a = crate::diagcause::fix_options(task.0, &a, &w, &|t| crate::diagcause::can_queue(d, t)).0;
+    let (verdict, rec_args) = recommended(&a);
     let Some(t) = w.tasks.get(&task) else { return };
     let failed_at = t.state_entered_at.0;
     // A task that is stuck, not failed, has no card to answer: only the fixes aimed at it apply,
@@ -1209,7 +1241,9 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
         auto_retry_pending: crate::autoretry::pending(d, t),
         // An option the owner acts on is never applied by itself (task 2511).
         card_only: crate::recovery::card_only(d, task.0, failed_at)
-            || recommended_who(&a).owner_acts(),
+            || recommended_who(&a).owner_acts()
+            // Queuing a proposed task is the owner's to choose.
+            || rec_args.to_string().contains("\"queue\":true"),
         repaired_before: crate::recovery::repaired_before(d, task.0, &signature),
         red_base_safe: false,
         signature_retried: retried_signature(
@@ -1501,7 +1535,7 @@ pub fn apply_args_by(
         },
         "apply_patch" => crate::second_stage::apply_patch(d, task, a),
         "land_now" => crate::diagcause::land_now(d, task, a),
-        "wait_for" => crate::diagcause::wait_for(d, task, a),
+        "wait_for" => crate::diagcause::wait_for_by(d, task, a, by),
         "open_session" => crate::diagcause::open_session(d, task, a),
         _ => Err("this diagnosis has nothing to apply: decide yourself, or dismiss it".into()),
     }
@@ -1598,6 +1632,23 @@ pub fn answer_card(
 ) -> Result<(), String> {
     use crate::attention::with_context;
     still_pending(d, row)?;
+    // A blocker's state may have changed since the card was written: carry out the card as it is
+    // now, or say that it changed (task 2725).
+    let fresh = refresh_card(d, row);
+    let row = match &fresh {
+        Some(r) if picked.is_some() => {
+            let n = |r: &DiagnosisRow| {
+                serde_json::from_str::<Value>(&r.card)
+                    .map_or(0, |c| c["options"].as_array().map_or(0, Vec::len))
+            };
+            if n(r) != n(row) {
+                return Err("the options changed because a task they wait for moved on; look at the card again".into());
+            }
+            r
+        }
+        Some(r) => r,
+        None => row,
+    };
     let (verdict, args, status) = match picked {
         Some(i) => {
             let card: Value = serde_json::from_str(&row.card).map_err(|e| e.to_string())?;
@@ -1691,10 +1742,55 @@ fn carry_out(
     apply_args_by(d, row.task, verdict, &args, by)
 }
 
+/// The row with its options made right for the state of the tasks they wait for, stored and with
+/// its card rebuilt; `None` when nothing changed (task 2725).
+pub fn refresh_card(d: &Arc<Daemon>, row: &DiagnosisRow) -> Option<DiagnosisRow> {
+    if !row.args.contains("wait_for") {
+        return None;
+    }
+    // The row as read may be older than the stored one.
+    let row = d
+        .store
+        .diagnoses(Some(row.task))
+        .ok()?
+        .into_iter()
+        .find(|r| r.id == row.id)
+        .unwrap_or_else(|| row.clone());
+    let a: Value = serde_json::from_str(&row.args).ok()?;
+    let w = d.world().ok()?;
+    let (fixed, changed) =
+        crate::diagcause::fix_options(row.task, &a, &w, &|t| crate::diagcause::can_queue(d, t));
+    drop(w);
+    if !changed {
+        return None;
+    }
+    let open = open_tasks(d);
+    let card = build_card_with(row.id, row.task, &fixed, &open)?.to_string();
+    d.store
+        .set_diagnosis_args(row.id, &fixed.to_string())
+        .ok()?;
+    d.store.set_diagnosis_card(row.id, &card).ok()?;
+    let mut r = row;
+    r.args = fixed.to_string();
+    r.card = card;
+    Some(r)
+}
+
+/// Rebuild every pending card whose `wait_for` target changed state (alongside `pass_waits`).
+pub fn refresh_pending_cards(d: &Arc<Daemon>) {
+    for r in d.store.diagnoses(None).unwrap_or_default() {
+        if r.status == "pending" && r.args.contains("wait_for") && !r.card.is_empty() {
+            let _ = refresh_card(d, &r);
+        }
+    }
+}
+
 /// Apply a pending diagnosis the owner chose.
 pub fn apply(d: &Arc<Daemon>, row: &DiagnosisRow) -> Result<String, String> {
     let _gate = decide_gate();
     still_pending(d, row)?;
+    let fresh = refresh_card(d, row);
+    let row = fresh.as_ref().unwrap_or(row);
     let a: Value = serde_json::from_str(&row.args).unwrap_or(json!({}));
     let (verdict, args) = recommended(&a);
     let r = carry_out(d, row, &verdict, args, Some(Actor::Owner))?;
