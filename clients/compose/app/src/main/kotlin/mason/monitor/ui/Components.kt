@@ -1045,21 +1045,32 @@ fun CopyIconButton(model: MonitorModel, text: String, tag: String, modifier: Mod
     }
 }
 
-/** Monospace text in a bordered, rounded box: scrolls sideways, copy icon at the top right. */
+/** Monospace text in a bordered, rounded box: long lines end in an ellipsis; copy icon in its own trailing slot. */
 @Composable
 fun CodeBox(model: MonitorModel, text: String, copyTag: String = "code-copy", caption: String = "", modifier: Modifier = Modifier) {
     val theme = LocalTheme.current
     val shape = RoundedCornerShape(theme.radius)
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         if (caption.isNotEmpty()) Text(caption, style = theme.small())
-        Box(Modifier.fillMaxWidth().background(theme.background, shape).border(1.dp, theme.border, shape)) {
-            SelectionContainer {
-                Text(
-                    text, style = theme.mono(theme.text), softWrap = false,
-                    modifier = Modifier.horizontalScroll(rememberScrollState()).padding(start = theme.spacing, top = theme.spacing, bottom = theme.spacing, end = 32.dp),
-                )
+        TooltipArea(tooltip = {
+            Text(text, style = theme.mono(theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing).widthIn(max = 600.dp))
+        }) {
+            Row(
+                Modifier.fillMaxWidth().background(theme.background, shape).border(1.dp, theme.border, shape),
+                verticalAlignment = Alignment.Top,
+            ) {
+                // The text keeps its own column; the icon has a trailing slot so nothing runs under it.
+                Column(Modifier.weight(1f).padding(start = theme.spacing, top = theme.spacing, bottom = theme.spacing).testTag("$copyTag:text")) {
+                    SelectionContainer {
+                        Column {
+                            for (line in text.split('\n')) {
+                                Text(line, style = theme.mono(theme.text), softWrap = false, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+                CopyIconButton(model, text, copyTag, Modifier.padding(theme.spacingSmall))
             }
-            CopyIconButton(model, text, copyTag, Modifier.align(Alignment.TopEnd).padding(theme.spacingSmall))
         }
     }
 }
