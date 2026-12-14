@@ -1738,23 +1738,26 @@ fn a_replay_takes_the_kept_results_of_a_split_run() {
     let logs = p.a.cfg.task_dir(1);
     let mark = p.sa.root.path().join("mark");
     let env = vec![("MASON_TEST_MARK".to_string(), mark.display().to_string())];
-    let suite = sharded_suite(
-        3,
-        r#"echo "$MASON_SHARD" >> "$MASON_TEST_MARK"; echo "PASS s$MASON_SHARD""#,
-    );
+    let suite = sharded_suite(3, RECORD_SHARD);
     let check = sharded_check(&p, &logs, "t1r1-check-s", &suite, env, "tree-s");
     let call = || {
         let _hold = hold_results(1, 1);
         hostedcheck::run(&p.a, &check, &Grant::attached()).unwrap()
     };
     let first = call();
-    assert!(first.passed, "{}", first.full);
+    assert!(first.passed, "initial split check: {}", first.output);
+    assert!(
+        first.output.contains("ran on node b"),
+        "initial split check: {}",
+        first.output
+    );
     set_switch(&p, false);
     poll(&p);
     let again = call();
-    assert_eq!((again.id, again.full), (first.id, first.full));
-    assert!(again.passed);
-    assert_eq!(marks(&mark), ["1", "2", "3"]);
+    assert!(again.passed, "replayed split check: {}", again.output);
+    assert_eq!(again.id, first.id, "replayed split check: {}", again.output);
+    assert_eq!(again.full, first.full, "replayed split check output");
+    assert_shard_marks(&mark, 3, 1, "replayed split check", &again.full);
 }
 
 #[test]
@@ -4012,6 +4015,25 @@ fn marks(path: &Path) -> Vec<String> {
     v
 }
 
+// Shards can run concurrently. Record every execution in that shard's own file, and
+// fail the command if the marker cannot be written.
+const RECORD_SHARD: &str = r#"printf '%s/%s\n' "$MASON_SHARD" "$MASON_SHARDS" >> "$MASON_TEST_MARK.$MASON_SHARD" || exit 1
+echo "PASS s$MASON_SHARD""#;
+
+fn assert_shard_marks(prefix: &Path, shards: u32, executions: usize, case: &str, output: &str) {
+    for shard in 1..=shards {
+        let path = prefix.with_extension(shard.to_string());
+        let recorded = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+            panic!("{case}: cannot read {}: {err}\n{output}", path.display())
+        });
+        assert_eq!(
+            recorded,
+            format!("{shard}/{shards}\n").repeat(executions),
+            "{case}: shard {shard} should have run {executions} time(s)\n{output}"
+        );
+    }
+}
+
 /// Every shard runs once, with fewer free slots than shards too (the node has two job slots, so
 /// a check takes one at a time), and one red shard makes the check red.
 #[test]
@@ -4023,9 +4045,7 @@ fn a_sharded_suite_on_a_node_runs_every_shard_once_and_a_red_one_makes_it_red() 
     let m = tempfile::tempdir().unwrap();
     let mark = m.path().join("mark");
     let env = vec![("MASON_TEST_MARK".to_string(), mark.display().to_string())];
-    let cmd =
-        r#"echo "$MASON_SHARD/$MASON_SHARDS" >> "$MASON_TEST_MARK"; echo "PASS s$MASON_SHARD""#;
-    let suite = sharded_suite(4, cmd);
+    let suite = sharded_suite(4, RECORD_SHARD);
     let green = run_check(
         &p.a,
         &sharded_check(&p, logs.path(), "t1r1-green", &suite, env.clone(), "tree-g"),
@@ -4046,7 +4066,7 @@ fn a_sharded_suite_on_a_node_runs_every_shard_once_and_a_red_one_makes_it_red() 
         );
     }
     assert!(!green.full.contains("whole-suite-ran"), "{}", green.full);
-    assert_eq!(marks(&mark), ["1/4", "2/4", "3/4", "4/4"]);
+    assert_shard_marks(&mark, 4, 1, "limited-width split check", &green.full);
 
     let red_cmd =
         r#"echo "PASS s$MASON_SHARD"; if [ "$MASON_SHARD" = 3 ]; then echo "FAIL s3"; exit 1; fi"#;
@@ -4074,8 +4094,22 @@ fn a_rerun_off_this_mac_skips_the_passes_the_coordinator_kept() {
     let mark = m.path().join("mark");
     // A fake runner with the protocol of scripts/run-changed-exit-scripts.sh: a script (here a
     // shard's one) whose key is in MASON_EXIT_PASSES is `(cached)`; else it runs and reports its key.
-    let cmd = r#"k=$(printf '%s%s' "$MASON_EXIT_TREE_KEY" "$MASON_SHARD" | shasum -a 256 | cut -d' ' -f1); case " $MASON_EXIT_PASSES " in *" $k "*) echo "PASS s$MASON_SHARD (cached)";; *) echo "$MASON_SHARD" >> "$MASON_TEST_MARK"; echo "PASS s$MASON_SHARD"; echo "MASON-EXIT-KEY $k";; esac"#;
-    let suite = sharded_suite(2, cmd);
+    // Use 64 hex digits, with a different key for each tree and shard.
+    let lookup = r#"
+case "${MASON_EXIT_TREE_KEY:-}" in
+    tree-1) tree=1 ;;
+    tree-2) tree=2 ;;
+    "") tree= ;;
+    *) echo "Unexpected cache tree: $MASON_EXIT_TREE_KEY" >&2; exit 1 ;;
+esac
+if [ -n "$tree" ]; then
+    key=$(printf '%063d%s' "$tree" "$MASON_SHARD") || exit 1
+    case " $MASON_EXIT_PASSES " in
+        *" $key "*) echo "PASS s$MASON_SHARD (cached)"; exit 0 ;;
+    esac
+fi"#;
+    let report = r#"if [ -n "$tree" ]; then echo "MASON-EXIT-KEY $key"; fi"#;
+    let suite = sharded_suite(2, &format!("{lookup}\n{RECORD_SHARD}\n{report}"));
     let env = |cache_on: bool| {
         let mut e = vec![
             ("MASON_TEST_MARK".to_string(), mark.display().to_string()),
@@ -4089,32 +4123,43 @@ fn a_rerun_off_this_mac_skips_the_passes_the_coordinator_kept() {
         }
         e
     };
-    let go = |id: &str, on: bool, tree: &str| {
-        run_check(
+    let check = |case: &str, id: &str, cache_on: bool, tree: &str, cached: bool, executions| {
+        let r = run_check(
             &p.a,
-            &sharded_check(&p, logs.path(), id, &suite, env(on), tree),
+            &sharded_check(&p, logs.path(), id, &suite, env(cache_on), tree),
             &mason_daemon::remote::Grant::attached(),
         )
-        .unwrap()
+        .unwrap_or_else(|err| panic!("{case}: {err}"));
+        assert!(r.passed, "{case}: {}", r.output);
+        assert!(
+            r.output.contains("ran on node b") && r.output.contains("split 2 ways"),
+            "{case}: {}",
+            r.output
+        );
+        for shard in 1..=2 {
+            let suffix = if cached { " (cached)" } else { "" };
+            let pass = format!("PASS s{shard}{suffix}");
+            assert!(
+                r.full.lines().any(|line| line == pass),
+                "{case}: expected {pass}\n{}",
+                r.full
+            );
+        }
+        assert_eq!(r.full.contains("(cached)"), cached, "{case}: {}", r.full);
+        if cache_on {
+            assert!(
+                !r.full.contains("MASON-EXIT-KEY") && !r.output.contains("MASON-EXIT-KEY"),
+                "{case}: {}\n{}",
+                r.output,
+                r.full
+            );
+        }
+        assert_shard_marks(&mark, 2, executions, case, &r.full);
     };
-    let first = go("t2r1-a", true, "tree-1");
-    assert!(
-        first.passed && !first.full.contains("MASON-EXIT-KEY"),
-        "{}",
-        first.full
-    );
-    assert_eq!(marks(&mark), ["1", "2"], "{}", first.full);
-    // The same tree: nothing runs again.
-    let second = go("t2r1-b", true, "tree-1");
-    assert!(second.passed, "{}", second.full);
-    assert!(second.full.contains("PASS s1 (cached)") && second.full.contains("PASS s2 (cached)"));
-    assert_eq!(marks(&mark), ["1", "2"]);
-    // Another tree, or a run that counts only what it ran itself: everything runs.
-    go("t2r1-c", true, "tree-2");
-    assert_eq!(marks(&mark), ["1", "1", "2", "2"]);
-    let step = go("t2r1-d", false, "tree-1");
-    assert!(!step.full.contains("(cached)"), "{}", step.full);
-    assert_eq!(marks(&mark), ["1", "1", "1", "2", "2", "2"]);
+    check("initial check", "t2r1-a", true, "tree-1", false, 1);
+    check("same tree", "t2r1-b", true, "tree-1", true, 1);
+    check("different tree", "t2r1-c", true, "tree-2", false, 2);
+    check("cache disabled", "t2r1-d", false, "tree-1", false, 3);
 }
 
 #[test]
