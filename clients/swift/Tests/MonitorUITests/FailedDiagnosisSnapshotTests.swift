@@ -67,4 +67,24 @@ final class FailedDiagnosisSnapshotTests: XCTestCase {
         r.scale = 2
         XCTAssertNotNil(r.cgImage)
     }
+
+    func testACardWithOneOwnerAndTwoMasonOptionsRendersOffscreen() {
+        let m = MonitorModel()
+        m.connected = true
+        m.isOwner = true
+        let c = Mason_V1_DecisionCard.with {
+            $0.ask = "Who does the marmot runs?"
+            $0.hash = "own"
+            $0.options = [
+                .with { $0.label = "Open an owner session to do the runs by hand"; $0.who = "owner" },
+                .with { $0.label = "Retry from explore"; $0.who = "mason"; $0.recommended = true },
+                .with { $0.label = "Cancel the task"; $0.who = "mason" },
+            ]
+        }
+        let view = DecisionCardView(model: m, task: 9, card: c).environment(\.theme, Theme(dark: false, scale: 1))
+            .frame(width: 700, height: 400).background(Color.white)
+        let r = ImageRenderer(content: view)
+        r.scale = 2
+        XCTAssertNotNil(r.cgImage)
+    }
 }
