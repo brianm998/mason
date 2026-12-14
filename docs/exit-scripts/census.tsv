@@ -888,6 +888,7 @@ s2553.sh	cargo+text	-p mason-adapters --lib "$t" 2>&1) || { echo "$out"; exit 1;
 s2554.sh	cargo-manifest	-p mason-core --lib -- provider_pause a_paused_provider 2>&1) || { echo "$out" >&2; exit 1; }	-	n	n	-	-
 s2557.sh	e2e	-	func describeNamed ;; feature.control-pending ;; pendingLabel(kind: "provider"	n	n	-	-
 s256.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the admission decision" -p mason-daemon --lib -- admission_tests ;; run "the definition key" -p mason-definition --lib -- an_admission_table	-	n	n	-	cargo via helper function
+s2561.sh	text-lint	-	fun setStandingApproval ;; fun clearStandingApproval ;; Settings > Approvals ;; detail:\$task:always-allow ;; settings:approvals:\${grant.project}:off ;; Section("Approvals")	n	n	-	-
 s2563.sh	cargo-manifest	-p mason-daemon --lib gates	-	n	n	-	-
 s2567.sh	cargo-manifest	-p mason-adapters --test github -- a_run_adopted_after_a_restart an_earlier_run_on_a_reused_ref a_cancelled_run_of_the_s	-	n	n	-	-
 s2568.sh	cargo-manifest	-p mason-daemon --test it minimal_protect:: ;; -p mason-daemon --lib protect::tests::the_minimal_set	-	n	n	-	-
@@ -920,23 +921,33 @@ s2618.sh	cargo-manifest	-p mason-daemon --test it paused_relaunch	-	n	n	-	-
 s2619.sh	cargo-manifest	-p mason-engine --test state_log ;; -p mason-daemon --test it timeline:: ;; -p mason-daemon --lib timeline_view	-	n	n	-	-
 s262.sh	cargo-manifest	-p mason-daemon --lib -- a_check_ranks_by_its_tasks_start_not_by_how_far_along_the_task_is	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2620.sh	text-lint	-	pub fn prune_selection ;; quick_check ;; prune_backups ;; mod backup_prune; ;; fn quick_check	n	n	-	-
+s2621.sh	text-lint	-	StoreError::Full ;; FULL_PROBE_INTERVAL_MS ;; replay after a failed append ;; store_full;	n	n	-	-
 s263.sh	e2e	-p mason-daemon --test it -- a_skip_ends_the_wait_for_a_build_slot_and_takes_no_slot	-	n	n	-	-
 s2631.sh	e2e	run $a || { echo "FAIL: matching ids rejected"; fails=1; } ;; run 0102030405060708 || { echo "FAIL: placeholder pin rejected"; fails=1; } ;; run 0102030405060708 || { echo "FAIL: absent pin rejected"; fails=1; }	$t/out ;; $t/out ;; $(pubfor $a)	n	n	-	cargo via helper function
+s2633.sh	text-lint	-	^Summary:  ;; ^## Export fails ;; Cloud signing permission error ;; No profiles for	n	n	-	mentions docs/stages
 s264.sh	e2e	-p mason-daemon --test scheduling -- skipping_the_test_step_ends_a_waiting_run_check_and_runs_nothing	-	n	n	-	-
 s2648.sh	cargo+text	-p mason-daemon --test it -- landing_shard_width:: ;; -p mason-daemon --lib shard_width:: ;; -p mason-daemon --lib a_shell_expansion_is_not_an_unfilled_placeholder ;; -p mason-daemon --lib a_bounded_split_starts_two_of_four_shards_and_the_others_follow_in_a_second_run ;; -p mason-daemon --lib a_landing_pick_of_a_whole_crate_and_filtered_groups_with_no_time_is_split_and_capped	^Summary:	n	n	-	mentions docs/stages
+s2649.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the contract and card rules" -p mason-adapter-api --lib -- who_is_derived open_session_option an_owner_option the_l ;; run "the card, the prompts, triage and the clock" -p mason-daemon --lib -- the_card_says_who every_prompt_says an_option ;; run "a real daemon: refused, resubmitted, served as owner, answered" -p mason-daemon --test it -- card_who::	-	n	n	-	cargo via helper function
 s265.sh	cargo-manifest	-p mason-platform -- wait_until replacing_a_missing_program ;; -p mason-daemon --lib -- update::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2650.sh	cargo-manifest	-p mason-daemon --test it batch_reopen_ci:: ;; -p mason-store --test batch_reopen_records ;; -p mason-daemon --lib landing::tests::the_batch_note_lists	-	n	n	-	-
+s2651.sh	e2e	-	fun describeRaw ;; NamedPill(model, "provider" ;; feature.control-pending ;; compose = "done"	n	n	-	-
 s266.sh	cargo-manifest	-p mason-platform shell:: ;; -p mason-pipeline doctor_reports_the_shell	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2660.sh	cargo+text	-p mason-step-host --test host pinned_gate_variables_are_removed	^Summary:	n	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
 s2662.sh	cargo+text	-p mason-testing --lib a_run_that_was_cut_off_is_never_baseline_quarantined_or_flaky ;; -p mason-daemon --lib a_run_cut_off_by_the_runner_or_stalled_is_not_a_finished_run ;; -p mason-daemon --lib a_wave_cut_off_at_its_limit_ends_the_whole_split_as_timed_out ;; -p mason-daemon --test it -- landing_cutoff_not_green::	^Summary:	n	n	-	mentions docs/stages
+s2665.sh	wrapper	-	-	n	n	-	calls repo gate: cargo check -p mason-daemon --all-targets
 s267.sh	cargo-manifest	-p mason-pipeline task_ ;; -p mason-daemon windows_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s268.sh	text-lint	-	^  windows-e2e:	n	n	-	calls repo gate: actionlint .github/workflows/release.yml
 s2686.sh	cargo+text	-p mason-daemon --lib net:: ;; -p mason-daemon --test it known_red_network::	^# s2686	n	n	-	mentions docs/stages
 s2688.sh	cargo+text	-p mason-daemon --lib cutrerun:: ;; -p mason-daemon --lib remote:: ;; -p mason-daemon --lib suites::narrowed_shard_tests::the_rerun_of_a_cut_off_pick ;; -p mason-daemon --test it landing_cutoff_rerun:: ;; -p mason-daemon --test it landing_cutoff_not_green:: ;; -p mason-daemon --test it landing_timeout::	^# s2688	n	n	-	mentions docs/stages
 s269.sh	cargo-manifest	run cargo test -q -p mason-daemon --test scheduling -- home_compile_holders	-	n	n	-	cargo via helper function
 s2698.sh	e2e	-	^Summary:  ;; python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv ;; ^s99998.sh	n	n	-	mentions docs/stages
+s2699.sh	cargo+text	-p mason-core --lib canceled_ticket ;; -p mason-daemon --test it ci_freeze_dead_fix::	^# s2699	n	n	-	mentions docs/stages
 s27.sh	e2e	-	=>  landed ;; started by ;; tests="3" failures="0" skipped="1" ;; <failure	n	n	-	-
 s270.sh	e2e	-p mason-daemon --test it pause_banners::	-	n	n	-	-
+s2700.sh	cargo+text	-p mason-daemon --lib anc:: ;; -p mason-daemon --test it debt_settle_thread:: ;; -p mason-daemon --test it debt_settle:: ;; -p mason-daemon --test it debt_moot:: ;; -p mason-daemon --test it ci_jobs_pay::	^# s2700	n	n	-	mentions docs/stages
 s271.sh	e2e	-p mason-daemon --test it -- paying_a_debt_writes_in_the_projects_test_command	-	n	n	-	-
 s273.sh	e2e	-	RowView(model:	n	n	-	-
+s2731.sh	text-lint	-	^Summary:  ;; ^$n.sh	n	n	-	mentions docs/stages
 s274.sh	e2e	-	^PINNED_PUBKEY="\$PUBKEY_PLACEHOLDER"$ ;; ^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$ ;; $2 ;; signature ok ;; not a key	n	n	-	-
 s275.sh	e2e	-	windows-cli-zip:windows-e2e ;; 3571d89e-2987-428c-a619-e8d01075c3a6 ;; crt-static	n	n	-	calls repo gate: actionlint .github/workflows/release.yml
 s280.sh	text-lint	-	trim(), "6"	n	n	-	-
