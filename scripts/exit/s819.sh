@@ -21,6 +21,10 @@ http() {  # WHO PATH JSON -> prints the status code
   curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s -o "$root/last.json" -w '%{http_code}' -X POST "http://127.0.0.1:$(port)$2" \
     -H 'content-type: application/json' -H "x-mason-as: $1" -d "$3"
 }
+agent_http() {  # PATH JSON -> the status code, with a run token no live run holds in place of the secret
+  curl -H "x-mason-run-token: r999999.00" -s -o "$root/last.json" -w '%{http_code}' -X POST "http://127.0.0.1:$(port)$1" \
+    -H 'content-type: application/json' -H "x-mason-as: $owner" -d "$2"
+}
 field() {  # JSON-FILE PYTHON-EXPR over `j`
   python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"
 }
@@ -47,10 +51,10 @@ daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 m task add "Held" --project alpha --body "x" --proposed >/dev/null
 
-echo "== a non-owner's set is refused"
-[ "$(http someone-else /remote '{"mode":"remote"}')" = 403 ] || fail "global set by a non-owner"
-[ "$(http someone-else /remote '{"mode":"remote","project":"alpha"}')" = 403 ] || fail "project set by a non-owner"
-[ "$(http someone-else /tasks/0/run_on '{"to":"remote"}')" = 403 ] || fail "task set by a non-owner"
+echo "== a non-owner credential's set is refused"
+[ "$(agent_http /remote '{"mode":"remote"}')" = 401 ] || fail "global set by a non-owner credential"
+[ "$(agent_http /remote '{"mode":"remote","project":"alpha"}')" = 401 ] || fail "project set by a non-owner credential"
+[ "$(agent_http /tasks/0/run_on '{"to":"remote"}')" = 401 ] || fail "task set by a non-owner credential"
 m remote status --json > "$root/s.json"
 [ "$(field "$root/s.json" "j['mode']")" = local ] || fail "a refused set changed the mode"
 

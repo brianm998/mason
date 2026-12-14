@@ -158,6 +158,7 @@ pub mod plugins;
 pub mod policyd;
 pub mod pool;
 pub mod pressure;
+pub mod principal;
 pub mod progress;
 pub mod projsettings;
 pub mod prompts;

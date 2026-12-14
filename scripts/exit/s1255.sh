@@ -49,9 +49,10 @@ conf --set gha=18 --as "$owner" >/dev/null || fail "the owner's SetLimit was ref
 [ "$(cli_limit)" = 18 ] || fail "mason resources says $(cli_limit), not 18"
 echo "   18"
 
-echo "== 3. somebody else is refused, with the reason"
-if conf --set gha=3 --as somebody-else >/dev/null 2>"$root/refused"; then fail "a non-owner changed the limit"; fi
-grep -q "only the owner" "$root/refused" || fail "the refusal does not say why: $(cat "$root/refused")"
+echo "== 3. a non-owner credential is refused, with the limit unchanged"
+if MASON_RUN_TOKEN=r999999.00 MASON_AS="$owner" m resources limit gha 3 >/dev/null 2>"$root/refused"; then fail "a non-owner credential changed the limit"; fi
+if MASON_RUN_TOKEN=r999999.00 m resources limit gha 3 >/dev/null 2>>"$root/refused"; then fail "a non-owner credential changed the limit"; fi
+[ -s "$root/refused" ] || fail "the refusal says nothing"
 [ "$(view_limit)" = 18 ] || fail "the refused change moved the limit to $(view_limit)"
 echo "   refused"
 

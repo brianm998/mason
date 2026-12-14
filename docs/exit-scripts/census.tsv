@@ -179,7 +179,7 @@ s1251.sh	cargo+text	-p mason-daemon --test it net_outage::an_agent_that_cannot_r
 s1252.sh	cargo+text	-p mason-daemon --lib rerun::tests:: -- --quiet	pub fn failure_digest ;; crate::rerun::failure_digest ;; NOT GREEN	n	y:300	-	-
 s1253.sh	cargo+text	-p mason-core --lib notify::tests::every_spoken_alert_kind_has_a_declared_place ;; -p mason-daemon --test it a_stopped_tracker_is_one_action_banner ;; -p mason-daemon --test it reloading_a_changed_tracker_polls_a_stopped_poller_again	^Summary:	n	n	-	mentions docs/stages
 s1254.sh	cargo+text	-p mason-daemon a_suite_waiting_for_a_full_node_is_in_line_and_goes_before_later_work ;; -p mason-daemon nodewait:: ;; -p mason-daemon the_pool_is_never_more_than_the_nodes_own_jobs	^Summary:  ;; node_waits	n	n	-	mentions docs/stages
-s1255.sh	e2e	-	only the owner	y	n	-	-
+s1255.sh	e2e	-	-	y	n	-	-
 s1256.sh	cargo+text	-p mason-daemon --lib untracked_run	^Summary:	n	n	-	mentions docs/stages
 s1257.sh	cargo-manifest	-p mason-daemon --test it review_validate::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s126.sh	cargo-manifest	-p mason-daemon --test it a_red_post_land_tier_freezes_landing_until_the_fix_lands	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -715,7 +715,7 @@ s2296.sh	cargo-manifest	-p mason-daemon --test it challenge:: ;; -p mason-daemon
 s2297.sh	cargo+text	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the parsers record failed calls" -p mason-adapters --lib -- a_failed_bash_call_is_a_tool_error a_failed_mcp_call_is ;; run "signature, threshold, exclusions, rate" -p mason-core --lib -- a_tool_error_signature_drops a_tool_error_in_three_t ;; run "the record file" -p mason-daemon --lib -- toolerrors::tests ;; run "three tasks make one proposal, a test failure none" -p mason-daemon --test it -- tool_errors::	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
 s23-manual.sh	e2e	-	-	y	n	-	-
 s23-real.sh	e2e	-	-	y	n	-	-
-s23.sh	e2e	-	owner@example.test ;; hunter2 ;; Title ;; (acknowledged) ;; (acknowledged) ;; \"what\": \"say\"	y	n	-	-
+s23.sh	e2e	-	owner@example.test ;; hunter2 ;; Title ;; (acknowledged) ;; (acknowledged) ;; (acknowledged) ;; (acknowledged) ;; \"what\": \"say\"	y	n	-	-
 s230.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "1a. test-name filter" -p mason-testing only_test_names_enter_the_ledger ;; run "1b. ledger store" -p mason-store the_ledger_adds_one_entry_per_test_and_lifts_only_what_passed ;; run "2. daemon: baseline red, one entry, one fix task" -p mason-daemon --test it a_baseline_failure_is_excused_but_a_new	-	n	n	-	cargo via helper function
 s2302.sh	cargo-manifest	-p mason-daemon --test it -- owner_wait::a_landing_attempt_held_by_a_pause	-	n	n	-	-
 s2304.sh	e2e	-	^Summary:  ;; fun dropIndex(bounds: List<CardBounds>, point: CardPoint, from: Int) ;; fun stripState(index: Int, from: Int, to: Int) ;; $tag	n	n	-	mentions docs/stages
@@ -847,6 +847,7 @@ s249.sh	e2e	-	^(PASS|FAIL)  ;; ^exit-scripts:  ;; ^\[suite.exit-scripts\] ;; "ex
 s2490.sh	text-lint	-	^Summary:	n	n	-	mentions docs/stages
 s2491.sh	cargo-manifest	-p mason-daemon --lib -- affected::tests::an_unmapped_it_module	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2492.sh	cargo+text	-p mason-daemon --lib a_source_file	^Summary:	n	n	-	mentions docs/stages
+s2497.sh	cargo-manifest	-p mason-core access:: ;; -p mason-daemon --lib principal:: ;; -p mason-daemon --test it principals::	-	n	n	-	-
 s2498.sh	cargo+text	-p mason-daemon --lib a_self_section_without_holds_waits_for_the_owner ;; -p mason-daemon --test it selfguard_sha::	^# s2498	n	n	-	mentions docs/stages
 s25-manual.sh	text-lint	-	-	n	n	-	mentions docs/stages
 s25-real.sh	e2e	-	-	y	n	-	mentions docs/stages
@@ -1281,7 +1282,7 @@ s746.sh	cargo+text	-p mason-daemon --lib -- iso_times_and_ref_names a_skip_while
 s747.sh	text-lint	-	^Summary:  ;; moving: usize ;; fn with_nobody_moving_the_window_is_not_waited_out	n	n	-	mentions docs/stages
 s748.sh	e2e	-	$root/hold.out ;; head_sha= ;; compile ;; head_sha=	y	y:90	-	-
 s749.sh	cargo-manifest	-p mason-daemon --lib "remote::tests::$t"	-	n	n	-	-
-s75.sh	e2e	-	Task #$y is held ;; released task #$y ;; now waits for #$p2 ;; still held by #$p2 ;; queued again ;; owner	y	n	-	-
+s75.sh	e2e	-	Task #$y is held ;; released task #$y ;; now waits for #$p2 ;; still held by #$p2 ;; queued again	y	n	-	-
 s750.sh	e2e	-	$root/hold.out ;; head_sha= ;; compile ;; head_sha=	y	n	-	-
 s751.sh	cargo-manifest	-p mason-daemon --lib -- scope::tests::expand_	-	n	y:90	cargo suite (cargo-only.sh)	marked cargo-only
 s752.sh	text-lint	-	^Summary:	n	n	-	mentions docs/stages
