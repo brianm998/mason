@@ -168,6 +168,67 @@ impl Drop for Scratch {
     }
 }
 
+/// A child that runs in a process group of its own and whose whole group is killed when this
+/// is dropped, on a panic too, so a test that fails does not leave its `sleep` or gate loop
+/// running (and holding a test shard's output pipe open).
+#[cfg(unix)]
+pub struct GroupChild {
+    child: std::process::Child,
+}
+
+#[cfg(unix)]
+impl GroupChild {
+    /// Spawn `cmd` as the leader of a new process group.
+    pub fn spawn(cmd: &mut std::process::Command) -> std::io::Result<GroupChild> {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        Ok(GroupChild {
+            child: cmd.spawn()?,
+        })
+    }
+
+    /// Kill the child's group now.
+    pub fn kill_group(&mut self) {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(self.child.id() as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+impl std::ops::Deref for GroupChild {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+#[cfg(unix)]
+impl std::ops::DerefMut for GroupChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GroupChild {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+/// Creates the file a test's `while [ ! -f F ]` gate loop waits for when dropped, so a failing
+/// test lets the loop end.
+pub struct OpenOnDrop(pub PathBuf);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "");
+    }
+}
+
 #[cfg(unix)]
 pub mod orphans {
     use nix::fcntl::{Flock, FlockArg};

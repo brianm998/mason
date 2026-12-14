@@ -169,6 +169,17 @@ pub struct TaskFact {
     /// Of `in_state_ms`, a landing's CI time in which it completed jobs: `stuck:long` does not
     /// count it for a landing. Other states ignore it.
     pub ci_progress_ms: u64,
+    /// The step is parked on a provider its owner paused: the full wait text
+    /// (`waiting for <account>: paused by …`). Nothing is stuck; the owner lifts the pause.
+    pub provider_pause: Option<String>,
+}
+
+/// The account of a wait text that names a provider pause (`waiting for <account>: paused by …`).
+/// A project pause (`paused by X (pause for scope)`) has no account prefix and gives `None`.
+pub fn provider_pause_of(on: &str) -> Option<&str> {
+    let rest = on.strip_prefix("waiting for ")?;
+    let (account, _) = rest.split_once(": paused by ")?;
+    Some(account)
 }
 
 /// How the text of a wait for a node starts when no unit of a node is in the broker's line (that
@@ -552,6 +563,22 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
     let mut out = vec![];
     // stuck
     for t in &x.tasks {
+        if let Some(text) = &t.provider_pause {
+            out.push(f(
+                format!("provider-paused:{}", t.id),
+                "wait",
+                Severity::Note,
+                format!(
+                    "#{} is {} and waits on a paused provider: {text}; no new session starts until the owner lifts it",
+                    t.id, t.state
+                ),
+                vec![format!(
+                    "no progress for {} min, not counted as silent or stuck",
+                    mins(t.silent_ms)
+                )],
+            ));
+            continue;
+        }
         if let Some((what, ms)) = &t.waiting {
             if *ms > l.wait_ms {
                 // The work ahead of this task, and the whole queue (for the aged-wait note).
@@ -777,8 +804,13 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
         // A host held for the owner's approval waits for a decision, not a resource.
         // A land step queued to land waits its turn (s1611).
         let task = x.tasks.iter().find(|k| k.id == *t);
-        let waiting = task
-            .is_some_and(|k| k.waiting.is_some() || k.held || k.queued_to_land || k.pool_only_wait);
+        let waiting = task.is_some_and(|k| {
+            k.waiting.is_some()
+                || k.held
+                || k.queued_to_land
+                || k.pool_only_wait
+                || k.provider_pause.is_some()
+        });
         let limit = if task.is_some_and(|k| k.suites_running) {
             l.suites_silent_ms
         } else {
@@ -1217,6 +1249,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
             tasks: vec![t],
@@ -1274,6 +1307,7 @@ mod tests {
                 queue_held: false,
                 suites_running: false,
                 ci_progress_ms: 0,
+                provider_pause: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1389,6 +1423,7 @@ mod tests {
                 queue_held: false,
                 suites_running: false,
                 ci_progress_ms: 0,
+                provider_pause: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1443,6 +1478,7 @@ mod tests {
                 queue_held: false,
                 suites_running: false,
                 ci_progress_ms: 0,
+                provider_pause: None,
             }],
             load_pct: Some(40),
             ..Default::default()
@@ -1469,6 +1505,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1647,6 +1684,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1688,6 +1726,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         };
         let x = |t: &TaskFact| Facts {
             tasks: vec![t.clone()],
@@ -1872,6 +1911,54 @@ mod tests {
     }
 
     #[test]
+    fn provider_pause_of_parses_only_provider_pauses() {
+        assert_eq!(
+            provider_pause_of("waiting for claude_api_key: paused by brian since Sat 03:58 UTC"),
+            Some("claude_api_key")
+        );
+        assert_eq!(provider_pause_of("paused by brian (pause for scope)"), None);
+        assert_eq!(provider_pause_of("waiting for a slot"), None);
+        assert_eq!(provider_pause_of("waiting for approval"), None);
+    }
+
+    #[test]
+    fn a_paused_provider_step_is_a_note_not_stuck() {
+        let mk = |pause: Option<&str>| Facts {
+            tasks: vec![TaskFact {
+                id: 21,
+                state: "develop".into(),
+                is_step: true,
+                in_state_ms: 1000 * H,
+                silent_ms: 1000 * H,
+                provider_pause: pause.map(String::from),
+                ..Default::default()
+            }],
+            silent_hosts: vec![(21, 600 * H)],
+            rounds: vec![RoundFact {
+                task: 21,
+                rounds: 50,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out = judge(
+            &mk(Some(
+                "waiting for claude_api_key: paused by brian since Sat 03:58 UTC",
+            )),
+            &l(),
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].key, "provider-paused:21");
+        assert_eq!(out[0].severity, Severity::Note);
+        assert!(out[0].summary.contains("claude_api_key"));
+        assert!(out[0].summary.contains("paused by brian"));
+        assert!(fresh(&out, &[], 0, 0).is_empty());
+        let plain = judge(&mk(None), &l());
+        assert!(plain.iter().any(|f| f.key == "stuck:task:21"));
+        assert!(plain.iter().any(|f| f.key == "stuck:host:21"));
+    }
+
+    #[test]
     fn a_landings_ci_progress_is_not_counted_by_stuck_long() {
         let long = |state: &str, ci: u64| {
             let x = Facts {
@@ -1915,6 +2002,7 @@ mod tests {
             queue_held: false,
             suites_running: false,
             ci_progress_ms: 0,
+            provider_pause: None,
         }
     }
 
