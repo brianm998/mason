@@ -1,0 +1,30 @@
+{
+  "project": "scratch",
+  "fromMs": "1795913600000",
+  "nowMs": "1796000000000",
+  "tasks": [
+    {
+      "id": "12",
+      "key": "#12",
+      "title": "Not wanted",
+      "project": "scratch",
+      "priority": "low",
+      "spans": [
+        {
+          "state": "queued",
+          "startMs": "1795917800000",
+          "endMs": "1795919000000"
+        },
+        {
+          "state": "developing",
+          "startMs": "1795919000000",
+          "endMs": "1795919900000"
+        },
+        {
+          "state": "canceled",
+          "startMs": "1795919900000"
+        }
+      ]
+    }
+  ]
+}

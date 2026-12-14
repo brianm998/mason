@@ -186,6 +186,8 @@ pub struct Daemon {
     pub update_held: Mutex<Option<(u64, u64)>>,
     /// What the automatic updater holds: the update that waits, and what it found (#1082).
     pub update_plan: Mutex<crate::update_plan::PlanState>,
+    /// The monitors connected now, for the lockout warning of an update (#2547).
+    pub monitors: crate::monitor_lockout::Registry,
     /// A newer build was found while a planned update waits for landing batches: let it go.
     /// One debt payment at a time in this daemon (a full run of the skipped suites on the base
     /// tip; a burst of them at once hung the machine). Per daemon, so test worlds sharing a
@@ -193,6 +195,8 @@ pub struct Daemon {
     pub(crate) paying: Mutex<()>,
     /// The idle debt pass is running.
     pub(crate) idle_run: AtomicBool,
+    /// New greens were recorded: the debt-settle loop looks at the open debts (s2700).
+    pub(crate) debt_settle_wake: AtomicBool,
     /// The daemon is stopping: waits that would never be serviced end.
     shutdown: AtomicBool,
     /// One fetch into the source mirror at a time.
@@ -494,10 +498,12 @@ impl Daemon {
             update_now: AtomicBool::new(false),
             paying: Mutex::new(()),
             idle_run: AtomicBool::new(false),
+            debt_settle_wake: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             update_check: Default::default(),
             update_held: Default::default(),
             update_plan: Default::default(),
+            monitors: Default::default(),
             update_fetch: Mutex::new(()),
             owner_turns: Default::default(),
             owner_partial: Default::default(),
@@ -563,6 +569,7 @@ impl Daemon {
             crate::autoretry::spawn(&d);
             crate::closer::spawn(&d);
             crate::suites::spawn_debts(&d);
+            crate::suites::spawn_debt_settle(&d);
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
@@ -1866,6 +1873,8 @@ impl Daemon {
             // A project whose last post-land run was red admits nothing new but the fix (an
             // urgent task); tasks already started go on (#1673).
             .filter(|t| self.post_land_admission_hold(t).is_none())
+            // MASON's own tasks wait while its nightly full test is red; urgent fixes go (#2425).
+            .filter(|t| crate::selfguard::nightly_hold_of(self, t, now_ms()).is_none())
             // A project whose agent cannot be started claims nothing (s1287).
             .filter(|t| !crate::agentbin::holds_claims(self, t.project))
             // A project whose check queue is long starts nothing new (s256).
