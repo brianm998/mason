@@ -11,6 +11,7 @@
 //! stopped, the lanes already green keep their results, and a debt is recorded.
 
 use crate::daemon::{now_ms, Daemon};
+use crate::definition_selection::{self, Impact};
 use crate::jobs::{run_shell, tail, Ctx};
 use crate::progress::FileTail;
 use crate::sched::needs_of;
@@ -44,95 +45,113 @@ pub struct Sel {
     pub suite: Suite,
     pub selected: bool,
     pub why: String,
+    pub(crate) whole: bool,
+    pub(crate) candidate: bool,
 }
 
 /// Paths the task's branch changes against its base.
 pub(crate) fn changed_paths(repo: &Path, base_ref: &str, branch: &str) -> Option<Vec<String>> {
-    let out = git::run(
-        repo,
-        &["diff", "--name-only", &format!("{base_ref}...{branch}")],
-    )
-    .ok()?;
-    Some(
-        out.lines()
-            .map(String::from)
-            .filter(|l| !l.is_empty())
-            .collect(),
-    )
+    definition_selection::diff_paths(repo, &[&format!("{base_ref}...{branch}")]).ok()
 }
 
 /// Paths the worktree differs in from the merge base with `base_ref`: committed,
 /// uncommitted and new files, so a `run_check` sees work not yet committed.
 pub(crate) fn worktree_paths(wt: &Path, base_ref: &str) -> Option<Vec<String>> {
     let base = git::run(wt, &["merge-base", base_ref, "HEAD"]).ok()?;
-    let tracked = git::run(wt, &["diff", "--name-only", base.trim()]).ok()?;
+    let mut v = definition_selection::diff_paths(wt, &[base.trim()]).ok()?;
     let new = git::run(wt, &["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
-    let mut v: Vec<String> = tracked
-        .lines()
-        .chain(new.lines())
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect();
+    v.extend(new.lines().filter(|p| !p.is_empty()).map(String::from));
     v.sort();
     v.dedup();
     Some(v)
 }
 
-/// The suites of a test step, and which of them this change needs: the impact
-/// map says (an unmapped path runs everything) and the bindings must put the
-/// suite's level in the test step.
-pub fn plan(
-    project: &crate::config::ProjectCfg,
-    def: &Definition,
-    step: &Step,
-    branch: &str,
-) -> Vec<Sel> {
-    let paths = changed_paths(&project.path, &project.base_ref(), branch);
-    plan_for(def, step, paths, When::TestStep)
+fn task_impact(c: &Ctx, head: &str) -> Impact {
+    let (_, mut impact) = Impact::task(&c.d, &c.project, head);
+    impact.require_approval(|change| {
+        change.reasons.is_empty() || definition_selection::approved_head(&c.d, c.task.0, head)
+    });
+    impact
 }
 
-/// `plan` for any moment (`run_check` plans for `When::Development`) and a given change.
-/// `paths` of `None` (unreadable) runs everything that is bound.
+/// A paths-only caller has no definition versions to compare.
 pub fn plan_for(def: &Definition, step: &Step, paths: Option<Vec<String>>, when: When) -> Vec<Sel> {
+    plan_impact(def, step, &Impact::paths(paths), when, false)
+}
+
+pub(crate) fn plan_impact(
+    def: &Definition,
+    step: &Step,
+    impact: &Impact,
+    when: When,
+    candidate_commands: bool,
+) -> Vec<Sel> {
     let t = &def.testing;
-    let paths_for_why = paths.clone();
-    let selection = match paths {
-        Some(paths) => t.impact.select(&paths, &step.suites),
-        None => Selection::All,
+    let replacements = impact.change().map(|change| &change.replacements);
+    let mut names = step.suites.clone();
+    if candidate_commands {
+        if let Some(change) = impact.change() {
+            names.extend(
+                change
+                    .replacements
+                    .keys()
+                    .filter(|name| !step.suites.contains(name))
+                    .cloned(),
+            );
+        }
+    }
+    let selection = impact.select(&t.impact, &names);
+    let bound = |s: &Suite| {
+        if t.bindings.is_empty() {
+            when == When::TestStep
+        } else {
+            t.bindings
+                .iter()
+                .any(|b| b.level == s.level && b.when.contains(&when))
+        }
     };
-    let bound: Vec<String> = t.bound(when).iter().map(|s| s.name.clone()).collect();
     let why_not = match when {
         When::Development => "its level is not bound to development",
         _ => "its level is not bound to the test step",
     };
-    let unmapped_why: String = match paths_for_why
+    let unmapped_why = impact
+        .paths
         .as_deref()
         .and_then(|p| t.impact.first_unmapped(p))
-    {
-        Some(f) if matches!(selection, Selection::All) => {
-            format!("an unmapped path runs everything ({f})")
-        }
-        _ => "an unmapped path runs everything".to_string(),
-    };
-    step.suites
+        .map(|f| format!("an unmapped path runs everything ({f})"))
+        .or_else(|| impact.note())
+        .unwrap_or_else(|| "an unmapped path runs everything".to_string());
+    names
         .iter()
-        .filter_map(|n| t.suite(n))
-        .map(|s| {
+        .filter_map(|name| {
+            let trusted = t.suite(name);
+            let candidate = replacements
+                .and_then(|s| s.get(name))
+                .filter(|_| candidate_commands);
+            let s = candidate.or(trusted)?;
+            let whole = impact.whole(name);
             let (selected, why) = match &selection {
-                _ if !bound.contains(&s.name) => (false, why_not.to_string()),
+                _ if !bound(s) && !trusted.is_some_and(bound) => (false, why_not.to_string()),
+                _ if whole => (true, impact.why(name).unwrap_or_default()),
                 Selection::All => (true, unmapped_why.clone()),
-                Selection::Some(v) if v.contains(&s.name) => {
-                    (true, "the impact map selects it".to_string())
+                Selection::Some(v) if v.contains(name) => {
+                    (true, "the impact map selects it".into())
                 }
-                Selection::Some(_) => (false, "the impact map does not select it".to_string()),
+                Selection::Some(_) => (false, "the impact map does not select it".into()),
             };
-            Sel {
+            Some(Sel {
                 suite: s.clone(),
                 selected,
                 why,
-            }
+                whole,
+                candidate: candidate.is_some(),
+            })
         })
         .collect()
+}
+
+fn task_plan(c: &Ctx, impact: &Impact) -> Vec<Sel> {
+    plan_impact(&c.def, &c.step, impact, When::TestStep, true)
 }
 
 /// What a suite holds while its command runs: its own `uses` and those of its environment.
@@ -160,18 +179,18 @@ pub(crate) fn suite_uses(
 /// build and can run side by side (s345). A step-wide lease with `exclusive` in it would keep
 /// every other build and test off the machine for the whole step, though only the exclusive
 /// suites need that.
-pub fn builds_per_suite(
-    project: &crate::config::ProjectCfg,
-    def: &Definition,
-    step: &Step,
-    branch: &str,
-) -> bool {
-    let chosen: Vec<Suite> = plan(project, def, step, branch)
+pub fn builds_per_suite(c: &Ctx) -> bool {
+    let paths = changed_paths(&c.project.path, &c.project.base_ref(), &c.branch);
+    let impact = Impact::paths(paths);
+    if impact.changed_definition() {
+        return true;
+    }
+    let chosen: Vec<Suite> = task_plan(c, &impact)
         .into_iter()
         .filter(|s| s.selected)
         .map(|s| s.suite)
         .collect();
-    queues_per_suite(def, step, &chosen)
+    queues_per_suite(&c.def, &c.step, &chosen)
 }
 
 /// [`builds_per_suite`] over the selected suites.
@@ -198,18 +217,16 @@ pub(crate) fn run_needs(def: &Definition, step: &Step, suite: &Suite) -> Needs {
 
 /// Everything a test step with suites holds while it runs: the step's own
 /// `uses` plus those of each selected suite and its environment.
-pub fn needs_for(
-    project: &crate::config::ProjectCfg,
-    def: &Definition,
-    step: &Step,
-    branch: &str,
-) -> Needs {
-    let mut n = needs_of(&step.uses, None);
-    for s in plan(project, def, step, branch)
-        .into_iter()
-        .filter(|s| s.selected)
-    {
-        for (k, v) in suite_uses(def, &s.suite) {
+pub fn needs_for(c: &Ctx) -> Needs {
+    let paths = changed_paths(&c.project.path, &c.project.base_ref(), &c.branch);
+    let chosen = plan_for(&c.def, &c.step, paths, When::TestStep);
+    needs_for_plan(c, chosen.iter().filter(|s| s.selected).map(|s| &s.suite))
+}
+
+fn needs_for_plan<'a>(c: &Ctx, suites: impl IntoIterator<Item = &'a Suite>) -> Needs {
+    let mut n = needs_of(&c.step.uses, None);
+    for suite in suites {
+        for (k, v) in suite_uses(&c.def, suite) {
             let have = n.amounts.entry(k).or_insert(0);
             *have = (*have).max(v);
         }
@@ -2078,6 +2095,8 @@ struct Who {
     /// A red that also fails at `Tree::base` is excused. Off when `base` is the very tree
     /// under test (the post-land tier), where every red would "also fail at the base".
     trust_base: bool,
+    fresh: bool,
+    candidate: bool,
     /// For a landing batch's run (`task` is `None`): the tasks it verifies, whose skips and
     /// forces stop it.
     members: Members,
@@ -3351,11 +3370,20 @@ fn suite_def_hash(def: &Definition, suite: &Suite) -> String {
 /// Whether a change to `paths` leaves `suite` alone, by the definition's impact map. A path
 /// the map does not name, or one under `.mason/` (the definition itself), touches it.
 fn untouched_by(def: &Definition, suite: &Suite, paths: &[String]) -> bool {
-    if paths.iter().any(|p| p.starts_with(".mason/")) {
+    impact_leaves_alone(def, suite, &Impact::paths(Some(paths.to_vec())))
+}
+
+fn impact_leaves_alone(def: &Definition, suite: &Suite, impact: &Impact) -> bool {
+    if impact
+        .paths
+        .iter()
+        .flatten()
+        .any(|p| p.starts_with(".mason/"))
+    {
         return false;
     }
     matches!(
-        def.testing.impact.select(paths, std::slice::from_ref(&suite.name)),
+        impact.select(&def.testing.impact, std::slice::from_ref(&suite.name)),
         Selection::Some(v) if v.is_empty()
     )
 }
@@ -3391,7 +3419,7 @@ pub(crate) fn split_since(
 /// Whether a suite's green from the last green test step still stands: nothing red in it since,
 /// and the paths changed since that step are none the impact map sends to it. A path the map
 /// does not name, or one under `.mason/`, keeps the suite running.
-pub(crate) fn since_keeps_green(
+fn since_keeps_green(
     def: &Definition,
     suite: &Suite,
     since_paths: &[String],
@@ -3476,13 +3504,7 @@ pub(crate) fn left_out_note(dropped: &[String]) -> String {
 
 /// The paths that differ between two trees.
 fn tree_diff(c_repo: &Path, from: &str, to: &str) -> Option<Vec<String>> {
-    let out = git::run(c_repo, &["diff", "--name-only", from, to]).ok()?;
-    Some(
-        out.lines()
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect(),
-    )
+    definition_selection::paths_between(c_repo, from, to)
 }
 
 /// An earlier round's green of `suite` that still stands for `tree`: same task, same
@@ -3785,7 +3807,7 @@ fn failing_at_base(
 fn record_proof(who: &Who, def_hash: &str, suite: &Suite, tree: &Tree, results: &Results) {
     // A suite whose command selects by change proves only what a task's run executed (#1720):
     // no suite green at the base, so no debt is paid by it.
-    if suite.narrowed || (suite.selects_by_change && who.task.is_some()) {
+    if who.candidate || suite.narrowed || (suite.selects_by_change && who.task.is_some()) {
         return;
     }
     let d = &who.d;
@@ -3890,9 +3912,14 @@ fn run_suite(
     }
     // What an earlier round of this task proved, when nothing since touches the suite (#677).
     let def_hash = suite_def_hash(def, orig_suite);
-    let adopted = adopt_earlier_green(who, c_repo, def, orig_suite, tree);
+    let adopted = (!who.fresh)
+        .then(|| adopt_earlier_green(who, c_repo, def, orig_suite, tree))
+        .flatten();
     // Identical code never tests twice.
-    if let Ok(Some((executed, _, task))) = d.store.evidence(&tree.tree, &suite.name) {
+    if let Some((executed, _, task)) = (!who.fresh)
+        .then(|| d.store.evidence(&tree.tree, &suite.name).ok().flatten())
+        .flatten()
+    {
         if let Some(run) = who.run() {
             d.progress_sub(run, &suite.name, None, |s| {
                 s.unit = "tests".into();
@@ -3913,12 +3940,17 @@ fn run_suite(
     }
     let signatures: &[Signature] = &def.testing.signatures;
     let known = crate::knownred::known_for(&d.store, &suite.name);
-    let quarantined: Vec<String> = known.iter().map(|k| k.test.clone()).collect();
+    let quarantined: Vec<String> = known
+        .iter()
+        .filter(|_| !who.candidate)
+        .map(|k| k.test.clone())
+        .collect();
     // With a `skip` template the known-red tests are not run at all.
-    let skipped_cmd: Option<String> = suite
-        .skip
-        .as_deref()
-        .and_then(|t| crate::knownred::skip_command(t, &quarantined));
+    let skipped_cmd: Option<String> = suite.skip.as_deref().and_then(|t| {
+        (!who.candidate)
+            .then(|| crate::knownred::skip_command(t, &quarantined))
+            .flatten()
+    });
     let limit = suite.timeout.unwrap_or(Duration::from_secs(1800));
     let mut attempt = 0u32;
     let mut recovered: Option<Recovered> = None;
@@ -4159,7 +4191,7 @@ fn run_suite(
                 // Not the whole suite's green: no proof is recorded for the tree, and no
                 // `suite_green` for the base. A whole, unnarrowed run at a base is recorded
                 // apart, with the tests it skipped (s476).
-                if !suite.narrowed {
+                if !who.candidate && !suite.narrowed {
                     let _ = d.store.put_suite_skip_green(
                         &who.project,
                         &suite.name,
@@ -4182,10 +4214,17 @@ fn run_suite(
             }
             Verdict::Green => {
                 // What a green run ran passed: the proof that these names are tests (s253).
-                let _ = d
-                    .store
-                    .note_passing(&suite.name, &j.results.names(), now_ms());
-                crate::autoquarantine::count_passes(d, &suite.name, &j.results.names(), now_ms());
+                if !who.candidate {
+                    let _ = d
+                        .store
+                        .note_passing(&suite.name, &j.results.names(), now_ms());
+                    crate::autoquarantine::count_passes(
+                        d,
+                        &suite.name,
+                        &j.results.names(),
+                        now_ms(),
+                    );
+                }
                 // Each target this run built and ran is green on its input key (s707).
                 if let Some(plan) = who.reuse.as_ref().filter(|_| !who.fail_first) {
                     plan.record_green(
@@ -5016,6 +5055,8 @@ pub fn run_alone(
         sink,
         env: vec![],
         trust_base: true,
+        fresh: false,
+        candidate: false,
         members: Members::default(),
         reuse: None,
         fail_first: false,
@@ -5290,6 +5331,7 @@ fn narrow_step(
     since: Option<&Since>,
     reds: Option<&Vec<String>>,
     fail_first: bool,
+    paths: Option<&[String]>,
 ) -> StepNarrow {
     // The exit scripts of a task's test step are its own (decision 1762), not the coverage map's.
     if let Some(own) = exit_own_step(c, suite, reds) {
@@ -5299,7 +5341,7 @@ fn narrow_step(
         let red_since = since.and(reds);
         let mut not_run = None;
         let step = package_step(red_since, fail_first, || {
-            match narrow_packages_for_step(c, suite, since, reds) {
+            match narrow_packages_for_step(c, suite, since, reds, paths) {
                 Ok(x) => Some(x),
                 Err(note) => {
                     not_run = note;
@@ -5313,7 +5355,7 @@ fn narrow_step(
         };
     }
     let later = whole_later_holds(c, suite);
-    narrow_units_for_step(c, suite, later, since, reds).unwrap_or(StepNarrow::Whole)
+    narrow_units_for_step(c, suite, later, since, reds, paths).unwrap_or(StepNarrow::Whole)
 }
 
 /// [`narrow_step`] for a package-narrowed suite. Tests that failed since the last green step
@@ -5579,6 +5621,7 @@ fn narrow_units_for_step(
     later: Option<mason_testing::WholeLater>,
     since: Option<&Since>,
     reds: Option<&Vec<String>>,
+    ordinary_paths: Option<&[String]>,
 ) -> Option<StepNarrow> {
     let n = suite.narrow.as_ref()?;
     // From a task's second test step on, the change is what differs from the last green step.
@@ -5590,9 +5633,10 @@ fn narrow_units_for_step(
             .to_string(),
     };
     let base = base.as_str();
-    let paths = match since {
-        Some(s) => s.paths.clone(),
-        None => worktree_paths(&c.wt, &c.project.base_ref())?,
+    let paths = match (ordinary_paths, since) {
+        (Some(p), _) => p.to_vec(),
+        (None, Some(s)) => s.paths.clone(),
+        _ => worktree_paths(&c.wt, &c.project.base_ref())?,
     };
     let listed = git::run(&c.wt, &["ls-files"]).ok()?;
     let files: std::collections::BTreeMap<String, String> = listed
@@ -5749,11 +5793,13 @@ fn narrow_packages_for_step(
     suite: &Suite,
     since: Option<&Since>,
     reds: Option<&Vec<String>>,
+    ordinary_paths: Option<&[String]>,
 ) -> Result<NarrowedStep, Option<String>> {
     let dc = suite.dev_command.as_ref().ok_or(None)?;
-    let all = match since {
-        Some(s) => s.paths.clone(),
-        None => worktree_paths(&c.wt, &c.project.base_ref()).ok_or(None)?,
+    let all = match (ordinary_paths, since) {
+        (Some(p), _) => p.to_vec(),
+        (None, Some(s)) => s.paths.clone(),
+        _ => worktree_paths(&c.wt, &c.project.base_ref()).ok_or(None)?,
     };
     let (paths, dropped) = split_for_suite(&c.def, suite, &all);
     // A `{tests_for_change}` command narrows to test targets and adds the smoke set (decision
@@ -5924,20 +5970,35 @@ pub fn narrow_for_batch_plus(
     extra: &[String],
     medians: Option<&std::collections::BTreeMap<String, u64>>,
 ) -> Result<(Suite, String, Vec<String>), String> {
+    narrow_for_batch_paths(def, suite, wt, base, extra, medians, None)
+}
+
+pub(crate) fn narrow_for_batch_paths(
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    base: &str,
+    extra: &[String],
+    medians: Option<&std::collections::BTreeMap<String, u64>>,
+    ordinary_paths: Option<&[String]>,
+) -> Result<(Suite, String, Vec<String>), String> {
     let dc = suite
         .dev_command
         .as_ref()
         .ok_or_else(|| "it has no dev_command".to_string())?;
-    let diff = git::run(wt, &["diff", "--name-only", base, "HEAD"]).map_err(|e| e.to_string())?;
-    let all: Vec<String> = diff
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect();
+    let paths;
+    let all = match ordinary_paths {
+        Some(paths) => paths,
+        None => {
+            paths = definition_selection::paths_between(wt, base, "HEAD")
+                .ok_or("the union diff could not be read")?;
+            &paths
+        }
+    };
     if all.is_empty() {
         return Err("the union changes nothing".into());
     }
-    let (paths, dropped) = split_for_suite(def, suite, &all);
+    let (paths, dropped) = split_for_suite(def, suite, all);
     let named = [
         Some(suite.command.as_str()),
         suite.build.as_deref(),
@@ -6307,6 +6368,7 @@ fn exit_beside(
 ) -> Option<Suite> {
     let sel = sels.iter().find(|s| {
         s.selected
+            && !s.whole
             && runs_changed_exit_scripts(&s.suite)
             && !done.iter().any(|(n, _)| *n == s.suite.name)
             && !side.contains_key(&s.suite.name)
@@ -6323,7 +6385,7 @@ fn exit_beside(
             return None;
         }
     }
-    let suite = match narrow_step(c, &suite, since, reds.get(name), false) {
+    let suite = match narrow_step(c, &suite, since, reds.get(name), false, None) {
         StepNarrow::Whole => suite,
         StepNarrow::Run(narrowed, _, None) => *narrowed,
         StepNarrow::Run(_, _, Some(_)) | StepNarrow::NotRun(_) => return None,
@@ -6654,6 +6716,8 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         sink: None,
         env: vec![],
         trust_base: true,
+        fresh: false,
+        candidate: false,
         members: Members::default(),
         reuse: None,
         fail_first: false,
@@ -6674,7 +6738,8 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     };
     let lock = d.repo_lock(c.project_id);
 
-    let mut sels = plan(&c.project, &c.def, &c.step, &c.branch);
+    let impact = task_impact(c, &head_sha);
+    let mut sels = task_plan(c, &impact);
     // A suite red for this task in its last landing runs again, even where narrowing would
     // leave it out.
     crate::batch_jobs::force_red_suites(
@@ -6707,9 +6772,12 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     let mut outcomes: Vec<(String, SuiteOutcome)> = vec![];
     // Set once the cargo suite ended `Proven` from a run that was not narrowed (#2374).
     let mut cargo_whole = false;
-    let mut notes: Vec<String> = vec![];
+    let mut notes: Vec<String> = impact.note().into_iter().collect();
+    if let Some(note) = notes.first() {
+        let _ = std::fs::write(c.task_dir().join("test-notes.txt"), note);
+    }
     // Why, for every suite that did not simply pass: the closing note says it.
-    let mut details: Vec<String> = vec![];
+    let mut details = notes.clone();
     let mut head_results: Vec<(Suite, Results)> = vec![];
     // The reuse plans of the suites that ran: a flaky new test marks its targets red (s707).
     let mut reuse_plans: ReusePlans = Default::default();
@@ -6742,11 +6810,14 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .filter(|s| s.selected)
         .map(|s| s.suite.clone())
         .collect();
-    let per_suite = queues_per_suite(&c.def, &c.step, &chosen);
+    let per_suite = impact.changed_definition() || queues_per_suite(&c.def, &c.step, &chosen);
+    if per_suite {
+        c.release_lease();
+    }
     if !per_suite {
         // The step holds one lease for all its suites (see `jobs::acquire`).
         let mut needs = needs_of(&c.step.uses, None);
-        let more = needs_for(&c.project, &c.def, &c.step, &c.branch);
+        let more = needs_for_plan(c, &chosen);
         needs.exclusive |= more.exclusive;
         for (k, v) in more.amounts {
             let have = needs.amounts.entry(k).or_insert(0);
@@ -6760,11 +6831,10 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // A restarted daemon finds the wait it was in: no second run of the suite to learn the same.
     if builds {
         if let Ok(Some(w)) = d.store.base_red(c.task.0) {
-            let suite = c
-                .def
-                .testing
-                .suite(&w.suite)
-                .and_then(|s| with_project_test(s, project_test.as_deref()).ok());
+            let suite = sels
+                .iter()
+                .find(|s| s.suite.name == w.suite && !s.candidate)
+                .and_then(|s| with_project_test(&s.suite, project_test.as_deref()).ok());
             match (suite, RedKind::parse(&w.kind)) {
                 (Some(suite), Some(kind)) => {
                     let fe = w.first_error.clone();
@@ -6791,7 +6861,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     if per_suite {
         let builds_only: Vec<Suite> = sels
             .iter()
-            .filter(|s| s.selected)
+            .filter(|s| s.selected && !s.whole)
             .filter_map(|s| with_project_test(&s.suite, project_test.as_deref()).ok())
             .filter(|s| compile_only(&c.def, &c.step, s))
             .collect();
@@ -6802,6 +6872,15 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // From the second test step on: what changed since the last green one, and the suites that
     // were red since (#1289). The first test step has neither and runs as before.
     let since = since_last_green(c, &tree.tree);
+    let since_impact = since.as_ref().map(|s| {
+        Impact::between(
+            &c.wt,
+            Some(s.paths.clone()),
+            &s.tree,
+            &tree.tree,
+            &d.caps_for(&c.project),
+        )
+    });
     let reds: std::collections::BTreeMap<String, Vec<String>> = d
         .store
         .task_step_reds(c.task.0)
@@ -6812,6 +6891,9 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // commands, so the step has nothing new to prove for them.
     let gate_greens = crate::greenreuse::load(&c.task_dir());
     for sel in &sels {
+        who.fresh = sel.whole;
+        who.candidate = sel.candidate;
+        who.trust_base = !sel.candidate;
         let name = sel.suite.name.clone();
         if !sel.selected {
             notes.push(format!("{name}: not run, {}", sel.why));
@@ -6822,7 +6904,10 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             Ok(s) => s,
             Err(why) => return c.fail(why),
         };
-        if let Some(g) = crate::greenreuse::gate_green(&gate_greens, &name, &tree.tree) {
+        if let Some(g) = (!sel.whole)
+            .then(|| crate::greenreuse::gate_green(&gate_greens, &name, &tree.tree))
+            .flatten()
+        {
             let note = crate::greenreuse::gate_line(&name, g);
             details.push(note.clone());
             notes.push(note);
@@ -6830,10 +6915,13 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             outcomes.push((name, SuiteOutcome::Reused));
             continue;
         }
-        if let Some(s) = &since {
+        if let Some(s) = since.as_ref().filter(|_| !sel.whole) {
             // An identical tree is left to the exact-tree reuse below (#677).
             if (!s.paths.is_empty() || s.base_only > 0)
-                && since_keeps_green(&c.def, &sel.suite, &s.paths, reds.contains_key(&name))
+                && !reds.contains_key(&name)
+                && since_impact
+                    .as_ref()
+                    .is_some_and(|impact| impact_leaves_alone(&c.def, &sel.suite, impact))
             {
                 let note = format!(
                     "{name}: green, carried from the last green test step (step run #{}); nothing changed since touches it ({} paths changed by the task, {} base-only left to landing)",
@@ -6860,7 +6948,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         }
         // The last round before the task fails runs in one go, as every round did before
         // (s1462).
-        let fail_first = suite.rerun.is_some() && !crate::exhausted::is_last_round(c);
+        let fail_first = !sel.whole && suite.rerun.is_some() && !crate::exhausted::is_last_round(c);
         let own_reds: &[String] = reds.get(&name).map_or(&[], Vec::as_slice);
         // Reds run by name first: they are not left to a reused target or the small lane.
         let reds_first = fail_first && reds_fit_first_phase(own_reds);
@@ -6868,7 +6956,17 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         // runs it whole.
         let red_names = reds.get(&name);
         let whole_suite = suite.clone();
-        let (suite, groups) = match narrow_step(c, &suite, since.as_ref(), red_names, fail_first) {
+        let pick = if sel.whole {
+            StepNarrow::Whole
+        } else {
+            let paths = since_impact.as_ref().unwrap_or(&impact);
+            let ordinary = paths
+                .change()
+                .filter(|_| !paths.whole(&name))
+                .and(paths.paths.as_deref());
+            narrow_step(c, &suite, since.as_ref(), red_names, fail_first, ordinary)
+        };
+        let (suite, groups) = match pick {
             StepNarrow::Run(narrowed, note, groups) => {
                 // Said in the closing note too: a narrowed green is not the whole suite's.
                 details.push(note.clone());
@@ -6948,7 +7046,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         let mut reused_whole: Option<usize> = None;
         if per_suite && ran_beside.is_none() {
             c.release_lease();
-            let reused = matches!(d.store.evidence(&tree.tree, &suite.name), Ok(Some(_)));
+            let reused = !sel.whole && proven(d, &tree, &suite.name);
             if let Some(b) = suite
                 .build
                 .as_ref()
@@ -6985,17 +7083,21 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                             Built::Gone => return,
                             Built::Red(feedback) => {
                                 let err = basered::first_error(base_red::output_of(&feedback));
-                                match base_red::gate(
-                                    c,
-                                    &who,
-                                    &lock,
-                                    &suite,
-                                    &tree.base,
-                                    RedKind::Build,
-                                    &err,
-                                    base_red::output_of(&feedback),
-                                    None,
-                                ) {
+                                match if sel.candidate {
+                                    base_red::Gate::NotBase
+                                } else {
+                                    base_red::gate(
+                                        c,
+                                        &who,
+                                        &lock,
+                                        &suite,
+                                        &tree.base,
+                                        RedKind::Build,
+                                        &err,
+                                        base_red::output_of(&feedback),
+                                        None,
+                                    )
+                                } {
                                     base_red::Gate::Cleared => {
                                         again.set(true);
                                         return;
@@ -7072,7 +7174,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             // A skipped suite holds nothing: `run_suite` sees the skip before it runs. Nor does
             // one already green for this exact tree, which `run_suite` reuses without running
             // (s380): it must not wait in the queue to learn that.
-            if !proven(d, &tree, &name) && reused_whole.is_none() {
+            if (sel.whole || !proven(d, &tree, &name)) && reused_whole.is_none() {
                 let wait_from = now_ms();
                 let leased = lease_suite(
                     c,
@@ -7104,12 +7206,17 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         // The cargo suite itself also runs the cargo-only scripts' lines when exit scripts run
         // beside it, and the exit scripts are told which of them passed (#1281).
         let covered;
-        let after_cargo =
-            runs_changed_exit_scripts(&suite) && cargo_suite_ran(&outcomes, cargo_whole);
+        let after_cargo = !sel.whole
+            && runs_changed_exit_scripts(&suite)
+            && cargo_suite_ran(&outcomes, cargo_whole);
         // The cargo-only extras follow the exit suite's own list (decision 1762): those of the
         // scripts that run, and none when none run. `None`: the exit suite keeps its selection.
         let exit_list: Option<Vec<String>> = (suite.name == CARGO_SUITE)
-            .then(|| chosen.iter().find(|s| runs_changed_exit_scripts(s)))
+            .then(|| {
+                sels.iter()
+                    .find(|s| s.selected && !s.whole && runs_changed_exit_scripts(&s.suite))
+                    .map(|s| &s.suite)
+            })
             .flatten()
             .and_then(|ex| {
                 let named = ex.command.starts_with("MASON_EXIT_ONLY=");
@@ -7117,8 +7224,11 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     .then(|| test_step_exit_scripts(c, reds.get(&ex.name)))
                     .flatten()
             });
-        let feeds_scripts = suite.name == CARGO_SUITE
-            && chosen.iter().any(runs_changed_exit_scripts)
+        let feeds_scripts = !sel.whole
+            && suite.name == CARGO_SUITE
+            && sels
+                .iter()
+                .any(|s| s.selected && !s.whole && runs_changed_exit_scripts(&s.suite))
             && exit_list.as_ref().is_none_or(|l| !l.is_empty());
         let runner = if after_cargo || feeds_scripts {
             let mut w = who.clone();
@@ -7178,20 +7288,23 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             },
             None => {
                 // Exit scripts start now, on their own lease, while the cargo suite runs (#1582).
-                let beside = (suite.name == CARGO_SUITE && per_suite && !proven(d, &tree, &name))
-                    .then(|| {
-                        exit_beside(
-                            c,
-                            &tree,
-                            &sels,
-                            project_test.as_deref(),
-                            since.as_ref(),
-                            &reds,
-                            &outcomes,
-                            &side,
-                        )
-                    })
-                    .flatten();
+                let beside = (!sel.whole
+                    && suite.name == CARGO_SUITE
+                    && per_suite
+                    && !proven(d, &tree, &name))
+                .then(|| {
+                    exit_beside(
+                        c,
+                        &tree,
+                        &sels,
+                        project_test.as_deref(),
+                        since.as_ref(),
+                        &reds,
+                        &outcomes,
+                        &side,
+                    )
+                })
+                .flatten();
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let mut run_cargo = || {
                     run_phases(first.as_ref(), &mut |part| {
@@ -7367,7 +7480,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 failing,
                 red,
             } => {
-                if let (true, Some((kind, err))) = (builds, red) {
+                if let (true, Some((kind, err))) = (builds && !sel.candidate, red) {
                     match base_red::gate(
                         c,
                         &who,
@@ -7397,7 +7510,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 let mut feedback = feedback;
                 // What failed is kept for the last round, counted across tasks, and on the
                 // last round run at the merge base (s282).
-                if !failing.is_empty() {
+                if !sel.candidate && !failing.is_empty() {
                     crate::exhausted::record_round(c, &failing);
                     let repeated = crate::exhausted::record_persistent(c, &name, &failing);
                     let cmd_for = |t: &[String]| match &suite.rerun {
@@ -7491,10 +7604,13 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         }
     }
 
+    who.fresh = false;
+    who.candidate = false;
+    who.trust_base = true;
     // The optional gates run suites of their own: hold what the whole step needs for them.
     // `repeat_new` takes its own leases, and only when it has something to run.
     if per_suite && c.step.gates.iter().any(|g| g != REPEAT_NEW) {
-        let all = needs_for(&c.project, &c.def, &c.step, &c.branch);
+        let all = needs_for_plan(c, &chosen);
         who.env = held_env(c, &all);
         if !lease(c, all) {
             return;
@@ -9816,6 +9932,8 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         sink: None,
         env: vec![],
         trust_base: true,
+        fresh: false,
+        candidate: false,
         members: Members::default(),
         reuse: None,
         fail_first: false,
@@ -10167,6 +10285,8 @@ pub fn run_whole_ranked(
         env: vec![],
         // The tip is the tree under test, so no red is excused as "also red at the base".
         trust_base: false,
+        fresh: false,
+        candidate: false,
         members: Members::default(),
         reuse: None,
         fail_first: false,
@@ -10700,6 +10820,8 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         sink: None,
         env: ledger_env(floor_s),
         trust_base: true,
+        fresh: false,
+        candidate: false,
         members: Members::default(),
         reuse: None,
         fail_first: false,
@@ -11066,7 +11188,7 @@ enum End {
 /// falls back from GitHub, runs under that hold (s911); one it does not hold takes its slots as
 /// the batch when it runs here (s943).
 #[allow(clippy::too_many_arguments)]
-pub fn run_over(
+pub(crate) fn run_over(
     d: &Arc<Daemon>,
     p: &crate::config::ProjectCfg,
     def: &Definition,
@@ -11080,6 +11202,7 @@ pub fn run_over(
     members: &Members,
     reuse: bool,
     cover: &BatchCover,
+    impact: Option<&Impact>,
 ) -> OverRun {
     let lock = d.repo_lock(d.project_id_by_name(&p.id).unwrap_or(ProjectId(0)));
     let tree_hash = git::run(wt, &["rev-parse", "HEAD^{tree}"])
@@ -11099,6 +11222,8 @@ pub fn run_over(
         sink,
         env: vec![],
         trust_base: base_excuses,
+        fresh: false,
+        candidate: false,
         members: members.clone(),
         reuse: None,
         fail_first: false,
@@ -11146,12 +11271,18 @@ pub fn run_over(
         // Targets green on the same inputs are left out, except on the periodic full run that
         // checks the keys (s707).
         let mut who = who.clone();
+        who.fresh = impact.is_some_and(|impact| impact.whole(name));
+        who.candidate = impact
+            .and_then(Impact::change)
+            .is_some_and(|change| change.replacements.contains_key(name));
+        who.trust_base &= !who.candidate;
         who.cover = cover.of(def, name);
         // A suite that does not go to GitHub is not run under the batch's runner units.
         if !bound_for_github(d, &p.id, suite) {
             who.cover.release_units();
         }
         let mut left_out: Option<Suite> = None;
+        let reuse = reuse && !who.fresh;
         let full = reuse && p.reuse_green && full_run_due(&p.id, p.reuse_full_hours);
         if reuse && p.reuse_green {
             if let Some((s, plan)) = batch_reuse(&who, p, def, suite, wt, full) {
@@ -11174,11 +11305,12 @@ pub fn run_over(
         let suite = left_out.as_ref().unwrap_or(suite);
         // A suite placed on GitHub queues for its own runner units, as the batch, and may move
         // to a node while it waits. One already green for this tree, or skipped, waits for none.
-        let runners = if proven(d, &tree, name) || members.stop_running(d, name).is_some() {
-            None
-        } else {
-            cover.runner_lease(d, &p.id, def, suite, members, &format!("batch {id_prefix}"))
-        };
+        let runners =
+            if (!who.fresh && proven(d, &tree, name)) || members.stop_running(d, name).is_some() {
+                None
+            } else {
+                cover.runner_lease(d, &p.id, def, suite, members, &format!("batch {id_prefix}"))
+            };
         let runners = match runners {
             Some(Ok((lease, pool))) => {
                 who.cover = who.cover.clone().with_runner_pool(pool);
