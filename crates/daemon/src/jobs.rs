@@ -6224,7 +6224,7 @@ fn change_validator(
                     && w.holds == crate::config::Holds::Review
                     && w.waived.as_ref().is_some_and(|f| {
                         crate::selfguard::submission_hash(&wt, &base_ref, &w.base, "HEAD")
-                            .is_ok_and(|h| f(&h))
+                            .is_ok_and(|h| f(&h, &found))
                     });
                 if waived {
                     // The owner waived exactly this diff (#1600): accepted, findings kept.
@@ -6234,17 +6234,14 @@ fn change_validator(
                         .collect();
                     let _ = std::fs::write(
                         &w.note_file,
-                        format!(
-                            "Findings the owner waived for this exact diff:\n{}\n",
-                            list.join("\n")
-                        ),
+                        format!("Findings the owner waived:\n{}\n", list.join("\n")),
                     );
                 } else if !found.is_empty() {
                     match w.holds {
                         crate::config::Holds::Review => {
                             for f in &found {
                                 problems.push(format!(
-                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive this exact diff (any later commit, including a merge from the base, voids the waiver and needs a new one; after a waiver submit without merging unless a conflict needs it)",
+                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive these findings (a waiver covers exactly the removals it listed: a merge from the base or a commit that adds no new or larger removal keeps it, a new or larger removal needs a new answer)",
                                     crate::selfguard::describe_finding(f)
                                 ));
                             }
@@ -6392,13 +6389,17 @@ struct WeakeningCheck {
     waived: Option<Waived>,
 }
 
-/// Asked with the hash of the submitted diff: is there an owner-approved waiver for exactly it?
-type Waived = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Asked with the hash of the submitted diff and its findings: does an owner-approved waiver
+/// cover them (the same diff, or every finding listed in the waiver, #2794)?
+type Waived = Arc<dyn Fn(&str, &[crate::protect::Finding]) -> bool + Send + Sync>;
 
 /// The waiver lookup for a task: the owner-approved hold for the same diff hash.
 fn waiver_of(d: &Arc<Daemon>, task: TaskId) -> Waived {
     let d = d.clone();
-    Arc::new(move |hash| crate::selfguard::waiver_covers(&d, task, hash))
+    Arc::new(move |hash, found| {
+        crate::selfguard::waiver_covers(&d, task, hash)
+            || crate::selfguard::waiver_covers_findings(&d, task, found)
+    })
 }
 
 /// The agent CLI for this project's provider, under the step host and, if the
@@ -10617,7 +10618,9 @@ mod tests {
                 base: "main".into(),
                 holds: crate::config::Holds::Review,
                 note_file: note.clone(),
-                waived: Some(Arc::new(move |h| w.lock().unwrap().as_deref() == Some(h))),
+                waived: Some(Arc::new(move |h, _| {
+                    w.lock().unwrap().as_deref() == Some(h)
+                })),
             }),
             None,
             Default::default(),
@@ -11306,6 +11309,16 @@ fn stale_weakening_why(c: &Ctx) -> Option<String> {
     .ok()?;
     if crate::selfguard::waiver_covers_at(&c.d, c.task, &head, &hash) {
         return None;
+    }
+    if let Ok((found, _)) = crate::selfguard::submission_scan(
+        &c.project.path,
+        &c.project.base_ref(),
+        &c.project.base,
+        &head,
+    ) {
+        if crate::selfguard::waiver_covers_findings(&c.d, c.task, &found) {
+            return None;
+        }
     }
     let hold =
         c.d.store
