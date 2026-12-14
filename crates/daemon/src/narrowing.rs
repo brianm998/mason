@@ -293,14 +293,12 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// their merge commits (`Merge branch 'mason/<project>/t<N>'`) on its first-parent line. A task's
 /// diff is the merge base of the merge's two parents to the task's tip.
 pub fn landed_tasks(repo: &Path, base_ref: &str, since_s: u64) -> Vec<Landed> {
-    let ago = format!("--since={} seconds ago", since_s_ago(since_s));
     let Some(log) = git(
         repo,
         &[
             "log",
             "--first-parent",
             "--merges",
-            &ago,
             "--format=%H%x09%P%x09%ct%x09%s",
             base_ref,
         ],
@@ -340,14 +338,6 @@ pub fn landed_tasks(repo: &Path, base_ref: &str, since_s: u64) -> Vec<Landed> {
         });
     }
     out
-}
-
-/// Seconds between `since_s` (a unix time) and now, for git's `--since`.
-fn since_s_ago(since_s: u64) -> u64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    now.saturating_sub(since_s).max(1)
 }
 
 /// The task number of a merge subject like `Merge branch 'mason/mason/t2329'`.
@@ -720,8 +710,17 @@ mod tests {
         "pub fn one() -> u8 {\n    1\n}\npub fn two() -> u8 {\n    2\n}\npub fn three() -> u8 {\n    3\n}\n";
 
     fn git_in(dir: &Path, args: &[&str]) {
+        static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let date = format!("{} +0000", 1_700_000_000 + 60 * n);
         let st = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
             .args([
+                "-c",
+                "core.hooksPath=/dev/null",
                 "-c",
                 "user.name=t",
                 "-c",
