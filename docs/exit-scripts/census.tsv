@@ -947,6 +947,7 @@ s270.sh	e2e	-p mason-daemon --test it pause_banners::	-	n	n	-	-
 s2700.sh	cargo+text	-p mason-daemon --lib anc:: ;; -p mason-daemon --test it debt_settle_thread:: ;; -p mason-daemon --test it debt_settle:: ;; -p mason-daemon --test it debt_moot:: ;; -p mason-daemon --test it ci_jobs_pay::	^# s2700	n	n	-	mentions docs/stages
 s271.sh	e2e	-p mason-daemon --test it -- paying_a_debt_writes_in_the_projects_test_command	-	n	n	-	-
 s273.sh	e2e	-	RowView(model:	n	n	-	-
+s2731.sh	text-lint	-	^Summary:  ;; ^$n.sh	n	n	-	mentions docs/stages
 s274.sh	e2e	-	^PINNED_PUBKEY="\$PUBKEY_PLACEHOLDER"$ ;; ^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$ ;; $2 ;; signature ok ;; not a key	n	n	-	-
 s2740.sh	cargo-manifest	-p mason-daemon --test it -- newproject_spec ;; -p mason-daemon --lib newproject_spec	-	n	n	-	-
 s275.sh	e2e	-	windows-cli-zip:windows-e2e ;; 3571d89e-2987-428c-a619-e8d01075c3a6 ;; crt-static	n	n	-	calls repo gate: actionlint .github/workflows/release.yml
