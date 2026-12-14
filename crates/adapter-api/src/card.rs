@@ -184,6 +184,17 @@ impl OwnerStep {
 /// Read and check an `owner_steps` array. `at` names it in the problems ("options[1].owner_steps").
 /// Absent or null is no steps.
 pub fn parse_steps(v: Option<&Value>, at: &str, p: &mut Vec<String>) -> Vec<OwnerStep> {
+    parse_steps_with(v, at, p, false)
+}
+
+/// As [`parse_steps`]; with `hand_ok` a step may have an empty `run`, being work by hand whose
+/// `why` says what to do and `expect` how to tell it is done.
+pub fn parse_steps_with(
+    v: Option<&Value>,
+    at: &str,
+    p: &mut Vec<String>,
+    hand_ok: bool,
+) -> Vec<OwnerStep> {
     let list = match v {
         None | Some(Value::Null) => return vec![],
         Some(Value::Array(l)) => l,
@@ -241,11 +252,22 @@ pub fn parse_steps(v: Option<&Value>, at: &str, p: &mut Vec<String>) -> Vec<Owne
             .get("url")
             .and_then(Value::as_str)
             .is_some_and(|u| !u.trim().is_empty());
-        let host = match field("host", STEP_WHERE_MAX, !has_url, p) {
-            h if h.is_empty() && has_url => "any".to_string(),
+        let hand_step = hand_ok
+            && x.get("run")
+                .and_then(Value::as_str)
+                .is_none_or(|r| r.trim().is_empty());
+        let host = match field("host", STEP_WHERE_MAX, !has_url && !hand_step, p) {
+            h if h.is_empty() && (has_url || hand_step) => "any".to_string(),
             h => h,
         };
         let url = field("url", STEP_REF_MAX, false, p);
+        let hand = hand_ok
+            && x.get("run")
+                .and_then(Value::as_str)
+                .is_none_or(|r| r.trim().is_empty())
+            && x.get("expect")
+                .and_then(Value::as_str)
+                .is_some_and(|e| !e.trim().is_empty());
         if !(url.is_empty() || url.starts_with("https://") || url.starts_with("http://")) {
             p.push(format!("{at}.url: must start with https:// or http://"));
         }
@@ -268,7 +290,7 @@ pub fn parse_steps(v: Option<&Value>, at: &str, p: &mut Vec<String>) -> Vec<Owne
         out.push(OwnerStep {
             host,
             dir: field("dir", STEP_WHERE_MAX, false, p),
-            run: field("run", STEP_RUN_MAX, !has_url, p),
+            run: field("run", STEP_RUN_MAX, !has_url && !hand, p),
             why: field("why", STEP_TEXT_MAX, true, p),
             expect: field("expect", STEP_TEXT_MAX, false, p),
             url,
@@ -362,17 +384,98 @@ fn lenient_steps(v: Option<&Value>) -> Vec<OwnerStep> {
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Who acts when an option is picked (task 2511).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Who {
+    /// MASON does it all.
+    #[default]
+    Mason,
+    /// The owner does work by hand, then MASON moves the task.
+    Owner,
+    /// The owner does work by hand and MASON also acts at once.
+    Both,
+}
+
+impl Who {
+    pub fn name(self) -> &'static str {
+        match self {
+            Who::Mason => "mason",
+            Who::Owner => "owner",
+            Who::Both => "both",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Who> {
+        match s {
+            "mason" => Some(Who::Mason),
+            "owner" => Some(Who::Owner),
+            "both" => Some(Who::Both),
+            _ => None,
+        }
+    }
+
+    /// Whether the owner has work to do.
+    pub fn owner_acts(self) -> bool {
+        self != Who::Mason
+    }
+}
+
+/// Who acts for an option with these steps and these action names. Owner work is `owner_steps`
+/// or an `open_session`; with an action MASON takes at once (a ticket, a wait, a repair) it is
+/// `Both`, else `Owner`.
+pub fn option_who(has_steps: bool, actions: &[String]) -> Who {
+    let owner_work = has_steps || actions.iter().any(|a| a == "open_session");
+    if !owner_work {
+        return Who::Mason;
+    }
+    const AT_ONCE: [&str; 6] = [
+        "file_task",
+        "land_now",
+        "wait_for",
+        "repair",
+        "unblock",
+        "release_holder",
+    ];
+    if actions.iter().any(|a| AT_ONCE.contains(&a.as_str())) {
+        Who::Both
+    } else {
+        Who::Owner
+    }
+}
+
+/// The problem with a label that does not say who acts, if any.
+pub fn who_label_problem(label: &str, who: Who) -> Option<String> {
+    let you = label.trim_start().starts_with("You ");
+    if who.owner_acts() && !you {
+        Some(format!(
+            "label {label:?}: an option the owner acts on (owner_steps or open_session) must start with \"You \", for example \"You run the measurement; then MASON retries\""
+        ))
+    } else if !who.owner_acts() && label.trim_start().starts_with("You") {
+        Some(format!(
+            "label {label:?}: an option MASON carries out alone must not start with \"You\""
+        ))
+    } else {
+        None
+    }
+}
+
+/// One sentence every prompt and tool description carries.
+pub const WHO_SENTENCE: &str = "Say who acts: a label that needs the owner starts with \"You \" and has owner_steps (work by hand counts as owner work, not only commands, with `run` empty and `why`/`expect` saying what to do), and also holds a retry, explore, close, cancel or wait_for that MASON applies when the owner presses Done; a label MASON carries out alone never starts with \"You\".";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CardOption {
     pub label: String,
     pub recommended: bool,
     /// What the owner must do on a machine to carry this option out; empty for most options.
     pub owner_steps: Vec<OwnerStep>,
+    /// Who acts; set by the daemon, never by the agent.
+    pub who: Who,
 }
 
 impl CardOption {
     pub fn to_json(&self) -> Value {
-        let mut v = json!({"label": self.label, "recommended": self.recommended});
+        let mut v =
+            json!({"label": self.label, "recommended": self.recommended, "who": self.who.name()});
         if !self.owner_steps.is_empty() {
             v["owner_steps"] = json!(self
                 .owner_steps
@@ -463,14 +566,26 @@ impl Card {
                 .as_array()?
                 .iter()
                 .filter_map(|o| {
+                    let owner_steps: Vec<OwnerStep> = o
+                        .get("owner_steps")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(OwnerStep::from_json).collect())
+                        .unwrap_or_default();
+                    // Cards stored before task 2511 have no `who`: steps mean the owner acts.
+                    let who = o
+                        .get("who")
+                        .and_then(Value::as_str)
+                        .and_then(Who::from_name)
+                        .unwrap_or(if owner_steps.is_empty() {
+                            Who::Mason
+                        } else {
+                            Who::Owner
+                        });
                     Some(CardOption {
                         label: o.get("label")?.as_str()?.to_string(),
                         recommended: o.get("recommended").and_then(Value::as_bool) == Some(true),
-                        owner_steps: o
-                            .get("owner_steps")
-                            .and_then(Value::as_array)
-                            .map(|a| a.iter().filter_map(OwnerStep::from_json).collect())
-                            .unwrap_or_default(),
+                        owner_steps,
+                        who,
                     })
                 })
                 .collect(),
@@ -665,10 +780,12 @@ pub fn parse(a: &Value) -> Result<Card, Vec<String>> {
                     &format!("options[{i}].owner_steps"),
                     &mut p,
                 );
+                let who = option_who(!owner_steps.is_empty(), &[]);
                 options.push(CardOption {
                     label: label.to_string(),
                     recommended: x.get("recommended").and_then(Value::as_bool) == Some(true),
                     owner_steps,
+                    who,
                 });
             }
             let rec = options.iter().filter(|o| o.recommended).count();
@@ -793,10 +910,18 @@ pub fn fallback(a: &Value, problems: &[String]) -> Card {
                 } else {
                     label.to_string()
                 };
+                let owner_steps = lenient_steps(x.get("owner_steps"));
+                let who = option_who(!owner_steps.is_empty(), &[]);
+                let label = if who.owner_acts() && !label.starts_with("You ") {
+                    format!("You — {label}")
+                } else {
+                    label
+                };
                 options.push(CardOption {
                     label: truncate(&label, OPTION_MAX),
                     recommended: x.get("recommended").and_then(Value::as_bool) == Some(true),
-                    owner_steps: lenient_steps(x.get("owner_steps")),
+                    owner_steps,
+                    who,
                 });
             }
         }
@@ -811,6 +936,7 @@ pub fn fallback(a: &Value, problems: &[String]) -> Card {
             label: label.into(),
             recommended: false,
             owner_steps: vec![],
+            who: Who::Mason,
         });
     }
     // Exactly one recommended: the first the agent marked, else the first.
@@ -1214,6 +1340,54 @@ mod tests {
             "{bad:?}"
         );
         assert!(unknown_hosts(&c.options[0].owner_steps[..2], &nodes, "x").is_empty());
+    }
+
+    #[test]
+    fn who_is_derived_and_survives_the_round_trip() {
+        let names = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(option_who(false, &names(&["retry"])), Who::Mason);
+        assert_eq!(option_who(true, &names(&["retry"])), Who::Owner);
+        assert_eq!(
+            option_who(false, &names(&["open_session", "retry"])),
+            Who::Owner
+        );
+        assert_eq!(
+            option_who(true, &names(&["file_task", "open_session", "retry"])),
+            Who::Both
+        );
+        let o = CardOption {
+            label: "You do it".into(),
+            who: Who::Both,
+            ..Default::default()
+        };
+        assert_eq!(o.to_json()["who"], "both");
+        let c = Card {
+            ask: "a".into(),
+            why: String::new(),
+            options: vec![o.clone()],
+            evidence: vec![],
+            links: vec![],
+            key: String::new(),
+            origin: Origin::Agent,
+            problems: vec![],
+            multi_select: false,
+        };
+        assert_eq!(
+            Card::from_json(&c.to_json()).unwrap().options[0].who,
+            Who::Both
+        );
+        // A card stored before `who` existed: steps mean the owner acts.
+        let old = json!({"ask": "a", "options": [{"label": "x y"},
+            {"label": "z w", "owner_steps": [{"host": "any", "run": "ls", "why": "w"}]}]});
+        let old = Card::from_json(&old).unwrap();
+        assert_eq!(
+            (old.options[0].who, old.options[1].who),
+            (Who::Mason, Who::Owner)
+        );
+        assert!(who_label_problem("You do it", Who::Owner).is_none());
+        assert!(who_label_problem("Do it", Who::Owner).is_some());
+        assert!(who_label_problem("Do it", Who::Mason).is_none());
+        assert!(who_label_problem("You do it", Who::Mason).is_some());
     }
 
     #[test]

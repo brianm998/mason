@@ -73,7 +73,8 @@ fn replay_world_and_append_copy_nothing() {
     assert_eq!(world_clones(), before, "world() copied the world");
     drop((a, b));
 
-    // Appends, with no snapshot held, change the world in place.
+    // An append reduces into one copy of the world and swaps it in after the commit (#2404),
+    // so a failed write needs no replay: exactly one copy per append, never more.
     for i in 0..10 {
         ev(&s, 1000 + i, EventKind::Tick);
     }
@@ -85,15 +86,19 @@ fn replay_world_and_append_copy_nothing() {
             next: None,
         },
     );
-    assert_eq!(world_clones(), before, "an append copied the world");
+    assert_eq!(
+        world_clones(),
+        before + 11,
+        "an append copied the world more than once"
+    );
 
-    // A refused event changes nothing and copies nothing.
+    // A refused event changes nothing (its copy is dropped).
     let r = s.append(Event {
         at: Timestamp(3000),
         kind: EventKind::Approved { task: TaskId(0) },
     });
     assert!(r.is_err());
-    assert_eq!(world_clones(), before);
+    assert_eq!(world_clones(), before + 12);
 
     // verify() checks the projections against a fresh replay, and the index.
     s.verify().unwrap();

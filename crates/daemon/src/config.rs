@@ -93,7 +93,9 @@ pub struct DaemonConfig {
     /// An agent quiet this long while a `mason run` of its task is queued or running gives its
     /// LLM session slot back (decision 1485).
     pub agent_run_park_after: Duration,
-    /// A speech command running longer than this for one sentence is killed.
+    /// The system sound player, when the platform has one. Tests can supply a fake.
+    pub speech_sound_player: Option<PathBuf>,
+    /// A sound or speech command running longer than this is killed.
     pub speech_timeout: Duration,
     /// How often alerts are brought up to date and notifications sent.
     pub attention_interval: Duration,
@@ -1757,6 +1759,8 @@ impl DaemonConfig {
             launch_frozen_alert: true,
             fetch_alert_after: Duration::from_secs(15 * 60),
             agent_run_park_after: Duration::from_secs(60),
+            speech_sound_player: cfg!(target_os = "macos")
+                .then(|| PathBuf::from("/usr/bin/afplay")),
             speech_timeout: Duration::from_secs(30),
             attention_interval: Duration::from_secs(5),
             env_retry: Duration::from_secs(30),
@@ -1974,6 +1978,9 @@ pub struct ProjectCfg {
     /// Present when this project is MASON's own repository (`[self]`): its changes
     /// to gates and the like stop for the owner, and its self-tasks are limited.
     pub self_cfg: Option<SelfCfg>,
+    /// A project without `[self]` holds changes to `.mason/**` and `.github/workflows/**` for
+    /// the owner (`protect_minimal`, default true; task 2396).
+    pub protect_minimal: bool,
     /// The provider account this project's agent steps use (`account` in the
     /// overlay). Filled for real by `load_projects`, which knows the accounts.
     pub account: String,
@@ -3750,6 +3757,10 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         overlay_text: text.to_string(),
         services: parse_services(id, &doc)?,
         self_cfg: parse_self(id, &doc)?,
+        protect_minimal: doc
+            .get("protect_minimal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
     })
 }
 

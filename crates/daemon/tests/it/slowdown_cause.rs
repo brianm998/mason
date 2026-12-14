@@ -25,7 +25,10 @@ fn card() -> Value {
         "quote": "found the start at",
         "evidence_lines": ["the detector found the start at the hour the median doubled"],
         "options": [
-            {"label": "File the ticket, then look with you", "recommended": true, "actions": [
+            {"label": "You look at the takeover while MASON files the ticket", "recommended": true,
+             "owner_steps": [{"host": "any", "run": "", "why": "read the takeover's commits",
+                              "expect": "you know whether it caused the rise"}],
+             "actions": [
                 {"action": "file_task", "project": "scratch",
                  "title": "Find why the test step doubled",
                  "body": "The test step doubled.\n\n**Cause** the takeover",
@@ -235,5 +238,5 @@ fn the_card_asks_about_the_series_and_puts_the_recommended_option_first() {
     });
     let (c, _) = w.card_for(&f);
     assert!(c.ask.contains("`step` `test` got slower"), "{}", c.ask);
-    assert!(c.options[0].label.contains("File the ticket"));
+    assert!(c.options[0].label.contains("files the ticket"));
 }
