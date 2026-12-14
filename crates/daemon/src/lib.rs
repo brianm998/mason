@@ -30,6 +30,7 @@ pub mod blamed_whole;
 pub mod blamejudge;
 pub mod blockers;
 pub mod buildfeed;
+pub mod github_links;
 mod cargo_targets;
 pub mod challenge;
 pub mod checkcmd;

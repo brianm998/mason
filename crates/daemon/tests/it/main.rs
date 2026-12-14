@@ -125,6 +125,7 @@ mod gha_hop;
 mod ghost_batch;
 mod git_hygiene;
 mod git_read_tool;
+mod github_links;
 mod handoff_stuck;
 mod health;
 mod health_family;
