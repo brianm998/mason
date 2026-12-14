@@ -739,6 +739,11 @@ fn check_landing(p: &ProjectCfg, base: &str, out: &mut Vec<Finding>) {
             cfg.mode.name()
         )));
     }
+    if matches!(cfg.mode, mason_landing::config::Mode::Direct) && cfg.batch_suites().is_none() {
+        out.push(warn(format!(
+            "project {name}: landing mode `direct` has no `[[tier]] name = \"batch\"`: landing runs no test on the merged tree"
+        )));
+    }
     let github_ci = p
         .services
         .ci
@@ -1324,9 +1329,9 @@ mod tests {
             assert!(warned(&format!("mode = \"{m}\"\n")), "{m}");
             assert!(!warned(&format!("mode = \"{m}\"\n{tier}")), "{m} with tier");
         }
-        for m in ["direct", "local-only"] {
-            assert!(!warned(&format!("mode = \"{m}\"\n")), "{m}");
-        }
+        assert!(warned("mode = \"direct\"\n"), "direct without tier");
+        assert!(!warned(&format!("mode = \"direct\"\n{tier}")));
+        assert!(!warned("mode = \"local-only\"\n"));
     }
 
     #[test]
