@@ -1383,7 +1383,10 @@ pub fn follow(
         }
     }
     // How long it took on this node, for placement by run time and for the limit streak (#2029).
-    if !bound {
+    // Only a whole run of the suite counts: a narrowed one is not comparable.
+    let whole = crate::placetimes::suite_command(d, &spec.project, &spec.suite)
+        .is_some_and(|c| crate::placetimes::is_whole(&c, &spec.command, false));
+    if !bound && whole {
         let key = crate::nodes::refusal_key(&spec.suite, &spec.command);
         let limit_ms = spec.limit.as_millis() as u64;
         crate::placetimes::record(

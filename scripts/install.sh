@@ -32,7 +32,7 @@ base_url="${MASON_RELEASE_URL:-https://github.com/brianm998/mason/releases}"
 # The owner's minisign public key (the second line of minisign.pub; see docs/RELEASING.md).
 # TRUST: change only with the owner's approval. Until they pin it, this placeholder is not a key.
 PUBKEY_PLACEHOLDER="REPLACE_WITH_MINISIGN_PUBLIC_KEY"
-PINNED_PUBKEY="RWTe5DuT5NxyheasKDu6bPAsjop5/KPntFpTX9N/axLI+HL6ZzKwjPi2"
+PINNED_PUBKEY="RWSydaji62CqiiGQAgLcX0jy5Cjp708BIue2n9pDPU9hl+OwX+k0t6Go"
 BINS="mason masond step-host mason-mcp"
 IDENTITY="mason: command-line client for the MASON pipeline"
 

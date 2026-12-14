@@ -103,9 +103,16 @@ fn kind(line: &str) -> Option<String> {
     ))
 }
 
+/// Is this line an attribute (`#[path = ...]`, `#[cfg(...)]`)? It belongs to the line after it.
+fn is_attr(line: &str) -> bool {
+    line.trim_start().starts_with("#[")
+}
+
 /// Merge two sides that each added or removed lines of a sorted list. `ours` is kept as is;
 /// each line `theirs` added goes into the run of lines of the same kind, before the first
 /// line that sorts after it; each line `theirs` removed (and `ours` left alone) is dropped.
+/// A line under an attribute is not part of a run, so nothing is put between an attribute and
+/// its item (`#[path = "../support/mod.rs"] mod support;` above the integration tests' list).
 /// `None` when a line has no run to go in, or `theirs` removed a line `ours` changed.
 pub fn sorted_union(base: &str, ours: &str, theirs: &str) -> Option<String> {
     let (b, o, t) = (lines(base), lines(ours), lines(theirs));
@@ -128,9 +135,12 @@ pub fn sorted_union(base: &str, ours: &str, theirs: &str) -> Option<String> {
             continue;
         }
         let k = kind(a)?;
-        let first = out.iter().position(|l| kind(l).as_deref() == Some(&k))?;
+        let listed = |out: &[String], i: usize| {
+            kind(&out[i]).as_deref() == Some(&k) && (i == 0 || !is_attr(&out[i - 1]))
+        };
+        let first = (0..out.len()).find(|&i| listed(&out, i))?;
         let mut end = first;
-        while end < out.len() && kind(&out[end]).as_deref() == Some(&k) {
+        while end < out.len() && listed(&out, end) {
             end += 1;
         }
         let at = (first..end).find(|&i| out[i].as_str() > a).unwrap_or(end);
@@ -323,6 +333,30 @@ mod tests {
         assert_eq!(
             sorted_union(base, ours, theirs).as_deref(),
             Some("pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod e;\n\nfn f() {}\n")
+        );
+    }
+
+    #[test]
+    fn a_new_mod_line_never_goes_between_an_attribute_and_its_item() {
+        // The integration tests' main.rs: batch #1514 put `mod landing_owner_stop;` under the
+        // `#[path]`, so `mod support;` lost it and `cargo fmt` looked for tests/it/support.rs.
+        let head = "#[path = \"../support/mod.rs\"]\nmod support;\n\n";
+        let base = format!("{head}mod abandoned_run;\nmod zeta;\n");
+        let ours = format!("{head}mod abandoned_run;\nmod landing_node_rank;\nmod zeta;\n");
+        let theirs = format!("{head}mod abandoned_run;\nmod landing_owner_stop;\nmod zeta;\n");
+        assert_eq!(
+            sorted_union(&base, &ours, &theirs),
+            Some(format!(
+                "{head}mod abandoned_run;\nmod landing_node_rank;\nmod landing_owner_stop;\nmod zeta;\n"
+            ))
+        );
+        // And the other way round: a name that sorts before `support`.
+        let theirs = format!("{head}mod aaa;\nmod abandoned_run;\nmod zeta;\n");
+        assert_eq!(
+            sorted_union(&base, &ours, &theirs),
+            Some(format!(
+                "{head}mod aaa;\nmod abandoned_run;\nmod landing_node_rank;\nmod zeta;\n"
+            ))
         );
     }
 
