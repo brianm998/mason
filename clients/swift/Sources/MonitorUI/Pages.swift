@@ -740,8 +740,18 @@ struct LandingPage: View {
     let model: MonitorModel
     /// The phone: one column of full-width cards, no sideways scroll, no drag edges.
     var compact = false
+    /// False where a parent already scrolls this page (the phone's Landing tab holds two pages in one scroll).
+    var scrolls = true
 
     var body: some View {
+        if scrolls {
+            RestoringScroll(model: model, ready: model.landing != nil) { content }
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text("Landing").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
             if let l = model.landing {
