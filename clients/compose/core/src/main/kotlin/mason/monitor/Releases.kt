@@ -38,8 +38,9 @@ object Releases {
      */
     fun projectViews(v: ReleasesView?, selected: String): List<ReleasesView> {
         if (v == null) return emptyList()
-        val all = if (v.projects.isEmpty()) listOf(v) else v.projects
-        return if (selected.isEmpty()) all else all.filter { it.project == selected }
+        // A view with no entries is the daemon's answer for the selected project alone: it is its own entry.
+        if (v.projects.isEmpty()) return listOf(v)
+        return if (selected.isEmpty()) v.projects else v.projects.filter { it.project == selected }
     }
 
     data class Card(val project: String, val train: TrainReleases)
