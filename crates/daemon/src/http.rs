@@ -3652,7 +3652,24 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .iter()
                 .map(|b| {
                     let (lines, warning) = suites.remove(&b.id).unwrap_or_default();
+                    // Land now pressed on a member of a live batch (#2536): shown from the click
+                    // until the batch lands or gives the task back.
+                    let land_now_at = if b.finished_at.is_none() {
+                        b.tasks
+                            .split(|c: char| !c.is_ascii_digit())
+                            .filter_map(|t| t.parse::<u64>().ok())
+                            .filter_map(|t| {
+                                d2.store
+                                    .landing_flag_at(t, crate::suites::LAND_NOW_RUNNING)
+                                    .ok()
+                                    .flatten()
+                            })
+                            .min()
+                    } else {
+                        None
+                    };
                     json!({
+                        "land_now_at": land_now_at,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,

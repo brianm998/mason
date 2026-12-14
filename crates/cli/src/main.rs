@@ -3719,6 +3719,24 @@ fn main() {
                     b["parked"].as_str().unwrap_or(""),
                     b["note"].as_str().unwrap_or("")
                 );
+                // Land now pressed on a member: from the click until the batch lands or gives the
+                // task back (#2536). Times are UTC.
+                if let Some(at) = b["land_now_at"].as_u64() {
+                    let m = at / 60_000 % (24 * 60);
+                    println!(
+                        "    Land now pressed at {:02}:{:02} UTC; the batch is {}",
+                        m / 60,
+                        m % 60,
+                        match b["suites"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|l| l.as_str())
+                        {
+                            Some(l) => format!("now: {l}"),
+                            None => format!("in phase {}", b["phase"].as_str().unwrap_or("?")),
+                        }
+                    );
+                }
                 // What a promoting batch is doing: merging, re-checking after develop moved,
                 // pushing (#2183).
                 if let Some(p) = b["promote"].as_str() {
