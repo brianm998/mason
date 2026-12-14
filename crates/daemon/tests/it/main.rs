@@ -325,6 +325,7 @@ mod second_stage;
 mod selected_means_executed;
 mod selfguard;
 mod selfguard_sha;
+mod selftest_output;
 mod serving;
 mod session_sources;
 mod settings;

@@ -1001,6 +1001,35 @@ fn dump_world(w: &World) -> Vec<String> {
 }
 
 /// What the projection tables actually contain, in the same format.
+/// The first `max` lines where two dumps differ (`want` / `got`), each cut to 300 characters,
+/// and the total count of differing lines: a small error instead of both whole dumps.
+fn dump_diff(want: &[String], got: &[String], max: usize) -> String {
+    let cut = |l: &str| -> String { l.chars().take(300).collect() };
+    let n = want.len().max(got.len());
+    let mut total = 0;
+    let mut out = String::new();
+    for i in 0..n {
+        let (w, g) = (want.get(i), got.get(i));
+        if w == g {
+            continue;
+        }
+        total += 1;
+        if total <= max {
+            out.push_str(&format!(
+                " line {i}: want {:?} got {:?}\n",
+                w.map(|l| cut(l)),
+                g.map(|l| cut(l))
+            ));
+        }
+    }
+    out.push_str(&format!(
+        " {total} differing line(s) ({} want, {} got)",
+        want.len(),
+        got.len()
+    ));
+    out
+}
+
 fn dump_db(conn: &Connection) -> Result<Vec<String>, StoreError> {
     let mut v: Vec<String> = vec![];
     let mut st = conn.prepare("SELECT id, name FROM projects")?;
@@ -7559,8 +7588,15 @@ impl Store {
         let world = replay(&conn)?;
         let (want, got) = (dump_world(&world), dump_db(&conn)?);
         if want != got {
+            let full = self.path.with_extension("verify-dump.txt");
+            let _ = std::fs::write(
+                &full,
+                format!("want:\n{}\n\ngot:\n{}\n", want.join("\n"), got.join("\n")),
+            );
             return Err(StoreError::Inconsistent(format!(
-                "projection differs from replay:\n want {want:?}\n got  {got:?}"
+                "projection differs from replay:\n{}\n(both full dumps: {})",
+                dump_diff(&want, &got, 5),
+                full.display()
             )));
         }
         Ok(())
@@ -7739,4 +7775,23 @@ fn probe_key(tests: &[String]) -> String {
     v.sort();
     v.dedup();
     v.join("\n")
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::dump_diff;
+
+    #[test]
+    fn a_dump_diff_is_small_and_counts() {
+        let want: Vec<String> = (0..1000).map(|i| format!("row {i}")).collect();
+        let mut got = want.clone();
+        got[7] = "row 7 altered".into();
+        let d = dump_diff(&want, &got, 5);
+        assert!(d.contains("line 7"), "{d}");
+        assert!(d.contains("1 differing line(s)"), "{d}");
+        let all: Vec<String> = (0..1000).map(|i| format!("other {i}")).collect();
+        let d = dump_diff(&want, &all, 5);
+        assert!(d.contains("1000 differing"), "{d}");
+        assert!(d.len() < 2000, "{}", d.len());
+    }
 }
