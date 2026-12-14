@@ -3789,6 +3789,23 @@ impl Runner {
                     now_ms(),
                 );
                 let _ = d.store.put_batch_held_back(batch_id, &held_back);
+            } else {
+                // Say why there is nothing to resume, so a restart's note is exact (#2791).
+                let why = match &stack {
+                    Some(s) if !force => format!(
+                        "stacked on #{}",
+                        s.ahead.batch.load(std::sync::atomic::Ordering::SeqCst)
+                    ),
+                    _ => "forced".to_string(),
+                };
+                let _ = d.store.put_batch_resume(
+                    batch_id,
+                    &p.id,
+                    &format!("{}{why}", crate::reopen::SKIPPED),
+                    &asm.base_tip,
+                    self.slot as u64,
+                    now_ms(),
+                );
             }
             self.real_ci_red
                 .store(false, std::sync::atomic::Ordering::SeqCst);
