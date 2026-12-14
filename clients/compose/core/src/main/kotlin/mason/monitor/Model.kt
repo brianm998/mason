@@ -1230,8 +1230,19 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         var s = InstructionsState.open(task, card, option) ?: return false
         instructionTicks[s.key]?.let { s = it.follow(card) }
         instructions = s
+        instructionTicks[s.key] = s
         instructionsError = null
         return true
+    }
+
+    /** The label of the option whose dialog was opened and not sent for this task's current card, or null. */
+    fun waitingOnOwner(task: Long): String? {
+        val card = home?.attention?.firstOrNull { it.task?.id == task && it.card != null }?.card
+            ?: taskDetail?.takeIf { it.row?.id == task }?.card
+            ?: return null
+        val s = (instructions?.takeIf { it.task == task && it.cardHash == card.hash })
+            ?: instructionTicks.values.firstOrNull { it.task == task && it.cardHash == card.hash }
+        return s?.label
     }
 
     /** Read the card's current steps into the open dialog (a revision replaces the list). */
@@ -1264,7 +1275,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** "Send": the answer with `steps_run` (unticked steps as pending) and the box text as context. Needs every step settled or some text. */
     fun sendInstructionsAnswer(context: String = "") {
         val s = instructions ?: return
-        if (s.canSend) finishInstructions(s, true, context.ifBlank { s.draft })
+        if (s.canSend) finishInstructions(s, s.sendsSteps, context.ifBlank { s.draft })
     }
 
     /** "Answer without doing them", after the dialog's confirmation. */
