@@ -1233,6 +1233,8 @@ pub struct FoundRun {
     pub url: String,
     pub status: String,
     pub conclusion: Option<String>,
+    /// 1 for the first attempt; a rerun makes it 2. 0: not known.
+    pub attempt: u32,
 }
 
 /// One run of a named workflow, finished or not, as a scheduled CI run needs it (s175).
@@ -2775,6 +2777,7 @@ impl GitHub {
                     url: r["html_url"].as_str().unwrap_or_default().to_string(),
                     status: r["status"].as_str().unwrap_or_default().to_string(),
                     conclusion: r["conclusion"].as_str().map(String::from),
+                    attempt: r["run_attempt"].as_u64().unwrap_or(0) as u32,
                 };
                 // Only this repository's runs.
                 if let Some(full) = r["repository"]["full_name"].as_str() {
