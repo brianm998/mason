@@ -288,6 +288,7 @@ mod release_fix;
 mod release_notes;
 mod release_plans;
 mod release_provider;
+mod release_repo_schedule;
 mod release_runner;
 mod release_settings;
 mod release_setup;
