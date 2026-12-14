@@ -963,6 +963,7 @@ s2729.sh	cargo-manifest	-p mason-daemon --test it landing_timeout:: 2>&1 | tail 
 s273.sh	e2e	-	RowView(model:	n	n	-	-
 s2730.sh	cargo+text	-p mason-daemon --test it -- a_projects_digest_leaves_out_other_projects	^Summary:	n	n	-	mentions docs/stages
 s2731.sh	text-lint	-	^Summary:  ;; ^$n.sh	n	n	-	mentions docs/stages
+s2735.sh	e2e	-	func testPasteboardCopierWritesTheSystemPasteboard ;; CommandPasteboard.copy( ;; changeCount ;; hasStrings ;; wait(for: \[done\], timeout:	n	n	-	-
 s2739.sh	cargo+text	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "idle build output reported and removed, sources kept" -p mason-daemon --test it a_waiting_developing_task_loses_idl	^Summary:	n	n	-	mentions docs/stages; cargo via helper function
 s274.sh	e2e	-	^PINNED_PUBKEY="\$PUBKEY_PLACEHOLDER"$ ;; ^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$ ;; $2 ;; signature ok ;; not a key	n	n	-	-
 s2740.sh	cargo-manifest	-p mason-daemon --test it -- newproject_spec ;; -p mason-daemon --lib newproject_spec	-	n	n	-	-
