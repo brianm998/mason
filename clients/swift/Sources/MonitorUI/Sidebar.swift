@@ -75,11 +75,6 @@ struct SidebarPane: View {
                 menuAct: { [model] item, id in model.perform(item, task: id) }
             ).equatable()
         case .rule: Divider().padding(.vertical, theme.spacing)
-        case .releasesHint:
-            Text("Pick a project to see its releases").font(theme.body()).foregroundStyle(theme.muted)
-                .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacingSmall + 2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("sidebar:releases")
         case .releasesRow(let project, let train, let count): releasesRow(project, train, count)
         case .pageLink(let title, let page):
             pageLink(title, icon: Self.icon(page), page: page)

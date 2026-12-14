@@ -69,17 +69,17 @@ final class ReleasesTests: XCTestCase {
 
     func testGearOpensTheReleaseSettingsSheetOnlyWhenConfigured() {
         let m = MonitorModel()
-        XCTAssertFalse(m.openReleaseSetup(.setupSettingUp))
+        XCTAssertFalse(m.openReleaseSetup(.setupSettingUp, project: "app"))
         XCTAssertEqual(m.page, .home)
         XCTAssertFalse(m.releaseSettingsOpen)
-        XCTAssertTrue(m.openReleaseSetup(.setupConfigured))
+        XCTAssertTrue(m.openReleaseSetup(.setupConfigured, project: "app"))
         XCTAssertTrue(m.releaseSettingsOpen)
         XCTAssertEqual(m.page, .home, "the sheet opens, not the Pipeline page")
     }
 
     func testTheSheetLinksToTheReleaseTab() {
         let m = MonitorModel()
-        m.openReleaseSetup(.setupConfigured)
+        m.openReleaseSetup(.setupConfigured, project: "app")
         m.openReleaseTab()
         XCTAssertFalse(m.releaseSettingsOpen)
         XCTAssertEqual(m.editorTabRequest, "Release")
@@ -91,9 +91,8 @@ final class ReleasesTests: XCTestCase {
         let m = MonitorModel()
         var sent: [Mason_V1_Command] = []
         m.sender = { sent.append($0) }
-        XCTAssertFalse(m.openReleaseSetup(.setupNone), "no project is picked")
-        m.project = "app"
-        XCTAssertTrue(m.openReleaseSetup(.setupNone))
+        XCTAssertFalse(m.openReleaseSetup(.setupNone, project: ""), "no project named")
+        XCTAssertTrue(m.openReleaseSetup(project: "app"))
         XCTAssertEqual(m.releaseSetupAsk, "app")
         XCTAssertEqual(m.page, .home)
         XCTAssertEqual(Releases.confirmSetupText("app"),
@@ -101,7 +100,7 @@ final class ReleasesTests: XCTestCase {
         m.confirmReleaseSetup(false)
         XCTAssertNil(m.releaseSetupAsk)
         XCTAssertTrue(sent.isEmpty)
-        XCTAssertTrue(m.openReleaseSetup(.setupNone))
+        XCTAssertTrue(m.openReleaseSetup(.setupNone, project: "app"))
         m.confirmReleaseSetup(true)
         XCTAssertEqual(sent.count, 1)
         XCTAssertEqual(sent[0].release.action, "setup-start")
@@ -153,7 +152,7 @@ final class ReleasesTests: XCTestCase {
 
     func testSidebarEntriesCarryTheBlock() throws {
         let m = MonitorModel()
-        XCTAssertTrue(m.sidebarEntries.contains { if case .releasesHint = $0 { return true } else { return false } })
+        XCTAssertFalse(m.sidebarEntries.contains { if case .releasesRow = $0 { return true } else { return false } })
         m.project = "app"
         m.apply(try Self.golden("idle-train"))
         let rows = m.sidebarEntries.compactMap { e -> String? in if case .releasesRow(let p, _, _) = e { return Releases.sidebarId(p) } else { return nil } }
@@ -172,10 +171,8 @@ final class ReleasesTests: XCTestCase {
 
     /// The sidebar's Releases row is the way onto the Releases page, so the monitor asks for the
     /// selected project's releases from every page, not only from the Releases page.
-    func testReleasesAreAskedForFromEveryPageOnceAProjectIsPicked() {
+    func testReleasesAreAskedForFromEveryPage() {
         let m = MonitorModel()
-        XCTAssertFalse(MonitorConnection.subscribe(for: m).views.contains(.releases))
-        m.project = "app"
         for p in [Page.home, .landing, .pipeline, .releases] {
             m.go(p)
             let views = MonitorConnection.subscribe(for: m).views
@@ -196,5 +193,63 @@ final class ReleasesTests: XCTestCase {
         let t = Releases.trains(v)[0]
         XCTAssertEqual(ReleaseDownloads.line(t), "7 downloads · 2 last 7 days · 5 last 30 days")
         XCTAssertTrue(ReleaseDownloads.downloadsOpenEnabled)
+    }
+
+    private func pv(_ project: String, _ setup: Mason_V1_SetupState) -> Mason_V1_ReleasesView {
+        .with {
+            $0.project = project; $0.setup = setup
+            if setup == .setupConfigured { $0.trains = [.with { $0.name = project; $0.setup = .setupConfigured }] }
+        }
+    }
+
+    private func all(_ ps: [Mason_V1_ReleasesView]) -> Mason_V1_ReleasesView { .with { $0.projects = ps } }
+
+    func testAllProjectsCardsAndTheNotSetUpCard() {
+        let v = all([pv("a", .setupConfigured), pv("b", .setupNone), pv("c", .setupSettingUp), pv("d", .setupConfigured)])
+        let views = Releases.projectViews(v, selected: "")
+        XCTAssertEqual(Releases.cards(views).map(\.project), ["a", "d"])
+        XCTAssertEqual(Releases.unconfigured(views).map(\.project), ["b", "c"])
+        XCTAssertEqual(Releases.unconfigured(views).map(\.train.setup), [.setupNone, .setupSettingUp])
+    }
+
+    func testSelectedProjectNarrowsThePage() {
+        let v = all([pv("a", .setupConfigured), pv("b", .setupNone)])
+        XCTAssertEqual(Releases.cards(Releases.projectViews(v, selected: "a")).map(\.project), ["a"])
+        XCTAssertTrue(Releases.unconfigured(Releases.projectViews(v, selected: "a")).isEmpty)
+        XCTAssertEqual(Releases.unconfigured(Releases.projectViews(v, selected: "b")).map(\.project), ["b"])
+        // A single-project view (no entries) is its own entry.
+        XCTAssertEqual(Releases.cards(Releases.projectViews(pv("a", .setupConfigured), selected: "a")).map(\.project), ["a"])
+    }
+
+    func testNoneConfiguredAndAllConfigured() {
+        let none = Releases.projectViews(all([pv("a", .setupNone), pv("b", .setupNone)]), selected: "")
+        XCTAssertTrue(Releases.cards(none).isEmpty)
+        XCTAssertEqual(Releases.unconfigured(none).count, 2)
+        let done = Releases.projectViews(all([pv("a", .setupConfigured), pv("b", .setupConfigured)]), selected: "")
+        XCTAssertEqual(Releases.cards(done).count, 2)
+        XCTAssertTrue(Releases.unconfigured(done).isEmpty, "no final card")
+        XCTAssertTrue(Releases.projectViews(nil, selected: "").isEmpty)
+    }
+
+    func testSidebarRowsListConfiguredProjectsWithNoSelection() {
+        let m = MonitorModel()
+        m.releases = all([pv("a", .setupConfigured), pv("b", .setupNone)])
+        let ids = m.sidebarEntries.compactMap { e -> String? in if case .releasesRow(let p, _, _) = e { return p } else { return nil } }
+        XCTAssertEqual(ids, ["a"])
+    }
+
+    func testSetupButtonAsksForItsOwnProject() {
+        let m = MonitorModel()
+        var sent: [Mason_V1_Command] = []
+        m.sender = { sent.append($0) }
+        m.project = "other"
+        XCTAssertTrue(m.openReleaseSetup(project: "b"))
+        XCTAssertEqual(m.releaseSetupAsk, "b")
+        m.confirmReleaseSetup(true)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent[0].release.action, "setup-start")
+        XCTAssertEqual(sent[0].release.project, "b")
+        XCTAssertEqual(Releases.setupButtonId("b"), "releases-setup-button:b")
+        XCTAssertEqual(Releases.unconfiguredCardId, "releases-unconfigured")
     }
 }

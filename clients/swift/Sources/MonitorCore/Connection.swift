@@ -237,9 +237,9 @@ public final class MonitorConnection {
             model.loadSettings()
         default: break
         } }
-        // The sidebar's Releases block needs the selected project's releases on every page: its row
+        // The sidebar's Releases block needs the releases (of the selected project, or of all) on every page: its row
         // is the way onto the Releases page, so asking only from that page left it unreachable.
-        if model.visible, !model.project.isEmpty, !views.contains(.releases) { views.append(.releases) }
+        if model.visible, !views.contains(.releases) { views.append(.releases) }
         var s = Mason_V1_Subscribe()
         s.views = views
         s.project = model.project

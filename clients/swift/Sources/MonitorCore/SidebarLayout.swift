@@ -11,7 +11,6 @@ public enum SidebarEntry: Identifiable {
     case rule
     case pageLink(title: String, page: Page)
     /// The Releases block (#1691): one row per train of the selected project, or a hint.
-    case releasesHint
     case releasesRow(project: String, train: Mason_V1_TrainReleases, count: Int)
 
     /// The entry's identity: by what it is (a section's state, a task's id), never by position,
@@ -25,7 +24,6 @@ public enum SidebarEntry: Identifiable {
         case .row(let r): return "r:\(r.id)"
         case .rule: return "rule"
         case .pageLink(let t, _): return "p:\(t)"
-        case .releasesHint: return "releases:hint"
         case .releasesRow(let p, let t, _): return "releases:\(p):\(t.name)"
         }
     }
@@ -61,11 +59,8 @@ extension MonitorModel {
             if isExpanded(sec) { out.append(contentsOf: filteredRows(sec).map { .row($0) }) }
         }
         out.append(.rule)
-        if let r = releases, !project.isEmpty, !Releases.trains(r).isEmpty {
-            let ts = Releases.trains(r)
-            for t in ts { out.append(.releasesRow(project: r.project, train: t, count: ts.count)) }
-        } else {
-            out.append(.releasesHint)
+        for r in Releases.sidebarRows(releases, selected: project) {
+            out.append(.releasesRow(project: r.project, train: r.train, count: r.count))
         }
         out.append(.pageLink(title: "Landing", page: .landing))
         out.append(.pageLink(title: "LLM Providers", page: .usage))

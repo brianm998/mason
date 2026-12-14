@@ -30,6 +30,42 @@ public enum Releases {
         }]
     }
 
+    /// One project's view per entry: with no project selected the daemon's per-project entries
+    /// (`projects`); a selected project gets its own single view (which has no entries), and an
+    /// entry named `selected` narrows a full view to it.
+    public static func projectViews(_ v: Mason_V1_ReleasesView?, selected: String) -> [Mason_V1_ReleasesView] {
+        guard let v else { return [] }
+        let all = v.projects.isEmpty ? [v] : v.projects
+        return selected.isEmpty ? all : all.filter { $0.project == selected }
+    }
+
+    /// The cards of the page: one per train of every project whose setup is configured.
+    public static func cards(_ views: [Mason_V1_ReleasesView]) -> [(project: String, train: Mason_V1_TrainReleases)] {
+        views.flatMap { v in trains(v).filter { $0.setup == .setupConfigured }.map { (v.project, $0) } }
+    }
+
+    /// The final "Not set up" card's entries: each project with no release train (none, or being set up).
+    public static func unconfigured(_ views: [Mason_V1_ReleasesView]) -> [(project: String, train: Mason_V1_TrainReleases)] {
+        views.compactMap { v in
+            let ts = trains(v)
+            guard !ts.isEmpty, !ts.contains(where: { $0.setup == .setupConfigured }) else { return nil }
+            return (v.project, ts[0])
+        }
+    }
+
+    /// The sidebar block's rows: every configured train of every project, or all trains of the
+    /// selected project (an unconfigured one shows its "not set up" line).
+    public static func sidebarRows(_ v: Mason_V1_ReleasesView?, selected: String) -> [(project: String, train: Mason_V1_TrainReleases, count: Int)] {
+        projectViews(v, selected: selected).flatMap { pv -> [(project: String, train: Mason_V1_TrainReleases, count: Int)] in
+            let ts = trains(pv).filter { selected.isEmpty ? $0.setup == .setupConfigured : true }
+            return ts.map { (pv.project, $0, ts.count) }
+        }
+    }
+
+    public static let unconfiguredCardId = "releases-unconfigured"
+    public static func setupButtonId(_ project: String) -> String { "releases-setup-button:\(project)" }
+    public static let unconfiguredTitle = "Not set up"
+
     /// "1.0.0 (b1)".
     public static func buildText(_ r: Mason_V1_ReleaseRef) -> String { "\(r.version) (b\(r.build))" }
 
@@ -160,18 +196,23 @@ extension MonitorModel {
     /// releases asks first (`releaseSetupAsk`; #1692). Returns
     /// whether anything opened.
     @discardableResult
-    public func openReleaseSetup(_ setup: Mason_V1_SetupState) -> Bool {
+    public func openReleaseSetup(_ setup: Mason_V1_SetupState, project p: String) -> Bool {
         guard Releases.gear(setup).enabled else { return false }
         if setup == .setupConfigured {
+            if !p.isEmpty, project != p { project = p }
             releaseTriggerDiff = nil
             releaseTriggerNotice = nil
             releaseSettingsOpen = true
         } else {
-            guard !project.isEmpty else { return false }
-            releaseSetupAsk = project
+            guard !p.isEmpty else { return false }
+            releaseSetupAsk = p
         }
         return true
     }
+
+    /// The "Set up release" button of a project with no release train: ask for that project.
+    @discardableResult
+    public func openReleaseSetup(project p: String) -> Bool { openReleaseSetup(.setupNone, project: p) }
 
     /// The answer to the confirmation: Yes starts the setup session, No does nothing.
     public func confirmReleaseSetup(_ yes: Bool) {
