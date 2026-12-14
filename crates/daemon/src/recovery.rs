@@ -26,6 +26,7 @@
 //! retried from a step, so the fix is tested and reviewed. A second failure with the same
 //! signature after a repair may not repair again.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::{SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
@@ -551,7 +552,7 @@ fn run_repair(d: &Arc<Daemon>, r: Repair) {
     let contract = crate::jobs::repair_contract(&c);
     let key = format!("t{}r{}repair", r.task.0, r.run.0);
     if contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .is_err()
     {
         return fail("the repair session's contract could not be served".into());

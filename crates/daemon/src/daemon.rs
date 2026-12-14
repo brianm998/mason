@@ -273,6 +273,8 @@ impl Daemon {
             std::fs::create_dir_all(&d)
                 .map_err(|e| format!("cannot create {}: {e}", d.display()))?;
         }
+        crate::contract_token::private_dir(&cfg.sockets_dir())
+            .map_err(|e| format!("cannot secure {}: {e}", cfg.sockets_dir().display()))?;
         crate::hostloss::note_daemon_start(&cfg.hosts_dir(), now_ms());
         let configured = if demo {
             vec![]

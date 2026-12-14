@@ -28,6 +28,7 @@
 //! shape stay readable.
 
 use crate::attention::Actor;
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card::{Card, OPTION_MAX, WHY_MAX};
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
@@ -998,7 +999,7 @@ fn diagnose(
     crate::statetools::attach(&contract, d);
     let key = format!("t{}r{}diag{}", task.0, run.0, so_far);
     let sock = d.cfg.sockets_dir().join(format!("{key}.sock"));
-    if let Err(e) = contract.serve(&sock) {
+    if let Err(e) = contract.serve_session(d, &sock) {
         // Not silent (task 1675): a session that cannot start leaves the owner a brief and an
         // alert, not a failed task nobody looks at and a card that never comes.
         tracing::warn!(task = task.0, sock = %sock.display(), "the diagnosis contract could not be served: {e}");

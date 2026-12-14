@@ -689,6 +689,7 @@ name = "mason-adapter-api"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "libc",
  "mason-platform",
  "mason-workspace-hack",
  "ring",

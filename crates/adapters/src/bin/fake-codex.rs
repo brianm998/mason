@@ -57,7 +57,11 @@ fn call(tool: &str, args: &Value) -> (bool, String) {
     let Some(mut s) = connect() else {
         return (false, "contract unavailable".into());
     };
-    let _ = writeln!(s, "{}", json!({"tool": tool, "args": args}));
+    let _ = writeln!(
+        s,
+        "{}",
+        json!({"tool": tool, "args": args, "token": std::env::var("MASON_CONTRACT_TOKEN").unwrap_or_default()})
+    );
     let mut line = String::new();
     let _ = BufReader::new(s).read_line(&mut line);
     let v: Value = serde_json::from_str(&line).unwrap_or(json!({"ok": false, "text": "bad reply"}));

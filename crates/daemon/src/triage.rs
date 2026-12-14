@@ -15,6 +15,7 @@
 //! One answer in [`crate::triageguard::AUDIT_PERCENT`] is also queued for the owner through the
 //! existing triage review, and counted in the digest.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card::Card;
 use mason_adapter_api::{SessionSpec, StepKind};
@@ -302,7 +303,7 @@ fn ask_session(d: &Arc<Daemon>, s: &Session, text: &str, n: usize) -> Result<Val
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
     let key = format!("t{}r{}tri{}", c.task.0, c.run.0, n);
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .map_err(|_| "the contract socket could not be made".to_string())?;
     let agent = c.project.agent();
     let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &c.project.overlay_text);

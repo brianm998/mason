@@ -15,6 +15,7 @@
 
 use crate::config::ProjectCfg;
 use crate::config::Provider;
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope, ContractHandle, Validator};
 use mason_adapter_api::{AgentAdapter, SessionSpec, StepKind};
@@ -7422,7 +7423,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             crate::tried::keep(&dir, run, &step, list)
         }));
     }
-    if let Err(e) = contract.serve(&c.d.cfg.sockets_dir().join(format!("{key}.sock"))) {
+    if let Err(e) = contract.serve_session(&c.d, &c.d.cfg.sockets_dir().join(format!("{key}.sock")))
+    {
         let why = format!("cannot serve the step contract: {e}");
         if c.alt {
             tracing::warn!(task = c.task.0, "second attempt: {why}");

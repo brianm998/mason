@@ -123,7 +123,8 @@ pub fn hook_edit(input: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<St
     let sock = env("MASON_CONTRACT_SOCK").filter(|s| !s.is_empty())?;
     let ask = || -> std::io::Result<String> {
         let mut s = UnixStream::connect(&sock)?;
-        let request = json!({"tool": HOOK_EDIT, "args": {"input": input}});
+        let request = json!({"tool": HOOK_EDIT, "args": {"input": input},
+            "token": env("MASON_CONTRACT_TOKEN").unwrap_or_default()});
         writeln!(s, "{request}")?;
         let mut line = String::new();
         BufReader::new(s).read_line(&mut line)?;

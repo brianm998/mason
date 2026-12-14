@@ -203,6 +203,14 @@ impl CodexAdapter {
             "mcp_servers.mason.env",
             format!("{{ {} }}", menv.join(", ")),
         );
+        // The token is never an argument (`ps` shows those to every user): the CLI forwards the
+        // named variable from its own environment (set by `sanitized_env_for`) to the server.
+        if spec.contract.as_ref().and_then(|c| c.token()).is_some() {
+            cfg(
+                "mcp_servers.mason.env_vars",
+                "[\"MASON_CONTRACT_TOKEN\"]".into(),
+            );
+        }
         cfg(
             "mcp_servers.mason.tool_timeout_sec",
             spec.tool_timeout.as_secs().max(1).to_string(),

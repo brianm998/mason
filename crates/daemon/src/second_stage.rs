@@ -20,6 +20,7 @@
 //! a card whose option, `apply_patch`, the daemon can carry out: it applies exactly the approved
 //! change (path, old text, new text, checked against a hash) and commits it.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::{SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
@@ -223,7 +224,7 @@ fn run_session(d: &Arc<Daemon>, task: TaskId, run: StepRunId, failed_at: u64, si
     let contract = crate::jobs::repair_contract(&c);
     let key = format!("t{}r{}second", task.0, run.0);
     if contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .is_err()
     {
         return fail("the second stage's contract could not be served".into());

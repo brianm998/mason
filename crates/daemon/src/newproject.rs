@@ -22,6 +22,7 @@
 //! from the dispatch in [`contract`].
 
 use crate::config::ProjectCfg;
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
 use mason_adapter_api::service::NewRepo;
@@ -364,7 +365,8 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
     }));
     crate::ownersteps::attach_hosts(&contract, d);
     contract
-        .serve(
+        .serve_session(
+            d,
             &d.cfg
                 .sockets_dir()
                 .join(format!("newproject{id}x{turns}.sock")),

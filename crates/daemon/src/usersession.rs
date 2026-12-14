@@ -21,6 +21,7 @@
 //! not launch and its wait reads [`HOLD_REASON`]; an open session that is idle holds nothing.
 //! Opening while the task's step is running asks first (`step_running`, then `confirm`).
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::{Access, AgentCaps, AgentEvent, Outcome, PlanItem, SessionSpec, StepKind};
 use mason_core::*;
@@ -1658,7 +1659,10 @@ fn steps_contract(
     }));
     crate::ownersteps::attach_hosts(&contract, d);
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("steps{id}x{turns}.sock")))
+        .serve_session(
+            d,
+            &d.cfg.sockets_dir().join(format!("steps{id}x{turns}.sock")),
+        )
         .ok()?;
     Some(contract)
 }
@@ -1685,7 +1689,10 @@ fn help_contract(
     }));
     crate::ownersteps::attach_hosts(&contract, d);
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("help{id}x{turns}.sock")))
+        .serve_session(
+            d,
+            &d.cfg.sockets_dir().join(format!("help{id}x{turns}.sock")),
+        )
         .ok()?;
     Some(contract)
 }
@@ -1712,7 +1719,10 @@ fn review_contract(
         }
     }));
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("review{id}x{turns}.sock")))
+        .serve_session(
+            d,
+            &d.cfg.sockets_dir().join(format!("review{id}x{turns}.sock")),
+        )
         .ok()?;
     Some(contract)
 }
@@ -1732,7 +1742,10 @@ fn chat_contract(
         chat_tool(&d, id, tool, args)
     }));
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("chat{id}x{turns}.sock")))
+        .serve_session(
+            d,
+            &d.cfg.sockets_dir().join(format!("chat{id}x{turns}.sock")),
+        )
         .ok()?;
     Some(contract)
 }

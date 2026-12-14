@@ -35,6 +35,7 @@
 //! chose it; nothing here lands anything by itself.
 
 use crate::ci_watch::Source;
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapters::github::{ActionsJob, ActionsRun};
 use mason_core::*;
@@ -1292,7 +1293,7 @@ fn run_slowdown(
     crate::statetools::attach(&contract, d);
     let sock = format!("slow{}-{now}", f.id);
     if contract
-        .serve(&d.cfg.sockets_dir().join(format!("{sock}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
         .is_err()
     {
         remove_checkout(&project, Some(&checkout));
@@ -1709,7 +1710,7 @@ fn run_cause(
         };
         let sock = format!("t{primary}r{}cause{so_far}{again}", run.0);
         if contract
-            .serve(&d.cfg.sockets_dir().join(format!("{sock}.sock")))
+            .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
             .is_err()
         {
             return None;
