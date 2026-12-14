@@ -173,6 +173,8 @@ final class ReleasesTests: XCTestCase {
     /// selected project's releases from every page, not only from the Releases page.
     func testReleasesAreAskedForFromEveryPage() {
         let m = MonitorModel()
+        XCTAssertTrue(m.project.isEmpty)
+        XCTAssertTrue(MonitorConnection.subscribe(for: m).views.contains(.releases), "all projects: no selection needed")
         for p in [Page.home, .landing, .pipeline, .releases] {
             m.go(p)
             let views = MonitorConnection.subscribe(for: m).views
