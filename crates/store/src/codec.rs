@@ -389,6 +389,14 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0).s(reason).s(to_step);
             "exploration_requested"
         }
+        HeldBehind {
+            task,
+            blocker,
+            reason,
+        } => {
+            w.n(task.0).n(blocker.0).s(reason);
+            "held_behind"
+        }
         ExploreAnyway { task, step } => {
             w.n(task.0).s(step);
             "explore_anyway"
@@ -796,6 +804,7 @@ pub fn kinds() -> &'static [&'static str] {
         "deferred",
         "exploration_requested",
         "explore_anyway",
+        "held_behind",
         "intake_decided",
         "owner_action_filed",
         "owner_action_item_revised",
@@ -1001,6 +1010,11 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             task: t(&mut r)?,
             reason: r.s()?,
             to_step: r.opt_s()?,
+        },
+        "held_behind" => HeldBehind {
+            task: t(&mut r)?,
+            blocker: t(&mut r)?,
+            reason: r.s()?,
         },
         "explore_anyway" => ExploreAnyway {
             task: t(&mut r)?,
@@ -1471,6 +1485,11 @@ mod tests {
                 reason: String::new(),
                 to_step: String::new(),
             },
+            HeldBehind {
+                task: t,
+                blocker: TaskId(2),
+                reason: "needs #2".into(),
+            },
             ExploreAnyway {
                 task: t,
                 step: "explore".into(),
@@ -1781,6 +1800,7 @@ mod tests {
             EventKind::StepSucceeded { .. } => {}
             EventKind::SentBack { .. } => {}
             EventKind::ExplorationRequested { .. } => {}
+            EventKind::HeldBehind { .. } => {}
             EventKind::ExploreAnyway { .. } => {}
             EventKind::QuestionAsked { .. } => {}
             EventKind::Answered { .. } => {}

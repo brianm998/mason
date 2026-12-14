@@ -9,6 +9,7 @@
 pub mod abandon;
 pub mod adapter_registry;
 pub mod affected;
+pub mod afterhint;
 pub mod agentbin;
 pub mod agentshim;
 pub mod agentwait;
