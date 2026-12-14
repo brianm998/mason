@@ -269,7 +269,10 @@ pub enum EventKind {
         task: TaskId,
     },
     /// The tracker, which owns a task's title, body and priority, said they
-    /// changed (Part 11: authority is split). Applies in any live state.
+    /// changed (Part 11: authority is split). Applies in any live state. Once the owner
+    /// approved the task its approved text is pinned (`Task::approved_text`): the tracker poll
+    /// sends no such event for an outside issue whose text differs from the pin (the owner
+    /// is alerted and a reporter note carries the new text); owner edits move the pin.
     TrackerEdited {
         task: TaskId,
         title: String,

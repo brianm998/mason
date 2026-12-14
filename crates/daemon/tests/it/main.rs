@@ -357,6 +357,7 @@ mod testing;
 mod timeline;
 mod tool_errors;
 mod tracker;
+mod tracker_pin;
 mod triage;
 mod triage_settles;
 mod unused_keys;
