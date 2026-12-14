@@ -40,6 +40,7 @@ pub fn of(
     typical: &str,
 ) -> Option<mason_protocol::TaskBadge> {
     let owner_wait = matches!(t.activity, Activity::Waiting(WaitReason::Owner));
+    let owner_wait = owner_wait || crate::views::owner_action_open(d, w, t).is_some();
     if !t.state.is_step() && !owner_wait {
         return None;
     }
@@ -67,8 +68,12 @@ fn inputs(
     let project = d.project(t.project);
     let pid = project.map_or("", |p| p.id.as_str());
 
-    if matches!(t.activity, Activity::Waiting(WaitReason::Owner)) {
-        let why = if crate::task_budget::pending(d, t.id, crate::task_budget::KEY) {
+    if matches!(t.activity, Activity::Waiting(WaitReason::Owner))
+        || crate::views::owner_action_open(d, w, t).is_some()
+    {
+        let why = if crate::views::owner_action_open(d, w, t).is_some() {
+            "steps only you can do are waiting"
+        } else if crate::task_budget::pending(d, t.id, crate::task_budget::KEY) {
             "its token limit is reached; raise it or cancel"
         } else {
             "a question is waiting for your answer"

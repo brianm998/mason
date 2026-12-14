@@ -9,6 +9,8 @@ public enum PhoneLandscape {
     public static let splitMinimumWidth = 800.0
     /// The list's share of the width in the split.
     public static let listFraction = 0.4
+    /// The divider between the two panes; list + divider + detail is exactly the width.
+    public static let dividerWidth = 1.0
     /// The widest the stack's content gets before it is centred with margins.
     public static let maxStackWidth = 720.0
 
@@ -21,7 +23,7 @@ public enum PhoneLandscape {
     public static func shape(width: Double, height: Double) -> Shape {
         if width > height && width >= splitMinimumWidth {
             let list = width * listFraction
-            return .split(listWidth: list, detailWidth: width - list)
+            return .split(listWidth: list, detailWidth: width - list - dividerWidth)
         }
         return .stack(contentWidth: min(width, maxStackWidth))
     }

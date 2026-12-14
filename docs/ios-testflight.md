@@ -1,7 +1,7 @@
 # iOS on TestFlight
 
 `.github/workflows/ios-testflight.yml` archives the universal iOS app (`clients/swift/ios`) and
-uploads it to TestFlight once per MASON build: a pushed tag `vX.Y.Z-B` (MASON's build tag) or a manual run
+uploads it to TestFlight once per MASON build: MASON's build dispatches the workflow after it pushes the tag `vX.Y.Z-B` (there is no push trigger, so a tag starts no run by itself), or a manual run
 (Actions, "iOS TestFlight", Run workflow, with `version`, `build` and `dry_run`). Pushes to the main branch upload nothing.
 
 - `CFBundleShortVersionString` is the version in the tag (checked against `Cargo.toml`); `CFBundleVersion` is MASON's build number, never the run number.

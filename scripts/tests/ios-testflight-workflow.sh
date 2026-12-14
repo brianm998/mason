@@ -7,7 +7,7 @@ f=.github/workflows/ios-testflight.yml
 fail() { echo "FAIL: $1" >&2; exit 1; }
 test -f "$f" || fail "missing $f"
 if grep -q 'branches:' "$f"; then fail "has a branches: trigger"; fi
-grep -q 'tags: \["v\*\.\*\.\*-\*"\]' "$f" || fail "no tag trigger"
+if grep -Eq '^  push:|^on: *\[?push|tags:' "$f"; then fail "has a push trigger (two runs per tag)"; fi
 grep -q '^  workflow_dispatch:' "$f" || fail "no workflow_dispatch"
 for i in version build dry_run; do grep -q "^      $i:" "$f" || fail "input $i missing"; done
 if grep -q 'github\.run_number' "$f"; then fail "uses run_number"; fi
