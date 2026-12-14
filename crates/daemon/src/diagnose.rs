@@ -1583,6 +1583,31 @@ pub fn pending_card(d: &Daemon, t: &Task) -> Option<DiagnosisRow> {
     pending_for(d, t).filter(|r| row_card(r).is_some())
 }
 
+/// The `open_session` action of option `option` (1-based) of the card `t` waits on, with the
+/// diagnosis' id, when that option also has owner steps: its help chat is that session (task
+/// 2514). `None` for any other option.
+pub fn help_action(d: &Daemon, t: &Task, option: usize) -> Option<(u64, Value)> {
+    let row = pending_card(d, t)?;
+    let card: Value = serde_json::from_str(&row.card).ok()?;
+    let o = card["options"].get(option.checked_sub(1)?)?;
+    if !o["owner_steps"].as_array().is_some_and(|l| !l.is_empty()) {
+        return None;
+    }
+    let act = &o["action"];
+    let found = if act["action"] == "open_session" {
+        Some(act.clone())
+    } else if act["action"] == "compound" {
+        act["actions"]
+            .as_array()?
+            .iter()
+            .find(|x| x["action"] == "open_session")
+            .cloned()
+    } else {
+        None
+    }?;
+    Some((row.id, found))
+}
+
 /// Carry out the owner's answer to a diagnosis card and mark the row. `picked` is an option's
 /// index: its action runs and the row is `applied`. `None` means `words` are the owner's own: a
 /// retry from the default step with them as the message, and the row is `answered`. `context` goes
@@ -1598,6 +1623,15 @@ pub fn answer_card(
 ) -> Result<(), String> {
     use crate::attention::with_context;
     still_pending(d, row)?;
+    // The help chat of the picked option answers by working, not by Done (task 2514).
+    if let Some(i) = picked {
+        let working =
+            crate::ownersteps::help_session(d, TaskId(row.task), row.id, Some(i + 1), None)
+                .is_some_and(|s| s.state == "working");
+        if working {
+            return Err("the help chat is still replying".into());
+        }
+    }
     let (verdict, args, status) = match picked {
         Some(i) => {
             let card: Value = serde_json::from_str(&row.card).map_err(|e| e.to_string())?;
@@ -1612,6 +1646,23 @@ pub fn answer_card(
             if let (Some(key), Some(_)) = (told, context) {
                 let text = with_context(args[key].as_str().unwrap_or(""), context);
                 args[key] = json!(text);
+            }
+            // A compound option: the task-moving action in it is the one that is told (task 2514).
+            if let (true, Some(_), Some(list)) = (
+                verdict == "compound",
+                context,
+                args["actions"].as_array_mut(),
+            ) {
+                for act in list {
+                    let key = match act["action"].as_str() {
+                        Some("retry") => "note",
+                        Some("explore") => "reason",
+                        Some("close") => "evidence",
+                        _ => continue,
+                    };
+                    let text = with_context(act[key].as_str().unwrap_or(""), context);
+                    act[key] = json!(text);
+                }
             }
             (verdict, args, "applied")
         }
