@@ -5695,6 +5695,9 @@ enum Waited {
     NotNeeded,
 }
 
+/// The text every grant-wait note carries; the health judge finds a step in that wait by it.
+pub const GRANT_WAIT_MARK: &str = "waits on GitHub for at least";
+
 /// A run GitHub cannot take at the grant it has, and this machine cannot run either (limit 0,
 /// or held), waits on GitHub for a grant of at least `want` runner units instead of falling back
 /// into a queue that never starts it. The units it holds go back first and nothing is held while
@@ -5712,18 +5715,16 @@ fn wait_for_grant(
         return Waited::NotNeeded;
     };
     let note = match barred_here(site) {
-        Some(barred) => format!(
-            "{why}; this Mac can't run it ({barred}), so it waits on GitHub for at least {want}"
-        ),
+        Some(barred) => {
+            format!("{why}; this Mac can't run it ({barred}), so it {GRANT_WAIT_MARK} {want}")
+        }
         // No local fallback: GitHub is the only place it can run, so it waits for a grant
         // instead of ending as a failed check (#1222), unless the pool can never give it.
         None if !site.fallback_local => {
             if !grant.pool_fits(&units_for(&spec.runs_on, want)) {
                 return Waited::NotNeeded;
             }
-            format!(
-                "{why}; this run has no local fallback, so it waits on GitHub for at least {want}"
-            )
+            format!("{why}; this run has no local fallback, so it {GRANT_WAIT_MARK} {want}")
         }
         None => return Waited::NotNeeded,
     };
@@ -11339,7 +11340,8 @@ mod tests {
                 said[0].contains("granted 1 of 8 runner units")
                     && said[0].contains("this Mac can't run it (")
                     && said[0].contains(why)
-                    && said[0].contains("so it waits on GitHub for at least 4"),
+                    && said[0].contains("so it waits on GitHub for at least 4")
+                    && said[0].contains(GRANT_WAIT_MARK),
                 "{said:?}"
             );
             assert_eq!(notes[0], said[0]);
