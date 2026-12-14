@@ -359,6 +359,11 @@ impl Daemon {
             cpu,
             &accounts,
         )?;
+        // Lease ids carry this boot's number, so a client of an earlier daemon can neither
+        // release nor collide with a lease of this one (decision 2570).
+        let epoch = next_lease_epoch(&cfg.data_dir.join("lease-epoch"))?;
+        broker.set_epoch(epoch);
+        broker.sweep_lease_markers(epoch);
         // Commands that kept running under their step hosts while the last daemon was away
         // hold slots the old daemon's kernel locks no longer show (s589): count them before
         // anything can be granted.
@@ -2341,4 +2346,24 @@ mod park_tests {
         assert_eq!(sessions_free(2, 0, 1, 0, None), 1);
         assert_eq!(sessions_free(2, 0, 2, 0, None), 0);
     }
+}
+
+/// Read, increment and write back the boot counter that numbers lease ids. Written through a
+/// temporary file and renamed, so a crash never leaves it empty. It wraps to 1 before the id's
+/// 21 epoch bits run out; 0 is never used (that is an unseeded ledger).
+fn next_lease_epoch(path: &std::path::Path) -> Result<u64, String> {
+    let last = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let next = if last >= mason_scheduler::Ledger::MAX_EPOCH {
+        1
+    } else {
+        last + 1
+    };
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{next}\n"))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(next)
 }

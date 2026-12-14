@@ -196,6 +196,35 @@ impl Locks {
         })
     }
 
+    /// Remove the `lease-<id>.lock` markers of other boots (an id's high 32 bits are its
+    /// epoch) that nobody holds. A held one belongs to a live old client and stays.
+    /// Returns how many were removed.
+    pub fn sweep_other_epochs(&self, epoch: u64) -> usize {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut n = 0;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(id) = name
+                .strip_prefix("lease-")
+                .and_then(|r| r.strip_suffix(".lock"))
+                .and_then(|r| r.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if id >> 32 == epoch {
+                continue;
+            }
+            if let Ok(Some(_ours)) = lock(&e.path(), true) {
+                if std::fs::remove_file(e.path()).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// Is the holder of this lease still running? True while its marker is
     /// locked. A lease that never locked its marker reads as not alive, so a
     /// caller gives a new grant a moment to take its locks before asking.
@@ -268,6 +297,30 @@ mod tests {
             classes: caps(items),
             exclusive,
         }
+    }
+
+    #[test]
+    fn a_marker_of_another_epoch_does_not_block_and_is_swept_when_free() {
+        let d = tempfile::tempdir().unwrap();
+        let old = Locks::new(d.path()).unwrap();
+        let new = Locks::new(d.path()).unwrap();
+        let cap = caps(&[("compile", 2)]);
+        let id1 = (1u64 << 32) | 7;
+        let id2 = (2u64 << 32) | 7;
+        let held = old
+            .take(id1, "old", 1, &want(&[("compile", 1)], false), &cap)
+            .unwrap();
+        // The same counter value in a newer boot locks its own marker.
+        let mine = new
+            .take(id2, "new", 2, &want(&[("compile", 1)], false), &cap)
+            .unwrap();
+        assert!(new.alive(id1) && new.alive(id2));
+        // A held old marker survives the sweep; a free one goes.
+        assert_eq!(new.sweep_other_epochs(2), 0);
+        drop(held);
+        assert_eq!(new.sweep_other_epochs(2), 1);
+        assert!(new.alive(id2), "the current epoch's marker is untouched");
+        drop(mine);
     }
 
     #[test]
