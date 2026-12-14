@@ -368,6 +368,7 @@ mod waits_snapshot;
 mod weakening_answer;
 mod weakening_reask;
 mod weakening_scan;
+mod whole_once_per_split;
 mod worktrees;
 mod write_rules;
 mod xcodecache;

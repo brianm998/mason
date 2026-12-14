@@ -2624,6 +2624,7 @@ fn run_batch(
                     forced_why: Default::default(),
                     forced_run: Default::default(),
                     whole_pending: Default::default(),
+                    whole_cover: Default::default(),
                     interacts: Default::default(),
                     sub_notes: Default::default(),
                     ci_red_first: Default::default(),
@@ -2822,6 +2823,9 @@ struct Runner {
     forced_run: std::sync::atomic::AtomicBool,
     /// What the latest forced whole run proved, lifted only after the batch has landed.
     whole_pending: Mutex<crate::whole_every::Pending>,
+    /// The forced whole run this batch already finished, and over which base tip: the other
+    /// sub-batches of a split are not forced whole again over that base.
+    whole_cover: Mutex<Option<crate::whole_every::Cover>>,
     /// Tasks of a split that break the red only together with tasks that landed ahead of them
     /// (the interaction of two halves that were each green): each with the tasks it breaks it
     /// with. Read by `settle_pin` for the message the task is sent back with.
@@ -5640,6 +5644,11 @@ impl Runner {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .saw_run(r.green, &whole);
+                // A whole run that reached its verdict covers the batch's other runs over this
+                // base; one that was cut off, stopped or could not build does not.
+                if let Some(c) = crate::whole_every::Cover::of(&r, base, prefix) {
+                    *self.whole_cover.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+                }
             }
             r
         }
@@ -5739,16 +5748,33 @@ impl Runner {
         }
     }
 
-    /// `narrow` or `whole`, for the keys that keep a red result: they prove different things.
-    fn narrow_tag(&self) -> &'static str {
-        // A forced whole run (#2388) must not reuse a narrowed result kept under the same key.
-        let forced = crate::whole_every::forced_reason(
+    /// The round whose finished forced whole run covers runs over `base` (same base tip only).
+    fn whole_covered_by(&self, base: &str) -> Option<String> {
+        let g = self.whole_cover.lock().unwrap_or_else(|e| e.into_inner());
+        crate::whole_every::Cover::round_for(g.as_ref(), base)
+    }
+
+    /// Why a run over `base` is forced whole (`whole_every`), unless a whole run of this batch
+    /// over the same base already finished.
+    fn forced_reason_over(&self, base: &str) -> Option<String> {
+        if self.whole_covered_by(base).is_some() {
+            return None;
+        }
+        crate::whole_every::forced_reason(
             &self.d,
             self.project(),
             &self.cfg,
             crate::daemon::now_ms(),
         )
-        .is_some();
+    }
+
+    /// `narrow` or `whole`, for the keys that keep a red result: they prove different things.
+    fn narrow_tag(&self) -> &'static str {
+        // A forced whole run (#2388) must not reuse a narrowed result kept under the same key.
+        let tip = git::rev_parse(&self.project().path, &self.project().base_ref()).ok();
+        let forced = self
+            .forced_reason_over(tip.as_deref().unwrap_or(""))
+            .is_some();
         if self.cfg.narrows() && !forced {
             "narrow"
         } else {
@@ -5802,12 +5828,19 @@ impl Runner {
         // A due `whole_every` rule (#2388) runs the tier whole whatever the pick says, and
         // whatever the nightly's or the known-red record's state: being red is no reason to skip.
         if local.iter().any(|s| tier.contains(s)) {
-            if let Some(why) = crate::whole_every::forced_reason(
-                &self.d,
-                self.project(),
-                &self.cfg,
-                crate::daemon::now_ms(),
-            ) {
+            if let Some(round) = self.whole_covered_by(base) {
+                if crate::whole_every::forced_reason(
+                    &self.d,
+                    self.project(),
+                    &self.cfg,
+                    crate::daemon::now_ms(),
+                )
+                .is_some()
+                {
+                    notes.push(crate::whole_every::covered_note(&round));
+                }
+            }
+            if let Some(why) = self.forced_reason_over(base) {
                 notes.push(format!("forced whole run: {why}"));
                 *self.forced_why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
                 self.forced_run
@@ -10012,6 +10045,14 @@ impl Runner {
                             .take();
                         let r = self.verify(def, &remaining, int_wt, &a.base_tip, log_dir, &prefix);
                         *self.ci_focus.lock().unwrap_or_else(|e| e.into_inner()) = saved;
+                        // Whether this finish ran whole (#2388) or was covered by an earlier
+                        // whole run of the batch: the batch note says which.
+                        for n in r.notes.iter().filter(|n| {
+                            n.starts_with("forced whole run: ")
+                                || n.contains(crate::whole_every::COVERED)
+                        }) {
+                            note(n.clone());
+                        }
                         self.keep_run(&a.base_tip, &run_key, &filter, &r);
                         r
                     }
@@ -10059,6 +10100,11 @@ impl Runner {
             ) {
                 Some((commit, onto)) => {
                     gone.borrow_mut().extend_from_slice(&k);
+                    crate::whole_every::Cover::advance(
+                        &mut self.whole_cover.lock().unwrap_or_else(|e| e.into_inner()),
+                        &onto,
+                        &commit,
+                    );
                     on_early(&k, commit, onto);
                     F::Landed
                 }

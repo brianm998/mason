@@ -75,6 +75,60 @@ pub fn forced_reason(
     whole_due(r.landings_since + 1, r.last_whole_ms, now, &rule)
 }
 
+/// The forced whole run a batch already finished: over which base tip, and in which round. While
+/// the base is unchanged the other sub-batches of a split are not forced whole again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cover {
+    pub base: String,
+    pub round: String,
+}
+
+impl Cover {
+    /// The cover a whole run leaves over `base` in `round`: `None` when the run gave no result.
+    pub fn of(r: &crate::suites::OverRun, base: &str, round: &str) -> Option<Cover> {
+        finished(r).then(|| Cover {
+            base: base.to_string(),
+            round: round.to_string(),
+        })
+    }
+
+    /// A sub-batch of the batch landed `commit` onto `onto`: the batch's own landing is not a
+    /// moved base, so a cover over `onto` now holds over `commit`.
+    pub fn advance(cover: &mut Option<Cover>, onto: &str, commit: &str) {
+        if let Some(c) = cover.as_mut().filter(|c| c.base == onto) {
+            c.base = commit.to_string();
+        }
+    }
+
+    /// The round that covers a run over `base`: only a run over the same base tip is covered; a
+    /// moved base applies the rule afresh.
+    pub fn round_for(cover: Option<&Cover>, base: &str) -> Option<String> {
+        cover.filter(|c| c.base == base).map(|c| c.round.clone())
+    }
+}
+
+/// Did a whole run reach its verdict? Green, or red with every red suite naming the tests that
+/// failed. A run cut off at its time limit, one that could not reach the network, and a red
+/// that named no test (a build failure) proved nothing about the whole suite.
+pub fn finished(r: &crate::suites::OverRun) -> bool {
+    if r.network.is_some() || !r.timed_out.is_empty() || !r.unfinished.is_empty() {
+        return false;
+    }
+    r.green
+        || (!r.failed.is_empty()
+            && r.failed
+                .iter()
+                .all(|s| r.failing.get(s).is_some_and(|t| !t.is_empty())))
+}
+
+/// What the note of a covered run says after the round.
+pub const COVERED: &str = "covers the forced whole_every run for this batch";
+
+/// The batch note for a run that a finished whole run of an earlier round covers.
+pub fn covered_note(round: &str) -> String {
+    format!("cargo-workspace: the whole run of round {round} {COVERED}")
+}
+
 /// The tests of a green whole run that landed, held until the batch is promoted. Nothing lifts
 /// from a tree that did not land: [`Pending::lift_after_promotion`] is the only way to write.
 #[derive(Debug, Default)]
@@ -275,6 +329,86 @@ mod tests {
         assert!(!pending.held());
         assert!(pending.lift_after_promotion(&store, "scratch").is_empty());
         assert!(store.ledger().unwrap().iter().any(|r| r.test == "t::a"));
+    }
+
+    fn run(green: bool) -> crate::suites::OverRun {
+        crate::suites::OverRun {
+            green,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_green_or_a_named_red_whole_run_finished() {
+        assert!(finished(&run(true)));
+        let mut red = run(false);
+        red.failed.insert("cargo".into());
+        red.failing.insert("cargo".into(), vec!["t::a".into()]);
+        assert!(finished(&red));
+    }
+
+    #[test]
+    fn a_whole_run_that_gave_no_result_did_not_finish() {
+        // Red with no test named: a build failure.
+        let mut build = run(false);
+        build.failed.insert("cargo".into());
+        assert!(!finished(&build));
+        let mut cut = run(false);
+        cut.failed.insert("cargo".into());
+        cut.failing.insert("cargo".into(), vec!["t::a".into()]);
+        cut.timed_out.insert("cargo".into());
+        assert!(!finished(&cut));
+        let mut net = run(true);
+        net.network = Some("offline".into());
+        assert!(!finished(&net));
+        let mut hung = run(false);
+        hung.unfinished.insert("cargo".into(), vec![]);
+        assert!(!finished(&hung));
+        // Nothing red and nothing green.
+        assert!(!finished(&run(false)));
+    }
+
+    #[test]
+    fn a_cover_holds_for_its_base_only() {
+        let c = Cover::of(&run(true), "tip1", "b1-r1");
+        assert_eq!(
+            Cover::round_for(c.as_ref(), "tip1").as_deref(),
+            Some("b1-r1")
+        );
+        // The base moved: forced whole again.
+        assert_eq!(Cover::round_for(c.as_ref(), "tip2"), None);
+        assert_eq!(Cover::round_for(None, "tip1"), None);
+    }
+
+    #[test]
+    fn the_batchs_own_early_landing_keeps_the_cover_but_a_foreign_move_drops_it() {
+        let mut c = Cover::of(&run(true), "tip1", "b1-r1");
+        Cover::advance(&mut c, "tip1", "tip2");
+        assert_eq!(
+            Cover::round_for(c.as_ref(), "tip2").as_deref(),
+            Some("b1-r1")
+        );
+        assert_eq!(Cover::round_for(c.as_ref(), "tip1"), None);
+        // A landing onto some other tip says nothing about this cover.
+        Cover::advance(&mut c, "other", "tip3");
+        assert_eq!(Cover::round_for(c.as_ref(), "tip3"), None);
+        assert_eq!(
+            Cover::round_for(c.as_ref(), "tip2").as_deref(),
+            Some("b1-r1")
+        );
+    }
+
+    #[test]
+    fn a_run_that_gave_no_result_leaves_no_cover() {
+        let mut cut = run(false);
+        cut.timed_out.insert("cargo".into());
+        assert_eq!(Cover::of(&cut, "tip1", "b1-r1"), None);
+        assert_eq!(Cover::of(&run(false), "tip1", "b1-r1"), None);
+    }
+
+    #[test]
+    fn the_cover_note_names_the_round() {
+        assert!(covered_note("b1-r1").contains("round b1-r1 covers the forced whole_every run"));
     }
 
     #[test]
