@@ -77,6 +77,7 @@ mod crash_intake;
 mod credentials;
 mod credits_account;
 mod critic;
+mod daemon_teardown;
 mod deadline_extension;
 mod debt_moot;
 mod debt_settle;

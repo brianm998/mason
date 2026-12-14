@@ -30,13 +30,22 @@ pub enum PoolError {
 
 impl Pool {
     pub fn new(name: &str, threads: usize, queue: usize) -> Pool {
+        Self::with_workers(name, threads, queue, drop)
+    }
+
+    pub(crate) fn with_workers(
+        name: &str,
+        threads: usize,
+        queue: usize,
+        mut track: impl FnMut(thread::JoinHandle<()>),
+    ) -> Pool {
         let (tx, rx) = sync_channel::<Work>(queue);
         let rx: Arc<Mutex<Receiver<Work>>> = Arc::new(Mutex::new(rx));
         let queued = Arc::new(AtomicUsize::new(0));
         for i in 0..threads {
             let rx = rx.clone();
             let queued = queued.clone();
-            thread::Builder::new()
+            let worker = thread::Builder::new()
                 .name(format!("{name}-{i}"))
                 .spawn(move || loop {
                     let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
@@ -49,6 +58,7 @@ impl Pool {
                     }
                 })
                 .expect("spawn pool thread");
+            track(worker);
         }
         Pool {
             tx,

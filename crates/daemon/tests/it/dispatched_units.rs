@@ -49,7 +49,7 @@ fn record(path: &std::path::Path, completed: bool) {
 
 #[test]
 fn a_dispatched_run_with_no_holder_is_counted_until_its_record_ends() {
-    let (url, _n) = crate::landing::silent_github();
+    let (url, _n, _server) = crate::landing::silent_github();
     std::env::set_var("MASON_T1715_TOKEN", "x");
     let extra = move |_: &support::Scratch| {
         format!(

@@ -38,7 +38,7 @@ use mason_landing::plan::{self, Candidate, Footprint, Formation};
 use mason_testing::Selection;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How a task's landing ended, as its landing job sees it.
@@ -941,22 +941,19 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         if let Some(v) = g.verdicts.remove(&c.task) {
             return Some(v);
         }
-        let (g2, _) = d
-            .landing
-            .cv
-            .wait_timeout(g, Duration::from_millis(400))
-            .unwrap_or_else(|e| e.into_inner());
-        g = g2;
-        if let Some(v) = g.verdicts.remove(&c.task) {
-            return Some(v);
-        }
-        let in_step = matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run));
+        let in_step = !d.is_shutting_down()
+            && matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run));
         if !in_step {
             if let Some(q) = g.waiting.get_mut(&pid) {
                 q.retain(|w| w.task != c.task);
             }
             return None;
         }
+        let _ = d
+            .landing
+            .cv
+            .wait_timeout(g, Duration::from_millis(400))
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1564,7 +1561,12 @@ fn spawn_coordinator(d: &Arc<Daemon>, pid: ProjectId) {
 }
 
 /// One pass of the coordinator. `false` when the daemon is gone.
-fn coordinate(weak: &Weak<Daemon>, pid: ProjectId, first: &mut bool, last: &mut Instant) -> bool {
+fn coordinate(
+    weak: &crate::bg::LoopOwner,
+    pid: ProjectId,
+    first: &mut bool,
+    last: &mut Instant,
+) -> bool {
     let Some(d) = weak.upgrade() else {
         return false;
     };
@@ -1594,15 +1596,19 @@ fn coordinate(weak: &Weak<Daemon>, pid: ProjectId, first: &mut bool, last: &mut 
         wait.unwrap_or(Duration::from_secs(1))
             .clamp(Duration::from_millis(50), Duration::from_secs(5))
     };
-    let g = d.landing.lock();
-    if g.gen == seen {
-        let _ = d
-            .landing
+    let landing = d.landing.clone();
+    let shutdown = d.shutdown.clone();
+    // The final outside Arc may be dropped here. Drop it before taking the
+    // landing lock, which Daemon::drop also takes to wake this wait.
+    drop(d);
+    let g = landing.lock();
+    if g.gen == seen && !shutdown.stopped() {
+        let _ = landing
             .cv
             .wait_timeout(g, timeout)
             .unwrap_or_else(|e| e.into_inner());
     }
-    true
+    !shutdown.stopped()
 }
 
 /// A finished batch's integration branch is disposable, but the one-shot cleanup after the
@@ -2607,9 +2613,12 @@ fn start(
                 }
             }
         });
-    if spawned.is_err() {
-        if let Some(r) = d.landing.lock().running.get_mut(&pid) {
-            r.retain(|x| x.slot != slot);
+    match spawned {
+        Ok(thread) => d.shutdown.track(thread),
+        Err(_) => {
+            if let Some(r) = d.landing.lock().running.get_mut(&pid) {
+                r.retain(|x| x.slot != slot);
+            }
         }
     }
 }
@@ -3292,7 +3301,7 @@ impl Runner {
                     }))
                 }
                 Tip::Assembling if !l.failed() => {
-                    if self.d.landing.holds_batch_work(self.pid) {
+                    if self.d.is_shutting_down() || self.d.landing.holds_batch_work(self.pid) {
                         break None;
                     }
                     if beat.elapsed() >= Duration::from_secs(5) {
@@ -3318,7 +3327,7 @@ impl Runner {
         ));
         let mut beat = Instant::now();
         loop {
-            if s.lost().is_some() {
+            if self.d.is_shutting_down() || s.lost().is_some() {
                 return false;
             }
             if s.landed() {
@@ -3377,7 +3386,9 @@ impl Runner {
     fn gate_before_finish(&self) {
         if let Ok(f) = std::env::var("MASON_TEST_HOLD_BEFORE_FINISH") {
             while std::path::Path::new(&f).exists() {
-                std::thread::sleep(Duration::from_millis(20));
+                if self.d.wait_for_shutdown(Duration::from_millis(20)) {
+                    return;
+                }
             }
         }
     }
@@ -3579,6 +3590,9 @@ impl Runner {
             }};
         }
         let outcome: Result<(), String> = 'outer: loop {
+            if d.is_shutting_down() {
+                return;
+            }
             for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
@@ -3707,7 +3721,9 @@ impl Runner {
                     if crate::net::is_network(&e.to_string()) {
                         d.net.note(now_ms(), 0);
                     }
-                    std::thread::sleep(fetch_wait);
+                    if d.wait_for_shutdown(fetch_wait) {
+                        return;
+                    }
                     fetch_wait = (fetch_wait * 2).min(Duration::from_secs(30));
                     continue 'outer;
                 }
@@ -4026,6 +4042,9 @@ impl Runner {
                     ),
                 ),
             };
+            if d.is_shutting_down() {
+                return;
+            }
             // The reopened batch's first verification is over: nothing after it reuses a green.
             d.landing.lock().green_reuse.remove(&batch_id);
             if !force {
@@ -5365,6 +5384,10 @@ impl Runner {
                 }
             }
         };
+
+        if d.is_shutting_down() && outcome.is_err() {
+            return;
+        }
 
         // Neither is a network that is not there (#1185): the batch's tasks wait in the queue,
         // what it ran is kept, and no batch starts until a fetch of the base works.
@@ -7655,7 +7678,7 @@ impl Runner {
             Ok(None) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let alive = || owner.alive(d);
+        let alive = || !d.is_shutting_down() && owner.alive(d);
         let label = format!(
             "batch #{}",
             self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
@@ -8292,6 +8315,9 @@ impl Runner {
         let key = self.alert_key("service");
         let pushed = retry_outage(
             || {
+                if self.d.is_shutting_down() {
+                    return Err("the daemon is stopping".into());
+                }
                 git::run(
                     wt,
                     &[
@@ -8461,7 +8487,7 @@ impl Runner {
 
     /// Sleep, but not through a daemon that is gone.
     fn nap(&self, secs: u64) {
-        crate::bg::sleep(Duration::from_secs(secs.max(1)));
+        self.d.wait_for_shutdown(Duration::from_secs(secs.max(1)));
     }
 
     /// Ask until a service answers with something final. A transient failure backs
@@ -8478,6 +8504,9 @@ impl Runner {
         let mut poller = Poller::new(poll_s);
         let key = self.alert_key("service");
         loop {
+            if self.d.is_shutting_down() {
+                return Err("the daemon is stopping".into());
+            }
             if started.elapsed().as_secs() > timeout_s {
                 return Err(format!("{what}: still not finished after {timeout_s} s"));
             }
