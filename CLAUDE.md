@@ -24,11 +24,18 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
 
 ## Tests
 
+- After a long test run with failures, rerun only what failed: save the log, then
+  `python3 -I scripts/rerun-failed.py <log> [--run]` (prints, or with `--run` runs, one
+  `cargo test -p <pkg> <target> -- --exact <names>` per target, failed and world-starved tests only).
+- Never rerun the whole workspace to check a few failures.
 - **No timing assertions.** They go red when the machine is busy, which it usually is.
 - Deleting or renaming a test trips the weakening scan: in the same commit message and in the one
-  weakening question, name each removed test and the test (or deleted code) that replaces it; after
-  the owner waives, make no further commit or develop merge before `submit_change`, because a new
-  diff voids the waiver.
+  weakening question, name each removed test and the test (or deleted code) that replaces it; a waiver
+  covers the removals it listed (file, kind, count), not the head: a develop merge or a commit that
+  adds no new or larger removal keeps it, and a new or larger removal needs a new waiver.
+- Clear a weakening finding yourself: for each removed test or assertion, add one that checks the new
+  behaviour in the same file, so the scan has nothing to report. Ask for a waiver only when no
+  replacement is possible.
 - **Test fixtures must ad-hoc sign any binary they copy** (`codesign -s -`). If an unsigned
   Mach-O is deleted while macOS is scanning it, `syspolicyd` segfaults, and until launchd
   restarts it every new non-Apple process hangs at 0% CPU.
@@ -70,6 +77,7 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
   timing assertions), **Exit test**, then the "How to work in this repository" footer (copy it from
   `mason task show 54`).
 - Use `--after` only where two tasks change the same function or one needs the other's result.
+- A body that says to start after #N (in Coordinate or anywhere) must be filed with --after N; MASON does not read the body, and the task otherwise starts at once and fails after three returns to exploring.
 - A task for another project (e.g. `--project star`) uses that project's own format and has no
   footer.
 - The shell is bash 3.2, so file a batch from a Python script, not a bash function with arrays.

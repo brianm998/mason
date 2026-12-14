@@ -43,6 +43,8 @@ public struct PairingScreenState: Equatable, Sendable {
     public var address: PairURL?
     public var code = ""
     public var error: String?
+    /// A plain note (not an error), such as "Allowed. Scan the QR code now showing on your Mac."
+    public var notice: String?
     public var busy = false
     /// A pairing request is out and the owner has not answered on the Mac.
     public var waiting = false
@@ -57,11 +59,38 @@ public struct PairingScreenState: Equatable, Sendable {
         return s
     }
 
-    /// The owner allowed it: the code arrives here and `PairingModel` pairs with it.
-    public mutating func requestAnswered(code: String) {
+    /// The owner allowed it, or an older daemon answered. Either way no code is used: the screen
+    /// goes to Scan, with the words for what to do next.
+    public mutating func requestAnswered(_ a: PairRequestAnswer) {
         waiting = false
-        setCode(code)
+        path = .scan
+        chosen = nil
+        code = ""
+        switch a {
+        case .allowed:
+            error = nil
+            notice = PairRequest.allowedText
+        case .updateNeeded:
+            notice = nil
+            error = PairRequest.updateText
+        }
     }
+
+    /// Where the QR code is, shown above the scanner.
+    public static let scanHelp =
+        "On your Mac, open MASON > Settings > Devices > Pair a device…, or run `mason pair` in Terminal, and scan the QR code shown."
+    /// Shown on Nearby when nothing was found after a few seconds.
+    public static let lanOffHelp =
+        "Nothing found? LAN access may be off: turn it on in MASON Settings > Devices on the Mac."
+    /// How long Nearby looks before it shows `lanOffHelp`.
+    public static let nearbyHelpAfterSeconds: Double = 5
+    /// The text for an empty Nearby list: nil while it is young or when something was found.
+    public static func nearbyHelp(found: Int, lookedSeconds: Double) -> String? {
+        found == 0 && lookedSeconds >= nearbyHelpAfterSeconds ? lanOffHelp : nil
+    }
+    /// The iOS text where there is no camera.
+    public static let noCameraText =
+        "Scanning needs the camera on an iPhone or iPad. " + scanHelp + " Or open a mason://pair link."
 
     public mutating func requestFailed(_ e: Error) {
         waiting = false
@@ -89,6 +118,7 @@ public struct PairingScreenState: Equatable, Sendable {
         chosen = nil
         code = u.code
         error = nil
+        notice = nil
         path = .scan
         return true
     }
@@ -98,6 +128,7 @@ public struct PairingScreenState: Equatable, Sendable {
         address = nil
         code = ""
         error = nil
+        notice = nil
         path = .nearby
     }
 
@@ -157,18 +188,17 @@ public final class PairingModel: ObservableObject {
 
     private var requestTask: Task<Void, Never>?
 
-    /// "Request pairing" on a Nearby row: ask, wait for the owner on the Mac, then pair with the
-    /// code that comes back on this same connection.
+    /// "Request pairing" on a Nearby row: ask, wait for the owner on the Mac, then wait for the QR
+    /// code the owner's monitor shows. No code comes back on this connection.
     public func requestPairing(_ s: ResolvedService) {
         guard let target = state.beginRequest(s) else { return }
         let name = deviceName
         requestTask = Task { [weak self] in
             do {
-                let code = try await Pairing.request(host: target.host, port: target.port,
-                                                     fingerprint: target.record.fingerprint, deviceName: name)
+                let answer = try await Pairing.request(host: target.host, port: target.port,
+                                                       fingerprint: target.record.fingerprint, deviceName: name)
                 guard let self, !Task.isCancelled, self.state.waiting else { return }
-                self.state.requestAnswered(code: code)
-                await self.submit()
+                self.state.requestAnswered(answer)
             } catch {
                 guard let self, !Task.isCancelled, self.state.waiting else { return }
                 self.state.requestFailed(error)

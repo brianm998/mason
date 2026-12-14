@@ -4,6 +4,7 @@ package mason.android
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import mason.monitor.PairRequest
 import mason.monitor.PairUrl
 import mason.monitor.PairedDaemon
 import mason.monitor.Pin
@@ -47,6 +48,8 @@ data class PairingScreenState(
     val address: PairUrl? = null,
     val code: String = "",
     val error: String? = null,
+    /** A plain note (not an error), such as "Allowed. Scan the QR code now showing on your Mac." */
+    val notice: String? = null,
     val busy: Boolean = false,
 ) {
     enum class Path { Scan, Nearby }
@@ -54,10 +57,20 @@ data class PairingScreenState(
     /** A scan or link result. An error (and nothing else changed) when the text is not a pairing address. */
     fun scanned(text: String): PairingScreenState {
         val u = PairUrl.parse(text) ?: return copy(error = "That is not a MASON pairing code.")
-        return copy(address = u, chosen = null, code = u.code, error = null, path = Path.Scan)
+        return copy(address = u, chosen = null, code = u.code, error = null, notice = null, path = Path.Scan)
     }
 
-    fun choose(s: ResolvedService) = copy(chosen = s, address = null, code = "", error = null, path = Path.Nearby)
+    fun choose(s: ResolvedService) = copy(chosen = s, address = null, code = "", error = null, notice = null, path = Path.Nearby)
+
+    /**
+     * A held pairing request was answered. Either way no code is used: the screen goes to Scan, with
+     * the words for what to do next (the code an older daemon sends came over a link trusted only
+     * through mDNS).
+     */
+    fun requestAnswered(a: PairRequest.Answer) = when (a) {
+        is PairRequest.Answer.Allowed -> copy(path = Path.Scan, chosen = null, code = "", error = null, notice = PairRequest.ALLOWED_TEXT)
+        PairRequest.Answer.UpdateNeeded -> copy(path = Path.Scan, chosen = null, code = "", notice = null, error = PairRequest.UPDATE_TEXT)
+    }
 
     fun withPath(p: Path) = copy(path = p)
 
@@ -93,6 +106,20 @@ data class PairingScreenState(
         const val NEARBY_WARNING =
             "These names come from the network and are not verified. Scanning the QR code is the stronger check. " +
                 "Compare the fingerprint start with `mason lan status` before you pair."
+
+        /** Where the QR code is, shown above the scanner. */
+        const val SCAN_HELP =
+            "On your Mac, open MASON > Settings > Devices > Pair a device…, or run `mason pair` in Terminal, and scan the QR code shown."
+
+        /** Shown on Nearby when nothing was found after a few seconds. */
+        const val LAN_OFF_HELP = "Nothing found? LAN access may be off: turn it on in MASON Settings > Devices on the Mac."
+
+        /** How long Nearby looks before it shows [LAN_OFF_HELP]. */
+        const val NEARBY_HELP_AFTER_SECONDS = 5
+
+        /** The text for an empty Nearby list: null while it is young or when something was found. */
+        fun nearbyHelp(found: Int, lookedSeconds: Int): String? =
+            if (found == 0 && lookedSeconds >= NEARBY_HELP_AFTER_SECONDS) LAN_OFF_HELP else null
 
         /** The first 8 characters of a fingerprint, to compare with `mason lan status`. */
         fun shortFingerprint(fp: String) = fp.take(8)

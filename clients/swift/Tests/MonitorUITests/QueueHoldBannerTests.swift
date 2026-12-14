@@ -9,7 +9,7 @@ import XCTest
 
 @testable import MonitorUI
 
-/// s527: the queue-held banner, the cause badge and the lease rows, from a fixture of the
+/// The queue-held banner, the cause badge and Compilation, from a fixture of the
 /// 2026-11-16 stall. Rendered offscreen (a hosting controller sized; nothing is shown).
 @MainActor
 final class QueueHoldBannerTests: XCTestCase {
@@ -56,12 +56,12 @@ final class QueueHoldBannerTests: XCTestCase {
         }
     }
 
-    func testTheCompilationSectionListsLeasesWithNoTask() {
+    func testTheCompilationSectionOmitsLeasesWithNoTask() {
         let model = MonitorModel()
         var c = Mason_V1_Compilation()
         c.limit = 6
-        let plain = size(CompilationSection(model: model, c: c)).height
+        let plain = size(CompilationSection(model: model, c: c))
         c.leases = [lease()]
-        XCTAssertGreaterThan(size(CompilationSection(model: model, c: c)).height, plain)
+        XCTAssertEqual(size(CompilationSection(model: model, c: c)), plain)
     }
 }

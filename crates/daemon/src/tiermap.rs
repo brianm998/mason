@@ -204,7 +204,7 @@ mod tests {
         let e = effective(
             d.path(),
             Provider::Codex,
-            "[provider.codex.deep]\nlow = { effort = \"max\" }\nhigh = { effort = \"low\" }\n",
+            "[provider.codex.deep]\nlow = { effort = \"minimal\" }\nhigh = { effort = \"low\" }\n",
         );
         assert_eq!(e.problems.len(), 1);
         assert_eq!(

@@ -18,4 +18,4 @@ releases.
 
 ## Supported versions
 
-Pre-1.0: only the latest `main`.
+Pre-1.0: only the latest `develop` (and the latest release once releases are published).

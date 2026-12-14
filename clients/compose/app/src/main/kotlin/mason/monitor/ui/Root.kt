@@ -46,8 +46,10 @@ fun RootView(model: MonitorModel, dark: Boolean = isSystemInDarkTheme()) {
                 val factor = MonitorModel.sidebarFactor(model.textScale)
                 val width = MonitorModel.fit(model.panelWidth(model.textScale), maxWidth.value.toDouble(), model.textScale)
                 Row(Modifier.fillMaxSize()) {
-                    SidebarPane(model, width.dp)
-                    SidebarHandle(model, factor)
+                    if (!model.sidebarHidden) {
+                        SidebarPane(model, width.dp)
+                        SidebarHandle(model, factor)
+                    }
                     MainPane(model, Modifier.fillMaxSize())
                 }
             }

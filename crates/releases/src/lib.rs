@@ -15,6 +15,7 @@ pub mod announce;
 pub mod assets;
 pub mod config;
 pub mod downloads;
+pub mod drafts;
 pub mod edit;
 pub mod failure;
 pub mod history;
@@ -30,9 +31,9 @@ pub mod visibility;
 pub mod write;
 
 pub use config::{
-    parse, validate, Assets, BranchModel, Build, BuildSource, Config, Destination, ExitMeaning,
-    FileRule, FixConfig, Github, NotesStyle, PlayTrack, Problem, Provider, Scheme, Scope, Script,
-    Secret, SecretScope, Train, VersionConfig, Workflow,
+    parse, validate, Assets, BranchModel, Build, BuildSource, Config, Destination, DraftsConfig,
+    ExitMeaning, FileRule, FixConfig, Github, NotesStyle, PlayTrack, Problem, Provider, Scheme,
+    Scope, Script, Secret, SecretScope, Train, VersionConfig, Workflow,
 };
 pub use downloads::{classify_tag, platform_of, Platform, PlatformRule, ReleaseClass};
 pub use history::{plan, Entry, Facts, Plan, Record, Refusal, Rule, Verdict};

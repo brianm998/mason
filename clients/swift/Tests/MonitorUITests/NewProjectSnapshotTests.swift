@@ -91,6 +91,15 @@ final class NewProjectSnapshotTests: XCTestCase {
         XCTAssertNotNil(content(s))
     }
 
+    func testNewProjectInstructionsAllStepsDone() {
+        var s = interview
+        s.apply(steps: NewProjectSteps(json: Self.steps.replacingOccurrences(of: "\"passed\":false", with: "\"passed\":true"))!)
+        XCTAssertEqual(s.steps.label, "Step done")
+        let m = model(s)
+        XCTAssertNotNil(draw(NewProjectInstructions(model: m, close: {}), width: 700, height: 700))
+        XCTAssertNotNil(content(s))
+    }
+
     func testNewProjectStarterTasksReview() {
         var s = interview
         s.apply(show: Self.show)

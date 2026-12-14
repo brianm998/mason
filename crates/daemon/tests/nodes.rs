@@ -727,13 +727,19 @@ fn a_run_goes_to_the_node_and_comes_back_as_a_local_run_would() {
 
 #[test]
 fn a_red_run_and_a_failed_build_give_the_verdicts_a_local_run_gives() {
-    let p = working_pair(2);
+    let p = working_pair(1);
+    let coord = coord_of_a(&p);
     std::fs::write(p.sa.repo.join("red.sh"), "echo 'not ok 1 - boom'\nexit 3\n").unwrap();
     let f = done(run_on_b(&p, &spec("run-red", None, "sh red.sh"), &|| None));
     let (code, out) = local(&p, None, "sh red.sh");
     assert_eq!((f.code, f.signal), (code, 0));
     assert_eq!(f.output, out);
     assert_eq!(f.phase.as_deref(), Some("run"));
+
+    // The node publishes the verdict before cleanup releases its slot.
+    support::wait_for("run-red to release slot 1", 60, || {
+        !p.b.node.jobs.slot_held(&coord, "scratch", 1)
+    });
 
     // A build that fails ends the run before the command, naming the phase.
     let f = done(run_on_b(
@@ -749,6 +755,10 @@ fn a_red_run_and_a_failed_build_give_the_verdicts_a_local_run_gives() {
     assert_eq!(f.phase.as_deref(), Some("build"));
     assert_eq!(f.output, "building\n");
     assert!(!f.output.contains("SHOULD-NOT-RUN"));
+
+    support::wait_for("run-build to release slot 1", 60, || {
+        !p.b.node.jobs.slot_held(&coord, "scratch", 1)
+    });
 
     // A build that passes runs the command, the build's output first.
     let f = done(run_on_b(

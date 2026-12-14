@@ -36,6 +36,18 @@ class ProviderUsageTest {
         assertNull(ProviderUsage.window(UsageWindow(id = "w", label = "Weekly")).fraction)
     }
 
+    @Test fun resetTextUsesTheDeviceZone() {
+        val la = ZoneId.of("America/Los_Angeles")
+        val now = java.time.Instant.ofEpochSecond(1_796_299_200) // 2026-12-03 12:00 UTC = 04:00 LA
+        val w = UsageWindow(id = "5h", label = "5-hour", has_reset = true, resets_at = 1_796_299_200 + 2 * 3600 + 14 * 60, resets_text = "resets in 2 h 14 m, at 14:14 UTC")
+        assertEquals("resets in 2 h 14 m, at 06:14", ProviderUsage.resetText(w, now, la))
+        assertEquals("resets in 2 h 14 m, at 14:14", ProviderUsage.resetText(w, now, ZoneId.of("UTC")))
+        val later = w.copy(resets_at = 1_796_299_200 + 29 * 3600)
+        assertEquals("resets in 1 d 5 h, at Fri 09:00", ProviderUsage.resetText(later, now, la))
+        assertEquals("resets in 2 h", ProviderUsage.resetText(w.copy(resets_at = 0, resets_text = "resets in 2 h"), now, la))
+        assertEquals("", ProviderUsage.resetText(w.copy(has_reset = false), now, la))
+    }
+
     @Test fun windowZoneTones() {
         fun tone(z: String) = ProviderUsage.window(UsageWindow(id = "w", label = "w", reported = true, zone = z)).tone
         assertEquals(ProviderTone.GREEN, tone("ok"))
