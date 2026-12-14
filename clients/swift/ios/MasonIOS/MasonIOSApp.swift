@@ -122,7 +122,8 @@ struct AppRoot: View {
             case .phone: PhoneRootView(model: model)
             }
         }
-        .onGeometryChange(for: Double.self) { Double($0.size.width) } action: { width = $0 }
+        // Measured on a background that fills the proposal, not on the content (#2752).
+        .background { Color.clear.onGeometryChange(for: Double.self) { Double($0.size.width) } action: { width = $0 } }
         .onChange(of: width, initial: true) { _, w in
             model.adoptDefaultTextScale(PlatformFeatures.defaultTextScale(iPad: idiom == .pad, width: w))
         }
