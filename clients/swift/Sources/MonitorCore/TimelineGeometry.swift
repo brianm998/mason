@@ -44,6 +44,12 @@ public enum TimelineGeometry {
         public var running: Bool
         /// The task's first drawn bar: the key is written on it.
         public var first: Bool
+
+        public init(taskId: UInt64, key: String, title: String, state: String, x0: Double, x1: Double,
+                    realStart: UInt64, realEnd: UInt64, running: Bool, first: Bool) {
+            self.taskId = taskId; self.key = key; self.title = title; self.state = state; self.x0 = x0; self.x1 = x1
+            self.realStart = realStart; self.realEnd = realEnd; self.running = running; self.first = first
+        }
     }
 
     /// A mark at one time in a task's row: the landed badge or the canceled tick.
@@ -52,6 +58,10 @@ public enum TimelineGeometry {
         public var key: String
         public var x: Double
         public var ms: UInt64
+
+        public init(taskId: UInt64, key: String, x: Double, ms: UInt64) {
+            self.taskId = taskId; self.key = key; self.x = x; self.ms = ms
+        }
     }
 
     public struct Row: Equatable, Sendable {
