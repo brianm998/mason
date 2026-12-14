@@ -158,10 +158,10 @@ struct PhoneTabRoot: View {
         case .tasks:
             PhoneTasksScreen(model: model, add: add)
         case .landing:
-            ScrollView {
+            RestoringScroll(model: model, ready: model.landing != nil) {
                 VStack(alignment: .leading, spacing: 0) {
-                    LandingPage(model: model, compact: true)
-                    LandedPage(model: model, compact: true)
+                    LandingPage(model: model, compact: true, scrolls: false)
+                    LandedPage(model: model, compact: true, scrolls: false)
                 }
             }
             .background(theme.background)

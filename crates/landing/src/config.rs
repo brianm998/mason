@@ -221,6 +221,9 @@ pub struct LandingConfig {
     pub resolve: crate::resolve::Resolvers,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
+    /// `[resolve] max_deferrals`: batches in a row a task may be deferred for a conflict with
+    /// its mates before it is sent back to development (#2783).
+    pub max_deferrals: u32,
     /// `[ci.local]`: a CI job name and the local suites that cover it. A red confined to
     /// mapped jobs is searched for locally (the culprit), not with more CI runs.
     pub ci_local: std::collections::BTreeMap<String, Vec<String>>,
@@ -296,6 +299,7 @@ impl Default for LandingConfig {
             json_union: vec![],
             resolve: Default::default(),
             max_fold: 3,
+            max_deferrals: 2,
             ci_local: Default::default(),
             floor_where: None,
             full_test_max_age: None,
@@ -526,6 +530,16 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "resolve" => match v.as_table_like() {
                 Some(t) => {
                     for (rk, rv) in t.iter() {
+                        if rk == "max_deferrals" {
+                            match rv.as_integer() {
+                                Some(n) if (1..=20).contains(&n) => c.max_deferrals = n as u32,
+                                _ => p.push(
+                                    "resolve.max_deferrals: must be a whole number from 1 to 20"
+                                        .into(),
+                                ),
+                            }
+                            continue;
+                        }
                         let globs: Option<Vec<String>> = rv.as_array().and_then(|a| {
                             a.iter()
                                 .map(|x| {
@@ -543,10 +557,11 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             "migrations" => c.resolve.migrations = g,
                             "sorted_lines" => c.resolve.sorted_lines = g,
                             "append_lines" => c.resolve.append_lines = g,
+                            "sorted_rows" => c.resolve.sorted_rows = g,
                             "json_union" => c.json_union.extend(g),
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
-                                 sorted_lines, append_lines, json_union"
+                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals"
                             )),
                         }
                     }

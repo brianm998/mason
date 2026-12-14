@@ -109,3 +109,4 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_lines = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
+sorted_rows  = ["docs/exit-scripts/census.tsv"]

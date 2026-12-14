@@ -180,7 +180,7 @@ internal fun SetupSection(state: NewProjectState, open: () -> Unit) {
     SectionBox(NewProjectWords.setup) {
         if (state.steps.steps.isEmpty()) Text("No steps for you yet.", style = theme.small())
         else {
-            Pill(NewProjectWords.steps(state.steps.steps.size), modifier = Modifier.testTag("new-project-steps"), onClick = open)
+            Pill(state.steps.label, modifier = Modifier.testTag("new-project-steps"), onClick = open)
             Text(
                 NewProjectWords.checks(state.steps.passedCount, state.steps.failed),
                 style = theme.small(color = if (state.steps.failed > 0) theme.attention else theme.muted),
@@ -303,7 +303,7 @@ internal fun NewProjectInstructions(model: MonitorModel, close: () -> Unit) {
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
-                Text(NewProjectWords.steps(state.steps.steps.size), style = theme.title())
+                Text(state.steps.label, style = theme.title())
                 if (state.steps.why.isNotEmpty()) Text(state.steps.why, style = theme.body(color = theme.muted))
                 if (state.stepsRevised) {
                     Text("revised (version ${state.steps.version})", style = theme.small(FontWeight.SemiBold, theme.attention), modifier = Modifier.testTag("instructions-revised"))

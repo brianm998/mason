@@ -436,7 +436,11 @@ fn window_line(
     });
     let pct = w.utilization.filter(|_| reported);
     let resets_text = match w.resets_at {
-        Some(r) if reported => words::resets(now, r),
+        Some(r) if reported => words::resets(
+            now,
+            r,
+            crate::localtime::offset_min_at(r.saturating_mul(1000)),
+        ),
         _ => String::new(),
     };
     let state = if reported { state_name(w.state) } else { "ok" };
@@ -499,7 +503,10 @@ fn blocked_text(b: &Blocked, windows: &[Window], now: u64) -> String {
         BlockedWhy::Unreported(w) if w.is_empty() => "the provider refused and said no more".into(),
         BlockedWhy::Unreported(w) => format!("the provider refused: {w}"),
     };
-    words::blocked(&why, now, b.until)
+    let tz = b.until.map_or(0, |u| {
+        crate::localtime::offset_min_at(u.saturating_mul(1000))
+    });
+    words::blocked(&why, now, b.until, tz)
 }
 
 fn overage_text(o: &Overage, now: u64) -> String {
@@ -774,6 +781,7 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
             hold_since_ms: hold.map(|h| h.since_ms),
             probe_ms: hold.map(|h| h.probe_ms),
             login: crate::adapter_registry::desc(a.adapter).login.into(),
+            tz_min: crate::localtime::offset_min_at(now.saturating_mul(1000)),
         };
         let (level, level_text) = crate::provider_level::level(&level_facts, now);
         providers.push(ProviderStatus {
