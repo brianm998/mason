@@ -272,6 +272,7 @@ fn a_batch_suite_falling_back_here_takes_its_slots_ranked_as_the_batch() {
         tasks: vec![mason_core::TaskId(7)],
         runs: vec![],
         watch: false,
+        project: String::new(),
     };
     let batch = {
         let (d, order) = (d.clone(), order.clone());
