@@ -6780,7 +6780,8 @@ fn agent_job(c: &Ctx) {
         StepKind::ReleaseSetup
         | StepKind::NewProject
         | StepKind::NewProjectPlan
-        | StepKind::OwnerActionHelp => "chat",
+        | StepKind::OwnerActionHelp
+        | StepKind::OwnerHelp => "chat",
     };
     // Only while the feedback it was written with is still there.
     let round_reason = if conflicts.is_some() {
@@ -6816,6 +6817,7 @@ fn agent_job(c: &Ctx) {
     if kind == StepKind::Review {
         crate::reviewcap::note_pack(&dir, used.as_ref());
     }
+    let fence = crate::prompts::Fence::random();
     let prompt = if let Some(pack) = found {
         crate::prompts::from_pack(
             &pack,
@@ -6829,6 +6831,7 @@ fn agent_job(c: &Ctx) {
                 feedback: feedback.as_deref(),
                 tried: tried.as_deref(),
                 review: kind == StepKind::Review,
+                fence: &fence,
             },
         )
     } else {
@@ -6838,6 +6841,7 @@ fn agent_job(c: &Ctx) {
                 &c.title,
                 &c.project,
                 feedback.as_deref().unwrap_or_default(),
+                &fence,
             ),
             StepKind::Develop => crate::prompts::develop_prompt(
                 c.task.0,
@@ -6850,6 +6854,7 @@ fn agent_job(c: &Ctx) {
                     feedback: feedback.as_deref(),
                     tried: tried.as_deref(),
                 },
+                &fence,
             ),
             StepKind::Review => {
                 let prompt = crate::prompts::review_prompt(
@@ -6859,6 +6864,7 @@ fn agent_job(c: &Ctx) {
                     c.trust,
                     &c.project,
                     plan.as_ref(),
+                    &fence,
                 );
                 match &tried {
                     Some(block) => format!("{prompt}\n\n{block}"),
@@ -6867,7 +6873,7 @@ fn agent_job(c: &Ctx) {
             }
             StepKind::Explore => {
                 let p = crate::prompts::explore_prompt(
-                    c.task.0, &c.title, &c.body, c.trust, &c.project,
+                    c.task.0, &c.title, &c.body, c.trust, &c.project, &fence,
                 );
                 match &explore_note {
                     Some(n) => format!("{p}\n\n{n}"),
@@ -6888,6 +6894,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::NewProject
             | StepKind::NewProjectPlan
             | StepKind::OwnerActionHelp
+            | StepKind::OwnerHelp
             | StepKind::PipelineReview => String::new(),
         }
     };
@@ -7409,7 +7416,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // CI logs and artifacts, fetched by MASON into the task's folder (task 1466).
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
     // MASON's own state, for the read-only kinds that have no Bash (task 1495).
-    crate::statetools::attach(&contract, &c.d);
+    crate::statetools::attach_in(&contract, &c.d, &c.wt);
     {
         // Kept as the call is accepted, so a round that then fails leaves its notes.
         let (dir, run, step) = (dir.clone(), c.run.0, c.step.name.clone());
@@ -7543,6 +7550,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // another task.
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     spec.env.push(("MASON_TASK".into(), c.task.0.to_string()));
+    // The agent's credential (#2378): a token for this run, valid while the run is live. The
+    // `mason` CLI presents it in place of the owner secret, so the agent acts as an agent.
+    crate::principal::put_token(&mut spec.env, &c.d, c.run.0);
     spec.env.retain(|(k, _)| k != "MASON_TASK_CACHE");
     spec.env.push((
         "MASON_TASK_CACHE".into(),

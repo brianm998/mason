@@ -589,11 +589,13 @@ mod tests {
     use super::*;
 
     /// MASON's own rules, as seeded.
-    const SEED: [&str; 4] = [
+    const SEED: [&str; 6] = [
         include_str!("../../../.mason/rules/timing-assertion.toml"),
         include_str!("../../../.mason/rules/unsigned-binary-copy.toml"),
         include_str!("../../../.mason/rules/caffeinate-user-active.toml"),
         include_str!("../../../.mason/rules/xcuitest-run.toml"),
+        include_str!("../../../.mason/rules/scratch-forget.toml"),
+        include_str!("../../../.mason/rules/foreign-process-kill.toml"),
     ];
 
     fn seed() -> Vec<Rule> {
@@ -703,6 +705,60 @@ mod tests {
         assert!(new_file("crates/a/tests/a.rs", &signed).is_empty());
         assert!(new_file("crates/a/tests/a.rs", "fs::copy(&fixture, &to)?;\n").is_empty());
         assert!(new_file("crates/a/src/a.rs", copy).is_empty());
+    }
+
+    #[test]
+    fn forgetting_a_scratch_is_blocked_and_returning_it_is_not() {
+        let hit = ["scratch-forget"];
+        for text in [
+            "std::mem::forget(s);\n",
+            "mem::forget(scratch);\n",
+            "std::mem::forget(Scratch::new());\n",
+            "let d = Box::leak(Box::new(daemon()));\n",
+            "std::mem::forget(world);\n",
+        ] {
+            assert_eq!(new_file("crates/daemon/tests/it/a.rs", text), hit, "{text}");
+        }
+        for text in [
+            "let (_s, d) = daemon();\n",
+            "std::mem::forget(listener);\n",
+            "let s: &'static str = Box::leak(name.into_boxed_str());\n",
+        ] {
+            assert!(
+                new_file("crates/daemon/tests/it/a.rs", text).is_empty(),
+                "{text}"
+            );
+        }
+        assert!(new_file("crates/daemon/src/a.rs", "std::mem::forget(s);\n").is_empty());
+    }
+
+    #[test]
+    fn signals_to_pids_from_a_process_listing_warn_but_mason_own_targets_do_not() {
+        let hit = ["foreign-process-kill"];
+        let orphans = "fn stop_orphans(rows: &[Row]) {\n    for r in rows.iter().filter(|r| r.ppid == 1) {\n        \
+                       let _ = kill(Pid::from_raw(r.pid), Signal::SIGTERM);\n    }\n}\n";
+        assert_eq!(new_file("crates/daemon/src/n.rs", orphans), hit);
+        assert_eq!(new_file("scripts/x.sh", "pkill -f gradle\n"), hit);
+        assert_eq!(
+            new_file(
+                "scripts/x.sh",
+                "ps -u $USER -o pid= | while read p; do kill -TERM $p; done\n"
+            ),
+            hit
+        );
+        let own = "for r in rows {\n    // mason-owned-targets: our slot's processes\n    signal(Signal::SIGTERM, &pids);\n}\n";
+        assert!(new_file("crates/daemon/src/n.rs", own).is_empty());
+        let fixed =
+            "let pids = choose_leftovers(&rows, &user, me, &roots);\nstop_leftovers(&roots);\n\
+                     signal(Signal::SIGTERM, &pids);\n";
+        assert!(new_file("crates/daemon/src/n.rs", fixed).is_empty());
+        // Killing a child we spawned is not selection from a listing.
+        assert!(new_file(
+            "crates/daemon/src/n.rs",
+            "let _ = child.kill();\nkillpg(pg, Signal::SIGKILL);\n"
+        )
+        .is_empty());
+        assert!(new_file("crates/daemon/tests/a.rs", orphans).is_empty());
     }
 
     #[test]

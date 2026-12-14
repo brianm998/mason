@@ -146,7 +146,7 @@ android = "difference"
 android_phone = "phone.agent-sessions"
 
 [feature.instructions-dialog]
-description = "An option of a decision card whose steps the owner must run on a machine is marked (\"needs you on marmot\"), shows an \"Open instructions: N step(s) on <hosts> ›\" line with a one-line preview of the first command and a tooltip saying it does not send an answer, and opens an Instructions dialog instead of answering: the card's question and the chosen option, one section per step with its machine as a badge, the directory, the command in monospace (each line cut with an ellipsis at the text column, never under the copy icon, full text in the hover hint) with Copy and Copy as one line (cd <dir> && ...), why and what to expect, a Done / Skipped / I changed it choice per step with a note, and a chat below that opens the option's steps session only when the owner first writes; steps revised by the agent replace the list with a revised marker and a way to see the previous version, ticks staying for steps whose command did not change; Done: send answer (once every step is settled) sends the answer with steps_run, Answer without doing them asks first, Close keeps the ticks for this card while the monitor runs"
+description = "An option of a decision card whose steps the owner must run on a machine is marked (\"needs you on marmot\"), shows an \"Open instructions: N step(s) on <hosts> ›\" line with a one-line preview of the first command and a tooltip saying it does not send an answer, and opens an Instructions dialog instead of answering: the card's question and the chosen option, one section per step with its machine as a badge, the directory, the command in monospace (each line cut with an ellipsis at the text column, never under the copy icon, full text in the hover hint) with Copy and Copy as one line (cd <dir> && ...), why and what to expect, a Done / Skipped / I changed it choice per step with a note, and one multi-line answer box below (placeholder \"Paste what the steps printed, or tell the agent what went wrong\", about four lines high, growing to a cap and then scrolling; Return adds a line, Command-Return sends; the draft is kept with the ticks); steps revised by the agent replace the list with a revised marker and a way to see the previous version, ticks staying for steps whose command did not change; Send (once every step is settled or the box has text) sends the answer with steps_run, the box text as its context and unticked steps as pending, Answer without doing them asks first, Close keeps the ticks for this card while the monitor runs"
 platform_reason = "The phone and iPad apps have no agent sessions"
 swift = "done"
 compose = "done"
@@ -1143,7 +1143,7 @@ android = "todo"
 android_reason = "Drawn by #1691 and #1702 first; the Android phone app follows (release series, #1682)"
 
 [feature.releases-sidebar-page]
-description = "The sidebar's Releases block (#1691): one row per train of the selected project with a status dot, the last public build, the drafts and the counts, or the building line while a build runs; a click selects the project and opens the Releases page; with no project selected it says Pick a project to see its releases"
+description = "The sidebar's Releases block (#1691): one row per train of the selected project with a status dot, the last public build, the drafts and the counts, or the building line while a build runs; a click selects the project and opens the Releases page; with no project selected it lists every configured project's trains, and the Releases page shows every project's cards plus a final Not set up card with a Set up release button per project"
 platform_reason = "The phone apps (ios, android) have a plain Releases row on their sidebar screen, not the block's status line and dot"
 swift = "done"
 compose = "done"
@@ -1255,11 +1255,11 @@ platform_reason = "The Compose Landed page is task #2141 (Compose todo); Android
 
 [feature.task-timeline-page]
 description = "The Timeline page (ViewKind TIMELINE): time left to right, tasks packed into rows, each bar coloured by state for as long as the task was in it; hover (tap on phones) gives task, state and length; a state filter hides states; a landed badge ends a landed task and frees its row."
-swift = "todo"
+swift = "done"
 compose = "todo"
-ios = "todo"
+ios = "done"
 android = "todo"
-platform_reason = "The daemon view is #2620; the Swift page is #2621 and the Compose page is #2622, the phone apps follow them"
+platform_reason = "The daemon view is #2620 and the Swift page (macOS and iOS) is #2621; the Compose page is #2622 and Android follows it"
 android_reason = "The Compose page is #2622; Android follows it"
 
 [feature.new-project]

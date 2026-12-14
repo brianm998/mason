@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# bdc577c6d: node_mem::stop_orphans sent SIGTERM to every process of the node user whose parent
+# was pid 1. On a GitHub runner that was the runner's own service (17 shard jobs, ~838 runner
+# minutes lost); on marmot it was secd, cfprefsd, lsd and the Gradle daemon after every job.
+id = "foreign-process-kill"
+paths = ["crates/**/src/**/*.rs", "scripts/**"]
+action = "warn"
+# A signal sent after pids were read from a process listing (`ps`, `/proc`, `ppid`, `pgrep`), or
+# `pkill` / `killall`, which choose by name.
+pattern = '(?s)(?:\bppid\b|\bps\s+-|"ps"|/proc/|\bpgrep\b).{0,800}?(?:\bkill\s*\(|\bkillpg\s*\(|Signal::SIG(?:TERM|KILL)|\bpkill\b|\bkillall\b|\bkill\s+-)|\b(?:pkill|killall)\b'
+unless = 'stop_leftovers|choose_leftovers|mason-owned-targets'
+message = """
+This sends a signal to processes picked from a process listing (or by name). Pick only processes
+MASON itself started: its own children or process groups, or processes whose cwd or executable is
+under its own slot or worktree paths, as `node_mem::stop_leftovers` does. Never choose targets by
+parent pid or user alone: `stop_orphans` did (ppid == 1) and killed the GitHub runner's service,
+secd, cfprefsd, lsd and the Gradle daemon. If the targets really are MASON's own, say so with a
+`mason-owned-targets` comment in the file.
+"""

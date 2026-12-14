@@ -1,7 +1,7 @@
 # iOS on TestFlight
 
 `.github/workflows/ios-testflight.yml` archives the universal iOS app (`clients/swift/ios`) and
-uploads it to TestFlight once per MASON build: a pushed tag `vX.Y.Z-B` (MASON's build tag) or a manual run
+uploads it to TestFlight once per MASON build: MASON's build dispatches the workflow after it pushes the tag `vX.Y.Z-B` (there is no push trigger, so a tag starts no run by itself), or a manual run
 (Actions, "iOS TestFlight", Run workflow, with `version`, `build` and `dry_run`). Pushes to the main branch upload nothing.
 
 - `CFBundleShortVersionString` is the version in the tag (checked against `Cargo.toml`); `CFBundleVersion` is MASON's build number, never the run number.
@@ -42,3 +42,37 @@ App Store Connect API key could not create them. Fix it in the Apple account, no
 the key from step 3 can create cloud-managed distribution signing, confirm the team has a distribution
 certificate and an App Store profile for the bundle id (the App record from step 2 must exist), then run the
 workflow by hand with `dry_run` on and check that the export step passes.
+
+## Reading crash reports
+
+Crash reports that testers send from TestFlight (the "Share beta feedback" prompt after a crash) land in
+App Store Connect. `clients/swift/Sources/AscCrashesTool` (the `asc-crashes` executable, CryptoKit only) fetches
+them and writes one folder per report plus `index.md`, newest first, with the top frames of the crashed thread.
+
+From an agent session, without the key on this Mac:
+
+```
+gh workflow run ios-crashes.yml -f since=2026-12-13        # optional: -f build=7 -f bundle_id=...
+gh run list --workflow ios-crashes.yml --limit 1
+gh run download <run id> -n ios-crash-reports -D crash-reports
+```
+
+`ios-crashes.yml` runs only by hand, reads App Store Connect with the existing `ASC_KEY_ID`, `ASC_ISSUER_ID` and
+`ASC_KEY_P8` secrets and uploads the folder as the artifact `ios-crash-reports` (30 days). Each report folder holds
+`crash-log.txt`, `comment.txt` and `report.md` (device, OS, app version, build, date). The tool never prints the key
+or the token. Locally: `ASC_KEY_ID=... ASC_ISSUER_ID=... ASC_KEY_P8_PATH=... swift run asc-crashes --since 2026-12-13`
+in `clients/swift`; `--bundle-id` selects another app (default `com.brianm998.mason.ios`), `--build N` one build,
+`--offline DIR` reads recorded responses (the fixtures in `Tests/AscCrashesTests/Fixtures`).
+
+API calls used: `GET /v1/apps?filter[bundleId]`, `GET /v1/apps/{id}/betaFeedbackCrashSubmissions?include=build`
+(paged by `links.next`) and `GET /v1/betaFeedbackCrashSubmissions/{id}/crashLog` (`attributes.logText`). These names
+come from memory of Apple's API reference and are checked only against recorded fixtures, not a live call.
+
+### Symbolicating
+
+`ios-testflight.yml` keeps the archive's dSYMs as the artifact `ios-dsyms-<build number>` (90 days). When a log's
+frames show `0x... 0x... + offset` instead of symbols, `index.md` says so. Then:
+
+1. `gh run download <testflight run id> -n ios-dsyms-<build> -D dsyms`
+2. In the log's Binary Images, note the load address of `MasonIOS` (the first address of its line).
+3. `atos -arch arm64 -o dsyms/MasonIOS.app.dSYM/Contents/Resources/DWARF/MasonIOS -l <load address> <frame address>`

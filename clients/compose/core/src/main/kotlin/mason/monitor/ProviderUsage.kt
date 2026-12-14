@@ -215,7 +215,7 @@ object ProviderRouting {
         "preferred" ->
             "Preferred: like preferred normally, but the shift starts earlier, at the account's warning level." + FISCAL
         "balanced" ->
-            "Balanced: every new task goes to the account under the least pressure, whatever its priority." + FISCAL
+            "Balanced: every new task goes to the account furthest behind its schedule, spreading each account's use evenly over its window, whatever its priority." + FISCAL
         else -> m
     }
 

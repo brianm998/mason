@@ -51,13 +51,17 @@ api() {  # WHO METHOD PATH [BODY]: prints the status code, body in $root/out
   curl -H "x-mason-secret: $(cat "$root/d/owner.secret")" -s -o "$root/out" -w '%{http_code}' -X "$2" -H "x-mason-as: $1" -H 'content-type: application/json' \
     ${4:+--data "$4"} "http://127.0.0.1:$port$3"
 }
+agent_api() {  # METHOD PATH [BODY]: as api, with a run token no live run holds in place of the secret
+  curl -H "x-mason-run-token: r999999.00" -s -o "$root/out" -w '%{http_code}' -X "$1" -H "x-mason-as: $owner" -H 'content-type: application/json' \
+    ${3:+--data "$3"} "http://127.0.0.1:$port$2"
+}
 until [ "$(api "$owner" GET /projects/scratch/settings)" = 200 ]; do kill -0 "$daemon" || fail "masond exited"; sleep 0.2; done
 
 echo "== 1. a refused value and a stranger change nothing"
 before=$(cat "$root/c/projects/scratch.toml" "$root/c/notify.toml")
 [ "$(api "$owner" POST /projects/scratch/settings '{"proposals":{"per_day":0}}')" = 400 ] || fail "per_day 0 was accepted"
-[ "$(api stranger POST /projects/scratch/settings '{"proposals":{"per_day":5}}')" = 403 ] || fail "a stranger was let in"
-[ "$(api stranger POST /notify/settings '{"quiet":{"sound":"22:00-07:00"}}')" = 403 ] || fail "a stranger changed notify"
+[ "$(agent_api POST /projects/scratch/settings '{"proposals":{"per_day":5}}')" = 401 ] || fail "a non-owner credential was let in"
+[ "$(agent_api POST /notify/settings '{"quiet":{"sound":"22:00-07:00"}}')" = 401 ] || fail "a non-owner credential changed notify"
 [ "$(api "$owner" POST /projects/scratch/settings '{"tracker":{"token":"literal"}}')" = 400 ] || fail "a literal token was accepted"
 [ "$before" = "$(cat "$root/c/projects/scratch.toml" "$root/c/notify.toml")" ] || fail "a refusal changed a file"
 echo "   refused"
