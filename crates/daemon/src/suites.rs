@@ -3123,13 +3123,26 @@ pub fn kept_on_skip(d: &Daemon, task: TaskId, suite: &str) -> bool {
 /// suite with `keep_on_skip` is skipped only by a debt that names it.
 pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64> {
     let kept = kept_on_skip(d, task, suite);
+    // A testing pause of scope `landing` skips the task's tests only while it is in landing;
+    // its own test step still runs (#2811).
+    let in_landing = || {
+        d.world().is_ok_and(|w| {
+            w.tasks
+                .get(&task)
+                .is_some_and(|t| t.state == State::Landing)
+        })
+    };
     d.store
         .debts(Some(task.0), true)
         .ok()?
         .into_iter()
         .find(|x| {
             x.scope == format!("suite:{suite}")
-                || (!kept && (x.scope == ALL_TESTS || x.scope == format!("step:{step}")))
+                || (!kept
+                    && ((x.scope == ALL_TESTS
+                        && (!crate::testing_pause::landing_only_reason(&x.reason)
+                            || in_landing()))
+                        || x.scope == format!("step:{step}")))
         })
         .map(|x| x.id)
 }

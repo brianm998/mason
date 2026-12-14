@@ -1448,6 +1448,21 @@ const STEPS: &[&str] = &[
         mates TEXT NOT NULL,
         PRIMARY KEY (batch, task)
      );",
+    // (#2811) The owner's testing pause: one row per pause, with its set of tasks (comma
+    // separated ids), its scope, its expiry and how it ended. Additive.
+    "CREATE TABLE testing_pauses (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        project    INTEGER NOT NULL,
+        started_by TEXT NOT NULL,
+        reason     TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        scope      TEXT NOT NULL,
+        set_kind   TEXT NOT NULL,
+        tasks      TEXT NOT NULL DEFAULT '',
+        ended_at   INTEGER,
+        end_reason TEXT NOT NULL DEFAULT ''
+     );",
     // (#2744) What a diagnosis wait does when the task it waits for lands: the option's retry or
     // explore, as JSON. NULL keeps the plain retry. Additive.
     "ALTER TABLE diagnosis_waits ADD COLUMN then_json TEXT;",
