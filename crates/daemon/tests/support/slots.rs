@@ -22,11 +22,22 @@ use std::time::{Duration, Instant};
 /// One held slot; dropping it releases the lock and this process's claim on it.
 pub struct Held {
     dir: PathBuf,
+    id: u64,
     _lock: Flock<File>,
+}
+
+impl Held {
+    /// Take this slot out of the hang watchdog's sight, for a slot a whole test process holds
+    /// on purpose for as long as it runs.
+    pub fn unwatch(&self) {
+        let id = self.id;
+        watched().retain(|w| w.id != id);
+    }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        self.unwatch();
         let mut st = state();
         let s = entry(&mut st, &self.dir);
         s.own = s.own.saturating_sub(1);
@@ -216,9 +227,11 @@ pub fn try_take(dir: &Path, limit: usize) -> Option<Held> {
         Some(lock) => {
             record_holder(&lock);
             s.own += 1;
+            let id = watch_new();
             // The `enter` above stays counted for as long as the slot is held.
             Some(Held {
                 dir: dir.to_path_buf(),
+                id,
                 _lock: lock,
             })
         }
@@ -388,6 +401,112 @@ fn report_timeout(dir: &Path, limit: usize, ms: u128) {
             let _ = writeln!(err, "mason-world-leak {n}");
         }
     }
+}
+
+/// A held slot the hang watchdog looks at: which test took it, since when, and the scratch
+/// daemons that test started while it held it.
+struct Watched {
+    id: u64,
+    test: String,
+    since: Instant,
+    pids: Vec<u32>,
+    killed: bool,
+}
+
+static WATCHED: Mutex<Vec<Watched>> = Mutex::new(Vec::new());
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn watched() -> MutexGuard<'static, Vec<Watched>> {
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How long a test may hold a world before the watchdog kills its daemons:
+/// `MASON_TEST_WORLD_MAX_S` seconds, 600 by default.
+pub fn max_hold() -> Duration {
+    let s = std::env::var("MASON_TEST_WORLD_MAX_S")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(600);
+    Duration::from_secs(s)
+}
+
+/// How long a test waits for a world: `margin` on top of the longest a holder may hold one,
+/// so a hung holder is killed (and its slot freed) before its waiters give up.
+pub fn patience(margin: Duration, max_hold: Duration) -> Duration {
+    max_hold + margin
+}
+
+fn watch_new() -> u64 {
+    use std::sync::atomic::Ordering;
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("world-watchdog".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_secs(2));
+                kill_hung(max_hold());
+            });
+    });
+    let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+    watched().push(Watched {
+        id,
+        test: thread_name(),
+        since: Instant::now(),
+        pids: vec![],
+        killed: false,
+    });
+    id
+}
+
+/// Record that the current test thread started the scratch daemon `pid`, so the watchdog can
+/// kill it if the test hangs holding its world.
+pub fn note_child(pid: u32) {
+    let me = thread_name();
+    for w in watched().iter_mut().filter(|w| w.test == me) {
+        w.pids.push(pid);
+    }
+}
+
+/// The daemon `pid` is gone (stopped or dropped): the watchdog must not signal it any more.
+pub fn forget_child(pid: u32) {
+    for w in watched().iter_mut() {
+        w.pids.retain(|p| *p != pid);
+    }
+}
+
+/// Kill the daemons (and their process groups) of every test that has held a world for longer
+/// than `max`, so its own waits fail quickly and its slot is released. Says so once per test
+/// on stderr: `mason-world-hung <held_ms> <test> killed after <s> s`. Returns how many tests
+/// it killed. A holder with no daemon recorded has nothing to kill and is left alone.
+pub fn kill_hung(max: Duration) -> usize {
+    use nix::sys::signal::{kill, killpg, Signal};
+    use nix::unistd::Pid;
+    use std::io::Write;
+    let mut hung = vec![];
+    for w in watched().iter_mut() {
+        let held = w.since.elapsed();
+        if w.killed || held < max || w.pids.is_empty() {
+            continue;
+        }
+        w.killed = true;
+        for pid in &w.pids {
+            let pid = Pid::from_raw(*pid as i32);
+            let _ = killpg(pid, Signal::SIGKILL);
+            let _ = kill(pid, Signal::SIGKILL);
+        }
+        hung.push((held, w.test.clone()));
+    }
+    let mut err = std::io::stderr();
+    for (held, test) in &hung {
+        let _ = writeln!(err, "{}", hung_line(held.as_millis(), test, held.as_secs()));
+    }
+    hung.len()
+}
+
+/// `mason-world-hung <held_ms> <test> killed after <s> s`
+pub fn hung_line(held_ms: u128, test: &str, secs: u64) -> String {
+    format!("mason-world-hung {held_ms} {test} killed after {secs} s")
 }
 
 /// Wait up to `patience` for a slot, counted as present the whole time so the processes
