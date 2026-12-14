@@ -101,4 +101,3 @@ where  = "github"
 # the hashes in the same order (the store's migration_lock test still checks it).
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
-sorted_lines = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]

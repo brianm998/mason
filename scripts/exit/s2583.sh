@@ -5,7 +5,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -p mason-modlist
-cargo test -p mason-daemon --test it module_list::
+inventory=$(cargo test -p mason-daemon --test it module_list::)
+echo "$inventory"
+for test in every_file_in_tests_it_is_a_module_of_the_it_binary every_source_file_of_the_daemon_is_a_module_of_the_library; do
+  if ! grep -Fxq "test module_list::$test ... ok" <<< "$inventory"; then
+    echo "FAIL: inventory test $test did not pass" >&2
+    exit 1
+  fi
+done
 standalone=$(cargo test -p mason-daemon --test fold_recheck_beats -- --list --format terse)
 if ! grep -Eq '^fold_recheck_beats::a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall: test$' <<< "$standalone"; then
   echo "FAIL: standalone fold_recheck_beats target did not register its test" >&2
