@@ -64,6 +64,7 @@ mod ci_stuck;
 mod ci_watch;
 mod circling;
 mod client_light_checks;
+mod clock_and_announce;
 mod command_schedule;
 mod config_census;
 mod coordinator_only;

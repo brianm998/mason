@@ -36,6 +36,7 @@ pub mod ci_schedule;
 pub mod ci_watch;
 pub mod cifiles;
 pub mod circling;
+pub mod clock;
 pub mod closer;
 pub mod cmdreuse;
 pub mod command_schedule;
