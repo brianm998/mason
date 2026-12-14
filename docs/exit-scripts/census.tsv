@@ -922,6 +922,7 @@ s2619.sh	cargo-manifest	-p mason-engine --test state_log ;; -p mason-daemon --te
 s262.sh	cargo-manifest	-p mason-daemon --lib -- a_check_ranks_by_its_tasks_start_not_by_how_far_along_the_task_is	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2620.sh	text-lint	-	pub fn prune_selection ;; quick_check ;; prune_backups ;; mod backup_prune; ;; fn quick_check	n	n	-	-
 s2621.sh	text-lint	-	StoreError::Full ;; FULL_PROBE_INTERVAL_MS ;; replay after a failed append ;; store_full;	n	n	-	-
+s2627.sh	cargo+text	-p mason-daemon --test it token_sink_budget	^Summary:	n	n	-	mentions docs/stages
 s263.sh	e2e	-p mason-daemon --test it -- a_skip_ends_the_wait_for_a_build_slot_and_takes_no_slot	-	n	n	-	-
 s2631.sh	e2e	run $a || { echo "FAIL: matching ids rejected"; fails=1; } ;; run 0102030405060708 || { echo "FAIL: placeholder pin rejected"; fails=1; } ;; run 0102030405060708 || { echo "FAIL: absent pin rejected"; fails=1; }	$t/out ;; $t/out ;; $(pubfor $a)	n	n	-	cargo via helper function
 s2633.sh	text-lint	-	^Summary:  ;; ^## Export fails ;; Cloud signing permission error ;; No profiles for	n	n	-	mentions docs/stages

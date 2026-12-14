@@ -355,6 +355,7 @@ mod telemetry;
 mod test_step_own_exits;
 mod testing;
 mod timeline;
+mod token_sink_budget;
 mod tool_errors;
 mod tracker;
 mod tracker_pin;
