@@ -1055,6 +1055,7 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
                 for p in d.progress_of_task(TaskId(t)) {
                     s.push_str(&format!("progress: step {} {}\n", p.step, p.message));
                 }
+                s.push_str(&crate::statetools::wait_lines(d, w, task, now));
             }
             for i in d
                 .store

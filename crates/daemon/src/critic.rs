@@ -337,6 +337,10 @@ fn prompt_text(
 
 /// The critique session; `None` when it gave no answer.
 fn session(c: &Ctx, text: &str) -> Option<Value> {
+    // The task's budget (task 2416): at a limit the critic is skipped.
+    if crate::task_budget::over(&c.d, c.task).is_some() {
+        return None;
+    }
     let contract = ContractHandle::new(StepKind::Critique, Box::new(NoChecks));
     let key = format!("t{}r{}crit", c.task.0, c.run.0);
     contract
@@ -358,6 +362,13 @@ fn session(c: &Ctx, text: &str) -> Option<Value> {
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(600));
     spec.run_key = Some(key);
+    let guard = crate::task_budget::Guard::for_task(&c.d, c.task);
+    {
+        let d = c.d.clone();
+        spec.on_tokens = Some(std::sync::Arc::new(move |stream, t| {
+            guard.watch(&d, stream, t)
+        }));
+    }
     // The explore session is over: its slot goes back, and the critique waits for one like any
     // agent session.
     c.release_lease();

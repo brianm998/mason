@@ -198,4 +198,19 @@ final class NewProjectTests: XCTestCase {
         f.reply("np-create", "{\"error\":\"setup steps not done\"}", ok: false, error: "409")
         XCTAssertEqual(f.model.newProject?.error, "setup steps not done")
     }
+
+    /// The Setup label counts the open steps; none open says all are done.
+    func testSetupLabelCountsOpenSteps() {
+        func steps(_ passed: [Bool]) -> NewProjectSteps {
+            var out = NewProjectSteps()
+            out.steps = passed.enumerated().map { i, p in var s = NewProjectStep(n: i + 1); s.passed = p; return s }
+            return out
+        }
+        XCTAssertEqual(steps([false, false]).label, "2 steps for you")
+        XCTAssertEqual(steps([true, false]).label, "1 step for you")
+        XCTAssertEqual(steps([true, true]).label, "All 2 steps done")
+        XCTAssertEqual(steps([true]).label, "Step done")
+        XCTAssertFalse(steps([true, true]).label.contains("for you"))
+        XCTAssertEqual(steps([false]).label, "1 step for you")
+    }
 }

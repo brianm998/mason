@@ -230,6 +230,9 @@ struct MasonMonitorApp: App {
             }
             #endif
             CommandMenu("View") {
+                Button(session.model.sidebarToggleTitle) { session.model.toggleSidebar() }
+                    .keyboardShortcut("s", modifiers: [.command, .control])
+                Divider()
                 Button("Bigger Text") { session.model.zoomIn() }.keyboardShortcut("+", modifiers: .command)
                 Button("Bigger Text") { session.model.zoomIn() }.keyboardShortcut("=", modifiers: .command)
                 Button("Smaller Text") { session.model.zoomOut() }.keyboardShortcut("-", modifiers: .command)

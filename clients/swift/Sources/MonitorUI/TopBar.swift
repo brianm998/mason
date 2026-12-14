@@ -52,6 +52,15 @@ struct TopBar: View {
     /// The bar's row in one of its forms.
     @ViewBuilder private func barContent(twoRows: Bool, squeeze: Bool) -> some View {
         HStack(spacing: theme.spacing) {
+            #if os(macOS)
+            Button { model.toggleSidebar() } label: { Image(systemName: "sidebar.left") }
+                .buttonStyle(.borderless)
+                .touchTarget().hint("\(model.sidebarToggleTitle) (⌃⌘S)")
+                .accessibilityLabel("\(model.sidebarToggleTitle) (⌃⌘S)")
+                .accessibilityIdentifier("topbar:sidebar-toggle")
+                .fixedSize()
+                .layoutPriority(1)
+            #endif
             topBarMascot
             // Home on top; back and forward in a row under it.
             VStack(alignment: .leading, spacing: theme.spacingSmall) {

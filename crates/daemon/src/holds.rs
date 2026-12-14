@@ -111,12 +111,15 @@ pub fn next_backoff(prev_ms: u64, base_ms: u64) -> u64 {
     }
 }
 
-/// "Tue 09:00 UTC".
+/// "Tue 09:00" in the machine's local zone at that instant ("... UTC" when that zone is UTC).
 pub fn when(at_secs: u64) -> String {
-    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    let day = DAYS[((at_secs / 86400) % 7) as usize];
-    let m = (at_secs % 86400) / 60;
-    format!("{day} {:02}:{:02} UTC", m / 60, m % 60)
+    let ms = at_secs.saturating_mul(1000);
+    when_tz(at_secs, crate::localtime::offset_min_at(ms))
+}
+
+/// [`when`] at an explicit offset from UTC in minutes.
+pub fn when_tz(at_secs: u64, tz_min: i32) -> String {
+    mason_core::local_time::day_hm(at_secs.saturating_mul(1000), tz_min)
 }
 
 /// What the readings in one window say will happen at the recent rate.
@@ -158,7 +161,7 @@ fn label_of(kind: &str) -> &'static str {
     }
 }
 
-/// Why and until when, as one phrase: "weekly limit, resets Tue 09:00 UTC (in 2 d 3 h)".
+/// Why and until when, as one phrase: "weekly limit, resets Tue 09:00 (in 2 d 3 h)".
 pub fn describe(h: &AccountHold, now_ms: u64) -> String {
     describe_with(h, now_ms, None)
 }
@@ -959,7 +962,8 @@ mod tests {
     #[test]
     fn when_names_the_weekday() {
         // 2026-11-07 is a Saturday.
-        assert_eq!(when(1_794_052_800), "Sat 12:00 UTC");
+        assert_eq!(when_tz(1_794_052_800, 0), "Sat 12:00 UTC");
+        assert_eq!(when_tz(1_794_052_800, -480), "Sat 04:00");
     }
 
     #[test]
@@ -976,7 +980,15 @@ mod tests {
         };
         assert_eq!(
             waiting_text(&h, 1_794_052_800_000, None),
-            "waiting for claude: weekly limit, resets Mon 15:00 UTC (in 2 d 3 h)"
+            // The clock part is the machine's local zone, so it is built the same way here.
+            format!(
+                "waiting for claude: weekly limit, resets {} (in 2 d 3 h)",
+                when(1_794_052_800 + 2 * 86_400 + 3 * 3_600)
+            )
+        );
+        assert_eq!(
+            when_tz(1_794_052_800 + 2 * 86_400 + 3 * 3_600, 0),
+            "Mon 15:00 UTC"
         );
     }
 
