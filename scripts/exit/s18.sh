@@ -165,7 +165,7 @@ if command -v java >/dev/null && command -v gradle >/dev/null && [ -z "${MASON_S
 port=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json")
 for step in "" test; do
   rm -rf "$root/exp" "$root/sw" "$root/kt"
-  "$bin/conformance" editor-expected --port "$port" --project web --step "$step" --out "$root/exp"
+  "$bin/conformance" editor-expected --data-dir "$root/d" --port "$port" --project web --step "$step" --out "$root/exp"
   if [ $swift_ok = 1 ]; then
     (cd clients/swift && swift build 2>&1 | tail -1)
     clients/swift/.build/debug/monitor-tool editor --port "$port" --project web --step "$step" --out "$root/sw"
@@ -182,8 +182,9 @@ done
 [ $kt_ok = 1 ] || echo "(Compose skipped: needs Java and Gradle; the monitor-compose CI job covers it)"
 
 echo "== 5. apply commits the draft to the base branch, for the owner only"
-if out=$(m --as mallory editor apply -m "sneaky" 2>&1); then echo "a stranger applied an edit" >&2; exit 1; fi
-echo "$out"; echo "$out" | grep -q "not the owner's identity"
+if out=$(MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" m editor apply -m "sneaky" 2>&1); then echo "a non-owner credential applied an edit" >&2; exit 1; fi
+echo "$out"
+if out=$(MASON_RUN_TOKEN=r999999.00 m editor apply -m "sneaky" 2>&1); then echo "a non-owner credential applied an edit" >&2; exit 1; fi
 m editor apply -m "Add a format step; run e2e per batch"
 git -C "$root/origin.git" log --format='%an: %s' -1 main
 git -C "$root/origin.git" show main:.mason/mason.toml | grep -q '# no exploring here'

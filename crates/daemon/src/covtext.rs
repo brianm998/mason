@@ -329,6 +329,96 @@ fn residue_units(text: &str) -> Vec<(String, usize)> {
     out
 }
 
+/// The top-level `mod`/`use`/`extern crate` lines of `text`, each with the attributes standing
+/// right above it (joined by newlines), in order. Lines inside functions are the function's own.
+fn decl_entries(text: &str) -> Vec<String> {
+    let code = code_lines(text);
+    let mut inside = vec![false; code.len()];
+    for (_, a, _, z) in spans_with_attrs(text, &code) {
+        for l in a..=z {
+            if let Some(x) = inside.get_mut(l as usize - 1) {
+                *x = true;
+            }
+        }
+    }
+    let mut out = vec![];
+    let mut attrs: Vec<&str> = vec![];
+    for (i, l) in code.iter().enumerate() {
+        if inside[i] || l.is_empty() {
+            continue;
+        }
+        if is_attr(l) {
+            attrs.push(l);
+        } else if is_decl(l) {
+            let mut e = attrs.join("\n");
+            if !e.is_empty() {
+                e.push('\n');
+            }
+            e.push_str(l);
+            out.push(e);
+            attrs.clear();
+        } else {
+            attrs.clear();
+        }
+    }
+    out
+}
+
+/// Did the declarations differ, and is it only whole new plain `mod x;` lines (no attribute)?
+fn decls_change(old: &str, new: &str) -> (bool, bool) {
+    let (o, n) = (decl_entries(old), decl_entries(new));
+    if o == n {
+        return (false, false);
+    }
+    let mut left = n;
+    for e in &o {
+        match left.iter().position(|x| x == e) {
+            Some(i) => {
+                left.remove(i);
+            }
+            None => return (true, false),
+        }
+    }
+    let plain_mods = left.iter().all(|e| {
+        let l = e.strip_prefix("pub ").unwrap_or(e);
+        l.starts_with("mod ") && !e.contains('\n')
+    });
+    (true, plain_mods)
+}
+
+/// The `macro_rules!` definitions of `text` at the top level, by name, with their lines.
+fn macro_items(text: &str) -> BTreeMap<String, Vec<String>> {
+    let mut groups: Vec<(usize, Vec<String>)> = vec![];
+    for (l, it) in residue_units(text) {
+        match groups.last_mut() {
+            Some((i, g)) if *i == it => g.push(l),
+            _ => groups.push((it, vec![l])),
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (_, g) in groups {
+        let head = g.iter().find(|l| !is_attr(l));
+        if let Some(r) = head.and_then(|h| h.strip_prefix("macro_rules!")) {
+            let name = ident_at_start(r.trim_start()).unwrap_or("").to_string();
+            out.insert(name, g);
+        }
+    }
+    out
+}
+
+/// The `macro_rules!` items that differ between the two texts: code expanded elsewhere, which the
+/// coverage map cannot follow.
+fn macros_changed(old: &str, new: &str) -> Vec<String> {
+    let (o, n) = (macro_items(old), macro_items(new));
+    let mut names: BTreeSet<&String> = o.keys().collect();
+    names.extend(n.keys());
+    names
+        .into_iter()
+        .filter(|k| o.get(*k) != n.get(*k))
+        .map(|k| format!("macro_rules! {k}"))
+        .collect()
+}
+
 /// The attributes a new item may carry and still be one nothing existing can reach: they add no
 /// code to the program beyond the item itself (a derive's methods are the item's own).
 const PLAIN_ATTRS: &[&str] = &[
@@ -695,6 +785,13 @@ pub struct Change {
     /// For a residue change: what it comes to item by item, or why the whole file counts
     /// ([`residue_change`]).
     pub residue_items: Option<ResidueChange>,
+    /// A `mod`/`use`/`pub use`/`extern crate` line, or an attribute right above one, was added,
+    /// removed or changed: the coverage map cannot follow what an import or a module line does.
+    pub decls: bool,
+    /// Of `decls`: the only difference is whole new `mod x;` lines without attributes.
+    pub mods_added_only: bool,
+    /// Changed items the coverage map cannot follow (a `macro_rules!`), as `macro_rules! name`.
+    pub unmodelled: Vec<String>,
     /// There was no old text: the file is new.
     pub is_new: bool,
     /// There is no new text: the file is gone.
@@ -702,9 +799,14 @@ pub struct Change {
 }
 
 impl Change {
-    /// Nothing that runs differs (a comment, a blank, a `mod`/`use` line moved).
+    /// Nothing that runs differs (a comment or a blank line).
     pub fn is_nothing(&self) -> bool {
-        self.fns.is_empty() && !self.residue && !self.is_new && !self.gone
+        self.fns.is_empty()
+            && !self.residue
+            && !self.decls
+            && self.unmodelled.is_empty()
+            && !self.is_new
+            && !self.gone
     }
 }
 
@@ -732,6 +834,10 @@ pub fn compare(old: Option<&str>, new: Option<&str>) -> Change {
         c.residue && matches!((old, new), (Some(o), Some(n)) if residue_only_new_items(o, n));
     if let (true, Some(o), Some(n)) = (c.residue, old, new) {
         c.residue_items = Some(residue_change(o, n));
+    }
+    if let (Some(o), Some(n)) = (old, new) {
+        (c.decls, c.mods_added_only) = decls_change(o, n);
+        c.unmodelled = macros_changed(o, n);
     }
     if let Some(t) = new {
         c.tests = test_fns(t).intersection(&c.fns).cloned().collect();
@@ -774,15 +880,42 @@ mod tests {
     }
 
     #[test]
-    fn mod_and_use_lines_change_nothing_but_a_struct_or_const_is_residue() {
+    fn mod_and_use_lines_are_declaration_changes_and_a_const_is_residue() {
         let a = "use a::b;\nmod x;\nfn f() {}\n";
         let b = "use a::b;\nuse c::d;\n#[cfg(test)]\nmod x;\npub mod y;\nfn f() {}\n";
-        assert!(compare(Some(a), Some(b)).is_nothing());
+        let ch = compare(Some(a), Some(b));
+        assert!(ch.decls && !ch.is_nothing() && !ch.residue);
         let c = "use a::b;\nconst N: u32 = 3;\nfn f() {}\n";
         let ch = compare(Some(a), Some(c));
-        assert!(ch.residue && ch.fns.is_empty());
+        assert!(ch.residue && ch.fns.is_empty() && ch.decls);
         let d = "struct S {\n    x: u8,\n}\nfn f() {}\n";
         assert!(compare(Some(a), Some(d)).residue);
+        // A comment or blank line is still nothing.
+        let e = "// x\n\nuse a::b;\nmod x;\nfn f() {}\n";
+        assert!(compare(Some(a), Some(e)).is_nothing());
+    }
+
+    #[test]
+    fn a_pub_use_swap_and_a_changed_cfg_on_a_mod_line_set_decls() {
+        let c = compare(Some("pub use a::X;\n"), Some("pub use b::X;\n"));
+        assert!(c.decls && !c.mods_added_only && !c.is_nothing());
+        let c = compare(
+            Some("#[cfg(test)]\nmod x;\n"),
+            Some("#[cfg(feature = \"y\")]\nmod x;\n"),
+        );
+        assert!(c.decls && !c.is_nothing());
+        let c = compare(Some("mod a;\n"), Some("mod a;\nmod b;\n"));
+        assert!(c.decls && c.mods_added_only);
+    }
+
+    #[test]
+    fn a_changed_macro_is_unmodelled() {
+        let a = "macro_rules! m {\n    () => { 1 };\n}\nfn f() {}\n";
+        let b = "macro_rules! m {\n    () => { 2 };\n}\nfn f() {}\n";
+        let c = compare(Some(a), Some(b));
+        assert_eq!(c.unmodelled, vec!["macro_rules! m".to_string()]);
+        assert!(!c.is_nothing());
+        assert!(compare(Some(a), Some(a)).unmodelled.is_empty());
     }
 
     #[test]

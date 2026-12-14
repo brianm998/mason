@@ -9,6 +9,7 @@ pub mod alerts;
 pub mod ci_read;
 pub mod commands;
 pub mod downloads;
+pub mod drafts;
 pub mod fix;
 pub mod githost;
 pub mod notes;
