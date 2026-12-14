@@ -91,7 +91,7 @@ async fn a_guessing_source_is_held_off_and_another_source_still_pairs() {
     d.lan.issue(
         code.clone(),
         mason_core::access::Role::Viewer,
-        mason_daemon::now_ms(),
+        mason_daemon::daemon::now_ms(),
     );
 
     // A guesses: three misses are 400s, then the source is held off.
