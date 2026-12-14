@@ -395,6 +395,7 @@ mod usage_resumed;
 mod version_flag;
 mod wait_then_retry;
 mod waits_snapshot;
+mod waiver_by_findings;
 mod weakening_answer;
 mod weakening_reask;
 mod weakening_scan;
