@@ -1448,6 +1448,9 @@ const STEPS: &[&str] = &[
         mates TEXT NOT NULL,
         PRIMARY KEY (batch, task)
      );",
+    // The project a flake was seen in, so a per-project digest does not count another
+    // project's flakes. NULL on older rows (they are matched by the task's project).
+    "ALTER TABLE flaky ADD COLUMN project TEXT;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

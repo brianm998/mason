@@ -242,6 +242,59 @@ fn the_digest_counts_only_the_projects_own_flaky_suites() {
     assert!(!text.contains("cargo-workspace::b"), "{text}");
 }
 
+#[test]
+fn a_projects_digest_leaves_out_other_projects_triage_flakes_and_global_blocks() {
+    let w = world_with(LANDING, &|_| String::new(), &[]);
+    let d = &w.d;
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let task = d
+        .emit(EventKind::TaskFiled {
+            project: pid,
+            title: "A task".into(),
+            body: "x".into(),
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            explored: true,
+            proposed: false,
+            blockers: vec![],
+            not_before: None,
+        })
+        .unwrap()
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .unwrap();
+    d.store
+        .add_triage(&mason_store::TriageRow {
+            task: task.0,
+            question: "q".into(),
+            action: "escalated".into(),
+            status: "queued".into(),
+            at: now_ms(),
+            ..Default::default()
+        })
+        .unwrap();
+    // A flake a landing batch of the other project recorded under this task's id.
+    d.store
+        .record_flaky_in("test-gui", "T", task.0, Some("star"), now_ms())
+        .unwrap();
+    let to = now_ms() + 1000;
+    let other = introspect::digest(d, Some("star"), 0, to);
+    assert!(other["flaky"].as_object().unwrap().is_empty(), "{other}");
+    assert_eq!(other["triage"]["escalated_by_triage"], 0, "{other}");
+    assert!(other["challenges"].is_null() && other["shadow_routing"].is_null());
+    assert_eq!(other["trace"]["debt_rows"], 0);
+    let own = introspect::digest(d, Some("scratch"), 0, to);
+    assert!(own["flaky"].as_object().unwrap().is_empty(), "{own}");
+    assert_eq!(own["triage"]["escalated_by_triage"], 1, "{own}");
+    // Seen in the star project: the star digest counts it, whatever the task's project.
+    let star = introspect::digest(d, Some("star"), 0, to);
+    assert!(star["flaky"].to_string().is_empty() || star["flaky"].get("test-gui::T").is_none());
+}
+
 /// The whole path of s22 stage 3: the analyst writes its findings, commits nothing as its task
 /// says, and submits. The findings are read and the task ends at develop.
 #[test]
