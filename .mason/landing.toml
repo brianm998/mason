@@ -65,7 +65,9 @@ suites = ["cargo-workspace"]
 # entries it proved. A queue idle for `max_age` gets the same run on the base tip. The exit tier
 # keeps its own selection.
 narrow = true
-whole_every = { landings = 10, max_age = "24h" }
+# 2026-12-14, owner: off while the landing queue drains (each split part ran all ~6,200 cargo
+# tests, 30-48 min each); the nightly full CI is the backstop meanwhile. Put it back after.
+# whole_every = { landings = 10, max_age = "24h" }
 
 # The monitor clients (#2234): before this tier no landing compiled them, so two client tasks green
 # in their own test steps, or a client file the conflict resolver rewrote, landed a tree that did not
