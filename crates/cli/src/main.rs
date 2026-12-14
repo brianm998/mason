@@ -4608,8 +4608,9 @@ fn main() {
                             .enumerate()
                         {
                             println!(
-                                "  {}. {}{}",
+                                "  {}.{} {}{}",
                                 i + 1,
+                                who_marker(o["who"].as_str().unwrap_or("")),
                                 o["label"].as_str().unwrap_or(""),
                                 if o["recommended"].as_bool().unwrap_or(false) {
                                     "   (recommended)"
@@ -5897,6 +5898,15 @@ fn print_digest_projects(r: &serde_json::Value) {
     }
 }
 
+/// What `task show` prints after an option's number when someone besides MASON acts (task 2511).
+fn who_marker(who: &str) -> &'static str {
+    match who {
+        "owner" => " [you]",
+        "both" => " [you + MASON]",
+        _ => "",
+    }
+}
+
 /// An option's owner steps as the lines `task show` prints under it: each step's machine,
 /// directory, command, why and what to expect. Empty for an option with none.
 fn owner_steps_lines(option: &Value) -> Vec<String> {
@@ -6793,6 +6803,15 @@ mod triage_did_tests {
 #[cfg(test)]
 mod owner_steps_tests {
     use super::owner_steps_lines;
+    use super::who_marker;
+
+    #[test]
+    fn who_marks_owner_options_only() {
+        assert_eq!(who_marker("owner"), " [you]");
+        assert_eq!(who_marker("both"), " [you + MASON]");
+        assert_eq!(who_marker("mason"), "");
+        assert_eq!(who_marker(""), "");
+    }
     use serde_json::json;
 
     #[test]

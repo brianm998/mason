@@ -142,7 +142,7 @@ fn card(task: u64, rows: &[UsageRun], used: &Used, hit: (&str, u64, u64)) -> Car
     let option = |label: &str, recommended| CardOption {
         label: label.into(),
         recommended,
-        owner_steps: vec![],
+        ..Default::default()
     };
     let mut evidence = vec![
         format!("{}: {} used, limit {}", hit.0, hit.1, hit.2),
