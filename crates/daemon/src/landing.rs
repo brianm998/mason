@@ -61,6 +61,12 @@ pub enum Verdict {
 /// The batch's phases: forming, integrating, running suites, landing.
 const PHASES: u64 = 4;
 
+/// Whether every task of a batch is immune to testing (`flags`, one per task, true when the task
+/// has a `tests:all` debt). An empty batch is not.
+fn batch_all_immune(flags: &[bool]) -> bool {
+    !flags.is_empty() && flags.iter().all(|f| *f)
+}
+
 /// Does a red run's summary say it was cancelled (a run cut off is no verdict)?
 fn cancelled_summary(summary: &str) -> bool {
     let s = summary.to_ascii_lowercase();
@@ -263,6 +269,8 @@ struct State {
     /// Tasks in a running batch that have not been given a verdict yet: what a batch that
     /// panics owes an answer to.
     owed: HashSet<TaskId>,
+    /// Batches in a row each task was deferred for a conflict with its mates (#2783).
+    deferrals: HashMap<TaskId, u32>,
     /// Milliseconds tasks waited with nothing running, per project.
     idle_ms: HashMap<ProjectId, u64>,
     /// Bumped by every wake, so a wake between a look and a wait is not lost.
@@ -1499,6 +1507,7 @@ fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
     {
         let mut g = d.landing.lock();
         g.owed.remove(&task);
+        g.deferrals.remove(&task);
         g.verdicts.insert(task, v);
     }
     d.landing.wake();
@@ -3748,15 +3757,42 @@ impl Runner {
                 });
             }
             for df in &asm.deferred {
-                if !deferred.contains(&df.id) {
-                    deferred.push(df.id);
-                }
                 let mates = df
                     .with
                     .iter()
                     .map(|m| format!("#{m}"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                // Deferral is bounded: past `max_deferrals` in a row the task goes back to
+                // development with the files and mates, as an ejected member does (#2783).
+                let times = {
+                    let mut g = d.landing.lock();
+                    let n = g.deferrals.entry(TaskId(df.id)).or_default();
+                    *n += 1;
+                    *n
+                };
+                if times > self.cfg.max_deferrals {
+                    d.landing.lock().deferrals.remove(&TaskId(df.id));
+                    note_held_back(&mut held_back, df.id, "ejected", &df.files, &df.with);
+                    parked.push(Parked {
+                        task: df.id,
+                        reason: format!(
+                            "deferred from {} batches in a row: conflicts with {mates} in {}",
+                            times - 1,
+                            df.files.trim().replace('\n', ", ")
+                        ),
+                        feedback: format!(
+                            "Your change was held back from {} batches in a row because it conflicts with other changes landing at the same time ({mates}) in: {}. Bring in the latest base branch and resolve it.",
+                            times - 1,
+                            df.files.trim().replace('\n', ", ")
+                        ),
+                        conflict: true,
+                    });
+                    continue;
+                }
+                if !deferred.contains(&df.id) {
+                    deferred.push(df.id);
+                }
                 note_held_back(&mut held_back, df.id, "deferred", &df.files, &df.with);
                 if let Some(w) = self.waits.iter().find(|w| w.task.0 == df.id) {
                     self.d.progress_report(w.run, |p, now| {
@@ -3903,6 +3939,23 @@ impl Runner {
                     now_ms(),
                 );
                 let _ = d.store.put_batch_held_back(batch_id, &held_back);
+            } else {
+                // Say why there is nothing to resume, so a restart's note is exact (#2791).
+                let why = match &stack {
+                    Some(s) if !force => format!(
+                        "stacked on #{}",
+                        s.ahead.batch.load(std::sync::atomic::Ordering::SeqCst)
+                    ),
+                    _ => "forced".to_string(),
+                };
+                let _ = d.store.put_batch_resume(
+                    batch_id,
+                    &p.id,
+                    &format!("{}{why}", crate::reopen::SKIPPED),
+                    &asm.base_tip,
+                    self.slot as u64,
+                    now_ms(),
+                );
             }
             self.real_ci_red
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -4446,6 +4499,19 @@ impl Runner {
                                     })
                                     .collect::<Vec<_>>()
                                     .join("; ");
+                                // One member and nobody to split: the member is parked with
+                                // the note and lands as a round of its own later, instead of
+                                // the batch freezing the project's landing on the owner.
+                                if active.len() == 1 {
+                                    let id = active[0].id;
+                                    self.park(&mut parked, &mut active, &[id], batch_id, &vr);
+                                    let n = parked.len();
+                                    parked[n - 1].reason.push_str(&format!(
+                                        "; {TIMED_OUT_TWICE} in {} with no test running at both kills ({running})",
+                                        again.join(", ")
+                                    ));
+                                    continue 'outer;
+                                }
                                 let why = format!(
                                     "batch #{batch_id} {TIMED_OUT_TWICE} in {}; no test was still running at both kills, so nobody is blamed and the batch is held. Still running at the second kill: {running}",
                                     again.join(", ")
@@ -5699,6 +5765,9 @@ impl Runner {
             // them if it comes back here (s943).
             let (_lease, cover) = match self.hold_suites(def, &local, true) {
                 Ok(l) => l,
+                Err(e) if e == crate::remote::OWNER_STOPPED => {
+                    return self.stopped_over(&local, notes);
+                }
                 Err(e) => {
                     self.fail_service(e.clone());
                     return crate::suites::OverRun {
@@ -6140,6 +6209,34 @@ impl Runner {
         (rest, notes)
     }
 
+    /// The batch's wait for a unit ended because the owner pressed Land now or Force (#2536):
+    /// the suites it was for run nothing. Land now records them as stopped (owed after the
+    /// merge); Force promotes without them.
+    fn stopped_over(&self, names: &[String], mut notes: Vec<String>) -> crate::suites::OverRun {
+        let land_now = self.land_now();
+        for n in names {
+            if land_now {
+                self.stopped
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(format!("suite:{n}"));
+            }
+            notes.push(format!(
+                "{n}: {}",
+                if land_now {
+                    "land now by the owner ended the wait for a unit: it runs after the merge"
+                } else {
+                    "force by the owner ended the wait for a unit"
+                }
+            ));
+        }
+        crate::suites::OverRun {
+            green: true,
+            notes,
+            ..Default::default()
+        }
+    }
+
     /// Run only the failing tests of each suite (#682): what a rerun and a bisect need when
     /// the red run already named them. `build`: build each suite first (a bisect subset is a
     /// fresh tree); `serial`: one test at a time. Proves less than a whole run, so nothing
@@ -6166,6 +6263,9 @@ impl Runner {
         }
         let (_lease, cover) = match self.hold_suites(def, &names, true) {
             Ok(l) => l,
+            Err(e) if e == crate::remote::OWNER_STOPPED => {
+                return self.stopped_over(&names, stopped);
+            }
             Err(e) => {
                 self.fail_service(e.clone());
                 return crate::suites::OverRun {
@@ -7577,7 +7677,13 @@ impl Runner {
                 .acquire(owner.task, &label, owner.rank, needs, &alive, &mut |_| {}),
         }
         .map(Some)
-        .map_err(|_| "every task of the batch left the landing step while it waited".into())
+        .map_err(|_| {
+            if owner.owner_stop(d) {
+                crate::remote::OWNER_STOPPED.into()
+            } else {
+                "every task of the batch left the landing step while it waited".into()
+            }
+        })
     }
 
     /// Hold what `spec` needs, ranked as the batch's first task, then run it: a check that goes
@@ -7612,7 +7718,13 @@ impl Runner {
                         task: None,
                         suite: Arc::new((**s).clone()),
                     });
-                let lease = self.hold_hopping(def, hold_needs(Default::default(), u), true, hop)?;
+                let lease =
+                    match self.hold_hopping(def, hold_needs(Default::default(), u), true, hop) {
+                        Err(e) if e == crate::remote::OWNER_STOPPED => {
+                            return Ok(self.stopped_check())
+                        }
+                        r => r?,
+                    };
                 (
                     None,
                     lease.map_or_else(crate::remote::Grant::attached, crate::remote::Grant::of),
@@ -7621,7 +7733,10 @@ impl Runner {
             // A coordinator holds nothing of this Mac for a run: it waits for a node or GitHub.
             None if crate::place::coordinator_only(d) => (None, crate::remote::Grant::attached()),
             None => (
-                self.hold(def, local, true)?,
+                match self.hold(def, local, true) {
+                    Err(e) if e == crate::remote::OWNER_STOPPED => return Ok(self.stopped_check()),
+                    r => r?,
+                },
                 crate::remote::Grant::attached(),
             ),
         };
@@ -7632,6 +7747,25 @@ impl Runner {
         drop(grant);
         drop(lease);
         out
+    }
+
+    /// What a check's wait gives when the owner pressed Land now or Force on a member: the check
+    /// was withdrawn before it ran (#2536), recorded as stopped like a run cut short.
+    fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
+        let why = if self.forced() {
+            "force by the owner: the batch goes to promotion"
+        } else {
+            "land now by the owner: the remaining tests run after the merge"
+        };
+        crate::hostedcheck::CheckOutcome {
+            passed: false,
+            timed_out: false,
+            output: String::new(),
+            full: String::new(),
+            id: String::new(),
+            stopped: Some(why.into()),
+            phase: None,
+        }
     }
 
     /// The batch as the owner of its broker requests, ranked as its first task (`None`: no
@@ -7666,6 +7800,7 @@ impl Runner {
             tasks: self.member_tasks.clone(),
             runs: self.member_runs.clone(),
             watch,
+            project: self.project().id.clone(),
         }))
     }
 
@@ -10525,10 +10660,22 @@ impl Runner {
             .iter()
             .find(|s| s.kind == mason_definition::StepType::Test)
             .map_or("test", |s| s.name.as_str());
-        if sub.iter().any(|t| {
-            crate::suites::skip_for(&self.d, TaskId(t.id), "", test_step).is_some()
-                || crate::suites::immune(&self.d, TaskId(t.id)).is_some()
-        }) {
+        // Not when every task of the batch is immune (the owner's fast track, 2026-12-14,
+        // owner): the batch is verified by lint and the build floor alone, which is all a batch
+        // of just the subset gets, so nothing is lost by landing it ahead. Batch #1559 (32
+        // immune tasks) had five green sub-batches in 75 minutes and landed none of them.
+        let all_immune = batch_all_immune(
+            &active
+                .iter()
+                .map(|t| crate::suites::immune(&self.d, TaskId(t.id)).is_some())
+                .collect::<Vec<_>>(),
+        );
+        if !all_immune
+            && sub.iter().any(|t| {
+                crate::suites::skip_for(&self.d, TaskId(t.id), "", test_step).is_some()
+                    || crate::suites::immune(&self.d, TaskId(t.id)).is_some()
+            })
+        {
             return false;
         }
         // A task does not land ahead of a batch member it depends on.
@@ -10548,7 +10695,8 @@ impl Runner {
             }
         }
         let suites = self.suites_for(def, batch, a);
-        !suites.is_empty() || self.cfg.mode.uses_candidate_ref()
+        // An immune batch runs no suite: lint and the build floor are its verification.
+        all_immune || !suites.is_empty() || self.cfg.mode.uses_candidate_ref()
     }
 
     /// Promote a subset of a red batch that passed its split (#1396). Only when the split run
@@ -10580,6 +10728,12 @@ impl Runner {
             return None;
         }
         let suites = self.suites_for(def, batch, a);
+        let all_immune = batch_all_immune(
+            &active
+                .iter()
+                .map(|t| crate::suites::immune(&self.d, TaskId(t.id)).is_some())
+                .collect::<Vec<_>>(),
+        );
         let outside = self.cfg.mode.uses_candidate_ref();
         // The same boundary a whole batch passes: verified, nothing promoted yet.
         self.point("batch_verified");
@@ -10650,7 +10804,10 @@ impl Runner {
                     return false;
                 }
             }
-            owed.borrow_mut().extend(suites.iter().cloned());
+            // An immune batch ran no suite; its tests:all debts say what is owed (as at promotion).
+            if !all_immune {
+                owed.borrow_mut().extend(suites.iter().cloned());
+            }
             true
         };
         // The base the half is pushed onto, read just before the push (decision 1401).
@@ -10761,6 +10918,10 @@ impl Runner {
             for t in g.iter().filter(|t| !self.left(**t)) {
                 self.leave_jobs(*t, &jobs);
                 crate::batch_jobs::record_landing_red(&self.d, TaskId(*t), &vr.failed, &vr.failing);
+                // Blamed alone: its next test step runs the red suites whole (decision 2502).
+                if g.len() == 1 && with.is_empty() {
+                    crate::blamed_whole::record(&self.d.task_dir(TaskId(*t)), &vr.failed, batch_id);
+                }
                 parked.push(Parked {
                     task: *t,
                     reason: reason.clone(),
@@ -12216,6 +12377,13 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_batch_is_all_immune_only_when_every_task_is() {
+        assert!(super::batch_all_immune(&[true, true]));
+        assert!(!super::batch_all_immune(&[true, false]));
+        assert!(!super::batch_all_immune(&[]));
+    }
+
     fn lane_map() -> (mason_testing::ImpactMap, Vec<String>) {
         let e = |g: &str, v: &[&str]| (g.to_string(), v.iter().map(|s| s.to_string()).collect());
         let m = mason_testing::ImpactMap {

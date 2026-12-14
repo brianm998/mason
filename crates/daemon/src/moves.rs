@@ -48,7 +48,7 @@ pub struct ProviderWait {
 }
 
 impl ProviderWait {
-    /// "waiting for claude limit, expected about Tue 09:00 UTC (in 2 h)" or "..., time unknown".
+    /// "waiting for claude limit, expected about Tue 09:00 (in 2 h)" or "..., time unknown".
     pub fn text(&self, now_ms: u64) -> String {
         match self.until_ms {
             Some(u) if u > now_ms => format!(

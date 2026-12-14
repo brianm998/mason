@@ -153,6 +153,75 @@ impl Priority {
     }
 }
 
+/// A strip of lanes in the board layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    /// "#2111 · 6" for a cluster (lowest task, size); the project name for a pool.
+    pub label: String,
+    pub first_lane: u32,
+    pub last_lane: u32,
+    pub count: u32,
+    pub projects: Vec<String>,
+    pub kind: GroupKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupKind {
+    Cluster,
+    Pool,
+}
+
+impl GroupKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            GroupKind::Cluster => "cluster",
+            GroupKind::Pool => "pool",
+        }
+    }
+}
+
+/// Which layout was used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    #[default]
+    Timeline,
+    Board,
+}
+
+impl Layout {
+    pub fn name(self) -> &'static str {
+        match self {
+            Layout::Timeline => "timeline",
+            Layout::Board => "board",
+        }
+    }
+}
+
+/// What the client asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayoutChoice {
+    #[default]
+    Auto,
+    Timeline,
+    Board,
+}
+
+impl LayoutChoice {
+    /// `timeline` or `board`; anything else (empty, `auto`) is auto.
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "timeline" => LayoutChoice::Timeline,
+            "board" => LayoutChoice::Board,
+            _ => LayoutChoice::Auto,
+        }
+    }
+}
+
+/// Auto picks the board when more than this many cards are shown.
+pub const BOARD_MIN_TASKS: usize = 20;
+/// Most rows of a pool strip in one zone.
+const POOL_ROWS: u32 = 6;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graph {
     /// In slot order.
@@ -160,6 +229,9 @@ pub struct Graph {
     pub edges: Vec<Edge>,
     pub zones: Vec<Zone>,
     pub bands: Vec<Band>,
+    pub layout: Layout,
+    /// Board layout only: the lane strips. Empty in timeline layout.
+    pub groups: Vec<Group>,
     /// Failed tasks left out by the window and the cap.
     pub hidden_history: u32,
     /// Tasks of the selected projects that landed within the window.
@@ -207,6 +279,17 @@ fn zone_of(t: &GraphTask) -> Option<usize> {
 /// Lay out the graph of the tasks of `projects` (empty: all). `window_ms` bounds how long landed
 /// and failed tasks stay; `now_ms` is the clock.
 pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: u64) -> Graph {
+    layout_mode(tasks, projects, now_ms, window_ms, LayoutChoice::Timeline)
+}
+
+/// `layout` with the layout chosen: `Auto` picks the board above `BOARD_MIN_TASKS` cards.
+pub fn layout_mode(
+    tasks: &[GraphTask],
+    projects: &[String],
+    now_ms: u64,
+    window_ms: u64,
+    choice: LayoutChoice,
+) -> Graph {
     let by_id: BTreeMap<TaskId, &GraphTask> = tasks.iter().map(|t| (t.id, t)).collect();
     let selected = |t: &GraphTask| projects.is_empty() || projects.contains(&t.project);
 
@@ -289,85 +372,31 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
         }
     }
 
-    // Groups: the connected components of the edges between cards of one priority.
-    let prio: BTreeMap<TaskId, Priority> = order.iter().map(|t| (t.id, t.priority)).collect();
-    let mut parent: BTreeMap<TaskId, TaskId> = BTreeMap::new();
-    fn find(p: &mut BTreeMap<TaskId, TaskId>, x: TaskId) -> TaskId {
-        let mut r = x;
-        while let Some(n) = p.get(&r).copied().filter(|n| *n != r) {
-            r = n;
-        }
-        p.insert(x, r);
-        r
-    }
-    for (a, b) in &pairs {
-        if prio[a] != prio[b] {
-            continue;
-        }
-        parent.entry(*a).or_insert(*a);
-        parent.entry(*b).or_insert(*b);
-        let (ra, rb) = (find(&mut parent, *a), find(&mut parent, *b));
-        if ra != rb {
-            parent.insert(ra, rb);
-        }
-    }
-    let members: Vec<TaskId> = parent.keys().copied().collect();
-    let mut groups: BTreeMap<TaskId, (u32, u32, Vec<TaskId>)> = BTreeMap::new();
-    for m in members {
-        let r = find(&mut parent, m);
-        let s = slot[&m];
-        let g = groups.entry(r).or_insert((s, s, vec![]));
-        g.0 = g.0.min(s);
-        g.1 = g.1.max(s);
-        g.2.push(m);
-    }
-    let groups: Vec<(u32, u32, Vec<TaskId>)> = groups.into_values().collect();
-    // One band per priority that has a card, Urgent first. In a band the ungrouped cards take its
-    // first lane and the groups are interval-packed on the lanes below.
-    let mut lane_of: BTreeMap<TaskId, u32> = BTreeMap::new();
-    let mut bands: Vec<Band> = vec![];
-    let mut next_lane = 0u32;
-    for p in [
-        Priority::Urgent,
-        Priority::High,
-        Priority::Normal,
-        Priority::Low,
-    ] {
-        let count = order.iter().filter(|t| t.priority == p).count() as u32;
-        if count == 0 {
-            continue;
-        }
-        let base = next_lane;
-        let mut mine: Vec<&(u32, u32, Vec<TaskId>)> =
-            groups.iter().filter(|g| prio[&g.2[0]] == p).collect();
-        mine.sort_by_key(|g| (g.0, g.1));
-        // A lane takes a group that starts two or more slots after its last end.
-        let mut lane_end: Vec<u32> = vec![];
-        for (lo, hi, ids) in mine {
-            let l = lane_end
+    let holds: Vec<(TaskId, TaskId)> = order
+        .iter()
+        .flat_map(|t| {
+            t.held_for
                 .iter()
-                .position(|end| *lo >= end + 2)
-                .unwrap_or_else(|| {
-                    lane_end.push(0);
-                    lane_end.len() - 1
-                });
-            lane_end[l] = *hi;
-            for id in ids {
-                lane_of.insert(*id, base + l as u32 + 1);
-            }
-        }
-        for t in order.iter().filter(|t| t.priority == p) {
-            lane_of.entry(t.id).or_insert(base);
-        }
-        let last = base + lane_end.len() as u32;
-        bands.push(Band {
-            priority: p,
-            first_lane: base,
-            last_lane: last,
-            count,
-        });
-        next_lane = last + 1;
-    }
+                .filter(|h| slot.contains_key(*h) && **h != t.id)
+                .map(|h| (*h, t.id))
+        })
+        .collect();
+    let board = match choice {
+        LayoutChoice::Board => true,
+        LayoutChoice::Timeline => false,
+        LayoutChoice::Auto => order.len() > BOARD_MIN_TASKS,
+    };
+    let Placed {
+        slot,
+        lane_of,
+        bands,
+        zones,
+        groups,
+    } = if board {
+        place_board(&order, &pairs, &holds)
+    } else {
+        place_timeline(&order, &slot, &pairs)
+    };
 
     let failed_blocker = |t: &GraphTask| {
         t.blockers
@@ -379,7 +408,7 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
             })
             .copied()
     };
-    let nodes: Vec<Node> = order
+    let mut nodes: Vec<Node> = order
         .iter()
         .map(|t| {
             let fb = failed_blocker(t);
@@ -453,6 +482,120 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
         })
         .collect();
 
+    if board {
+        nodes.sort_by_key(|n| (n.slot, n.lane, n.id));
+    }
+
+    Graph {
+        nodes,
+        edges,
+        zones,
+        bands,
+        layout: if board {
+            Layout::Board
+        } else {
+            Layout::Timeline
+        },
+        groups,
+        hidden_history,
+        landed_count,
+    }
+}
+
+/// Where each card sits, and the headings over slots and lanes.
+struct Placed {
+    slot: BTreeMap<TaskId, u32>,
+    lane_of: BTreeMap<TaskId, u32>,
+    bands: Vec<Band>,
+    zones: Vec<Zone>,
+    groups: Vec<Group>,
+}
+
+/// The timeline layout: one slot per card, lanes by priority band and dependency group.
+fn place_timeline(
+    order: &[&GraphTask],
+    slot: &BTreeMap<TaskId, u32>,
+    pairs: &[(TaskId, TaskId)],
+) -> Placed {
+    // Groups: the connected components of the edges between cards of one priority.
+    let prio: BTreeMap<TaskId, Priority> = order.iter().map(|t| (t.id, t.priority)).collect();
+    let mut parent: BTreeMap<TaskId, TaskId> = BTreeMap::new();
+    fn find(p: &mut BTreeMap<TaskId, TaskId>, x: TaskId) -> TaskId {
+        let mut r = x;
+        while let Some(n) = p.get(&r).copied().filter(|n| *n != r) {
+            r = n;
+        }
+        p.insert(x, r);
+        r
+    }
+    for (a, b) in pairs {
+        if prio[a] != prio[b] {
+            continue;
+        }
+        parent.entry(*a).or_insert(*a);
+        parent.entry(*b).or_insert(*b);
+        let (ra, rb) = (find(&mut parent, *a), find(&mut parent, *b));
+        if ra != rb {
+            parent.insert(ra, rb);
+        }
+    }
+    let members: Vec<TaskId> = parent.keys().copied().collect();
+    let mut groups: BTreeMap<TaskId, (u32, u32, Vec<TaskId>)> = BTreeMap::new();
+    for m in members {
+        let r = find(&mut parent, m);
+        let s = slot[&m];
+        let g = groups.entry(r).or_insert((s, s, vec![]));
+        g.0 = g.0.min(s);
+        g.1 = g.1.max(s);
+        g.2.push(m);
+    }
+    let groups: Vec<(u32, u32, Vec<TaskId>)> = groups.into_values().collect();
+    // One band per priority that has a card, Urgent first. In a band the ungrouped cards take its
+    // first lane and the groups are interval-packed on the lanes below.
+    let mut lane_of: BTreeMap<TaskId, u32> = BTreeMap::new();
+    let mut bands: Vec<Band> = vec![];
+    let mut next_lane = 0u32;
+    for p in [
+        Priority::Urgent,
+        Priority::High,
+        Priority::Normal,
+        Priority::Low,
+    ] {
+        let count = order.iter().filter(|t| t.priority == p).count() as u32;
+        if count == 0 {
+            continue;
+        }
+        let base = next_lane;
+        let mut mine: Vec<&(u32, u32, Vec<TaskId>)> =
+            groups.iter().filter(|g| prio[&g.2[0]] == p).collect();
+        mine.sort_by_key(|g| (g.0, g.1));
+        // A lane takes a group that starts two or more slots after its last end.
+        let mut lane_end: Vec<u32> = vec![];
+        for (lo, hi, ids) in mine {
+            let l = lane_end
+                .iter()
+                .position(|end| *lo >= end + 2)
+                .unwrap_or_else(|| {
+                    lane_end.push(0);
+                    lane_end.len() - 1
+                });
+            lane_end[l] = *hi;
+            for id in ids {
+                lane_of.insert(*id, base + l as u32 + 1);
+            }
+        }
+        for t in order.iter().filter(|t| t.priority == p) {
+            lane_of.entry(t.id).or_insert(base);
+        }
+        let last = base + lane_end.len() as u32;
+        bands.push(Band {
+            priority: p,
+            first_lane: base,
+            last_lane: last,
+            count,
+        });
+        next_lane = last + 1;
+    }
     let mut zones: Vec<Zone> = vec![];
     for n in order.iter().map(|t| (zone_of(t).unwrap_or(6), slot[&t.id])) {
         match zones.last_mut() {
@@ -469,13 +612,210 @@ pub fn layout(tasks: &[GraphTask], projects: &[String], now_ms: u64, window_ms: 
             }),
         }
     }
-    Graph {
-        nodes,
-        edges,
-        zones,
+    Placed {
+        slot: slot.clone(),
+        lane_of,
         bands,
-        hidden_history,
-        landed_count,
+        zones,
+        groups: vec![],
+    }
+}
+/// The board layout (#2755): columns are zones, cards share slots, each dependency cluster gets
+/// its own strip of lanes and the tasks with no edge wait in a pool strip per project.
+fn place_board(
+    order: &[&GraphTask],
+    pairs: &[(TaskId, TaskId)],
+    holds: &[(TaskId, TaskId)],
+) -> Placed {
+    let by_id: BTreeMap<TaskId, &GraphTask> = order.iter().map(|t| (t.id, *t)).collect();
+    let edges: Vec<(TaskId, TaskId)> = pairs.iter().chain(holds.iter()).copied().collect();
+    let zone = |id: TaskId| zone_of(by_id[&id]).unwrap_or(6);
+    let prank = |t: &GraphTask| match t.priority {
+        Priority::Urgent => 0u8,
+        Priority::High => 1,
+        Priority::Normal => 2,
+        Priority::Low => 3,
+    };
+    // Order inside a cell: priority, then queue position, landing position or entry time.
+    let cell_key = |t: &GraphTask| {
+        let z = zone_of(t).unwrap_or(6);
+        let k = match z {
+            0 | 5 => u64::MAX - t.order,
+            _ => u64::MAX - t.entered_ms,
+        };
+        (prank(t), k, u64::MAX - t.entered_ms, u64::MAX - t.id.0)
+    };
+
+    // Clusters: connected components over the blocker and hold edges.
+    let mut parent: BTreeMap<TaskId, TaskId> = by_id.keys().map(|k| (*k, *k)).collect();
+    fn find(p: &mut BTreeMap<TaskId, TaskId>, x: TaskId) -> TaskId {
+        let mut r = x;
+        while p[&r] != r {
+            r = p[&r];
+        }
+        let mut c = x;
+        while p[&c] != r {
+            let n = p[&c];
+            p.insert(c, r);
+            c = n;
+        }
+        r
+    }
+    for (a, b) in &edges {
+        let (ra, rb) = (find(&mut parent, *a), find(&mut parent, *b));
+        if ra != rb {
+            parent.insert(ra, rb);
+        }
+    }
+    let mut comps: BTreeMap<TaskId, Vec<TaskId>> = BTreeMap::new();
+    for id in by_id.keys() {
+        let r = find(&mut parent, *id);
+        comps.entry(r).or_default().push(*id);
+    }
+    let (mut clusters, loose): (Vec<Vec<TaskId>>, Vec<Vec<TaskId>>) =
+        comps.into_values().partition(|c| c.len() >= 2);
+
+    // Levels: the longest path among same-zone tasks of a cluster; a waiting task sits one slot
+    // further left per level. Bounded, so a cycle cannot loop.
+    let mut level: BTreeMap<TaskId, u32> = by_id.keys().map(|k| (*k, 0)).collect();
+    for _ in 0..by_id.len() {
+        let mut changed = false;
+        for (a, b) in &edges {
+            if a != b && zone(*a) == zone(*b) {
+                let want = (level[a] + 1).min(by_id.len() as u32);
+                if level[b] < want {
+                    level.insert(*b, want);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // The pool: per project, per zone.
+    let mut pool: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
+    for c in &loose {
+        pool.entry(by_id[&c[0]].project.clone())
+            .or_default()
+            .push(c[0]);
+    }
+    for v in pool.values_mut() {
+        v.sort_by_key(|id| cell_key(by_id[id]));
+    }
+
+    // Zone widths.
+    let mut width = [0u32; 7];
+    for c in &clusters {
+        for id in c {
+            let z = zone(*id);
+            width[z] = width[z].max(level[id] + 1);
+        }
+    }
+    for v in pool.values() {
+        let mut per = [0u32; 7];
+        for id in v {
+            per[zone(*id)] += 1;
+        }
+        for z in 0..7 {
+            width[z] = width[z].max(per[z].div_ceil(POOL_ROWS));
+        }
+    }
+    let mut first = [0u32; 7];
+    let mut next = 0u32;
+    for z in 0..7 {
+        first[z] = next;
+        next += width[z];
+    }
+
+    let mut slot: BTreeMap<TaskId, u32> = BTreeMap::new();
+    let mut lane_of: BTreeMap<TaskId, u32> = BTreeMap::new();
+    let mut groups: Vec<Group> = vec![];
+    let mut next_lane = 0u32;
+
+    // Cluster strips: highest priority, then furthest-along zone, then lowest id.
+    clusters.sort_by_key(|c| {
+        let top = c.iter().map(|id| prank(by_id[id])).min().unwrap_or(3);
+        let far = c.iter().map(|id| zone(*id)).max().unwrap_or(0);
+        (top, std::cmp::Reverse(far), c.iter().min().copied())
+    });
+    for c in &clusters {
+        let mut cells: BTreeMap<(usize, u32), Vec<TaskId>> = BTreeMap::new();
+        for id in c {
+            cells.entry((zone(*id), level[id])).or_default().push(*id);
+        }
+        let mut height = 1u32;
+        for ((z, lv), ids) in cells.iter_mut() {
+            ids.sort_by_key(|id| cell_key(by_id[id]));
+            height = height.max(ids.len() as u32);
+            for (i, id) in ids.iter().enumerate() {
+                slot.insert(*id, first[*z] + (width[*z] - 1 - *lv));
+                lane_of.insert(*id, next_lane + i as u32);
+            }
+        }
+        let low = c.iter().min().map_or(0, |i| i.0);
+        let projects: BTreeSet<String> = c.iter().map(|id| by_id[id].project.clone()).collect();
+        groups.push(Group {
+            label: format!("#{low} · {}", c.len()),
+            first_lane: next_lane,
+            last_lane: next_lane + height - 1,
+            count: c.len() as u32,
+            projects: projects.into_iter().collect(),
+            kind: GroupKind::Cluster,
+        });
+        next_lane += height;
+    }
+
+    // Pool strips, one per project.
+    for (project, ids) in &pool {
+        let mut per_zone: [Vec<TaskId>; 7] = Default::default();
+        for id in ids {
+            per_zone[zone(*id)].push(*id);
+        }
+        let mut height = 1u32;
+        for (z, zs) in per_zone.iter().enumerate() {
+            if zs.is_empty() {
+                continue;
+            }
+            let rows = (zs.len() as u32).div_ceil(width[z]);
+            height = height.max(rows);
+            for (i, id) in zs.iter().enumerate() {
+                let i = i as u32;
+                slot.insert(*id, first[z] + i / rows);
+                lane_of.insert(*id, next_lane + i % rows);
+            }
+        }
+        groups.push(Group {
+            label: project.clone(),
+            first_lane: next_lane,
+            last_lane: next_lane + height - 1,
+            count: ids.len() as u32,
+            projects: vec![project.clone()],
+            kind: GroupKind::Pool,
+        });
+        next_lane += height;
+    }
+
+    let mut zones: Vec<Zone> = vec![];
+    for z in 0..7 {
+        let count = order.iter().filter(|t| zone_of(t) == Some(z)).count() as u32;
+        if count > 0 {
+            zones.push(Zone {
+                title: ZONES[z],
+                state: ZONE_STATES[z],
+                first_slot: first[z],
+                last_slot: first[z] + width[z] - 1,
+                count,
+            });
+        }
+    }
+    Placed {
+        slot,
+        lane_of,
+        bands: vec![],
+        zones,
+        groups,
     }
 }
 
@@ -911,5 +1251,198 @@ mod tests {
             g.edges.iter().map(|e| (e.from.0, e.to.0, e.kind)).collect();
         e.sort_by_key(|x| x.0);
         assert_eq!(e, vec![(1, 3, EdgeKind::Blocker), (2, 3, EdgeKind::Hold)]);
+    }
+
+    // ---- board layout (#2755) ----
+
+    /// The shape of the live graph on 2026-12-13: 131 cards, 62 of them without an edge.
+    fn big() -> Vec<GraphTask> {
+        // (zone, blockers by index into the list built so far) per task, cluster by cluster.
+        const Q: State = State::Queued;
+        const D: State = State::Developing;
+        const T: State = State::Testing;
+        const L: State = State::Landing;
+        let mut rows: Vec<(State, Vec<usize>, bool)> = vec![];
+        let chain = |zs: &[State], rows: &mut Vec<(State, Vec<usize>, bool)>| {
+            let base = rows.len();
+            for (i, z) in zs.iter().enumerate() {
+                rows.push((
+                    *z,
+                    if i == 0 { vec![] } else { vec![base + i - 1] },
+                    i % 2 == 1,
+                ));
+            }
+        };
+        // Eleven: a chain of four inside Queued, and a fan-in of six on one blocker in Landing.
+        chain(&[Q, Q, Q, Q], &mut rows);
+        let b = rows.len();
+        rows.push((L, vec![], false));
+        // The head of the chain waits for it too, so the eleven are one cluster.
+        rows[0].1 = vec![b];
+        for _ in 0..6 {
+            rows.push((Q, vec![b], false));
+        }
+        chain(&[Q, Q, D, T, T, L, L, L], &mut rows);
+        for _ in 0..4 {
+            chain(&[Q, Q, Q, D, T, L], &mut rows);
+        }
+        for _ in 0..2 {
+            chain(&[Q, T, L], &mut rows);
+        }
+        for _ in 0..10 {
+            chain(&[Q, L], &mut rows);
+        }
+        assert_eq!(rows.len(), 69);
+        // The 62 without an edge.
+        for (z, n) in [(Q, 40), (T, 3), (L, 13)] {
+            for _ in 0..n {
+                rows.push((z, vec![], false));
+            }
+        }
+        for _ in 0..6 {
+            rows.push((State::NeedsAttention, vec![], false));
+        }
+        assert_eq!(rows.len(), 131);
+        let mut prios = vec![];
+        for (p, n) in [
+            (Priority::Urgent, 4),
+            (Priority::High, 18),
+            (Priority::Low, 21),
+            (Priority::Normal, 88),
+        ] {
+            prios.extend(std::iter::repeat_n(p, n));
+        }
+        let mut projs = vec![];
+        for (p, n) in [("a", 118), ("b", 8), ("c", 2), ("d", 2), ("e", 1)] {
+            projs.extend(std::iter::repeat_n(p, n));
+        }
+        let ids: Vec<TaskId> = (0..131).map(|i| TaskId(1000 + i as u64)).collect();
+        rows.iter()
+            .enumerate()
+            .map(|(i, (state, by, hold))| {
+                let mut x = t(1000 + i as u64, *state);
+                x.priority = prios[(i * 37) % 131];
+                x.project = projs[(i * 53) % 131].into();
+                x.order = (i * 7 % 131) as u64;
+                x.entered_ms = NOW - H - (i as u64 * 11 % 97) * 60_000;
+                if *hold {
+                    x.held_for = by.iter().map(|b| ids[*b]).collect();
+                } else {
+                    x.blockers = by.iter().map(|b| ids[*b]).collect();
+                }
+                x
+            })
+            .collect()
+    }
+
+    fn board(ts: &[GraphTask]) -> Graph {
+        layout_mode(ts, &[], NOW, WINDOW_MS, LayoutChoice::Board)
+    }
+
+    #[test]
+    fn the_board_packs_a_large_graph() {
+        let ts = big();
+        let g = board(&ts);
+        assert_eq!(g.layout, Layout::Board);
+        assert_eq!(g.nodes.len(), 131);
+        assert!(g.bands.is_empty());
+        let slots = g.zones.last().unwrap().last_slot + 1;
+        let lanes = g.groups.last().unwrap().last_lane + 1;
+        assert!(slots <= 16, "{slots} slots");
+        assert!(
+            u64::from(g.nodes.len() as u32) * 4 >= u64::from(slots * lanes),
+            "{} cards on {slots} x {lanes}",
+            g.nodes.len()
+        );
+        // No two cards share a cell.
+        let cells: BTreeSet<(u32, u32)> = g.nodes.iter().map(|n| (n.slot, n.lane)).collect();
+        assert_eq!(cells.len(), g.nodes.len());
+        // Every card sits in its zone's slots and in a strip of its own.
+        for n in &g.nodes {
+            let z = g
+                .zones
+                .iter()
+                .find(|z| z.first_slot <= n.slot && n.slot <= z.last_slot)
+                .expect("a zone holds the slot");
+            let want = zone_of(ts.iter().find(|x| x.id == n.id).unwrap()).unwrap();
+            assert_eq!(z.title, ZONES[want]);
+            assert_eq!(
+                g.groups
+                    .iter()
+                    .filter(|x| x.first_lane <= n.lane && n.lane <= x.last_lane)
+                    .count(),
+                1
+            );
+        }
+        for w in g.zones.windows(2) {
+            assert_eq!(w[0].last_slot + 1, w[1].first_slot);
+        }
+        assert_eq!(g.zones.iter().map(|z| z.count).sum::<u32>(), 131);
+        // Every edge stays inside one cluster strip.
+        assert!(!g.edges.is_empty());
+        let strip = |id: TaskId| {
+            let l = node(&g, id.0).lane;
+            g.groups
+                .iter()
+                .position(|x| x.first_lane <= l && l <= x.last_lane)
+                .unwrap()
+        };
+        for e in &g.edges {
+            assert_eq!(strip(e.from), strip(e.to));
+            assert_eq!(g.groups[strip(e.from)].kind, GroupKind::Cluster);
+        }
+        let sizes: Vec<u32> = g
+            .groups
+            .iter()
+            .filter(|x| x.kind == GroupKind::Cluster)
+            .map(|x| x.count)
+            .collect();
+        assert_eq!(sizes.len(), 8 + 10);
+        assert_eq!(sizes.iter().sum::<u32>(), 69);
+        // The pools hold the 62, in at most six rows each.
+        let pools: Vec<&Group> = g
+            .groups
+            .iter()
+            .filter(|x| x.kind == GroupKind::Pool)
+            .collect();
+        assert_eq!(pools.iter().map(|x| x.count).sum::<u32>(), 62);
+        for p in pools {
+            assert!(p.last_lane - p.first_lane < 6, "{p:?}");
+            assert_eq!(p.projects, vec![p.label.clone()]);
+        }
+    }
+
+    #[test]
+    fn a_waiting_task_sits_left_of_its_blocker_in_one_zone() {
+        let q1 = t(1, State::Queued);
+        let q2 = blocked(2, State::Queued, &[1]);
+        let q3 = blocked(3, State::Queued, &[2]);
+        let g = board(&[q1, q2, q3]);
+        let (s1, s2, s3) = (node(&g, 1).slot, node(&g, 2).slot, node(&g, 3).slot);
+        assert_eq!((s1, s2, s3), (2, 1, 0));
+        assert!(g.edges.iter().all(|e| !e.arc));
+        assert_eq!(g.groups[0].label, "#1 · 3");
+    }
+
+    #[test]
+    fn auto_picks_the_board_above_twenty_cards_and_a_choice_overrides() {
+        let many = |n: u64| -> Vec<GraphTask> { (1..=n).map(|i| t(i, State::Queued)).collect() };
+        let auto = |ts: &[GraphTask]| layout_mode(ts, &[], NOW, WINDOW_MS, LayoutChoice::Auto);
+        assert_eq!(auto(&many(20)).layout, Layout::Timeline);
+        assert!(auto(&many(20)).groups.is_empty());
+        assert_eq!(auto(&many(21)).layout, Layout::Board);
+        assert!(!auto(&many(21)).groups.is_empty());
+        assert_eq!(
+            layout_mode(&many(21), &[], NOW, WINDOW_MS, LayoutChoice::Timeline).layout,
+            Layout::Timeline
+        );
+        assert_eq!(board(&many(2)).layout, Layout::Board);
+        assert_eq!(LayoutChoice::parse(""), LayoutChoice::Auto);
+        assert_eq!(LayoutChoice::parse("auto"), LayoutChoice::Auto);
+        assert_eq!(LayoutChoice::parse("board"), LayoutChoice::Board);
+        assert_eq!(LayoutChoice::parse("timeline"), LayoutChoice::Timeline);
+        // Below the threshold the output is the timeline's, as `layout` gives it.
+        let ts = many(20);
+        assert_eq!(auto(&ts), layout(&ts, &[], NOW, WINDOW_MS));
     }
 }

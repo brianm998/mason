@@ -96,10 +96,12 @@ public struct InstructionsState: Equatable, Sendable {
     public private(set) var previous: (version: UInt32, steps: [Mason_V1_OwnerStep])?
     /// The steps session, once the owner first wrote.
     public var session: UInt64?
+    /// The answer box: pasted output or a problem report, kept with the ticks for the card.
+    public var draft = ""
 
     public static func == (a: InstructionsState, b: InstructionsState) -> Bool {
         a.task == b.task && a.option == b.option && a.cardHash == b.cardHash && a.version == b.version
-            && a.steps == b.steps && a.progress == b.progress && a.session == b.session
+            && a.steps == b.steps && a.progress == b.progress && a.session == b.session && a.draft == b.draft
             && a.previous?.version == b.previous?.version && a.previous?.steps == b.previous?.steps
     }
 
@@ -122,8 +124,11 @@ public struct InstructionsState: Equatable, Sendable {
 
     public var revised: Bool { previous != nil }
 
-    /// "Done: send answer" waits until every step is ticked, skipped or changed.
-    public var canSend: Bool { !progress.isEmpty && progress.allSatisfy { $0.status != .pending } }
+    /// The box holds something besides whitespace.
+    public var hasText: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    /// "Send" is enabled when every step is ticked, skipped or changed, or the box has text.
+    public var canSend: Bool { hasText || (!progress.isEmpty && progress.allSatisfy { $0.status != .pending }) }
 
     public var remaining: Int { progress.filter { $0.status == .pending }.count }
 
@@ -173,7 +178,7 @@ public struct InstructionsState: Equatable, Sendable {
     public func stepsRunJSON() -> String {
         var steps: [[String: Any]] = []
         for p in progress {
-            var s: [String: Any] = ["status": p.status == .pending ? "skipped" : p.status.rawValue]
+            var s: [String: Any] = ["status": p.status.rawValue]
             let n = p.note.trimmingCharacters(in: .whitespacesAndNewlines)
             if !n.isEmpty { s["note"] = n }
             steps.append(s)
@@ -184,7 +189,7 @@ public struct InstructionsState: Equatable, Sendable {
         return String(decoding: d, as: UTF8.self)
     }
 
-    /// The answer command for "Done: send answer", or for "Answer without doing them"
+    /// The answer command for "Send", or for "Answer without doing them"
     /// (`withSteps: false`: the plain option answer). The daemon takes the actor from the
     /// connection, so the typed `Answer` is sent and not a raw POST.
     public func answer(context: String = "", withSteps: Bool = true) -> Mason_V1_Answer {
@@ -192,8 +197,25 @@ public struct InstructionsState: Equatable, Sendable {
             $0.task = task
             $0.answer = String(option + 1)
             $0.cardHash = cardHash
-            $0.context = contextText(context) ?? ""
+            $0.context = contextText(context.isEmpty ? draft : context) ?? ""
             if withSteps { $0.stepsRun = stepsRunJSON() }
         }
     }
+}
+
+/// The answer box's size: about four lines high at least, growing to a cap, then it scrolls inside itself.
+public enum AnswerBoxLayout {
+    public static let lineHeight = 18.0
+    public static let minLines = 4
+    public static let maxLines = 12
+    public static var minHeight: Double { Double(minLines) * lineHeight }
+    public static var maxHeight: Double { Double(maxLines) * lineHeight }
+
+    /// The height for a text of `lines` lines, kept between the minimum and the cap.
+    public static func height(lines: Int) -> Double {
+        min(maxHeight, max(minHeight, Double(lines) * lineHeight))
+    }
+
+    /// Whether a text of `lines` lines is taller than the box and so scrolls.
+    public static func scrolls(lines: Int) -> Bool { Double(lines) * lineHeight > maxHeight }
 }

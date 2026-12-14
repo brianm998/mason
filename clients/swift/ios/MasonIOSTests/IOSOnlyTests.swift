@@ -7,6 +7,8 @@ import XCTest
 
 @testable import MonitorUI
 
+private final class CopyResult: @unchecked Sendable { var ok = false }
+
 /// The `#if os(iOS)` / `!canImport(AppKit)` branches, run under UIKit (the Mac test targets only
 /// compile them). Host-less: nothing is launched and no window opens.
 @MainActor
@@ -37,8 +39,21 @@ final class IOSOnlyTests: XCTestCase {
     }
 
     func testPasteboardCopierWritesTheSystemPasteboard() {
-        XCTAssertTrue(CommandPasteboard.copy("mason pair --now"))
-        XCTAssertEqual(UIPasteboard.general.string, "mason pair --now")
+        // Run the real write off the main thread under a timeout: a blocked pasteboard call fails
+        // here in seconds instead of holding the CI job to its limit. The value is not read back
+        // (reading `.string` can block on an unattended simulator); changeCount and hasStrings
+        // are enough to show the write reached the system pasteboard.
+        let before = UIPasteboard.general.changeCount
+        let done = expectation(description: "copy returns")
+        let result = CopyResult()
+        DispatchQueue.global().async {
+            result.ok = CommandPasteboard.copy("mason pair --now")
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 10)
+        XCTAssertTrue(result.ok)
+        XCTAssertGreaterThan(UIPasteboard.general.changeCount, before)
+        XCTAssertTrue(UIPasteboard.general.hasStrings)
     }
 
     func testPairingURLIsRecognisedAndNotTakenForAPage() throws {

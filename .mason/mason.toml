@@ -92,12 +92,14 @@ fast_command = '''{project_test} --lib --bins --config 'target."cfg(unix)".runne
 shards = 8
 shard_command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 # The affected tests, not the whole workspace (decision 0539, superseding 0205). `{tests_for_change}`
-# is the test targets a change can affect, found by a static source scan (crates/daemon/src/affected.rs):
-# a changed test file runs itself, a changed `src` file runs its crate's unit tests and the targets
-# of that crate and its dependents that mention it; Cargo.*, build.rs, tests/support and the like run
-# everything. `run_check` with `changed: true` runs that set. With `narrow_packages` the test step
-# runs it too, plus the smoke set in `.mason/smoke-tests.txt` (owner-edited). The whole suite runs
-# once per landing batch (`[[tier]] batch` in landing.toml).
+# is the test targets a change can affect, selected from the measured coverage map
+# (crates/daemon/src/affected.rs): a changed test file runs itself, and a changed `src` file runs
+# the targets the map records as reaching it. Nothing is picked by the words in a source file.
+# A file the map does not cover, or no map at all, runs the binary whole; Cargo.*, build.rs,
+# tests/support and the like run everything. `run_check` with `changed: true` runs that set. With
+# `narrow_packages` the test step runs it too, plus the smoke set in `.mason/smoke-tests.txt`
+# (owner-edited). The landing batch keeps the narrowed selection past a red (`narrow_past_red` in
+# landing.toml) and the nightly full test (`[schedule.full-ci]`) is the backstop.
 # `: {packages}` is a no-op that a daemon older than s546 needs to accept the key.
 dev_command = ''': {packages}; RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 dev_build = ": {packages}; {project_test} {tests_for_change} --no-run"
@@ -345,6 +347,23 @@ min_tests = 1
 # names this level, so only the landing tier runs it.
 level = "landing"
 
+# The Windows build before landing (#2648): Unix-only APIs (`std::os::unix`, `/dev/urandom`) compiled on
+# the Linux and macOS suites and broke CI/windows and the release's windows-package job after the push
+# (#1723, #2047, #2060, #2068, #2162, #2559, #2605, #2618, #2633). `cargo check` only, no tests, on a
+# native Windows runner: it sees MSVC-specific errors that a `x86_64-pc-windows-gnu` cross check on
+# ubuntu would not (decision 2429). Run by the landing `clients` tier (.mason/landing.toml) once per
+# batch, only when the impact map picks it. Not measured: the runner minutes of one run.
+[suite.windows-check]
+command = "cargo check --workspace --all-targets"
+timeout = "40m"
+parser = "regex"
+pass_regex = '^$'
+fail_regex = '^error'
+min_tests = 1
+# No binding names this level, so only the landing tier runs it, as with `lint`.
+level = "landing"
+runs_on = "windows-2022"
+
 # The exit scripts the batch's members add or edit, plus those red for a member in its last round,
 # run once over the merged tree (the `exit` tier of .mason/landing.toml, s669; decision 2200). The
 # daemon gives the list as MASON_EXIT_ONLY and runs nothing when it is empty; the coverage map is
@@ -367,11 +386,11 @@ when = ["development", "test_step"]
 
 # Which suites a change needs. A path no line names runs everything. Docs-only changes still
 # select the cargo suite, which then runs only the smoke set per task (decisions 0173, 0539); the
-# landing batch runs it whole.
+# nightly full test is what runs it whole.
 [impact]
-"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit"]
-"crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance"]
-"Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit"]
+"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "windows-check"]
+"crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance", "windows-check"]
+"Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit", "windows-check"]
 "rust-toolchain.toml" = ["cargo-workspace", "cargo-build", "cargo-unit"]
 "scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards", "exit-census"]
 "clients/swift/**" = ["swift-clients", "guards", "swift-build", "swift-unit"]

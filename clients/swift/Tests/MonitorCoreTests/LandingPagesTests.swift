@@ -151,4 +151,17 @@ final class LandingPagesTests: XCTestCase {
         XCTAssertTrue(LandingPages.isLive(d))
         XCTAssertTrue(LandingPages.isLive(nil))
     }
+
+    func testBatchSizeAndHeadline() {
+        var b = Mason_V1_BatchLine(); b.id = 7; b.project = "p"; b.phase = "verifying"
+        b.tasks = Array(1...12)
+        XCTAssertEqual(LandingCardText.batchSizeText(b), "12 tasks")
+        b.tasks = [1]
+        XCTAssertEqual(LandingCardText.batchSizeText(b), "1 task")
+        b.tasks = []
+        XCTAssertEqual(LandingCardText.batchSizeText(b, rows: 3), "3 tasks")
+        b.tasks = Array(1...12)
+        var d = Mason_V1_BatchDetail(); d.batch = b
+        XCTAssertTrue(LandingPages.headline(d).contains("· 12 tasks"))
+    }
 }
