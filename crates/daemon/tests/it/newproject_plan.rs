@@ -75,7 +75,13 @@ fn get(t: &T, path: &str) -> Value {
 
 /// Open a design session, approve its spec and press Create. Returns the design session's id.
 fn design_and_create(t: &T) -> u64 {
-    let (code, v) = call(&t.d, "POST", &t.owner, "/newproject", json!({"mode": "design"}));
+    let (code, v) = call(
+        &t.d,
+        "POST",
+        &t.owner,
+        "/newproject",
+        json!({"mode": "design"}),
+    );
     assert_eq!(code, 200, "{v}");
     let id = v["session"]["id"].as_u64().unwrap();
     wait_idle(&t.d, id, 1);
@@ -109,10 +115,22 @@ fn a_design_create_opens_a_fresh_planning_session_in_the_new_repository() {
     assert_eq!(row.kind, "newproject_plan");
     assert_eq!(row.project, design.project);
     assert_eq!(
-        (row.account.as_str(), row.model.as_str(), row.effort.as_str()),
-        (design.account.as_str(), design.model.as_str(), design.effort.as_str())
+        (
+            row.account.as_str(),
+            row.model.as_str(),
+            row.effort.as_str()
+        ),
+        (
+            design.account.as_str(),
+            design.model.as_str(),
+            design.effort.as_str()
+        )
     );
-    let repo = t.d.project(mason_core::ProjectId(row.project.unwrap())).unwrap().path.clone();
+    let repo =
+        t.d.project(mason_core::ProjectId(row.project.unwrap()))
+            .unwrap()
+            .path
+            .clone();
     let cwd = std::fs::read_to_string(out.path().join("cwd.txt")).unwrap();
     assert_eq!(
         Path::new(cwd.trim()).canonicalize().unwrap(),
@@ -124,10 +142,22 @@ fn a_design_create_opens_a_fresh_planning_session_in_the_new_repository() {
         "{prompt}"
     );
     // A fresh session: the design conversation is not in it.
-    assert!(!prompt.contains("Please begin the design conversation"), "{prompt}");
-    assert_eq!(get(&t, &format!("/newproject/{id}"))["plan"]["state"], "planning");
+    assert!(
+        !prompt.contains("Please begin the design conversation"),
+        "{prompt}"
+    );
+    assert_eq!(
+        get(&t, &format!("/newproject/{id}"))["plan"]["state"],
+        "planning"
+    );
     // It is listed among the open sessions.
-    assert!(t.d.store.open_owner_sessions().unwrap().iter().any(|s| s.id == plan));
+    assert!(t
+        .d
+        .store
+        .open_owner_sessions()
+        .unwrap()
+        .iter()
+        .any(|s| s.id == plan));
 }
 
 #[test]
@@ -143,18 +173,29 @@ fn a_good_plan_is_filed_in_order_queued_explored_with_the_proof_task_canceled() 
     assert_eq!(tasks.len(), 3);
     let ids: Vec<u64> = tasks.iter().map(|x| x["id"].as_u64().unwrap()).collect();
     assert_eq!(
-        tasks.iter().map(|x| x["milestone"].as_u64().unwrap()).collect::<Vec<_>>(),
+        tasks
+            .iter()
+            .map(|x| x["milestone"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
         vec![1, 1, 2]
     );
     let w = t.d.world().unwrap();
     let pid = t.d.project_id_by_name("notes").unwrap();
-    for (i, n) in ids.iter().enumerate() {
+    for n in &ids {
         let task = &w.tasks[&TaskId(*n)];
         assert_eq!(task.project, pid);
-        assert!(task.explored && task.state != State::Proposed, "{:?}", task.state);
+        assert!(
+            task.explored && task.state != State::Proposed,
+            "{:?}",
+            task.state
+        );
     }
     let needs = |i: usize| -> Vec<u64> {
-        w.tasks[&TaskId(ids[i])].needed.iter().map(|t| t.0).collect()
+        w.tasks[&TaskId(ids[i])]
+            .needed
+            .iter()
+            .map(|t| t.0)
+            .collect()
     };
     assert!(needs(0).is_empty());
     assert_eq!(needs(1), vec![ids[0]]);
@@ -165,10 +206,7 @@ fn a_good_plan_is_filed_in_order_queued_explored_with_the_proof_task_canceled() 
         .find(|x| x.project == pid && x.title == mason_onboard::PROOF_TITLE)
         .unwrap();
     assert_eq!(proof.state, State::Canceled);
-    assert_eq!(
-        crate::newproject::notices(&t.d, id, "plan_filed").len(),
-        1
-    );
+    assert_eq!(crate::newproject::notices(&t.d, id, "plan_filed").len(), 1);
 
     // By project, with each task's milestone and state.
     let p = get(&t, "/projects/notes/plan");
@@ -194,7 +232,10 @@ fn a_refused_plan_files_nothing_and_lists_every_problem() {
     let id = design_and_create(&t);
     let plan = plan_session(&t, id);
     wait_idle(&t.d, plan, 1);
-    assert_eq!(get(&t, &format!("/newproject/{id}"))["plan"]["state"], "planning");
+    assert_eq!(
+        get(&t, &format!("/newproject/{id}"))["plan"]["state"],
+        "planning"
+    );
     let pid = t.d.project_id_by_name("notes").unwrap();
     let w = t.d.world().unwrap();
     assert!(w
@@ -229,7 +270,10 @@ fn a_session_that_ends_without_filing_fails_and_retry_opens_a_new_one() {
         t.d.store.owner_session(again).unwrap().unwrap().kind,
         "newproject_plan"
     );
-    assert_eq!(get(&t, &format!("/newproject/{id}"))["plan"]["state"], "planning");
+    assert_eq!(
+        get(&t, &format!("/newproject/{id}"))["plan"]["state"],
+        "planning"
+    );
     // Only a failed plan can be retried.
     assert_eq!(post(&t, &format!("/newproject/{id}/plan/retry")).0, 409);
 }
