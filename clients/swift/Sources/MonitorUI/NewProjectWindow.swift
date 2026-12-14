@@ -254,7 +254,7 @@ struct CreateSection: View {
                     .buttonStyle(.borderedProminent).disabled(!state.canCreate)
                     .accessibilityIdentifier("new-project-create")
                 if let why = state.createDisabledReason {
-                    Text(why).font(theme.small()).foregroundStyle(theme.muted)
+                    Text(why).font(theme.small()).foregroundStyle(state.createReasonNeedsOwner ? theme.attention : theme.muted)
                 }
             }
             ForEach(Array(state.progress.enumerated()), id: \.offset) { _, p in

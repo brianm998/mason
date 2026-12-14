@@ -122,6 +122,11 @@ final class NewProjectTests: XCTestCase {
             XCTAssertEqual(NewProjectRules.canCreate(ready: ready, blocked: blocked, steps: steps), want, name)
             XCTAssertEqual(NewProjectRules.whyNotCreate(ready: ready, blocked: blocked, steps: steps) == nil, want, name)
         }
+        XCTAssertEqual(NewProjectRules.whyNotCreate(ready: false, blocked: false, steps: []), "Waiting for you to confirm the brief in the chat.")
+        XCTAssertTrue(NewProjectRules.createReasonNeedsOwner(ready: false, blocked: false, steps: []))
+        XCTAssertTrue(NewProjectRules.createReasonNeedsOwner(ready: true, blocked: false, steps: [step("file:x", passed: false)]))
+        XCTAssertFalse(NewProjectRules.createReasonNeedsOwner(ready: false, blocked: true, steps: []))
+        XCTAssertFalse(NewProjectRules.createReasonNeedsOwner(ready: true, blocked: false, steps: []))
         XCTAssertFalse(NewProjectRules.canCreate(ready: true, blocked: false, steps: [], creating: true))
         XCTAssertFalse(NewProjectRules.canCreate(ready: true, blocked: false, steps: [], created: true))
     }
