@@ -435,6 +435,8 @@ public final class MonitorModel {
     }
     /// The panel's width before text-zoom scaling; always inside the token limits.
     public private(set) var sidebarWidth: Double
+    /// The left panel is hidden (View > Hide Sidebar); the stored width is kept.
+    public private(set) var sidebarHidden: Bool
     public var muted: Bool {
         didSet {
             prefs.setBool(muted, for: Keys.mute)
@@ -561,6 +563,7 @@ public final class MonitorModel {
         static let scale = "textScale"
         static let mute = "muted"
         static let sidebarWidth = "sidebarWidth"
+        static let sidebarHidden = "sidebarHidden"
         static func section(_ s: String) -> String { "section.\(s).expanded" }
         static func pause(project: String, mode: String) -> String { "paused:\(project):\(mode)" }
         static let pauseIndex = "paused.collapsed.keys"
@@ -575,6 +578,7 @@ public final class MonitorModel {
         textScale = preferences.double(Keys.scale) ?? defaultTextScale
         muted = preferences.bool(Keys.mute) ?? false
         sidebarWidth = Self.clampSidebar(preferences.double(Keys.sidebarWidth) ?? Double(MasonTokens.sizeSidebarWidth))
+        sidebarHidden = preferences.bool(Keys.sidebarHidden) ?? false
         let box = MuteBox()
         announcer = Announcer(sink: SilentSink(), isMuted: { box.value }, preferences: preferences)
         muteBox = box
@@ -607,7 +611,7 @@ public final class MonitorModel {
 
     public var page: Page { history.current }
     /// Bumped by ⌘F; the sidebar search box takes focus when it changes.
-    public var searchFocusTick = 0
+    public var searchFocusTick = 0 { didSet { if searchFocusTick != oldValue { showSidebar() } } }
     public var canGoBack: Bool { history.canGoBack }
     public var canGoForward: Bool { history.canGoForward }
 
@@ -726,6 +730,21 @@ public final class MonitorModel {
         prefs.setDouble(c, for: Keys.sidebarWidth)
     }
 
+    /// Hides or shows the left panel and stores the choice; the width is untouched.
+    public func toggleSidebar() {
+        sidebarHidden.toggle()
+        prefs.setBool(sidebarHidden, for: Keys.sidebarHidden)
+    }
+
+    /// The menu item and tooltip text for the toggle.
+    public var sidebarToggleTitle: String { sidebarHidden ? "Show Sidebar" : "Hide Sidebar" }
+
+    /// Shows the panel before an action that navigates inside it.
+    public func showSidebar() {
+        guard sidebarHidden else { return }
+        toggleSidebar()
+    }
+
     public static func sidebarFactor(scale: Double) -> Double { min(scale, sidebarScaleCap) }
 
     /// The stored width as drawn at this text zoom.
@@ -817,6 +836,7 @@ public final class MonitorModel {
         let secs = tileSections(state)
         for s in secs where s.state != state { setExpanded(s.state, true) }
         setExpanded(state, true)
+        showSidebar()
         scrollTarget = secs.first { !$0.rows.isEmpty }?.state ?? state
     }
 

@@ -105,6 +105,7 @@ private fun TopBarRow(
         horizontalArrangement = Arrangement.spacedBy(theme.spacing),
         modifier = Modifier.padding(theme.spacing),
     ) {
+        SidebarToggle(model)
         TopBarMascot(model, mascot)
         // Home on top; back and forward in a row under it.
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
@@ -889,6 +890,40 @@ private fun InfoStatus(model: MonitorModel) {
         )
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             model.infoNotices.forEach { DropdownMenuItem(text = { Text(it) }, onClick = { open = false }) }
+        }
+    }
+}
+
+/**
+ * The sidebar toggle: the "sidebar" glyph (a rounded rectangle with a left panel line), drawn in the
+ * same place whether the panel is shown or hidden. It never truncates.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun SidebarToggle(model: MonitorModel) {
+    val theme = LocalTheme.current
+    val mac = System.getProperty("os.name").lowercase().contains("mac")
+    val label = "${model.sidebarToggleTitle} (${if (mac) "⌃⌘S" else "Ctrl+B"})"
+    val color = theme.text
+    TooltipArea(tooltip = {
+        Text(label, style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
+    }) {
+        androidx.compose.foundation.Canvas(
+            Modifier
+                .size(28.dp)
+                .clickable { model.toggleSidebar() }
+                .padding(5.dp)
+                .semantics { contentDescription = label }
+                .testTag("topbar:sidebar-toggle"),
+        ) {
+            val stroke = 1.5.dp.toPx()
+            val r = 3.dp.toPx()
+            drawRoundRect(
+                color, cornerRadius = androidx.compose.ui.geometry.CornerRadius(r, r),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(stroke),
+            )
+            val x = size.width * 0.38f
+            drawLine(color, androidx.compose.ui.geometry.Offset(x, 0f), androidx.compose.ui.geometry.Offset(x, size.height), stroke)
         }
     }
 }
