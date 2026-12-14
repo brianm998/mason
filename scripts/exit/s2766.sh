@@ -11,12 +11,12 @@ grep -q 'topbar:sidebar-toggle' clients/swift/Sources/MonitorUI/TopBar.swift
 grep -q 'topbar:sidebar-toggle' clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt
 grep -q '"sidebarHidden"' clients/swift/Sources/MonitorCore/Model.swift
 grep -q '"sidebarHidden"' clients/compose/core/src/main/kotlin/mason/monitor/Model.kt
-if command -v swift >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then
+if [ -z "${MASON_SKIP_SWIFT:-}" ] && command -v swift >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then
   (cd clients/swift && swift test --filter SidebarToggle >/dev/null 2>&1) || { echo "FAIL swift SidebarToggle"; exit 1; }
 else
   echo "skip: no swift toolchain"
 fi
-if [ -x clients/compose/gradlew ] && command -v java >/dev/null 2>&1; then
+if [ -z "${MASON_SKIP_COMPOSE:-}" ] && [ -x clients/compose/gradlew ] && command -v java >/dev/null 2>&1; then
   (cd clients/compose && ./gradlew --offline -q :core:test --tests '*SidebarToggleTest' >/dev/null 2>&1) || { echo "FAIL compose SidebarToggleTest"; exit 1; }
 else
   echo "skip: no gradle toolchain"
