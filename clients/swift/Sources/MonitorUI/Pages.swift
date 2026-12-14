@@ -1201,7 +1201,7 @@ struct UsageAccount: View {
                             .tint(w.state == "blocked" ? theme.attention : nil)
                     }
                     if w.reported {
-                        Text(w.hasReset_p ? w.resetsText : "no reset time reported").font(theme.small()).foregroundStyle(theme.muted)
+                        Text(ProviderUsage.resetText(w) ?? "no reset time reported").font(theme.small()).foregroundStyle(theme.muted)
                         if !w.trend.isEmpty { Text(w.trend).font(theme.small()).foregroundStyle(theme.muted) }
                         Text(w.age).font(theme.small()).foregroundStyle(theme.muted)
                     }

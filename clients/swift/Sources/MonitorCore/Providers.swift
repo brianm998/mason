@@ -61,7 +61,7 @@ public struct ProviderCard: Equatable, Sendable, Identifiable {
         label = p.label.isEmpty ? p.name : p.label
         level = ProviderLevel(rawValue: p.level) ?? .unknown
         levelText = p.levelText
-        usage = ProviderUsage(p, timeZone: timeZone)
+        usage = ProviderUsage(p, timeZone: timeZone, now: now / 1000)
     }
 
     public static func category(billing: String, overage: String) -> String {
@@ -391,7 +391,7 @@ public struct ProviderWindowLine: Equatable, Sendable, Identifiable {
     public var percent: Double?
     /// "82% used · 18% left", or "no percentage reported" / "not reported yet".
     public var text: String
-    /// "resets in 2 h 14 m, at 15:00 UTC", or "".
+    /// "resets in 2 h 14 m, at 09:00", or "".
     public var reset: String
     public var runsOut: String
     public var blocked: Bool
@@ -421,7 +421,9 @@ public struct ProviderUsage: Equatable, Sendable {
     /// "as of 12 min ago", or "nothing reported yet".
     public var age: String
 
-    public init(_ p: Mason_V1_ProviderStatus, timeZone: TimeZone = .current) {
+    /// The time in seconds since the epoch is shared by all of this account's reset rows.
+    public init(_ p: Mason_V1_ProviderStatus, timeZone: TimeZone = .current,
+                now: UInt64 = UInt64(Date().timeIntervalSince1970)) {
         windows = p.windows.map { w in
             let pct: Double? = w.reported && w.hasPercent_p ? min(max(w.percent, 0), 100) : nil
             let text: String
@@ -430,7 +432,7 @@ public struct ProviderUsage: Equatable, Sendable {
             } else { text = "no percentage reported" }
             return ProviderWindowLine(
                 id: w.id, label: w.label, percent: pct, text: text,
-                reset: w.reported && w.hasReset_p ? w.resetsText : "",
+                reset: w.reported ? Self.resetText(w, now: now, timeZone: timeZone) ?? "" : "",
                 runsOut: w.runsOutText, blocked: w.state == "blocked",
                 tone: ProviderWindowLine.tone(zone: w.zone))
         }
@@ -451,6 +453,33 @@ public struct ProviderUsage: Equatable, Sendable {
             if s.hasBudgetLeft_p { budget = String(format: "$%.2f of the budget left this month", s.budgetLeftUsd) }
         }
         age = p.hasSnapshot_p ? p.age : "nothing reported yet"
+    }
+
+    /// The reset clock in the device zone. Older snapshots may only carry the daemon's words.
+    public static func resetText(_ window: Mason_V1_UsageWindow,
+                                 now: UInt64 = UInt64(Date().timeIntervalSince1970),
+                                 timeZone: TimeZone = .current) -> String? {
+        guard window.hasReset_p else { return nil }
+        let reset = window.resetsAt
+        guard reset > 0 else { return window.resetsText }
+        guard reset > now else { return "reset time has passed" }
+
+        let resetDate = Date(timeIntervalSince1970: Double(reset))
+        let nowDate = Date(timeIntervalSince1970: Double(now))
+        let formatter = Format.localDateFormatter(timeZone: timeZone)
+        formatter.dateFormat = formatter.calendar.isDate(resetDate, inSameDayAs: nowDate) ? "HH:mm" : "EEE HH:mm"
+        return "resets in \(resetSpan(reset - now)), at \(formatter.string(from: resetDate))"
+    }
+
+    /// Match the daemon and Compose wording for the two largest useful units.
+    private static func resetSpan(_ seconds: UInt64) -> String {
+        let days = seconds / 86_400
+        let hours = seconds / 3_600 % 24
+        let minutes = seconds / 60 % 60
+        if days > 0 { return "\(days) d \(hours) h" }
+        if hours > 0 { return "\(hours) h \(minutes) m" }
+        if minutes > 0 { return "\(minutes) min" }
+        return "under a minute"
     }
 
     /// Input plus output over the models (the projects when no model split), "" when none reported.

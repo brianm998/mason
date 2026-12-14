@@ -61,7 +61,8 @@ final class ReleasesPageTests: XCTestCase {
     func testDownloadsLineAndSparklineDraw() throws {
         let t = try releases("build-assets", dir: "downloads").trains[0]
         XCTAssertEqual(ReleaseDownloads.line(t), "151 downloads · 11 last 7 days · 11 last 30 days")
-        XCTAssertEqual(ReleaseDownloads.trackingLine(t.downloads), "tracking since 2026-11-30")
+        XCTAssertEqual(ReleaseDownloads.trackingLine(t.downloads, timeZone: TimeZone(identifier: "UTC")!),
+                       "tracking since 2026-11-30")
         XCTAssertEqual(ReleaseDownloads.lineId("app"), "releases:downloads:app")
         XCTAssertEqual(ReleaseDownloads.sparkId("app"), "releases:downloads-spark:app")
         XCTAssertEqual(ReleaseDownloads.trackingId("app"), "releases:downloads-tracking:app")
