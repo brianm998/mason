@@ -1135,7 +1135,7 @@ public final class MonitorModel {
         sessionNotice = nil
         var c = Mason_V1_Command()
         c.id = "session:\(task)"
-        c.raw = .with { $0.method = "GET"; $0.path = "/tasks/\(task)/session" }
+        c.raw = .with { $0.method = "POST"; $0.path = "/tasks/\(task)/session" }
         send(c)
     }
 

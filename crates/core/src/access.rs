@@ -60,6 +60,7 @@ pub fn is_self_push(method: &str, path: &str) -> bool {
 /// May a device with this role make this request? Anything that is not a plain read is a
 /// change. Managing devices and pairing codes is the owner's alone.
 pub fn decide(role: Role, method: &str, path: &str) -> Access {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
     if is_self_push(method, path) {
         return Access::Allow;
     }
@@ -291,6 +292,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/tasks/{id}/skip", OwnerOnly),
     ("POST", "/tasks/{id}/answer", OwnerOnly),
     ("GET", "/tasks/{id}/session", OwnerOnly),
+    ("POST", "/tasks/{id}/session", OwnerOnly),
     ("POST", "/tasks/{id}/owner-session", OwnerOnly),
     ("POST", "/cards/{task}/{option}/steps-session", OwnerOnly),
     ("GET", "/sessions", Read),
@@ -432,7 +434,7 @@ fn segments_match(pattern: &str, path: &str) -> Option<usize> {
 /// The row of a request: the matching pattern with the most literal segments (as the router
 /// prefers `/tasks/{id}/skip` to `/tasks/{id}/{kind}`). The query string is not part of the path.
 pub fn rule_of(method: &str, path: &str) -> Option<Rule> {
-    let path = path.split('?').next().unwrap_or(path);
+    let path = path.split(['?', '#']).next().unwrap_or(path);
     let method = if method.eq_ignore_ascii_case("HEAD") {
         "GET"
     } else {
@@ -758,6 +760,16 @@ mod tests {
             assert!(
                 matches!(decide(Role::Viewer, m, p), Access::Refuse(403, _)),
                 "{m} {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_query_does_not_hide_an_owner_route() {
+        for p in ["/devices?x", "/devices/?x", "/pair/codes?x", "/devices#f"] {
+            assert!(
+                matches!(authorize(Kind::Viewer, "GET", p), Access::Refuse(403, _)),
+                "{p}"
             );
         }
     }

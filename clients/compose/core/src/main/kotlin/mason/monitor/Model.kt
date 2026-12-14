@@ -942,7 +942,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** Open session: ask the daemon about the task's session first; the result carries on. */
     fun openSession(task: Long) {
         sessionNotice = null
-        raw("GET", "/tasks/$task/session", id = "session:$task")
+        raw("POST", "/tasks/$task/session", id = "session:$task")
     }
 
     fun answerSessionPrompt(yes: Boolean) {

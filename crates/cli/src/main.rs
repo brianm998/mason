@@ -5082,7 +5082,8 @@ fn main() {
                     let id = task_id(&mut a);
                     let anyway = a.flag("--anyway");
                     finish(&a);
-                    let s = or_die(d.call("GET", &format!("/tasks/{id}/session"), None));
+                    let s =
+                        or_die(d.call("POST", &format!("/tasks/{id}/session"), Some(&json!({}))));
                     if !s["idle"].as_bool().unwrap_or(true) && !anyway {
                         die("the step is running; a second session would collide with it. Wait for it to be idle, or pass --anyway");
                     }

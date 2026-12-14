@@ -4799,18 +4799,27 @@ async fn land_now_batch(
     Ok(Json(json!({"applied": true, "tasks": members})))
 }
 
-async fn open_session(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+/// `POST /tasks/{id}/session`: what `mason task open` needs, and it changes things: the worktree
+/// is added again if it was removed (s1145) and an `open_session` intervention is recorded under
+/// the caller's derived identity.
+async fn open_session(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let mut who = who_of(&headers);
+    if who.is_empty() {
+        who = d.cfg.owner_names.first().cloned().unwrap_or_default();
+    }
     let d2 = d.clone();
     let v = d
         .pool
         .run(move || {
-            // `mason task open` runs in the worktree, which may have been removed (s1145).
             if let Err(e) = crate::worktrees::restore(&d2, TaskId(id)) {
                 tracing::warn!(task = id, "the worktree could not be added again: {e}");
             }
             let v = crate::attention::session_for(&d2, TaskId(id));
             if v.is_ok() {
-                let who = d2.cfg.owner_names.first().cloned().unwrap_or_default();
                 crate::attention::intervene(&d2, "open_session", Some(TaskId(id)), &who, "", "");
             }
             v
@@ -4818,6 +4827,28 @@ async fn open_session(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Re
         .await
         .map_err(pool_err)?
         .map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(v))
+}
+
+/// `GET /tasks/{id}/session`, kept for older monitors: a pure read. It restores nothing and
+/// records nothing; with the worktree gone it answers 409.
+async fn session_read(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::attention::session_for(&d2, TaskId(id)))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    let gone = v["worktree"]
+        .as_str()
+        .is_some_and(|w| !std::path::Path::new(w).exists());
+    if gone {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "the worktree is gone; open it with POST".to_string(),
+        ));
+    }
     Ok(Json(v))
 }
 
@@ -7356,7 +7387,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/triage/{id}/review", post(triage_review))
         .route("/tasks/{id}/skip", post(skip_task))
         .route("/tasks/{id}/answer", post(answer_task))
-        .route("/tasks/{id}/session", get(open_session))
+        .route("/tasks/{id}/session", get(session_read).post(open_session))
         .route("/tasks/{id}/owner-session", post(owner_session_open))
         .route(
             "/cards/{task}/{option}/steps-session",
