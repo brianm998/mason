@@ -209,6 +209,7 @@ mod new_docs_no_smoke;
 mod newproject;
 mod newproject_assess;
 mod newproject_e2e;
+mod newproject_plan;
 mod newproject_spec;
 mod newproject_steps;
 mod newproject_tasks;

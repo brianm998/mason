@@ -1025,6 +1025,7 @@ s2776.sh	text-lint	-	^Summary:  ;; SKIPPED ;; stacked, forced, or an older daemo
 s2778.sh	cargo+text	-p mason-daemon --test it a_waiver_survives_moved_lines_and_refuses_a_further_removal	^Summary:	n	n	-	mentions docs/stages
 s2779.sh	cargo+text	-p mason-daemon --lib no_runner_wait_is_bounded	^Summary:	n	n	-	mentions docs/stages
 s2780.sh	cargo+text	-p mason-adapters --test codex -- a_refused_effort a_supported_effort a_second_refusal ;; -p mason-adapters --lib -- refused_effort the_efforts_are_the_current	^Summary:  ;; "minimal"	n	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
+s2783.sh	cargo-manifest	-p mason-daemon --test it -- newproject_plan ;; -p mason-daemon --lib newproject_plan	-	n	n	-	-
 s280.sh	text-lint	-	trim(), "6"	n	n	-	-
 s2802.sh	cargo+text	-p mason-daemon --lib -- whole_every::tests ;; -p mason-daemon --test it -- whole_once_per_split::	covers the forced whole_every run for this batch	n	n	-	-
 s2804.sh	e2e	-	^\[\[tier\]\] ;; suites = \[.*\	n	n	-	-

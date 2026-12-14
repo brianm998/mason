@@ -6775,6 +6775,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Challenge => "challenge",
         StepKind::ReleaseSetup
         | StepKind::NewProject
+        | StepKind::NewProjectPlan
         | StepKind::OwnerActionHelp
         | StepKind::OwnerHelp => "chat",
     };
@@ -6887,6 +6888,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Steps
             | StepKind::ReleaseSetup
             | StepKind::NewProject
+            | StepKind::NewProjectPlan
             | StepKind::OwnerActionHelp
             | StepKind::OwnerHelp
             | StepKind::PipelineReview => String::new(),
