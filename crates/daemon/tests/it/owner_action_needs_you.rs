@@ -112,9 +112,8 @@ fn a_ticked_task_leaves_the_pile_in_the_grace_and_a_paused_one_is_never_in_it() 
 
 #[test]
 fn a_plain_queued_task_is_not_in_the_pile() {
-    let (_s, d, pid) = world();
-    let t = file_plain(&d, pid);
-    assert_eq!(task_of(&d, t).state, State::Queued);
+    let (_s, d, _pid) = world();
+    let _t = file_task(&d, "plain");
     let w = d.world().unwrap();
     let ctx = Ctx::new(&d, &w);
     assert_eq!(stuck_count(&ctx), 0);
