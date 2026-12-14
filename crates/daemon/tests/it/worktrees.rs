@@ -245,8 +245,8 @@ fn a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources() {
     let (wt, _) = worktree(&d, t);
     wait_for("the develop step to wait for its account", 30, || {
         matches!(
-            d.world().unwrap().tasks[&t].activity,
-            Activity::Waiting(WaitReason::On(_))
+            &d.world().unwrap().tasks[&t].activity,
+            Activity::Waiting(WaitReason::On(w)) if w.starts_with("waiting for claude")
         )
     });
     wait_for("only the develop job to be live", 30, || {
@@ -255,7 +255,10 @@ fn a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources() {
     wait_for("no step host to launch or run", 30, || {
         hosts_stopped(&d) && no_host_launching(&d)
     });
-    wait_for("the worktree to exist", 30, || wt.join(".git").exists());
+    let r = worktrees::report(&d, now_ms());
+    let i = item(&r, t);
+    assert!(i["action"].is_null(), "{r}");
+    assert_eq!(i["state"], "developing", "{r}");
     let target = plant_target(&wt);
     std::fs::write(wt.join("source.txt"), "kept, though not committed\n").unwrap();
 
