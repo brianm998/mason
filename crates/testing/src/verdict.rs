@@ -42,6 +42,15 @@ pub fn judge(results: &Results, min_tests: u32, exit: Option<i32>) -> Verdict {
         let why = format!("{} failing", failures.len());
         return Verdict::Red { failures, why };
     }
+    // Tests that starved for a test world did not run: the run proved less than it was asked to,
+    // and its exit status is explained by them. Never a red by itself (the hung holder is its
+    // own failed case); the caller reruns it.
+    if !results.starved.is_empty() {
+        return Verdict::Vacuous {
+            executed: results.executed(),
+            needed: results.executed() + results.starved.len(),
+        };
+    }
     if let Some(code) = exit.filter(|c| *c != 0) {
         let why = if results.executed() == 0 {
             format!("exited with status {code} and no test results were found")
