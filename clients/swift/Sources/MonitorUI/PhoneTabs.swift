@@ -13,10 +13,23 @@ struct PhoneTabRoot: View {
     let openAttention: () -> Void
     let add: () -> Void
     let improve: () -> Void
+    /// The space the whole tab view is given, measured once on a background that fills the
+    /// proposal (never on content whose width depends on it, which looped: #2752).
     @State private var tabSize = CGSize(width: 0, height: 1)
+    /// Called with each new measured size (tests count these writes).
+    var onMeasure: (CGSize) -> Void = { _ in }
 
     var body: some View {
         tabs
+            .background {
+                Color.clear.onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                    if tabSize != size {
+                        tabSize = size
+                        onMeasure(size)
+                    }
+                    setHeight(size.height)
+                }
+            }
             // The model's page follows what the selected tab shows.
             .onChange(of: model.phoneTabs.selected) { _, _ in syncModel() }
             .onChange(of: model.phoneTabs.current.stack) { _, _ in syncModel() }
@@ -77,10 +90,6 @@ struct PhoneTabRoot: View {
     private func tabStack(_ tab: PhoneTab) -> some View {
         NavigationStack(path: splitPath(tab)) {
             content(tab)
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-                setHeight(size.height)
-                if tabSize != size { tabSize = size }
-            }
             .onChange(of: model.phoneTabs.stack(tab)) { _, stack in
                 // A tap in the split's list pushed a page: keep only that one.
                 if isSplit, stack.count > 1, let last = stack.last { model.phoneTabs.selectInSplit(last) }
@@ -117,7 +126,7 @@ struct PhoneTabRoot: View {
 
     @ViewBuilder private func content(_ tab: PhoneTab) -> some View {
         switch PhoneLandscape.shape(width: tabSize.width, height: tabSize.height) {
-        case .split(let listWidth, let detailWidth):
+        case .split(let listWidth, _):
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
                     BannersView(model: model, windowHeight: windowHeight)
@@ -126,10 +135,10 @@ struct PhoneTabRoot: View {
                 .frame(width: listWidth)
                 Divider()
                 if let page = PhoneLandscape.detail(stack: model.phoneTabs.stack(tab)) {
-                    PhoneDetailScreen(model: model, page: page).frame(width: detailWidth)
+                    PhoneDetailScreen(model: model, page: page).frame(maxWidth: .infinity)
                 } else {
                     Text("Choose an item").foregroundStyle(.secondary)
-                        .frame(width: detailWidth, height: nil).frame(maxHeight: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         case .stack(let contentWidth):

@@ -430,6 +430,8 @@ pub struct NodeMove {
 /// The start of the reason a run gives when it is moved to a node (#2523).
 pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
+const NO_RUNNER_PICKED_UP: &str = "no runner picked up ";
+
 /// The run made again for a grant of this many runner units.
 pub type ResplitFn = Arc<dyn Fn(RunSpec, u32) -> RunSpec + Send + Sync>;
 
@@ -1728,6 +1730,10 @@ pub enum Outcome {
     Stopped(StopWhy),
 }
 
+pub(crate) fn cancellation_pending(dir: &Path, id: &str) -> bool {
+    State::load(&record_path(dir, id)).is_some_and(|st| st.cancel_pending)
+}
+
 pub(crate) fn record_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.remote"))
 }
@@ -2392,7 +2398,7 @@ pub fn execute(
                     None => {
                         retire(site, &mut st, &rec);
                         return Err(Fail::Environmental(format!(
-                            "no runner picked up {} within {} s",
+                            "{NO_RUNNER_PICKED_UP}{} within {} s",
                             st.ref_name,
                             if gated {
                                 waited / 1000
@@ -5818,6 +5824,19 @@ pub fn run_retrying(
     said: &dyn Fn(&str),
     grant: &Grant,
 ) -> Result<(Option<Outcome>, Vec<String>), String> {
+    run_retrying_check(site, spec, dir, stop, said, grant, false)
+}
+
+/// Hosted checks can choose a node again when GitHub gives up an unpicked run.
+pub(crate) fn run_retrying_check(
+    site: &Site,
+    spec: &RunSpec,
+    dir: &Path,
+    stop: &dyn Fn() -> Option<StopWhy>,
+    said: &dyn Fn(&str),
+    grant: &Grant,
+    hand_back_pickup: bool,
+) -> Result<(Option<Outcome>, Vec<String>), String> {
     let mut notes: Vec<String> = vec![];
     let mut whys: Vec<String> = vec![];
     let mut spec = spec.clone();
@@ -5878,6 +5897,11 @@ pub fn run_retrying(
                 Err(Fail::Error(e)) => Err(e),
             };
         };
+        if hand_back_pickup && why.starts_with(NO_RUNNER_PICKED_UP) {
+            said(&why);
+            grant.give_runners();
+            return Ok((None, notes));
+        }
         let cut_off = matches!(&r, Ok(Outcome::Done(f)) if f.timed_out);
         // A favor-remote run that came back here on purpose (#833) is the placement mode's
         // answer, not a miss to retry on GitHub.

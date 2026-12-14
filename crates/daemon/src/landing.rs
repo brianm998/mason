@@ -886,6 +886,18 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         Selection::All => all.into_iter().collect(),
         Selection::Some(v) => v.into_iter().collect(),
     };
+    let lane = {
+        let base = mason_landing::git::run(
+            &c.project.path,
+            &["merge-base", &c.project.base_ref(), &c.branch],
+        )
+        .ok()
+        .map(|b| b.trim().to_string());
+        let wt = c.project.path.clone();
+        lane_of_paths(&paths, &def.testing.impact, &def_suites(&def), |p| {
+            crate::scope::only_new_own_files_since(&wt, base.as_deref(), &[p.to_string()])
+        })
+    };
     let priority = d
         .world()
         .ok()
@@ -902,6 +914,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
             files: paths.into_iter().collect(),
             suites,
             tests: test_names(&c.project.path, &c.project.base_ref(), &c.branch),
+            lane,
         },
     };
     {
@@ -1763,6 +1776,13 @@ fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
 /// Say on each later task of an overlapping pair that it overlaps an earlier one, so a
 /// duplicate is visible before it costs a round (#2493).
 fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
+    for (later, _, note) in plan::lane_waits(normal) {
+        if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
+            d.progress_report(w.run, |p, now| {
+                p.set_message(&format!("waits: {note}"), now)
+            });
+        }
+    }
     for (later, earlier) in plan::overlaps_of(normal) {
         if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
             d.progress_report(w.run, |p, now| {
@@ -1770,6 +1790,37 @@ fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
             });
         }
     }
+}
+
+/// The names of the definition's suites.
+fn def_suites(def: &mason_definition::Definition) -> Vec<String> {
+    def.testing.suites.iter().map(|s| s.name.clone()).collect()
+}
+
+/// The landing lane of a change (#2736): the task's own new stage, decision and exit files are
+/// set aside (`is_own_new` says a path is one of them); it is `Clients` when every path left
+/// selects no cargo suite and at least one is a `clients/` path. A path the map leaves unmapped selects every suite, so it is `Rust`.
+pub fn lane_of_paths(
+    paths: &[String],
+    impact: &mason_testing::ImpactMap,
+    all: &[String],
+    is_own_new: impl Fn(&str) -> bool,
+) -> plan::Lane {
+    // A change that touches no client path is never `Clients`: only client work is split off.
+    if !paths.iter().any(|p| p.starts_with("clients/")) {
+        return plan::Lane::Rust;
+    }
+    let sel: Vec<Option<Vec<String>>> = paths
+        .iter()
+        .filter(|p| {
+            !(crate::scope::OWN_FILE_DIRS.iter().any(|d| p.starts_with(d)) && is_own_new(p))
+        })
+        .map(|p| match impact.select(std::slice::from_ref(p), all) {
+            Selection::All => None,
+            Selection::Some(v) => Some(v),
+        })
+        .collect();
+    plan::lane_of(sel.iter().map(|o| o.as_deref()))
 }
 
 /// Names of the tests a branch adds or changes against the base: the `fn`/`func` after a test
@@ -1858,6 +1909,7 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
             ready_at: w.ready_at,
             footprint: w.footprint.clone(),
             apart_from: apart_of(d, pid, w.task.0),
+            lane: w.footprint.lane,
         });
     }
     let moving = moving_tasks(d, pid);
@@ -2232,6 +2284,7 @@ fn form_and_start(
                     ready_at: w.ready_at,
                     footprint: w.footprint.clone(),
                     apart_from: apart_of(d, pid, w.task.0),
+                    lane: w.footprint.lane,
                 });
             }
         }
@@ -2641,6 +2694,7 @@ fn run_batch(
                     pr: Mutex::new(None),
                     merged_ref: Mutex::new(None),
                     service_error: Mutex::new(None),
+                    waiting_checks: Mutex::new((0, None)),
                     offline: Mutex::new(None),
                     stopped: Default::default(),
                     link,
@@ -2774,6 +2828,59 @@ fn delete_ref(d: &Daemon, repo: &Path, remote: &str, name: &str, backoff: &[Dura
 
 // ---- one batch ----------------------------------------------------------------------
 
+struct WaitingCheck<'a>(&'a Runner);
+
+impl<'a> WaitingCheck<'a> {
+    fn start(r: &'a Runner, message: &str) -> Self {
+        let mut waiting = r.waiting_checks.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.0 == 0 {
+            let id = r.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+            if let Ok(Some(row)) = r.d.store.batch(id) {
+                let _ = r.d.store.set_batch(
+                    id,
+                    "waiting",
+                    &row.landed,
+                    &row.parked,
+                    message,
+                    &row.head,
+                    false,
+                    now_ms(),
+                );
+                waiting.1 = Some(row);
+                r.d.poke();
+            }
+        }
+        waiting.0 += 1;
+        Self(r)
+    }
+}
+
+impl Drop for WaitingCheck<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self
+            .0
+            .waiting_checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        waiting.0 -= 1;
+        if waiting.0 == 0 {
+            if let Some(row) = waiting.1.take() {
+                let _ = self.0.d.store.set_batch(
+                    row.id,
+                    &row.phase,
+                    &row.landed,
+                    &row.parked,
+                    &row.note,
+                    &row.head,
+                    false,
+                    now_ms(),
+                );
+                self.0.d.poke();
+            }
+        }
+    }
+}
+
 struct Runner {
     d: Arc<Daemon>,
     pid: ProjectId,
@@ -2865,6 +2972,8 @@ struct Runner {
     merged_ref: Mutex<Option<u64>>,
     /// Set when a service could not answer: the batch ends with this reason.
     service_error: Mutex<Option<String>>,
+    /// Checks in parallel split probes share the batch row while they wait.
+    waiting_checks: Mutex<(usize, Option<mason_store::BatchRow>)>,
     /// Set when the network stopped the batch (#1185): why, and how long to hold the next one.
     /// The batch then waits with its tasks instead of failing them.
     offline: Mutex<Option<(String, Duration)>>,
@@ -4918,7 +5027,7 @@ impl Runner {
                             limit: p.test_timeout,
                             tree: tree.clone(),
                             holds: Default::default(),
-                            label: String::new(),
+                            label: prefix.to_string(),
                             stop: {
                                 let (d, m) = (d.clone(), members.clone());
                                 Some(Arc::new(move || {
@@ -4950,7 +5059,7 @@ impl Runner {
                     // A build first, as the test step does, holding one `compile`
                     // slot; the re-test then holds the rest of what the test step uses.
                     if let Some(build) = &cmds.build {
-                        match self.check_through_outage(
+                        match self.landing_check(
                             &def,
                             d,
                             &spec("rebuild", build, false),
@@ -5002,7 +5111,7 @@ impl Runner {
                     // The re-test holds what the test step uses, as any test does; the
                     // wait for it is outside the command's timeout.
                     let spec = spec("retest", &cmds.test, true);
-                    return match self.check_through_outage(
+                    return match self.landing_check(
                         &def,
                         d,
                         &spec,
@@ -5135,6 +5244,9 @@ impl Runner {
             crate::batch_progress::clear_promote(batch_id);
             match fin {
                 Err(e) => break Err(format!("landing failed: {e}")),
+                Ok(Err(_)) if self.yielded.load(std::sync::atomic::Ordering::SeqCst) => {
+                    yield_batch!('outer);
+                }
                 Ok(Err(_red)) => continue 'outer, // red after folding: assemble on the new base, blame properly
                 Ok(Ok(Finish::Conflict(_))) => continue 'outer, // the conflict shows up as an ejection
                 Ok(Ok(Finish::BaseKeptMoving)) => {
@@ -5223,6 +5335,16 @@ impl Runner {
                 "waiting for the network (batch #{batch_id} is held; its results are kept)"
             ));
             d.landing.hold_network(self.pid, wait);
+            outcome = Ok(());
+        }
+
+        if outcome.is_err() && self.yielded.load(std::sync::atomic::Ordering::SeqCst) {
+            for t in &active {
+                if !deferred.contains(&t.id) && !landed.contains(&t.id) && !self.left(t.id) {
+                    deferred.push(t.id);
+                }
+            }
+            note = "stopped at a check boundary; its results are kept for the next batch over the same base and task heads".into();
             outcome = Ok(());
         }
 
@@ -6462,7 +6584,7 @@ impl Runner {
                 limit: self.project().test_timeout,
                 tree: crate::hostedcheck::tree_key(wt),
                 holds: Default::default(),
-                label: String::new(),
+                label: name.clone(),
                 stop: Some({
                     let (d, m) = (d.clone(), members.clone());
                     Arc::new(move || m.forced(&d))
@@ -6470,7 +6592,7 @@ impl Runner {
                 place: Some((None, Box::new(crate::hostedcheck::without_build(suite)))),
                 global: false,
             };
-            match self.check_through_outage(
+            match self.landing_check(
                 def,
                 d,
                 &spec,
@@ -6655,7 +6777,7 @@ impl Runner {
                 limit: self.project().test_timeout,
                 tree: crate::hostedcheck::tree_key(wt),
                 holds: Default::default(),
-                label: String::new(),
+                label: name.clone(),
                 stop: Some({
                     let (d, m) = (d.clone(), members.clone());
                     Arc::new(move || m.forced(&d)) as crate::hostedcheck::StopFn
@@ -6663,7 +6785,7 @@ impl Runner {
                 place: None,
                 global: true,
             };
-            match self.run_held(def, d, &spec, self.test_step_needs(def, false)) {
+            match self.landing_check(def, d, &spec, self.test_step_needs(def, false)) {
                 Ok(o) if o.stopped.is_some() => out.notes.push(format!(
                     "{name}: the new tests were not run to the end: {}",
                     o.stopped.unwrap_or_default()
@@ -6827,7 +6949,7 @@ impl Runner {
                 limit: self.project().test_timeout,
                 tree: crate::hostedcheck::tree_key(wt),
                 holds: Default::default(),
-                label: String::new(),
+                label: name.clone(),
                 stop: Some({
                     let (d, m) = (d.clone(), members.clone());
                     Arc::new(move || m.forced(&d)) as crate::hostedcheck::StopFn
@@ -6856,12 +6978,23 @@ impl Runner {
                     format!("{s}s")
                 }
             };
-            match self.check_through_outage(
-                def,
-                d,
-                &spec,
-                crate::sched::needs_of(&crate::jobs::build_uses(), None),
-            ) {
+            let known = self.union_files();
+            let result = self.retry_check(&spec, || {
+                let o = self.run_held(
+                    def,
+                    d,
+                    &spec,
+                    crate::sched::needs_of(&crate::jobs::build_uses(), None),
+                )?;
+                if !o.passed && o.stopped.is_none() && env_lint_failure(&o.full, &known) {
+                    // #2491: a registry or network error without a changed file supplies no lint verdict.
+                    return Err(crate::remote::env_err(
+                        &crate::jobs::tail(&o.output, 3).replace('\n', " | "),
+                    ));
+                }
+                Ok(o)
+            });
+            match result {
                 Ok(o) if o.stopped.is_some() => out.notes.push(format!(
                     "{name}: not run to the end: {}",
                     o.stopped.unwrap_or_default()
@@ -6870,61 +7003,11 @@ impl Runner {
                     "{name}: clean ({ran_on}, {})",
                     took(began.elapsed().as_secs())
                 )),
-                Ok(o) if env_lint_failure(&o.full, &self.union_files()) => {
-                    // A registry or network error is the machine's, not a task's (#2491): run
-                    // the lint once more, and when it fails the same way, end the round as a
-                    // service failure, which parks nobody.
-                    let again = self.check_through_outage(
-                        def,
-                        d,
-                        &spec,
-                        crate::sched::needs_of(&crate::jobs::build_uses(), None),
-                    );
-                    match again {
-                        Ok(o2) if o2.stopped.is_some() => out.notes.push(format!(
-                            "{name}: not run to the end: {}",
-                            o2.stopped.unwrap_or_default()
-                        )),
-                        Ok(o2) if o2.passed => out.notes.push(format!(
-                            "{name}: clean on the second run after an environmental failure ({ran_on})"
-                        )),
-                        Ok(o2) if !env_lint_failure(&o2.full, &self.union_files()) => {
-                            out.green = false;
-                            out.failed.insert(name.clone());
-                            *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
-                                lint_files(&o2.full, &self.union_files());
-                            *self.lint_where.lock().unwrap_or_else(|e| e.into_inner()) =
-                                lint_places(&o2.full);
-                            out.notes.push(format!(
-                                "{name}: the batch is not lint clean ({ran_on}){}\n{}",
-                                lint_places(&o2.full),
-                                crate::jobs::tail(&o2.output, 15)
-                            ));
-                        }
-                        Ok(o2) => {
-                            let why = format!(
-                                "{name}: the lint check failed twice for the environment ({ran_on}), not for any task; nobody is blamed: {}",
-                                crate::jobs::tail(&o2.output, 3).replace('\n', " | ")
-                            );
-                            self.fail_service(why.clone());
-                            out.green = false;
-                            out.notes.push(why);
-                            return out;
-                        }
-                        Err(e) => {
-                            let why = format!("{name}: the lint check gave no result: {e}");
-                            self.fail_service(why.clone());
-                            out.green = false;
-                            out.notes.push(why);
-                            return out;
-                        }
-                    }
-                }
                 Ok(o) => {
                     out.green = false;
                     out.failed.insert(name.clone());
                     *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
-                        lint_files(&o.full, &self.union_files());
+                        lint_files(&o.full, &known);
                     *self.lint_where.lock().unwrap_or_else(|e| e.into_inner()) =
                         lint_places(&o.full);
                     out.notes.push(format!(
@@ -7169,7 +7252,7 @@ impl Runner {
                 limit: self.project().test_timeout,
                 tree: crate::hostedcheck::tree_key(wt),
                 holds: Default::default(),
-                label: String::new(),
+                label: name.clone(),
                 stop: stoppable.then(|| {
                     let (d, m, name) = (d.clone(), members.clone(), name.clone());
                     Arc::new(move || m.stop(&d, &name)) as crate::hostedcheck::StopFn
@@ -7195,23 +7278,25 @@ impl Runner {
                 }
             };
             let mut ran_on = ran_on;
-            let mut result = self.check_through_outage(def, d, &spec, floor_needs.clone());
-            // #962: no GitHub runner took the floor build within the outage limit, three times
-            // over. A build is the same anywhere, so it is built on this Mac rather than failing
-            // the batch for GitHub's queue.
-            if !here
-                && !crate::place::coordinator_only(d)
-                && result
-                    .as_ref()
-                    .is_err_and(|e| crate::hostedcheck::is_outage(e))
-            {
-                out.notes.push(format!(
-                    "{name}: no GitHub runner took the build of {what}; building it on this Mac"
-                ));
-                ran_on = "on this Mac".to_string();
-                let local = mk(format!("{prefix}-floor-{name}-here"), false);
-                result = self.check_through_outage(def, d, &local, floor_needs);
-            }
+            let result = self.retry_check(&spec, || {
+                let result = self.run_held(def, d, &spec, floor_needs.clone());
+                // #962: preserve the build floor's fallback for a GitHub outage when this Mac
+                // can run builds. A pickup wait still follows the check's placement rules.
+                if !here
+                    && !crate::place::coordinator_only(d)
+                    && result
+                        .as_ref()
+                        .is_err_and(|e| crate::hostedcheck::is_outage(e))
+                {
+                    out.notes.push(format!(
+                        "{name}: no GitHub runner took the build of {what}; building it on this Mac"
+                    ));
+                    ran_on = "on this Mac".to_string();
+                    let local = mk(format!("{prefix}-floor-{name}-here"), false);
+                    return self.run_held(def, d, &local, floor_needs.clone());
+                }
+                result
+            });
             match result {
                 Ok(o) if o.stopped.is_some() => out.notes.push(format!(
                     "{name}: {what} not built to the end: {}",
@@ -7306,50 +7391,96 @@ impl Runner {
         )))
     }
 
-    /// Run a check that may go to GitHub. A run GitHub does not take or fails waits again at
-    /// the batch's landing rank, and three such failures in a row are an error (#822). When
-    /// GitHub would not take the run at all (a refused push or dispatch), wait (charged to no
-    /// task) and run it again, for up to [`OUTAGE_LIMIT_S`]; only then is it an error (#772).
-    /// The caller raises an error as a service failure.
-    fn check_through_outage(
+    fn landing_check(
         &self,
         def: &mason_definition::Definition,
         d: &Arc<Daemon>,
         spec: &crate::hostedcheck::CheckSpec,
         local: mason_scheduler::Needs,
     ) -> Result<crate::hostedcheck::CheckOutcome, String> {
-        let key = self.alert_key("service");
-        let r = retry_outage(
-            || {
-                if let Some(note) = spec.stop.as_ref().and_then(|f| f()) {
-                    return Ok(crate::hostedcheck::CheckOutcome {
-                        passed: false,
-                        timed_out: false,
-                        output: String::new(),
-                        full: String::new(),
-                        id: String::new(),
-                        stopped: Some(note),
-                        phase: None,
-                    });
+        self.retry_check(spec, || self.run_held(def, d, spec, local.clone()))
+    }
+
+    /// Retry only the check that gave no verdict. After three reruns the same batch is held
+    /// with its worktrees and results, and probes for recovery without holding a runner lease.
+    fn retry_check(
+        &self,
+        spec: &crate::hostedcheck::CheckSpec,
+        mut run: impl FnMut() -> Result<crate::hostedcheck::CheckOutcome, String>,
+    ) -> Result<crate::hostedcheck::CheckOutcome, String> {
+        const ENV_RERUNS: u32 = 3;
+        let d = &self.d;
+        let mut misses: u32 = 0;
+        let mut held = None;
+        let mut retry_at = Instant::now();
+        loop {
+            if let Some(note) = spec.stop.as_ref().and_then(|f| f()) {
+                return Ok(crate::hostedcheck::CheckOutcome {
+                    passed: false,
+                    timed_out: false,
+                    output: String::new(),
+                    full: String::new(),
+                    id: String::new(),
+                    stopped: Some(note),
+                    phase: None,
+                });
+            }
+            if misses > 0 {
+                if d.is_shutting_down() || self.yield_now() {
+                    self.yielded
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(
+                        "the wait for the check ended for a daemon update or shutdown".into(),
+                    );
                 }
-                self.run_held(def, d, spec, local.clone())
-            },
-            |waited, why| {
-                self.d.landing.raise(
-                    self.pid,
-                    &key,
-                    "landing",
-                    &format!(
-                        "{}: waiting for GitHub: {why} (waited {waited} s)",
-                        self.project().id
-                    ),
-                );
-                self.alive(OUTAGE_STEP_S);
-            },
-            |s| self.nap(s),
-        );
-        self.d.landing.clear(self.pid, &key);
-        r
+                if self.member_tasks.iter().all(|t| self.left(t.0)) {
+                    self.yielded
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(
+                        "every task of the batch left landing while the check waited".into(),
+                    );
+                }
+            }
+            let left = retry_at.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                crate::bg::sleep(left.min(crate::node_exec::poll_interval()));
+                continue;
+            }
+            match run() {
+                Err(e)
+                    if crate::remote::environmental(&e).is_some()
+                        || crate::hostedcheck::is_outage(&e) =>
+                {
+                    let why = crate::remote::environmental(&e)
+                        .or_else(|| e.strip_prefix(crate::hostedcheck::OUTAGE_PREFIX))
+                        .unwrap_or(&e);
+                    let label = if spec.label.is_empty() {
+                        "check"
+                    } else {
+                        &spec.label
+                    };
+                    let message = if why.contains("pickup deadline")
+                        || why.contains("no node or GitHub runner")
+                    {
+                        crate::hostedcheck::placement_wait_line(d, spec)
+                    } else {
+                        format!("{label}: waiting to rerun the check ({why})")
+                    };
+                    self.say(&message);
+                    self.alive(d.cfg.env_retry.as_secs().max(1));
+                    misses = misses.saturating_add(1);
+                    if misses > ENV_RERUNS && held.is_none() {
+                        held = Some(WaitingCheck::start(
+                            self,
+                            &format!("{message}; {why}; the batch's run results are kept"),
+                        ));
+                    }
+                    retry_at = Instant::now()
+                        + crate::remote::env_backoff(d.cfg.env_retry, (misses - 1).min(ENV_RERUNS));
+                }
+                r => return r,
+            }
+        }
     }
 
     /// Note why the batch cannot go on; it ends with this reason.
@@ -7494,7 +7625,10 @@ impl Runner {
                 crate::remote::Grant::attached(),
             ),
         };
-        let out = crate::hostedcheck::run(d, spec, &grant);
+        let out = crate::hostedcheck::run_observed(d, spec, None, &grant, &|message| {
+            self.say(message);
+            self.alive(crate::node_exec::poll_interval().as_secs().max(1));
+        });
         drop(grant);
         drop(lease);
         out
@@ -12082,6 +12216,66 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    fn lane_map() -> (mason_testing::ImpactMap, Vec<String>) {
+        let e = |g: &str, v: &[&str]| (g.to_string(), v.iter().map(|s| s.to_string()).collect());
+        let m = mason_testing::ImpactMap {
+            entries: vec![
+                e("crates/**", &["cargo-workspace", "clippy"]),
+                e("scripts/exit/**", &["cargo-workspace", "exit-scripts"]),
+                e("docs/**", &["cargo-workspace"]),
+                e("clients/swift/**", &["swift-clients"]),
+                e(
+                    "clients/features.toml",
+                    &["client-conformance", "swift-clients"],
+                ),
+            ],
+            overrides: vec![],
+        };
+        let all = [
+            "cargo-workspace",
+            "clippy",
+            "exit-scripts",
+            "swift-clients",
+            "client-conformance",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        (m, all)
+    }
+
+    fn lane(paths: &[&str], new: &[&str]) -> plan::Lane {
+        let (m, all) = lane_map();
+        let p: Vec<String> = paths.iter().map(|s| s.to_string()).collect();
+        lane_of_paths(&p, &m, &all, |x| new.contains(&x))
+    }
+
+    #[test]
+    fn own_new_files_with_swift_are_the_clients_lane() {
+        let own = [
+            "docs/stages/s1.md",
+            "docs/decisions/0001-x.md",
+            "scripts/exit/s1.sh",
+        ];
+        let mut paths = vec!["clients/swift/App.swift"];
+        paths.extend(own);
+        assert_eq!(lane(&paths, &own), plan::Lane::Clients);
+    }
+
+    #[test]
+    fn an_edited_exit_script_features_or_a_crate_path_is_the_rust_lane() {
+        let own = ["docs/stages/s1.md", "scripts/exit/s1.sh"];
+        for extra in [
+            "scripts/exit/s9.sh",
+            "clients/features.toml",
+            "crates/core/src/a.rs",
+        ] {
+            let mut paths = vec!["clients/swift/App.swift", extra];
+            paths.extend(own);
+            assert_eq!(lane(&paths, &own), plan::Lane::Rust, "{extra}");
+        }
+    }
+
     #[test]
     fn the_batch_note_lists_what_the_batch_held_back() {
         let mut rows = vec![];
@@ -12398,6 +12592,7 @@ mod tests {
             ready_at: clock.saturating_sub(age_s),
             footprint: Footprint::default(),
             apart_from: Default::default(),
+            lane: Default::default(),
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
