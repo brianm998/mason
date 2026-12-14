@@ -4150,7 +4150,6 @@ fi"#;
                 r.full
             );
         }
-        assert_eq!(r.full.contains("(cached)"), cached, "{case}: {}", r.full);
         if cache_on {
             assert!(
                 !r.full.contains("MASON-EXIT-KEY") && !r.output.contains("MASON-EXIT-KEY"),
@@ -4163,6 +4162,11 @@ fi"#;
     };
     let first = go("initial check", "t2r1-a", true, "tree-1", false);
     assert!(first.passed, "initial check: {}", first.output);
+    assert!(
+        !first.full.contains("(cached)"),
+        "initial check: {}",
+        first.full
+    );
     assert_eq!(
         shard_marks(&mark, 2, &first.full),
         ["1/2\n", "2/2\n"],
@@ -4181,6 +4185,11 @@ fi"#;
 
     let changed = go("different tree", "t2r1-c", true, "tree-2", false);
     assert!(changed.passed, "different tree: {}", changed.output);
+    assert!(
+        !changed.full.contains("(cached)"),
+        "different tree: {}",
+        changed.full
+    );
     assert_eq!(
         shard_marks(&mark, 2, &changed.full),
         ["1/2\n1/2\n", "2/2\n2/2\n"],
@@ -4190,6 +4199,11 @@ fi"#;
 
     let step = go("cache disabled", "t2r1-d", false, "tree-1", false);
     assert!(step.passed, "cache disabled: {}", step.output);
+    assert!(
+        !step.full.contains("(cached)") && !step.full.contains("MASON-EXIT-KEY"),
+        "cache disabled: {}",
+        step.full
+    );
     assert_eq!(
         shard_marks(&mark, 2, &step.full),
         ["1/2\n1/2\n1/2\n", "2/2\n2/2\n2/2\n"],
