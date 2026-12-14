@@ -128,7 +128,7 @@ impl Mapping {
                 ((Deep, Low), Entry::of(None, Some("low"))),
                 ((Deep, Medium), Entry::of(None, Some("medium"))),
                 ((Deep, High), Entry::of(None, Some("high"))),
-                ((Light, Low), Entry::of(None, Some("minimal"))),
+                ((Light, Low), Entry::of(None, Some("low"))),
                 ((Light, Medium), Entry::of(None, Some("low"))),
                 ((Light, High), Entry::of(None, Some("medium"))),
             ],
@@ -584,7 +584,7 @@ mod tests {
             &Mapping::builtin("codex"),
             &[],
         );
-        assert_eq!((c.model, c.effort.as_deref()), (None, Some("minimal")));
+        assert_eq!((c.model, c.effort.as_deref()), (None, Some("low")));
     }
 
     #[test]

@@ -25,7 +25,7 @@ class TaskNumberLinksTest {
     @Test fun aBatchLineLinksOnlyItsTasks() {
         val b = mason.v1.BatchLine(id = 390, project = "mason", phase = "verifying", tasks = listOf(579), parked = listOf(567))
         val text = batchText(b)
-        assertTrue(text.startsWith("Batch #390 mason verifying: #579"), text)
+        assertTrue(text.startsWith("Batch #390 · 1 task mason verifying: #579"), text)
         assertEquals(listOf("#579" to "task:579"), linkTargets(linked(text.substringBefore(", parked"), setOf(579, 390))))
     }
 

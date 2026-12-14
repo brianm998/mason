@@ -112,6 +112,7 @@ fn file_task(
         route: None,
         explore_returns: 0,
         approved: false,
+        approved_text: None,
         force_explore: false,
         refine: None,
         split_into: vec![],
@@ -159,6 +160,7 @@ fn name(k: &EventKind) -> &'static str {
         StepFailed { .. } => "StepFailed",
         Retried { .. } => "Retried",
         Repinned { .. } => "Repinned",
+        HeldBehind { .. } => "HeldBehind",
         ExploreAnyway { .. } => "ExploreAnyway",
         Canceled { .. } => "Canceled",
         ClosedNoChange { .. } => "ClosedNoChange",
@@ -173,6 +175,7 @@ fn name(k: &EventKind) -> &'static str {
         Reopened { .. } => "Reopened",
         TrackerEdited { .. } => "TrackerEdited",
         ReleaseBuildCreated { .. } => "ReleaseBuildCreated",
+        ReleaseCiOverrideRecorded { .. } => "ReleaseCiOverrideRecorded",
         ReleaseStepStarted { .. } => "ReleaseStepStarted",
         ReleaseStepDone { .. } => "ReleaseStepDone",
         ReleaseStepFailed { .. } => "ReleaseStepFailed",
@@ -302,6 +305,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | IntakeDecided { .. }
         | Tick => None,
         ReleaseBuildCreated { .. }
+        | ReleaseCiOverrideRecorded { .. }
         | ReleaseStepStarted { .. }
         | ReleaseStepDone { .. }
         | ReleaseStepFailed { .. }
@@ -342,6 +346,7 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
         | StepFailed { task, .. }
         | Retried { task, .. }
         | Repinned { task, .. }
+        | HeldBehind { task, .. }
         | ExploreAnyway { task, .. }
         | ApprovedRefined { task }
         | RefineMarked { task, .. }
@@ -365,6 +370,12 @@ fn release_key(k: &EventKind) -> Option<(ProjectId, &str, u64)> {
     use EventKind::*;
     match k {
         ReleaseBuildCreated {
+            project,
+            train,
+            build,
+            ..
+        }
+        | ReleaseCiOverrideRecorded {
             project,
             train,
             build,
@@ -683,6 +694,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             let t = w.tasks.get_mut(task).expect("exists");
             t.state = S::Queued;
             t.approved = true;
+            t.approved_text = Some((t.title.clone(), t.body.clone()));
         }
         E::ApprovedRefined { task } => {
             let from = get(w, *task)?.state;
@@ -692,6 +704,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             let t = w.tasks.get_mut(task).expect("exists");
             t.state = S::Queued;
             t.approved = true;
+            t.approved_text = Some((t.title.clone(), t.body.clone()));
             t.explored = true;
             t.refine = None;
         }
@@ -718,7 +731,9 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                     w, fx, project, &p.title, &p.body, p.priority, trust, true, false, &blockers,
                     None,
                 )?;
-                w.tasks.get_mut(&id).expect("exists").approved = true;
+                let kid = w.tasks.get_mut(&id).expect("exists");
+                kid.approved = true;
+                kid.approved_text = Some((kid.title.clone(), kid.body.clone()));
                 made.push(id);
             }
             let t = w.tasks.get_mut(parent).expect("exists");
@@ -841,6 +856,25 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             fx.push(Effect::ReleaseLeases { task: *task });
             w.tasks.get_mut(task).expect("exists").explore_returns += 1;
             w.enter(*task, S::Exploring, to_step, fx); // no failure charged
+        }
+        E::HeldBehind { task, blocker, .. } => {
+            let from = get(w, *task)?.state;
+            get(w, *blocker)?;
+            if !matches!(from, S::Exploring | S::Developing) {
+                return Err(illegal(from, k));
+            }
+            if let Some(path) = would_cycle(w, *task, *blocker) {
+                return Err(ReduceError::BlockerCycle(path));
+            }
+            if w.leave(*task, StepOutcome::Superseded) {
+                fx.push(Effect::StopStepHost { task: *task });
+            }
+            fx.push(Effect::ReleaseLeases { task: *task });
+            w.waits.remove(task);
+            let t = w.tasks.get_mut(task).expect("exists");
+            t.blockers.insert(*blocker);
+            t.needed.insert(*blocker);
+            t.state = S::Queued;
         }
         E::ExploreAnyway { task, step } => {
             let t = get(w, *task)?;
@@ -1178,6 +1212,12 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             t.title = title.clone();
             t.body = body.clone();
             t.priority = *priority;
+            // The owner's own edits (and CI watch's) arrive here; outside text after
+            // approval is held back by the tracker poll, so the pin follows what is
+            // applied.
+            if t.approved_text.is_some() {
+                t.approved_text = Some((t.title.clone(), t.body.clone()));
+            }
         }
         E::ReleaseBuildCreated {
             project,
@@ -1223,6 +1263,7 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                     landed: *landed,
                     incoming: *incoming,
                     log_path: log_path.clone(),
+                    ci_override: String::new(),
                     created_at: w.now,
                     steps: vec![],
                     runs: vec![],
@@ -1241,6 +1282,11 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
                     observed: String::new(),
                 },
             );
+        }
+        E::ReleaseCiOverrideRecorded { reason, .. } => {
+            let id = release_id(w, k)?;
+            let r = w.releases.get_mut(&id).expect("found");
+            r.ci_override = reason.clone();
         }
         E::ReleaseStepStarted { step, .. }
         | E::ReleaseStepDone { step, .. }

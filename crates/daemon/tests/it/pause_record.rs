@@ -88,7 +88,17 @@ fn a_pause_through_ws_records_the_actor_and_the_monitor() {
         "{}",
         r[0].detail
     );
-    assert!(r[0].detail.ends_with(" UTC"), "{}", r[0].detail);
+    // Local time, "UTC" only on a UTC machine: the text ends in a clock time or "UTC".
+    assert!(
+        r[0].detail.ends_with(" UTC")
+            || r[0]
+                .detail
+                .rsplit(' ')
+                .next()
+                .is_some_and(|t| t.contains(':')),
+        "{}",
+        r[0].detail
+    );
 }
 
 #[test]
