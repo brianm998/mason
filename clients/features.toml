@@ -751,6 +751,15 @@ ios = "done"
 android = "n/a"
 android_reason = "A phone has no side panel to drag wider: the sidebar is its own screen"
 
+[feature.sidebar-toggle]
+description = "The left panel is hidden and shown again by a sidebar button at the leading edge of the top bar and by View > Hide Sidebar / Show Sidebar (Ctrl+Cmd+S on a Mac, Ctrl+B elsewhere); the choice and the panel width are remembered, and a tile click or search shows the panel first"
+swift = "done"
+compose = "done"
+ios = "n/a"
+android = "n/a"
+platform_reason = "The iPad's NavigationSplitView already has the system sidebar button and the iPhone has no sidebar"
+android_reason = "A phone has no side panel: the sidebar is its own screen"
+
 [feature.phone-tab-layout]
 description = "On an iPhone the app is a tab bar (Home, Tasks, Landing, More) with search and an attention badge on the tab"
 swift = "n/a"
