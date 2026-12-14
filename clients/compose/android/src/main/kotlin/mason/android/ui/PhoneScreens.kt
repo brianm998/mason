@@ -230,7 +230,7 @@ private fun LandingPage(model: MonitorModel) {
     if (l.batches.isNotEmpty()) {
         Heading("Batches")
         for (b in l.batches) {
-            Text("Batch #${b.id} ${b.phase}${if (b.running) " (running)" else ""}: ${b.tasks.joinToString(" ") { "#$it" }}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
+            Text("Batch #${b.id} · ${mason.monitor.LandingCards.batchSizeText(b)} ${b.phase}${if (b.running) " (running)" else ""}: ${b.tasks.joinToString(" ") { "#$it" }}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
             LandNowButton(model, LandNowTarget.Batch(b.id), model.canLandNow(b))
         }
     }
