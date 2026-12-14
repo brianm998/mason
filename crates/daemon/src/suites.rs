@@ -1021,6 +1021,7 @@ fn off_machine_until_placed(
                     d,
                     project,
                     crate::nodes::refusal_key(&sw.name, &sw.command),
+                    crate::placetimes::is_whole(&sw.command, cmd, false),
                     r.ran_ms,
                     r.timed_out,
                     r.ran_on.as_deref().unwrap_or(""),
