@@ -1974,6 +1974,27 @@ fn missing_results_why(file: &str, err: &str, ran: &Ran) -> String {
 
 /// [`judge_ran`], reading the output with `plugin` when the suite names a parser plugin
 /// (`Who::plugin_parser`). The verdict is judged from the cases exactly as for a built-in parser.
+/// The "Compiler errors" block of a red that names no test: every distinct error line of the
+/// whole output (up to 20, each with the line after it), so the agent sees what the tail hides.
+/// `cut_log` is the full log's file when the output held here is only a tail (a GitHub run).
+fn compiler_errors_block(output: &str, cut_log: Option<&Path>) -> String {
+    let errors = basered::compiler_errors(output, 20);
+    let mut b = String::new();
+    if !errors.is_empty() {
+        b.push_str(&format!("Compiler errors:\n{errors}\n"));
+    }
+    if let Some(p) = cut_log {
+        b.push_str(&format!(
+            "(This output is cut to its tail; the full log is `{}`: `Read` it for the errors above the tail.)\n",
+            p.display()
+        ));
+    }
+    if !b.is_empty() {
+        b.push('\n');
+    }
+    b
+}
+
 fn judge_ran_with(suite: &Suite, ran: &Ran, cwd: &Path, plugin: Option<&PluginParse>) -> Judged {
     // A tree the stall watcher killed is red for that reason, whatever the partial
     // output parses to.
@@ -4599,6 +4620,13 @@ fn run_suite(
                                 if e.is_empty() { why.clone() } else { e },
                             )
                         });
+                        if red.is_some() {
+                            let full = ran
+                                .ran_on
+                                .is_some()
+                                .then(|| who.log_dir.join(format!("{id}.log")));
+                            extra.push_str(&compiler_errors_block(&j.output, full.as_deref()));
+                        }
                         SuiteRun::Product {
                             feedback: out(&extra),
                             red,
@@ -14058,5 +14086,28 @@ mod landing_exit_tests {
             .starts_with("MASON_EXIT_ONLY='scripts/exit/s1.sh' "));
         assert!(s.narrowed);
         assert_eq!(s.min_tests, 1);
+    }
+}
+
+#[cfg(test)]
+mod compiler_errors_block_tests {
+    use super::*;
+
+    #[test]
+    fn a_swiftpm_compile_failure_shows_its_error_before_the_tail() {
+        let mut log = String::from("[1/9] Compiling StarCore\nSources/StarCore/A.swift:12:9: error: expression is 'async' but is not marked with 'await'\n  foo()\n");
+        for i in 0..300 {
+            log.push_str(&format!("[{i}] Compiling file{i}\n"));
+        }
+        log.push_str("error: fatalError\n");
+        let tail = crate::jobs::tail(&log, 40);
+        assert!(!tail.contains("not marked with 'await'"));
+        let block = compiler_errors_block(&log, None);
+        assert_eq!(block.matches("not marked with 'await'").count(), 1);
+        assert!(block.starts_with("Compiler errors:\n"));
+        assert!(!block.contains("full log"));
+        let cut = compiler_errors_block(&log, Some(Path::new("/logs/x.log")));
+        assert!(cut.contains("`/logs/x.log`"));
+        assert_eq!(compiler_errors_block("ok\n", None), "");
     }
 }
