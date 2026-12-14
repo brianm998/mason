@@ -74,6 +74,7 @@ pub mod drainfill;
 pub mod earlyred;
 pub mod editor;
 pub mod edits;
+pub mod effort_refusal;
 pub mod exhausted;
 pub mod exitcov;
 pub mod exitcov_job;
