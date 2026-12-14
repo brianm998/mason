@@ -65,6 +65,8 @@ public final class MonitorModel {
     public let disk: DiskModel
     public var taskDetail: TaskDetailView? { didSet { linkRevision &+= 1 } }
     public var landing: LandingView?
+    /// The project to reveal on the next visit from the Home preview.
+    public var landingFocus: String?
     public var landed: LandedView?
     /// The Timeline page's view (#2621); sent only while that page shows.
     public var timeline: Mason_V1_TimelineView?
@@ -123,6 +125,9 @@ public final class MonitorModel {
     public var lanStatus: LanStatus?
     public var devices: DeviceList?
     public var pairOffer: PairOffer?
+    /// Set when this monitor's Allow on a pairing request succeeded: the role the "Pair a device"
+    /// sheet opens with, over the code this monitor then issues. Nil when no such sheet is open.
+    public var pairSheetRole: String?
     public var devicesNotice: String?
     /// The high-frequency state (last sequence number, live log, clock offset) lives in its own
     /// object, so a change to it redraws only the views that show it, never the sidebar rows.
@@ -214,6 +219,8 @@ public final class MonitorModel {
     /// Puts the finished build (a path on this machine) in place, launches it and quits.
     /// Only the desktop app sets this; a phone has no way to replace itself.
     @ObservationIgnored public var onInstall: ((String) -> Void)?
+    /// The App Store build never updates itself (the store does) and copies the Open session line.
+    @ObservationIgnored public var flavour: Flavour = .direct
     /// The daemon said this monitor's build is on its way.
     @ObservationIgnored private var monitorAsked = false
     /// The connection is to a daemon on this machine, so a path it gives is one we can open.
@@ -226,7 +233,7 @@ public final class MonitorModel {
     /// Has this monitor's own source changed on the update channel? Never for a build
     /// nobody stamped, so development builds do not nag.
     public var updateAvailable: Bool {
-        guard canAct, localDaemon, onInstall != nil, ownVersion != "dev", let b = monitorBuild else { return false }
+        guard canAct, localDaemon, flavour.installAllowed, onInstall != nil, ownVersion != "dev", let b = monitorBuild else { return false }
         return !b.latest.isEmpty && b.latest != ownVersion
     }
     /// The commit a monitor update would go to.
@@ -646,11 +653,18 @@ public final class MonitorModel {
     private func navigate(_ f: (inout NavHistory, Double) -> Void) {
         let before = history.visit
         f(&history, liveScroll)
-        if history.visit != before { liveScroll = history.restore }
+        if history.visit != before {
+            liveScroll = history.restore
+            if page != .landing { landingFocus = nil }
+        }
         subscribe?()
     }
 
     public func go(_ p: Page) { navigate { $0.go(p, scroll: $1) } }
+    public func openLanding(project: String) {
+        landingFocus = project
+        go(.landing)
+    }
     public func goBack() { navigate { $0.goBack(scroll: $1) } }
     public func goForward() { navigate { $0.goForward(scroll: $1) } }
     public func goHome() { navigate { $0.goHome(scroll: $1) } }
@@ -1147,7 +1161,7 @@ public final class MonitorModel {
 
     func launchSession(_ task: UInt64, anyway: Bool) {
         let argv = OpenSession.argv(cli: cliPath, task: task, anyway: anyway)
-        if launcher?(argv) == true { return }
+        if flavour.openSessionAction == .launch, launcher?(argv) == true { return }
         let line = OpenSession.commandLine(cli: cliPath, task: task, anyway: anyway)
         copier?(line)
         sessionNotice = OpenSession.copiedNotice(line)
@@ -1454,6 +1468,8 @@ public final class MonitorModel {
         raw("POST", "/pair/codes", json: "{\"role\":\"\(role)\"}", id: "pair-code")
     }
     public func closePairing() { pairOffer = nil }
+    /// The sheet a pairing request's Allow opened was dismissed.
+    public func closePairSheet() { pairSheetRole = nil; pairOffer = nil }
     public func revokeDevice(_ id: UInt64) {
         devicesNotice = nil
         raw("POST", "/devices/\(id)/revoke", json: "{}", id: "device-revoke:\(id)")
@@ -1986,6 +2002,15 @@ public final class MonitorModel {
         if r.id == "settings", r.ok { settings = SettingsSnapshot(json: r.json) }
         if r.id == "lan", r.ok { lanStatus = LanStatus(json: r.json) }
         if r.id == "devices", r.ok { devices = DeviceList(json: r.json) }
+        if r.id.hasPrefix("pair-allow:") {
+            if r.ok {
+                // The request is a doorbell: this monitor makes the code and shows the QR.
+                let role = String(r.id.dropFirst("pair-allow:".count))
+                pairSheetRole = role == "owner" ? "owner" : "viewer"
+                issuePairCode(role: pairSheetRole ?? "viewer")
+            } else { devicesNotice = r.error }
+        }
+        if r.id == "pair-mute" { devicesNotice = r.ok ? PairRequest.mutedNotice : r.error }
         if r.id == "pair-code" {
             if r.ok {
                 pairOffer = PairOffer(json: r.json, nowMs: UInt64(Date().timeIntervalSince1970 * 1000))

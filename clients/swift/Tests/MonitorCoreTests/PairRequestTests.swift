@@ -71,14 +71,61 @@ final class PairRequestTests: XCTestCase {
         XCTAssertNil(s.error)
 
         _ = s.beginRequest(service)
-        s.requestAnswered(code: "12345678")
+        s.requestAnswered(.allowed(role: "viewer"))
         XCTAssertFalse(s.waiting)
-        XCTAssertEqual(s.code, "12345678")
-        XCTAssertTrue(s.canSubmit, "the code pairs through the ordinary path")
+        XCTAssertEqual(s.path, .scan)
+        XCTAssertEqual(s.notice, "Allowed. Scan the QR code now showing on your Mac.")
+        XCTAssertEqual(s.code, "")
+        XCTAssertFalse(s.canSubmit, "no code comes back; the QR carries it")
 
         _ = s.beginRequest(service)
         s.requestFailed(PairingError.refused(403, "no"))
         XCTAssertFalse(s.waiting)
         XCTAssertEqual(s.error, "The owner declined this request.")
+    }
+
+    func testAnAnswerWithACodeIsNeverUsedAndSaysToUpdate() {
+        XCTAssertEqual(PairRequest.answer(["code": "12345678", "role": "owner"]), .updateNeeded)
+        XCTAssertEqual(PairRequest.answer(["allowed": true, "scan": true, "code": "12345678"]), .updateNeeded)
+        XCTAssertEqual(PairRequest.answer(["allowed": true, "scan": true, "role": "owner"]), .allowed(role: "owner"))
+        XCTAssertNil(PairRequest.answer([:]))
+        var s = PairingScreenState()
+        _ = s.beginRequest(service)
+        s.requestAnswered(.updateNeeded)
+        XCTAssertEqual(s.path, .scan)
+        XCTAssertEqual(s.code, "")
+        XCTAssertFalse(s.canSubmit)
+        XCTAssertEqual(s.error, "Update MASON on the Mac, then scan the QR code from Settings > Devices > Pair a device…")
+    }
+
+    func testTheScanAndNearbyHelpStrings() {
+        XCTAssertTrue(PairingScreenState.scanHelp.contains("MASON > Settings > Devices > Pair a device…"))
+        XCTAssertTrue(PairingScreenState.scanHelp.contains("`mason pair`"))
+        XCTAssertTrue(PairingScreenState.noCameraText.contains(PairingScreenState.scanHelp))
+        XCTAssertNil(PairingScreenState.nearbyHelp(found: 0, lookedSeconds: 1))
+        XCTAssertNil(PairingScreenState.nearbyHelp(found: 2, lookedSeconds: 30))
+        XCTAssertEqual(PairingScreenState.nearbyHelp(found: 0, lookedSeconds: 6),
+                       "Nothing found? LAN access may be off: turn it on in MASON Settings > Devices on the Mac.")
+    }
+
+    func testAllowIssuesACodeAndOpensTheSheetWithTheChosenRole() {
+        let m = model(owner: true)
+        var sent: [Mason_V1_Command] = []
+        m.sender = { sent.append($0) }
+        m.allowPairRequest(id: 7, role: "viewer")
+        XCTAssertEqual(sent.last?.raw.path, "/pair/requests/7/allow")
+        XCTAssertNil(m.pairSheetRole, "not before the daemon says the allow worked")
+        var r = Mason_V1_CommandResult()
+        r.id = sent.last?.id ?? ""
+        r.ok = true
+        m.handle(result: r)
+        XCTAssertEqual(m.pairSheetRole, "viewer")
+        XCTAssertEqual(sent.last?.raw.path, "/pair/codes")
+        XCTAssertEqual(sent.last?.raw.json, "{\"role\":\"viewer\"}")
+        m.closePairSheet()
+        XCTAssertNil(m.pairSheetRole)
+        XCTAssertEqual(PairRequest.allowCommandID(role: "viewer"), "pair-allow:viewer")
+        XCTAssertEqual(PairRequest.muteBody(minutes: 60), "{\"minutes\":60}")
+        XCTAssertEqual(PairRequest.mutePath, "/pair/requests/mute")
     }
 }

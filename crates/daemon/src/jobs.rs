@@ -7996,6 +7996,10 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
     if let Some(u) = &report.usage {
         crate::usage::record_snapshot(&c.d, &c.project.account, u);
     }
+    if let Some((asked, used, _)) = report.effort_retries.first() {
+        crate::effort_refusal::note(&c.project.account, asked, used);
+        crate::attention::sync_alerts(&c.d);
+    }
     if let Some(key) = &spec.run_key {
         // The model as the stream reported it, else the one asked for.
         let reported =
@@ -8583,6 +8587,12 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                 return;
             }
             c.green();
+        }
+        StepEnd::ExplorationRequested { reason }
+            if matches!(c.state, State::Exploring | State::Developing)
+                && hold_behind_named(c, task, &reason) =>
+        {
+            // Parked in the queue behind the unlanded task; the return is not counted (#2672).
         }
         StepEnd::ExplorationRequested { reason } => match c.def.first_in(State::Exploring) {
             Some(_)
@@ -9181,9 +9191,13 @@ fn read_whole_log(path: &Path) -> Option<String> {
 /// flake, as the suites path does; the step's name stands for the suite.
 fn record_flaky(c: &Ctx, tests: &[String], except: &[String]) {
     for t in tests.iter().filter(|t| !except.contains(t)) {
-        let _ =
-            c.d.store
-                .record_flaky(&c.step.name, t, c.task.0, crate::daemon::now_ms());
+        let _ = c.d.store.record_flaky_in(
+            &c.step.name,
+            t,
+            c.task.0,
+            c.d.task_project_name(c.task).as_deref(),
+            crate::daemon::now_ms(),
+        );
     }
     let flaked: Vec<String> = tests
         .iter()
@@ -11387,4 +11401,34 @@ fn reasked_card(
         problems: vec![],
         multi_select: false,
     }
+}
+
+/// An agent that asks to go back to exploring because a task of the same project has not landed
+/// yet: the task waits behind it instead (#2672). True when the hold was emitted.
+fn hold_behind_named(c: &Ctx, task: TaskId, reason: &str) -> bool {
+    let Ok(w) = c.d.world() else { return false };
+    let Some(t) = w.tasks.get(&task) else {
+        return false;
+    };
+    let mut ids = crate::afterhint::after_ids(reason);
+    for n in crate::afterhint::body_hint(&t.body) {
+        if reason.contains(&n.to_string()) && !ids.contains(&n) {
+            ids.push(n);
+        }
+    }
+    let skip: Vec<TaskId> = std::iter::once(task)
+        .chain(t.blockers.iter().copied())
+        .collect();
+    let Some(blocker) = crate::afterhint::unlanded(&w, t.project, &ids, &skip)
+        .first()
+        .copied()
+    else {
+        return false;
+    };
+    drop(w);
+    c.emit(EventKind::HeldBehind {
+        task,
+        blocker,
+        reason: reason.to_string(),
+    })
 }

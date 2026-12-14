@@ -4476,10 +4476,11 @@ fn run_suite(
                         // auto-quarantine inputs (#1499).
                         let (not_run, tests) = split_not_run(tests);
                         for t in &tests {
-                            let _ = d.store.record_flaky(
+                            let _ = d.store.record_flaky_in(
                                 &suite.name,
                                 t,
                                 who.task.map_or(0, |t| t.0 .0),
+                                Some(&who.project),
                                 now_ms(),
                             );
                         }
@@ -4742,6 +4743,31 @@ fn failure_tail(output: &str, tests: &[String]) -> String {
     tail(output, 30)
 }
 
+/// `tail` with each failing exit script's first output line next to its name, so a reader can tell
+/// an outage from a real red without the whole log.
+fn with_first_errors(tail: String, output: &str, tests: &[String]) -> String {
+    let lines: Vec<String> = tests
+        .iter()
+        .filter_map(|t| {
+            let block = crate::net::script_block(output, t);
+            let first = block
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())?
+                .chars()
+                .take(200)
+                .collect::<String>();
+            Some(format!("{t}: {first}"))
+        })
+        .take(20)
+        .collect();
+    if lines.is_empty() {
+        tail
+    } else {
+        format!("{}\n{tail}", lines.join("\n"))
+    }
+}
+
 /// How each of `tests` failed: `(test, first error)`. The message of the parsed failure when it
 /// says more than "failed", else the first error in the test's own `---- name stdout ----`
 /// block (a panic line is joined with the message under it). Empty when none can be read.
@@ -4816,7 +4842,7 @@ fn record_known_red(
     let Some(pid) = who.d.project_id_by_name(&who.project) else {
         return String::new();
     };
-    let tail = failure_tail(output, tests);
+    let tail = with_first_errors(failure_tail(output, tests), output, tests);
     let seen = crate::basecheck::Seen {
         project: pid,
         project_name: &who.project,
@@ -4828,7 +4854,7 @@ fn record_known_red(
         run: ran_on.filter(|r| r.contains("GitHub")),
         follows: None,
     };
-    let fixes = crate::basecheck::record_red_with_errors(&who.d, &suite.name, &seen, tests, errors);
+    let fixes = crate::basecheck::record_red_in(&who.d, &suite.name, &seen, tests, errors, output);
     let named: Vec<String> = fixes
         .iter()
         .filter_map(|(t, f)| f.as_ref().map(|f| format!("{t}: {}", f.text())))
@@ -5322,6 +5348,10 @@ fn narrow_step(
     // The exit scripts of a task's test step are its own (decision 1762), not the coverage map's.
     if let Some(own) = exit_own_step(c, suite, reds) {
         return own;
+    }
+    // A landing split blamed this task for the suite alone: it runs whole once (decision 2502).
+    if crate::blamed_whole::batch_of(&c.task_dir(), &suite.name).is_some() {
+        return StepNarrow::Whole;
     }
     if suite.narrow_packages {
         let red_since = since.and(reds);
@@ -6913,7 +6943,14 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 outcomes.push((name, SuiteOutcome::NotSelected));
                 continue;
             }
-            StepNarrow::Whole => (suite, None),
+            StepNarrow::Whole => {
+                if let Some(b) = crate::blamed_whole::batch_of(&c.task_dir(), &name) {
+                    let note = crate::blamed_whole::note(&name, b);
+                    details.push(note.clone());
+                    notes.push(note);
+                }
+                (suite, None)
+            }
         };
         // A narrowed run of short targets takes the small lane; a whole run never does (s649).
         let small = groups
@@ -7362,10 +7399,11 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         let flaky = flaky_after_follow_up(&f.first, &second);
                         if !flaky.is_empty() {
                             for t in &flaky {
-                                let _ = d.store.record_flaky(
+                                let _ = d.store.record_flaky_in(
                                     &name,
                                     t,
                                     who.task.map_or(0, |t| t.0 .0),
+                                    Some(&who.project),
                                     now_ms(),
                                 );
                             }
@@ -7579,6 +7617,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         .set_closing(c.task.0, verdict.name(), &note, now_ms());
     let _ = std::fs::write(c.task_dir().join("test-notes.txt"), notes.join("\n"));
     let _ = std::fs::remove_file(c.task_dir().join("feedback.txt"));
+    crate::blamed_whole::clear(&c.task_dir());
     let _ = Closing::Verified; // (the verdict is recorded; it never blocks a green step)
                                // The next test step of this task starts from this tree (#1289).
     let _ = d
@@ -8078,7 +8117,13 @@ fn repeat_new(
         }
         let names: Vec<String> = verdict.flaky.iter().map(|(t, _)| t.clone()).collect();
         for t in &names {
-            let _ = c.d.store.record_flaky(&suite.name, t, c.task.0, now_ms());
+            let _ = c.d.store.record_flaky_in(
+                &suite.name,
+                t,
+                c.task.0,
+                c.d.task_project_name(c.task).as_deref(),
+                now_ms(),
+            );
         }
         crate::autoquarantine::consider(&c.d, c.project_id, &suite.name, &names);
         match mode {

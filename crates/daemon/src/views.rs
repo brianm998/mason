@@ -107,6 +107,8 @@ pub struct Ctx<'a> {
     pub downloads_other: bool,
     /// The span of the Timeline view in ms (0: 24 hours).
     pub timeline_span_ms: u64,
+    /// The task graph's layout choice: empty or `auto`, `timeline`, `board`.
+    pub graph_layout: String,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// The same waits as data, with the queue-held summary (s527).
@@ -276,6 +278,7 @@ impl<'a> Ctx<'a> {
             downloads_by: String::new(),
             downloads_other: false,
             timeline_span_ms: 0,
+            graph_layout: String::new(),
             projects: vec![],
             wait_view: d.broker.wait_view(),
             run_on: d
@@ -2222,13 +2225,14 @@ impl<'a> Ctx<'a> {
             .unwrap_or_default()
             .iter()
             .any(|f| f.project == b.project);
+        let held = self.d.store.batch_held_back(b.id).unwrap_or_default();
         let live = (b.finished_at.is_none() && has_run_to_watch(&b.phase)).then(|| {
             let ids =
                 |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
             let out: Vec<u64> = ids(&b.landed).into_iter().chain(ids(&b.parked)).collect();
             let members: Vec<u64> = ids(&b.tasks)
                 .into_iter()
-                .filter(|t| !out.contains(t))
+                .filter(|t| !out.contains(t) && !held.iter().any(|r| r.task == *t))
                 .collect();
             crate::batch_progress::collect(
                 self.d,
@@ -2239,7 +2243,7 @@ impl<'a> Ctx<'a> {
                 in_flight,
             )
         });
-        describe_batch(b, h, live.as_ref(), frozen, self.now)
+        describe_batch(b, h, live.as_ref(), frozen, &held, self.now)
     }
 
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
@@ -2289,7 +2293,13 @@ impl<'a> Ctx<'a> {
                         phase_index: index,
                         phase_total: LANDING_PHASES,
                         phase_ms: self.now.saturating_sub(b.at),
-                        standing: member_standing(&b.phase, id, &ids(&b.landed), &ids(&b.parked)),
+                        standing: held_standing(
+                            &self.d.store.batch_held_back(b.id).unwrap_or_default(),
+                            id,
+                        )
+                        .unwrap_or_else(|| {
+                            member_standing(&b.phase, id, &ids(&b.landed), &ids(&b.parked))
+                        }),
                         ci_state: ci.clone(),
                         allowed_actions: batch_actions(&b.phase, true),
                         row: Some(self.card_row(t)),
@@ -3339,6 +3349,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         | EventKind::StepSucceeded { task, .. }
         | EventKind::SentBack { task, .. }
         | EventKind::ExplorationRequested { task, .. }
+        | EventKind::HeldBehind { task, .. }
         | EventKind::ExploreAnyway { task, .. }
         | EventKind::QuestionAsked { task, .. }
         | EventKind::Answered { task, .. }
@@ -3384,6 +3395,12 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
             .to_string(),
         EventKind::StepFailed { reason, .. } => format!("failed: {reason}"),
         EventKind::SentBack { reason, .. } => format!("sent back: {reason}"),
+        EventKind::HeldBehind { blocker, .. } => {
+            format!(
+                "held behind #{}: the agent reports it has not landed",
+                blocker.0
+            )
+        }
         EventKind::Reopened { reason, .. } => format!("reopened: {reason}"),
         EventKind::Repinned {
             from, to, changed, ..
@@ -3441,6 +3458,7 @@ fn describe_batch(
     h: &PhaseHistory,
     live: Option<&crate::batch_progress::Live>,
     frozen: bool,
+    held: &[mason_store::HeldBackRow],
     now: u64,
 ) -> BatchInfo {
     let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
@@ -3454,7 +3472,10 @@ fn describe_batch(
         phase: &b.phase,
         note: &b.note,
         round: b.round,
-        total: all.len(),
+        total: all
+            .iter()
+            .filter(|t| !held.iter().any(|r| r.task == **t))
+            .count(),
         landed: &landed,
         parked: &parked,
         phase_ms,
@@ -3467,7 +3488,8 @@ fn describe_batch(
         .iter()
         .map(|t| BatchMember {
             task: *t,
-            standing: member_standing(&b.phase, *t, &landed, &parked),
+            standing: held_standing(held, *t)
+                .unwrap_or_else(|| member_standing(&b.phase, *t, &landed, &parked)),
         })
         .collect();
     BatchInfo {
@@ -3553,6 +3575,25 @@ fn typical_from(samples: &[u64]) -> Option<u64> {
     let mut v = samples.to_vec();
     v.sort_unstable();
     Some(v[v.len() / 2])
+}
+
+/// The standing of a member the batch held back (#2783): deferred or sent back, with why.
+fn held_standing(held: &[mason_store::HeldBackRow], task: u64) -> Option<String> {
+    let r = held.iter().find(|r| r.task == task)?;
+    let with = if r.mates.is_empty() {
+        String::new()
+    } else {
+        format!("conflicts with {} in ", r.mates)
+    };
+    let kind = if r.kind == "deferred" {
+        "deferred"
+    } else {
+        "sent back"
+    };
+    Some(format!(
+        "{kind}: {with}{}",
+        r.files.trim().replace('\n', ", ")
+    ))
 }
 
 /// One member's own standing in its batch.
@@ -3943,6 +3984,7 @@ mod section_order_tests {
 
     fn task(id: u64, at: u64, activity: Activity) -> Task {
         Task {
+            approved_text: None,
             id: TaskId(id),
             project: ProjectId(1),
             title: String::new(),
@@ -4439,7 +4481,7 @@ mod batch_state_tests {
             "running suites: cargo-workspace on marmot, 1,212 of ~3,635 tests"
         );
         assert_eq!(s.phase_words, "running suites");
-        let info = describe_batch(&b, &h, Some(&live), false, now);
+        let info = describe_batch(&b, &h, Some(&live), false, &[], now);
         assert_eq!(info.typical_ms, None);
         assert_eq!(info.last_progress_ms, 2 * MIN);
     }
@@ -4477,7 +4519,7 @@ mod batch_state_tests {
             &records(now - 30 * MIN, 1212),
             &[],
         );
-        let info = describe_batch(&b, &h, Some(&live), false, now);
+        let info = describe_batch(&b, &h, Some(&live), false, &[], now);
         assert_eq!(info.state.severity, "stuck");
         assert!(
             info.state
@@ -4531,7 +4573,7 @@ mod batch_state_tests {
             &records(ENTERED, 3635),
             &[github(Some(now - MIN))],
         );
-        let info = describe_batch(&b, &h, Some(&healthy), false, now);
+        let info = describe_batch(&b, &h, Some(&healthy), false, &[], now);
         assert_eq!(info.members.len(), 6);
         assert_eq!(info.state.severity, "ok", "{}", info.state.reason);
         assert_eq!(
@@ -4548,7 +4590,7 @@ mod batch_state_tests {
 
         let now = ENTERED + 45 * MIN;
         let quiet = live(on_github(), &records(ENTERED, 3635), &[github(None)]);
-        let info = describe_batch(&b, &h, Some(&quiet), false, now);
+        let info = describe_batch(&b, &h, Some(&quiet), false, &[], now);
         assert_eq!(info.state.severity, "stuck");
         assert!(
             info.state.reason.starts_with(
@@ -4618,6 +4660,24 @@ mod banner_level_tests {
         for (kind, level) in table {
             assert_eq!(banner_level(kind), level, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_held_back_member_reads_as_deferred_with_its_mates() {
+        let row = |kind: &str| mason_store::HeldBackRow {
+            task: 7,
+            kind: kind.into(),
+            files: "docs/exit-scripts/census.tsv".into(),
+            mates: "#2403".into(),
+        };
+        assert_eq!(
+            held_standing(&[row("deferred")], 7).as_deref(),
+            Some("deferred: conflicts with #2403 in docs/exit-scripts/census.tsv")
+        );
+        assert!(held_standing(&[row("ejected")], 7)
+            .unwrap()
+            .starts_with("sent back"));
+        assert_eq!(held_standing(&[row("deferred")], 8), None);
     }
 
     #[test]

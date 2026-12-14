@@ -249,7 +249,7 @@ final class ProvidersTests: XCTestCase {
         var p = status("idle")
         var w = Mason_V1_UsageWindow()
         w.id = "5h"; w.label = "5-hour"; w.reported = true; w.hasPercent_p = true; w.percent = 82
-        w.hasReset_p = true; w.resetsText = "resets in 1 h 10 m, at 15:00 UTC"; w.runsOutText = "at this rate: limit in ~2 h"
+        w.hasReset_p = true; w.resetsText = "legacy reset description"; w.runsOutText = "at this rate: limit in ~2 h"
         var n = Mason_V1_UsageWindow()
         n.id = "wk"; n.label = "weekly"; n.reported = true
         var u = Mason_V1_UsageWindow()
@@ -262,7 +262,7 @@ final class ProvidersTests: XCTestCase {
         let us = ProviderCard(p, timeZone: utc).usage
         XCTAssertEqual(us.windows[0].text, "82% used · 18% left")
         XCTAssertEqual(us.windows[0].percent, 82)
-        XCTAssertEqual(us.windows[0].reset, "resets in 1 h 10 m, at 15:00 UTC")
+        XCTAssertEqual(us.windows[0].reset, w.resetsText)
         XCTAssertEqual(us.windows[0].runsOut, "at this rate: limit in ~2 h")
         XCTAssertEqual(us.windows[1].text, "no percentage reported")
         XCTAssertNil(us.windows[1].percent)
@@ -271,6 +271,33 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(us.tokensWeek, "")
         XCTAssertEqual(us.age, "as of 2 min ago")
         XCTAssertEqual(ProviderCard(status("idle"), timeZone: utc).usage.age, "nothing reported yet")
+    }
+
+    func testUsageResetUsesDeviceTime() {
+        let zone = TimeZone(identifier: "America/Los_Angeles")!
+        let now: UInt64 = 1_796_658_360 // Mon 07:46 in Los Angeles
+        let window = Mason_V1_UsageWindow.with {
+            $0.reported = true
+            $0.hasReset_p = true
+            $0.resetsAt = 1_796_666_400
+            $0.resetsText = "legacy reset description"
+        }
+        var p = status("idle")
+        p.windows = [window]
+        XCTAssertEqual(ProviderCard(p, timeZone: zone, now: now * 1000).usage.windows[0].reset,
+                       "resets in 2 h 14 m, at 10:00")
+        XCTAssertEqual(ProviderUsage.resetText(window, now: now, timeZone: zone), "resets in 2 h 14 m, at 10:00")
+
+        var later = window
+        later.resetsAt = 1_796_718_600 // Tue 00:30 in Los Angeles
+        let evening: UInt64 = 1_796_713_200 // Mon 23:00 in Los Angeles, Tue in UTC
+        XCTAssertEqual(ProviderUsage.resetText(later, now: evening, timeZone: zone), "resets in 1 h 30 m, at Tue 00:30")
+        XCTAssertEqual(ProviderUsage.resetText(later, now: later.resetsAt, timeZone: zone), "reset time has passed")
+
+        later.resetsAt = 0
+        XCTAssertEqual(ProviderUsage.resetText(later, now: now, timeZone: zone), window.resetsText)
+        later.hasReset_p = false
+        XCTAssertNil(ProviderUsage.resetText(later, now: now, timeZone: zone))
     }
 
     func testUsageCreditsAndApi() {

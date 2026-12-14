@@ -2290,6 +2290,7 @@ mod tests {
 
     fn task(id: u64, state: State, activity: Activity) -> Task {
         Task {
+            approved_text: None,
             id: TaskId(id),
             project: ProjectId(1),
             title: String::new(),

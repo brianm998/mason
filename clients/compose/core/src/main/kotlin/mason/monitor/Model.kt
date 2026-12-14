@@ -100,6 +100,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var lanStatus by mutableStateOf<LanStatus?>(null)
     var devices by mutableStateOf<DeviceList?>(null)
     var pairOffer by mutableStateOf<PairOffer?>(null)
+    /** Set when this monitor's Allow on a pairing request worked: the role the "Pair a device" dialog opens with. */
+    var pairSheetRole by mutableStateOf<String?>(null)
     var devicesNotice by mutableStateOf<String?>(null)
     var lastSeq by mutableStateOf(0L)
     /** Highest seq of a view update actually applied; events and stale views never move it. */
@@ -1570,6 +1572,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     }
 
     fun closePairing() { pairOffer = null }
+    /** The dialog an Allow on a pairing request opened was dismissed. */
+    fun closePairSheet() { pairSheetRole = null; pairOffer = null }
 
     fun revokeDevice(id: Long) {
         devicesNotice = null
@@ -1761,6 +1765,14 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             if (r.id == "lan" && r.ok) lanStatus = LanStatus.parse(r.json)
             LandingPageData.onResult(this, r)
             if (r.id == "devices" && r.ok) devices = DeviceList.parse(r.json)
+            if (r.id.startsWith("pair-allow:")) {
+                if (r.ok) {
+                    // The request is a doorbell: this monitor makes the code and shows the QR.
+                    pairSheetRole = if (r.id.removePrefix("pair-allow:") == "owner") "owner" else "viewer"
+                    issuePairCode(pairSheetRole ?: "viewer")
+                } else devicesNotice = r.error
+            }
+            if (r.id == "pair-mute") devicesNotice = if (r.ok) PairRequest.MUTED_NOTICE else r.error
             if (r.id == "pair-code") {
                 if (r.ok) {
                     pairOffer = PairOffer.parse(r.json, System.currentTimeMillis())

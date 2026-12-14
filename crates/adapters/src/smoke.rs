@@ -22,6 +22,8 @@ pub struct Options {
     /// Extra environment for the CLI (a fake's script, a proxy).
     pub env: Vec<(String, String)>,
     pub model: Option<String>,
+    /// The reasoning effort to ask for (`None`: the CLI's own).
+    pub effort: Option<String>,
     pub deadline: Duration,
     /// Keep the scratch repository and say where it is.
     pub keep: bool,
@@ -35,6 +37,7 @@ impl Options {
             dialect,
             env: vec![],
             model: None,
+            effort: None,
             deadline: Duration::from_secs(300),
             keep: false,
             record: None,
@@ -63,6 +66,8 @@ pub struct Report {
     /// What to do about each failure.
     pub advice: Vec<String>,
     pub accepted: bool,
+    /// Efforts the provider refused and the adapter replaced: `(asked, used)`.
+    pub effort_refused: Vec<(String, String)>,
     /// How the session ended, as the runner saw it.
     pub end: StepEnd,
     pub scratch: Option<PathBuf>,
@@ -129,6 +134,7 @@ pub fn event_kind(e: &AgentEvent) -> &'static str {
         AgentEvent::Context { .. } => "context",
         AgentEvent::CacheTurn { .. } => "cache_turn",
         AgentEvent::Compacted { .. } => "compacted",
+        AgentEvent::EffortRetry { .. } => "effort_retry",
         AgentEvent::Finished(_) => "finished",
     }
 }
@@ -357,6 +363,7 @@ pub fn run(
         .map_err(|e| format!("contract socket: {e}"))?;
     let mut spec = SessionSpec::new(StepKind::Explore, PROMPT, &work);
     spec.model = opts.model.clone();
+    spec.effort = opts.effort.clone();
     spec.deadline = Some(opts.deadline);
     spec.env = opts.env.clone();
     spec.env
@@ -371,6 +378,11 @@ pub fn run(
     let name = dialect_name(opts.dialect);
     let v = verdict(name, &r, total);
     let accepted = v.submitted.ok == Some(true);
+    let retried: Vec<String> = r
+        .effort_retries
+        .iter()
+        .map(|(a, u, _)| format!("{a} refused, ran at {u}"))
+        .collect();
     let mut checks = vec![v.cli_found, v.logged_in, v.mcp];
     checks.push(Check {
         name: "events parsed",
@@ -387,6 +399,12 @@ pub fn run(
     });
     checks.push(v.submitted);
     let mut advice = v.advice;
+    if !retried.is_empty() {
+        advice.push(format!(
+            "the provider refused the configured effort ({}): change it in the tier mapping (providers/<name>.toml)",
+            retried.join("; ")
+        ));
+    }
     if total == 0 && advice.is_empty() {
         advice.push("the CLI printed nothing the adapter understands: run it by hand".into());
     }
@@ -431,6 +449,11 @@ pub fn run(
         elapsed,
         advice,
         accepted,
+        effort_refused: r
+            .effort_retries
+            .iter()
+            .map(|(a, u, _)| (a.clone(), u.clone()))
+            .collect(),
         end: r.end.clone(),
         scratch: kept,
         recorded,
