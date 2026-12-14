@@ -219,6 +219,8 @@ public final class MonitorModel {
     /// Puts the finished build (a path on this machine) in place, launches it and quits.
     /// Only the desktop app sets this; a phone has no way to replace itself.
     @ObservationIgnored public var onInstall: ((String) -> Void)?
+    /// The App Store build never updates itself (the store does) and copies the Open session line.
+    @ObservationIgnored public var flavour: Flavour = .direct
     /// The daemon said this monitor's build is on its way.
     @ObservationIgnored private var monitorAsked = false
     /// The connection is to a daemon on this machine, so a path it gives is one we can open.
@@ -231,7 +233,7 @@ public final class MonitorModel {
     /// Has this monitor's own source changed on the update channel? Never for a build
     /// nobody stamped, so development builds do not nag.
     public var updateAvailable: Bool {
-        guard canAct, localDaemon, onInstall != nil, ownVersion != "dev", let b = monitorBuild else { return false }
+        guard canAct, localDaemon, flavour.installAllowed, onInstall != nil, ownVersion != "dev", let b = monitorBuild else { return false }
         return !b.latest.isEmpty && b.latest != ownVersion
     }
     /// The commit a monitor update would go to.
@@ -1159,7 +1161,7 @@ public final class MonitorModel {
 
     func launchSession(_ task: UInt64, anyway: Bool) {
         let argv = OpenSession.argv(cli: cliPath, task: task, anyway: anyway)
-        if launcher?(argv) == true { return }
+        if flavour.openSessionAction == .launch, launcher?(argv) == true { return }
         let line = OpenSession.commandLine(cli: cliPath, task: task, anyway: anyway)
         copier?(line)
         sessionNotice = OpenSession.copiedNotice(line)
