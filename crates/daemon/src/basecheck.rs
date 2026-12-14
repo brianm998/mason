@@ -895,9 +895,38 @@ pub fn record_red_with_errors(
     tests: &[String],
     errors: &[(String, String)],
 ) -> Vec<(String, Option<Fix>)> {
+    record_red_in(d, ledger_suite, s, tests, errors, s.log_tail)
+}
+
+/// [`record_red_with_errors`] given the run's full output as well as the tail: a test whose own
+/// block shows the network was not there is nobody's red, and when most of the run's failures
+/// are like that the whole run is (the outage is noted once).
+pub fn record_red_in(
+    d: &std::sync::Arc<crate::daemon::Daemon>,
+    ledger_suite: &str,
+    s: &Seen,
+    tests: &[String],
+    errors: &[(String, String)],
+    full: &str,
+) -> Vec<(String, Option<Fix>)> {
     // The network was not there: these are nobody's red, so no ledger entry and no fix task.
     if crate::net::tool_failure(s.log_tail).is_some() {
         return tests.iter().map(|t| (t.clone(), None)).collect();
+    }
+    let blocked = crate::net::network_blocked(full, tests);
+    if !blocked.is_empty() {
+        if blocked.len() * 2 >= tests.len() {
+            d.net.note(crate::daemon::now_ms(), s.task);
+            return tests.iter().map(|t| (t.clone(), None)).collect();
+        }
+        let rest: Vec<String> = tests
+            .iter()
+            .filter(|t| !blocked.contains(t))
+            .cloned()
+            .collect();
+        let mut out = record_red_in(d, ledger_suite, s, &rest, errors, "");
+        out.extend(blocked.into_iter().map(|t| (t, None)));
+        return out;
     }
     let now = crate::daemon::now_ms();
     let mut out: Vec<(String, Option<Fix>)> = vec![];
@@ -1373,6 +1402,12 @@ pub(crate) fn run_at_base_in(
     });
     let result = ran_out.map(|(text, passed)| {
         let mut failing = crate::rerun::failing_names(&text);
+        // A script that failed for want of the network says nothing about the base.
+        let blocked = crate::net::network_blocked(&text, &failing);
+        if !blocked.is_empty() {
+            c.d.net.note(crate::daemon::now_ms(), c.task.0);
+            failing.retain(|t| !blocked.contains(t));
+        }
         let read = suite.and_then(|s| {
             let results = match &s.results_file {
                 Some(f) => std::fs::read_to_string(wt.join(f)).ok()?,
