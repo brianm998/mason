@@ -14,6 +14,16 @@ public struct CommandDialog: Equatable {
 }
 
 public enum Format {
+    static func localDateFormatter(timeZone: TimeZone) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        formatter.calendar = calendar
+        formatter.timeZone = timeZone
+        return formatter
+    }
+
     /// The longest title a compile row shows before it is cut (same in the Compose core).
     public static let compileTitleLimit = 40
 
