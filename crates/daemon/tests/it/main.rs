@@ -364,6 +364,7 @@ mod targets;
 mod task_badge;
 mod task_budget;
 mod task_graph;
+mod task_graph_board;
 mod task_graph_hold;
 mod task_priority;
 mod task_priority_rule;
