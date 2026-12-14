@@ -45,8 +45,13 @@ fn call(
         })
 }
 
-/// Poll until granted and take the kernel locks the way the CLI does.
-fn take_locks(d: &std::sync::Arc<mason_daemon::Daemon>, id: u64) -> mason_resources::Held {
+/// Take the kernel locks the way the CLI does once the lease is granted. `marker_only`: the
+/// old client holds just its marker (the slots it holds are the kernel-take path's business).
+fn take_locks(
+    d: &std::sync::Arc<mason_daemon::Daemon>,
+    id: u64,
+    marker_only: bool,
+) -> mason_resources::Held {
     let LeaseState::Granted {
         classes,
         exclusive,
@@ -55,6 +60,11 @@ fn take_locks(d: &std::sync::Arc<mason_daemon::Daemon>, id: u64) -> mason_resour
     } = d.broker.lease_poll(id)
     else {
         panic!("lease {id} was not granted: {}", d.broker.snapshot());
+    };
+    let (classes, exclusive) = if marker_only {
+        (Default::default(), false)
+    } else {
+        (classes, exclusive)
     };
     Locks::new(locks_dir)
         .unwrap()
@@ -76,7 +86,7 @@ fn an_old_clients_release_does_not_touch_the_new_daemons_lease() {
     assert_eq!(code, 200, "{v}");
     let old = v["id"].as_u64().unwrap();
     // The old client keeps its locks across the restart.
-    let old_held = take_locks(&d, old);
+    let old_held = take_locks(&d, old, true);
     drop(d);
 
     let d = s.start();
@@ -91,7 +101,7 @@ fn an_old_clients_release_does_not_touch_the_new_daemons_lease() {
     assert_ne!(new, old);
     assert_ne!(new >> 32, old >> 32, "a different boot epoch");
     // Its marker locks although the old client still holds its own.
-    let new_held = take_locks(&d, new);
+    let new_held = take_locks(&d, new, false);
 
     let (code, v) = call(&d, "POST", &format!("/leases/{old}/release"), json!({}));
     assert_eq!(code, 200, "{v}");

@@ -315,10 +315,13 @@ mod tests {
             .take(id2, "new", 2, &want(&[("compile", 1)], false), &cap)
             .unwrap();
         assert!(new.alive(id1) && new.alive(id2));
-        // A held old marker survives the sweep; a free one goes.
+        // A held old marker survives the sweep; a free one left behind goes.
         assert_eq!(new.sweep_other_epochs(2), 0);
         drop(held);
+        let stale = d.path().join(format!("lease-{}.lock", (1u64 << 32) | 9));
+        std::fs::write(&stale, "").unwrap();
         assert_eq!(new.sweep_other_epochs(2), 1);
+        assert!(!stale.exists());
         assert!(new.alive(id2), "the current epoch's marker is untouched");
         drop(mine);
     }
