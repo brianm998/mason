@@ -3,6 +3,9 @@
 # s2751: the TestFlight crash-report tool's tests pass, and its offline mode writes the index.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v swift >/dev/null; then
+  echo "SKIP s2751 (no swift)"; exit 0
+fi
 log=$(mktemp)
 out=$(mktemp -d)
 trap 'rm -rf "$log" "$out"' EXIT
