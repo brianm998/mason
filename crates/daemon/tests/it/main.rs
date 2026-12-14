@@ -208,6 +208,7 @@ mod newproject_tasks;
 mod nightly_no_narrow_gate;
 mod nightly_red_hold;
 mod nightly_red_shards;
+mod node_jobs_vs_broker;
 mod node_leftovers;
 mod node_model;
 mod node_room;
