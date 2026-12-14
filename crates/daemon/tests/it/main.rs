@@ -41,6 +41,7 @@ mod bug_alerts;
 mod build_count;
 mod cancel_no_relaunch;
 mod card_rows;
+mod card_who;
 mod cargo_only_reuse;
 mod challenge;
 mod chat_choices;

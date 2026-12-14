@@ -220,7 +220,18 @@ fn refusal_in(text: &str, all_topics: bool) -> Option<String> {
 
 /// Why triage may not choose a diagnosis option whose action is `action` (the JSON stored with
 /// the card: one action, or `{"action":"compound","actions":[...]}`), or `None`.
-pub fn option_refusal(label: &str, action: &Value) -> Option<String> {
+pub fn option_refusal(
+    label: &str,
+    who: mason_adapter_api::card::Who,
+    action: &Value,
+) -> Option<String> {
+    // Work the owner does by hand is never taken for them (task 2511).
+    if who.owner_acts() {
+        return Some(format!(
+            "the option needs the owner ({}): triage and the clock never take it",
+            who.name()
+        ));
+    }
     let list: Vec<&Value> = match action["actions"].as_array() {
         Some(l) if !l.is_empty() => l.iter().collect(),
         _ => vec![action],
@@ -258,7 +269,7 @@ pub fn audited(seed: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mason_adapter_api::card::{CardOption, Origin};
+    use mason_adapter_api::card::{CardOption, Origin, Who};
     use serde_json::json;
 
     fn card(ask: &str, options: &[&str]) -> Card {
@@ -269,8 +280,7 @@ mod tests {
                 .iter()
                 .map(|l| CardOption {
                     label: (*l).into(),
-                    recommended: false,
-                    owner_steps: vec![],
+                    ..Default::default()
                 })
                 .collect(),
             evidence: vec![],
@@ -381,7 +391,7 @@ mod tests {
             "mystery",
         ] {
             assert!(
-                option_refusal("x", &json!({"action": bad})).is_some(),
+                option_refusal("x", Who::Mason, &json!({"action": bad})).is_some(),
                 "{bad}"
             );
         }
@@ -393,17 +403,26 @@ mod tests {
             "release_holder",
         ] {
             assert_eq!(
-                option_refusal("Run again", &json!({"action": ok})),
+                option_refusal("Run again", Who::Mason, &json!({"action": ok})),
                 None,
                 "{ok}"
             );
         }
         // One bad action among several refuses the option.
         let both = json!({"action": "compound", "actions": [{"action": "file_task"}, {"action": "land_now"}]});
-        assert!(option_refusal("both", &both).is_some());
+        assert!(option_refusal("both", Who::Mason, &both).is_some());
         // A retry whose note tells the next agent to skip tests is an answer to skip tests.
         let sneaky = json!({"action": "retry", "note": "skip the flaky suite this time"});
-        assert!(option_refusal("Run again", &sneaky).is_some());
+        assert!(option_refusal("Run again", Who::Mason, &sneaky).is_some());
+    }
+
+    #[test]
+    fn an_option_the_owner_acts_on_is_never_taken() {
+        let a = json!({"action": "retry"});
+        assert_eq!(option_refusal("Run again", Who::Mason, &a), None);
+        for who in [Who::Owner, Who::Both] {
+            assert!(option_refusal("You do it", who, &a).is_some(), "{who:?}");
+        }
     }
 
     #[test]
