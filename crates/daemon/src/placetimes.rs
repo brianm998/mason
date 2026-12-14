@@ -48,12 +48,24 @@ fn median(mut v: Vec<u64>) -> Option<u64> {
 /// plus its median wait for a runner. `None` for no history on either side, or `0` (off): the
 /// run is placed as it was before. Pure.
 pub fn too_slow(node: &[Sample], github: &[Sample], slower_max_pct: u32) -> Option<Slow> {
+    too_slow_waiting(node, github, slower_max_pct, 0)
+}
+
+/// [`too_slow`] with `pool_wait_ms` added to GitHub's wait: how long a request for runner units
+/// waits in the broker while the pool is full, which a run's pickup time does not show. Pure.
+pub fn too_slow_waiting(
+    node: &[Sample],
+    github: &[Sample],
+    slower_max_pct: u32,
+    pool_wait_ms: u64,
+) -> Option<Slow> {
     if slower_max_pct == 0 {
         return None;
     }
     let node_ms = median(node.iter().map(|s| s.ms).collect())?;
     let github_ms = median(github.iter().map(|s| s.ms).collect())?;
-    let github_wait_ms = median(github.iter().map(|s| s.wait_ms).collect())?;
+    let github_wait_ms =
+        median(github.iter().map(|s| s.wait_ms).collect())?.saturating_add(pool_wait_ms);
     let allowed = (github_ms + github_wait_ms).saturating_mul(u64::from(slower_max_pct)) / 100;
     (node_ms > allowed).then_some(Slow {
         node_ms,
@@ -102,18 +114,30 @@ pub fn without_slow(
     node_runs: &dyn Fn(&str) -> Vec<Sample>,
     slower_max_pct: u32,
 ) -> (Vec<crate::place::NodeRoom>, Vec<String>) {
+    without_slow_waiting(rooms, key, github, node_runs, slower_max_pct, 0)
+}
+
+/// [`without_slow`] with the broker wait for GitHub runner units counted ([`too_slow_waiting`]).
+pub fn without_slow_waiting(
+    rooms: Vec<crate::place::NodeRoom>,
+    key: &str,
+    github: &[Sample],
+    node_runs: &dyn Fn(&str) -> Vec<Sample>,
+    slower_max_pct: u32,
+    pool_wait_ms: u64,
+) -> (Vec<crate::place::NodeRoom>, Vec<String>) {
     let mut said = Vec::new();
     let kept = rooms
         .into_iter()
-        .filter(
-            |r| match too_slow(&node_runs(&r.nid), github, slower_max_pct) {
+        .filter(|r| {
+            match too_slow_waiting(&node_runs(&r.nid), github, slower_max_pct, pool_wait_ms) {
                 Some(slow) => {
                     said.push(slow_text(key, &r.name, &slow));
                     false
                 }
                 None => true,
-            },
-        )
+            }
+        })
         .collect();
     (kept, said)
 }
@@ -138,6 +162,36 @@ pub fn limit_text(key: &str, node: &str) -> String {
         "{key} reached its limit on {node} {LIMIT_STREAK} times in a row: kept off it for {} min",
         LIMIT_REFUSED_MS / 60_000
     )
+}
+
+/// How long a run now waits in the broker for GitHub runner units: nothing while the pool has
+/// room and nobody queues for it; else the usual length of recent waits for it (`history`, the
+/// ended waits for the `gha` resource, in ms, oldest first). A busy pool with no history counts
+/// nothing. Pure.
+pub fn pool_wait_ms(pool_busy: bool, history: &[u64]) -> u64 {
+    if !pool_busy {
+        return 0;
+    }
+    let recent = &history[history.len().saturating_sub(20)..];
+    median(recent.to_vec()).unwrap_or(0)
+}
+
+/// Is `cmd` the whole of the suite: its own command, with no tests filtered out? Only whole runs
+/// say how long the suite takes; a narrowed run of one or two tests would pull a host's median
+/// far down and is not comparable with a whole run on the other host. Pure.
+pub fn is_whole(suite_command: &str, cmd: &str, filtered: bool) -> bool {
+    !filtered && !suite_command.is_empty() && suite_command == cmd
+}
+
+/// The configured command of `suite` in `project`, if there is one.
+pub fn suite_command(d: &Daemon, project: &str, suite: &str) -> Option<String> {
+    let pid = d.project_id_by_name(project)?;
+    d.current_def(pid)
+        .testing
+        .suites
+        .iter()
+        .find(|s| s.name == suite)
+        .map(|s| s.command.clone())
 }
 
 fn to_samples(rows: Vec<(u64, u64, bool, u64)>) -> Vec<Sample> {
@@ -204,18 +258,22 @@ pub fn pickup_ms(ran_on: &str) -> u64 {
 }
 
 /// Record a finished run on GitHub, from its result. A run with no run time and no limit hit
-/// (a lost or stopped one) says nothing.
+/// (a lost or stopped one) says nothing, and neither does a run that was not the whole suite
+/// (`whole`, see [`is_whole`]). `ran_ms` is the whole run's wall time: the slowest shard of a
+/// sharded one.
+#[allow(clippy::too_many_arguments)]
 pub fn record_github(
     d: &Daemon,
     project: &str,
     key: &str,
+    whole: bool,
     ran_ms: Option<u64>,
     timed_out: bool,
     ran_on: &str,
     limit_ms: u64,
 ) {
     let ms = if timed_out { Some(limit_ms) } else { ran_ms };
-    if let Some(ms) = ms {
+    if let Some(ms) = ms.filter(|_| whole) {
         record(
             d,
             project,
@@ -272,6 +330,67 @@ mod tests {
         assert_eq!(too_slow(&node, &gh, 150), None);
         let gh = vec![s(3 * MIN, 0, false)];
         assert!(too_slow(&node, &gh, 150).is_some());
+    }
+
+    #[test]
+    fn a_busy_pool_wait_counts_for_github_and_an_idle_one_does_not() {
+        let node = vec![s(13 * MIN, 0, false); 10];
+        let gh = vec![s(19 * MIN, 4_000, false); 4];
+        assert_eq!(too_slow_waiting(&node, &gh, 150, 0), None);
+        // Narrowed runs would say 2 min: the node looks slow ...
+        let narrowed = vec![s(2 * MIN, 4_000, false); 4];
+        assert!(too_slow_waiting(&node, &narrowed, 150, 0).is_some());
+        // ... until a busy pool's 20 min wait is counted.
+        let waited = vec![20 * MIN; 5];
+        let w = pool_wait_ms(true, &waited);
+        assert_eq!(w, 20 * MIN);
+        assert_eq!(too_slow_waiting(&node, &narrowed, 150, w), None);
+        assert_eq!(pool_wait_ms(false, &waited), 0);
+        assert_eq!(pool_wait_ms(true, &[]), 0);
+        let (kept, said) = without_slow_waiting(
+            vec![room("marmot")],
+            "cargo-workspace",
+            &narrowed,
+            &|_| node.clone(),
+            150,
+            w,
+        );
+        assert_eq!((kept.len(), said.len()), (1, 0));
+    }
+
+    #[test]
+    fn the_pool_wait_is_the_median_of_the_newest_waits_and_shows_in_the_text() {
+        let mut history = vec![60 * MIN; 30];
+        history.extend(vec![MIN; 20]);
+        assert_eq!(pool_wait_ms(true, &history), MIN);
+        let slow = too_slow_waiting(
+            &[s(40 * MIN, 0, false)],
+            &[s(3 * MIN, 0, false)],
+            150,
+            8 * MIN,
+        )
+        .expect("slow");
+        assert!(slow_text("k", "marmot", &slow).contains("plus 8 min for a runner"));
+    }
+
+    #[test]
+    fn only_a_whole_suite_run_is_a_sample() {
+        assert!(is_whole(
+            "cargo test --workspace",
+            "cargo test --workspace",
+            false
+        ));
+        assert!(!is_whole(
+            "cargo test --workspace",
+            "cargo test -p a",
+            false
+        ));
+        assert!(!is_whole(
+            "cargo test --workspace",
+            "cargo test --workspace",
+            true
+        ));
+        assert!(!is_whole("", "", false));
     }
 
     #[test]

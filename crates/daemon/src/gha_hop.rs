@@ -10,9 +10,20 @@
 //! many as a node has free units are re-opened for that node's unit
 //! ([`crate::sched::Broker::retarget_to_node`]): same request, same rank, same arrival.
 //!
-//! Left alone, on purpose: a run already handed to GitHub (granted, dispatched, queued or
-//! running there) is never cancelled for a node; a node-preferring run waiting for a node unit
-//! when the node is lost (not merely full) re-places through [`crate::nodewait`] as before.
+//! Node room is read against the node's own report (#2523): a node's free units are the broker's
+//! limit less the larger of the units the broker holds and the jobs the node reports running
+//! ([`crate::nodes::reconciled_free`]). Before the requests are looked at, [`sweep`] releases
+//! the broker units of a node that no job of the node accounts for once that has lasted
+//! `[nodes] stale_hold_grace` ([`crate::nodes::release_stale_holds`]), so a node's room is not
+//! hidden by holds nothing runs under.
+//!
+//! Left alone, on purpose: a run GitHub has started (a runner took it) is never cancelled for a
+//! node. A run that is only queued there (no runner has picked it up, `picked_ms` empty in its
+//! `.remote` record) was the same until #2523: it moves too now, after `[nodes] queued_move_after`,
+//! when a node has room for its suite: the run, which did no work, is cancelled and its step
+//! places the suite on the node ([`crate::remote::NodeMove`], decision 2370). A node-preferring
+//! run waiting for a node unit when the node is lost (not merely full) re-places through
+//! [`crate::nodewait`] as before.
 
 use crate::daemon::{now_ms, Daemon};
 use std::collections::HashMap;
@@ -23,6 +34,7 @@ use std::sync::Arc;
 /// room for one. A move is not a failure or a retry and charges the task nothing: the request
 /// is the same one, only asking for another unit.
 pub fn sweep(d: &Arc<Daemon>) -> usize {
+    crate::nodes::release_stale_holds(d, now_ms());
     let cands = d.broker.hop_candidates();
     if cands.is_empty() {
         return 0;
