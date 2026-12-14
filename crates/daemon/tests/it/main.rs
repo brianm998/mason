@@ -91,6 +91,7 @@ mod diagnose_stale_wait;
 mod disk;
 mod disk_history;
 mod dispatched_units;
+mod docs_truth;
 mod downloads_view;
 mod downtime;
 mod draft_cap;
