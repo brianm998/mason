@@ -995,6 +995,14 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.pair-request-doorbell]
+description = "A phone's pairing request is a doorbell: Allow on a monitor sends the phone 'allowed, scan', never a code, and the monitor where Allow was clicked issues a code and opens the 'Pair a device' QR sheet with the chosen role; the phone switches to Scan ('Allowed. Scan the QR code now showing on your Mac.') and a reply that still carries a code (an older daemon) is never used to pair. The banner has 'Mute 1 h', which refuses new requests for an hour. The Scan tab says where the QR code is (MASON > Settings > Devices > Pair a device…, or mason pair) and Nearby says LAN access may be off when nothing is found after a few seconds"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "The first Android phone app has no Request pairing button yet; its Scan and Nearby help text and the doorbell state are done and tested"
+
 [feature.section-detail-pages]
 description = "Each home section has a detail page, mason://section/<name> for active_models, queued, cpu, compilation, exploring, developing, testing, review and failed (landing is the Landing page): only that section with more room. The home section title and a > icon (chevron.right) to its right open it, as does a > at the trailing end of the sidebar section header. A double click on a count tile opens the stage page, or the task when the stage holds exactly one; a single click still reveals the sidebar section. The Testing page lists tasks in the sidebar order, shows suites done of total and has Skip testing per row and for all, sending the sidebar skip command"
 swift = "done"

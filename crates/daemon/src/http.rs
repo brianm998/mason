@@ -7216,6 +7216,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
             post(crate::pair_request::allow),
         )
         .route("/pair/requests/{id}/deny", post(crate::pair_request::deny))
+        .route("/pair/requests/mute", post(crate::pair_request::mute))
         .route("/devices", get(crate::lan::devices))
         .route("/devices/{id}/revoke", post(crate::lan::revoke))
         .route(
