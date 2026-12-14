@@ -1321,19 +1321,115 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     Ok(map)
 }
 
+/// Stale entries above which a landing asks for a new map (`[coverage] refresh_stale` in
+/// `daemon.toml` overrides it).
+pub const REFRESH_STALE: usize = 300;
+/// The least time between two incremental runs started for staleness.
+pub const REFRESH_FLOOR_SECS: u64 = 2 * 3600;
+/// With stale entries above the threshold, no map for this long raises an attention line.
+pub const ALERT_AGE_SECS: u64 = 12 * 3600;
+
+/// `[coverage] refresh_stale` from `daemon.toml`, read live; [`REFRESH_STALE`] without it.
+pub fn refresh_stale(config_dir: &Path) -> usize {
+    std::fs::read_to_string(config_dir.join("daemon.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|doc| {
+            doc.get("coverage")?
+                .as_table_like()?
+                .get("refresh_stale")?
+                .as_integer()
+        })
+        .map_or(REFRESH_STALE, |n| n.max(0) as usize)
+}
+
 /// Is a new map due? None yet, or the one on disk is of the old format, or a run was cut short,
 /// or it is a day old and Rust sources or manifests changed since its commit (`changed_src`), or
-/// somebody asked for one (`forced`).
-pub fn due(old: Option<&CoverageMap>, now_secs: u64, changed_src: bool, forced: bool) -> bool {
+/// more entries are stale than the threshold (`stale_over`) and the map is at least
+/// [`REFRESH_FLOOR_SECS`] old, or somebody asked for one (`forced`: honoured at once).
+pub fn due(
+    old: Option<&CoverageMap>,
+    now_secs: u64,
+    changed_src: bool,
+    forced: bool,
+    stale_over: bool,
+) -> bool {
     match old {
         None => true,
         Some(m) => {
+            let age = now_secs.saturating_sub(m.made_at);
             forced
                 || m.legacy()
-                || (m.partial() && now_secs.saturating_sub(m.made_at) >= 6 * 3600)
-                || (now_secs.saturating_sub(m.made_at) >= 24 * 3600 && changed_src)
+                || (m.partial() && age >= 6 * 3600)
+                || (age >= 24 * 3600 && changed_src)
+                || (stale_over && age >= REFRESH_FLOOR_SECS)
         }
     }
+}
+
+/// Should a landing ask for a new map: more entries stale than `threshold`, and the map not
+/// younger than the age floor. Pure.
+pub fn should_refresh(
+    old: Option<&CoverageMap>,
+    now_secs: u64,
+    stale: Option<usize>,
+    threshold: usize,
+) -> bool {
+    match (old, stale) {
+        (Some(m), Some(n)) => {
+            n > threshold && now_secs.saturating_sub(m.made_at) >= REFRESH_FLOOR_SECS
+        }
+        _ => false,
+    }
+}
+
+/// `1328` as `1,328`.
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// How old the map is and how many of its entries no longer hold, for the test-step note and
+/// `mason check --explain`: "map 9 h old, 1,328 entries stale". Pure.
+pub fn age_note(m: &CoverageMap, now_secs: u64, stale: usize) -> String {
+    let age = now_secs.saturating_sub(m.made_at);
+    let how = if age < 3600 {
+        format!("{} min", age / 60)
+    } else {
+        format!("{} h", age / 3600)
+    };
+    format!("map {how} old, {} entries stale", thousands(stale))
+}
+
+/// How many of the map's tests no longer hold against the text `read` gives. The picker's own
+/// test, so it is the number of tests staleness adds to a pick of every binary.
+pub fn stale_count(m: &CoverageMap, read: &dyn Fn(&str) -> Option<String>) -> usize {
+    if m.legacy() {
+        return 0;
+    }
+    let cur = Current::new(read);
+    m.test_keys().filter(|k| !entry_holds(m, k, &cur)).count()
+}
+
+/// The attention text when no map has finished for [`ALERT_AGE_SECS`] while the stale count is
+/// above `threshold`. Pure.
+pub fn stale_alert(age_secs: u64, stale: usize, threshold: usize) -> Option<String> {
+    (age_secs >= ALERT_AGE_SECS && stale > threshold).then(|| {
+        format!(
+            "No coverage map refresh has finished for {} h and {} entries are stale (threshold {}): \
+             every test step runs them again. The refresh runs after landings: check the coverage map job.",
+            age_secs / 3600,
+            thousands(stale),
+            thousands(threshold)
+        )
+    })
 }
 
 /// How many runners a map run is split over: a map made from nothing is a full build and run of
@@ -1474,7 +1570,9 @@ pub fn make_remote(
     stop: &dyn Fn() -> Option<crate::remote::StopWhy>,
 ) -> Result<Option<CoverageMap>, String> {
     use crate::remote as rm;
-    if !due(want.old, want.now_secs, want.changed_src, want.forced) {
+    // `pass` already decided a run is due (staleness included): only the other causes are
+    // checked again here, and a stale-entry run is let through once the map is past the floor.
+    if !due(want.old, want.now_secs, want.changed_src, want.forced, true) {
         return Ok(None);
     }
     clear_results(&site.cwd);
@@ -1716,11 +1814,65 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
         .into_values()
         .find(|p| maps_project(p))
         .map_or("mason".to_string(), |p| p.id.clone());
-    load_state(&dir)
+    let mut out: Vec<(String, String, String)> = load_state(&dir)
         .alert(&project, made, now_secs())
         .map(|t| ("covmap".to_string(), "covmap".to_string(), t))
         .into_iter()
-        .collect()
+        .collect();
+    // No refresh for 12 h while the stale count is over the threshold.
+    if let (Some(made), Some(p)) = (made, d.projects().into_values().find(|p| maps_project(p))) {
+        let age = now_secs().saturating_sub(made);
+        if age >= ALERT_AGE_SECS {
+            let old = std::fs::read_to_string(file_in(&dir))
+                .ok()
+                .and_then(|t| CoverageMap::decode(&t));
+            let tip = mason_landing::git::run(&p.path, &["rev-parse", &p.base_ref()])
+                .map(|t| t.trim().to_string())
+                .unwrap_or_default();
+            let n = stale_estimate(&p.path, old.as_ref(), &tip).unwrap_or(0);
+            if let Some(t) = stale_alert(age, n, refresh_stale(&d.cfg.config_dir)) {
+                out.push(("covmap-stale".to_string(), "covmap".to_string(), t));
+            }
+        }
+    }
+    out
+}
+
+/// A batch landed on the base: if the map has gone stale past the threshold, ask for a new one
+/// (the incremental run measures only the stale tests). Works in a thread: git calls.
+pub fn after_landing(d: &std::sync::Arc<crate::daemon::Daemon>, pid: mason_core::ProjectId) {
+    let d = d.clone();
+    std::thread::spawn(move || {
+        use mason_landing::git;
+        let Some(dir) = DIR.get().cloned() else {
+            return;
+        };
+        let Some(p) = d.projects().remove(&pid).filter(|p| maps_project(p)) else {
+            return;
+        };
+        if request_file(&dir).exists() {
+            return;
+        }
+        let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
+            return;
+        };
+        let old = std::fs::read_to_string(file_in(&dir))
+            .ok()
+            .and_then(|t| CoverageMap::decode(&t));
+        let stale = stale_estimate(&p.path, old.as_ref(), tip.trim());
+        if !should_refresh(
+            old.as_ref(),
+            now_secs(),
+            stale,
+            refresh_stale(&d.cfg.config_dir),
+        ) {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::write(request_file(&dir), b"requested\n").is_ok() {
+            pass(&d);
+        }
+    });
 }
 
 /// How a try at a map ended.
@@ -1871,7 +2023,13 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             .map_or(true, |o| !o.trim().is_empty())
         });
         let forced = request_file(&dir).exists();
-        if !due(old.as_ref(), now_secs(), changed_src, forced) {
+        // Staleness is looked at only once the age floor has passed: it costs git calls.
+        let stale_over = old.as_ref().is_some_and(|m| {
+            now_secs().saturating_sub(m.made_at) >= REFRESH_FLOOR_SECS
+                && stale_estimate(&p.path, Some(m), &tip)
+                    .is_some_and(|n| n > refresh_stale(&d.cfg.config_dir))
+        });
+        if !due(old.as_ref(), now_secs(), changed_src, forced, stale_over) {
             continue;
         }
         // One run at a time, and not again at once after a failure (#1618).
@@ -1921,7 +2079,8 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             {
                 return;
             }
-        } else if !c.pending.is_empty() || (c.limit > 0 && c.used >= c.limit) {
+        } else if !forced && (!c.pending.is_empty() || (c.limit > 0 && c.used >= c.limit)) {
+            // A requested map (the owner's, or a landing's) is not idle-only.
             return;
         }
         let mut uses = BTreeMap::new();
@@ -2364,7 +2523,7 @@ mod tests {
         // The module a stopped run never finished is pending as a whole.
         assert_eq!(m.pending, set(&["mason-daemon/it/late::"]));
         // It always asks for a new map, and nothing carries over from it.
-        assert!(due(Some(&m), m.made_at, false, false));
+        assert!(due(Some(&m), m.made_at, false, false, false));
         let mut fresh = CoverageMap::default();
         let cur_read = |_: &str| None;
         let cur = Current::new(&cur_read);
@@ -2376,16 +2535,63 @@ mod tests {
     fn due_when_missing_old_format_partial_asked_for_or_old_and_the_sources_changed() {
         let mut m = map();
         m.pending.clear();
-        assert!(due(None, 0, false, false));
-        assert!(due(Some(&m), 101, false, true));
-        assert!(!due(Some(&m), 101, true, false));
-        assert!(due(Some(&m), 100 + 24 * 3600, true, false));
-        assert!(!due(Some(&m), 100 + 24 * 3600, false, false));
+        assert!(due(None, 0, false, false, false));
+        assert!(due(Some(&m), 101, false, true, false));
+        assert!(!due(Some(&m), 101, true, false, false));
+        assert!(due(Some(&m), 100 + 24 * 3600, true, false, false));
+        assert!(!due(Some(&m), 100 + 24 * 3600, false, false, false));
+        // Stale entries over the threshold: due once the age floor has passed, not before; a
+        // forced request needs no floor.
+        assert!(!due(
+            Some(&m),
+            100 + REFRESH_FLOOR_SECS - 1,
+            false,
+            false,
+            true
+        ));
+        assert!(due(Some(&m), 100 + REFRESH_FLOOR_SECS, false, false, true));
+        assert!(due(Some(&m), 101, false, true, true));
+        assert!(!due(
+            Some(&m),
+            100 + REFRESH_FLOOR_SECS,
+            false,
+            false,
+            false
+        ));
         // A partial map is finished, but not at once after the run that left it.
         let mut p = m.clone();
         p.pending.insert("c/it/x".into());
-        assert!(!due(Some(&p), 101, false, false));
-        assert!(due(Some(&p), 100 + 6 * 3600, false, false));
+        assert!(!due(Some(&p), 101, false, false, false));
+        assert!(due(Some(&p), 100 + 6 * 3600, false, false, false));
+    }
+
+    #[test]
+    fn a_landing_asks_for_a_map_only_above_the_threshold_and_past_the_floor() {
+        let mut m = map();
+        m.pending.clear();
+        let late = 100 + REFRESH_FLOOR_SECS;
+        assert!(should_refresh(Some(&m), late, Some(301), 300));
+        assert!(!should_refresh(Some(&m), late, Some(300), 300));
+        assert!(!should_refresh(Some(&m), late - 1, Some(900), 300));
+        assert!(!should_refresh(Some(&m), late, None, 300));
+        assert!(!should_refresh(None, late, Some(900), 300));
+    }
+
+    #[test]
+    fn the_note_shows_the_maps_age_and_stale_count_and_the_alert_waits_twelve_hours() {
+        let m = map();
+        assert_eq!(
+            age_note(&m, 100 + 9 * 3600, 1328),
+            "map 9 h old, 1,328 entries stale"
+        );
+        assert_eq!(
+            age_note(&m, 100 + 600, 7),
+            "map 10 min old, 7 entries stale"
+        );
+        assert!(stale_alert(ALERT_AGE_SECS - 1, 900, 300).is_none());
+        assert!(stale_alert(ALERT_AGE_SECS, 300, 300).is_none());
+        let t = stale_alert(ALERT_AGE_SECS, 1328, 300).unwrap();
+        assert!(t.contains("12 h") && t.contains("1,328"), "{t}");
     }
 
     #[test]

@@ -203,6 +203,26 @@ fn refuse(words: &[Word], why: &str) -> String {
     format!("MASON refused `{said}`. {why}")
 }
 
+/// The text of a command that can run, for a classifier that splits it: comments
+/// and the text of here-documents are dropped (a here-document that feeds a shell
+/// stays), and substitutions are listed as texts of their own.
+pub(crate) fn command_texts(command: &str) -> Vec<String> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut flat = Flat::default();
+    flatten(&chars, 0, false, &mut flat, 0);
+    let mut texts = vec![flat.out];
+    texts.extend(flat.extra);
+    texts
+        .into_iter()
+        .map(|t| {
+            t.replace(BRACE_OPEN, "{")
+                .replace(BRACE_CLOSE, "}")
+                .replace(SUB_OPEN, "\n")
+                .replace(SUB_CLOSE, "\n")
+        })
+        .collect()
+}
+
 fn check_script(script: &str, scope: &Scope, depth: u32) -> Option<String> {
     if depth > DEPTH {
         return Some("MASON refused a command nested too deeply to check.".into());

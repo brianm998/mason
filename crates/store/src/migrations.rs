@@ -1448,6 +1448,26 @@ const STEPS: &[&str] = &[
         mates TEXT NOT NULL,
         PRIMARY KEY (batch, task)
      );",
+    // (#2744) What a diagnosis wait does when the task it waits for lands: the option's retry or
+    // explore, as JSON. NULL keeps the plain retry. Additive.
+    "ALTER TABLE diagnosis_waits ADD COLUMN then_json TEXT;",
+    // The project a flake was seen in, so a per-project digest does not count another
+    // project's flakes. NULL on older rows (they are matched by the task's project).
+    "ALTER TABLE flaky ADD COLUMN project TEXT;",
+    // (#2390) A flake seen on the change's own test: recorded, but it never counts toward an
+    // automatic quarantine. Additive.
+    "ALTER TABLE flaky ADD COLUMN own INTEGER NOT NULL DEFAULT 0;",
+    // World snapshots (task 2402): a cache of a replay, keyed by the sequence number it
+    // includes and the hash of the reducer sources that made it. Never the truth.
+    "CREATE TABLE world_snapshots (
+        seq INTEGER NOT NULL,
+        reducer_hash TEXT NOT NULL,
+        body BLOB NOT NULL,
+        PRIMARY KEY (seq, reducer_hash)
+    );",
+    // The owner's reason for starting a release build though CI was not green (#2548), kept so a
+    // retry can reuse it. Additive.
+    "ALTER TABLE releases ADD COLUMN ci_override TEXT NOT NULL DEFAULT '';",
     // (#2811) The owner's testing pause: one row per pause, with its set of tasks (comma
     // separated ids), its scope, its expiry and how it ended. Additive.
     "CREATE TABLE testing_pauses (
@@ -1463,9 +1483,6 @@ const STEPS: &[&str] = &[
         ended_at   INTEGER,
         end_reason TEXT NOT NULL DEFAULT ''
      );",
-    // (#2744) What a diagnosis wait does when the task it waits for lands: the option's retry or
-    // explore, as JSON. NULL keeps the plain retry. Additive.
-    "ALTER TABLE diagnosis_waits ADD COLUMN then_json TEXT;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
@@ -1503,14 +1520,61 @@ pub fn version(conn: &Connection) -> rusqlite::Result<u32> {
 /// Bring the database up to `target` (at most [`SCHEMA_VERSION`]), one
 /// transaction per step. Exposed so tests can build old-version databases.
 pub fn migrate_to(conn: &mut Connection, target: u32) -> rusqlite::Result<()> {
-    let target = target.min(SCHEMA_VERSION);
-    let mut v = version(conn)?;
-    while v < target {
-        let tx = conn.transaction()?;
-        tx.execute_batch(STEPS[v as usize])?;
-        tx.pragma_update(None, "user_version", v + 1)?;
-        tx.commit()?;
-        v += 1;
+    migrate_steps(conn, STEPS, target)
+}
+
+/// Run `steps[version..target]` in ONE transaction and set `user_version` once at the end: a
+/// failing step rolls the database back to where it was (#2405). The error names the step.
+pub fn migrate_steps(conn: &mut Connection, steps: &[&str], target: u32) -> rusqlite::Result<()> {
+    let target = target.min(steps.len() as u32);
+    let v = version(conn)?;
+    if v >= target {
+        return Ok(());
     }
-    Ok(())
+    let tx = conn.transaction()?;
+    for k in v..target {
+        tx.execute_batch(steps[k as usize]).map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(
+                format!("migration step {k} failed: {e}").into(),
+            )
+        })?;
+    }
+    tx.pragma_update(None, "user_version", target)?;
+    tx.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_are_transaction_safe() {
+        for (i, s) in STEPS.iter().enumerate() {
+            let up = s.to_uppercase();
+            assert!(!up.contains("PRAGMA"), "step {i} uses PRAGMA");
+            assert!(!up.contains("VACUUM"), "step {i} uses VACUUM");
+            // BEGIN is allowed only inside trigger bodies.
+            let begins = up.matches("BEGIN").count();
+            let triggers = up.matches("CREATE TRIGGER").count();
+            assert!(begins <= triggers, "step {i} has a BEGIN outside a trigger");
+            assert!(!up.contains("COMMIT;"), "step {i} commits");
+        }
+    }
+
+    #[test]
+    fn failing_step_rolls_everything_back() {
+        let mut c = Connection::open_in_memory().unwrap();
+        let steps = [
+            "CREATE TABLE a(x);",
+            "CREATE TABLE b(x);",
+            "CREATE TABLE a(y);",
+        ];
+        let err = migrate_steps(&mut c, &steps, 3).unwrap_err().to_string();
+        assert!(err.contains("step 2"), "{err}");
+        assert_eq!(version(&c).unwrap(), 0);
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
 }

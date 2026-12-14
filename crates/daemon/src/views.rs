@@ -107,6 +107,8 @@ pub struct Ctx<'a> {
     pub downloads_other: bool,
     /// The span of the Timeline view in ms (0: 24 hours).
     pub timeline_span_ms: u64,
+    /// The task graph's layout choice: empty or `auto`, `timeline`, `board`.
+    pub graph_layout: String,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// The same waits as data, with the queue-held summary (s527).
@@ -117,6 +119,8 @@ pub struct Ctx<'a> {
     run_on: std::collections::HashMap<u64, String>,
     /// Developing tasks whose last check failed only tests that are red on develop (#1023).
     red_held: std::collections::BTreeMap<u64, crate::redwatch::Held>,
+    /// The unfinished landing batches, read once when a landing task's row first needs them.
+    live_batches: std::sync::OnceLock<Vec<mason_store::BatchRow>>,
 }
 
 type LogCache = std::collections::HashMap<u64, (Vec<crate::http::LogStamp>, String)>;
@@ -266,6 +270,7 @@ impl<'a> Ctx<'a> {
             w,
             now,
             red_held: crate::redwatch::held(d, w, now),
+            live_batches: std::sync::OnceLock::new(),
             issues,
             owner_sessions: d.store.open_owner_sessions().unwrap_or_default(),
             runs: RunIndex::of_world(w),
@@ -276,6 +281,7 @@ impl<'a> Ctx<'a> {
             downloads_by: String::new(),
             downloads_other: false,
             timeline_span_ms: 0,
+            graph_layout: String::new(),
             projects: vec![],
             wait_view: d.broker.wait_view(),
             run_on: d
@@ -726,6 +732,7 @@ impl<'a> Ctx<'a> {
         // to use). The old `model` above stays as it was for older clients.
         let model_use = crate::launchview::task_use(self.d, self.w, t);
         let live = self.develop_record(t);
+        let active_github = self.active_github(t);
         TaskRow {
             id: t.id.0,
             key: format!("#{}", t.id.0),
@@ -830,7 +837,63 @@ impl<'a> Ctx<'a> {
                 .issues
                 .get(&t.id.0)
                 .map_or_else(String::new, |n| issue_page(self.d, t.project, *n)),
+            active_github,
         }
+    }
+
+    /// The live GitHub runs of a task's current step and of its landing batch (#2663).
+    fn active_github(&self, t: &Task) -> Vec<CiLink> {
+        let base = crate::github_links::base_for(self.d, &self.project_name(t));
+        let mut links = crate::github_links::task_links(self.d, &base, t.id.0);
+        let mut on_github = crate::github_links::task_on_github(self.d, t.id.0);
+        if t.state == State::Landing {
+            let ids =
+                |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+            let batches = self.live_batches.get_or_init(|| {
+                self.d
+                    .store
+                    .batches(None, 200)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|b| b.finished_at.is_none())
+                    .collect()
+            });
+            for b in batches.iter().filter(|b| {
+                ids(&b.tasks).contains(&t.id.0)
+                    && !ids(&b.landed).contains(&t.id.0)
+                    && !ids(&b.parked).contains(&t.id.0)
+            }) {
+                let members: Vec<u64> = ids(&b.tasks)
+                    .into_iter()
+                    .filter(|m| !ids(&b.landed).contains(m) && !ids(&b.parked).contains(m))
+                    .collect();
+                let ci = self
+                    .d
+                    .landing
+                    .ci
+                    .get(b.id)
+                    .map(|c| crate::batch_ci::to_proto_with(&c, &base));
+                let pr = crate::github_links::pr_of(self.d, &members);
+                for l in crate::github_links::batch_links(
+                    self.d,
+                    &base,
+                    b.id,
+                    &members,
+                    &[],
+                    ci.as_ref(),
+                    &pr,
+                ) {
+                    if !links.iter().any(|o| o.url == l.url) {
+                        links.push(l);
+                    }
+                }
+                on_github |= ci
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.state.as_str(), "queued" | "running"));
+            }
+        }
+        crate::github_links::check_task(&base, t.id.0, &links, on_github);
+        links
     }
 
     /// The proposal behind a task, if it is one, and where its improvement branch is.
@@ -1201,6 +1264,12 @@ impl<'a> Ctx<'a> {
                                 .and_then(|p| self.w.projects.get(&ProjectId(p)))
                                 .map_or("?", |p| p.name.as_str())
                         ),
+                        None if s.kind == crate::newproject_plan::KIND => format!(
+                            "Planning: {}",
+                            s.project
+                                .and_then(|p| self.w.projects.get(&ProjectId(p)))
+                                .map_or("?", |p| p.name.as_str())
+                        ),
                         None => "Pipeline health".to_string(),
                     },
                     working: s.state == "working",
@@ -1557,7 +1626,10 @@ impl<'a> Ctx<'a> {
                 && r.kind == crate::running::Kind::Check
                 && matches!(r.host, crate::running::Host::Node(_))
         });
-        let mine = crate::remote_runs::of_task(&self.d.cfg.hosts_dir(), t.id.0);
+        let mine: Vec<_> = crate::remote_runs::of_task(&self.d.cfg.hosts_dir(), t.id.0)
+            .into_iter()
+            .filter(|r| r.kind == "agent check")
+            .collect();
         // A step that has not started its agent is queued, not an active model. One that has
         // (it has a live record) and waits for its session comes before the check: the check
         // may be over while the agent still waits to take its slot back. A run that is out on
@@ -1627,7 +1699,14 @@ impl<'a> Ctx<'a> {
             .max()
             .unwrap_or(0);
         if let Some(h) = hold {
-            let (url, runs_on) = crate::remote::record_view(&h.record);
+            let (mut url, runs_on) = crate::remote::record_view(&h.record);
+            if url.is_empty() {
+                // GitHub has not made the run yet: the Actions list of its branch.
+                let base = crate::github_links::base_for(self.d, &self.project_name(t));
+                let ref_name =
+                    crate::remote::record_url_ref(&h.record).map_or_else(String::new, |r| r.1);
+                url = crate::github_links::actions_url(&base, &ref_name);
+            }
             i.running = Some(Where::Github { url, runs_on });
             i.activity = mine
                 .iter()
@@ -2159,7 +2238,38 @@ impl<'a> Ctx<'a> {
     ) -> BatchLine {
         let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
         let info = self.batch_info(b, histories, in_flight);
-        BatchLine {
+        let base = crate::github_links::base_for(self.d, &b.project);
+        let ci = self
+            .d
+            .landing
+            .ci
+            .get(b.id)
+            .map(|c| crate::batch_ci::to_proto_with(&c, &base));
+        let (landed, parked) = (ids(&b.landed), ids(&b.parked));
+        let members: Vec<u64> = ids(&b.tasks)
+            .into_iter()
+            .filter(|t| !landed.contains(t) && !parked.contains(t))
+            .collect();
+        let open = b.finished_at.is_none();
+        let pr_url = if open {
+            crate::github_links::pr_of(self.d, &members)
+        } else {
+            String::new()
+        };
+        let github_links = if open {
+            crate::github_links::batch_links(
+                self.d,
+                &base,
+                b.id,
+                &members,
+                &info.suites,
+                ci.as_ref(),
+                &pr_url,
+            )
+        } else {
+            vec![]
+        };
+        let line = BatchLine {
             id: b.id,
             project: b.project.clone(),
             phase: b.phase.clone(),
@@ -2169,12 +2279,7 @@ impl<'a> Ctx<'a> {
             note: b.note.clone(),
             running: live.contains(&b.id),
             allowed_actions: batch_actions(&b.phase, live.contains(&b.id)),
-            ci: self
-                .d
-                .landing
-                .ci
-                .get(b.id)
-                .map(|c| crate::batch_ci::to_proto(&c)),
+            ci,
             state_text: info.state.text,
             severity: info.state.severity.into(),
             severity_reason: info.state.reason,
@@ -2186,7 +2291,13 @@ impl<'a> Ctx<'a> {
             phase_words: info.state.phase_words,
             suites: info.suites,
             last_progress_ms: info.last_progress_ms,
+            github_links,
+            pr_url,
+        };
+        if open {
+            crate::github_links::check_batch(&base, &line);
         }
+        line
     }
 
     /// The batch as one thing (s788): its state in words, severity, time in the phase and the
@@ -2222,13 +2333,14 @@ impl<'a> Ctx<'a> {
             .unwrap_or_default()
             .iter()
             .any(|f| f.project == b.project);
+        let held = self.d.store.batch_held_back(b.id).unwrap_or_default();
         let live = (b.finished_at.is_none() && has_run_to_watch(&b.phase)).then(|| {
             let ids =
                 |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
             let out: Vec<u64> = ids(&b.landed).into_iter().chain(ids(&b.parked)).collect();
             let members: Vec<u64> = ids(&b.tasks)
                 .into_iter()
-                .filter(|t| !out.contains(t))
+                .filter(|t| !out.contains(t) && !held.iter().any(|r| r.task == *t))
                 .collect();
             crate::batch_progress::collect(
                 self.d,
@@ -2239,7 +2351,7 @@ impl<'a> Ctx<'a> {
                 in_flight,
             )
         });
-        describe_batch(b, h, live.as_ref(), frozen, self.now)
+        describe_batch(b, h, live.as_ref(), frozen, &held, self.now)
     }
 
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
@@ -2289,7 +2401,13 @@ impl<'a> Ctx<'a> {
                         phase_index: index,
                         phase_total: LANDING_PHASES,
                         phase_ms: self.now.saturating_sub(b.at),
-                        standing: member_standing(&b.phase, id, &ids(&b.landed), &ids(&b.parked)),
+                        standing: held_standing(
+                            &self.d.store.batch_held_back(b.id).unwrap_or_default(),
+                            id,
+                        )
+                        .unwrap_or_else(|| {
+                            member_standing(&b.phase, id, &ids(&b.landed), &ids(&b.parked))
+                        }),
                         ci_state: ci.clone(),
                         allowed_actions: batch_actions(&b.phase, true),
                         row: Some(self.card_row(t)),
@@ -2644,6 +2762,7 @@ impl<'a> Ctx<'a> {
                     standing: m.standing.clone(),
                 })
                 .collect(),
+            github_links: line.github_links.clone(),
             batch: Some(line),
             found: true,
         }
@@ -3339,6 +3458,7 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
         | EventKind::StepSucceeded { task, .. }
         | EventKind::SentBack { task, .. }
         | EventKind::ExplorationRequested { task, .. }
+        | EventKind::HeldBehind { task, .. }
         | EventKind::ExploreAnyway { task, .. }
         | EventKind::QuestionAsked { task, .. }
         | EventKind::Answered { task, .. }
@@ -3384,6 +3504,12 @@ pub fn summarize(kind: &EventKind) -> (String, String, u64) {
             .to_string(),
         EventKind::StepFailed { reason, .. } => format!("failed: {reason}"),
         EventKind::SentBack { reason, .. } => format!("sent back: {reason}"),
+        EventKind::HeldBehind { blocker, .. } => {
+            format!(
+                "held behind #{}: the agent reports it has not landed",
+                blocker.0
+            )
+        }
         EventKind::Reopened { reason, .. } => format!("reopened: {reason}"),
         EventKind::Repinned {
             from, to, changed, ..
@@ -3441,6 +3567,7 @@ fn describe_batch(
     h: &PhaseHistory,
     live: Option<&crate::batch_progress::Live>,
     frozen: bool,
+    held: &[mason_store::HeldBackRow],
     now: u64,
 ) -> BatchInfo {
     let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
@@ -3454,7 +3581,10 @@ fn describe_batch(
         phase: &b.phase,
         note: &b.note,
         round: b.round,
-        total: all.len(),
+        total: all
+            .iter()
+            .filter(|t| !held.iter().any(|r| r.task == **t))
+            .count(),
         landed: &landed,
         parked: &parked,
         phase_ms,
@@ -3467,7 +3597,8 @@ fn describe_batch(
         .iter()
         .map(|t| BatchMember {
             task: *t,
-            standing: member_standing(&b.phase, *t, &landed, &parked),
+            standing: held_standing(held, *t)
+                .unwrap_or_else(|| member_standing(&b.phase, *t, &landed, &parked)),
         })
         .collect();
     BatchInfo {
@@ -3553,6 +3684,25 @@ fn typical_from(samples: &[u64]) -> Option<u64> {
     let mut v = samples.to_vec();
     v.sort_unstable();
     Some(v[v.len() / 2])
+}
+
+/// The standing of a member the batch held back (#2783): deferred or sent back, with why.
+fn held_standing(held: &[mason_store::HeldBackRow], task: u64) -> Option<String> {
+    let r = held.iter().find(|r| r.task == task)?;
+    let with = if r.mates.is_empty() {
+        String::new()
+    } else {
+        format!("conflicts with {} in ", r.mates)
+    };
+    let kind = if r.kind == "deferred" {
+        "deferred"
+    } else {
+        "sent back"
+    };
+    Some(format!(
+        "{kind}: {with}{}",
+        r.files.trim().replace('\n', ", ")
+    ))
 }
 
 /// One member's own standing in its batch.
@@ -3943,6 +4093,7 @@ mod section_order_tests {
 
     fn task(id: u64, at: u64, activity: Activity) -> Task {
         Task {
+            approved_text: None,
             id: TaskId(id),
             project: ProjectId(1),
             title: String::new(),
@@ -4415,6 +4566,8 @@ mod batch_state_tests {
             expected: &|_| Some(3635),
             whole: &|_| Some(3635),
             groups: &[],
+            web_base: "",
+            pool: (0, 0),
         })
     }
 
@@ -4439,7 +4592,7 @@ mod batch_state_tests {
             "running suites: cargo-workspace on marmot, 1,212 of ~3,635 tests"
         );
         assert_eq!(s.phase_words, "running suites");
-        let info = describe_batch(&b, &h, Some(&live), false, now);
+        let info = describe_batch(&b, &h, Some(&live), false, &[], now);
         assert_eq!(info.typical_ms, None);
         assert_eq!(info.last_progress_ms, 2 * MIN);
     }
@@ -4477,7 +4630,7 @@ mod batch_state_tests {
             &records(now - 30 * MIN, 1212),
             &[],
         );
-        let info = describe_batch(&b, &h, Some(&live), false, now);
+        let info = describe_batch(&b, &h, Some(&live), false, &[], now);
         assert_eq!(info.state.severity, "stuck");
         assert!(
             info.state
@@ -4523,6 +4676,7 @@ mod batch_state_tests {
                 ..Default::default()
             }],
             polled_ms: polled,
+            ..Default::default()
         };
         let on_github = || run_on(Host::GitHub("ubuntu-latest".into()));
         // The members' records have not moved since the phase began; the polls have.
@@ -4531,7 +4685,7 @@ mod batch_state_tests {
             &records(ENTERED, 3635),
             &[github(Some(now - MIN))],
         );
-        let info = describe_batch(&b, &h, Some(&healthy), false, now);
+        let info = describe_batch(&b, &h, Some(&healthy), false, &[], now);
         assert_eq!(info.members.len(), 6);
         assert_eq!(info.state.severity, "ok", "{}", info.state.reason);
         assert_eq!(
@@ -4548,7 +4702,7 @@ mod batch_state_tests {
 
         let now = ENTERED + 45 * MIN;
         let quiet = live(on_github(), &records(ENTERED, 3635), &[github(None)]);
-        let info = describe_batch(&b, &h, Some(&quiet), false, now);
+        let info = describe_batch(&b, &h, Some(&quiet), false, &[], now);
         assert_eq!(info.state.severity, "stuck");
         assert!(
             info.state.reason.starts_with(
@@ -4572,6 +4726,8 @@ mod batch_state_tests {
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],
+            web_base: "",
+            pool: (0, 0),
         });
         let s = batch_state(&BatchFacts {
             run: Some(&live),
@@ -4618,6 +4774,24 @@ mod banner_level_tests {
         for (kind, level) in table {
             assert_eq!(banner_level(kind), level, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_held_back_member_reads_as_deferred_with_its_mates() {
+        let row = |kind: &str| mason_store::HeldBackRow {
+            task: 7,
+            kind: kind.into(),
+            files: "docs/exit-scripts/census.tsv".into(),
+            mates: "#2403".into(),
+        };
+        assert_eq!(
+            held_standing(&[row("deferred")], 7).as_deref(),
+            Some("deferred: conflicts with #2403 in docs/exit-scripts/census.tsv")
+        );
+        assert!(held_standing(&[row("ejected")], 7)
+            .unwrap()
+            .starts_with("sent back"));
+        assert_eq!(held_standing(&[row("deferred")], 8), None);
     }
 
     #[test]

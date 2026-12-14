@@ -19,16 +19,14 @@ struct Fake {
     seen: Vec<String>,
 }
 
-fn fake_api() -> (String, Arc<Mutex<Fake>>) {
+fn fake_api() -> (String, Arc<Mutex<Fake>>, listener::Listener) {
     let state = Arc::new(Mutex::new(Fake {
         status: 200,
         ..Default::default()
     }));
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
     let st = state.clone();
-    std::thread::spawn(move || {
-        for mut s in l.incoming().flatten() {
+    let (addr, server) = listener::Listener::start(move |connections| {
+        for mut s in connections {
             let mut buf = vec![];
             let mut chunk = [0u8; 4096];
             while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -67,7 +65,7 @@ fn fake_api() -> (String, Arc<Mutex<Fake>>) {
             );
         }
     });
-    (url, state)
+    (format!("http://{addr}"), state, server)
 }
 
 struct W {
@@ -76,10 +74,11 @@ struct W {
     d: Arc<mason_daemon::Daemon>,
     pid: ProjectId,
     fake: Arc<Mutex<Fake>>,
+    _server: listener::Listener,
 }
 
 fn world(configured: bool) -> W {
-    let (api, fake) = fake_api();
+    let (api, fake, _server) = fake_api();
     let tok = tempfile::tempdir().unwrap();
     let tf = tok.path().join("token");
     std::fs::write(&tf, "ghp_fake\n").unwrap();
@@ -101,6 +100,7 @@ fn world(configured: bool) -> W {
         d,
         pid,
         fake,
+        _server,
     }
 }
 

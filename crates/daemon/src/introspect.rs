@@ -1836,8 +1836,15 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
         .map(|x| json!({"id": x.id, "task": x.task, "scope": x.scope, "reason": x.reason}))
         .collect();
     let mut flaky: BTreeMap<String, u64> = BTreeMap::new();
-    for (suite, test, at, task) in d.store.flaky_since_by_task(from).unwrap_or_default() {
-        let mine = project.is_none() || d.task_project_name(TaskId(task)).is_some_and(|p| in_p(&p));
+    for (suite, test, at, task, row_project) in
+        d.store.flaky_since_with_project(from).unwrap_or_default()
+    {
+        // The project stored with the row; older rows fall back to the task's project.
+        let mine = project.is_none()
+            || match row_project {
+                Some(p) => in_p(&p),
+                None => d.task_project_name(TaskId(task)).is_some_and(|p| in_p(&p)),
+            };
         if at < to && mine {
             *flaky.entry(format!("{suite}::{test}")).or_default() += 1;
         }
@@ -1846,6 +1853,11 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
     let tri: Vec<_> = triage
         .iter()
         .filter(|t| t.at >= from && t.at < to)
+        .filter(|t| {
+            project.is_none()
+                || d.task_project_name(TaskId(t.task))
+                    .is_some_and(|p| in_p(&p))
+        })
         .collect();
     let findings: Vec<Value> = d
         .store
@@ -1885,13 +1897,14 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
             "tasks": e.n, "mean_error_min": e.mean_error_min,
             "mean_abs_error_min": e.mean_abs_error_min, "text": e.sentence(),
         })),
-        "shadow_routing": crate::learning::shadow_json(d),
-        "challenges": crate::challenge::report_json(d, from),
+        // Counted over every project: left out of a single project's digest.
+        "shadow_routing": project.is_none().then(|| crate::learning::shadow_json(d)),
+        "challenges": project.is_none().then(|| crate::challenge::report_json(d, from)),
         "attempts": stats.attempts.len(),
         "trace": {
             "events_replayed": rep.events,
             "step_attempts_rows": stats.attempts.len(),
-            "debt_rows": debts.len(),
+            "debt_rows": debts.iter().filter(|(p, ..)| in_p(p)).count(),
             "intervention_rows": stats.interventions,
             "note": "each number above is a count or sum of these rows and events; nothing is estimated",
         },

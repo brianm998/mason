@@ -10,7 +10,6 @@ use mason_core::State;
 use mason_daemon::Daemon;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +68,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
 /// bare one under `dir/repos`; with `refuse` set, creating answers 422 as GitHub does for a name
 /// that exists.
 pub(crate) struct FakeGithub {
+    _server: listener::Listener,
     dir: tempfile::TempDir,
     pub(crate) port: u16,
     pub(crate) refuse: Arc<AtomicBool>,
@@ -78,21 +78,21 @@ pub(crate) struct FakeGithub {
 impl FakeGithub {
     pub(crate) fn start() -> FakeGithub {
         let dir = tempfile::tempdir().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let refuse = Arc::new(AtomicBool::new(false));
         let log = Arc::new(Mutex::new(vec![]));
         let (root, r2, l2) = (dir.path().to_path_buf(), refuse.clone(), log.clone());
-        std::thread::spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(mut c) = conn else { continue };
-                let (root, r2, l2) = (root.clone(), r2.clone(), l2.clone());
-                std::thread::spawn(move || serve(&mut c, &root, &r2, &l2));
-            }
+        let (addr, server) = listener::Listener::start(move |connections| {
+            std::thread::scope(|scope| {
+                for mut c in connections {
+                    let (root, r2, l2) = (&root, &r2, &l2);
+                    scope.spawn(move || serve(&mut c, root, r2, l2));
+                }
+            });
         });
         FakeGithub {
+            _server: server,
             dir,
-            port,
+            port: addr.port(),
             refuse,
             log,
         }

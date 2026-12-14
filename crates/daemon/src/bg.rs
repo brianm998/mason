@@ -8,7 +8,8 @@
 
 use crate::daemon::Daemon;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// The pause after a panic, so a pass that always panics does not spin.
@@ -63,64 +64,116 @@ pub(crate) fn github_caller(loop_name: &str) -> &'static str {
     }
 }
 
-thread_local! {
-    /// The daemon the loop on this thread belongs to (see [`sleep`]).
-    static OWNER: std::cell::RefCell<Option<Weak<Daemon>>> = const { std::cell::RefCell::new(None) };
+/// Shared with sleeping threads so they can wait without keeping the daemon alive.
+#[derive(Default)]
+pub(crate) struct Shutdown {
+    stopped: Mutex<bool>,
+    wake: Condvar,
+    async_wake: tokio::sync::Notify,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
-/// How often a sleeping loop looks whether its daemon is gone.
-const SLICE: Duration = Duration::from_millis(250);
+impl Shutdown {
+    pub(crate) fn stop(&self) {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.wake.notify_all();
+        self.async_wake.notify_waiters();
+    }
 
-/// Sleep `dur` on a loop thread started by [`spawn_loop`], but wake early once its daemon is
-/// gone. A loop that slept its whole interval before looking (update-check, covmap, debts and
-/// the usage probe wait minutes to hours) kept its thread long after the daemon was dropped.
-/// In the test binaries, which start a daemon per test inside one process, those threads piled
-/// up to the per-process limit and `thread::spawn` failed with EAGAIN on macOS. On a thread
-/// that is not a loop this is a plain sleep.
-pub fn sleep(dur: Duration) {
-    let end = std::time::Instant::now() + dur;
-    loop {
-        let left = end.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            return;
+    pub(crate) async fn notified(&self) {
+        let notified = self.async_wake.notified();
+        if !self.stopped() {
+            notified.await;
         }
-        let gone = OWNER.with(|o| o.borrow().as_ref().is_some_and(|w| w.strong_count() == 0));
-        if gone {
-            return;
-        }
-        std::thread::sleep(left.min(SLICE));
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn wait(&self, dur: Duration) -> bool {
+        let stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        let (stopped, _) = self
+            .wake
+            .wait_timeout_while(stopped, dur, |stopped| !*stopped)
+            .unwrap_or_else(|e| e.into_inner());
+        *stopped
+    }
+
+    pub(crate) fn track(&self, thread: JoinHandle<()>) {
+        let mut threads = self.threads.lock().unwrap_or_else(|e| e.into_inner());
+        threads.retain(|t| !t.is_finished());
+        threads.push(thread);
+    }
+
+    pub(crate) fn thread_names(&self) -> Vec<String> {
+        self.threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|t| !t.is_finished())
+            .filter_map(|t| t.thread().name().map(str::to_owned))
+            .collect()
     }
 }
 
-pub fn spawn_loop<F>(d: &Arc<Daemon>, name: impl Into<String>, mut pass: F)
+thread_local! {
+    static OWNER: std::cell::RefCell<Option<Arc<Shutdown>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Wait for the next pass, waking on daemon shutdown or drop. A caller outside a
+/// background loop sleeps normally.
+pub fn sleep(dur: Duration) {
+    let owner = OWNER.with(|o| o.borrow().clone());
+    if let Some(owner) = owner {
+        owner.wait(dur);
+    } else {
+        std::thread::sleep(dur);
+    }
+}
+
+/// A pass can only acquire its daemon while it is still running.
+pub(crate) struct LoopOwner(Weak<Daemon>);
+
+impl LoopOwner {
+    pub(crate) fn upgrade(&self) -> Option<Arc<Daemon>> {
+        self.0.upgrade().filter(|d| !d.is_shutting_down())
+    }
+}
+
+pub(crate) fn spawn_loop<F>(d: &Arc<Daemon>, name: impl Into<String>, mut pass: F)
 where
-    F: FnMut(&Weak<Daemon>) -> bool + Send + 'static,
+    F: FnMut(&LoopOwner) -> bool + Send + 'static,
 {
     let name: String = name.into();
-    let weak = Arc::downgrade(d);
+    let weak = LoopOwner(Arc::downgrade(d));
+    let shutdown = d.shutdown.clone();
     let n = name.clone();
     let caller = github_caller(&n);
-    let _ = std::thread::Builder::new().name(name).spawn(move || loop {
-        OWNER.with(|o| *o.borrow_mut() = Some(weak.clone()));
+    let thread = std::thread::Builder::new().name(name).spawn(move || {
+        OWNER.with(|o| *o.borrow_mut() = Some(shutdown.clone()));
         // What the GitHub requests of this thread are counted under.
         let _caller = mason_adapter_api::github_budget::as_caller(caller);
-        let r = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(d) = weak.upgrade() {
-                d.crash.panic_point(&format!("loop:{n}"));
-            }
-            pass(&weak)
-        }));
-        match r {
-            // A loop whose daemon is gone ends now, not after its next pass.
-            Ok(true) if weak.strong_count() == 0 => break,
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(p) => {
-                let Some(d) = weak.upgrade() else { break };
-                report(&d, &format!("thread {n}"), p.as_ref());
-                drop(d);
-                std::thread::sleep(PAUSE);
+        while !shutdown.stopped() {
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                if let Some(d) = weak.upgrade() {
+                    d.crash.panic_point(&format!("loop:{n}"));
+                }
+                pass(&weak)
+            }));
+            match r {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(p) => {
+                    let Some(d) = weak.upgrade() else { break };
+                    report(&d, &format!("thread {n}"), p.as_ref());
+                    drop(d);
+                    sleep(PAUSE);
+                }
             }
         }
     });
+    if let Ok(thread) = thread {
+        d.shutdown.track(thread);
+    }
 }

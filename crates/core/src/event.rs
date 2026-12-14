@@ -156,6 +156,14 @@ pub enum EventKind {
         reason: String,
         to_step: String,
     },
+    /// The agent reported that a task of the same project, which has not landed, must land
+    /// first (#2672). The task leaves its step and waits in the queue behind `blocker`; the
+    /// return to exploring is not counted.
+    HeldBehind {
+        task: TaskId,
+        blocker: TaskId,
+        reason: String,
+    },
     /// "Explore anyway": the owner wants exploring after all, either before the
     /// task starts or after it skipped it. Not a failure.
     ExploreAnyway {
@@ -269,7 +277,10 @@ pub enum EventKind {
         task: TaskId,
     },
     /// The tracker, which owns a task's title, body and priority, said they
-    /// changed (Part 11: authority is split). Applies in any live state.
+    /// changed (Part 11: authority is split). Applies in any live state. Once the owner
+    /// approved the task its approved text is pinned (`Task::approved_text`): the tracker poll
+    /// sends no such event for an outside issue whose text differs from the pin (the owner
+    /// is alerted and a reporter note carries the new text); owner edits move the pin.
     TrackerEdited {
         task: TaskId,
         title: String,
@@ -309,6 +320,14 @@ pub enum EventKind {
         landed: u32,
         incoming: u32,
         log_path: String,
+    },
+    /// The owner's reason for starting a build though CI was not green (#2548), recorded right
+    /// after `ReleaseBuildCreated` so a retry can reuse it.
+    ReleaseCiOverrideRecorded {
+        project: ProjectId,
+        train: String,
+        build: u64,
+        reason: String,
     },
     ReleaseStepStarted {
         project: ProjectId,

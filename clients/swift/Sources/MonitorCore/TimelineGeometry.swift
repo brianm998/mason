@@ -115,7 +115,7 @@ public enum TimelineGeometry {
             var e = Entry(task: t, bars: bars, start: firstBar.1, end: nowMs, badgeAt: nil, tickAt: nil)
             if let last = t.spans.last, last.state == "landed" {
                 let landing = t.spans.last(where: { $0.state == "landing" })
-                let at = (landing.map { $0.endMs > 0 ? $0.endMs : last.startMs }) ?? last.startMs
+                let at: UInt64 = (landing.map { $0.endMs > 0 ? $0.endMs : last.startMs }) ?? last.startMs
                 e.badgeAt = at
                 e.end = at + badgeMs
             } else if let last = t.spans.last, last.state == "canceled" {
