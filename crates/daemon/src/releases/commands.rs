@@ -203,10 +203,11 @@ impl Judge for DaemonJudge {
                     .with_why(format!("the `[ci]` adapter cannot start: {e}")))
             }
         };
-        Ok(ci_read::read(
+        Ok(ci_read::read_rerunning(
             adapter.as_ref().map(|(a, _)| a.as_ref()),
             &which,
             sha,
+            ci_read::requested(),
         ))
     }
 

@@ -264,6 +264,7 @@ mod registration;
 mod release_accounting;
 mod release_auto;
 mod release_ci_gate;
+mod release_ci_rerun;
 mod release_commands;
 mod release_config;
 mod release_downloads_route;

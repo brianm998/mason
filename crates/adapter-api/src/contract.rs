@@ -491,7 +491,9 @@ const OWNER_STEPS_DESCRIPTION: &str =
      option needs the owner to run anything, and never put commands in the label: the label stays \
      a one-line summary. MASON never runs these; the owner does, and may adjust them in a chat. \
      Write each step for a fresh login shell on that machine: clone or fetch, `cd`, then the \
-     project's own setup (such as the prefix of the suite's command in .mason/mason.toml). A step \
+     project's own setup (such as the prefix of the suite's command in .mason/mason.toml). A `gh` \
+     command (`gh run`, `gh pr`, `gh workflow`, `gh release`) takes `-R <owner>/<repo>` (or \
+     `--repo`) so it works from any directory; a card whose step lacks it is refused. A step \
      on a registered node must give `dir` and `expect` (what success looks like, and what to paste \
      back if it differs). Never filter output with `grep` so errors are hidden; prefer the suite's \
      own `command` with a filter added. A branch a step names must be on the remote (MASON pushes \

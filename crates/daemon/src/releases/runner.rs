@@ -755,6 +755,17 @@ impl Runner {
         let base_red = self.host.base_red().map_err(before)?;
         let remote_sha = self.host.remote_sha().map_err(before)?;
         let reading = self.host.ci_reading(&local_sha).map_err(before)?;
+        // What MASON did to read it (a rerun of jobs that never got a runner) goes on record
+        // even when the gate then waits.
+        for line in &reading.notes {
+            self.emit(EventKind::ReleaseNotesDrafted {
+                project: r.project,
+                train: r.train.clone(),
+                build: r.build,
+                text: line.clone(),
+            })
+            .map_err(|e| before(e.to_string()))?;
+        }
         let facts = GateFacts {
             base_red,
             remote_sha,
