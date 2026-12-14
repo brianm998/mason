@@ -307,7 +307,7 @@ pub fn cleanup_json_for(
 /// project that has a release provider and a release.toml.
 pub fn spawn(d: &Arc<Daemon>) {
     crate::bg::spawn_loop(d, "release-visibility", move |weak| {
-        std::thread::sleep(Duration::from_secs(poll_s()));
+        crate::bg::sleep(Duration::from_secs(poll_s()));
         let Some(d) = weak.upgrade() else {
             return false;
         };
