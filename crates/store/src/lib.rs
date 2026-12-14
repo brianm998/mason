@@ -772,6 +772,37 @@ fn open_write(path: &Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
+/// `PRAGMA quick_check` on the database file at `path`: empty when it is sound, else the
+/// first lines of the report (at most 5). A file that cannot be read as a database is
+/// reported as one line.
+pub fn quick_check_file(path: impl AsRef<Path>) -> Result<Vec<String>, StoreError> {
+    let conn = Connection::open_with_flags(
+        path.as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    let mut st = match conn.prepare("PRAGMA quick_check(5)") {
+        Ok(st) => st,
+        Err(e) => return Ok(vec![e.to_string()]),
+    };
+    let rows = match st.query_map([], |r| r.get::<_, String>(0)) {
+        Ok(r) => r,
+        Err(e) => return Ok(vec![e.to_string()]),
+    };
+    let mut out = vec![];
+    for r in rows {
+        match r {
+            Ok(l) if l == "ok" => {}
+            Ok(l) => out.push(l),
+            Err(e) => {
+                out.push(e.to_string());
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// What a database needs from a build that reads it (#2376): its schema `user_version` and the
 /// set of event kinds ever appended. Read-only and `Store`-free, so a loader can ask before any
 /// build opens the store. A database with no `kinds` row (never opened by a build that records
@@ -7348,7 +7379,21 @@ impl Store {
     pub fn backup_to(&self, dest: &Path) -> Result<(), StoreError> {
         let d = dest.display().to_string();
         let _ = std::fs::remove_file(dest);
-        self.read(move |c| c.execute("VACUUM INTO ?1", params![d]).map(|_| ()))
+        // Its own read-only connection: the copy can take seconds, and must not hold the
+        // shared reader's mutex while every other read in the daemon waits.
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.execute("VACUUM INTO ?1", params![d])?;
+        Ok(())
+    }
+
+    /// `PRAGMA quick_check` on the live database, on a connection of its own. Empty when the
+    /// database is sound; otherwise the first lines of what it reported.
+    pub fn quick_check(&self) -> Result<Vec<String>, StoreError> {
+        quick_check_file(&self.path)
     }
 
     pub fn verify(&self) -> Result<(), StoreError> {
