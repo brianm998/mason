@@ -33,7 +33,7 @@ pub use model::{
     valid_need, Binding, DeviceType, EnvKind, Environment, ImpactMap, Narrow, ParserKind,
     Selection, Signature, Suite, Testing, When, WholeLater, CHECK_KINDS, NEED_ENV,
 };
-pub use results::{Case, Results, Status};
+pub use results::{Case, Results, Starved, Status};
 pub use verdict::{
     classify, closing, judge, Closing, Evidence, Inputs, RedClass, SuiteOutcome, Verdict,
 };

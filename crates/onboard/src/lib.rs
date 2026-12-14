@@ -267,7 +267,7 @@ pub fn setup(
         write(".mason/mason.toml", &mason_toml)?;
         write(
             ".mason/landing.toml",
-            &questions::render_landing_toml(a.workflow, a.landing, &a.base),
+            &questions::render_landing_toml_with(a.workflow, a.landing, &a.base, &kept),
         )?;
         if !baselines.is_empty() {
             write(
@@ -511,7 +511,7 @@ pub fn plan(path: &Path, answers: &Flags) -> Plan {
             );
             push(
                 ".mason/landing.toml",
-                questions::render_landing_toml(a.workflow, a.landing, &a.base),
+                questions::render_landing_toml_with(a.workflow, a.landing, &a.base, &suites),
             );
             let target = filing_file(|f| d.root.join(f).is_file());
             let existing = std::fs::read_to_string(d.root.join(target)).unwrap_or_default();

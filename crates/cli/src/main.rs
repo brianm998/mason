@@ -320,7 +320,8 @@ mason: command-line client for the MASON pipeline
   mason help filing                   how to say a task is already explored
 
 Global options: --data-dir D, --config-dir C (or MASON_DATA_DIR, MASON_CONFIG_DIR),
-  --as NAME and --reason TEXT (who is acting and why; both optional, recorded with overrides)";
+  --as NAME and --reason TEXT (a display name and why; both optional, noted with overrides. The
+  daemon decides who you are from your credential, never from --as or MASON_AS)";
 
 fn home() -> PathBuf {
     std::env::var_os("HOME")
@@ -3719,6 +3720,24 @@ fn main() {
                     b["parked"].as_str().unwrap_or(""),
                     b["note"].as_str().unwrap_or("")
                 );
+                // Land now pressed on a member: from the click until the batch lands or gives the
+                // task back (#2536). Times are UTC.
+                if let Some(at) = b["land_now_at"].as_u64() {
+                    let m = at / 60_000 % (24 * 60);
+                    println!(
+                        "    Land now pressed at {:02}:{:02} UTC; the batch is {}",
+                        m / 60,
+                        m % 60,
+                        match b["suites"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|l| l.as_str())
+                        {
+                            Some(l) => format!("now: {l}"),
+                            None => format!("in phase {}", b["phase"].as_str().unwrap_or("?")),
+                        }
+                    );
+                }
                 // What a promoting batch is doing: merging, re-checking after develop moved,
                 // pushing (#2183).
                 if let Some(p) = b["promote"].as_str() {
@@ -3746,6 +3765,14 @@ fn main() {
                             run["where"].as_str().unwrap_or("?")
                         );
                     }
+                }
+                // Every live GitHub piece of the batch, each with its link (#2663).
+                for l in b["github_links"].as_array().into_iter().flatten() {
+                    println!(
+                        "    GitHub {}: {}",
+                        l["label"].as_str().unwrap_or("?"),
+                        l["url"].as_str().unwrap_or("")
+                    );
                 }
                 if b["ci"].is_object() {
                     let now = std::time::SystemTime::now()
@@ -4157,6 +4184,7 @@ fn main() {
                     let priority = a.opt("--priority").unwrap_or_else(|| "normal".into());
                     let proposed = a.flag("--proposed");
                     let explored = a.flag("--explored");
+                    let strict_after = a.flag("--strict-after");
                     let after: Vec<u64> = a
                         .opt("--after")
                         .map(|v| {
@@ -4220,12 +4248,15 @@ fn main() {
                     let r = if owner_action.is_some() {
                         or_die(d.call("POST", "/tasks", Some(&req)))
                     } else {
-                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on}))))
+                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on, "strict_after": strict_after}))))
                     };
                     if json_out {
                         return println!("{r:#}");
                     }
                     println!("Filed task #{} in {project}", r["task"]);
+                    if let Some(w) = r["warning"].as_str() {
+                        println!("warning: {w}");
+                    }
                 }
                 "list" => {
                     let state = a.opt("--state");
@@ -4336,6 +4367,9 @@ fn main() {
                             }
                         );
                     }
+                    if let Some(w) = t["waits_for"]["text"].as_str() {
+                        println!("  waits     {w}");
+                    }
                     if let Some(w) = t["waiting_for_provider"]["text"].as_str() {
                         println!("  provider  {w}");
                         match t["waiting_for_provider"]["move_to"].as_str() {
@@ -4366,6 +4400,13 @@ fn main() {
                     }
                     if let Some(l) = hosts::running_line(&t["running_on"]) {
                         println!("  {l}");
+                    }
+                    for l in t["active_github"].as_array().into_iter().flatten() {
+                        println!(
+                            "  github    {}: {}",
+                            l["label"].as_str().unwrap_or("?"),
+                            l["url"].as_str().unwrap_or("")
+                        );
                     }
                     for p in t["places"].as_array().into_iter().flatten() {
                         println!(

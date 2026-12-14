@@ -122,15 +122,19 @@ impl Release {
 
 /// The scheme curl may use: the one the configured API uses, nothing else. A redirect may
 /// only go to https. The real API is https, so a release cannot point a daemon at a file.
-fn scheme_of(url: &str) -> Result<&'static str, String> {
+/// Clear-text http is refused: the release list and the tarball must not travel unprotected.
+pub fn scheme_of(url: &str) -> Result<&'static str, String> {
     if url.starts_with("https://") {
         Ok("https")
     } else if url.starts_with("http://") {
-        Ok("http")
+        Err(
+            "release_api must be https (http:// is refused); file:// is for local test releases"
+                .into(),
+        )
     } else if url.starts_with("file://") {
         Ok("file")
     } else {
-        Err(format!("{url:?} is not an https, http or file URL"))
+        Err(format!("{url:?} is not an https or file URL"))
     }
 }
 
@@ -252,20 +256,33 @@ fn looks_like_key(k: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
 }
 
-/// Pure: the key releases must be signed with. `from_env` is `MASON_MINISIGN_PUBKEY` (it
-/// overrides the pinned key, as it does in install.sh); `pinned` is the compiled-in key.
-/// `Ok(None)` only when the placeholder is still pinned and nothing overrides it; anything
-/// that is set but is not a key (the placeholder included) is an error, never "unsigned ok".
-pub fn trusted_key(from_env: Option<&str>, pinned: &str) -> Result<Option<String>, String> {
+/// Pure: the key releases must be signed with. `from_env` is `MASON_MINISIGN_PUBKEY`; it
+/// overrides the pinned key only when `api` is a `file://` URL (a local test release, never a
+/// real channel), otherwise it is ignored (the caller may warn). `pinned` is the compiled-in
+/// key; the placeholder there is an error, so an unsigned release is never accepted.
+pub fn trusted_key(
+    from_env: Option<&str>,
+    pinned: &str,
+    api: &str,
+) -> Result<Option<String>, String> {
     let given = from_env.map(str::trim).filter(|k| !k.is_empty());
-    match given {
-        Some(k) if looks_like_key(k) => Ok(Some(k.to_string())),
-        Some(k) => Err(format!(
-            "MASON_MINISIGN_PUBKEY {k:?} is not a minisign public key; refusing to update"
-        )),
-        None if pinned == PUBKEY_PLACEHOLDER => Ok(None),
-        None if looks_like_key(pinned) => Ok(Some(pinned.to_string())),
-        None => Err("the pinned minisign public key is malformed; refusing to update".into()),
+    if let Some(k) = given {
+        if api.starts_with("file://") {
+            return if looks_like_key(k) {
+                Ok(Some(k.to_string()))
+            } else {
+                Err(format!(
+                    "MASON_MINISIGN_PUBKEY {k:?} is not a minisign public key; refusing to update"
+                ))
+            };
+        }
+    }
+    if pinned == PUBKEY_PLACEHOLDER {
+        Err("no signing key is pinned; refusing to update".into())
+    } else if looks_like_key(pinned) {
+        Ok(Some(pinned.to_string()))
+    } else {
+        Err("the pinned minisign public key is malformed; refusing to update".into())
     }
 }
 
@@ -419,24 +436,48 @@ mod tests {
     fn the_pinned_key_is_a_key_and_is_trusted() {
         assert!(looks_like_key(PINNED_PUBKEY));
         assert_eq!(
-            trusted_key(None, PINNED_PUBKEY),
+            trusted_key(None, PINNED_PUBKEY, "https://x/api"),
             Ok(Some(PINNED_PUBKEY.to_string()))
         );
     }
 
     #[test]
-    fn the_placeholder_is_never_a_key() {
+    fn the_override_counts_only_for_a_file_api() {
         const K: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-        assert_eq!(trusted_key(None, PUBKEY_PLACEHOLDER), Ok(None));
-        assert!(trusted_key(Some(PUBKEY_PLACEHOLDER), K).is_err());
-        assert!(trusted_key(Some("RWshort"), K).is_err());
-        assert!(trusted_key(None, "garbage").is_err());
-        assert_eq!(trusted_key(None, K), Ok(Some(K.to_string())));
         assert_eq!(
-            trusted_key(Some(K), PUBKEY_PLACEHOLDER),
+            trusted_key(Some(K), PINNED_PUBKEY, "https://x/api"),
+            Ok(Some(PINNED_PUBKEY.to_string()))
+        );
+        assert_eq!(
+            trusted_key(Some(K), PINNED_PUBKEY, "file:///tmp/r"),
             Ok(Some(K.to_string()))
         );
-        assert_eq!(trusted_key(Some("  "), PUBKEY_PLACEHOLDER), Ok(None));
+        assert!(trusted_key(Some("RWshort"), PINNED_PUBKEY, "file:///tmp/r").is_err());
+        assert!(trusted_key(Some(PUBKEY_PLACEHOLDER), K, "file:///tmp/r").is_err());
+    }
+
+    #[test]
+    fn the_placeholder_is_never_a_key() {
+        const K: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        // A placeholder pin is an error now (#2417), not "unsigned allowed".
+        assert!(trusted_key(None, PUBKEY_PLACEHOLDER, "https://x").is_err());
+        assert!(trusted_key(None, PUBKEY_PLACEHOLDER, "file:///tmp/r").is_err());
+        assert!(trusted_key(Some(PUBKEY_PLACEHOLDER), K, "file:///tmp/r").is_err());
+        assert!(trusted_key(Some("RWshort"), K, "file:///tmp/r").is_err());
+        assert!(trusted_key(None, "garbage", "https://x").is_err());
+        assert_eq!(trusted_key(None, K, "https://x"), Ok(Some(K.to_string())));
+        assert_eq!(
+            trusted_key(Some(K), PUBKEY_PLACEHOLDER, "file:///tmp/r"),
+            Ok(Some(K.to_string()))
+        );
+        assert!(trusted_key(Some("  "), PUBKEY_PLACEHOLDER, "file:///tmp/r").is_err());
+    }
+
+    #[test]
+    fn http_is_refused_for_the_release_api() {
+        assert!(scheme_of("http://x").is_err());
+        assert_eq!(scheme_of("https://x"), Ok("https"));
+        assert_eq!(scheme_of("file:///x"), Ok("file"));
     }
 
     use super::*;

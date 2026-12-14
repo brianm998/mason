@@ -175,3 +175,20 @@ fn a_batch_that_times_out_twice_on_the_same_test_bisects_on_that_test_alone() {
         batch_notes(&w)
     );
 }
+
+#[test]
+fn a_one_member_batch_that_times_out_twice_with_no_shared_test_parks_the_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = timeout_world(dir.path().join("unused").to_str().unwrap());
+    let t1 = w.task("one", &[("x/hang.nameless.integration", "1")]);
+    wait_for("the member to go back", 240, || w.sent_back(t1).is_some());
+    assert!(!w.landed(t1));
+    assert!(
+        !w.d.landing()
+            .attention()
+            .iter()
+            .any(|(_, _, text)| text.contains("timed out twice")),
+        "{:?}",
+        w.d.landing().attention()
+    );
+}

@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: iOS TestFlight
 
-# Uploads the universal iOS app from clients/swift to TestFlight once per MASON build: a pushed
-# tag vX.Y.Z-B, or a manual run. The build number B is MASON's, never the run number.
+# Uploads the universal iOS app from clients/swift to TestFlight once per MASON build: MASON
+# dispatches it after pushing the tag vX.Y.Z-B (no push trigger, or each build would start twice).
+# A manual run works the same. The build number B is MASON's, never the run number.
 # dry_run archives and exports without uploading. Nothing goes to App Store review.
 on:
-  push:
-    tags: ["v*.*.*-*"]
   workflow_dispatch:
     inputs:
       version:
@@ -34,11 +33,9 @@ jobs:
   testflight:
     runs-on: macos-26
     timeout-minutes: 45
+    # Holds the App Store Connect key; needs the owner's approval once `testflight` has a reviewer.
+    environment: testflight
     env:
-      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
       IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
       IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
@@ -46,6 +43,11 @@ jobs:
     steps:
       - name: Check the signing inputs
         if: ${{ !inputs.dry_run }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           missing=""
@@ -65,13 +67,11 @@ jobs:
       - name: Version and build
         id: ver
         env:
-          REF_NAME: ${{ github.ref_name }}
-          EVENT: ${{ github.event_name }}
           IN_VERSION: ${{ inputs.version }}
           IN_BUILD: ${{ inputs.build }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "push" ]; then tag="$REF_NAME"; else tag="v${IN_VERSION}-${IN_BUILD}"; fi
+          tag="v${IN_VERSION}-${IN_BUILD}"
           short=$(bash scripts/release-version.sh "$tag")
           build=$(bash scripts/release-version.sh --build "$tag")
           test -n "$build" || { echo "::error::tag $tag has no build number" >&2; exit 1; }
@@ -81,6 +81,11 @@ jobs:
       - uses: ./.github/actions/ios-setup
       - name: Decide signed or unsigned
         id: mode
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           if [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_P8" ] \
@@ -98,6 +103,8 @@ jobs:
         run: make ios IOS_SETTINGS="MARKETING_VERSION=${{ steps.ver.outputs.short }} CURRENT_PROJECT_VERSION=${{ steps.ver.outputs.build }}"
       - name: Write the API key
         if: steps.mode.outputs.signed == 'true'
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
           set -euo pipefail
           umask 077
@@ -154,6 +161,7 @@ jobs:
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift
         env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PROFILE_NAME: ${{ steps.profile.outputs.name }}
         run: |
           set -euo pipefail
@@ -169,9 +177,18 @@ jobs:
             MASON_IOS_BUNDLE_ID="$IOS_BUNDLE_ID" \
             MARKETING_VERSION="${{ steps.ver.outputs.short }}" \
             CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build }}"
+      - name: Keep the dSYMs
+        if: steps.mode.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ios-dsyms-${{ steps.ver.outputs.build }}
+          path: ${{ runner.temp }}/MasonIOS.xcarchive/dSYMs
+          retention-days: 90
+          if-no-files-found: warn
       - name: Export (dry run, nothing uploaded)
         if: steps.mode.outputs.signed == 'true' && inputs.dry_run
         env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PROFILE_NAME: ${{ steps.profile.outputs.name }}
         run: |
           set -euo pipefail
@@ -197,6 +214,9 @@ jobs:
       - name: destinations:testflight
         if: steps.mode.outputs.signed == 'true' && !inputs.dry_run
         env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PROFILE_NAME: ${{ steps.profile.outputs.name }}
         run: |
           set -euo pipefail

@@ -160,7 +160,8 @@ wait_for 120 "alpha to wait while beta's requests wait" alpha_behind_beta
 echo "   alpha still waits"
 
 echo "== a non-owner cannot change a priority; the owner can, and the request moves"
-if m task priority "$b3" urgent --as someone-else >/dev/null 2>&1; then fail "a non-owner changed a priority"; fi
+if MASON_RUN_TOKEN=r999999.00 m task priority "$b3" urgent >/dev/null 2>&1; then fail "a non-owner credential changed a priority"; fi
+if MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" m task priority "$b3" urgent >/dev/null 2>&1; then fail "a non-owner credential changed a priority"; fi
 # b3's request waits with another beta request ahead of it.
 young="ws = [w for w in r['waiting'] if w['task'] in ($b1,$b2,$b3)]"
 behind() { res "

@@ -6,7 +6,9 @@
 use crate::views::{is_waiting, sort_queued, Ctx};
 use mason_core::task_graph::{self, GraphTask};
 use mason_core::{State, TaskId};
-use mason_protocol::{GraphBand, GraphEdge, GraphNeed, GraphNode, GraphZone, TaskGraphView};
+use mason_protocol::{
+    GraphBand, GraphEdge, GraphGroup, GraphNeed, GraphNode, GraphZone, TaskGraphView,
+};
 use std::collections::HashMap;
 
 /// The graph of the tasks of `project` (empty: all), within the subscription's `Ctx::projects`.
@@ -93,6 +95,8 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
             } else if attention {
                 if t.state == State::NeedsAttention {
                     one_line(t.failure.as_deref().unwrap_or("needs your attention"))
+                } else if ctx.waits_on_owner_action(t) {
+                    "waits for steps only you can do".to_string()
                 } else {
                     "waits for your approval".to_string()
                 }
@@ -178,7 +182,13 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
         })
         .collect();
 
-    let g = task_graph::layout(&tasks, &selected, ctx.now, task_graph::WINDOW_MS);
+    let g = task_graph::layout_mode(
+        &tasks,
+        &selected,
+        ctx.now,
+        task_graph::WINDOW_MS,
+        task_graph::LayoutChoice::parse(&ctx.graph_layout),
+    );
     TaskGraphView {
         project: project.to_string(),
         nodes: g
@@ -234,6 +244,19 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 first_lane: b.first_lane,
                 last_lane: b.last_lane,
                 count: b.count,
+            })
+            .collect(),
+        layout: g.layout.name().to_string(),
+        groups: g
+            .groups
+            .iter()
+            .map(|x| GraphGroup {
+                label: x.label.clone(),
+                first_lane: x.first_lane,
+                last_lane: x.last_lane,
+                count: x.count,
+                projects: x.projects.clone(),
+                kind: x.kind.name().to_string(),
             })
             .collect(),
         hidden_history: g.hidden_history,

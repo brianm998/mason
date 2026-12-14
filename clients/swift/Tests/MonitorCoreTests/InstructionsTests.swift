@@ -77,6 +77,48 @@ final class InstructionsTests: XCTestCase {
         XCTAssertEqual(s.progress[0].status, .skipped)
     }
 
+    func testSendIsEnabledByTextOrBySettledSteps() {
+        var s = InstructionsState(task: 3, card: card(), option: 0)!
+        XCTAssertFalse(s.canSend)
+        s.draft = "  \n "
+        XCTAssertFalse(s.canSend)
+        s.draft = "du said 12"
+        XCTAssertTrue(s.canSend)
+        XCTAssertEqual(s.remaining, 3)
+    }
+
+    func testTheAnswerCarriesTheBoxTextAndPendingSteps() throws {
+        var s = InstructionsState(task: 3, card: card(version: 2), option: 0)!
+        s.set(0, .done)
+        let paste = (1...20).map { "line \($0)" }.joined(separator: "\n")
+        s.draft = paste
+        let a = s.answer()
+        XCTAssertEqual(a.context, paste)
+        XCTAssertEqual(a.context.split(separator: "\n").count, 20)
+        let run = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(a.stepsRun.utf8)) as? [String: Any])
+        let steps = try XCTUnwrap(run["steps"] as? [[String: Any]])
+        XCTAssertEqual(steps.map { $0["status"] as? String }, ["done", "pending", "pending"])
+    }
+
+    func testTheDraftIsKeptWithTheTicksWhenTheDialogCloses() {
+        let m = MonitorModel()
+        let c = card()
+        m.openInstructions(task: 3, card: c, option: 0)
+        m.mutateInstructions { $0.draft = "half a paste" }
+        m.closeInstructions()
+        m.openInstructions(task: 3, card: c, option: 0)
+        XCTAssertEqual(m.instructions?.draft, "half a paste")
+    }
+
+    func testTheAnswerBoxHeightIsCappedAndThenScrolls() {
+        XCTAssertEqual(AnswerBoxLayout.height(lines: 1), AnswerBoxLayout.minHeight)
+        XCTAssertEqual(AnswerBoxLayout.height(lines: 4), AnswerBoxLayout.minHeight)
+        XCTAssertGreaterThan(AnswerBoxLayout.height(lines: 8), AnswerBoxLayout.minHeight)
+        XCTAssertEqual(AnswerBoxLayout.height(lines: 200), AnswerBoxLayout.maxHeight)
+        XCTAssertFalse(AnswerBoxLayout.scrolls(lines: AnswerBoxLayout.maxLines))
+        XCTAssertTrue(AnswerBoxLayout.scrolls(lines: 20))
+    }
+
     func testARevisionReplacesTheListAndTicksStayForUnchangedCommands() {
         var s = InstructionsState(task: 3, card: card(), option: 0)!
         s.set(0, .done)

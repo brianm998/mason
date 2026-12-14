@@ -728,6 +728,8 @@ mod tests {
             ])
             .args(args)
             .current_dir(dir)
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
             .output()
             .unwrap();
         assert!(

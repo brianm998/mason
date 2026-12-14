@@ -65,6 +65,22 @@ public struct Theme {
     }
     public var cpuIdle: Color { c(MasonTokens.colorLightCpuIdle, MasonTokens.colorDarkCpuIdle) }
 
+    /// The Timeline page's colour for a state (#2621); an unknown state draws as Deferred, the quietest.
+    public func stateColor(_ state: String) -> Color {
+        switch state {
+        case "queued": return c(MasonTokens.colorLightStateQueued, MasonTokens.colorDarkStateQueued)
+        case "exploring": return c(MasonTokens.colorLightStateExploring, MasonTokens.colorDarkStateExploring)
+        case "developing": return c(MasonTokens.colorLightStateDeveloping, MasonTokens.colorDarkStateDeveloping)
+        case "testing": return c(MasonTokens.colorLightStateTesting, MasonTokens.colorDarkStateTesting)
+        case "review": return c(MasonTokens.colorLightStateReview, MasonTokens.colorDarkStateReview)
+        case "landing": return c(MasonTokens.colorLightStateLanding, MasonTokens.colorDarkStateLanding)
+        case "needs_attention": return c(MasonTokens.colorLightStateNeedsAttention, MasonTokens.colorDarkStateNeedsAttention)
+        case "failed": return c(MasonTokens.colorLightStateFailed, MasonTokens.colorDarkStateFailed)
+        case "proposed": return c(MasonTokens.colorLightStateProposed, MasonTokens.colorDarkStateProposed)
+        default: return c(MasonTokens.colorLightStateDeferred, MasonTokens.colorDarkStateDeferred)
+        }
+    }
+
     private func s(_ n: Int) -> CGFloat { CGFloat(Double(n) * scale) }
     public var tileMinWidth: CGFloat { s(MasonTokens.sizeTileMinWidth) }
     public var tileHeight: CGFloat { s(MasonTokens.sizeTileHeight) }

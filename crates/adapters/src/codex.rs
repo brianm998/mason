@@ -25,8 +25,161 @@ use std::path::PathBuf;
 
 const PREFIXES: &[&str] = &["LC_", "OPENAI_", "CODEX_"];
 
-/// The efforts this provider's CLI accepts.
-pub const EFFORT_LEVELS: [&str; 4] = ["minimal", "low", "medium", "high"];
+/// The efforts this provider's CLI accepts (the current models refuse `minimal`).
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Every effort name the CLI has ever taken, weakest first: the scale a refused effort is
+/// moved along to the nearest one the model does accept.
+const EFFORT_SCALE: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The quoted words (`'low'`, `"high"`) of `text`, in order.
+fn quoted(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut open: Option<(char, usize)> = None;
+    for (i, c) in text.char_indices() {
+        match open {
+            None if c == '\'' || c == '"' => open = Some((c, i + 1)),
+            Some((q, from)) if c == q => {
+                out.push(text[from..i].to_string());
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A 400 `unsupported_value` refusal of the reasoning effort in a failure message, as the
+/// nearest effort the model does take (task 2793). `asked` is the effort the session was
+/// started with. `None` when the message is anything else, or names no usable effort.
+pub fn refused_effort_fallback(msg: &str, asked: &str) -> Option<String> {
+    let low = msg.to_lowercase();
+    if !(low.contains("unsupported value") || low.contains("unsupported_value")) {
+        return None;
+    }
+    let (head, tail) = low.split_once("supported values are")?;
+    let names_effort = low.contains("reasoning.effort")
+        || low.contains("reasoning_effort")
+        || quoted(head).iter().any(|q| q == &asked.to_lowercase());
+    if !names_effort {
+        return None;
+    }
+    let rank = |e: &str| EFFORT_SCALE.iter().position(|x| *x == e);
+    let want = rank(&asked.to_lowercase())?;
+    let supported: Vec<usize> = quoted(tail)
+        .iter()
+        .filter_map(|q| rank(q))
+        .filter(|r| *r != want)
+        .collect();
+    // The nearest; on a tie the stronger one.
+    supported
+        .into_iter()
+        .min_by_key(|r| (r.abs_diff(want), std::cmp::Reverse(*r)))
+        .map(|r| EFFORT_SCALE[r].to_string())
+}
+
+/// What a retry of a refused session repeats.
+enum Again {
+    Start,
+    Resume { id: String, note: String },
+}
+
+/// A session that, once, relaunches itself at the nearest supported effort when the model
+/// refuses the one it was given. The refusal is the provider's configuration, not the task's.
+struct EffortRetry {
+    adapter: CodexAdapter,
+    spec: SessionSpec,
+    again: Again,
+    inner: Box<dyn SessionHandle>,
+    cur: std::sync::Arc<std::sync::Mutex<mason_adapter_api::Canceller>>,
+    retried: bool,
+    queued: std::collections::VecDeque<AgentEvent>,
+}
+
+impl EffortRetry {
+    fn wrap(
+        adapter: &CodexAdapter,
+        spec: &SessionSpec,
+        again: Again,
+        inner: Box<dyn SessionHandle>,
+    ) -> Box<dyn SessionHandle> {
+        if spec.effort.is_none() {
+            return inner;
+        }
+        let cur = std::sync::Arc::new(std::sync::Mutex::new(inner.canceller()));
+        Box::new(EffortRetry {
+            adapter: adapter.clone(),
+            spec: spec.clone(),
+            again,
+            inner,
+            cur,
+            retried: false,
+            queued: Default::default(),
+        })
+    }
+
+    fn relaunch(&mut self, asked: &str, used: &str, detail: &str) -> bool {
+        let mut spec = self.spec.clone();
+        spec.effort = Some(used.to_string());
+        let cmd = match &self.again {
+            Again::Start => self.adapter.build_command(&spec, None),
+            Again::Resume { id, note } => self.adapter.build_command(&spec, Some((id, note))),
+        };
+        let Ok(cmd) = cmd else { return false };
+        let Ok(cmd) = crate::sandbox::apply(cmd, self.adapter.sandbox.as_ref()) else {
+            return false;
+        };
+        let Ok(h) = launch_process(self.adapter.host.as_ref(), cmd, &spec, Dialect::Codex) else {
+            return false;
+        };
+        *self.cur.lock().unwrap_or_else(|e| e.into_inner()) = h.canceller();
+        self.inner = h;
+        self.queued.push_back(AgentEvent::EffortRetry {
+            asked: asked.to_string(),
+            used: used.to_string(),
+            detail: clip(detail, 300),
+        });
+        true
+    }
+}
+
+impl SessionHandle for EffortRetry {
+    fn session_id(&self) -> Option<mason_adapter_api::SessionId> {
+        self.inner.session_id()
+    }
+
+    fn next_event(&mut self) -> Option<AgentEvent> {
+        if let Some(e) = self.queued.pop_front() {
+            return Some(e);
+        }
+        let ev = self.inner.next_event()?;
+        if let (AgentEvent::Finished(mason_adapter_api::Outcome::Crash { detail }), false) =
+            (&ev, self.retried)
+        {
+            let asked = self.spec.effort.clone().unwrap_or_default();
+            if let Some(used) = refused_effort_fallback(detail, &asked) {
+                self.retried = true;
+                let detail = detail.clone();
+                if self.relaunch(&asked, &used, &detail) {
+                    return self.queued.pop_front();
+                }
+            }
+        }
+        Some(ev)
+    }
+
+    fn canceller(&self) -> mason_adapter_api::Canceller {
+        let cur = self.cur.clone();
+        std::sync::Arc::new(move || {
+            let f = cur.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            f()
+        })
+    }
+
+    fn invocation_id(&self) -> Option<String> {
+        self.inner.invocation_id()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CodexAdapter {
@@ -285,7 +438,8 @@ impl AgentAdapter for CodexAdapter {
     fn start(&self, spec: SessionSpec) -> Result<Box<dyn SessionHandle>, AdapterError> {
         let cmd = self.build_command(&spec, None)?;
         let cmd = crate::sandbox::apply(cmd, self.sandbox.as_ref())?;
-        launch_process(self.host.as_ref(), cmd, &spec, Dialect::Codex)
+        let h = launch_process(self.host.as_ref(), cmd, &spec, Dialect::Codex)?;
+        Ok(EffortRetry::wrap(self, &spec, Again::Start, h))
     }
 
     fn resume(
@@ -296,7 +450,12 @@ impl AgentAdapter for CodexAdapter {
     ) -> Result<Box<dyn SessionHandle>, AdapterError> {
         let cmd = self.build_command(&spec, Some((id, &note)))?;
         let cmd = crate::sandbox::apply(cmd, self.sandbox.as_ref())?;
-        launch_process(self.host.as_ref(), cmd, &spec, Dialect::Codex)
+        let h = launch_process(self.host.as_ref(), cmd, &spec, Dialect::Codex)?;
+        let again = Again::Resume {
+            id: id.to_string(),
+            note,
+        };
+        Ok(EffortRetry::wrap(self, &spec, again, h))
     }
 
     fn reattach(
@@ -619,7 +778,11 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
             let u = &v["usage"];
             // Codex reports tokens and no cost: cost stays unreported, never zero.
             let report = TokenReport {
-                input: num(u, "input_tokens"),
+                // Codex's `input_tokens` includes the cached part.
+                input: crate::claude::input_without_cache(
+                    num(u, "input_tokens"),
+                    num(u, "cached_input_tokens"),
+                ),
                 output: num(u, "output_tokens"),
                 cache_read: num(u, "cached_input_tokens"),
                 cache_create: None,
@@ -757,11 +920,48 @@ mod tests {
             .unwrap();
         assert_eq!(
             (t.input, t.output, t.cache_read),
-            (Some(120), Some(4), Some(100))
+            (Some(20), Some(4), Some(100))
         );
         assert_eq!(t.cost_usd, None);
         assert_eq!(final_outcome(&st, false, Some(0), ""), Outcome::NoResult);
         assert_eq!(final_outcome(&st, true, Some(0), ""), Outcome::Accepted);
+    }
+
+    fn tokens_of(lines: &[&str]) -> (Vec<TokenReport>, ParseState) {
+        let mut st = ParseState::new(Dialect::Codex);
+        let mut reports = vec![];
+        for l in lines {
+            for e in crate::claude::parse_line(l, &mut st) {
+                if let AgentEvent::Tokens(t) = e {
+                    reports.push(t);
+                }
+            }
+        }
+        (reports, st)
+    }
+
+    #[test]
+    fn a_stream_without_cached_tokens_keeps_input_as_reported() {
+        let (r, _) = tokens_of(&[
+            r#"{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":3}}"#,
+        ]);
+        assert_eq!((r[0].input, r[0].cache_read), (Some(50), None));
+    }
+
+    #[test]
+    fn turns_add_up_the_corrected_figures() {
+        let (r, st) = tokens_of(&[
+            r#"{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":100,"output_tokens":4}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":300,"cached_input_tokens":250,"output_tokens":6}}"#,
+        ]);
+        assert_eq!(r[0].input, Some(20));
+        assert_eq!(r[1].input, Some(50));
+        let mut st = st;
+        let live = st.take_live().unwrap();
+        assert_eq!(
+            (live.input, live.output, live.cache_read),
+            (Some(70), Some(10), Some(350))
+        );
     }
 
     #[test]
@@ -1176,6 +1376,39 @@ mod tests {
         assert!(a.probe_usage(BillingKind::Subscription).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&empty);
         let _ = std::fs::remove_dir_all(&junk);
+    }
+
+    const MINIMAL_400: &str = "unexpected status 400 Bad Request: Unsupported value: 'minimal' is not supported with the 'gpt-6.2-sol' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'.";
+
+    #[test]
+    fn the_efforts_are_the_current_models_and_minimal_is_not_among_them() {
+        assert_eq!(EFFORT_LEVELS, ["low", "medium", "high", "xhigh", "max"]);
+        assert!(!adapter()
+            .capabilities()
+            .effort_levels
+            .iter()
+            .any(|e| e == "minimal"));
+    }
+
+    #[test]
+    fn a_refused_effort_moves_to_the_nearest_supported_one() {
+        assert_eq!(
+            refused_effort_fallback(MINIMAL_400, "minimal").as_deref(),
+            Some("low")
+        );
+        // Equally near on both sides: the stronger.
+        let m = "Unsupported value: 'medium' is not supported. Supported values are: 'low' and 'high'. param reasoning.effort";
+        assert_eq!(
+            refused_effort_fallback(m, "medium").as_deref(),
+            Some("high")
+        );
+        // Not an effort refusal.
+        assert_eq!(
+            refused_effort_fallback("status 400 Bad Request: bad tool", "low"),
+            None
+        );
+        let other = "Unsupported value: 'x' is not supported with the model. Supported values are: 'a', 'b'.";
+        assert_eq!(refused_effort_fallback(other, "low"), None);
     }
 
     #[test]

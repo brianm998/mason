@@ -39,6 +39,15 @@ final class ReleasesPageTests: XCTestCase {
         XCTAssertTrue(draws(ReleasesPage(model: try model("unconfigured"))))
     }
 
+    func testAllProjectsPageDrawsWithTheNotSetUpCard() throws {
+        let m = MonitorModel()
+        m.releases = .with {
+            $0.projects = [try! releases("idle-train"), try! releases("unconfigured")]
+        }
+        XCTAssertTrue(draws(ReleasesPage(model: m)))
+        XCTAssertTrue(draws(ReleasesPage(model: m, readOnly: true)))
+    }
+
     func testSidebarRowIdAndEntries() throws {
         let m = try model("idle-train")
         let ids = m.sidebarEntries.compactMap { e -> String? in
@@ -61,7 +70,8 @@ final class ReleasesPageTests: XCTestCase {
     func testDownloadsLineAndSparklineDraw() throws {
         let t = try releases("build-assets", dir: "downloads").trains[0]
         XCTAssertEqual(ReleaseDownloads.line(t), "151 downloads · 11 last 7 days · 11 last 30 days")
-        XCTAssertEqual(ReleaseDownloads.trackingLine(t.downloads), "tracking since 2026-11-30")
+        XCTAssertEqual(ReleaseDownloads.trackingLine(t.downloads, timeZone: TimeZone(identifier: "UTC")!),
+                       "tracking since 2026-11-30")
         XCTAssertEqual(ReleaseDownloads.lineId("app"), "releases:downloads:app")
         XCTAssertEqual(ReleaseDownloads.sparkId("app"), "releases:downloads-spark:app")
         XCTAssertEqual(ReleaseDownloads.trackingId("app"), "releases:downloads-tracking:app")

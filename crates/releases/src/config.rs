@@ -64,6 +64,28 @@ pub struct Train {
     pub destinations: Vec<Destination>,
     /// The release-fix loop (`[train.fix]`); off unless the file turns it on.
     pub fix: FixConfig,
+    /// `[train.drafts]`: how many drafts of the train MASON keeps.
+    pub drafts: DraftsConfig,
+}
+
+/// `[train.drafts]` (task 2524): the cap on a train's drafts; the oldest MASON-made ones past
+/// it are deleted after a build ends `ready`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftsConfig {
+    pub keep: u32,
+}
+
+impl DraftsConfig {
+    pub const DEFAULT_KEEP: u32 = 8;
+    pub const MAX_KEEP: u32 = 50;
+}
+
+impl Default for DraftsConfig {
+    fn default() -> Self {
+        DraftsConfig {
+            keep: Self::DEFAULT_KEEP,
+        }
+    }
 }
 
 /// `[train.fix]` (task 1705): whether a red build files its own fix task and builds again.
@@ -322,7 +344,7 @@ pub fn parse_track(s: &str) -> Result<PlayTrack, String> {
 // Parsing
 
 const TOP_KEYS: [&str; 2] = ["schema", "train"];
-const TRAIN_KEYS: [&str; 16] = [
+const TRAIN_KEYS: [&str; 17] = [
     "name",
     "scope",
     "tag",
@@ -339,6 +361,7 @@ const TRAIN_KEYS: [&str; 16] = [
     "assets",
     "notes",
     "fix",
+    "drafts",
 ];
 
 type Span = Option<Range<usize>>;
@@ -591,6 +614,7 @@ impl<'s> Cx<'s> {
         let notes = self.notes(t, f);
         let destinations = self.destinations(t, f);
         let fix = self.fix(t, f);
+        let drafts = self.drafts(t, f);
         Train {
             name,
             scope,
@@ -606,6 +630,7 @@ impl<'s> Cx<'s> {
             notes,
             destinations,
             fix,
+            drafts,
         }
     }
 
@@ -1050,6 +1075,28 @@ impl<'s> Cx<'s> {
         out
     }
 
+    fn drafts(&mut self, t: &dyn TableLike, f: &str) -> DraftsConfig {
+        let mut out = DraftsConfig::default();
+        let Some((s, _)) = self.sub(t, f, "drafts") else {
+            return out;
+        };
+        let p = join(f, "drafts");
+        self.unknown_keys(s, &p, &["keep"]);
+        if let Some(item) = s.get("keep") {
+            match item.as_integer() {
+                Some(n) if (1..=i64::from(DraftsConfig::MAX_KEEP)).contains(&n) => {
+                    out.keep = n as u32;
+                }
+                _ => self.bad(
+                    item.span(),
+                    &join(&p, "keep"),
+                    "must be a whole number from 1 to 50",
+                ),
+            }
+        }
+        out
+    }
+
     fn destinations(&mut self, t: &dyn TableLike, f: &str) -> Vec<Destination> {
         let Some(rows) = self.rows(t, f, "destinations") else {
             return vec![Destination::GithubDraft];
@@ -1389,5 +1436,29 @@ workflows = [{ file = ".github/workflows/release.yml", required = true }]
         assert!(e
             .iter()
             .any(|p| p.message.contains("unknown key `retries`")));
+    }
+
+    #[test]
+    fn drafts_keep_defaults_to_eight_and_is_bounded() {
+        let k =
+            |extra: &str| parse(&format!("{FIX_TRAIN}{extra}")).map(|c| c.trains[0].drafts.keep);
+        assert_eq!(k("").unwrap(), 8);
+        assert_eq!(k("\n[train.drafts]\nkeep = 3\n").unwrap(), 3);
+        assert_eq!(k("\n[train.drafts]\nkeep = 50\n").unwrap(), 50);
+        assert!(k("\n[train.drafts]\nkeep = 51\n").is_err());
+    }
+
+    #[test]
+    fn drafts_keep_zero_or_text_is_refused_with_line_and_field() {
+        for bad in ["0", "\"x\""] {
+            let e = parse(&format!("{FIX_TRAIN}\n[train.drafts]\nkeep = {bad}\n")).unwrap_err();
+            assert!(
+                e.iter()
+                    .any(|p| p.field.contains("drafts.keep") && p.line > 0),
+                "{e:?}"
+            );
+        }
+        let e = parse(&format!("{FIX_TRAIN}\n[train.drafts]\nkeeps = 3\n")).unwrap_err();
+        assert!(e.iter().any(|p| p.message.contains("unknown key `keeps`")));
     }
 }

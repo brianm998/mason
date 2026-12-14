@@ -193,23 +193,9 @@ pub fn follow_view(row: &ScheduleRow) -> Option<Value> {
 
 // ---- time ---------------------------------------------------------------------------------------------------
 
-/// The local offset from UTC in minutes (`date +%z`); 0 if it cannot be read.
+/// The local offset from UTC in minutes now; 0 if it cannot be read.
 pub(crate) fn local_offset_min() -> i32 {
-    let out = std::process::Command::new("/bin/date")
-        .arg("+%z")
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .unwrap_or_default();
-    let t = out.trim();
-    if t.len() != 5 {
-        return 0;
-    }
-    let sign = if t.starts_with('-') { -1 } else { 1 };
-    match (t[1..3].parse::<i32>(), t[3..5].parse::<i32>()) {
-        (Ok(h), Ok(m)) => sign * (h * 60 + m),
-        _ => 0,
-    }
+    crate::localtime::offset_min()
 }
 
 /// Is this `ci` schedule due? A followed run is looked at on every tick; otherwise at its time

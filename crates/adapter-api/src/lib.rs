@@ -286,6 +286,9 @@ impl SessionSpec {
 /// are never estimated.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TokenReport {
+    /// Input tokens not served from the cache. Cache reads are only in
+    /// `cache_read`; an adapter whose stream counts them in its input figure
+    /// subtracts them.
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub cache_read: Option<u64>,
@@ -421,6 +424,14 @@ pub enum AgentEvent {
         subtype: String,
         before: Option<u64>,
         after: Option<u64>,
+    },
+    /// The provider refused the configured reasoning effort and the session was started again
+    /// at `used`, the nearest effort it accepts (task 2793). Sent once, before the new run's
+    /// events; `detail` is the provider's own words.
+    EffortRetry {
+        asked: String,
+        used: String,
+        detail: String,
     },
     /// Always the last event.
     Finished(Outcome),
