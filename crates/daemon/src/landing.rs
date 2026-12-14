@@ -5759,6 +5759,9 @@ impl Runner {
             // them if it comes back here (s943).
             let (_lease, cover) = match self.hold_suites(def, &local, true) {
                 Ok(l) => l,
+                Err(e) if e == crate::remote::OWNER_STOPPED => {
+                    return self.stopped_over(&local, notes);
+                }
                 Err(e) => {
                     self.fail_service(e.clone());
                     return crate::suites::OverRun {
@@ -6200,6 +6203,34 @@ impl Runner {
         (rest, notes)
     }
 
+    /// The batch's wait for a unit ended because the owner pressed Land now or Force (#2536):
+    /// the suites it was for run nothing. Land now records them as stopped (owed after the
+    /// merge); Force promotes without them.
+    fn stopped_over(&self, names: &[String], mut notes: Vec<String>) -> crate::suites::OverRun {
+        let land_now = self.land_now();
+        for n in names {
+            if land_now {
+                self.stopped
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(format!("suite:{n}"));
+            }
+            notes.push(format!(
+                "{n}: {}",
+                if land_now {
+                    "land now by the owner ended the wait for a unit: it runs after the merge"
+                } else {
+                    "force by the owner ended the wait for a unit"
+                }
+            ));
+        }
+        crate::suites::OverRun {
+            green: true,
+            notes,
+            ..Default::default()
+        }
+    }
+
     /// Run only the failing tests of each suite (#682): what a rerun and a bisect need when
     /// the red run already named them. `build`: build each suite first (a bisect subset is a
     /// fresh tree); `serial`: one test at a time. Proves less than a whole run, so nothing
@@ -6226,6 +6257,9 @@ impl Runner {
         }
         let (_lease, cover) = match self.hold_suites(def, &names, true) {
             Ok(l) => l,
+            Err(e) if e == crate::remote::OWNER_STOPPED => {
+                return self.stopped_over(&names, stopped);
+            }
             Err(e) => {
                 self.fail_service(e.clone());
                 return crate::suites::OverRun {
@@ -7637,7 +7671,13 @@ impl Runner {
                 .acquire(owner.task, &label, owner.rank, needs, &alive, &mut |_| {}),
         }
         .map(Some)
-        .map_err(|_| "every task of the batch left the landing step while it waited".into())
+        .map_err(|_| {
+            if owner.owner_stop(d) {
+                crate::remote::OWNER_STOPPED.into()
+            } else {
+                "every task of the batch left the landing step while it waited".into()
+            }
+        })
     }
 
     /// Hold what `spec` needs, ranked as the batch's first task, then run it: a check that goes
@@ -7672,7 +7712,13 @@ impl Runner {
                         task: None,
                         suite: Arc::new((**s).clone()),
                     });
-                let lease = self.hold_hopping(def, hold_needs(Default::default(), u), true, hop)?;
+                let lease =
+                    match self.hold_hopping(def, hold_needs(Default::default(), u), true, hop) {
+                        Err(e) if e == crate::remote::OWNER_STOPPED => {
+                            return Ok(self.stopped_check())
+                        }
+                        r => r?,
+                    };
                 (
                     None,
                     lease.map_or_else(crate::remote::Grant::attached, crate::remote::Grant::of),
@@ -7681,7 +7727,10 @@ impl Runner {
             // A coordinator holds nothing of this Mac for a run: it waits for a node or GitHub.
             None if crate::place::coordinator_only(d) => (None, crate::remote::Grant::attached()),
             None => (
-                self.hold(def, local, true)?,
+                match self.hold(def, local, true) {
+                    Err(e) if e == crate::remote::OWNER_STOPPED => return Ok(self.stopped_check()),
+                    r => r?,
+                },
                 crate::remote::Grant::attached(),
             ),
         };
@@ -7692,6 +7741,25 @@ impl Runner {
         drop(grant);
         drop(lease);
         out
+    }
+
+    /// What a check's wait gives when the owner pressed Land now or Force on a member: the check
+    /// was withdrawn before it ran (#2536), recorded as stopped like a run cut short.
+    fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
+        let why = if self.forced() {
+            "force by the owner: the batch goes to promotion"
+        } else {
+            "land now by the owner: the remaining tests run after the merge"
+        };
+        crate::hostedcheck::CheckOutcome {
+            passed: false,
+            timed_out: false,
+            output: String::new(),
+            full: String::new(),
+            id: String::new(),
+            stopped: Some(why.into()),
+            phase: None,
+        }
     }
 
     /// The batch as the owner of its broker requests, ranked as its first task (`None`: no

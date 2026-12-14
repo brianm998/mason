@@ -7120,6 +7120,20 @@ impl Store {
         })
     }
 
+    /// When (ms) a task's landing flag of `kind` was set.
+    pub fn landing_flag_at(&self, task: u64, kind: &str) -> Result<Option<u64>, StoreError> {
+        let k = kind.to_string();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT at FROM landing_flags WHERE task = ?1 AND kind = ?2",
+                params![task as i64, k],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|o| o.map(|v| v as u64))
+        })
+    }
+
     pub fn clear_landing_flag(&self, task: u64) -> Result<(), StoreError> {
         self.write(move |c| {
             c.execute(
