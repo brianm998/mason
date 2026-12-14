@@ -3599,45 +3599,78 @@ public nonisolated struct Mason_V1_Approval: Sendable {
   public init() {}
 }
 
-public nonisolated struct Mason_V1_AttentionItem: Sendable {
+public nonisolated struct Mason_V1_AttentionItem: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
   public var task: Mason_V1_TaskRow {
-    get {_task ?? Mason_V1_TaskRow()}
-    set {_task = newValue}
+    get {_storage._task ?? Mason_V1_TaskRow()}
+    set {_uniqueStorage()._task = newValue}
   }
   /// Returns true if `task` has been explicitly set.
-  public var hasTask: Bool {self._task != nil}
+  public var hasTask: Bool {_storage._task != nil}
   /// Clears the value of `task`. Subsequent reads from it will return its default value.
-  public mutating func clearTask() {self._task = nil}
+  public mutating func clearTask() {_uniqueStorage()._task = nil}
 
   public var card: Mason_V1_DecisionCard {
-    get {_card ?? Mason_V1_DecisionCard()}
-    set {_card = newValue}
+    get {_storage._card ?? Mason_V1_DecisionCard()}
+    set {_uniqueStorage()._card = newValue}
   }
   /// Returns true if `card` has been explicitly set.
-  public var hasCard: Bool {self._card != nil}
+  public var hasCard: Bool {_storage._card != nil}
   /// Clears the value of `card`. Subsequent reads from it will return its default value.
-  public mutating func clearCard() {self._card = nil}
+  public mutating func clearCard() {_uniqueStorage()._card = nil}
 
   public var approval: Mason_V1_Approval {
-    get {_approval ?? Mason_V1_Approval()}
-    set {_approval = newValue}
+    get {_storage._approval ?? Mason_V1_Approval()}
+    set {_uniqueStorage()._approval = newValue}
   }
   /// Returns true if `approval` has been explicitly set.
-  public var hasApproval: Bool {self._approval != nil}
+  public var hasApproval: Bool {_storage._approval != nil}
   /// Clears the value of `approval`. Subsequent reads from it will return its default value.
-  public mutating func clearApproval() {self._approval = nil}
+  public mutating func clearApproval() {_uniqueStorage()._approval = nil}
+
+  /// Set for an owner-action task that waits for steps only the owner can do. Additive.
+  public var ownerAction: Mason_V1_OwnerActionNeed {
+    get {_storage._ownerAction ?? Mason_V1_OwnerActionNeed()}
+    set {_uniqueStorage()._ownerAction = newValue}
+  }
+  /// Returns true if `ownerAction` has been explicitly set.
+  public var hasOwnerAction: Bool {_storage._ownerAction != nil}
+  /// Clears the value of `ownerAction`. Subsequent reads from it will return its default value.
+  public mutating func clearOwnerAction() {_uniqueStorage()._ownerAction = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
-  fileprivate var _task: Mason_V1_TaskRow? = nil
-  fileprivate var _card: Mason_V1_DecisionCard? = nil
-  fileprivate var _approval: Mason_V1_Approval? = nil
+  fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// What an owner-action task waits for: the filer's summary, how far it is, and the first open
+/// item. Names only, never a secret's value.
+public nonisolated struct Mason_V1_OwnerActionNeed: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var summary: String = String()
+
+  public var done: UInt32 = 0
+
+  public var total: UInt32 = 0
+
+  /// The first open item's name, its kind ("manual", "repo", "var" or "env") and a one-line how.
+  public var name: String = String()
+
+  public var kind: String = String()
+
+  public var how: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 public nonisolated struct Mason_V1_ActiveModel: @unchecked Sendable {
@@ -13628,7 +13661,98 @@ nonisolated extension Mason_V1_Approval: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_AttentionItem: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AttentionItem"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}card\0\u{1}approval\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}card\0\u{1}approval\0\u{3}owner_action\0")
+
+  fileprivate class _StorageClass {
+    var _task: Mason_V1_TaskRow? = nil
+    var _card: Mason_V1_DecisionCard? = nil
+    var _approval: Mason_V1_Approval? = nil
+    var _ownerAction: Mason_V1_OwnerActionNeed? = nil
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _task = source._task
+      _card = source._card
+      _approval = source._approval
+      _ownerAction = source._ownerAction
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularMessageField(value: &_storage._task) }()
+        case 2: try { try decoder.decodeSingularMessageField(value: &_storage._card) }()
+        case 3: try { try decoder.decodeSingularMessageField(value: &_storage._approval) }()
+        case 4: try { try decoder.decodeSingularMessageField(value: &_storage._ownerAction) }()
+        default: break
+        }
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every if/case branch local when no optimizations
+      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+      // https://github.com/apple/swift-protobuf/issues/1182
+      try { if let v = _storage._task {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+      } }()
+      try { if let v = _storage._card {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+      } }()
+      try { if let v = _storage._approval {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+      } }()
+      try { if let v = _storage._ownerAction {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+      } }()
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_AttentionItem, rhs: Mason_V1_AttentionItem) -> Bool {
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._task != rhs_storage._task {return false}
+        if _storage._card != rhs_storage._card {return false}
+        if _storage._approval != rhs_storage._approval {return false}
+        if _storage._ownerAction != rhs_storage._ownerAction {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_OwnerActionNeed: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".OwnerActionNeed"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}summary\0\u{1}done\0\u{1}total\0\u{1}name\0\u{1}kind\0\u{1}how\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -13636,35 +13760,46 @@ nonisolated extension Mason_V1_AttentionItem: SwiftProtobuf.Message, SwiftProtob
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeSingularMessageField(value: &self._task) }()
-      case 2: try { try decoder.decodeSingularMessageField(value: &self._card) }()
-      case 3: try { try decoder.decodeSingularMessageField(value: &self._approval) }()
+      case 1: try { try decoder.decodeSingularStringField(value: &self.summary) }()
+      case 2: try { try decoder.decodeSingularUInt32Field(value: &self.done) }()
+      case 3: try { try decoder.decodeSingularUInt32Field(value: &self.total) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.how) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    // The use of inline closures is to circumvent an issue where the compiler
-    // allocates stack space for every if/case branch local when no optimizations
-    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-    // https://github.com/apple/swift-protobuf/issues/1182
-    try { if let v = self._task {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
-    } }()
-    try { if let v = self._card {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
-    } }()
-    try { if let v = self._approval {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
-    } }()
+    if !self.summary.isEmpty {
+      try visitor.visitSingularStringField(value: self.summary, fieldNumber: 1)
+    }
+    if self.done != 0 {
+      try visitor.visitSingularUInt32Field(value: self.done, fieldNumber: 2)
+    }
+    if self.total != 0 {
+      try visitor.visitSingularUInt32Field(value: self.total, fieldNumber: 3)
+    }
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 4)
+    }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 5)
+    }
+    if !self.how.isEmpty {
+      try visitor.visitSingularStringField(value: self.how, fieldNumber: 6)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: Mason_V1_AttentionItem, rhs: Mason_V1_AttentionItem) -> Bool {
-    if lhs._task != rhs._task {return false}
-    if lhs._card != rhs._card {return false}
-    if lhs._approval != rhs._approval {return false}
+  public static func ==(lhs: Mason_V1_OwnerActionNeed, rhs: Mason_V1_OwnerActionNeed) -> Bool {
+    if lhs.summary != rhs.summary {return false}
+    if lhs.done != rhs.done {return false}
+    if lhs.total != rhs.total {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.how != rhs.how {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

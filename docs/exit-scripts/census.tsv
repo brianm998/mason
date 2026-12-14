@@ -1031,6 +1031,7 @@ s280.sh	text-lint	-	trim(), "6"	n	n	-	-
 s2802.sh	cargo+text	-p mason-daemon --lib -- whole_every::tests ;; -p mason-daemon --test it -- whole_once_per_split::	covers the forced whole_every run for this batch	n	n	-	-
 s2803.sh	cargo+text	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2803.$$ | tail -5	test result: ok	n	n	-	hand-checked
 s2804.sh	e2e	-	^\[\[tier\]\] ;; suites = \[.*\	n	n	-	-
+s2806.sh	e2e	-	hasOwnerAction ;; needs-you:open-checklist:	n	n	-	-
 s2807.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s2808.sh	cargo-manifest	-p mason-daemon --test nodes a_sharded_suite_on_a_node_runs_every_shard_once_and_a_red_one_makes_it_red -- --exact ;; -p mason-daemon --test nodes a_split_check_waits_for_the_slot_of_a_shard_that_just_ended -- --exact	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2809.sh	cargo+text	-p mason-daemon --lib ci_read::tests ;; -p mason-daemon --lib ownersteps::tests ;; -p mason-daemon --test it release_ci_rerun::exit_ -- --test-threads 1	^Summary:  ;; Not verified	n	n	-	mentions docs/stages
