@@ -932,6 +932,7 @@ s2631.sh	e2e	run $a || { echo "FAIL: matching ids rejected"; fails=1; } ;; run 0
 s2633.sh	text-lint	-	^Summary:  ;; ^## Export fails ;; Cloud signing permission error ;; No profiles for	n	n	-	mentions docs/stages
 s2635.sh	cargo+text	-p mason-daemon --test it git_read_tool:: ;; -p mason-daemon --lib gitread::	^Summary:	n	n	-	mentions docs/stages
 s2636.sh	cargo-manifest	-p mason-daemon --lib a_swiftpm_compile_failure_shows_its_error_before_the_tail	-	n	n	-	-
+s2638.sh	e2e	-p mason-daemon' ;; ")\nEOF'	-	n	n	-	-
 s264.sh	e2e	-p mason-daemon --test scheduling -- skipping_the_test_step_ends_a_waiting_run_check_and_runs_nothing	-	n	n	-	-
 s2648.sh	cargo+text	-p mason-daemon --test it -- landing_shard_width:: ;; -p mason-daemon --lib shard_width:: ;; -p mason-daemon --lib a_shell_expansion_is_not_an_unfilled_placeholder ;; -p mason-daemon --lib a_bounded_split_starts_two_of_four_shards_and_the_others_follow_in_a_second_run ;; -p mason-daemon --lib a_landing_pick_of_a_whole_crate_and_filtered_groups_with_no_time_is_split_and_capped	^Summary:	n	n	-	mentions docs/stages
 s2649.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the contract and card rules" -p mason-adapter-api --lib -- who_is_derived open_session_option an_owner_option the_l ;; run "the card, the prompts, triage and the clock" -p mason-daemon --lib -- the_card_says_who every_prompt_says an_option ;; run "a real daemon: refused, resubmitted, served as owner, answered" -p mason-daemon --test it -- card_who::	-	n	n	-	cargo via helper function
