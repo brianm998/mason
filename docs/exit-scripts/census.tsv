@@ -930,6 +930,7 @@ s2621.sh	text-lint	-	StoreError::Full ;; FULL_PROBE_INTERVAL_MS ;; replay after 
 s263.sh	e2e	-p mason-daemon --test it -- a_skip_ends_the_wait_for_a_build_slot_and_takes_no_slot	-	n	n	-	-
 s2631.sh	e2e	run $a || { echo "FAIL: matching ids rejected"; fails=1; } ;; run 0102030405060708 || { echo "FAIL: placeholder pin rejected"; fails=1; } ;; run 0102030405060708 || { echo "FAIL: absent pin rejected"; fails=1; }	$t/out ;; $t/out ;; $(pubfor $a)	n	n	-	cargo via helper function
 s2633.sh	text-lint	-	^Summary:  ;; ^## Export fails ;; Cloud signing permission error ;; No profiles for	n	n	-	mentions docs/stages
+s2635.sh	cargo+text	-p mason-daemon --test it git_read_tool:: ;; -p mason-daemon --lib gitread::	^Summary:	n	n	-	mentions docs/stages
 s2636.sh	cargo-manifest	-p mason-daemon --lib a_swiftpm_compile_failure_shows_its_error_before_the_tail	-	n	n	-	-
 s264.sh	e2e	-p mason-daemon --test scheduling -- skipping_the_test_step_ends_a_waiting_run_check_and_runs_nothing	-	n	n	-	-
 s2648.sh	cargo+text	-p mason-daemon --test it -- landing_shard_width:: ;; -p mason-daemon --lib shard_width:: ;; -p mason-daemon --lib a_shell_expansion_is_not_an_unfilled_placeholder ;; -p mason-daemon --lib a_bounded_split_starts_two_of_four_shards_and_the_others_follow_in_a_second_run ;; -p mason-daemon --lib a_landing_pick_of_a_whole_crate_and_filtered_groups_with_no_time_is_split_and_capped	^Summary:	n	n	-	mentions docs/stages
