@@ -475,6 +475,9 @@ pub struct State {
     pub filed: Vec<Filed>,
     /// Jobs attached to open tasks in the latest pass; the daemon drains it, it is not saved.
     pub attached: Vec<Attached>,
+    /// Jobs freed from a canceled fix ticket in the latest pass: `(key, ticket, adopted)`; the
+    /// daemon drains it to log why, it is not saved.
+    pub released: Vec<(String, u64, Option<u64>)>,
 }
 
 /// What a filing is for.
@@ -567,6 +570,10 @@ pub struct Ctx<'a> {
     pub landed: &'a BTreeMap<u64, u64>,
     /// A failure signature to the open task or issue naming it (`None`: an issue).
     pub named_sigs: &'a BTreeMap<String, Option<u64>>,
+    /// Tasks that were canceled: a fix ticket among them never lands, so the job is freed.
+    pub canceled: &'a BTreeSet<u64>,
+    /// Open (not landed or canceled) tasks, to take one up that already names a red job.
+    pub open: &'a [RecentTask],
 }
 
 /// A task that is over (landed or closed) and recent enough to count as having covered a red.
@@ -736,12 +743,48 @@ pub fn error_excerpt(log: &str, max_lines: usize) -> String {
     out
 }
 
+/// A red job that holds the freeze, whose ticket was canceled, is pinned to a fix that will never land: `held` would
+/// suppress a new filing and the freeze would name the dead task for good. Free the job: clear
+/// its ticket, coverage and landing time and mark it due, so the long-red rule files a new fix
+/// in this pass unless an open task that names it is taken up first (later in `step`). A job
+/// that holds nothing keeps its canceled ticket: the owner closed it on purpose. Returns
+/// the canceled tickets let go, which no cover rule may pick again, and the jobs freed.
+fn release_dead_tickets(
+    state: &mut State,
+    ctx: &Ctx,
+) -> (BTreeSet<u64>, Vec<(String, String, u64)>) {
+    let mut cleared = BTreeSet::new();
+    let mut released = vec![];
+    for (w, ws) in state.workflows.iter_mut() {
+        for (name, js) in ws.jobs.iter_mut() {
+            let Some(t) = js
+                .ticket
+                .filter(|t| js.red && js.freeze && ctx.canceled.contains(t))
+            else {
+                continue;
+            };
+            cleared.insert(t);
+            js.ticket = None;
+            js.covered = 0;
+            js.landed_ms = None;
+            // Due now, whatever the red's age: `checked` of `FREED` is read by the long-red rule.
+            js.checked = Some(FREED);
+            released.push((w.clone(), name.clone(), t));
+        }
+    }
+    (cleared, released)
+}
+
+/// `JobState::checked` of a job freed from a canceled fix: the long-red rule files it at once.
+const FREED: u64 = u64::MAX;
+
 pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
     let rules = ctx.rules;
     let mut out: Vec<File> = vec![];
     let mut open_auto = ctx.open_auto;
     let mut open_approved = ctx.open_approved;
     let mut decided: BTreeSet<String> = BTreeSet::new();
+    let (cleared, released) = release_dead_tickets(state, ctx);
 
     let mut file = |state: &mut State, out: &mut Vec<File>, mut f: File| {
         let k = f.key();
@@ -822,16 +865,21 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
         // An over task covered this run (its body cites it and names the job or its shard
         // group), or, for a long red whose history is unknown, its title names the job:
         // record it, file nothing.
-        if let Some(t) = ctx.recent.iter().find(|t| {
-            (t.cites(f.at.run)
-                && (names_job(&t.title, &f.workflow, &f.job)
-                    || names_job(&t.body, &f.workflow, &f.job)))
-                || (f.why == Why::LongRed
+        if let Some(t) = ctx
+            .recent
+            .iter()
+            .filter(|t| !cleared.contains(&t.id))
+            .find(|t| {
+                (t.cites(f.at.run)
+                    && (names_job(&t.title, &f.workflow, &f.job)
+                        || names_job(&t.body, &f.workflow, &f.job)))
+                    || (f.why == Why::LongRed
                     && js.covered == 0
                     // A task that landed before the red commit is a repeat, not cover.
                     && ctx.landed.get(&t.id).is_none_or(|l| *l > f.at.at_ms)
                     && (t.title.contains(&k) || names_reusable_job(&t.title, &f.job)))
-        }) {
+            })
+        {
             js.ticket = Some(t.id);
             js.covered = js.covered.max(f.at.run);
             js.landed_ms = ctx.landed.get(&t.id).copied();
@@ -1144,6 +1192,32 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
         }
     }
 
+    // A freed job takes up an open task that already names it (against its newest red run, so
+    // `held` keeps the long-red rule from filing a twin); otherwise it stays due.
+    for (w, name, dead) in released {
+        let Some(js) = state
+            .workflows
+            .get_mut(&w)
+            .and_then(|ws| ws.jobs.get_mut(&name))
+        else {
+            continue;
+        };
+        let found = if js.red && js.ticket.is_none() {
+            ctx.open
+                .iter()
+                .find(|o| names_job(&o.title, &w, &name) || names_job(&o.body, &w, &name))
+                .map(|o| o.id)
+        } else {
+            None
+        };
+        if let Some(id) = found {
+            js.ticket = Some(id);
+            js.covered = js.covered.max(js.last_red.run);
+            js.checked = None;
+        }
+        state.released.push((key(&w, &name), dead, found));
+    }
+
     // Long reds.
     let mut due: Vec<(String, String, bool, RunRef)> = vec![];
     for (w, ws) in &state.workflows {
@@ -1153,7 +1227,8 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
         for (name, js) in &ws.jobs {
             let from = js.checked.unwrap_or(js.red_since);
             if js.red
-                && ctx.now_ms.saturating_sub(from) >= rules.red_ticket_after_ms
+                && (js.checked == Some(FREED)
+                    || ctx.now_ms.saturating_sub(from) >= rules.red_ticket_after_ms)
                 && !held(js)
                 && !fixed_since(ctx, w, name, js.last_red.at_ms)
             {
@@ -1566,6 +1641,8 @@ mod tests {
                 recent: &[],
                 landed: &BTreeMap::new(),
                 named_sigs: &BTreeMap::new(),
+                canceled: &BTreeSet::new(),
+                open: &[],
             },
         )
     }
@@ -1714,6 +1791,8 @@ mod tests {
                     recent: &[],
                     landed: &BTreeMap::new(),
                     named_sigs: &BTreeMap::new(),
+                    canceled: &BTreeSet::new(),
+                    open: &[],
                 },
             )
         };
@@ -2162,6 +2241,8 @@ mod tests {
                 recent,
                 landed,
                 named_sigs: &none(),
+                canceled: &BTreeSet::new(),
+                open: &[],
             },
         )
     }
@@ -2528,6 +2609,8 @@ mod tests {
                 recent: &[],
                 landed: &BTreeMap::new(),
                 named_sigs: &none(),
+                canceled: &BTreeSet::new(),
+                open: &[],
             },
         )
     }
@@ -2598,6 +2681,8 @@ mod tests {
                 recent: &[],
                 landed: &BTreeMap::new(),
                 named_sigs: &none(),
+                canceled: &BTreeSet::new(),
+                open: &[],
             },
         );
         // One red run only: not confirmed.
@@ -2842,6 +2927,8 @@ mod tests {
                 recent: &[],
                 landed,
                 named_sigs: sigs,
+                canceled: &BTreeSet::new(),
+                open: &[],
             },
         )
     }
@@ -2977,5 +3064,118 @@ mod tests {
         );
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].why, Why::LongRed);
+    }
+
+    // ---- a canceled fix ticket frees its job -------------------------------------------
+
+    fn go_dead(
+        s: &mut State,
+        runs: &[RunRec],
+        now: u64,
+        canceled: &[u64],
+        open: &[RecentTask],
+        recent: &[RecentTask],
+    ) -> Vec<File> {
+        let r = rules();
+        let canceled: BTreeSet<u64> = canceled.iter().copied().collect();
+        step(
+            s,
+            runs,
+            &Ctx {
+                rules: &r,
+                now_ms: now,
+                named: &none(),
+                open_auto: 0,
+                open_approved: 0,
+                recent,
+                landed: &BTreeMap::new(),
+                named_sigs: &none(),
+                canceled: &canceled,
+                open,
+            },
+        )
+    }
+
+    fn freeze_a(s: &mut State) {
+        s.workflows
+            .get_mut("CI")
+            .unwrap()
+            .jobs
+            .get_mut("a")
+            .unwrap()
+            .freeze = true;
+    }
+
+    #[test]
+    fn a_canceled_ticket_of_a_job_that_holds_nothing_is_left_as_the_owner_closed_it() {
+        let mut s = State::default();
+        red_filed(&mut s, 5);
+        let r3 = run(3, "CI", "failure", &[("a", "failure")]);
+        let f = go_dead(&mut s, &[r3], 5 * H, &[5], &[], &[]);
+        assert!(f.is_empty() && s.released.is_empty());
+        assert_eq!(s.workflows["CI"].jobs["a"].ticket, Some(5));
+    }
+
+    #[test]
+    fn a_canceled_ticket_is_cleared_and_the_job_is_filed_again() {
+        let mut s = State::default();
+        red_filed(&mut s, 5);
+        freeze_a(&mut s);
+        assert!(held(&s.workflows["CI"].jobs["a"]) || s.workflows["CI"].jobs["a"].covered == 2);
+        // The same commit is red again: no newer evidence, but the ticket is dead.
+        let r3 = run(3, "CI", "failure", &[("a", "failure")]);
+        let recent = [RecentTask {
+            id: 5,
+            title: "CI/a red on develop".into(),
+            body: "Run: https://x/runs/2".into(),
+        }];
+        let f = go_dead(&mut s, &[r3], 5 * H, &[5], &[], &recent);
+        assert_eq!(
+            f.len(),
+            1,
+            "a new fix is filed, not held back by the dead one"
+        );
+        assert_eq!(s.released, vec![("CI/a".to_string(), 5, None)]);
+        let js = &s.workflows["CI"].jobs["a"];
+        assert_eq!((js.ticket, js.landed_ms), (None, None));
+    }
+
+    #[test]
+    fn a_canceled_ticket_gives_way_to_an_open_task_that_names_the_job() {
+        let mut s = State::default();
+        red_filed(&mut s, 5);
+        freeze_a(&mut s);
+        let r3 = run(3, "CI", "failure", &[("a", "failure")]);
+        let open = [RecentTask {
+            id: 9,
+            title: "something".into(),
+            body: "red from a 429: CI/a fails".into(),
+        }];
+        let f = go_dead(&mut s, &[r3], 5 * H, &[5], &open, &[]);
+        assert!(f.is_empty(), "no duplicate is filed: {f:?}");
+        let js = &s.workflows["CI"].jobs["a"];
+        assert_eq!((js.ticket, js.covered), (Some(9), 3));
+        assert_eq!(s.released, vec![("CI/a".to_string(), 5, Some(9))]);
+        assert_eq!(freezing(&s), vec![("CI/a".to_string(), Some(9))]);
+    }
+
+    #[test]
+    fn a_live_ticket_and_a_green_job_are_left_alone() {
+        let mut s = State::default();
+        red_filed(&mut s, 5);
+        freeze_a(&mut s);
+        go_dead(&mut s, &[], 5 * H, &[6], &[], &[]);
+        assert_eq!(s.workflows["CI"].jobs["a"].ticket, Some(5));
+        assert!(s.released.is_empty());
+        // Green clears the job as before, canceled ticket or not.
+        go_dead(
+            &mut s,
+            &[run(4, "CI", "success", &[("a", "success")])],
+            6 * H,
+            &[5],
+            &[],
+            &[],
+        );
+        assert!(!s.workflows["CI"].jobs["a"].red);
     }
 }

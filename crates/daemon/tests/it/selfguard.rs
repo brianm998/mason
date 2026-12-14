@@ -334,13 +334,18 @@ fn a_rollback_files_one_proposal_for_the_owner_and_only_one() {
 }
 
 #[test]
-fn a_project_that_is_not_masons_own_has_no_holds_and_no_limits() {
+fn a_project_that_is_not_masons_own_holds_only_the_minimal_set_and_has_no_limits() {
+    // Changed on purpose (task 2396): "no holds" became "holds only .mason/** and workflows".
     let w = world(
         "mode = \"direct\"\nwindow = \"0s\"\n",
         &[("crates/testing/src/verdict.rs", "x\n")],
     );
     let t = w.task("edit anything", &[("crates/testing/src/verdict.rs", "y\n")]);
     wait_for("it to land", 60, || w.landed(t));
+    assert!(
+        !held(&w, t),
+        "a MASON-only path is not held in another project"
+    );
     let pid = w.d.project_id_by_name("scratch").unwrap();
     assert!(selfguard::check_filing(&w.d, pid).is_ok());
 }

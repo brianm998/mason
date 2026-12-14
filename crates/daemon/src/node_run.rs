@@ -884,11 +884,10 @@ impl Jobs {
                     }
                     let n = crate::node_mem::stop_leftovers(&roots);
                     jobs.leftovers.fetch_add(n as u64, Ordering::SeqCst);
-                    // Orphans of earlier runs (parent 1, in no running host's group, older
-                    // than this job): the host groups of every running job are kept.
-                    let older = now_ms().saturating_sub(j.started_ms) / 1000;
-                    let n = crate::node_mem::stop_orphans(&jobs.host_groups(), older);
-                    jobs.leftovers.fetch_add(n as u64, Ordering::SeqCst);
+                    // No sweep of "orphans" (any process of this user whose parent is pid 1):
+                    // that is every launchd agent and app on a Mac and the runner's own service
+                    // on a GitHub runner, which the in-process node tests then killed. Only what
+                    // ran under the job's own directories is stopped, above.
                     jobs.free_slot(&j);
                 }
             });
