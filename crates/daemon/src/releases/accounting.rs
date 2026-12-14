@@ -93,6 +93,7 @@ pub fn wants(k: &EventKind) -> bool {
             | EventKind::Resumed { .. }
             | EventKind::Repinned { .. }
             | EventKind::TrackerEdited { .. }
+            | EventKind::ReleaseCiOverrideRecorded { .. }
             | EventKind::ReleaseStepStarted { .. }
             | EventKind::ReleaseStepDone { .. }
             | EventKind::ReleaseStepFailed { .. }

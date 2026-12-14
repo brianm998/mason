@@ -163,6 +163,8 @@ pub struct BuildRecord {
     pub landed: u32,
     pub incoming: u32,
     pub log_path: String,
+    /// The owner's reason for starting despite a CI that was not green; empty when none.
+    pub ci_override: String,
     pub created_at: Timestamp,
     pub steps: Vec<ReleaseStep>,
     pub runs: Vec<ReleaseProviderRun>,

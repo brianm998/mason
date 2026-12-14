@@ -33,7 +33,8 @@ Secret values cannot be read back from the star repository's settings, so re-ent
   (`ASC_ISSUER_ID`);
 - the team id (`APPLE_TEAM_ID`);
 - the minisign key (`MINISIGN_SECRET_KEY`) and password (`MINISIGN_PASSWORD`);
-- the TestFlight credentials described in docs/ios-testflight.md.
+- the TestFlight credentials described in docs/ios-testflight.md;
+- the macOS TestFlight credentials described in docs/macos-testflight.md (optional: the job skips without them).
 
 ## 3. Dry run, then the real build
 

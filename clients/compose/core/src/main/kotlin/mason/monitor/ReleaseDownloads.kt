@@ -2,7 +2,8 @@
 package mason.monitor
 
 import java.time.Instant
-import java.time.ZoneOffset
+import java.time.ZoneId
+import java.util.Locale
 import java.time.format.DateTimeFormatter
 import mason.v1.DownloadsSummary
 import mason.v1.TrainReleases
@@ -32,21 +33,26 @@ object ReleaseDownloads {
     }
 
     /** "tracking since 2026-11-30" while the history is under 30 days (by the data's own `as_of_ms`). */
-    fun trackingLine(d: DownloadsSummary): String? {
+    fun trackingLine(d: DownloadsSummary, zone: ZoneId = ZoneId.systemDefault()): String? {
         if (d.tracking_since_ms <= 0L) return null
         val span = maxOf(0L, d.as_of_ms - d.tracking_since_ms)
         if (span >= TRACKING_DAYS * 86_400_000L) return null
-        return "tracking since ${utcDate(d.tracking_since_ms)}"
+        return "tracking since ${localDate(d.tracking_since_ms, zone)}"
     }
 
-    /** "as of 2026-12-04 12:00 UTC", or "not polled yet". */
-    fun asOfText(d: DownloadsSummary): String {
-        if (d.as_of_ms == 0L) return "not polled yet"
-        return "as of ${utcDate(d.as_of_ms)} ${TIME.format(Instant.ofEpochMilli(d.as_of_ms))} UTC"
+    /** "as of 2026-12-04 12:00" in [zone] (the device's), with the word UTC added only when that zone is at offset zero then; or "not polled yet". */
+    fun asOfText(d: DownloadsSummary, zone: ZoneId = ZoneId.systemDefault()): String = asOf(d.as_of_ms, zone)
+
+    fun asOf(ms: Long, zone: ZoneId = ZoneId.systemDefault()): String {
+        if (ms == 0L) return "not polled yet"
+        val at = Instant.ofEpochMilli(ms).atZone(zone)
+        val utc = if (at.offset.totalSeconds == 0) " $UTC_NAME" else ""
+        return "as of ${DATE.format(at)} ${TIME.format(at)}$utc"
     }
 
-    private val DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC)
-    private val TIME = DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneOffset.UTC)
+    private const val UTC_NAME = "UTC"
+    private val DATE = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
+    private val TIME = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
 
-    fun utcDate(ms: Long): String = DATE.format(Instant.ofEpochMilli(ms))
+    fun localDate(ms: Long, zone: ZoneId = ZoneId.systemDefault()): String = DATE.format(Instant.ofEpochMilli(ms).atZone(zone))
 }

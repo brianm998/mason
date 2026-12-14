@@ -29,35 +29,27 @@ public enum ReleaseDownloads {
     }
 
     /// "tracking since 2026-11-30" while the history is under 30 days (by the data's own `as_of_ms`).
-    public static func trackingLine(_ d: Mason_V1_DownloadsSummary) -> String? {
+    public static func trackingLine(_ d: Mason_V1_DownloadsSummary, timeZone: TimeZone = .current) -> String? {
         guard d.trackingSinceMs > 0 else { return nil }
         let span = d.asOfMs > d.trackingSinceMs ? d.asOfMs - d.trackingSinceMs : 0
         if span >= UInt64(trackingDays) * 86_400_000 { return nil }
-        return "tracking since \(utcDate(d.trackingSinceMs))"
+        let date = Date(timeIntervalSince1970: Double(d.trackingSinceMs) / 1000)
+        let formatter = Format.localDateFormatter(timeZone: timeZone)
+        formatter.dateFormat = "yyyy-MM-dd"
+        return "tracking since \(formatter.string(from: date))"
     }
 
-    /// "as of 2026-12-04 12:00 UTC", or "not polled yet".
-    public static func asOfText(_ d: Mason_V1_DownloadsSummary) -> String {
-        if d.asOfMs == 0 { return "not polled yet" }
-        return "as of \(utcDate(d.asOfMs)) \(utcTime(d.asOfMs)) UTC"
+    /// "as of 2026-12-04 04:00", or "not polled yet".
+    public static func asOfText(_ d: Mason_V1_DownloadsSummary, timeZone: TimeZone = .current) -> String {
+        asOfText(ms: d.asOfMs, timeZone: timeZone)
     }
 
-    /// Civil date of a Unix time in UTC, by hand (no locale or time zone to go wrong).
-    public static func utcDate(_ ms: UInt64) -> String {
-        let z = Int(ms / 86_400_000) + 719_468
-        let era = z / 146_097
-        let doe = z - era * 146_097
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-        let mp = (5 * doy + 2) / 153
-        let d = doy - (153 * mp + 2) / 5 + 1
-        let m = mp < 10 ? mp + 3 : mp - 9
-        let y = yoe + era * 400 + (m <= 2 ? 1 : 0)
-        return String(format: "%04d-%02d-%02d", y, m, d)
-    }
-
-    public static func utcTime(_ ms: UInt64) -> String {
-        let s = Int(ms / 1000) % 86_400
-        return String(format: "%02d:%02d", s / 3600, s % 3600 / 60)
+    static func asOfText(ms: UInt64, timeZone: TimeZone) -> String {
+        guard ms > 0 else { return "not polled yet" }
+        let date = Date(timeIntervalSince1970: Double(ms) / 1000)
+        let formatter = Format.localDateFormatter(timeZone: timeZone)
+        formatter.dateFormat = timeZone.secondsFromGMT(for: date) == 0
+            ? "yyyy-MM-dd HH:mm 'UTC'" : "yyyy-MM-dd HH:mm"
+        return "as of \(formatter.string(from: date))"
     }
 }

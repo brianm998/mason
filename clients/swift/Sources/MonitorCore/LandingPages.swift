@@ -143,7 +143,7 @@ public enum LandingPages {
     /// "Batch #7 landed" with the state in words.
     public static func headline(_ d: Mason_V1_BatchDetail) -> String {
         let b = d.batch
-        return "Batch #\(b.id) \(b.project): \(b.stateText.isEmpty ? b.phase : b.stateText)"
+        return "Batch #\(b.id) · \(LandingCardText.batchSizeText(b)) \(b.project): \(b.stateText.isEmpty ? b.phase : b.stateText)"
     }
 
     /// What the batch waits for: "waiting for a runner for 4 min"; empty when it waits for nothing.

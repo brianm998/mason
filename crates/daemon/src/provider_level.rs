@@ -50,6 +50,8 @@ pub struct Facts {
     pub probe_ms: Option<u64>,
     /// How the owner logs the adapter in ("codex login").
     pub login: String,
+    /// The local offset from UTC in minutes, for the clock times in the text.
+    pub tz_min: i32,
 }
 
 /// Whether one window is running low: the provider's own warning, or `warn_at` reached. The
@@ -86,7 +88,7 @@ pub fn level(f: &Facts, now: u64) -> (&'static str, String) {
     let wait = |until_ms: Option<u64>| match until_ms {
         Some(u) if u > now_ms => format!(
             " Resets at {} (in {}).",
-            words::clock(u / 1000),
+            words::clock(u / 1000, f.tz_min),
             words::span(u / 1000 - now)
         ),
         _ => String::new(),
@@ -125,7 +127,7 @@ pub fn level(f: &Facts, now: u64) -> (&'static str, String) {
                     .hold_since_ms
                     .filter(|s| *s > 0)
                     .map_or(String::new(), |s| {
-                        format!(" since {}", words::clock(s / 1000))
+                        format!(" since {}", words::clock(s / 1000, f.tz_min))
                     });
                 format!("Paused by you{since}. Resume it on the LLM Providers page.")
             } else {
@@ -394,6 +396,21 @@ mod tests {
             ..base()
         };
         assert_eq!(level(&f, NOW).1, "Waiting: rate limited.");
+    }
+
+    #[test]
+    fn clock_times_follow_the_local_offset() {
+        let f = Facts {
+            availability: "waiting".into(),
+            until_ms: Some((NOW + 4200) * 1000),
+            windows: vec![win("5-hour", 1.0, "blocked")],
+            tz_min: -480,
+            ..base()
+        };
+        assert_eq!(
+            level(&f, NOW).1,
+            "Waiting: 5-hour limit reached. Resets at 01:10 (in 1 h 10 m)."
+        );
     }
 
     #[test]

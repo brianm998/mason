@@ -220,7 +220,8 @@ struct SetupSection: View {
             if state.steps.steps.isEmpty {
                 Text("No steps for you yet.").font(theme.small()).foregroundStyle(theme.muted)
             } else {
-                Button(NewProjectWords.steps(state.steps.steps.count), action: open)
+                Button(state.steps.label, action: open)
+                    .foregroundStyle(state.steps.openCount > 0 ? theme.text : theme.muted)
                     .accessibilityIdentifier("new-project-steps")
                 Text(NewProjectWords.checks(passed: state.steps.passedCount, failed: state.steps.failed))
                     .font(theme.small()).foregroundStyle(state.steps.failed > 0 ? theme.attention : theme.muted)
@@ -368,7 +369,7 @@ struct NewProjectInstructions: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Text(NewProjectWords.steps(state.steps.steps.count)).font(theme.title())
+            Text(state.steps.label).font(theme.title())
             if !state.steps.why.isEmpty { Text(state.steps.why).font(theme.body()).foregroundStyle(theme.muted) }
             if state.stepsRevised {
                 Text("revised (version \(state.steps.version))").font(theme.small(.semibold)).foregroundStyle(theme.attention)

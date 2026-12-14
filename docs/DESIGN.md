@@ -417,7 +417,7 @@ Five concepts that adapt to a backend API, desktop GUI, mobile client or anythin
 ### Optional gates from a library
 
 - **Negative control:** run new tests against the old code and require them to fail.
-- **Assertion-weakening scan:** a change that removes or loosens assertions must explain itself.
+- **Assertion-weakening scan (advisory):** a change that removes or loosens assertions must explain itself. It is a hint, not a control: an early `return;`, arithmetic in limits, renamed constants and logic changes get past it; review and tests are the control.
 - **Acceptance table:** each criterion in the plan needs evidence.
 - **Repeat new tests:** after a green run, run the tests the change added several more times; one that fails once is flaky (report or enforce).
 - **Quarantine:** always with an owner and expiry.
@@ -626,8 +626,9 @@ The monitor has an "Improve the pipeline" box and the CLI has a matching command
 
 Changes touching gates, guards, budgets, self-change rules, verdict logic or trust always stop for your approval, as you chose (unless the project sets `holds = "review"`).
 
+- The `[self]` list names more than the rule files (task 2373): the gate scripts the suites run from the worktree, the release and signing scripts and local actions, the store migrations and their lock, the build inputs (`Cargo.toml`, `build.rs`, `.cargo/**`, the toolchain) and the agent settings (`.claude/**`, `CLAUDE.md`). Under an explicit `holds = "review"` the list records and does not stop; by default (`holds = "owner"`) it stops. `append_only` in `landing.toml` keeps the migration lock growing only, against the base.
 - The running version's copy of the rule set does this check, so a change can't switch off the check on itself.
-- A scan also flags semantic weakening in the diff, such as removed assertions, raised limits or a broadened skip, even outside the protected files.
+- The weakening scan (advisory) also flags semantic weakening in the diff, such as removed assertions, raised limits or a broadened skip, even outside the protected files.
 - A new version must replay a scripted set of golden tasks in a sandbox before it can take over.
 
 ### Runaway limits
@@ -933,14 +934,28 @@ Public from day one, which makes this a tool that runs LLMs with write access on
 
 ### Threats and answers
 
-| Threat | Answer |
-| --- | --- |
-| Prompt injection through issues, comments or logs | Only owner-approved tasks run. Outside text is fenced as untrusted. Agents have no push credentials. Optional OS sandbox. |
-| A malicious PR to the pipeline itself | Fork PRs run CI with no secrets, on hosted runners only, using `pull_request` rather than `pull_request_target`. Never on self-hosted runners. An owner reviews CI, gate and installer changes. |
-| A malicious PR to a client project | The pipeline ignores outside PRs and issues until the owner labels them. `.mason/` and extensions run only from the base branch, and only after hash approval. |
-| Secrets in logs or tickets | Secrets are held as references. One shared redactor (`mason_core::redact`) takes keys, credentials in URLs, key blocks and `name=value` secrets out of the agent journals when a closed host is archived, out of the logs page, the step and CI job logs, the failed-check feedback, owner-chat messages, proposals and progress lines. A live journal is redacted only when it is served, until the archive sweep. Client tokens never expose provider credentials. |
-| A compromised dependency | Lockfiles, `cargo-deny` for advisories and licence compatibility, dependency updates reviewed like code. |
-| Tampered releases | Signed and notarized macOS builds, Sigstore signatures, an SBOM, and an updater that verifies before switching. |
+Each claim has its own line in the "Enforced by" column: the path of the code or check that enforces it on the tree today, or **not yet true** with the task that will make it so. A test (`crates/daemon/tests/it/docs_truth.rs`) fails when a row has no such cell or a named path no longer exists, so this column cannot drift silently.
+
+| Threat | Answer | Enforced by |
+| --- | --- | --- |
+| Prompt injection through issues, comments or logs | Only owner-approved tasks run. | `crates/daemon/src/tracker.rs` (an import starts proposed) |
+| | Outside text is fenced as untrusted. | `crates/daemon/src/prompts.rs` |
+| | Agents have no push credentials. | **not yet true**: the live registrations turn the sandbox on for no project; the loopback credential and route access work (P1/P2) and the sandbox read policy (R9) are open |
+| | Optional OS sandbox. | `crates/adapters/src/sandbox.rs` (optional; off unless a project turns it on) |
+| A malicious PR to the pipeline itself | Fork PRs run CI with no secrets, using `pull_request` rather than `pull_request_target`. | `.github/workflows/ci.yml` |
+| | Hosted runners only, never self-hosted runners for outside PRs. | **not yet true**: `.github/workflows/ci.yml` runs on hosted images, but no check stops a workflow from naming a self-hosted runner |
+| | An owner reviews CI, gate and installer changes. | `crates/daemon/src/protect.rs` (a change to the `.github` workflows, gate scripts and installers holds for the owner) |
+| A malicious PR to a client project | The pipeline ignores outside PRs and issues until the owner labels them. | `crates/daemon/src/intake.rs` |
+| | `.mason/` and extensions run only from the base branch, and only after hash approval. | `crates/daemon/src/protect.rs` |
+| Secrets in logs or tickets | Secrets are held as references. | **not yet true**: provider credentials are read from environment files; no check keeps them out of stored text beyond the redactor below |
+| | One shared redactor takes keys, credentials in URLs, key blocks and `name=value` secrets out of journals, logs, CI job logs, owner messages, proposals and progress lines. | `crates/core/src/redact.rs`, `crates/daemon/src/redactfile.rs` |
+| | A live journal is redacted only when it is served, until the archive sweep. | `crates/daemon/src/http.rs`, `crates/daemon/src/redactfile.rs` |
+| | Client tokens never expose provider credentials. | **not yet true**: the contract socket token and route access (P4, P1/P2) are open |
+| A compromised dependency | Lockfiles, `cargo-deny` for advisories and licence compatibility. | `deny.toml`, `.github/workflows/ci.yml` |
+| | Dependency updates reviewed like code. | `.github/workflows/ci.yml` (every update arrives as a PR through the same checks) |
+| Tampered releases | Signed and notarized macOS builds. | `.github/workflows/release.yml`, `scripts/package/notarize.sh` |
+| | Sigstore signatures and an SBOM. | **not yet true**: nothing in `.github/workflows/release.yml` produces either (S8) |
+| | An updater that verifies before switching. | `crates/daemon/src/release.rs` (checks a minisign signature against `PINNED_PUBKEY`), `scripts/install.sh` |
 
 ### Project setup
 
@@ -972,7 +987,7 @@ Most logic is pure and tested in milliseconds, with real end-to-end runs reserve
 ### Rules learned the hard way
 
 - **Tests can't reach real services.** In test mode, adapters refuse any non-loopback address. A test suite once filed real tickets in a live tracker.
-- **Time budget:** the full local suite stays under 10 minutes, and CI enforces it. One earlier end-to-end run reached over two hours, which made verification something to route around.
+- **Time budget (guidance, not enforced):** aim for a full local suite under 10 minutes. No check enforces it, because a gate on elapsed time would be a timing assertion. Measured on 2026-12-07, the whole suite is 4,652 tests and takes 25-40 minutes (`.mason/landing.toml`); the landing batch runs the narrowed selection and the nightly full test is the backstop. One earlier end-to-end run reached over two hours, which made verification something to route around.
 - **Each field bug becomes the smallest test that catches it,** at the lowest layer possible, rather than another end-to-end script.
 - **CI runs on macOS and Linux,** so nothing hides behind one platform.
 
