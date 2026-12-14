@@ -178,6 +178,8 @@ struct HomePage: View {
                         .accessibilityIdentifier("home:open-landing")
                 }
 
+                ActiveGithubLines(model: model)
+
                 VStack(alignment: .leading, spacing: theme.spacingSmall) {
                     PlacementControl(model: model, scope: .global)
                     if let p = model.home?.project, !p.isEmpty { PlacementControl(model: model, scope: .project(p)) }
@@ -527,6 +529,13 @@ struct TaskDetailPage: View {
                                 .accessibilityIdentifier("detail:wait-chain:\(i)")
                         }
                     }
+                }
+                let live = GithubLinks.all(Array(r.activeGithub))
+                if !live.isEmpty {
+                    HStack(spacing: theme.spacingSmall) {
+                        Text("GitHub").font(theme.body()).foregroundStyle(theme.muted)
+                        GithubLinkList(links: live)
+                    }.accessibilityIdentifier("detail:github")
                 }
                 if r.issue != 0 || !d.ciLinks.isEmpty {
                     CiLinksLine(links: d.ciLinks, issue: r.issue, issueURL: r.issueURL)
@@ -1041,23 +1050,21 @@ struct ProjectLandingCard: View {
                 if !b.suites.isEmpty {
                     DisclosureGroup("Suites") {
                         VStack(alignment: .leading, spacing: 2) {
-                            ForEach(b.suites, id: \.name) { s in
-                                Text(LandingCardText.suite(s)).font(theme.small()).foregroundStyle(theme.muted)
-                            }
+                            ForEach(b.suites, id: \.name) { s in SuiteLine(suite: s) }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .font(theme.small())
                 }
             } else {
-                ForEach(b.suites, id: \.name) { s in
-                    Text(LandingCardText.suite(s)).font(theme.small()).foregroundStyle(theme.muted)
-                }
+                ForEach(b.suites, id: \.name) { s in SuiteLine(suite: s) }
             }
             if b.hasCi {
                 HStack(spacing: theme.spacing) {
                     Text(batchCiText(b.ci)).font(theme.small()).foregroundStyle(batchCiFailed(b.ci) ? theme.attention : theme.muted)
-                    if let url = batchCiURL(b.ci) { WebLink(title: "CI run", url: url) }
+                    BatchGithubLinks(batch: b)
                 }
+            } else if GithubLinks.pullRequest(b) != nil {
+                BatchGithubLinks(batch: b)
             }
             LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
             let split = LandingCards.splitBranches(b)
