@@ -48,7 +48,7 @@ async fn a_guessing_source_is_held_off_and_another_source_still_pairs() {
         c.owner_names = vec!["brian".into()];
         c.reload_interval = Duration::from_secs(3600);
     });
-    // B asks to pair; the owner allows; B holds the code.
+    // B asks to pair; the owner allows; B is told to scan.
     let held = {
         let d = d.clone();
         tokio::spawn(
@@ -83,7 +83,16 @@ async fn a_guessing_source_is_held_off_and_another_source_still_pairs() {
     .unwrap();
     let (status, _, got) = held.await.unwrap();
     assert_eq!(status, 200);
-    let code = got["code"].as_str().unwrap().to_string();
+    // The answer is a doorbell: no code. The owner's monitor makes the code (`POST /pair/codes`)
+    // and B scans it; here the same record is made directly.
+    assert!(got["code"].is_null());
+    assert_eq!(got["scan"], true);
+    let code = "12345678".to_string();
+    d.lan.issue(
+        code.clone(),
+        mason_core::access::Role::Viewer,
+        mason_daemon::now_ms(),
+    );
 
     // A guesses: three misses are 400s, then the source is held off.
     let mut seen = Vec::new();

@@ -66,6 +66,13 @@ impl LanState {
             revoked: tokio::sync::broadcast::channel(64).0,
         }
     }
+    /// Record a code as `POST /pair/codes` does (made by the caller). A pairing request never
+    /// calls this; tests use it where there is no listener for the route to read.
+    pub fn issue(&self, code: String, role: Role, now_ms: u64) {
+        if let Ok(mut p) = self.pairing.lock() {
+            p.issue(code, role, now_ms);
+        }
+    }
     /// How many codes wait to be used (a pairing request makes none).
     pub fn codes_waiting(&self) -> usize {
         self.pairing.lock().map(|p| p.waiting()).unwrap_or(0)
