@@ -1757,7 +1757,12 @@ fn a_replay_takes_the_kept_results_of_a_split_run() {
     assert!(again.passed, "replayed split check: {}", again.output);
     assert_eq!(again.id, first.id, "replayed split check: {}", again.output);
     assert_eq!(again.full, first.full, "replayed split check output");
-    assert_shard_marks(&mark, 3, 1, "replayed split check", &again.full);
+    assert_eq!(
+        shard_marks(&mark, 3, &again.full),
+        ["1/3\n", "2/3\n", "3/3\n"],
+        "each shard should have run once before replay\n{}",
+        again.full
+    );
 }
 
 #[test]
@@ -4020,18 +4025,14 @@ fn marks(path: &Path) -> Vec<String> {
 const RECORD_SHARD: &str = r#"printf '%s/%s\n' "$MASON_SHARD" "$MASON_SHARDS" >> "$MASON_TEST_MARK.$MASON_SHARD" || exit 1
 echo "PASS s$MASON_SHARD""#;
 
-fn assert_shard_marks(prefix: &Path, shards: u32, executions: usize, case: &str, output: &str) {
-    for shard in 1..=shards {
-        let path = prefix.with_extension(shard.to_string());
-        let recorded = std::fs::read_to_string(&path).unwrap_or_else(|err| {
-            panic!("{case}: cannot read {}: {err}\n{output}", path.display())
-        });
-        assert_eq!(
-            recorded,
-            format!("{shard}/{shards}\n").repeat(executions),
-            "{case}: shard {shard} should have run {executions} time(s)\n{output}"
-        );
-    }
+fn shard_marks(prefix: &Path, shards: u32, output: &str) -> Vec<String> {
+    (1..=shards)
+        .map(|shard| {
+            let path = prefix.with_extension(shard.to_string());
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("cannot read {}: {err}\n{output}", path.display()))
+        })
+        .collect()
 }
 
 /// Every shard runs once, with fewer free slots than shards too (the node has two job slots, so
@@ -4066,7 +4067,12 @@ fn a_sharded_suite_on_a_node_runs_every_shard_once_and_a_red_one_makes_it_red() 
         );
     }
     assert!(!green.full.contains("whole-suite-ran"), "{}", green.full);
-    assert_shard_marks(&mark, 4, 1, "limited-width split check", &green.full);
+    assert_eq!(
+        shard_marks(&mark, 4, &green.full),
+        ["1/4\n", "2/4\n", "3/4\n", "4/4\n"],
+        "each shard should have run once\n{}",
+        green.full
+    );
 
     let red_cmd =
         r#"echo "PASS s$MASON_SHARD"; if [ "$MASON_SHARD" = 3 ]; then echo "FAIL s3"; exit 1; fi"#;
@@ -4123,14 +4129,13 @@ fi"#;
         }
         e
     };
-    let check = |case: &str, id: &str, cache_on: bool, tree: &str, cached: bool, executions| {
+    let go = |case: &str, id: &str, cache_on: bool, tree: &str, cached: bool| {
         let r = run_check(
             &p.a,
             &sharded_check(&p, logs.path(), id, &suite, env(cache_on), tree),
             &mason_daemon::remote::Grant::attached(),
         )
         .unwrap_or_else(|err| panic!("{case}: {err}"));
-        assert!(r.passed, "{case}: {}", r.output);
         assert!(
             r.output.contains("ran on node b") && r.output.contains("split 2 ways"),
             "{case}: {}",
@@ -4154,12 +4159,43 @@ fi"#;
                 r.full
             );
         }
-        assert_shard_marks(&mark, 2, executions, case, &r.full);
+        r
     };
-    check("initial check", "t2r1-a", true, "tree-1", false, 1);
-    check("same tree", "t2r1-b", true, "tree-1", true, 1);
-    check("different tree", "t2r1-c", true, "tree-2", false, 2);
-    check("cache disabled", "t2r1-d", false, "tree-1", false, 3);
+    let first = go("initial check", "t2r1-a", true, "tree-1", false);
+    assert!(first.passed, "initial check: {}", first.output);
+    assert_eq!(
+        shard_marks(&mark, 2, &first.full),
+        ["1/2\n", "2/2\n"],
+        "initial check should run each shard once\n{}",
+        first.full
+    );
+
+    let second = go("same tree", "t2r1-b", true, "tree-1", true);
+    assert!(second.passed, "same tree: {}", second.output);
+    assert_eq!(
+        shard_marks(&mark, 2, &second.full),
+        ["1/2\n", "2/2\n"],
+        "the same tree should reuse both results\n{}",
+        second.full
+    );
+
+    let changed = go("different tree", "t2r1-c", true, "tree-2", false);
+    assert!(changed.passed, "different tree: {}", changed.output);
+    assert_eq!(
+        shard_marks(&mark, 2, &changed.full),
+        ["1/2\n1/2\n", "2/2\n2/2\n"],
+        "a different tree should rerun each shard once\n{}",
+        changed.full
+    );
+
+    let step = go("cache disabled", "t2r1-d", false, "tree-1", false);
+    assert!(step.passed, "cache disabled: {}", step.output);
+    assert_eq!(
+        shard_marks(&mark, 2, &step.full),
+        ["1/2\n1/2\n1/2\n", "2/2\n2/2\n2/2\n"],
+        "a cache-disabled check should rerun each shard once\n{}",
+        step.full
+    );
 }
 
 #[test]
