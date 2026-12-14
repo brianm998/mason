@@ -415,7 +415,7 @@ fn efforts_are_levels_or_the_running_providers_own_and_anything_else_is_refused(
             .to_vec(),
     );
     let codex = Capabilities::everything().with_efforts(
-        ["minimal", "low", "medium", "high"]
+        ["low", "medium", "high", "xhigh", "max"]
             .map(String::from)
             .to_vec(),
     );
@@ -434,10 +434,21 @@ fn efforts_are_levels_or_the_running_providers_own_and_anything_else_is_refused(
     // A provider's own level passes there, is refused under the other, and warns.
     let max = with("max");
     assert!(problems(&max, &claude).is_empty());
-    let p = problems(&max, &codex);
+    assert!(problems(&max, &codex).is_empty());
+    let other = Capabilities::everything()
+        .with_efforts(["low", "medium", "high"].map(String::from).to_vec());
+    let p = problems(&max, &other);
     assert!(
         p.iter().any(|x| x.path.ends_with(".effort")
             && x.message.contains("low, medium, high")
+            && x.message.contains("max")),
+        "{p:?}"
+    );
+    // `minimal` is no longer Codex's: the current models refuse it, so validation does too.
+    let p = problems(&with("minimal"), &codex);
+    assert!(
+        p.iter().any(|x| x.path.ends_with(".effort")
+            && x.message.contains("low, medium, high, xhigh, max")
             && x.message.contains("minimal")),
         "{p:?}"
     );

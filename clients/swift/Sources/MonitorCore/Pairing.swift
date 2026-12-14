@@ -178,8 +178,10 @@ public enum PairingError: Error, Equatable {
 public enum Pairing {
     /// Ask the daemon to pair (`POST /pair/request`, open on the LAN listener). The daemon holds the
     /// connection until the owner decides, up to 120 s, so this session waits longer than the
-    /// default 60 s. The code comes back only here, over the TLS link pinned to `fingerprint`.
-    public static func request(host: String, port: UInt16, fingerprint: String, deviceName: String) async throws -> String {
+    /// default 60 s. The answer is a doorbell: "allowed, scan the QR on the Mac". No code is used
+    /// from it, because `fingerprint` came from mDNS, which anyone on the LAN can publish; the QR
+    /// carries the fingerprint to pin.
+    public static func request(host: String, port: UInt16, fingerprint: String, deviceName: String) async throws -> PairRequestAnswer {
         let delegate = PinningDelegate(pinned: fingerprint)
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = PairRequest.waitSeconds
@@ -193,8 +195,8 @@ public enum Pairing {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard status == 200 else { throw PairingError.refused(status, obj["error"] as? String ?? "refused") }
-        guard let code = obj["code"] as? String, Pin.isCode(code) else { throw PairingError.badAnswer }
-        return code
+        guard let answer = PairRequest.answer(obj) else { throw PairingError.badAnswer }
+        return answer
     }
 
     /// Exchange the code for a token, over TLS pinned to the fingerprint in the URL, and keep it.

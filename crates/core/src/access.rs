@@ -166,6 +166,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/pair/codes", LocalOnly),
     ("POST", "/pair/requests/{id}/allow", LocalOnly),
     ("POST", "/pair/requests/{id}/deny", OwnerOnly),
+    ("POST", "/pair/requests/mute", OwnerOnly),
     ("GET", "/devices", OwnerOnly),
     ("POST", "/devices/{id}/revoke", OwnerOnly),
     ("POST", "/devices/self/push", OwnerOnly),
@@ -300,6 +301,9 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/newproject/{id}", Read),
     ("POST", "/newproject/{id}/create", OwnerOnly),
     ("POST", "/newproject/{id}/assess", OwnerOnly),
+    ("GET", "/newproject/{id}/spec", Read),
+    ("POST", "/newproject/{id}/spec/approve", OwnerOnly),
+    ("POST", "/newproject/{id}/fallback", OwnerOnly),
     ("GET", "/newproject/{id}/steps", Read),
     ("GET", "/newproject/{id}/tasks", Read),
     ("POST", "/newproject/{id}/tasks/approve", OwnerOnly),
@@ -548,6 +552,11 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 impl Pairing {
+    /// How many codes wait to be used.
+    pub fn waiting(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Record a new code (made by the caller). Issuing starts the per-code miss total again.
     pub fn issue(&mut self, code: String, role: Role, now_ms: u64) {
         self.pending

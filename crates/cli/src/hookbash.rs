@@ -165,9 +165,10 @@ pub fn load_ctx(input: &Value, env: &dyn Fn(&str) -> Option<String>, config_dir:
 
 /// The words of each part of a command, from its tool on.
 pub fn parts(command: &str) -> Vec<Vec<String>> {
-    split_unquoted(command)
+    crate::guard::command_texts(command)
         .iter()
-        .filter_map(|part| {
+        .flat_map(|t| split_unquoted(t))
+        .filter_map(|part: String| {
             let all: Vec<&str> = part.split_whitespace().collect();
             let w: Vec<String> = all[tool_start(&all)..]
                 .iter()
@@ -375,6 +376,21 @@ mod tests {
         v["hookSpecificOutput"]["permissionDecision"]
             .as_str()
             .unwrap()
+    }
+
+    fn classes(c: &str) -> Vec<Class> {
+        parts(c)
+            .iter()
+            .filter_map(|w| classify_part(w, &[]))
+            .collect()
+    }
+
+    #[test]
+    fn here_document_text_is_not_a_command_unless_a_shell_reads_it() {
+        assert!(classes("cat > s.sh <<'EOF'\ncargo test -p x\nEOF").is_empty());
+        assert!(classes("python3 - <<'EOF'\nprint(\"cargo test\")\nEOF").is_empty());
+        assert!(classes("bash <<'EOF'\ncargo test\nEOF").contains(&Class::TestSuite));
+        assert!(classes("cat <<EOF\nx\nEOF\ncargo test").contains(&Class::TestSuite));
     }
 
     #[test]

@@ -8,6 +8,9 @@ import XCTest
 
 /// D5: the downloads line rules. The Compose core's ReleaseDownloadsTest checks the same vectors.
 final class ReleaseDownloadsTests: XCTestCase {
+    private let utc = TimeZone(identifier: "UTC")!
+    private let losAngeles = TimeZone(identifier: "America/Los_Angeles")!
+
     private func summary(total: UInt64, since: UInt64 = 1_796_040_000_000, asOf: UInt64 = 1_796_299_200_000) -> Mason_V1_DownloadsSummary {
         .with { $0.total = total; $0.last7D = 11; $0.last30D = 11; $0.trackingSinceMs = since; $0.asOfMs = asOf }
     }
@@ -20,7 +23,7 @@ final class ReleaseDownloadsTests: XCTestCase {
     }
 
     func testTrackingRule() {
-        XCTAssertEqual(ReleaseDownloads.trackingLine(summary(total: 1)), "tracking since 2026-11-30")
+        XCTAssertEqual(ReleaseDownloads.trackingLine(summary(total: 1), timeZone: utc), "tracking since 2026-11-30")
         let day: UInt64 = 86_400_000
         let asOf: UInt64 = 1_796_299_200_000
         XCTAssertNotNil(ReleaseDownloads.trackingLine(summary(total: 1, since: asOf - 29 * day)))
@@ -29,10 +32,28 @@ final class ReleaseDownloadsTests: XCTestCase {
     }
 
     func testAsOfText() {
-        XCTAssertEqual(ReleaseDownloads.asOfText(summary(total: 1)), "as of 2026-12-03 12:00 UTC")
-        XCTAssertEqual(ReleaseDownloads.asOfText(summary(total: 1, asOf: 0)), "not polled yet")
-        XCTAssertEqual(ReleaseDownloads.utcDate(0), "1970-01-01")
-        XCTAssertEqual(ReleaseDownloads.utcDate(1_709_164_800_000), "2024-02-29")
+        let downloads = summary(total: 1)
+        XCTAssertEqual(ReleaseDownloads.asOfText(downloads, timeZone: losAngeles), "as of 2026-12-03 04:00")
+        XCTAssertEqual(ReleaseDownloads.asOfText(downloads, timeZone: utc), "as of 2026-12-03 12:00 UTC")
+        XCTAssertEqual(ReleaseDownloads.asOfText(summary(total: 1, asOf: 0), timeZone: utc), "not polled yet")
+        XCTAssertEqual(ReleaseDownloads.asOfText(summary(total: 1, asOf: 1_709_164_800_000), timeZone: utc),
+                       "as of 2024-02-29 00:00 UTC")
+    }
+
+    func testLocalDateAcrossMidnight() {
+        let instant: UInt64 = 1_796_369_400_000 // Dec 3, 23:30 in Los Angeles
+        let downloads = summary(total: 1, since: instant, asOf: instant)
+        XCTAssertEqual(ReleaseDownloads.asOfText(downloads, timeZone: losAngeles), "as of 2026-12-03 23:30")
+        XCTAssertEqual(ReleaseDownloads.asOfText(downloads, timeZone: utc), "as of 2026-12-04 07:30 UTC")
+        XCTAssertEqual(ReleaseDownloads.trackingLine(downloads, timeZone: losAngeles), "tracking since 2026-12-03")
+        XCTAssertEqual(ReleaseDownloads.trackingLine(downloads, timeZone: utc), "tracking since 2026-12-04")
+    }
+
+    func testUTCSuffixUsesOffsetAtTheInstant() {
+        let london = TimeZone(identifier: "Europe/London")!
+        XCTAssertEqual(ReleaseDownloads.asOfText(summary(total: 1), timeZone: london), "as of 2026-12-03 12:00 UTC")
+        XCTAssertEqual(ReleaseDownloads.asOfText(summary(total: 1, asOf: 1_782_907_200_000), timeZone: london),
+                       "as of 2026-07-01 13:00")
     }
 
     func testSparklinePoints() {

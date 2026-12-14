@@ -515,6 +515,37 @@ impl Jobs {
             .collect()
     }
 
+    /// The running jobs, one by one, for the coordinator's status poll (#2771): id, project,
+    /// phase, when it started, whether it is the asking coordinator's (`mine`), and for how many
+    /// seconds its phase has written no output (`quiet_s`; from when the job started when the
+    /// phase has no log yet).
+    pub fn brief(&self, now: u64, mine: Option<&str>) -> Vec<Value> {
+        let live: Vec<Arc<Handle>> = self.lock_live().values().cloned().collect();
+        let mut out: Vec<Value> = live
+            .iter()
+            .filter_map(|h| h.job.lock().ok().map(|j| j.clone()))
+            .filter(|j| j.state == JobState::Running)
+            .map(|j| {
+                let log = self
+                    .job_dir(&j.coord, &j.id)
+                    .join(format!("{}.log", j.phase));
+                let last = std::fs::metadata(log)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(j.started_ms, |d| d.as_millis() as u64);
+                json!({
+                    "id": j.id, "project": j.project, "phase": j.phase,
+                    "started_ms": j.started_ms,
+                    "mine": mine.is_none_or(|m| m == j.coord),
+                    "quiet_s": now.saturating_sub(last.max(j.started_ms)) / 1000,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        out
+    }
+
     pub fn handle(&self, coord: &str, id: &str) -> Option<Arc<Handle>> {
         if let Some(h) = self.lock_live().get(&key(coord, id)) {
             return Some(h.clone());

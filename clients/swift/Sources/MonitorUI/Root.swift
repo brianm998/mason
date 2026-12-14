@@ -58,8 +58,10 @@ public struct RootView: View {
                 let width = MonitorModel.fit(
                     desired: model.panelWidth(scale: model.textScale), available: geo.size.width, scale: model.textScale)
                 HStack(spacing: 0) {
-                    SidebarPane(model: model, width: width)
-                    SidebarHandle(model: model, factor: factor, width: width).zIndex(1)
+                    if !model.sidebarHidden {
+                        SidebarPane(model: model, width: width)
+                        SidebarHandle(model: model, factor: factor, width: width).zIndex(1)
+                    }
                     MainPane(model: model)
                 }
                 .coordinateSpace(name: SidebarHandle.space)

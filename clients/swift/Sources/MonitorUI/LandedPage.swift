@@ -32,8 +32,18 @@ struct LandedPage: View {
     var nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
     /// The phone: the projects stack in one column, no sideways scroll.
     var compact = false
+    /// False where a parent already scrolls this page (the phone's Landing tab holds two pages in one scroll).
+    var scrolls = true
 
     var body: some View {
+        if scrolls {
+            RestoringScroll(model: model, ready: model.landed != nil) { content }
+        } else {
+            content
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             HStack {
                 Text("Landed").font(theme.title())

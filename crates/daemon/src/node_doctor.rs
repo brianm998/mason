@@ -143,9 +143,16 @@ pub fn unlock_advice(sg: &Signing, path: &Path) -> String {
     }
 }
 
-/// `HH:MM` UTC of a Unix time.
-fn hhmm(secs: u64) -> String {
-    format!("{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60)
+/// `HH:MM` local time of a Unix time (`HH:MM UTC` on a UTC machine).
+pub(crate) fn hhmm(secs: u64) -> String {
+    hhmm_tz(
+        secs,
+        crate::localtime::offset_min_at(secs.saturating_mul(1000)),
+    )
+}
+
+fn hhmm_tz(secs: u64, tz_min: i32) -> String {
+    mason_core::local_time::hm(secs.saturating_mul(1000), tz_min)
 }
 
 /// The command that unlocks `path` for `user`, to run on the node as an administrator.
@@ -1222,6 +1229,12 @@ fn advertising_message() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_locked_since_clock_follows_the_offset() {
+        assert_eq!(hhmm_tz(15 * 3600, 0), "15:00 UTC");
+        assert_eq!(hhmm_tz(15 * 3600, -480), "07:00");
+    }
 
     fn good() -> Inputs {
         Inputs {

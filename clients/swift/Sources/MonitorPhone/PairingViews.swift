@@ -28,6 +28,7 @@ public final class NearbyList: ObservableObject {
 public struct PairingView: View {
     @ObservedObject var model: PairingModel
     @ObservedObject var nearby: NearbyList
+    @State private var lookStart = Date()
 
     public init(model: PairingModel, nearby: NearbyList) { self.model = model; self.nearby = nearby }
 
@@ -45,6 +46,9 @@ public struct PairingView: View {
             case .nearby: nearbyList
             }
             codeEntry
+            if let n = model.state.notice {
+                Text(n).font(.headline).accessibilityIdentifier("pair:notice")
+            }
             if let e = model.state.error {
                 Text(e).foregroundStyle(.red).accessibilityIdentifier("pair:error")
             }
@@ -55,7 +59,7 @@ public struct PairingView: View {
             Spacer(minLength: 0)
         }
         .padding()
-        .onAppear { nearby.start() }
+        .onAppear { lookStart = Date(); nearby.start() }
         .onDisappear { nearby.stop() }
     }
 
@@ -67,12 +71,14 @@ public struct PairingView: View {
                 Text("From a QR code or link: the full fingerprint is pinned.").font(.footnote).foregroundStyle(.secondary)
             }
         } else {
+            Text(PairingScreenState.scanHelp).font(.footnote).foregroundStyle(.secondary)
+                .accessibilityIdentifier("pair:scan-help")
             #if canImport(VisionKit) && os(iOS)
             QRScannerView { model.state.scanned($0) }
                 .frame(minHeight: 240, maxHeight: 360)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             #else
-            Text("Scanning needs the camera on an iPhone or iPad. Open a mason://pair link or use Nearby.")
+            Text(PairingScreenState.noCameraText)
                 .foregroundStyle(.secondary)
             #endif
         }
@@ -82,6 +88,12 @@ public struct PairingView: View {
         VStack(alignment: .leading, spacing: 8) {
             if nearby.services.isEmpty {
                 Text("Looking for daemons on this network…").foregroundStyle(.secondary)
+                TimelineView(.periodic(from: lookStart, by: 1)) { ctx in
+                    if let h = PairingScreenState.nearbyHelp(found: nearby.services.count,
+                                                             lookedSeconds: ctx.date.timeIntervalSince(lookStart)) {
+                        Text(h).font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("pair:lan-off-help")
+                    }
+                }
             }
             ForEach(nearby.services, id: \.record.instance) { s in
                 if model.state.waiting && model.state.chosen?.record.instance == s.record.instance {
