@@ -550,8 +550,8 @@ fn read_key(path: &str) -> Result<String, String> {
 fn task_of_key(key: &str) -> Option<u64> {
     let (prefix, rest) = key.split_once(':')?;
     let id = match prefix {
-        "question" | "failed" | "environment" | "landed" | "approval" | "proposed" | "circling"
-        | "held-blocker" | "extension-approval" | "red-fix" => rest,
+        "question" | "failed" | "environment" | "landed" | "approval" | "owner_action"
+        | "proposed" | "circling" | "held-blocker" | "extension-approval" | "red-fix" => rest,
         "recovery-handoff" => rest.split_once(':')?.0,
         "daemon_bug" => rest.split_once(':')?.1,
         _ => return None,
@@ -713,7 +713,13 @@ fn subject_and_detail(d: &Daemon, key: &str, kind: &str, text: &str) -> (String,
         .and_then(|(p, rest)| {
             matches!(
                 p,
-                "question" | "failed" | "environment" | "landed" | "approval" | "proposed"
+                "question"
+                    | "failed"
+                    | "environment"
+                    | "landed"
+                    | "approval"
+                    | "owner_action"
+                    | "proposed"
             )
             .then_some(rest)
         })
@@ -728,6 +734,7 @@ fn subject_and_detail(d: &Daemon, key: &str, kind: &str, text: &str) -> (String,
             let detail = match kind {
                 "needs_you"
                     if key.starts_with("approval:")
+                        || key.starts_with("owner_action:")
                         || key.starts_with("proposed:")
                         || key.starts_with("circling:") =>
                 {
