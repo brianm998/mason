@@ -11,6 +11,10 @@ use mason_adapter_api::service::*;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+
+// Split probes can open PRs concurrently, even through different FakeHost instances.
+static PR_ALLOCATION: Mutex<()> = Mutex::new(());
 
 pub struct FakeHost {
     /// State directory: `prs/N.json`, `checks/SHA.json`.
@@ -297,13 +301,30 @@ impl GitHostAdapter for FakeHost {
     fn open_pr(&self, base: &str, head: &str, title: &str, body: &str) -> Result<PrRef, ApiError> {
         self.head_sha(head)?;
         self.head_sha(base)?;
-        let n = std::fs::read_dir(self.dir.join("prs")).map_or(0, |d| {
-            d.flatten()
-                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-                .count()
-        }) as u64
-            + 1;
-        self.write(n, &json!({"base": base, "head": head, "title": title, "body": body, "state": "open", "approved": false, "queued": false}));
+        let prs = self.dir.join("prs");
+        let io_error =
+            |err| ApiError::new(ErrorKind::Unavailable, format!("{}: {err}", prs.display()));
+        let record = json!({"base": base, "head": head, "title": title, "body": body, "state": "open", "approved": false, "queued": false});
+        let n = {
+            let _allocation = PR_ALLOCATION.lock().unwrap_or_else(|e| e.into_inner());
+            std::fs::create_dir_all(&prs).map_err(io_error)?;
+            let mut highest = 0_u64;
+            for entry in std::fs::read_dir(&prs).map_err(io_error)? {
+                let name = entry.map_err(io_error)?.file_name();
+                let number = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".json"))
+                    .and_then(|stem| stem.parse::<u64>().ok());
+                if let Some(number) = number {
+                    highest = highest.max(number);
+                }
+            }
+            let n = highest
+                .checked_add(1)
+                .ok_or_else(|| invalid("fake host PR numbers exhausted"))?;
+            std::fs::write(self.pr_path(n), record.to_string()).map_err(io_error)?;
+            n
+        };
         Ok(PrRef {
             number: n,
             url: format!("https://fake-host.example/pr/{n}"),
