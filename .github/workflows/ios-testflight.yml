@@ -177,6 +177,14 @@ jobs:
             MASON_IOS_BUNDLE_ID="$IOS_BUNDLE_ID" \
             MARKETING_VERSION="${{ steps.ver.outputs.short }}" \
             CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build }}"
+      - name: Keep the dSYMs
+        if: steps.mode.outputs.signed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ios-dsyms-${{ steps.ver.outputs.build }}
+          path: ${{ runner.temp }}/MasonIOS.xcarchive/dSYMs
+          retention-days: 90
+          if-no-files-found: warn
       - name: Export (dry run, nothing uploaded)
         if: steps.mode.outputs.signed == 'true' && inputs.dry_run
         env:
