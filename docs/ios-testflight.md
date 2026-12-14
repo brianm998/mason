@@ -31,3 +31,14 @@ uploads it to TestFlight once per MASON build: a pushed tag `vX.Y.Z-B` (MASON's 
    (they must be users of the team). Internal builds need no review.
 
 Then run the workflow once by hand as a dry run, then once with `dry_run` off. The first real upload has not happened until these are added.
+
+## Export fails
+
+If the job is red at the export step with `error: exportArchive Cloud signing permission error` and
+`error: exportArchive No profiles for 'com.brianm998.mason.ios' were found` (exit 70, seen in run 49053136617),
+the archive step has already succeeded: it signs with an Apple Development identity. This is not a compile
+error. The export needs an Apple Distribution certificate and an App Store profile for the bundle id, and the
+App Store Connect API key could not create them. Fix it in the Apple account, not in code: confirm the role of
+the key from step 3 can create cloud-managed distribution signing, confirm the team has a distribution
+certificate and an App Store profile for the bundle id (the App record from step 2 must exist), then run the
+workflow by hand with `dry_run` on and check that the export step passes.

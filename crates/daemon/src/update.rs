@@ -119,7 +119,12 @@ pub struct UpdateCfg {
     pub download_page: String,
     /// `[auto]`: MASON's own updates (#1082).
     pub auto: crate::update_plan::AutoCfg,
+    /// `[backups] keep`: how many pre-takeover database backups stay (default 5; 0 is refused).
+    pub backups_keep: usize,
 }
+
+/// The default of `[backups] keep`.
+pub const DEFAULT_BACKUPS_KEEP: usize = 5;
 
 /// Half an hour (s868).
 pub const DEFAULT_UPDATE_WAIT_MAX_S: u64 = 1800;
@@ -202,6 +207,19 @@ impl UpdateCfg {
             download_page: s("download_page")
                 .unwrap_or_else(|| crate::release::DEFAULT_PAGE.into()),
             auto: crate::update_plan::AutoCfg::from_doc(&doc),
+            backups_keep: match doc.get("backups").and_then(|b| b.get("keep")) {
+                None => DEFAULT_BACKUPS_KEEP,
+                Some(v) => match v.as_integer() {
+                    Some(n) if n >= 1 => n as usize,
+                    _ => {
+                        return Err(
+                            "update.toml: `[backups] keep` must be a whole number, 1 or more \
+                             (0 is refused, not \"unlimited\")"
+                                .into(),
+                        )
+                    }
+                },
+            },
         })
     }
 
@@ -394,6 +412,80 @@ impl Runtimes {
         );
     }
 
+    pub fn backups_dir(&self) -> PathBuf {
+        self.root.join("backups")
+    }
+
+    /// The backups in `runtimes/backups/`, as `(file name, size in bytes)`.
+    pub fn backup_files(&self) -> Vec<(String, u64)> {
+        let Ok(rd) = std::fs::read_dir(self.backups_dir()) else {
+            return vec![];
+        };
+        let mut v: Vec<(String, u64)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                m.is_file()
+                    .then(|| (e.file_name().to_string_lossy().into_owned(), m.len()))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// File names of the backups that must stay: the restore point recorded for the current
+    /// runtime and for the previous one.
+    pub fn restore_points(&self) -> Vec<String> {
+        [self.current(), self.previous()]
+            .into_iter()
+            .flatten()
+            .filter_map(|sha| self.backup_for(&sha))
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// Delete the older backups: all but the newest `keep` (see [`prune_selection`]).
+    /// Returns the names removed. Best effort; a file that will not go stays.
+    pub fn prune_backups(&self, keep: usize) -> Vec<String> {
+        let names: Vec<String> = self.backup_files().into_iter().map(|(n, _)| n).collect();
+        let kept = self.restore_points();
+        let mut gone = vec![];
+        for n in prune_selection(&names, keep, &kept) {
+            if std::fs::remove_file(self.backups_dir().join(&n)).is_ok() {
+                gone.push(n);
+            }
+        }
+        gone
+    }
+
+    /// The kept backups for `mason update status`: name, size, and the runtime each one
+    /// restores to (when it is a recorded restore point).
+    pub fn backups_json(&self) -> Vec<serde_json::Value> {
+        let mut points: Vec<(String, String)> = vec![];
+        if let Ok(rd) = std::fs::read_dir(&self.root) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if let Some(sha) = n.strip_prefix("backup-for-") {
+                    if let Some(p) = self.backup_for(sha) {
+                        if let Some(f) = p.file_name() {
+                            points.push((f.to_string_lossy().into_owned(), sha.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        self.backup_files()
+            .into_iter()
+            .map(|(name, size)| {
+                let restores_to = points
+                    .iter()
+                    .find(|(f, _)| *f == name)
+                    .map(|(_, s)| s.clone());
+                serde_json::json!({"name": name, "size": size, "restores_to": restores_to})
+            })
+            .collect()
+    }
+
     /// The runtimes a start may go back to, in the order to try: `previous`, then every other
     /// complete runtime newest first. `current` itself is left out.
     pub fn candidates(&self, current: &str) -> Vec<Candidate> {
@@ -447,6 +539,36 @@ impl Runtimes {
         let _ = std::fs::remove_file(self.root.join("alert"));
         t
     }
+}
+
+/// Pure: which backup files to delete. `names` are the files in `runtimes/backups/`, `keep` how
+/// many of the newest `store-<ms>-<from>.db` backups stay, `restore_points` the file names
+/// recorded as a restore point (always kept). `stranded-*` and any file that is not a
+/// `store-*.db` backup are never selected. The newest backup is never selected, even at `keep` 0.
+pub fn prune_selection(names: &[String], keep: usize, restore_points: &[String]) -> Vec<String> {
+    let mut backups: Vec<(u64, &String)> = names
+        .iter()
+        .filter_map(|n| {
+            let ms = n
+                .strip_prefix("store-")?
+                .strip_suffix(".db")?
+                .split('-')
+                .next()?
+                .parse::<u64>()
+                .ok()?;
+            Some((ms, n))
+        })
+        .collect();
+    // Newest first; the name breaks a tie so the order is stable.
+    backups.sort_by(|a, b| b.cmp(a));
+    backups
+        .into_iter()
+        .enumerate()
+        .skip(keep.max(1))
+        .map(|(_, (_, n))| n)
+        .filter(|n| !restore_points.contains(n))
+        .cloned()
+        .collect()
 }
 
 // ---- which version, and may we go there ------------------------------------------------------------
@@ -1320,6 +1442,8 @@ struct Tracker {
     sha: String,
     after: Duration,
     store: PathBuf,
+    config_dir: PathBuf,
+    rt: Runtimes,
     started_ms: u64,
     reached: std::sync::Mutex<Vec<(Milestone, u64)>>,
 }
@@ -1329,8 +1453,16 @@ static TRACKER: std::sync::OnceLock<Tracker> = std::sync::OnceLock::new();
 /// A managed daemon (one run from `runtimes/<sha>/`) starts watching its own progress: each
 /// milestone is written to `boots.log`, and `healthy` once all are in and `after` has passed
 /// with the daemon still running.
-pub fn track_health(data_dir: &Path, sha: &str, after: Duration, store: PathBuf) {
+pub fn track_health(
+    data_dir: &Path,
+    sha: &str,
+    after: Duration,
+    store: PathBuf,
+    config_dir: PathBuf,
+) {
     let t = Tracker {
+        config_dir,
+        rt: Runtimes::new(data_dir),
         boots: Boots::new(&Runtimes::new(data_dir)),
         sha: sha.to_string(),
         after,
@@ -1352,6 +1484,11 @@ pub fn track_health(data_dir: &Path, sha: &str, after: Duration, store: PathBuf)
                     // no COMPAT record can be said to read (#2376).
                     let schema = mason_store::db_needs(&t.store).ok().map(|(v, _)| v);
                     t.boots.record_with(now_ms(), &t.sha, "healthy", schema);
+                    // The takeover held: the older backups can go (the restore points of this
+                    // runtime and the one before it stay).
+                    let keep = UpdateCfg::load(&t.config_dir)
+                        .map_or(DEFAULT_BACKUPS_KEEP, |c| c.backups_keep);
+                    t.rt.prune_backups(keep);
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -1826,25 +1963,53 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
             "testing",
             "backing up the database, then the new build's self-test",
         );
-        let backups = rt.root.join("backups");
+        let backups = rt.backups_dir();
         std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
+        // A damaged page must not be copied into a backup that replaces a good one.
+        let report = d
+            .store
+            .quick_check()
+            .map_err(|e| format!("could not check the database: {e}"))?;
+        if !report.is_empty() {
+            let why = format!(
+                "the database failed PRAGMA quick_check, so no backup was taken: {}",
+                report.join("; ")
+            );
+            rt.leave_alert(&format!(
+                "The masond update stopped: {why}. The kept backups were left as they are."
+            ));
+            return Err(why);
+        }
         let from = running.clone().unwrap_or_else(|| "dev".into());
+        // `--check` keeps no backup: nothing will restore it, so the one copy it makes is the
+        // self-test's own, and it goes when the self-test ends.
         let backup = backups.join(format!(
             "store-{}-{}.db",
             now_ms(),
             &from[..from.len().min(12)]
         ));
-        d.store
-            .backup_to(&backup)
-            .map_err(|e| format!("could not back up the database: {e}"))?;
         let copy = backups.join(format!("selftest-{}.db", std::process::id()));
-        std::fs::copy(&backup, &copy).map_err(|e| e.to_string())?;
+        if req.check_only {
+            d.store
+                .backup_to(&copy)
+                .map_err(|e| format!("could not back up the database: {e}"))?;
+        } else {
+            d.store
+                .backup_to(&backup)
+                .map_err(|e| format!("could not back up the database: {e}"))?;
+            std::fs::copy(&backup, &copy).map_err(|e| e.to_string())?;
+        }
         let said = selftest(&rt, &target, &copy, std::time::Duration::from_secs(600));
         let _ = std::fs::remove_file(&copy);
         for ext in ["db-wal", "db-shm"] {
             let _ = std::fs::remove_file(copy.with_extension(ext));
         }
-        let said = said?;
+        let said = said.inspect_err(|_| {
+            // Nothing will restore a backup of a build that never took over.
+            if !req.check_only {
+                let _ = std::fs::remove_file(&backup);
+            }
+        })?;
         for l in said.lines() {
             say(d, "testing", l);
         }
@@ -3729,6 +3894,71 @@ mod tests {
             plain("new", Some("old"), &log, 3 * m),
             Decision::Run("new".into())
         );
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_n_restore_points_and_stranded_files() {
+        let all = names(&[
+            "store-100-aaa.db",
+            "store-300-ccc.db",
+            "store-200-bbb.db",
+            "store-400-ddd.db",
+            "stranded-50.db",
+            "selftest-9.db",
+        ]);
+        let gone = prune_selection(&all, 2, &[]);
+        assert_eq!(gone, names(&["store-200-bbb.db", "store-100-aaa.db"]));
+        // A restore point stays even when it is old.
+        let gone = prune_selection(&all, 2, &names(&["store-100-aaa.db"]));
+        assert_eq!(gone, names(&["store-200-bbb.db"]));
+        // Nothing to prune under the limit.
+        assert!(prune_selection(&all, 4, &[]).is_empty());
+    }
+
+    #[test]
+    fn prune_never_deletes_the_newest_backup() {
+        let all = names(&["store-1-a.db", "store-2-b.db"]);
+        assert_eq!(prune_selection(&all, 0, &[]), names(&["store-1-a.db"]));
+        assert!(prune_selection(&names(&["store-1-a.db"]), 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn prune_removes_files_but_not_restore_points() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = Runtimes::new(d.path());
+        std::fs::create_dir_all(rt.backups_dir()).unwrap();
+        for n in [
+            "store-1-a.db",
+            "store-2-b.db",
+            "store-3-c.db",
+            "stranded-9.db",
+        ] {
+            std::fs::write(rt.backups_dir().join(n), b"x").unwrap();
+        }
+        rt.set_current("aaa").unwrap();
+        rt.set_backup_for("aaa", &rt.backups_dir().join("store-1-a.db"));
+        let gone = rt.prune_backups(1);
+        assert_eq!(gone, names(&["store-2-b.db"]));
+        let left: Vec<String> = rt.backup_files().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            left,
+            names(&["store-1-a.db", "store-3-c.db", "stranded-9.db"])
+        );
+        let j = rt.backups_json();
+        assert_eq!(j[0]["restores_to"], "aaa");
+    }
+
+    #[test]
+    fn backups_keep_defaults_to_five_and_zero_is_refused() {
+        let base = "repo = \"r\"\n";
+        assert_eq!(UpdateCfg::parse(base).unwrap().backups_keep, 5);
+        let c = UpdateCfg::parse(&format!("{base}[backups]\nkeep = 2\n")).unwrap();
+        assert_eq!(c.backups_keep, 2);
+        assert!(UpdateCfg::parse(&format!("{base}[backups]\nkeep = 0\n")).is_err());
     }
 
     #[test]
