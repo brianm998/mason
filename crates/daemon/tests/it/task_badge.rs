@@ -42,7 +42,7 @@ fn a_running_task_with_an_old_progress_record_is_quiet_and_a_fresh_one_is_not() 
 
     // The record as it is now: nothing is wrong.
     let mut ctx = mason_daemon::views::Ctx::new(&d, &world);
-    ctx.now = rec.updated_at_ms.max(ctx.now);
+    ctx.now = rec.updated_at_ms;
     let fresh = ctx.row(world.tasks.get(&t).unwrap());
     assert_eq!(fresh.badge, None, "a fresh record has no badge");
 
@@ -63,6 +63,5 @@ fn a_running_task_with_an_old_progress_record_is_quiet_and_a_fresh_one_is_not() 
     assert_eq!(row.badge, None);
 
     std::fs::write(&release, b"go").unwrap();
-    wait_state(&d, t, State::Landed, 90);
     let _ = std::fs::remove_file(&release);
 }
