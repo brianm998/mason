@@ -946,6 +946,7 @@ s2633.sh	text-lint	-	^Summary:  ;; ^## Export fails ;; Cloud signing permission 
 s2634.sh	cargo-manifest	-p mason-daemon --test it -- state_shows_wait::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2635.sh	cargo+text	-p mason-daemon --test it git_read_tool:: ;; -p mason-daemon --lib gitread::	^Summary:	n	n	-	mentions docs/stages
 s2636.sh	cargo-manifest	-p mason-daemon --lib a_swiftpm_compile_failure_shows_its_error_before_the_tail	-	n	n	-	-
+s2637.sh	cargo-manifest	-p mason-daemon --test it -- covmap_refresh::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2638.sh	e2e	-p mason-daemon' ;; ")\nEOF'	-	n	n	-	-
 s2639.sh	cargo-manifest	run cargo test -q -p mason-daemon --test it -- ledger_rerun_durable	-	n	n	-	cargo via helper function
 s264.sh	e2e	-p mason-daemon --test scheduling -- skipping_the_test_step_ends_a_waiting_run_check_and_runs_nothing	-	n	n	-	-

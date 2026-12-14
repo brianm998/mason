@@ -72,6 +72,7 @@ mod config_census;
 mod coordinator_only;
 mod coordinator_schedules;
 mod covmap_job;
+mod covmap_refresh;
 mod crash;
 mod crash_intake;
 mod credentials;
