@@ -619,7 +619,11 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
             let u = &v["usage"];
             // Codex reports tokens and no cost: cost stays unreported, never zero.
             let report = TokenReport {
-                input: num(u, "input_tokens"),
+                // Codex's `input_tokens` includes the cached part.
+                input: crate::claude::input_without_cache(
+                    num(u, "input_tokens"),
+                    num(u, "cached_input_tokens"),
+                ),
                 output: num(u, "output_tokens"),
                 cache_read: num(u, "cached_input_tokens"),
                 cache_create: None,
@@ -757,11 +761,48 @@ mod tests {
             .unwrap();
         assert_eq!(
             (t.input, t.output, t.cache_read),
-            (Some(120), Some(4), Some(100))
+            (Some(20), Some(4), Some(100))
         );
         assert_eq!(t.cost_usd, None);
         assert_eq!(final_outcome(&st, false, Some(0), ""), Outcome::NoResult);
         assert_eq!(final_outcome(&st, true, Some(0), ""), Outcome::Accepted);
+    }
+
+    fn tokens_of(lines: &[&str]) -> (Vec<TokenReport>, ParseState) {
+        let mut st = ParseState::new(Dialect::Codex);
+        let mut reports = vec![];
+        for l in lines {
+            for e in crate::claude::parse_line(l, &mut st) {
+                if let AgentEvent::Tokens(t) = e {
+                    reports.push(t);
+                }
+            }
+        }
+        (reports, st)
+    }
+
+    #[test]
+    fn a_stream_without_cached_tokens_keeps_input_as_reported() {
+        let (r, _) = tokens_of(&[
+            r#"{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":3}}"#,
+        ]);
+        assert_eq!((r[0].input, r[0].cache_read), (Some(50), None));
+    }
+
+    #[test]
+    fn turns_add_up_the_corrected_figures() {
+        let (r, st) = tokens_of(&[
+            r#"{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens":100,"output_tokens":4}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":300,"cached_input_tokens":250,"output_tokens":6}}"#,
+        ]);
+        assert_eq!(r[0].input, Some(20));
+        assert_eq!(r[1].input, Some(50));
+        let mut st = st;
+        let live = st.take_live().unwrap();
+        assert_eq!(
+            (live.input, live.output, live.cache_read),
+            (Some(70), Some(10), Some(350))
+        );
     }
 
     #[test]
