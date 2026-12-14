@@ -13,6 +13,8 @@ struct ProvidersPage: View {
     @Environment(\.theme) var theme
     @Bindable var model: MonitorModel
     var compact = false
+    /// Frames of the page's parts in the global space, by id (offscreen fit tests).
+    var onProbe: (([String: CGRect]) -> Void)?
 
     var cards: [ProviderCard] { ProviderCards.ordered(model.usage?.providers ?? [], now: model.daemonNow()) }
 
@@ -23,16 +25,21 @@ struct ProvidersPage: View {
     var body: some View {
         RestoringScroll(model: model) {
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
-                ProvidersHeader(model: model, cardCount: cards.count)
-                ForEach(waits) { w in ProviderWaitView(model: model, wait: w, canMove: ProviderCards.anyAccepting(cards, except: w.account)) }
+                ProvidersHeader(model: model, compact: compact, cardCount: cards.count)
+                ForEach(waits) { w in
+                    ProviderWaitView(model: model, wait: w, canMove: ProviderCards.anyAccepting(cards, except: w.account), compact: compact)
+                        .providersProbe("wait:\(w.task)")
+                }
                 ProviderCardsLayout(model: model, cards: cards, compact: compact)
                 if cards.isEmpty { Text("No providers yet. Press + to add one.").font(theme.body()).foregroundStyle(theme.muted) }
                 if let n = model.providerNotice { Text(n).font(theme.body()).foregroundStyle(theme.attention) }
                 if let n = model.usage?.note { Text(n).font(theme.body()).foregroundStyle(theme.muted) }
-                if compact { PhoneSessionStepper(model: model) } else { SessionStepper(model: model) }
+                if compact { PhoneSessionStepper(model: model).providersProbe("stepper") } else { SessionStepper(model: model) }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(theme.spacingLarge)
         }
+        .onPreferenceChange(ProvidersProbe.self) { onProbe?($0) }
         .onAppear { model.refreshProviders() }
         .sheet(isPresented: Binding(get: { model.addProvider != nil }, set: { if !$0 { model.closeAddProvider() } })) {
             AddProviderSheet(model: model)
@@ -43,6 +50,8 @@ struct ProvidersPage: View {
 struct ProvidersHeader: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
+    /// The phone: the parts stack and wrap so the header fits the screen's width.
+    var compact = false
 
     private func help(for policy: String) -> String {
         ProviderCards.policyHelp(policy) + "\n\n" + ProviderCards.policyRoutingHelp
@@ -51,35 +60,69 @@ struct ProvidersHeader: View {
     /// How many cards the page shows: the drag hint needs two or more.
     var cardCount = 0
 
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text("LLM Providers").font(theme.title()).fixedSize().accessibilityIdentifier("providers:title")
-            // Task 2259: say that the cards can be dragged, right after the title.
-            if model.canAct && cardCount >= 2 {
-                Text("Drag cards to change their priority").font(theme.small()).foregroundStyle(theme.muted)
-                    .wraps().accessibilityIdentifier("providers:drag-hint")
-            }
-            if let l = model.pendingLabel(kind: "providers", name: "order") {
-                Text(l).font(theme.small()).foregroundStyle(theme.muted).accessibilityIdentifier("providers:order-pending")
-            }
-            Spacer(minLength: theme.spacing)
-            if !model.providerPolicy.isEmpty {
-                let other = ProviderCards.otherPolicy(model.providerPolicy)
-                Text("Policy: \(ProviderCards.policyName(model.providerPolicy))").font(theme.body()).wraps()
-                    .help(help(for: model.providerPolicy)).accessibilityIdentifier("providers:policy")
-                if model.canAct {
-                    let policyPending = model.pendingLabel(kind: "setting", name: "policy")
-                    Button(policyPending ?? "Switch to \(ProviderCards.policyName(other).lowercased())") {
-                        model.setProviderPolicy(other)
-                    }.disabled(policyPending != nil).help(help(for: other)).accessibilityIdentifier("providers:policy-switch")
-                }
-            }
-            if !model.providerRouting.isEmpty { ProvidersRoutingControl(model: model) }
+    private var dragHint: some View {
+        Text("Drag cards to change their priority").font(theme.small()).foregroundStyle(theme.muted)
+            .wraps().accessibilityIdentifier("providers:drag-hint")
+    }
+
+    private var addButton: some View {
+        Button { model.openAddProvider() } label: { Image(systemName: "plus") }
+            .disabled(model.isPending(kind: "providers", name: "add"))
+            .accessibilityLabel("Add provider").accessibilityIdentifier("providers:add")
+            .providersProbe("add")
+    }
+
+    @ViewBuilder
+    private var policyViews: some View {
+        if !model.providerPolicy.isEmpty {
+            let other = ProviderCards.otherPolicy(model.providerPolicy)
+            Text("Policy: \(ProviderCards.policyName(model.providerPolicy))").font(theme.body()).wraps()
+                .help(help(for: model.providerPolicy)).accessibilityIdentifier("providers:policy")
+                .providersProbe("policy")
             if model.canAct {
-                Button { model.openAddProvider() } label: { Image(systemName: "plus") }
-                    .disabled(model.isPending(kind: "providers", name: "add"))
-                    .accessibilityLabel("Add provider").accessibilityIdentifier("providers:add")
+                let policyPending = model.pendingLabel(kind: "setting", name: "policy")
+                Button(policyPending ?? "Switch to \(ProviderCards.policyName(other).lowercased())") {
+                    model.setProviderPolicy(other)
+                }.disabled(policyPending != nil).help(help(for: other)).accessibilityIdentifier("providers:policy-switch")
+                    .providersProbe("policy-switch")
             }
+        }
+    }
+
+    var body: some View {
+        if compact {
+            VStack(alignment: .leading, spacing: theme.spacing) {
+                HStack(alignment: .top, spacing: theme.spacing) {
+                    VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                        Text("LLM Providers").font(theme.title()).wraps().accessibilityIdentifier("providers:title")
+                            .providersProbe("title")
+                        if model.canAct && cardCount >= 2 { dragHint }
+                        if let l = model.pendingLabel(kind: "providers", name: "order") {
+                            Text(l).font(theme.small()).foregroundStyle(theme.muted).wraps()
+                                .accessibilityIdentifier("providers:order-pending")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if model.canAct { addButton }
+                }
+                policyViews
+                if !model.providerRouting.isEmpty { ProvidersRoutingControl(model: model, compact: true) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(alignment: .firstTextBaseline) {
+                Text("LLM Providers").font(theme.title()).fixedSize().accessibilityIdentifier("providers:title")
+                // Task 2259: say that the cards can be dragged, right after the title.
+                if model.canAct && cardCount >= 2 { dragHint }
+                if let l = model.pendingLabel(kind: "providers", name: "order") {
+                    Text(l).font(theme.small()).foregroundStyle(theme.muted).accessibilityIdentifier("providers:order-pending")
+                }
+                Spacer(minLength: theme.spacing)
+                policyViews
+                if !model.providerRouting.isEmpty { ProvidersRoutingControl(model: model) }
+                if model.canAct { addButton }
+            }
+            .providersProbe("header")
         }
     }
 }
@@ -88,9 +131,12 @@ struct ProvidersHeader: View {
 struct ProvidersRoutingControl: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
+    var compact = false
 
     var body: some View {
-        HStack(spacing: theme.spacingSmall) {
+        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacingSmall))
+            : AnyLayout(HStackLayout(spacing: theme.spacingSmall))
+        layout {
             Text("Routing: \(ProviderCards.routingName(model.providerRouting))").font(theme.body()).wraps()
                 .help(ProviderCards.routingHelp(model.providerRouting)).accessibilityIdentifier("providers:routing")
             if model.canAct {
@@ -99,8 +145,9 @@ struct ProvidersRoutingControl: View {
                 }
                 .labelsHidden().fixedSize().disabled(model.isPending(kind: "setting", name: "routing"))
                 .help(ProviderCards.routingHelp(model.providerRouting)).accessibilityIdentifier("providers:routing-picker")
+                .providersProbe("routing-picker")
                 if let l = model.pendingLabel(kind: "setting", name: "routing") {
-                    Text(l).font(theme.small()).foregroundStyle(theme.muted)
+                    Text(l).font(theme.small()).foregroundStyle(theme.muted).wraps()
                 }
             }
         }
@@ -113,21 +160,35 @@ struct ProviderWaitView: View {
     let model: MonitorModel
     let wait: ProviderWaitRow
     let canMove: Bool
+    var compact = false
+
+    private var title: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            TaskLink(title: "#\(wait.task) \(wait.title)", font: theme.body()) { model.go(.task(wait.task)) }
+                .wraps()
+            Text(wait.text).font(theme.small()).foregroundStyle(theme.attention).wraps()
+        }
+    }
+
+    @ViewBuilder
+    private var move: some View {
+        if canMove && model.canAct {
+            let movePending = model.pendingLabel(kind: "provider-move", name: String(wait.task))
+            Button(movePending ?? "Move to another provider") { model.moveToAnotherProvider(task: wait.task) }
+                .disabled(movePending != nil)
+                .accessibilityIdentifier("providers:move:\(wait.task)")
+        }
+    }
 
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                TaskLink(title: "#\(wait.task) \(wait.title)", font: theme.body()) { model.go(.task(wait.task)) }
-                Text(wait.text).font(theme.small()).foregroundStyle(theme.attention)
-            }
-            Spacer()
-            if canMove && model.canAct {
-                let movePending = model.pendingLabel(kind: "provider-move", name: String(wait.task))
-                Button(movePending ?? "Move to another provider") { model.moveToAnotherProvider(task: wait.task) }
-                    .disabled(movePending != nil)
-                    .accessibilityIdentifier("providers:move:\(wait.task)")
+        Group {
+            if compact {
+                VStack(alignment: .leading, spacing: theme.spacingSmall) { title; move }
+            } else {
+                HStack { title; Spacer(); move }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
     }
 }
@@ -463,6 +524,18 @@ extension ProviderLevel {
     }
 }
 
+/// The frames of the page's parts, by id, in the global space (read by the fit tests).
+struct ProvidersProbe: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) { value.merge(nextValue()) { $1 } }
+}
+
+extension View {
+    func providersProbe(_ id: String) -> some View {
+        background(GeometryReader { g in Color.clear.preference(key: ProvidersProbe.self, value: [id: g.frame(in: .global)]) })
+    }
+}
+
 private extension View {
     /// Wrap onto more lines instead of ending in "…" (task 2259).
     func wraps() -> some View { fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading) }
@@ -572,6 +645,7 @@ struct ProviderCardView: View {
         .overlay(alignment: .top) { Rectangle().fill(card.level.color(theme)).frame(height: 4) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("provider-card:\(card.name)")
+        .providersProbe("card:\(card.name)")
     }
 }
 
