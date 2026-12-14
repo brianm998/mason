@@ -90,9 +90,9 @@ pub(crate) fn write_record(conn: &Connection, r: &BuildRecord) -> rusqlite::Resu
             trigger_text, previous_build, last_public, landed, incoming, log_path, created_at,
             steps, runs, artifacts, notes, notes_edited, outcome, errors, cancel_reason,
             visibility, observed, notes_lines, since_build, notes_source, notes_baseline,
-            stale_for)
+            stale_for, ci_override)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
         params![
             r.id.0 as i64,
             r.project.0 as i64,
@@ -123,6 +123,7 @@ pub(crate) fn write_record(conn: &Connection, r: &BuildRecord) -> rusqlite::Resu
             r.notes_source,
             r.notes_baseline,
             r.stale_for.map(|b| b as i64),
+            r.ci_override,
         ],
     )?;
     Ok(())
@@ -131,7 +132,7 @@ pub(crate) fn write_record(conn: &Connection, r: &BuildRecord) -> rusqlite::Resu
 pub(crate) const COLUMNS: &str = "id, project, train, build, version, tag, base_sha, trigger_text,
     previous_build, last_public, landed, incoming, log_path, created_at, steps, runs, artifacts,
     notes, notes_edited, outcome, errors, cancel_reason, visibility, observed, notes_lines,
-    since_build, notes_source, notes_baseline, stale_for";
+    since_build, notes_source, notes_baseline, stale_for, ci_override";
 
 pub(crate) fn read_record(r: &Row<'_>) -> rusqlite::Result<BuildRecord> {
     let steps: String = r.get(14)?;
@@ -211,6 +212,7 @@ pub(crate) fn read_record(r: &Row<'_>) -> rusqlite::Result<BuildRecord> {
         notes_source: r.get(26)?,
         notes_baseline: r.get(27)?,
         stale_for: opt(28)?,
+        ci_override: r.get(29)?,
     })
 }
 

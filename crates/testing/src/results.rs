@@ -55,16 +55,58 @@ impl Case {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Results {
     pub cases: Vec<Case>,
+    /// Tests that failed only because they waited out their patience for a test world. Each is
+    /// also in `cases` as a skipped case (it did not run, so it is never a failure); this keeps
+    /// what held the worlds. The holder that hung is a failed case of its own.
+    pub starved: Vec<Starved>,
+}
+
+/// A test that never got a test world: not a failure, and not proof either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Starved {
+    pub name: String,
+    /// The tests that held the worlds while it waited.
+    pub holders: Vec<String>,
 }
 
 impl Results {
     pub fn new(cases: Vec<Case>) -> Results {
-        Results { cases }
+        Results {
+            cases,
+            starved: vec![],
+        }
     }
 
     /// Each test's own time, for the store's `test_times` (s634): the cases whose output carried
     /// one. A world-slot wait was already taken off by the parser, so this is the test's work and
     /// not its queueing; a test with no time in the output is left out.
+    /// These results with the tests that starved for a world noted.
+    pub fn with_starved(mut self, starved: Vec<Starved>) -> Results {
+        self.starved = starved;
+        self
+    }
+
+    /// The suite note for starved tests, or none when none starved.
+    pub fn starved_note(&self) -> Option<String> {
+        self.starved.first()?;
+        let mut holders: Vec<&str> = self
+            .starved
+            .iter()
+            .flat_map(|s| s.holders.iter().map(String::as_str))
+            .collect();
+        holders.sort();
+        holders.dedup();
+        let by = if holders.is_empty() {
+            "unknown".to_string()
+        } else {
+            holders.join(", ")
+        };
+        Some(format!(
+            "{} tests starved for a test world by {by}; rerun",
+            self.starved.len()
+        ))
+    }
+
     pub fn test_times(&self) -> Vec<(String, u64)> {
         self.cases
             .iter()

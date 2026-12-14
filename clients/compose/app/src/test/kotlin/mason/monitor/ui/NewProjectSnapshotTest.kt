@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.*
@@ -67,6 +68,13 @@ class NewProjectSnapshotTest {
         onNodeWithTag("new-project-step:1:open").assertIsDisplayed()
         onNodeWithTag("new-project-step:1:done").assertIsDisplayed()
         onNodeWithTag("new-project-step:1:skip").assertIsDisplayed()
+    }
+
+    @Test fun instructionsTitleSaysDoneWhenEveryStepPassed() = runComposeUiTest {
+        val s = interview.applySteps(NewProjectSteps.parse(steps.replace("\"passed\":false", "\"passed\":true"))!!)
+        val m = model(s)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { NewProjectInstructions(m) {} } }
+        onNodeWithText("Step done").assertIsDisplayed()
     }
 
     @Test fun starterTasksCanBeExpandedSelectedAndApprovedAfterCreate() = runComposeUiTest {

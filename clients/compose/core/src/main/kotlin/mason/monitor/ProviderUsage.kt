@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor
 
+import java.time.Duration
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import mason.v1.ProviderStatus
 import mason.v1.TokenLine
@@ -110,14 +115,35 @@ object ProviderUsage {
         else -> ProviderTone.GREY
     }
 
-    fun window(w: UsageWindow): WindowLine {
+    /**
+     * "resets in 2 h 14 m, at 15:00" built from the epoch `resets_at` in [zone] (the device's), with the weekday
+     * ("at Tue 09:00") when that is not today; the daemon's `resets_text` only when `resets_at` is 0.
+     */
+    fun resetText(w: UsageWindow, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): String {
+        if (!w.has_reset) return ""
+        if (w.resets_at <= 0L) return w.resets_text
+        val at = Instant.ofEpochSecond(w.resets_at).atZone(zone)
+        val secs = w.resets_at - now.epochSecond
+        if (secs <= 0) return "resets now"
+        val mins = (secs + 59) / 60
+        val span = when {
+            mins < 60 -> "$mins m"
+            mins < 1440 -> "${mins / 60} h ${mins % 60} m"
+            else -> "${mins / 1440} d ${(mins % 1440) / 60} h"
+        }
+        val sameDay = at.toLocalDate() == now.atZone(zone).toLocalDate()
+        val pattern = if (sameDay) "HH:mm" else "EEE HH:mm"
+        return "resets in $span, at ${DateTimeFormatter.ofPattern(pattern, Locale.US).format(at)}"
+    }
+
+    fun window(w: UsageWindow, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): WindowLine {
         if (!w.reported) return WindowLine(w.id, w.label, null, "not reported yet", "", "", "")
         val frac = if (w.has_percent) (w.percent / 100).toFloat().coerceIn(0f, 1f) else null
         return WindowLine(
             w.id, w.label, frac,
             if (w.has_percent) "${pct(w.percent)} used" else "no percentage reported",
             if (w.has_percent) "${pct((100 - w.percent).coerceAtLeast(0.0))} left" else "",
-            if (w.has_reset) w.resets_text else "",
+            resetText(w, now, zone),
             w.runs_out_text,
             zoneTone(w.zone),
         )

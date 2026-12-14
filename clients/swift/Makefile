@@ -23,12 +23,13 @@ VERSION_PATHS := clients/swift scripts/bundle-monitor.sh
 REPO          := $(shell git rev-parse --show-toplevel 2>/dev/null)
 BUILD_SHA     ?= $(if $(REPO),$(shell cd "$(REPO)" && git diff --quiet HEAD -- $(VERSION_PATHS) && git rev-list -1 HEAD -- $(VERSION_PATHS)))
 
-.PHONY: build run clean version ios ios-release ios-test
+.PHONY: build run clean version ios ios-release ios-test macos-store
 
 # The universal iOS app: XcodeGen makes ios/MasonIOS.xcodeproj from ios/project.yml, then
 # the project is built unsigned for the simulator. Extra build settings (the bundle id and
 # team) go in IOS_SETTINGS, e.g. make ios IOS_SETTINGS="MASON_IOS_BUNDLE_ID=com.example.mason".
 IOS_SETTINGS ?=
+MAC_SETTINGS ?=
 ios:
 	@command -v xcodegen >/dev/null 2>&1 || { echo "make ios: XcodeGen is not installed; run: brew install xcodegen" >&2; exit 1; }
 	@command -v xcodebuild >/dev/null 2>&1 || { echo "make ios: xcodebuild not found; install Xcode" >&2; exit 1; }
@@ -59,6 +60,15 @@ ios-test:
 	xcodebuild test -project ios/MasonIOS.xcodeproj -scheme MasonIOS \
 	  -destination '$(IOS_TEST_DEST)' -derivedDataPath ios/build \
 	  CODE_SIGNING_ALLOWED=NO $(IOS_SETTINGS)
+
+# The App Sandbox macOS monitor (TestFlight for macOS): XcodeGen makes macos/MasonMacStore.xcodeproj
+# from macos/project.yml, then it is built unsigned. Decision 2534.
+macos-store:
+	@command -v xcodegen >/dev/null 2>&1 || { echo "make macos-store: XcodeGen is not installed; run: brew install xcodegen" >&2; exit 1; }
+	cd macos && xcodegen generate --spec project.yml
+	xcodebuild build -project macos/MasonMacStore.xcodeproj -scheme MasonMacStore -configuration Release \
+	  -destination 'generic/platform=macOS' -derivedDataPath macos/build \
+	  CODE_SIGNING_ALLOWED=NO $(MAC_SETTINGS)
 
 # The commit that last changed the monitor goes into BuildStamp.swift for the build, so the
 # binary knows it is out of date; the checked-in file is put back afterwards. A tree with

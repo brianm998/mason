@@ -20,6 +20,7 @@ import mason.monitor.MonitorModel
 import mason.monitor.PairRequest
 import mason.monitor.allowPairRequest
 import mason.monitor.denyPairRequest
+import mason.monitor.mutePairRequests
 import mason.v1.Banner
 
 /**
@@ -45,5 +46,7 @@ fun PairRequestRow(model: MonitorModel, b: Banner, sep: @Composable () -> Unit =
         Button(onClick = { model.allowPairRequest(id, "viewer") }, modifier = Modifier.testTag("pair-request:$id:viewer")) { Text("Viewer") }
         Box(Modifier.padding(horizontal = 2.dp))
         OutlinedButton(onClick = { model.denyPairRequest(id) }, modifier = Modifier.testTag("pair-request:$id:deny")) { Text("Deny") }
+        Box(Modifier.padding(horizontal = 2.dp))
+        OutlinedButton(onClick = { model.mutePairRequests() }, modifier = Modifier.testTag("pair-request:$id:mute")) { Text("Mute 1 h") }
     }
 }

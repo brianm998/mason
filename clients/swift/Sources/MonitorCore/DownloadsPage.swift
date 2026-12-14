@@ -68,9 +68,8 @@ public enum DownloadsRules {
         d.trackingSince.isEmpty ? nil : "tracking since \(d.trackingSince)"
     }
 
-    public static func asOfText(_ d: Mason_V1_Downloads) -> String {
-        if d.asOfMs == 0 { return "not polled yet" }
-        return "as of \(ReleaseDownloads.utcDate(d.asOfMs)) \(ReleaseDownloads.utcTime(d.asOfMs)) UTC"
+    public static func asOfText(_ d: Mason_V1_Downloads, timeZone: TimeZone = .current) -> String {
+        ReleaseDownloads.asOfText(ms: d.asOfMs, timeZone: timeZone)
     }
 
     /// The honest figure for what GitHub kept no history of; nil at zero or with no tracking date.
