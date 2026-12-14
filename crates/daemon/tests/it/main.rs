@@ -32,6 +32,7 @@ mod batch_jobs;
 mod batch_own_files_only;
 mod batch_remote_hold;
 mod batch_reopen;
+mod batch_reopen_ci;
 mod batch_reopen_split;
 mod batch_verdicts_before_finish;
 mod blockers;
