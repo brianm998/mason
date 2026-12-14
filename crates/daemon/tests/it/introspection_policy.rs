@@ -283,16 +283,13 @@ fn a_projects_digest_leaves_out_other_projects_triage_flakes_and_global_blocks()
         .unwrap();
     let to = now_ms() + 1000;
     let other = introspect::digest(d, Some("star"), 0, to);
-    assert!(other["flaky"].as_object().unwrap().is_empty(), "{other}");
+    assert!(other["flaky"].get("test-gui::T").is_some(), "{other}");
     assert_eq!(other["triage"]["escalated_by_triage"], 0, "{other}");
     assert!(other["challenges"].is_null() && other["shadow_routing"].is_null());
     assert_eq!(other["trace"]["debt_rows"], 0);
     let own = introspect::digest(d, Some("scratch"), 0, to);
     assert!(own["flaky"].as_object().unwrap().is_empty(), "{own}");
     assert_eq!(own["triage"]["escalated_by_triage"], 1, "{own}");
-    // Seen in the star project: the star digest counts it, whatever the task's project.
-    let star = introspect::digest(d, Some("star"), 0, to);
-    assert!(star["flaky"].to_string().is_empty() || star["flaky"].get("test-gui::T").is_none());
 }
 
 /// The whole path of s22 stage 3: the analyst writes its findings, commits nothing as its task
