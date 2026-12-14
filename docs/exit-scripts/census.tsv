@@ -991,6 +991,7 @@ s2755.sh	e2e	-	"scan":true ;; "allowed":true ;; $root/d.json	y	n	-	-
 s2756.sh	cargo+text	-p mason-core task_graph::	^Summary:  ;; ^message GraphGroup ;; string layout =	n	n	-	mentions docs/stages
 s2760.sh	cargo+text	-p mason-daemon --test it -- split_delta_after_early_land::	fn base_moved_only_by_early ;; the base moved only by	n	n	-	-
 s2765.sh	e2e	-	^Summary:  ;; fun batchSizeText ;; func batchSizeText ;; batchHeaderCountsTasksNotMembers ;; testBatchSizeAndHeadline ;; ^\[feature.landing-batch-size\]	n	n	-	mentions docs/stages
+s2767.sh	cargo+text	-p mason-landing --test resolve -- census_rows_added_on_both_sides # guard-ok: fixed filter ;; -p mason-landing --lib -- resolve::tests::census # guard-ok: fixed filter	^sorted_rows *= *\["docs/exit-scripts/census.tsv"\]	n	n	-	-
 s2768.sh	e2e	-	^NONE$	n	n	-	-
 s2772.sh	cargo-manifest	-p mason-daemon --test it landing_env_wait::lint_lands_after_two_placements_find_no_room	-	n	n	-	-
 s2773.sh	cargo+text	-p mason-adapters --lib -- codex::tests::a_plain_run_has_text_tokens_and_no_cost codex::tests::turns_add_up_the_correcte	^Summary:	n	n	-	mentions docs/stages

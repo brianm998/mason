@@ -269,6 +269,8 @@ struct State {
     /// Tasks in a running batch that have not been given a verdict yet: what a batch that
     /// panics owes an answer to.
     owed: HashSet<TaskId>,
+    /// Batches in a row each task was deferred for a conflict with its mates (#2783).
+    deferrals: HashMap<TaskId, u32>,
     /// Milliseconds tasks waited with nothing running, per project.
     idle_ms: HashMap<ProjectId, u64>,
     /// Bumped by every wake, so a wake between a look and a wait is not lost.
@@ -1505,6 +1507,7 @@ fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
     {
         let mut g = d.landing.lock();
         g.owed.remove(&task);
+        g.deferrals.remove(&task);
         g.verdicts.insert(task, v);
     }
     d.landing.wake();
@@ -3754,15 +3757,42 @@ impl Runner {
                 });
             }
             for df in &asm.deferred {
-                if !deferred.contains(&df.id) {
-                    deferred.push(df.id);
-                }
                 let mates = df
                     .with
                     .iter()
                     .map(|m| format!("#{m}"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                // Deferral is bounded: past `max_deferrals` in a row the task goes back to
+                // development with the files and mates, as an ejected member does (#2783).
+                let times = {
+                    let mut g = d.landing.lock();
+                    let n = g.deferrals.entry(TaskId(df.id)).or_default();
+                    *n += 1;
+                    *n
+                };
+                if times > self.cfg.max_deferrals {
+                    d.landing.lock().deferrals.remove(&TaskId(df.id));
+                    note_held_back(&mut held_back, df.id, "ejected", &df.files, &df.with);
+                    parked.push(Parked {
+                        task: df.id,
+                        reason: format!(
+                            "deferred from {} batches in a row: conflicts with {mates} in {}",
+                            times - 1,
+                            df.files.trim().replace('\n', ", ")
+                        ),
+                        feedback: format!(
+                            "Your change was held back from {} batches in a row because it conflicts with other changes landing at the same time ({mates}) in: {}. Bring in the latest base branch and resolve it.",
+                            times - 1,
+                            df.files.trim().replace('\n', ", ")
+                        ),
+                        conflict: true,
+                    });
+                    continue;
+                }
+                if !deferred.contains(&df.id) {
+                    deferred.push(df.id);
+                }
                 note_held_back(&mut held_back, df.id, "deferred", &df.files, &df.with);
                 if let Some(w) = self.waits.iter().find(|w| w.task.0 == df.id) {
                     self.d.progress_report(w.run, |p, now| {
