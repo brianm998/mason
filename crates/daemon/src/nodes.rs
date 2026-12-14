@@ -2736,7 +2736,9 @@ mod tests {
             "{a:?}"
         );
         assert!(a[0].2.contains("connection refused") && a[0].2.contains("local relay"));
-        assert!(a[0].2.contains("since 18:58"), "{a:?}");
+        // The clock is the owner's local time (whatever zone the test runs in).
+        let since = format!("since {}", super::clock_hm(18 * 3_600_000 + 58 * 60_000));
+        assert!(a[0].2.contains(&since), "{a:?}");
         let far = View {
             addr: Some("10.0.0.5:7425".into()),
             ..View::default()
