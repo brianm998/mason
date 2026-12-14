@@ -2840,6 +2840,7 @@ mod tests {
             route: None,
             explore_returns: 0,
             approved: false,
+            approved_text: None,
             force_explore: false,
             refine: None,
             split_into: vec![],
