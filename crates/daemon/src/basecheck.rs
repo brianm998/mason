@@ -1012,7 +1012,7 @@ pub(crate) struct OnNode<'a> {
     pub scope: &'a str,
 }
 
-/// Where a base check runs (task 2013): where its red ran, else here.
+/// Where a base check runs, preferring the node that found the red.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Spot {
     /// This Mac, in a local `test-suite` slot under the heat hold.
@@ -1021,6 +1021,8 @@ pub(crate) enum Spot {
     Node(String),
     /// GitHub Actions, as a remote run of the base commit.
     GitHub,
+    /// Wait for any node that can take the run.
+    WaitForNode,
 }
 
 /// Where a step's red ran, as kept next to its results.
@@ -1048,23 +1050,45 @@ pub(crate) fn note_red_place(task_dir: &std::path::Path, run: u64, step: &str, g
     );
 }
 
-/// Where the red of `step`'s run `run` ran: a node's note first, then the GitHub note, else here.
+/// Where the red of this run was found. Check node notes under the step, the empty scope,
+/// or a suite before falling back to the step's GitHub note.
 pub(crate) fn red_place(task_dir: &std::path::Path, run: u64, step: &str) -> RedPlace {
     if let Some(nid) = crate::node_exec::node_of_red(task_dir, run, step) {
         return RedPlace::Node(nid);
     }
-    match std::fs::read_to_string(github_red_path(task_dir, run, step)) {
-        Ok(s) if s.trim() == "github" => RedPlace::GitHub,
-        _ => RedPlace::Here,
+    let nid = crate::node_exec::node_of_red(task_dir, run, "").or_else(|| {
+        let prefix = format!("node-red-r{run}-");
+        let mut notes: Vec<_> = std::fs::read_dir(task_dir)
+            .ok()?
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path())
+            .collect();
+        notes.sort_unstable();
+        notes
+            .iter()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+            .find(|nid| !nid.is_empty())
+    });
+    match nid {
+        Some(nid) => RedPlace::Node(nid),
+        None if std::fs::read_to_string(github_red_path(task_dir, run, step))
+            .is_ok_and(|s| s.trim() == "github") =>
+        {
+            RedPlace::GitHub
+        }
+        None => RedPlace::Here,
     }
 }
 
 /// Where a command-path base check runs. A red that ran on a node is checked on that node; one
 /// that ran on GitHub, on GitHub when it can be; a red that ran here stays here, unless the mode
 /// sends runs away (`remote_mode`: `favor-remote` or `remote`) and this Mac is held for heat
-/// (`heat_held`): then a node with room, else GitHub. `github` says GitHub can take the run.
+/// (`heat_held`): then a node with room, else GitHub. A coordinator without a red node
+/// takes a node with room, then GitHub, then waits for a node.
 pub(crate) fn choose_spot(
     red: &RedPlace,
+    coordinator: bool,
     remote_mode: bool,
     heat_held: bool,
     node_room: Option<String>,
@@ -1072,6 +1096,11 @@ pub(crate) fn choose_spot(
 ) -> Spot {
     match red {
         RedPlace::Node(nid) => Spot::Node(nid.clone()),
+        _ if coordinator => match node_room {
+            Some(nid) => Spot::Node(nid),
+            None if github => Spot::GitHub,
+            None => Spot::WaitForNode,
+        },
         RedPlace::GitHub if github => Spot::GitHub,
         RedPlace::GitHub => Spot::Here,
         RedPlace::Here if remote_mode && heat_held => match node_room {
@@ -1124,6 +1153,7 @@ fn command_spot(c: &Ctx, build: Option<&str>, cmd: &str) -> Spot {
     let red = red_place(&c.task_dir(), c.run.0, &c.step.name);
     let probe = base_spec(c, &c.wt, build, cmd, String::new());
     let github = crate::hostedcheck::pool_units(&c.d, &probe).is_some();
+    let coordinator = crate::place::coordinator_only(&c.d);
     let remote_mode = matches!(
         crate::place::task_choice(&c.d, Some(c.task.0))
             .unwrap_or_else(|| crate::place::project_effective(&c.d, &c.project.id).0),
@@ -1139,10 +1169,11 @@ fn command_spot(c: &Ctx, build: Option<&str>, cmd: &str) -> Spot {
         crate::nodes::best_room(&c.d, &c.project.id, Some(&crate::jobs::placed_suite(c)))
             .map(|r| r.nid)
     };
-    let node_room = (heat_held && matches!(red, RedPlace::Here))
-        .then(room)
-        .flatten();
-    choose_spot(&red, remote_mode, heat_held, node_room, github)
+    let node_room = ((coordinator && !matches!(red, RedPlace::Node(_)))
+        || (heat_held && matches!(red, RedPlace::Here)))
+    .then(room)
+    .flatten();
+    choose_spot(&red, coordinator, remote_mode, heat_held, node_room, github)
 }
 
 /// The words after a base check's command that say where it runs: " on marmot", " on GitHub".
@@ -1150,6 +1181,7 @@ fn spot_words(c: &Ctx, spot: &Spot) -> String {
     match spot {
         Spot::Here => String::new(),
         Spot::GitHub => " on GitHub".to_string(),
+        Spot::WaitForNode => " waiting for a node".to_string(),
         Spot::Node(nid) => {
             let name =
                 c.d.nodes
@@ -1210,8 +1242,8 @@ fn local_slot(c: &Ctx) -> Result<Option<crate::sched::Lease>, NoBase> {
 /// The third part says whether the output shows every test of `expect` ran (true when
 /// `expect` is empty): a run that ran none of them proves nothing about them. A build that
 /// passed prints none of the locations it was asked about, and counts as having run them.
-/// With `node`, the command runs there and nowhere else (s1468); otherwise on this Mac, in a
-/// local slot. The error says why there is no result.
+/// With `node`, the command runs there and nowhere else (s1468). Otherwise a coordinator
+/// waits for a node and a Mac that can run locally takes a local slot.
 pub(crate) fn run_at_base_why(
     c: &Ctx,
     base: &str,
@@ -1236,7 +1268,8 @@ pub(crate) fn run_at_base_in(
     node: Option<&OnNode>,
     github: bool,
 ) -> Result<(Vec<String>, String, bool), NoBase> {
-    let away = node.is_some() || github;
+    let coordinator = crate::place::coordinator_only(&c.d);
+    let away = node.is_some() || github || coordinator;
     // On this Mac the run waits for a slot first, and is listed with the machine's runs.
     let _slot = if away { None } else { local_slot(c)? };
     let _listed = (!away).then(|| {
@@ -1351,7 +1384,7 @@ pub(crate) fn run_at_base_in(
         // A coordinator runs nothing itself: the base is checked on whichever node has room,
         // or not at all (no result excuses nothing).
         None if github => on_github(c, &wt, build, cmd),
-        None if crate::place::coordinator_only(&c.d) => on_node(
+        None if coordinator => on_node(
             c,
             &wt,
             build,
@@ -1909,16 +1942,16 @@ mod tests {
     fn a_red_on_a_node_is_checked_on_that_node_and_one_on_github_on_github() {
         let n = RedPlace::Node("n1".into());
         assert_eq!(
-            choose_spot(&n, false, true, None, true),
+            choose_spot(&n, false, false, true, None, true),
             Spot::Node("n1".into())
         );
         assert_eq!(
-            choose_spot(&RedPlace::GitHub, false, true, None, true),
+            choose_spot(&RedPlace::GitHub, false, false, true, None, true),
             Spot::GitHub
         );
         // GitHub cannot take it: here, in a slot under the heat hold as before.
         assert_eq!(
-            choose_spot(&RedPlace::GitHub, false, false, None, false),
+            choose_spot(&RedPlace::GitHub, false, false, false, None, false),
             Spot::Here
         );
     }
@@ -1927,19 +1960,58 @@ mod tests {
     fn a_red_here_goes_away_only_when_the_mode_sends_runs_away_and_the_mac_is_held() {
         let h = RedPlace::Here;
         assert_eq!(
-            choose_spot(&h, false, true, Some("n1".into()), true),
+            choose_spot(&h, false, false, true, Some("n1".into()), true),
             Spot::Here
         );
         assert_eq!(
-            choose_spot(&h, true, false, Some("n1".into()), true),
+            choose_spot(&h, false, true, false, Some("n1".into()), true),
             Spot::Here
         );
         assert_eq!(
-            choose_spot(&h, true, true, Some("n1".into()), true),
+            choose_spot(&h, false, true, true, Some("n1".into()), true),
             Spot::Node("n1".into())
         );
-        assert_eq!(choose_spot(&h, true, true, None, true), Spot::GitHub);
-        assert_eq!(choose_spot(&h, true, true, None, false), Spot::Here);
+        assert_eq!(choose_spot(&h, false, true, true, None, true), Spot::GitHub);
+        assert_eq!(choose_spot(&h, false, true, true, None, false), Spot::Here);
+    }
+
+    #[test]
+    fn a_coordinator_keeps_node_affinity_and_uses_node_room_github_or_a_node_wait() {
+        let red = RedPlace::Node("red-node".into());
+        assert_eq!(
+            choose_spot(&red, true, false, false, Some("other".into()), true),
+            Spot::Node("red-node".into())
+        );
+        assert_eq!(
+            choose_spot(&red, true, false, false, None, false),
+            Spot::Node("red-node".into())
+        );
+        for red in [RedPlace::Here, RedPlace::GitHub] {
+            assert_eq!(
+                choose_spot(&red, true, false, false, Some("room".into()), true),
+                Spot::Node("room".into())
+            );
+            assert_eq!(
+                choose_spot(&red, true, false, false, None, true),
+                Spot::GitHub
+            );
+            assert_eq!(
+                choose_spot(&red, true, false, false, None, false),
+                Spot::WaitForNode
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_red_note_can_use_a_suite_or_empty_scope() {
+        for scope in ["cargo_workspace", ""] {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::write(t.path().join(format!("node-red-r7-{scope}")), "n1").unwrap();
+            assert_eq!(red_place(t.path(), 7, "test"), RedPlace::Node("n1".into()));
+            note_red_place(t.path(), 7, "test", true);
+            assert_eq!(red_place(t.path(), 7, "test"), RedPlace::Node("n1".into()));
+            assert_eq!(red_place(t.path(), 8, "test"), RedPlace::Here);
+        }
     }
 
     #[test]

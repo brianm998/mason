@@ -27,6 +27,7 @@ mod base_check_narrow;
 mod base_probe_placement;
 mod base_red;
 mod base_red_group;
+mod basecheck_coordinator;
 mod batch_concurrent_tiers;
 mod batch_flex_lease;
 mod batch_jobs;
