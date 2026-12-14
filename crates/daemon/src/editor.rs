@@ -71,7 +71,13 @@ pub fn base_files(d: &Daemon, p: &ProjectCfg, pid: ProjectId) -> Files {
     let show = |path: &str| {
         let spec = format!("{}:{path}", p.base_ref());
         if git::ok(&p.path, &["cat-file", "-e", &spec]) {
-            git::run(&p.path, &["show", &spec]).ok()
+            // Byte for byte: `git::run` trims, which would drop the final newline.
+            git::command_in(&p.path)
+                .args(["show", &spec])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         } else {
             None
         }
@@ -670,6 +676,16 @@ pub fn apply(
             if text.is_empty() && !wt.join(path).exists() {
                 continue;
             }
+            // Only what the draft changed is written; an untouched file stays as it is.
+            let unchanged = match path {
+                ".mason/mason.toml" => text == &base.definition,
+                ".mason/landing.toml" => text == &base.landing,
+                ".mason/layout.toml" => text == &base.layout,
+                _ => text == &base.release,
+            };
+            if unchanged {
+                continue;
+            }
             std::fs::write(wt.join(path), text).map_err(|e| e.to_string())?;
         }
         git::run(&wt, &["add", "-A", ".mason"]).map_err(|e| e.to_string())?;
@@ -678,9 +694,25 @@ pub fn apply(
         } else {
             message.trim().to_string()
         };
+        // The repository's own identity, as the daemon's other commits use.
+        let cfg_of = |k: &str| {
+            let mut c = git::command_in(&p.path);
+            c.args(["config", "--get", k]);
+            c.output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         let (name, email) = (
-            format!("user.name={who}"),
-            format!("user.email={who}@localhost"),
+            format!(
+                "user.name={}",
+                cfg_of("user.name").unwrap_or_else(|| "MASON".into())
+            ),
+            format!(
+                "user.email={}",
+                cfg_of("user.email").unwrap_or_else(|| "mason@localhost".into())
+            ),
         );
         git::run(
             &wt,
@@ -691,6 +723,7 @@ pub fn apply(
                 &email,
                 "commit",
                 "-q",
+                "-s",
                 "-m",
                 &format!("{msg}\n\nEdited in the MASON monitor by {who}."),
             ],
@@ -746,6 +779,18 @@ pub fn apply(
                 ))
             }
             Err(e) => return Err(format!("{e:?}")),
+        }
+        // The push does not move the local remote-tracking ref; do it, so the next
+        // draft is made from what was just committed.
+        if let Some(r) = remote.as_deref() {
+            let _ = git::run(
+                &p.path,
+                &[
+                    "update-ref",
+                    &format!("refs/remotes/{r}/{}", p.base),
+                    &commit,
+                ],
+            );
         }
         Ok(json!({"applied": true, "commit": commit}))
     })();

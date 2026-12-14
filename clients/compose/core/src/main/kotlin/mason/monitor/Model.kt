@@ -413,6 +413,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** The daemon's refusal of the last command about a task, by task id (0: not about a task). */
     var actionErrors by mutableStateOf<Map<Long, String>>(emptyMap())
         internal set
+    /** The daemon's refusal of the last command about a named target (`kind:name`), shown beside its control. */
+    var namedErrors by mutableStateOf<Map<String, String>>(emptyMap())
+        internal set
     internal var nextActionId = 0
     /** A long command opened from a Compilation row; null: the dialog is closed. */
     var commandDialog by mutableStateOf<CommandDialog?>(null)
@@ -660,6 +663,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (connected && nowMs - lastClaim >= CLAIM_EVERY_MS) {
             lastClaim = nowMs
             raw("POST", "/announce/claim", id = "announce", json = announcer.claimBody(clientId))
+        }
+        if (connected && nowMs - lastStandingRefresh >= STANDING_EVERY_MS) {
+            lastStandingRefresh = nowMs
+            refreshStandingApprovals()
         }
     }
 
@@ -1362,6 +1369,56 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun setProtectedApproval(task: Long, on: Boolean) =
         raw("POST", "/tasks/$task/approve-protected", json = "{\"on\":$on}")
 
+    // ---- standing approval (#2498) ----
+
+    /** Projects with a standing approval of protected-file changes, as `GET /self` last said. */
+    var standingApprovals by mutableStateOf<List<StandingApproval>>(emptyList())
+    /** Always allow pressed, not yet confirmed. */
+    var standingAsk by mutableStateOf<StandingAsk?>(null)
+    var standingNotice by mutableStateOf<String?>(null)
+    private var lastStandingRefresh = 0L
+
+    fun standingApproval(project: String): StandingApproval? = standingApprovals.firstOrNull { it.project == project }
+
+    /** Ask the daemon which projects have one (on Settings, and every little while). */
+    fun refreshStandingApprovals() = raw("GET", "/self", id = "standing-list")
+
+    /** Always allow was pressed: ask first, send nothing. */
+    fun askStandingApproval(project: String, duration: StandingDuration = StandingDuration.DEFAULT) {
+        if (canAct) standingAsk = StandingAsk(project, duration)
+    }
+
+    fun cancelStandingApproval() { standingAsk = null }
+
+    /** "Always allow" in the confirmation. */
+    fun confirmStandingApproval() {
+        val a = standingAsk ?: return
+        standingAsk = null
+        setStandingApproval(a.project, a.duration.hours)
+    }
+
+    /** `POST /projects/<p>/standing-approval` with `{"hours": N}` or `{"hours": null}`. */
+    fun setStandingApproval(project: String, hours: Int?) {
+        if (!canAct) return
+        standingNotice = null
+        raw("POST", standingPath(project), id = "standing-set", json = "{\"hours\":${hours ?: "null"}}")
+    }
+
+    /** Turn it off: no confirmation. */
+    fun clearStandingApproval(project: String) {
+        if (!canAct) return
+        standingNotice = null
+        raw("DELETE", standingPath(project), id = "standing-clear")
+    }
+
+    private fun standingPath(project: String) =
+        "/projects/${java.net.URLEncoder.encode(project, "UTF-8").replace("+", "%20")}/standing-approval"
+
+    private fun handleStanding(r: CommandResult) {
+        if (!r.ok) { standingNotice = r.error; return }
+        if (r.id == "standing-list") standingApprovals = StandingApproval.list(r.json) else refreshStandingApprovals()
+    }
+
     // ---- Providers screen (the daemon's /providers endpoints) ----
 
     /** Ask for the policy (the cards themselves come from the usage view). */
@@ -1641,7 +1698,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         m.step_progress?.let { enqueue(it); return }
         flushProgress()
         m.welcome?.let { w ->
-            connected = true
+            connected = true; refusedStatus = null
             reconnecting = false
             announcer.connectionRestored()
             pending = emptyMap()
@@ -1744,6 +1801,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             if (r.id.startsWith("onboard-")) onboardingResult(r)
             if (r.id.startsWith("np-")) newProjectResult(r)
             if (r.id.startsWith("prov-")) providersResult(r)
+            if (r.id.startsWith("standing-")) handleStanding(r)
             onResult?.invoke(r)
         }
     }
@@ -1807,11 +1865,24 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.downloads?.let { if (it.by_ == downloadsBy && it.other == downloadsOther && downloads != it) downloads = it }
         // Only the build the page shows; a view for another id is dropped.
         v.release?.let { x -> (page as? Page.Release)?.takeIf { it.id == x.id }?.let { if (releaseBuild != x) releaseBuild = x } }
-        v.usage?.let { usage = it }
+        v.usage?.let { usage = it; settleAfterView(usage = true) }
         v.editor?.let { editor = it }
     }
 
+    /** The HTTP status the daemon refused this monitor with (401/403/426), or null: it answered, so it is not down. */
+    var refusedStatus by mutableStateOf<Int?>(null)
+
+    /** The daemon answered and refused the upgrade: say the monitor is too old, never "daemon down". */
+    fun refused(status: Int) {
+        connected = false
+        reconnecting = false
+        refusedStatus = status
+        markPendingNotSent()
+        announcer.connectionRestored()
+    }
+
     fun disconnected(nowMs: Long = System.currentTimeMillis()) {
+        refusedStatus = null
         connected = false
         reconnecting = true
         markPendingNotSent()
@@ -1819,6 +1890,11 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     }
 
     companion object {
+        /** A refusal about this client itself: a missing secret, a forbidden origin, a protocol too old. */
+        fun isClientRefusal(status: Int) = status == 401 || status == 403 || status == 426
+
+        const val REFUSED_TEXT = "This monitor is too old for this daemon: update the monitor."
+
         /** The badge's words for a daemon advice ("none", "wait", "soon", "now"); empty for anything else. */
         fun adviceBadge(advice: String): String = when (advice) {
             "none" -> "Not needed"
@@ -1844,6 +1920,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val MONITOR_KIND = "compose"
         const val LOG_KEEP = 40
         const val CLAIM_EVERY_MS = 3_000L
+        const val STANDING_EVERY_MS = 15_000L
         const val KEY_SCALE = "textScale"
         const val KEY_MUTE = "muted"
         const val KEY_GRAPH_SCALE = "graphScale"

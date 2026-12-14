@@ -104,6 +104,8 @@ fn load_result(dir: &Path, id: &str) -> Option<(String, Finished)> {
             stop: None,
             ran_ms: v["ran_ms"].as_u64(),
             phase: v["phase"].as_str().map(str::to_string),
+            run_s: None,
+            timeout_min: None,
             ran_on: v["ran_on"].as_str().unwrap_or_default().to_string(),
             parts: vec![],
             missing: vec![],
@@ -1335,6 +1337,8 @@ pub fn follow(
             .as_str()
             .filter(|p| matches!(*p, "build" | "run"))
             .map(str::to_string),
+        run_s: Some(run_s),
+        timeout_min: None,
         ran_on: format!(
             "{}, {}",
             ran_on(&name, &arch, build_s + run_s),
@@ -1379,7 +1383,10 @@ pub fn follow(
         }
     }
     // How long it took on this node, for placement by run time and for the limit streak (#2029).
-    if !bound {
+    // Only a whole run of the suite counts: a narrowed one is not comparable.
+    let whole = crate::placetimes::suite_command(d, &spec.project, &spec.suite)
+        .is_some_and(|c| crate::placetimes::is_whole(&c, &spec.command, false));
+    if !bound && whole {
         let key = crate::nodes::refusal_key(&spec.suite, &spec.command);
         let limit_ms = spec.limit.as_millis() as u64;
         crate::placetimes::record(
