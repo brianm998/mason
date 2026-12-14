@@ -1264,6 +1264,12 @@ impl<'a> Ctx<'a> {
                                 .and_then(|p| self.w.projects.get(&ProjectId(p)))
                                 .map_or("?", |p| p.name.as_str())
                         ),
+                        None if s.kind == crate::newproject_plan::KIND => format!(
+                            "Planning: {}",
+                            s.project
+                                .and_then(|p| self.w.projects.get(&ProjectId(p)))
+                                .map_or("?", |p| p.name.as_str())
+                        ),
                         None => "Pipeline health".to_string(),
                     },
                     working: s.state == "working",

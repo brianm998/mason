@@ -34,7 +34,9 @@ struct InstructionsDialog: View {
                 InstructionsHeader(state: s)
                 ScrollView {
                     VStack(alignment: .leading, spacing: theme.spacing) {
-                        InstructionsSteps(model: model, state: s, showPrevious: $showPrevious)
+                        if !s.steps.isEmpty {
+                            InstructionsSteps(model: model, state: s, showPrevious: $showPrevious)
+                        }
                         InstructionsChatArea(model: model, state: s)
                     }
                 }
@@ -53,7 +55,7 @@ struct InstructionsDialog: View {
                 Button("Answer without doing them", role: .destructive) { model.answerWithoutSteps() }
                 Button("Keep the instructions", role: .cancel) {}
             } message: {
-                Text("The agent is told you picked this option and did none of its steps.")
+                Text(s.steps.isEmpty ? "The agent is told you picked this option." : "The agent is told you picked this option and did none of its steps.")
             }
             .accessibilityIdentifier("instructions-dialog")
         }
@@ -61,8 +63,10 @@ struct InstructionsDialog: View {
 
     private func buttons(_ s: InstructionsState) -> some View {
         HStack(spacing: theme.spacing) {
-            Button("Answer without doing them") { confirming = true }
-                .accessibilityIdentifier("instructions-without")
+            if !s.steps.isEmpty {
+                Button("Answer without doing them") { confirming = true }
+                    .accessibilityIdentifier("instructions-without")
+            }
             Spacer(minLength: 0)
             if s.remaining > 0 {
                 Text("\(s.remaining) to go").font(theme.small()).foregroundStyle(theme.muted)
@@ -70,7 +74,7 @@ struct InstructionsDialog: View {
             Button("Close") { model.closeInstructions() }
                 .keyboardShortcut(.cancelAction)
                 .accessibilityIdentifier("instructions-close")
-            Button("Send") { model.sendInstructionsAnswer() }
+            Button(s.steps.isEmpty ? "Done" : "Send") { model.sendInstructionsAnswer() }
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!s.canSend)
                 .buttonStyle(.borderedProminent)
@@ -221,6 +225,12 @@ struct InstructionsChatArea: View {
             .frame(height: AnswerBoxLayout.height(lines: lines))
             .padding(theme.spacingSmall)
             .background(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.muted.opacity(0.5), lineWidth: 1))
+            // Get help: the chat is open from the start; an empty box sends a plain request.
+            Button("Get help") {
+                model.writeToStepsChat(state.hasText ? state.draft : "Help me with this option")
+                model.mutateInstructions { $0.draft = "" }
+            }
+            .accessibilityIdentifier("instructions-get-help")
         }
     }
 }

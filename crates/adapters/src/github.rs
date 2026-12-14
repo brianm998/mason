@@ -1233,6 +1233,8 @@ pub struct FoundRun {
     pub url: String,
     pub status: String,
     pub conclusion: Option<String>,
+    /// 1 for the first attempt; a rerun makes it 2. 0: not known.
+    pub attempt: u32,
 }
 
 /// One run of a named workflow, finished or not, as a scheduled CI run needs it (s175).
@@ -1473,8 +1475,48 @@ impl BuildSystemAdapter for GitHub {
                 status: r["status"].as_str().unwrap_or_default().to_string(),
                 conclusion: r["conclusion"].as_str().map(String::from),
                 url: r["html_url"].as_str().unwrap_or_default().to_string(),
+                id: r["id"].as_u64().map(|n| n.to_string()).unwrap_or_default(),
+                attempt: r["run_attempt"].as_u64().unwrap_or(0) as u32,
             })
             .collect())
+    }
+
+    fn red_jobs(&self, run: &str, workflow: &str) -> Result<Vec<JobFailure>, ApiError> {
+        let v = self.json(Request::get(&self.url(&format!(
+            "/actions/runs/{run}/jobs?filter=latest&per_page=100"
+        ))))?;
+        let jobs = v["jobs"]
+            .as_array()
+            .ok_or_else(|| ApiError::new(ErrorKind::Unavailable, "a list of jobs was expected"))?;
+        Ok(jobs
+            .iter()
+            .filter_map(|j| {
+                let c = j["conclusion"].as_str()?;
+                if matches!(c, "success" | "neutral" | "skipped") {
+                    return None;
+                }
+                let steps_run = j["steps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|st| matches!(st["conclusion"].as_str(), Some("success" | "failure")));
+                Some(self.judge_job(
+                    workflow,
+                    j["name"].as_str().unwrap_or_default(),
+                    c,
+                    steps_run,
+                    j["id"].as_u64(),
+                    j["html_url"].as_str(),
+                ))
+            })
+            .collect())
+    }
+
+    fn rerun_failed_jobs(&self, run: &str) -> Result<(), ApiError> {
+        let n: u64 = run
+            .parse()
+            .map_err(|_| ApiError::new(ErrorKind::Invalid, format!("{run:?} is not a run id")))?;
+        self.rerun_failed(n)
     }
 
     /// A push to `mason/ci/**` starts the workflow by itself; with a workflow
@@ -2738,6 +2780,7 @@ impl GitHub {
                     url: r["html_url"].as_str().unwrap_or_default().to_string(),
                     status: r["status"].as_str().unwrap_or_default().to_string(),
                     conclusion: r["conclusion"].as_str().map(String::from),
+                    attempt: r["run_attempt"].as_u64().unwrap_or(0) as u32,
                 };
                 // Only this repository's runs.
                 if let Some(full) = r["repository"]["full_name"].as_str() {

@@ -1255,12 +1255,10 @@ fn a_stopped_tracker_is_one_action_banner_naming_the_project_and_file_until_it_c
 }
 
 /// A tracker that answers every request with an empty list of issues.
-fn empty_tracker() -> String {
+fn empty_tracker() -> (String, listener::Listener) {
     use std::io::{Read, Write};
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for mut s in l.incoming().flatten() {
+    let (addr, server) = listener::Listener::start(move |connections| {
+        for mut s in connections {
             let mut buf = vec![];
             let mut chunk = [0u8; 4096];
             while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -1273,16 +1271,15 @@ fn empty_tracker() -> String {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
         }
     });
-    url
+    (format!("http://{addr}"), server)
 }
 
 #[test]
 fn reloading_a_changed_tracker_polls_a_stopped_poller_again_and_an_unrelated_edit_does_not() {
     // The daemon's own poll thread, on a registration naming an unset `env:` token.
-    let toml = TRACKER_TOML.replace(
-        "repo = ",
-        &format!("api = \"{}\"\nrepo = ", empty_tracker()),
-    );
+    let (api, _server) = empty_tracker();
+    let toml = TRACKER_TOML.replace("repo = ", &format!("api = \"{api}\"\nrepo = "));
+
     let (s, d, pid) = world_with(&toml);
     wait_for("the poll to stop and its banner to show", 60, || {
         d.tracker_stopped(pid).is_some() && tracker_banners(&d).len() == 1

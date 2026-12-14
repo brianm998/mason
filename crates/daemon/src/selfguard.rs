@@ -942,8 +942,9 @@ pub(crate) fn wait_for_owner(
         class: Some("approval".into()),
     });
     let result = loop {
-        std::thread::sleep(Duration::from_millis(300));
-        if !matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run)) {
+        if d.wait_for_shutdown(Duration::from_millis(300))
+            || !matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run))
+        {
             break Gate::Gone;
         }
         if d.store

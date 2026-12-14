@@ -12,7 +12,10 @@ pub async fn run(d: Arc<Daemon>) {
     let tick = Duration::from_millis(50);
     loop {
         let t = Instant::now();
-        tokio::time::sleep(tick).await;
+        tokio::select! {
+            _ = tokio::time::sleep(tick) => {}
+            _ = d.shutdown.notified() => return,
+        }
         let late = t.elapsed().saturating_sub(tick);
         if late >= d.cfg.stall_threshold {
             d.record_stall(late);

@@ -626,11 +626,30 @@ pub struct CommitRun {
     /// `success`, `failure`, `skipped`, ... once completed.
     pub conclusion: Option<String>,
     pub url: String,
+    /// The run's id in the system, when it has one (what `red_jobs` and `rerun_failed_jobs` take).
+    pub id: String,
+    /// 1 for the first attempt; a rerun makes it 2. 0: not known.
+    pub attempt: u32,
 }
 
 pub trait BuildSystemAdapter: Send + Sync {
     fn name(&self) -> &'static str;
     fn capabilities(&self) -> BuildCaps;
+    /// The jobs of a finished run that did not pass, each judged (`infra` says a lost or never
+    /// started runner, a dead network, ...). A system that cannot say refuses.
+    fn red_jobs(&self, _run: &str, _workflow: &str) -> Result<Vec<JobFailure>, ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this CI system cannot list the jobs of a run",
+        ))
+    }
+    /// Rerun the failed jobs of a finished run (a new attempt of the same run).
+    fn rerun_failed_jobs(&self, _run: &str) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this CI system cannot rerun the failed jobs of a run",
+        ))
+    }
     /// Every run of the commit `sha`, whatever started it (the release gate's input). A system
     /// that cannot list a commit's runs refuses.
     fn commit_runs(&self, _sha: &str) -> Result<Vec<CommitRun>, ApiError> {
