@@ -1582,6 +1582,23 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
                 format!("Task #{} waits for your approval", t.id.0),
             ));
         }
+        if let Some((done, total, rows)) = crate::views::owner_action_open(d, &w, t) {
+            let next = rows
+                .iter()
+                .find(|r| !matches!(r.status, "present" | "ticked"))
+                .map_or("", |r| r.item.name.as_str());
+            out.push((
+                format!("owner_action:{}", t.id.0),
+                "needs_you".into(),
+                format!(
+                    "Task #{} waits for you: {} of {} steps left, next {}",
+                    t.id.0,
+                    total - done,
+                    total,
+                    next
+                ),
+            ));
+        }
         if t.state == State::Developing {
             if let Some(c) = crate::circling::of_task(d, t.id) {
                 out.push((

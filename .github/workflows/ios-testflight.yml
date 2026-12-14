@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: iOS TestFlight
 
-# Uploads the universal iOS app from clients/swift to TestFlight once per MASON build: a pushed
-# tag vX.Y.Z-B, or a manual run. The build number B is MASON's, never the run number.
+# Uploads the universal iOS app from clients/swift to TestFlight once per MASON build: MASON
+# dispatches it after pushing the tag vX.Y.Z-B (no push trigger, or each build would start twice).
+# A manual run works the same. The build number B is MASON's, never the run number.
 # dry_run archives and exports without uploading. Nothing goes to App Store review.
 on:
-  push:
-    tags: ["v*.*.*-*"]
   workflow_dispatch:
     inputs:
       version:
@@ -65,13 +64,11 @@ jobs:
       - name: Version and build
         id: ver
         env:
-          REF_NAME: ${{ github.ref_name }}
-          EVENT: ${{ github.event_name }}
           IN_VERSION: ${{ inputs.version }}
           IN_BUILD: ${{ inputs.build }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "push" ]; then tag="$REF_NAME"; else tag="v${IN_VERSION}-${IN_BUILD}"; fi
+          tag="v${IN_VERSION}-${IN_BUILD}"
           short=$(bash scripts/release-version.sh "$tag")
           build=$(bash scripts/release-version.sh --build "$tag")
           test -n "$build" || { echo "::error::tag $tag has no build number" >&2; exit 1; }
@@ -140,6 +137,16 @@ jobs:
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift/ios
         run: xcodegen generate --spec project.yml
+      - name: Check the iPhoneOS SDK
+        if: steps.mode.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          xcodebuild -version
+          echo "iPhoneOS SDK $sdk"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::warning::built with the iPhoneOS $sdk SDK; App Store Connect requires the iOS 27 SDK (Xcode 27) for uploads from April 2027 (ITMS-90725)"
+          fi
       - name: Archive
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift

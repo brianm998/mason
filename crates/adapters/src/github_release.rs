@@ -246,6 +246,13 @@ fn is_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The name MASON gives a build's draft ("0.1.0 (build 7)") from its tag ("v0.1.0-7").
+fn build_name(tag: &str) -> Option<String> {
+    let (v, b) = tag.strip_prefix('v').unwrap_or(tag).rsplit_once('-')?;
+    b.parse::<u64>().ok()?;
+    Some(format!("{v} (build {b})"))
+}
+
 impl GitHubRelease {
     /// `base` is the project's base branch name: a dry run is dispatched on it.
     pub fn new(gh: GitHub, train: Train, scratch: PathBuf, base: String) -> GitHubRelease {
@@ -414,13 +421,35 @@ impl GitHubRelease {
         Some(v)
     }
 
+    /// The releases of `tag`. A draft that lost its tag (GitHub renames it `untagged-…`) is found
+    /// by the train's name for that build and put back with a PATCH (task 2731).
     fn releases_of(&self, tag: &str) -> Result<Vec<Value>, ApiError> {
-        Ok(self
-            .gh
-            .releases()?
-            .into_iter()
-            .filter(|r| r["tag_name"].as_str() == Some(tag))
-            .collect())
+        let all = self.gh.releases()?;
+        let name = build_name(tag);
+        let mut out = vec![];
+        for mut r in all {
+            let t = r["tag_name"].as_str().unwrap_or_default();
+            if t != tag {
+                let lost = r["draft"].as_bool() == Some(true)
+                    && t.starts_with("untagged-")
+                    && name.is_some()
+                    && r["name"].as_str() == name.as_deref();
+                if !lost {
+                    continue;
+                }
+                let Some(id) = r["id"].as_u64() else { continue };
+                eprintln!("warning: release {id} (draft of {tag}) had tag_name {t}: repairing it");
+                let mut fix = serde_json::json!({ "tag_name": tag });
+                if let Some(c) = r["target_commitish"].as_str() {
+                    fix["target_commitish"] = c.into();
+                }
+                if self.gh.update_release(id, fix).is_ok() {
+                    r["tag_name"] = tag.into();
+                }
+            }
+            out.push(r);
+        }
+        Ok(out)
     }
 
     /// The assets of the release (draft or published) of `tag`, with name, size, sha256 and
@@ -804,14 +833,21 @@ impl ReleaseProvider for GitHubRelease {
                 "the release of {tag} is published: its notes are not changed"
             )));
         }
-        let Some(id) = rels.first().and_then(|r| r["id"].as_u64()) else {
+        let Some(first) = rels.first() else {
             return Err(ApiError::new(
                 ErrorKind::NotFound,
                 format!("{tag} has no draft"),
             ));
         };
-        self.gh
-            .update_release(id, serde_json::json!({ "body": body }))
+        let Some(id) = first["id"].as_u64() else {
+            return Err(invalid(format!("the draft of {tag} has no id")));
+        };
+        // A PATCH to a draft without `tag_name` can reset it to `untagged-…`: always send it.
+        let mut edit = serde_json::json!({ "tag_name": tag, "body": body });
+        if let Some(c) = first["target_commitish"].as_str() {
+            edit["target_commitish"] = c.into();
+        }
+        self.gh.update_release(id, edit)
     }
 
     fn delete_draft(&self, tag: &str, by: DeleteBy) -> Result<(), ApiError> {

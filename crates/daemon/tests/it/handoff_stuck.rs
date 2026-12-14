@@ -130,7 +130,9 @@ fn a_no_session_wait_stops_explaining_a_failure_after_the_cooldown() {
 fn waiting_on(d: &Arc<Daemon>, blocker: TaskId) -> TaskId {
     let t = file(d, "waiter", false);
     fail(d, t);
-    d.store.add_diagnosis_wait(t.0, blocker.0, 0, 1).unwrap();
+    d.store
+        .add_diagnosis_wait(t.0, blocker.0, 0, 1, None)
+        .unwrap();
     t
 }
 
@@ -139,7 +141,7 @@ fn waits(d: &Arc<Daemon>, t: TaskId) -> bool {
         .diagnosis_waits()
         .unwrap()
         .iter()
-        .any(|(task, _)| *task == t.0)
+        .any(|(task, _, _)| *task == t.0)
 }
 
 #[test]

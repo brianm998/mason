@@ -115,7 +115,7 @@ pub const CHOICE_QUESTION_MAX: usize = 1000;
 pub const CHOICE_DETAIL_MAX: usize = 300;
 pub const SUGGESTION_MAX: usize = 500;
 
-pub const ALL_TOOLS: [&str; 36] = [
+pub const ALL_TOOLS: [&str; 38] = [
     "submit_blame",
     "submit_challenge",
     "submit_brief",
@@ -149,6 +149,8 @@ pub const ALL_TOOLS: [&str; 36] = [
     "record_assessment",
     "propose_steps",
     "propose_tasks",
+    "spec_ready",
+    "spec_blocked",
     "revise_item",
     "offer_choices",
     "suggest_reply",
@@ -289,6 +291,8 @@ impl StepKind {
                 "record_assessment",
                 "report_progress",
                 "revise_steps",
+                "spec_blocked",
+                "spec_ready",
                 "update_brief",
                 "offer_choices",
                 "suggest_reply",
@@ -1125,6 +1129,25 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "required": ["title", "body"]}}
             }),
             &["tasks"],
+        ),
+        "spec_ready" => s(
+            "Design mode only. Say STARTUP.md in your working directory is complete: MASON reads \
+             it and checks every required section, that Open questions says None and that \
+             Milestone 1 has acceptance criteria. A refusal lists what is missing. On a pass the \
+             owner is asked to approve the spec; Create stays disabled until they do.",
+            json!({
+                "summary": {"type": "string", "description": "What the spec says, for the owner, up to 2000 characters"}
+            }),
+            &["summary"],
+        ),
+        "spec_blocked" => s(
+            "Design mode only. Say a detailed spec cannot be reached (the owner cannot answer, \
+             the machines cannot build anything that fits, the idea is out of scope). The owner \
+             is offered Cancel and Fall back to skeleton; they may also keep talking.",
+            json!({
+                "why": {"type": "string", "description": "The reason, in plain words, up to 1000 characters"}
+            }),
+            &["why"],
         ),
         "task_state" => s(
             "Read MASON's own state of a task, with no side effects: its steps, the last check \
@@ -2699,6 +2722,12 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
             text(a, "why", 1000, &mut p);
         }
         "propose_tasks" => propose_tasks_problems(a, &mut p),
+        "spec_ready" => {
+            text(a, "summary", 2000, &mut p);
+        }
+        "spec_blocked" => {
+            text(a, "why", 1000, &mut p);
+        }
         "setup_progress" => {
             match a.get("step").and_then(Value::as_str) {
                 Some(s) if SETUP_STEPS.contains(&s) => {}
@@ -3654,6 +3683,8 @@ impl ContractHandle {
             | "assess_machines"
             | "propose_steps"
             | "propose_tasks"
+            | "spec_ready"
+            | "spec_blocked"
             | "offer_choices"
             | "suggest_reply" => {
                 let bad = self.host_problems(tool, args);
@@ -5473,6 +5504,8 @@ mod tests {
                 "record_assessment",
                 "report_progress",
                 "revise_steps",
+                "spec_blocked",
+                "spec_ready",
                 "update_brief",
                 "offer_choices",
                 "suggest_reply"
