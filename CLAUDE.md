@@ -29,6 +29,9 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   weakening question, name each removed test and the test (or deleted code) that replaces it; after
   the owner waives, make no further commit or develop merge before `submit_change`, because a new
   diff voids the waiver.
+- Clear a weakening finding yourself: for each removed test or assertion, add one that checks the new
+  behaviour in the same file, so the scan has nothing to report. Ask for a waiver only when no
+  replacement is possible: the develop merge at the next step start voids it.
 - **Test fixtures must ad-hoc sign any binary they copy** (`codesign -s -`). If an unsigned
   Mach-O is deleted while macOS is scanning it, `syspolicyd` segfaults, and until launchd
   restarts it every new non-Apple process hangs at 0% CPU.
