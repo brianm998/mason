@@ -934,6 +934,7 @@ s2649.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&
 s265.sh	cargo-manifest	-p mason-platform -- wait_until replacing_a_missing_program ;; -p mason-daemon --lib -- update::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2650.sh	cargo-manifest	-p mason-daemon --test it batch_reopen_ci:: ;; -p mason-store --test batch_reopen_records ;; -p mason-daemon --lib landing::tests::the_batch_note_lists	-	n	n	-	-
 s2651.sh	e2e	-	fun describeRaw ;; NamedPill(model, "provider" ;; feature.control-pending ;; compose = "done"	n	n	-	-
+s2654.sh	cargo+text	-p mason-conformance --test windows_check	^\[suite.windows-check\] ;; ^runs_on = "windows-2022" ;; "windows-check" ;; ^Summary:	n	n	-	mentions docs/stages
 s266.sh	cargo-manifest	-p mason-platform shell:: ;; -p mason-pipeline doctor_reports_the_shell	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2660.sh	cargo+text	-p mason-step-host --test host pinned_gate_variables_are_removed	^Summary:	n	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
 s2662.sh	cargo+text	-p mason-testing --lib a_run_that_was_cut_off_is_never_baseline_quarantined_or_flaky ;; -p mason-daemon --lib a_run_cut_off_by_the_runner_or_stalled_is_not_a_finished_run ;; -p mason-daemon --lib a_wave_cut_off_at_its_limit_ends_the_whole_split_as_timed_out ;; -p mason-daemon --test it -- landing_cutoff_not_green::	^Summary:	n	n	-	mentions docs/stages
