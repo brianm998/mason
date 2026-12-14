@@ -301,6 +301,13 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_shaped_report_counts_cache_reads_once() {
+        // Codex input_tokens 120 with 100 cached reports input 20, cache_read 100.
+        let u = Used::of(&[run("develop", "a", "codex", 20, 4, Some(100))]);
+        assert_eq!((u.fresh, u.total), (24, 124));
+    }
+
+    #[test]
     fn no_cache_figures_count_input_and_output() {
         let u = Used::of(&[run("develop", "a", "codex", 7, 3, None)]);
         assert_eq!((u.fresh, u.total), (10, 10));

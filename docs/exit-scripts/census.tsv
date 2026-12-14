@@ -964,6 +964,7 @@ s2772.sh	cargo-manifest	-p mason-daemon --test it landing_env_wait::lint_lands_a
 s2754.sh	text-lint	-	Xcode_\*.app ;; show-sdk-version ;; ITMS-90725 ;; ::warning::	n	n	-	-
 s2760.sh	cargo+text	-p mason-daemon --test it -- split_delta_after_early_land::	fn base_moved_only_by_early ;; the base moved only by	n	n	-	-
 s2768.sh	e2e	-	^NONE$	n	n	-	-
+s2773.sh	cargo+text	-p mason-adapters --lib -- codex::tests::a_plain_run_has_text_tokens_and_no_cost codex::tests::turns_add_up_the_correcte	^Summary:	n	n	-	mentions docs/stages
 s280.sh	text-lint	-	trim(), "6"	n	n	-	-
 s2802.sh	cargo+text	-p mason-daemon --lib -- whole_every::tests ;; -p mason-daemon --test it -- whole_once_per_split::	covers the forced whole_every run for this batch	n	n	-	-
 s281.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "every tool has a spec and is in a step" -p mason-adapter-api --lib -- every_tool_has_a_spec_and_belongs_to_some_ste ;; run "submit_diagnosis is validated" -p mason-adapter-api --lib -- diagnosis	-	n	n	-	cargo via helper function
