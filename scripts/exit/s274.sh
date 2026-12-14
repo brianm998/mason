@@ -68,4 +68,19 @@ if install MASON_MINISIGN_PUBKEY=REPLACE_WITH_MINISIGN_PUBLIC_KEY; then
 fi
 grep -q "not a key" "$tmp/out" || { echo "FAILED: placeholder: wrong message" >&2; cat "$tmp/out" >&2; exit 1; }
 echo "ok: the placeholder is refused"
+# an http:// base URL is refused before anything is fetched
+rm -rf "$tmp/prefix"
+if bash scripts/install.sh --version "$ver" --base-url "http://127.0.0.1:1/x" --prefix "$tmp/prefix" >"$tmp/out" 2>&1; then
+  echo "FAILED: an http:// base URL was accepted" >&2; exit 1
+fi
+grep -q "http:// base URL is refused" "$tmp/out" || { echo "FAILED: http: wrong message" >&2; cat "$tmp/out" >&2; exit 1; }
+echo "ok: an http:// base URL is refused"
+# the override is ignored with a non-file base URL (https to a closed port: the pinned key stays,
+# and the run fails on the download, never by trusting the override)
+rm -rf "$tmp/prefix"
+if MASON_MINISIGN_PUBKEY="$pub" bash scripts/install.sh --version "$ver" --base-url "https://127.0.0.1:1/x" --prefix "$tmp/prefix" >"$tmp/out" 2>&1; then
+  echo "FAILED: an https:// base URL to a closed port installed" >&2; exit 1
+fi
+[ ! -e "$tmp/prefix/bin/mason" ] || { echo "FAILED: https override left a binary" >&2; exit 1; }
+echo "ok: the override does not widen an https base URL"
 echo "s274: ok"

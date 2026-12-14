@@ -293,18 +293,16 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// their merge commits (`Merge branch 'mason/<project>/t<N>'`) on its first-parent line. A task's
 /// diff is the merge base of the merge's two parents to the task's tip.
 pub fn landed_tasks(repo: &Path, base_ref: &str, since_s: u64) -> Vec<Landed> {
-    let ago = format!("--since={} seconds ago", since_s_ago(since_s));
-    let Some(log) = git(
-        repo,
-        &[
-            "log",
-            "--first-parent",
-            "--merges",
-            &ago,
-            "--format=%H%x09%P%x09%ct%x09%s",
-            base_ref,
-        ],
-    ) else {
+    // Git reads a huge "N seconds ago" (10 digits) as an absolute timestamp, so for such ages
+    // leave the flag out and let the `ct < since_s` filter below decide.
+    let ago = since_s_ago(since_s);
+    let ago_arg = format!("--since={ago} seconds ago");
+    let mut args = vec!["log", "--first-parent", "--merges"];
+    if ago < 100_000_000 {
+        args.push(&ago_arg);
+    }
+    args.extend(["--format=%H%x09%P%x09%ct%x09%s", base_ref]);
+    let Some(log) = git(repo, &args) else {
         return vec![];
     };
     let mut out = vec![];
@@ -731,6 +729,8 @@ mod tests {
             ])
             .args(args)
             .current_dir(dir)
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
             .output()
             .unwrap();
         assert!(

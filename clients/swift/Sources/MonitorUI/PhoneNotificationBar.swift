@@ -38,6 +38,7 @@ struct PhoneNotificationBar: View {
             }
         }
         .sessionSheets(model: model)
+        .pairSheet(model: model)
         .daemonUpdateAlert(model: model)
         .sheet(isPresented: Binding(get: { open && !summary.isEmpty }, set: { open = $0 })) {
             PhoneNotificationList(model: model, windowHeight: windowHeight, close: { open = false })

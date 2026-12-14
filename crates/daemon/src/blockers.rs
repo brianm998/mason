@@ -498,6 +498,7 @@ mod credit_tests {
 
     fn task(id: u64, state: State, started_min: u64, blockers: &[u64]) -> Task {
         Task {
+            approved_text: None,
             id: TaskId(id),
             project: ProjectId(1),
             title: String::new(),

@@ -52,6 +52,15 @@ struct TopBar: View {
     /// The bar's row in one of its forms.
     @ViewBuilder private func barContent(twoRows: Bool, squeeze: Bool) -> some View {
         HStack(spacing: theme.spacing) {
+            #if os(macOS)
+            Button { model.toggleSidebar() } label: { Image(systemName: "sidebar.left") }
+                .buttonStyle(.borderless)
+                .touchTarget().hint("\(model.sidebarToggleTitle) (⌃⌘S)")
+                .accessibilityLabel("\(model.sidebarToggleTitle) (⌃⌘S)")
+                .accessibilityIdentifier("topbar:sidebar-toggle")
+                .fixedSize()
+                .layoutPriority(1)
+            #endif
             topBarMascot
             // Home on top; back and forward in a row under it.
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
@@ -259,6 +268,14 @@ private extension View {
 }
 
 extension View {
+    /// Allow on a pairing request opens the same sheet as Settings > Devices > "Pair a device…";
+    /// the code and QR show only here.
+    func pairSheet(model: MonitorModel) -> some View {
+        sheet(isPresented: Binding(get: { model.pairSheetRole != nil }, set: { if !$0 { model.closePairSheet() } })) {
+            PairSheet(model: model, close: { model.closePairSheet() }, startsAsViewer: model.pairSheetRole == "viewer")
+        }
+    }
+
     /// The masond update's confirmation, shared by the desktop bar and the phone bar.
     func daemonUpdateAlert(model: MonitorModel) -> some View {
         alert("Update masond now?", isPresented: Binding(get: { model.confirmingDaemonUpdate }, set: { if !$0 { model.cancelDaemonUpdate() } })) {
@@ -293,6 +310,7 @@ struct BannersView: View {
             }
         } else {
             bar.sessionSheets(model: model)
+                .pairSheet(model: model)
                 .sheet(isPresented: Binding(get: { detailRow != nil }, set: { if !$0 { model.notificationDetailKey = nil } })) {
                     if let row = detailRow { detailSheet(row) }
                 }
@@ -590,6 +608,7 @@ struct BannersView: View {
                 Button("Owner") { model.allowPairRequest(id: id, role: "owner") }.accessibilityIdentifier("pair-request:\(id):owner")
                 Button("Viewer") { model.allowPairRequest(id: id, role: "viewer") }.accessibilityIdentifier("pair-request:\(id):viewer")
                 Button("Deny", role: .destructive) { model.denyPairRequest(id: id) }.accessibilityIdentifier("pair-request:\(id):deny")
+                Button("Mute 1 h") { model.mutePairRequests() }.accessibilityIdentifier("pair-request:\(id):mute")
             }
             if let button = row.button {
                 let working = row.uiID.hasPrefix("notice:") && model.noticeWorking

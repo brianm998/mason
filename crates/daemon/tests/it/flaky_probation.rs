@@ -42,7 +42,7 @@ fn a_landed_fix_puts_the_quarantine_on_probation_n_passes_lift_it_and_a_flake_ke
     d.store.note_passing("unit", &["t".into()], now).unwrap();
     for (task, ago) in [(1, 3), (2, 2), (3, 1)] {
         d.store
-            .record_flaky("unit", "t", task, now - ago * DAY)
+            .record_flaky("unit", "t", task, now - ago * DAY, false)
             .unwrap();
     }
     consider_at(&d, pid, "unit", &["t".into()], now, &[vec![]]);
@@ -57,7 +57,9 @@ fn a_landed_fix_puts_the_quarantine_on_probation_n_passes_lift_it_and_a_flake_ke
     assert_eq!(probation_of(&r), Some(0), "{r}");
 
     // A flake during probation keeps it and files a task naming the earlier fix.
-    d.store.record_flaky("unit", "t", 9, now + 1).unwrap();
+    d.store
+        .record_flaky("unit", "t", 9, now + 1, false)
+        .unwrap();
     // The first task is still open in this world, so it is the one reused; close the case by
     // asking with a fix that landed at `now`, as the daemon would.
     consider_at(
