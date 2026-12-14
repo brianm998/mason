@@ -84,6 +84,7 @@ mod diagnose_answer;
 mod diagnose_cause;
 mod diagnose_dupes;
 mod diagnose_retry;
+mod diagnose_stale_wait;
 mod disk;
 mod disk_history;
 mod dispatched_units;
