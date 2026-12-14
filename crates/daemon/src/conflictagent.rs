@@ -107,3 +107,68 @@ impl ConflictAgent for SessionResolver {
 pub fn for_project(d: &Arc<Daemon>, project: ProjectId, on: bool) -> Option<SessionResolver> {
     on.then(|| SessionResolver::new(d.clone(), project))
 }
+
+/// Where the resolver runs of each batch's assembly are kept, one JSON object per line
+/// (task 2818).
+pub const BATCH_RUNS_FILE: &str = "batch-resolver-runs.jsonl";
+
+/// Keep the resolver runs of a batch's assembly, for `batch_detail`.
+pub fn record_batch_runs(
+    data_dir: &std::path::Path,
+    batch: u64,
+    runs: &[mason_landing::batch::ResolverRun],
+) {
+    if runs.is_empty() {
+        return;
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join(BATCH_RUNS_FILE))
+    else {
+        return;
+    };
+    use std::io::Write;
+    for r in runs {
+        let line = serde_json::json!({
+            "batch": batch,
+            "task": r.task,
+            "files": r.files,
+            "outcome": r.outcome,
+            "ms": r.ms,
+            "parallel": r.parallel,
+        });
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// The resolver runs kept for a batch, in the order they ended.
+pub fn batch_runs(
+    data_dir: &std::path::Path,
+    batch: u64,
+) -> Vec<mason_landing::batch::ResolverRun> {
+    let text = std::fs::read_to_string(data_dir.join(BATCH_RUNS_FILE)).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["batch"].as_u64() == Some(batch))
+        .map(|v| mason_landing::batch::ResolverRun {
+            task: v["task"].as_u64().unwrap_or(0),
+            files: v["files"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            outcome: v["outcome"].as_str().unwrap_or("").to_string(),
+            ms: v["ms"].as_u64().unwrap_or(0),
+            parallel: v["parallel"].as_bool().unwrap_or(false),
+        })
+        .collect()
+}
+
+/// A forming batch's assembly progress in words and when it last moved, if it is assembling.
+pub fn forming_progress(d: &Daemon, batch: u64) -> Option<(String, u64)> {
+    d.landing().forming_of(batch)
+}

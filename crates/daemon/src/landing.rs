@@ -324,6 +324,8 @@ struct State {
     /// Pairs of tasks whose merge needed a conflict resolved: they never share a batch while
     /// both wait (#2493). Dropped when a task leaves the queue.
     apart: HashMap<ProjectId, Vec<(u64, u64)>>,
+    /// Where each forming batch's assembly stands (task 2818): the words and when it last moved.
+    forming: HashMap<u64, (String, u64)>,
 }
 
 /// Landings waiting for a post-land run: `(batch, commit)` in landing order.
@@ -470,6 +472,11 @@ impl Landing {
             .get(&p)
             .map(|v| v.iter().map(|w| w.task).collect())
             .unwrap_or_default()
+    }
+
+    /// Where a forming batch's assembly stands: the words and when it last moved (task 2818).
+    pub fn forming_of(&self, batch: u64) -> Option<(String, u64)> {
+        self.lock().forming.get(&batch).cloned()
     }
 
     /// Hold new batches back (`true`) or let them start again. Queued tasks keep their place.
@@ -3474,6 +3481,13 @@ impl Runner {
             max_fold: self.cfg.max_fold,
             push_backoff: &d.cfg.network_backoff,
         };
+        // Each merge and each resolver outcome is progress of the forming phase (task 2818).
+        let forming_progress = |a: &mason_landing::batch::AsmProgress| {
+            d.landing
+                .lock()
+                .forming
+                .insert(batch_id, (a.words(), now_ms()));
+        };
         let lock = d.repo_lock(self.pid);
         let log_dir = d
             .cfg
@@ -3678,11 +3692,23 @@ impl Runner {
                 }
                 _ => {
                     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    batch.assemble_on(stack.as_ref().map(|s| s.sha.as_str()), &active, &point)
+                    let opts = mason_landing::batch::AssembleOpts {
+                        progress: Some(&forming_progress),
+                        parallel: self.cfg.resolve_parallel,
+                    };
+                    let r = batch.assemble_with(
+                        stack.as_ref().map(|s| s.sha.as_str()),
+                        &active,
+                        &point,
+                        opts,
+                    );
+                    d.landing.lock().forming.remove(&batch_id);
+                    r
                 }
             };
             let asm = match asm {
                 Ok(a) => {
+                    crate::conflictagent::record_batch_runs(&d.cfg.data_dir, batch_id, &a.runs);
                     for n in &a.notes {
                         let _ = d.store.append_batch_note(batch_id, n);
                         if !assemble_note.contains(n.as_str()) {

@@ -159,6 +159,24 @@ pub fn run_gated_in(
     base_tip: &str,
     removes: &[Removal],
 ) -> Result<bool, GitError> {
+    run_gated_outcome(
+        agent, task, wt, files, allowed, task_head, base_tip, removes,
+    )
+    .map(|o| o == Outcome::Resolved)
+}
+
+/// [`run_gated_in`] saying how the attempt ended (task 2818).
+#[allow(clippy::too_many_arguments)]
+pub fn run_gated_outcome(
+    agent: &dyn ConflictAgent,
+    task: u64,
+    wt: &Path,
+    files: &str,
+    allowed: &str,
+    task_head: &str,
+    base_tip: &str,
+    removes: &[Removal],
+) -> Result<Outcome, GitError> {
     let allowed = crate::gate::file_list(allowed);
     let list: Vec<String> = files
         .lines()
@@ -212,5 +230,5 @@ pub fn run_gated_in(
         }
     };
     agent.record(task, &list, outcome);
-    Ok(outcome == Outcome::Resolved)
+    Ok(outcome)
 }

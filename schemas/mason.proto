@@ -2182,6 +2182,18 @@ message BatchDetail {
   // Members' history: each task with its standing and title.
   repeated BatchMemberDetail members = 11;
   bool found = 12;
+  // Resolver runs of the batch's assembly, in the order they ended (task 2818).
+  repeated ResolverRunDetail resolver_runs = 13;
+}
+
+message ResolverRunDetail {
+  uint64 task = 1;
+  repeated string files = 2;
+  // "resolved", "audit-refused", "timed-out", "rules", "check-held", ...
+  string outcome = 3;
+  uint64 ms = 4;
+  // Resolved in parallel from the base alone, then merged in queue order.
+  bool parallel = 5;
 }
 
 message BatchMemberDetail {
