@@ -7,7 +7,6 @@
 //! fresh. The view's clock is `Ctx::now`, so the test moves it and never sleeps.
 
 use crate::support;
-use mason_core::*;
 use serde_json::json;
 use support::*;
 
