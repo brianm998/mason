@@ -3799,7 +3799,11 @@ impl Runner {
                     conflict: false,
                 });
             }
-            for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
+            for pk in parked
+                .iter()
+                .filter(|x| !provisional.iter().any(|t| t.id == x.task))
+                .filter(|x| delivered.insert(x.task))
+            {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
             for h in &asm.held {
