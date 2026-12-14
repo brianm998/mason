@@ -1799,13 +1799,17 @@ fn def_suites(def: &mason_definition::Definition) -> Vec<String> {
 
 /// The landing lane of a change (#2736): the task's own new stage, decision and exit files are
 /// set aside (`is_own_new` says a path is one of them); it is `Clients` when every path left
-/// selects no cargo suite. A path the map leaves unmapped selects every suite, so it is `Rust`.
+/// selects no cargo suite and at least one is a `clients/` path. A path the map leaves unmapped selects every suite, so it is `Rust`.
 pub fn lane_of_paths(
     paths: &[String],
     impact: &mason_testing::ImpactMap,
     all: &[String],
     is_own_new: impl Fn(&str) -> bool,
 ) -> plan::Lane {
+    // A change that touches no client path is never `Clients`: only client work is split off.
+    if !paths.iter().any(|p| p.starts_with("clients/")) {
+        return plan::Lane::Rust;
+    }
     let sel: Vec<Option<Vec<String>>> = paths
         .iter()
         .filter(|p| {
