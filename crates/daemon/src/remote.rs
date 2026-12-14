@@ -3844,6 +3844,8 @@ pub struct BatchOwner {
     /// A wait ends when no member has an open run among `runs` (not for the post-land tier,
     /// whose tasks have left landing already).
     pub watch: bool,
+    /// The project's name, to read its freeze for Land now.
+    pub project: String,
 }
 
 impl BatchOwner {

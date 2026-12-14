@@ -40,6 +40,7 @@ fn cover() -> BatchCover {
             tasks: vec![TaskId(1447)],
             runs: vec![],
             watch: false,
+            project: String::new(),
         })),
         held: None,
         pool: None,

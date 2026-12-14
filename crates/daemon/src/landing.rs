@@ -7282,6 +7282,7 @@ impl Runner {
             tasks: self.member_tasks.clone(),
             runs: self.member_runs.clone(),
             watch,
+            project: self.project().id.clone(),
         }))
     }
 
