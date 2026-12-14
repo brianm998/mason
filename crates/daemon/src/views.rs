@@ -2714,6 +2714,7 @@ impl<'a> Ctx<'a> {
                 duration_ms: phases.get(i + 1).map_or(end, |n| n.at).saturating_sub(p.at),
             })
             .collect();
+        let red_tests = crate::batch_red_tests::read(&self.d.store, id);
         let rows = self.d.store.batch_splits(id).unwrap_or_default();
         let frozen = self
             .d
@@ -2746,6 +2747,7 @@ impl<'a> Ctx<'a> {
             note: b.note.clone(),
             phases: timings,
             splits: split_tree(&rows),
+            red_tests,
             waiting_on,
             waiting_ms,
             members: line
