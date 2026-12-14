@@ -273,6 +273,8 @@ mod tests {
             ".mason/rules/unsigned-binary-copy.toml",
             ".mason/rules/caffeinate-user-active.toml",
             ".mason/rules/xcuitest-run.toml",
+            ".mason/rules/scratch-forget.toml",
+            ".mason/rules/foreign-process-kill.toml",
             "packaging/homebrew/mason.rb",
             ".gitignore",
             "clients/mascot.toml",

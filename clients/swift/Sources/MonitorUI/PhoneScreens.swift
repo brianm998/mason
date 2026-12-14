@@ -28,6 +28,7 @@ struct PhoneDetailScreen: View {
             case .usage: ProvidersPage(model: model, compact: true)
             case .health: HealthPage(model: model, compact: true)
             case .graph: TaskGraphPage(model: model, compact: true)
+            case .timeline: TimelinePage(model: model, compact: true)
             case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model, compact: true) }
             case .section(let name): SectionPage(model: model, name: name, compact: true)
             case .pipeline:

@@ -1065,15 +1065,24 @@ pub fn hop_room(
     task: Option<u64>,
     suite: &mason_testing::Suite,
     spoken_for: &dyn Fn(&str) -> u32,
+    displaces: &dyn Fn(&str) -> bool,
 ) -> Option<NodeRoom> {
     let mut f = facts_for(d, project, task, suite);
+    // A node whose units are all held is still a target for a request that `displaces` the
+    // work holding them (a landing batch): it queues there at its own rank.
+    let full = crate::nodes::rooms_with_full(d, project, Some(suite));
+    for n in full {
+        if displaces(&n.nid) && !f.nodes.iter().any(|x| x.nid == n.nid) {
+            f.nodes.push(n);
+        }
+    }
     if f.prefer_github || shared_stay(&f).is_some() || matches!(decide(&f), Place::Local { .. }) {
         return None;
     }
     let macos = suite.runs_on.as_ref().is_some_and(|r| r.contains("macos"));
     f.nodes.retain_mut(|n| {
         n.free = n.free.saturating_sub(spoken_for(&n.nid));
-        n.free > 0 && (!macos || crate::nodes::has_xcode(d, &n.nid))
+        (n.free > 0 || displaces(&n.nid)) && (!macos || crate::nodes::has_xcode(d, &n.nid))
     });
     best_node(&f.nodes).cloned()
 }

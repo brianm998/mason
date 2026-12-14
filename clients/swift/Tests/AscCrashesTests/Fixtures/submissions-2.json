@@ -1,0 +1,6 @@
+{"data":[
+ {"type":"betaFeedbackCrashSubmissions","id":"c-333","attributes":{"createdDate":"2026-12-01T08:00:00Z","comment":"Crash on launch","deviceModel":"iPhone15,4","osVersion":"26.0","buildBundleId":"com.brianm998.mason.ios"},"relationships":{"build":{"data":{"type":"builds","id":"b-3"}}}},
+ {"type":"betaFeedbackCrashSubmissions","id":"c-444","attributes":{"createdDate":"2026-12-11T08:00:00Z","comment":"other app","deviceModel":"iPhone15,4","osVersion":"26.0","buildBundleId":"com.example.other"},"relationships":{"build":{"data":{"type":"builds","id":"b-9"}}}}
+],
+"included":[{"type":"builds","id":"b-3","attributes":{"version":"3"}}],
+"links":{"self":"https://api.appstoreconnect.apple.com/v1/apps/6700000001/betaFeedbackCrashSubmissions?cursor=2"}}

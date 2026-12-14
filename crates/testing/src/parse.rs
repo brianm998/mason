@@ -29,6 +29,7 @@ pub fn parse(kind: ParserKind, text: &str, suite: &Suite) -> Result<Results, Str
 /// stderr (#778). Its reported time includes that wait, so the recorded time is the reported
 /// time minus the wait, for that test only. A wait longer than the time leaves 0.
 fn subtract_world_waits(mut cases: Vec<Case>, text: &str) -> Vec<Case> {
+    cases.extend(world_leaks(text));
     let mut waits: std::collections::BTreeMap<&str, u64> = Default::default();
     for l in text.lines() {
         let Some(rest) = l.trim().strip_prefix("mason-world-wait ") else {
@@ -51,6 +52,27 @@ fn subtract_world_waits(mut cases: Vec<Case>, text: &str) -> Vec<Case> {
         }
     }
     cases
+}
+
+/// A test that ran out of patience while every world slot was held by finished tests prints
+/// `mason-world-leak <test that leaked>`. Each such test is a failed case
+/// `world_slot_leak::<test>`, so the run goes red and names the leak instead of only being slow.
+fn world_leaks(text: &str) -> Vec<Case> {
+    let mut seen = std::collections::BTreeSet::new();
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("mason-world-leak "))
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && seen.insert(*n))
+        .map(|n| {
+            Case::fail(
+                format!("world_slot_leak::{n}"),
+                format!(
+                    "`{n}` finished without releasing its world slot (a forgotten Scratch?), so \
+                     later tests waited out their patience"
+                ),
+            )
+        })
+        .collect()
 }
 
 /// The cases a results-parser plugin answered with: `{"tests": [{"name", "passed"?, "status"?,
@@ -719,6 +741,22 @@ mod report_time {
         let r = parse(ParserKind::Regex, log, &suite()).unwrap();
         let got: Vec<_> = r.cases.iter().map(|c| (c.name.as_str(), c.ms)).collect();
         assert_eq!(got, [("a::b", Some(500)), ("a::c", Some(1000))]);
+    }
+
+    #[test]
+    fn a_world_leak_line_is_one_failed_test_naming_the_leaker() {
+        let log =
+            "test a::c ... ok <1.000s>\nmason-world-timeout 120000 a::d held by: a::b (130 s)\n\
+                   mason-world-leak a::b\nmason-world-leak a::b\n";
+        let r = parse(ParserKind::Regex, log, &suite()).unwrap();
+        assert_eq!(r.failed_names(), ["world_slot_leak::a::b"]);
+        assert_eq!(r.cases.len(), 2);
+        // Waits and timeouts alone leave the results as they were.
+        let log = "mason-world-wait 5 a::c\nmason-world-timeout 5 a::c held by: x (1 s)\n\
+                   test a::c ... ok <1.000s>\n";
+        let r = parse(ParserKind::Regex, log, &suite()).unwrap();
+        assert!(r.failed_names().is_empty());
+        assert_eq!(r.cases.len(), 1);
     }
 
     #[test]

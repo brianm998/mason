@@ -246,3 +246,126 @@ fn a_passing_tests_world_wait_reaches_the_log() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+/// Run as a child of the holder tests: with `MASON_HOLD_DIR` set, hold every slot (limit 2) from
+/// a thread named `holder::test` until stdin closes.
+#[test]
+fn holder_child() {
+    let Some(dir) = std::env::var_os("MASON_HOLD_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::thread::Builder::new()
+        .name("holder::test".into())
+        .spawn(move || {
+            let held: Vec<_> = (0..2).filter_map(|_| slots::try_take(&dir, 2)).collect();
+            println!("\nHELD {}", held.len());
+            let mut s = String::new();
+            let _ = std::io::stdin().read_line(&mut s);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Run as a child: claim with a short patience from a thread named `waiter::test`. With
+/// `MASON_LEAK=1`, first leak both slots from a thread named `leaker::test` that then ends.
+#[test]
+fn claimer_child() {
+    let Some(dir) = std::env::var_os("MASON_CLAIM_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    if std::env::var_os("MASON_LEAK").is_some() {
+        let d = dir.clone();
+        std::thread::Builder::new()
+            .name("leaker::test".into())
+            .spawn(move || {
+                for _ in 0..2 {
+                    std::mem::forget(slots::try_take(&d, 2).unwrap());
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    std::thread::Builder::new()
+        .name("waiter::test".into())
+        .spawn(move || {
+            let c = slots::claim(&dir, 2, std::time::Duration::from_millis(300));
+            assert!(c.held.is_none());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn claimer(dir: &std::path::Path, leak: bool) -> String {
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args([
+        "--exact",
+        "claimer_child",
+        "--test-threads=1",
+        "--nocapture",
+    ])
+    .env("MASON_CLAIM_DIR", dir);
+    if leak {
+        c.env("MASON_LEAK", "1");
+    }
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+#[test]
+fn a_timeout_names_the_tests_holding_the_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "holder_child", "--test-threads=1", "--nocapture"])
+        .env("MASON_HOLD_DIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    await_line(&mut holder, "HELD 2");
+    let err = claimer(dir.path(), false);
+    drop(holder.stdin.take());
+    let _ = holder.wait();
+    let line = err
+        .lines()
+        .find(|l| l.starts_with("mason-world-timeout "))
+        .unwrap_or_else(|| panic!("no timeout line in {err}"));
+    assert!(
+        line.contains(" waiter::test held by: holder::test ("),
+        "{line}"
+    );
+    // The holder is another, running process: nothing leaked.
+    assert!(!err.contains("mason-world-leak"), "{err}");
+}
+
+#[test]
+fn finished_holders_are_named_as_leaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = claimer(dir.path(), true);
+    assert!(err.contains("held by: leaker::test ("), "{err}");
+    assert!(
+        err.lines().any(|l| l == "mason-world-leak leaker::test"),
+        "{err}"
+    );
+}
+
+#[test]
+fn holder_lines_round_trip_through_the_lock_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = slots::try_take(dir.path(), 2).unwrap();
+    let hs = slots::holders(dir.path(), 2);
+    assert_eq!(hs.len(), 1);
+    assert_eq!(hs[0].pid, std::process::id());
+    let line = slots::timeout_line(7, "t", &hs, hs[0].since_ms + 5000);
+    assert!(
+        line.contains("held by: ") && line.ends_with("(5 s)"),
+        "{line}"
+    );
+    drop(h);
+    assert!(slots::holders(dir.path(), 2).is_empty());
+}

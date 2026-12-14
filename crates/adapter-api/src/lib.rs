@@ -286,6 +286,9 @@ impl SessionSpec {
 /// are never estimated.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TokenReport {
+    /// Input tokens not served from the cache. Cache reads are only in
+    /// `cache_read`; an adapter whose stream counts them in its input figure
+    /// subtracts them.
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub cache_read: Option<u64>,

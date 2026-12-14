@@ -61,6 +61,12 @@ pub enum Verdict {
 /// The batch's phases: forming, integrating, running suites, landing.
 const PHASES: u64 = 4;
 
+/// Whether every task of a batch is immune to testing (`flags`, one per task, true when the task
+/// has a `tests:all` debt). An empty batch is not.
+fn batch_all_immune(flags: &[bool]) -> bool {
+    !flags.is_empty() && flags.iter().all(|f| *f)
+}
+
 /// Does a red run's summary say it was cancelled (a run cut off is no verdict)?
 fn cancelled_summary(summary: &str) -> bool {
     let s = summary.to_ascii_lowercase();
@@ -7755,6 +7761,7 @@ impl Runner {
             tasks: self.member_tasks.clone(),
             runs: self.member_runs.clone(),
             watch,
+            project: self.project().id.clone(),
         }))
     }
 
@@ -10614,10 +10621,22 @@ impl Runner {
             .iter()
             .find(|s| s.kind == mason_definition::StepType::Test)
             .map_or("test", |s| s.name.as_str());
-        if sub.iter().any(|t| {
-            crate::suites::skip_for(&self.d, TaskId(t.id), "", test_step).is_some()
-                || crate::suites::immune(&self.d, TaskId(t.id)).is_some()
-        }) {
+        // Not when every task of the batch is immune (the owner's fast track, 2026-12-14,
+        // owner): the batch is verified by lint and the build floor alone, which is all a batch
+        // of just the subset gets, so nothing is lost by landing it ahead. Batch #1559 (32
+        // immune tasks) had five green sub-batches in 75 minutes and landed none of them.
+        let all_immune = batch_all_immune(
+            &active
+                .iter()
+                .map(|t| crate::suites::immune(&self.d, TaskId(t.id)).is_some())
+                .collect::<Vec<_>>(),
+        );
+        if !all_immune
+            && sub.iter().any(|t| {
+                crate::suites::skip_for(&self.d, TaskId(t.id), "", test_step).is_some()
+                    || crate::suites::immune(&self.d, TaskId(t.id)).is_some()
+            })
+        {
             return false;
         }
         // A task does not land ahead of a batch member it depends on.
@@ -10637,7 +10656,8 @@ impl Runner {
             }
         }
         let suites = self.suites_for(def, batch, a);
-        !suites.is_empty() || self.cfg.mode.uses_candidate_ref()
+        // An immune batch runs no suite: lint and the build floor are its verification.
+        all_immune || !suites.is_empty() || self.cfg.mode.uses_candidate_ref()
     }
 
     /// Promote a subset of a red batch that passed its split (#1396). Only when the split run
@@ -10669,6 +10689,12 @@ impl Runner {
             return None;
         }
         let suites = self.suites_for(def, batch, a);
+        let all_immune = batch_all_immune(
+            &active
+                .iter()
+                .map(|t| crate::suites::immune(&self.d, TaskId(t.id)).is_some())
+                .collect::<Vec<_>>(),
+        );
         let outside = self.cfg.mode.uses_candidate_ref();
         // The same boundary a whole batch passes: verified, nothing promoted yet.
         self.point("batch_verified");
@@ -10739,7 +10765,10 @@ impl Runner {
                     return false;
                 }
             }
-            owed.borrow_mut().extend(suites.iter().cloned());
+            // An immune batch ran no suite; its tests:all debts say what is owed (as at promotion).
+            if !all_immune {
+                owed.borrow_mut().extend(suites.iter().cloned());
+            }
             true
         };
         // The base the half is pushed onto, read just before the push (decision 1401).
@@ -12582,6 +12611,13 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_batch_is_all_immune_only_when_every_task_is() {
+        assert!(super::batch_all_immune(&[true, true]));
+        assert!(!super::batch_all_immune(&[true, false]));
+        assert!(!super::batch_all_immune(&[]));
+    }
+
     fn lane_map() -> (mason_testing::ImpactMap, Vec<String>) {
         let e = |g: &str, v: &[&str]| (g.to_string(), v.iter().map(|s| s.to_string()).collect());
         let m = mason_testing::ImpactMap {
