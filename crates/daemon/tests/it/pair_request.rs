@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Phone-initiated pairing: a request over the LAN router is held, the owner allows it over the
-//! main API, the held connection returns an ordinary code, the code pairs once and the token
-//! works. A second source never sees the first one's code; deny and a viewer's try give none.
+//! main API and the held connection is told to scan the QR code on the owner's monitor. No code
+//! goes back over it. Deny and a viewer's try give nothing either.
 
 use crate::support::*;
 use axum::body::Body;
@@ -73,7 +73,7 @@ async fn allow(d: &Arc<Daemon>, id: u64, role: &str) -> u16 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn allow_returns_one_code_to_the_asking_connection_only() {
+async fn allow_tells_the_asking_connection_to_scan_and_sends_no_code() {
     let s = Scratch::new("true", json!({"steps": {}}));
     let d = start(&s);
     let first = ask(&d, "10.0.0.2", "Ann's phone");
@@ -102,9 +102,10 @@ async fn allow_returns_one_code_to_the_asking_connection_only() {
     assert_eq!(allow(&d, ids[0], "owner").await, 200);
     let (status, got) = first.await.unwrap();
     assert_eq!(status, 200);
-    let code = got["code"].as_str().unwrap().to_string();
+    assert_eq!(got["allowed"], true);
+    assert_eq!(got["scan"], true);
     assert_eq!(got["role"], "owner");
-    assert_eq!(code.len(), 8);
+    assert!(got["code"].is_null());
     // Deciding it twice finds nothing.
     assert_eq!(allow(&d, ids[0], "owner").await, 404);
 
@@ -121,43 +122,17 @@ async fn allow_returns_one_code_to_the_asking_connection_only() {
     assert_eq!(status, 403);
     assert!(got["code"].is_null());
     waiting(&d, 0);
-
-    // The code pairs once, and the token works on the guarded routes.
-    let (status, paired) = send(
-        &d,
-        "10.0.0.2",
-        "/pair",
-        "",
-        json!({"code": code, "name": "Ann"}),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let token = paired["token"].as_str().unwrap();
-    let again = send(&d, "10.0.0.2", "/pair", "", json!({"code": code})).await;
-    assert_eq!(again.0, 400);
-    let app = mason_daemon::lan::router(d.clone());
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/status")
-                .header("authorization", format!("Bearer {token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status().as_u16(), 200);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_pending_request_per_source_and_five_overall() {
+async fn one_pending_request_per_source_and_three_a_minute() {
     let s = Scratch::new("true", json!({"steps": {}}));
     let d = start(&s);
     let _a = ask(&d, "10.0.0.2", "a");
     waiting(&d, 1);
     let (status, _) = send(&d, "10.0.0.2", "/pair/request", "", json!({"name": "b"})).await;
     assert_eq!(status, 429);
-    let _held: Vec<Held> = ["10.0.1.1", "10.0.1.2", "10.0.1.3", "10.0.1.4"]
+    let _held: Vec<Held> = ["10.0.1.1", "10.0.1.2"]
         .into_iter()
         .enumerate()
         .map(|(i, ip)| {
@@ -166,7 +141,8 @@ async fn one_pending_request_per_source_and_five_overall() {
             h
         })
         .collect();
-    let (status, _) = send(&d, "10.0.2.1", "/pair/request", "", json!({"name": "six"})).await;
+    // The fourth new request inside a minute is refused at once.
+    let (status, _) = send(&d, "10.0.2.1", "/pair/request", "", json!({"name": "four"})).await;
     assert_eq!(status, 429);
 }
 

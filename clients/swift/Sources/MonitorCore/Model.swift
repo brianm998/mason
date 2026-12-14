@@ -121,6 +121,9 @@ public final class MonitorModel {
     public var lanStatus: LanStatus?
     public var devices: DeviceList?
     public var pairOffer: PairOffer?
+    /// Set when this monitor's Allow on a pairing request succeeded: the role the "Pair a device"
+    /// sheet opens with, over the code this monitor then issues. Nil when no such sheet is open.
+    public var pairSheetRole: String?
     public var devicesNotice: String?
     /// The high-frequency state (last sequence number, live log, clock offset) lives in its own
     /// object, so a change to it redraws only the views that show it, never the sidebar rows.
@@ -1450,6 +1453,8 @@ public final class MonitorModel {
         raw("POST", "/pair/codes", json: "{\"role\":\"\(role)\"}", id: "pair-code")
     }
     public func closePairing() { pairOffer = nil }
+    /// The sheet a pairing request's Allow opened was dismissed.
+    public func closePairSheet() { pairSheetRole = nil; pairOffer = nil }
     public func revokeDevice(_ id: UInt64) {
         devicesNotice = nil
         raw("POST", "/devices/\(id)/revoke", json: "{}", id: "device-revoke:\(id)")
@@ -1980,6 +1985,15 @@ public final class MonitorModel {
         if r.id == "settings", r.ok { settings = SettingsSnapshot(json: r.json) }
         if r.id == "lan", r.ok { lanStatus = LanStatus(json: r.json) }
         if r.id == "devices", r.ok { devices = DeviceList(json: r.json) }
+        if r.id.hasPrefix("pair-allow:") {
+            if r.ok {
+                // The request is a doorbell: this monitor makes the code and shows the QR.
+                let role = String(r.id.dropFirst("pair-allow:".count))
+                pairSheetRole = role == "owner" ? "owner" : "viewer"
+                issuePairCode(role: pairSheetRole ?? "viewer")
+            } else { devicesNotice = r.error }
+        }
+        if r.id == "pair-mute" { devicesNotice = r.ok ? PairRequest.mutedNotice : r.error }
         if r.id == "pair-code" {
             if r.ok {
                 pairOffer = PairOffer(json: r.json, nowMs: UInt64(Date().timeIntervalSince1970 * 1000))
