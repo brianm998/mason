@@ -457,9 +457,24 @@ mod tests {
     }
 
     #[test]
-    fn the_placeholder_is_an_error_and_http_is_refused() {
+    fn the_placeholder_is_never_a_key() {
+        const K: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        // A placeholder pin is an error now (#2417), not "unsigned allowed".
         assert!(trusted_key(None, PUBKEY_PLACEHOLDER, "https://x").is_err());
+        assert!(trusted_key(None, PUBKEY_PLACEHOLDER, "file:///tmp/r").is_err());
+        assert!(trusted_key(Some(PUBKEY_PLACEHOLDER), K, "file:///tmp/r").is_err());
+        assert!(trusted_key(Some("RWshort"), K, "file:///tmp/r").is_err());
         assert!(trusted_key(None, "garbage", "https://x").is_err());
+        assert_eq!(trusted_key(None, K, "https://x"), Ok(Some(K.to_string())));
+        assert_eq!(
+            trusted_key(Some(K), PUBKEY_PLACEHOLDER, "file:///tmp/r"),
+            Ok(Some(K.to_string()))
+        );
+        assert!(trusted_key(Some("  "), PUBKEY_PLACEHOLDER, "file:///tmp/r").is_err());
+    }
+
+    #[test]
+    fn http_is_refused_for_the_release_api() {
         assert!(scheme_of("http://x").is_err());
         assert_eq!(scheme_of("https://x"), Ok("https"));
         assert_eq!(scheme_of("file:///x"), Ok("file"));

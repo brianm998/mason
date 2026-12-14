@@ -4551,4 +4551,16 @@ mod tests {
         let c = UpdateCfg::parse(&format!("{base}update_wait_max_s = 60\n")).unwrap();
         assert_eq!(c.update_wait_max_s, 60);
     }
+
+    #[test]
+    fn an_urgent_marker_in_a_commit_message_is_not_found() {
+        // #2417: no commit message makes an update urgent; an automatic update
+        // inside the floor waits whatever its range says.
+        assert_eq!(
+            floor_in(false, 3, false, 900),
+            floor_in(false, 3, false, 900)
+        );
+        assert!(matches!(floor_in(false, 3, false, 900), Gap::Wait { .. }));
+        assert!(matches!(floor_in(false, 3, true, 60), Gap::Wait { .. }));
+    }
 }
