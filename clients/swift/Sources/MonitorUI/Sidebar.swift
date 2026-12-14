@@ -115,6 +115,7 @@ struct SidebarPane: View {
         switch p {
         case .landing: return "arrow.down.to.line"
         case .releases: return "shippingbox"
+        case .timeline: return "chart.bar.xaxis"
         case .usage: return "gauge"
         case .pipeline: return "point.3.connected.trianglepath.dotted"
         case .settings: return "gearshape"

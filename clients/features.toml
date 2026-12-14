@@ -1255,11 +1255,11 @@ platform_reason = "The Compose Landed page is task #2141 (Compose todo); Android
 
 [feature.task-timeline-page]
 description = "The Timeline page (ViewKind TIMELINE): time left to right, tasks packed into rows, each bar coloured by state for as long as the task was in it; hover (tap on phones) gives task, state and length; a state filter hides states; a landed badge ends a landed task and frees its row."
-swift = "todo"
+swift = "done"
 compose = "todo"
-ios = "todo"
+ios = "done"
 android = "todo"
-platform_reason = "The daemon view is #2620; the Swift page is #2621 and the Compose page is #2622, the phone apps follow them"
+platform_reason = "The daemon view is #2620 and the Swift page (macOS and iOS) is #2621; the Compose page is #2622 and Android follows it"
 android_reason = "The Compose page is #2622; Android follows it"
 
 [feature.new-project]
