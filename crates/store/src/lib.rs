@@ -401,6 +401,25 @@ pub struct BatchRow {
     pub base_tip: String,
 }
 
+/// The CI ref, floor and run a batch waited on for a commit (#2616).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiRecord {
+    pub ref_name: String,
+    pub floor: u64,
+    /// Empty until the trigger named the run.
+    pub run: String,
+}
+
+/// A member a batch held back: `deferred` to the next batch or `ejected` (sent back).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldBackRow {
+    pub task: u64,
+    pub kind: String,
+    pub files: String,
+    /// The batch-mates it conflicts with, `#1, #2`.
+    pub mates: String,
+}
+
 /// What a batch in its first verification kept so a restarted daemon can reopen it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeRow {
@@ -4573,11 +4592,96 @@ impl Store {
         })
     }
 
+    /// Keep the CI ref, floor and run a batch waits on for the commit `sha` (#2616), so a batch
+    /// reopened after a restart finds the run again. `run` is empty until the trigger names it.
+    pub fn put_batch_ci(
+        &self,
+        batch: u64,
+        sha: &str,
+        ref_name: &str,
+        floor: u64,
+        run: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (s, n, r) = (sha.to_string(), ref_name.to_string(), run.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO batch_ci(batch, sha, ref_name, floor, run, at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![batch as i64, s, n, floor as i64, r, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// What [`Store::put_batch_ci`] kept for the batch's commit `sha`.
+    pub fn batch_ci(&self, batch: u64, sha: &str) -> Result<Option<CiRecord>, StoreError> {
+        let s = sha.to_string();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT ref_name, floor, run FROM batch_ci WHERE batch = ?1 AND sha = ?2",
+                params![batch as i64, s],
+                |r| {
+                    Ok(CiRecord {
+                        ref_name: r.get(0)?,
+                        floor: r.get::<_, i64>(1)? as u64,
+                        run: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Replace the members a batch held back (kind `deferred` or `ejected`), with the files and
+    /// the batch-mates they conflict with (#2616).
+    pub fn put_batch_held_back(&self, batch: u64, rows: &[HeldBackRow]) -> Result<(), StoreError> {
+        let rows = rows.to_vec();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM batch_held_back WHERE batch = ?1",
+                params![batch as i64],
+            )?;
+            for r in &rows {
+                c.execute(
+                    "INSERT OR REPLACE INTO batch_held_back(batch, task, kind, files, mates) VALUES (?1,?2,?3,?4,?5)",
+                    params![batch as i64, r.task as i64, r.kind, r.files, r.mates],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What [`Store::put_batch_held_back`] kept for a batch, by task.
+    pub fn batch_held_back(&self, batch: u64) -> Result<Vec<HeldBackRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT task, kind, files, mates FROM batch_held_back WHERE batch = ?1 ORDER BY task",
+            )?;
+            let rows = st.query_map(params![batch as i64], |r| {
+                Ok(HeldBackRow {
+                    task: r.get::<_, i64>(0)? as u64,
+                    kind: r.get(1)?,
+                    files: r.get(2)?,
+                    mates: r.get(3)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     /// Forget the resume rows of batches that are finished (or gone).
     pub fn prune_batch_resume(&self) -> Result<(), StoreError> {
         self.write(|c| {
             c.execute(
                 "DELETE FROM batch_resume WHERE batch NOT IN (SELECT id FROM batches WHERE finished_at IS NULL)",
+                [],
+            )?;
+            c.execute(
+                "DELETE FROM batch_ci WHERE batch NOT IN (SELECT id FROM batches WHERE finished_at IS NULL)",
+                [],
+            )?;
+            c.execute(
+                "DELETE FROM batch_held_back WHERE batch NOT IN (SELECT id FROM batches WHERE finished_at IS NULL)",
                 [],
             )
             .map(|_| ())

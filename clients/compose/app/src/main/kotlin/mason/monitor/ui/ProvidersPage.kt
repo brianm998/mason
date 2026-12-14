@@ -462,7 +462,7 @@ private fun ProviderCardView(
                 )
                 Text(ProviderLevels.symbol(level), style = theme.body(color = band), modifier = Modifier.testTag("providers:level:${card.name}"))
                 if (model.canAct) {
-                    Pill(if (card.paused) "Resume" else "Pause", modifier = Modifier.testTag("providers:pause:${card.name}")) {
+                    NamedPill(model, "provider", card.name, if (card.paused) "Resume" else "Pause", modifier = Modifier.testTag("providers:pause:${card.name}")) {
                         if (card.paused) model.resumeProvider(card.name) else model.pauseProvider(card.name)
                     }
                 }
