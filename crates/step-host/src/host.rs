@@ -74,6 +74,28 @@ fn lock(s: &Shared) -> std::sync::MutexGuard<'_, St> {
     s.m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The `MASON_*` variables that steer a gate: which tests run, whether a run counts as a task's,
+/// the budget and the result files. Only the daemon sets them for a child, in its `env`; a value
+/// that reaches the host from the launcher's own environment is removed, so a step, a shell
+/// profile or the daemon's parent cannot turn a gate off (#2641).
+pub const PINNED_ENV: &[&str] = &[
+    "MASON_TASK",
+    "MASON_TASK_CACHE",
+    "MASON_STEP",
+    "MASON_ATTEMPT",
+    "MASON_HELD",
+    "MASON_RESULT_FILE",
+    "MASON_PROGRESS_FILE",
+    "MASON_TESTS_ALREADY_RAN",
+    "MASON_EXIT_IN_CHECK",
+    "MASON_EXIT_CACHE",
+    "MASON_EXIT_TREE_KEY",
+    "MASON_EXIT_SCRIPT_LIMIT_S",
+    "MASON_RUN_BUDGET_S",
+    "MASON_RUN_BUDGET_MARGIN_S",
+    "MASON_RUN_BUDGET_FLOOR_S",
+];
+
 pub fn run(cfg: HostConfig) -> io::Result<()> {
     // Our own session: no controlling terminal, and the launcher's death or
     // terminal closing can't signal us. Fails harmlessly if already a leader.
@@ -108,6 +130,9 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
     }
     if cfg.clear_env {
         cmd.env_clear();
+    }
+    for k in PINNED_ENV {
+        cmd.env_remove(k);
     }
     cmd.envs(cfg.env.iter().map(|(k, v)| (k, v)));
     let spawned = process::spawn_group(&mut cmd);

@@ -1287,6 +1287,7 @@ fn run_slowdown(
         });
     let contract =
         ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+    contract.set_task_less();
     crate::statetools::attach(&contract, d);
     let sock = format!("slow{}-{now}", f.id);
     if contract
@@ -1964,7 +1965,8 @@ pub fn record_cause(d: &Arc<Daemon>, primary: TaskId, mut a: Value) -> Option<u6
         no_code_change: rec_args["no_code_change"].as_bool().unwrap_or(false),
         applied_recently: recent,
         auto_retry_pending: crate::autoretry::pending(d, t),
-        card_only: challenged,
+        // An option the owner acts on is never applied by itself (task 2511).
+        card_only: challenged || crate::diagnose::recommended_who(&a).owner_acts(),
         // A cause speaks for several tasks: a repair of one branch is for the task's own session.
         repaired_before: true,
         red_base_safe: plan == crate::diagnose::RedBase::Whole,
