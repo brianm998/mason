@@ -42,4 +42,36 @@ class PairRequestTest {
         assertEquals(60, PairRequest.cleanName("x".repeat(100)).length)
         assertEquals("device", PairRequest.cleanName("\n"))
     }
+
+    @Test fun anAnswerWithACodeIsNeverUsed() {
+        assertEquals(PairRequest.Answer.UpdateNeeded, PairRequest.answer("""{"code":"12345678","role":"owner"}"""))
+        assertEquals(PairRequest.Answer.UpdateNeeded, PairRequest.answer("""{"allowed":true,"scan":true,"code":"12345678"}"""))
+        assertEquals(PairRequest.Answer.Allowed("owner"), PairRequest.answer("""{"allowed":true,"scan":true,"role":"owner"}"""))
+        assertNull(PairRequest.answer("{}"))
+    }
+
+    @Test fun allowIssuesACodeAndOpensTheDialogWithTheChosenRole() {
+        val m = MonitorModel(MemoryPreferences())
+        m.isOwner = true
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        m.allowPairRequest(7, "viewer")
+        assertNull(m.pairSheetRole, "not before the daemon says the allow worked")
+        m.apply(ServerMessage(result = CommandResult(id = sent.last().id, ok = true, json = """{"allowed":7,"role":"viewer"}""")))
+        assertEquals("viewer", m.pairSheetRole)
+        assertEquals("/pair/codes", sent.last().raw!!.path)
+        assertEquals("{\"role\":\"viewer\"}", sent.last().raw!!.json)
+        m.closePairSheet()
+        assertNull(m.pairSheetRole)
+    }
+
+    @Test fun theMuteButtonSendsOneHour() {
+        val m = MonitorModel(MemoryPreferences())
+        m.isOwner = true
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        m.mutePairRequests()
+        assertEquals("/pair/requests/mute", sent[0].raw!!.path)
+        assertEquals("{\"minutes\":60}", sent[0].raw!!.json)
+    }
 }

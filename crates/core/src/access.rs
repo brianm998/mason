@@ -548,6 +548,11 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 impl Pairing {
+    /// How many codes wait to be used.
+    pub fn waiting(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Record a new code (made by the caller). Issuing starts the per-code miss total again.
     pub fn issue(&mut self, code: String, role: Role, now_ms: u64) {
         self.pending

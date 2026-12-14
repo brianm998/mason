@@ -982,6 +982,7 @@ s2750.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&
 s2751.sh	e2e	-	3 report(s), newest first ;; No crash log came ;; ios-dsyms-7	n	n	-	-
 s2752.sh	e2e	-	-	n	n	-	-
 s2754.sh	text-lint	-	Xcode_\*.app ;; show-sdk-version ;; ITMS-90725 ;; ::warning::	n	n	-	-
+s2755.sh	e2e	-	"scan":true ;; "allowed":true ;; $root/d.json	y	n	-	-
 s2760.sh	cargo+text	-p mason-daemon --test it -- split_delta_after_early_land::	fn base_moved_only_by_early ;; the base moved only by	n	n	-	-
 s2768.sh	e2e	-	^NONE$	n	n	-	-
 s2772.sh	cargo-manifest	-p mason-daemon --test it landing_env_wait::lint_lands_after_two_placements_find_no_room	-	n	n	-	-
