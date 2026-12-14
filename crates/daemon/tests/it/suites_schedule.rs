@@ -351,7 +351,7 @@ fn the_default_runs_the_test_steps_suites_and_the_run_waits_behind_every_task() 
 fn with_remote_on_the_run_goes_to_github_and_holds_no_local_compile_slot() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("ran");
-    let (url, requests) = crate::landing::silent_github();
+    let (url, requests, _server) = crate::landing::silent_github();
     std::env::set_var("MASON_T783_TOKEN", "x");
     let extra = format!(
         "[remote_runs]\nkind = \"github-actions\"\napi = \"{url}\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T783_TOKEN\"\nruns_on = \"macos-14\"\n"

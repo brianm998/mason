@@ -213,7 +213,7 @@ struct Tool {
         let c = card()!
         print("card: \(c.ask)")
         print("option \(o): \(c.options[o - 1].label) [\(OwnerStepsRules.marker(c.options[o - 1]) ?? "no steps")]")
-        guard model.openInstructions(task: t, card: c, option: o - 1) else { fail("option \(o) has no steps, so no dialog opens") }
+        guard model.openInstructions(task: t, card: c, option: o - 1) else { fail("option \(o) is MASON's own work, so no dialog opens") }
         var s = model.instructions!
         print("dialog: version \(s.version), \(s.steps.count) steps, done enabled: \(s.canSend)")
         // The second step does not change in the revision, so its tick must survive it.
