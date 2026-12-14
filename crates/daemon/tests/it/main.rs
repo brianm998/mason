@@ -65,6 +65,7 @@ mod ci_watch;
 mod circling;
 mod client_light_checks;
 mod command_schedule;
+mod conflict_prediction;
 mod coordinator_only;
 mod coordinator_schedules;
 mod covmap_job;

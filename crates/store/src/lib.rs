@@ -6935,6 +6935,63 @@ impl Store {
         })
     }
 
+    /// The cached trial merges of waiting tasks against `base_tip`: `(head_a, head_b, files)`.
+    pub fn conflict_predictions(
+        &self,
+        base_tip: &str,
+    ) -> Result<Vec<(String, String, Vec<String>)>, StoreError> {
+        let base_tip = base_tip.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT head_a, head_b, files FROM conflict_predictions WHERE base_tip = ?1",
+            )?;
+            let rows = st.query_map(params![base_tip], |r| {
+                let files: String = r.get(2)?;
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    files.lines().map(String::from).collect(),
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Remember a trial merge (replacing an older answer for the same key).
+    pub fn put_conflict_prediction(
+        &self,
+        head_a: &str,
+        head_b: &str,
+        base_tip: &str,
+        files: &[String],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (a, b, t, f) = (
+            head_a.to_string(),
+            head_b.to_string(),
+            base_tip.to_string(),
+            files.join("\n"),
+        );
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO conflict_predictions (head_a, head_b, base_tip, files, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![a, b, t, f, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Forget predictions older than `before_ms`.
+    pub fn prune_conflict_predictions(&self, before_ms: u64) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM conflict_predictions WHERE at < ?1",
+                params![before_ms as i64],
+            )
+        })
+    }
+
     pub fn clear_landing_flag(&self, task: u64) -> Result<(), StoreError> {
         self.write(move |c| {
             c.execute(
