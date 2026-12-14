@@ -223,6 +223,7 @@ public final class MonitorConnection {
         case .task(let id): views.append(.taskDetail); taskId = id
         case .landing: views.append(.landing)
         case .landed: views.append(.landed)
+        case .timeline: views.append(.timeline)
         case .releases: views.append(.releases)
         case .release(let id): views.append(.release); releaseId = id
         case .downloads: views.append(.downloads)
@@ -247,6 +248,7 @@ public final class MonitorConnection {
         s.release = releaseId
         s.editorStep = model.editorStep
         s.cpuSpanMs = model.cpu.span.ms
+        s.timelineSpanMs = model.timelineSpanMs
         s.rowBodies = model.search.wantsRowBodies
         s.diskSpanMs = model.disk.span.ms
         s.session = model.ownerSessionDialog ?? 0
