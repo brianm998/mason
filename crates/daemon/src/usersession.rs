@@ -1359,18 +1359,21 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
             )
         }),
-        // A planning session reads the new repository itself and changes nothing in it.
-        None if s.kind == crate::newproject_plan::KIND => s
-            .project
-            .and_then(|p| d.project(ProjectId(p)).cloned())
-            .map(|p| {
-                let wt = p.path.clone();
+        // A planning session reads the new repository itself and changes nothing in it; like
+        // the design chat it borrows the agent settings of MASON's own (or the first) project.
+        None if s.kind == crate::newproject_plan::KIND => {
+            let repo = s
+                .project
+                .and_then(|p| d.project(ProjectId(p)))
+                .map(|p| p.path.clone());
+            crate::newproject::host_project(d).zip(repo).map(|(p, wt)| {
                 (
                     p,
                     wt,
                     Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
                 )
-            }),
+            })
+        }
         None if s.kind == crate::release_setup::KIND => crate::release_setup::project_of(d, &s)
             .map(|p| {
                 let wt = crate::release_setup::checkout(d, id, &p);
