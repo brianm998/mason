@@ -178,6 +178,7 @@ mod landing_yield;
 mod learning;
 mod lease_pid;
 mod lease_refusal;
+mod ledger_rerun_durable;
 mod limits;
 mod live_tokens;
 mod llm_policy;

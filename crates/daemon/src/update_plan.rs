@@ -381,13 +381,15 @@ pub struct Cost {
     pub test_steps: u32,
     /// Landing batches that are running.
     pub batches: u32,
+    /// Known-red ledger re-runs that are dispatched and running.
+    pub ledger_reruns: u32,
     /// An exclusive request is running.
     pub exclusive: bool,
 }
 
 impl Cost {
     pub fn total(&self) -> u32 {
-        self.checks_no_replay + self.test_steps + self.batches
+        self.checks_no_replay + self.test_steps + self.batches + self.ledger_reruns
     }
 
     /// "3 checks would start over, 1 test step is mid-suite".
@@ -413,6 +415,12 @@ impl Cost {
             v.push(format!(
                 "{} running",
                 pl(self.batches, "landing batch is", "landing batches are")
+            ));
+        }
+        if self.ledger_reruns > 0 {
+            v.push(format!(
+                "{} running",
+                pl(self.ledger_reruns, "ledger re-run is", "ledger re-runs are")
             ));
         }
         v.join(", ")
@@ -570,6 +578,7 @@ pub fn decide(cfg: &AutoCfg, i: &DecideInput) -> Verdict {
 pub struct InFlight {
     checks_no_replay: AtomicUsize,
     test_steps: AtomicUsize,
+    ledger_reruns: AtomicUsize,
 }
 
 impl InFlight {
@@ -577,12 +586,18 @@ impl InFlight {
         InFlight {
             checks_no_replay: AtomicUsize::new(0),
             test_steps: AtomicUsize::new(0),
+            ledger_reruns: AtomicUsize::new(0),
         }
     }
 
     /// Held while a `run_check` call runs; only one without a call id counts (#1051).
     pub fn check(&'static self, has_call_id: bool) -> Option<Guard> {
         (!has_call_id).then(|| Guard::new(&self.checks_no_replay))
+    }
+
+    /// Held while a dispatched ledger re-run runs.
+    pub fn ledger_rerun(&'static self) -> Guard {
+        Guard::new(&self.ledger_reruns)
     }
 
     /// Held while a test step runs its suites.
@@ -619,6 +634,11 @@ pub fn check_started(has_call_id: bool) -> Option<Guard> {
     IN_FLIGHT.check(has_call_id)
 }
 
+/// A dispatched ledger re-run, counted until the guard drops.
+pub fn ledger_rerun_started() -> Guard {
+    IN_FLIGHT.ledger_rerun()
+}
+
 pub fn test_step_started() -> Guard {
     IN_FLIGHT.test_step()
 }
@@ -629,6 +649,7 @@ pub fn cost_now(d: &Daemon) -> Cost {
         checks_no_replay: IN_FLIGHT.checks_no_replay.load(Ordering::SeqCst) as u32,
         test_steps: IN_FLIGHT.test_steps.load(Ordering::SeqCst) as u32,
         batches: d.landing.busy_projects().len() as u32,
+        ledger_reruns: IN_FLIGHT.ledger_reruns.load(Ordering::SeqCst) as u32,
         exclusive: d.broker.exclusive_running(),
     }
 }
@@ -1791,6 +1812,7 @@ mod tests {
             checks_no_replay: 3,
             test_steps: 2,
             batches: 1,
+            ledger_reruns: 0,
             exclusive: false,
         };
         assert_eq!(
