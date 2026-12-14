@@ -127,13 +127,21 @@ impl FakeHost {
                 );
             }
         }
-        let work = self.dir.join("work").join(sha);
+        // A directory of its own per call, so overlapping calls for one sha cannot remove
+        // each other's tree.
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let uniq = format!(
+            "{sha}-{}-{}",
+            std::process::id(),
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let work = self.dir.join("work").join(&uniq);
         let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::create_dir_all(&work);
         use mason_platform::shell::shell_command;
         // Materialise the tree with git alone (no tar, no shell): a temporary index kept
         // outside the work tree.
-        let index = self.dir.join("work").join(format!("{sha}.index"));
+        let index = self.dir.join("work").join(format!("{uniq}.index"));
         let git_in = |args: &[&str]| -> bool {
             Command::new("git")
                 .arg("--git-dir")
@@ -156,10 +164,11 @@ impl FakeHost {
         } else {
             None
         };
-        // A run that could not happen is not a red result: do not remember it.
+        // A run that could not happen is not a red result: do not remember it, and report it
+        // as pending so the caller asks again.
         let Some(o) = out else {
             let _ = std::fs::remove_dir_all(&work);
-            return (Checks::Red, vec![]);
+            return (Checks::Pending, vec![]);
         };
         let ok = o.status.success();
         let text = String::from_utf8_lossy(&o.stdout).to_string();
@@ -553,5 +562,51 @@ impl BuildSystemAdapter for CommandCi {
 
     fn doctor(&self, _repo: &Path) -> Vec<Problem> {
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod checks_of_tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_could_not_happen_is_pending_and_not_remembered() {
+        let t = tempfile::tempdir().unwrap();
+        let remote = t.path().join("remote.git");
+        let dir = t.path().join("host");
+        std::fs::create_dir_all(&dir).unwrap();
+        git(t.path(), &["init", "--bare", remote.to_str().unwrap()]).unwrap();
+        let host = FakeHost {
+            dir: dir.clone(),
+            remote: remote.clone(),
+            checks_cmd: Some("true".into()),
+            require_approval: false,
+            merge_queue: false,
+        };
+        // The commit is not in the host yet: the tree cannot be archived.
+        let missing = "0123456789012345678901234567890123456789";
+        assert_eq!(host.checks_of(missing).0, Checks::Pending);
+        assert!(!dir.join("checks").join(format!("{missing}.json")).exists());
+        // Once the commit exists, the same call is green and remembered.
+        let sha = {
+            let o = Command::new("git")
+                .args(["--git-dir"])
+                .arg(&remote)
+                .args([
+                    "commit-tree",
+                    "-m",
+                    "x",
+                    "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                ])
+                .env("GIT_AUTHOR_NAME", "a")
+                .env("GIT_AUTHOR_EMAIL", "a@b")
+                .env("GIT_COMMITTER_NAME", "a")
+                .env("GIT_COMMITTER_EMAIL", "a@b")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(host.checks_of(&sha).0, Checks::Green);
+        assert!(dir.join("checks").join(format!("{sha}.json")).exists());
     }
 }
