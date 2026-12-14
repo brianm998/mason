@@ -4742,6 +4742,31 @@ fn failure_tail(output: &str, tests: &[String]) -> String {
     tail(output, 30)
 }
 
+/// `tail` with each failing exit script's first output line next to its name, so a reader can tell
+/// an outage from a real red without the whole log.
+fn with_first_errors(tail: String, output: &str, tests: &[String]) -> String {
+    let lines: Vec<String> = tests
+        .iter()
+        .filter_map(|t| {
+            let block = crate::net::script_block(output, t);
+            let first = block
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())?
+                .chars()
+                .take(200)
+                .collect::<String>();
+            Some(format!("{t}: {first}"))
+        })
+        .take(20)
+        .collect();
+    if lines.is_empty() {
+        tail
+    } else {
+        format!("{}\n{tail}", lines.join("\n"))
+    }
+}
+
 /// How each of `tests` failed: `(test, first error)`. The message of the parsed failure when it
 /// says more than "failed", else the first error in the test's own `---- name stdout ----`
 /// block (a panic line is joined with the message under it). Empty when none can be read.
@@ -4816,7 +4841,7 @@ fn record_known_red(
     let Some(pid) = who.d.project_id_by_name(&who.project) else {
         return String::new();
     };
-    let tail = failure_tail(output, tests);
+    let tail = with_first_errors(failure_tail(output, tests), output, tests);
     let seen = crate::basecheck::Seen {
         project: pid,
         project_name: &who.project,
@@ -4828,7 +4853,7 @@ fn record_known_red(
         run: ran_on.filter(|r| r.contains("GitHub")),
         follows: None,
     };
-    let fixes = crate::basecheck::record_red_with_errors(&who.d, &suite.name, &seen, tests, errors);
+    let fixes = crate::basecheck::record_red_in(&who.d, &suite.name, &seen, tests, errors, output);
     let named: Vec<String> = fixes
         .iter()
         .filter_map(|(t, f)| f.as_ref().map(|f| format!("{t}: {}", f.text())))
