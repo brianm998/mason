@@ -290,7 +290,7 @@ uses = {}
 # #2729: one `exit_census_row::<script>` test per exit script, so a task that adds a script without a
 # census row fails on its own name (the base-red excusal is by name). A file scan: always runs whole.
 [suite.exit-census]
-command = '''if out=$(bash "${MASON_GATES:-.}/scripts/check-exit-census.sh" 2>&1); then printf '%s\n' "$out"; else printf '%s\n' "$out" | grep -v ' \.\.\. ok$'; echo "fix: python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv"; exit 1; fi'''
+command = '''if out=$(bash "${MASON_GATES:-.}/scripts/check-exit-census.sh" 2>&1); then printf '%s\n' "$out"; else printf '%s\n' "$out" | grep -v ' \.\.\. ok$'; echo "fix: regenerate the census with the generator command named above"; exit 1; fi'''
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
