@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# s2767: two branches that each add a census row fold clean under one header; census.tsv is
+# listed under [resolve] sorted_rows in the landing definition.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+grep -q '^sorted_rows *= *\["docs/exit-scripts/census.tsv"\]' .mason/landing.toml \
+  || { echo "FAIL: census.tsv not under sorted_rows"; exit 1; }
+cargo test -q -p mason-landing --test resolve -- census_rows_added_on_both_sides # guard-ok: fixed filter
+cargo test -q -p mason-landing --lib -- resolve::tests::census # guard-ok: fixed filter
+echo "s2767 OK"
