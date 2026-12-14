@@ -18,11 +18,15 @@ P
 echo 'public func f() {}' > "$pkg/Sources/P/P.swift"
 echo 'import XCTest' > "$pkg/Tests/PTests/PTests.swift"
 cd "$pkg"
+# Accepting the proposed suites runs them once, which needs a Swift toolchain.
+command -v swift >/dev/null 2>&1 || { echo "s2804 skipped: no swift toolchain on this machine"; exit 0; }
+printf '#!/bin/sh\nexit 0\n' > "$root/claude"
+chmod +x "$root/claude"
 g() { git -c user.name=t -c user.email=t@t "$@"; }
 git init -q -b main
 g add -A
 g commit -qm init
-"$bin" --data-dir "$root/d" --config-dir "$root/c" init --yes --workflow solo-fast --suites accept >"$root/out" 2>&1 || { cat "$root/out" >&2; exit 1; }
+"$bin" --data-dir "$root/d" --config-dir "$root/c" init --yes --workflow solo-fast --suites accept --agent-bin "$root/claude" >"$root/out" 2>&1 || { cat "$root/out" >&2; exit 1; }
 if git cat-file -e mason/setup:.mason/landing.toml 2>/dev/null; then
   git show mason/setup:.mason/landing.toml > "$root/landing.toml"
   git show mason/setup:.mason/mason.toml > "$root/mason.toml"
