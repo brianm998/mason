@@ -3950,6 +3950,8 @@ fn run_suite(
     let mut remote_env_fails = 0u32;
     let mut network_reds = 0usize;
     let mut base_unknown_reds = 0usize;
+    // Runs repeated because tests starved for a test world; once.
+    let mut starved_reruns = 0usize;
     let mut waiting = false;
     // The lease whose runner units a run gives back when GitHub fails it, and asks for again at
     // its place in line (#822). It holds what was asked again until this function returns.
@@ -4261,6 +4263,21 @@ fn run_suite(
                     )],
                 }
             }
+            Verdict::Vacuous { .. } if starved_reruns == 0 && !j.results.starved.is_empty() => {
+                // Tests that only waited out their patience for a test world did not run: not a
+                // red. Run the suite once more; the test that hung holding a world is a failed
+                // case of its own, so it is not here.
+                starved_reruns += 1;
+                let note = j.results.starved_note().unwrap_or_default();
+                tracing::warn!(suite = %suite.name, %note, "tests starved for a world: running it again");
+                if let Some(run) = who.run() {
+                    d.progress_report(run, |p, now| {
+                        p.set_message(&format!("{}: {note}", suite.name), now)
+                    });
+                }
+                attempt += 1;
+                continue;
+            }
             Verdict::Vacuous { executed, needed } => {
                 // The machine's fault takes precedence even here.
                 if let RedClass::Environmental { signature, advice } = classify(&Inputs {
@@ -4282,10 +4299,16 @@ fn run_suite(
                     continue;
                 }
                 SuiteRun::Product {
-                    feedback: out(&format!(
-                        "`{}` proved nothing: {executed} test(s) ran and at least {needed} must. A run that executes no tests is not a pass; make the suite run the tests (or fix what stopped it).\n",
-                        suite.name
-                    )),
+                    feedback: out(&match j.results.starved_note() {
+                        Some(note) => format!(
+                            "`{}` proved nothing: {note}, and a second run starved again. The test holding the world is the failure to fix, not the starved tests.\n",
+                            suite.name
+                        ),
+                        None => format!(
+                            "`{}` proved nothing: {executed} test(s) ran and at least {needed} must. A run that executes no tests is not a pass; make the suite run the tests (or fix what stopped it).\n",
+                            suite.name
+                        ),
+                    }),
                     red: Some((RedKind::Vacuous, String::new())),
                     failing: vec![],
                 }
@@ -14191,6 +14214,50 @@ mod executed_proof_tests {
             "{:?}",
             j.verdict
         );
+    }
+
+    #[test]
+    fn a_run_whose_only_failures_are_starved_for_a_world_is_not_red() {
+        let mut s = Suite::new("cargo-workspace", "x", mason_testing::ParserKind::Regex);
+        s.pass_regex = Some(r"^test (.+) \.\.\. ok$".into());
+        s.fail_regex = Some(r"^test (.+) \.\.\. FAILED$".into());
+        let ran = |output: &str| Ran {
+            code: 101,
+            signal: 0,
+            output: output.into(),
+            stop: Stop::No,
+            timed_out: false,
+            stalled: None,
+            ran_ms: None,
+            narrowed: false,
+            resumed: None,
+            step: None,
+            ran_on: None,
+        };
+        let starved = "test a::ok ... ok\ntest a::d ... FAILED\n\
+                       mason-world-timeout 120000 a::d held by: ? (? s)\n";
+        let j = judge_ran_with(&s, &ran(starved), Path::new("."), None);
+        assert!(
+            matches!(j.verdict, Verdict::Vacuous { .. }),
+            "{:?}",
+            j.verdict
+        );
+        assert_eq!(j.results.failed_names(), Vec::<String>::new());
+        assert!(j.results.starved_note().unwrap().contains("starved"));
+        // The holder that hung is the red, and it names itself and not the starved test.
+        let hung = format!("{starved}mason-world-hung 600000 a::b killed after 600 s\n");
+        let j = judge_ran_with(&s, &ran(&hung), Path::new("."), None);
+        match j.verdict {
+            Verdict::Red { failures, .. } => assert_eq!(failures, ["world_slot_hung::a::b"]),
+            v => panic!("{v:?}"),
+        }
+        // A real failure stays red.
+        let real = format!("{starved}test a::e ... FAILED\n");
+        let j = judge_ran_with(&s, &ran(&real), Path::new("."), None);
+        match j.verdict {
+            Verdict::Red { failures, .. } => assert_eq!(failures, ["a::e"]),
+            v => panic!("{v:?}"),
+        }
     }
 }
 
