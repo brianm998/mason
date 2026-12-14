@@ -112,6 +112,7 @@ struct ProvidersHeader: View {
         } else {
             HStack(alignment: .firstTextBaseline) {
                 Text("LLM Providers").font(theme.title()).fixedSize().accessibilityIdentifier("providers:title")
+                    .providersProbe("title")
                 // Task 2259: say that the cards can be dragged, right after the title.
                 if model.canAct && cardCount >= 2 { dragHint }
                 if let l = model.pendingLabel(kind: "providers", name: "order") {
