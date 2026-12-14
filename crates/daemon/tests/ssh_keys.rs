@@ -85,3 +85,76 @@ fn the_passphrase_is_asked_for_by_ssh_add_and_never_seen_here() {
         assert!(!text.contains("s3cret"), "{text}");
     }
 }
+
+fn project(root: &Path, id: &str, url: &str, extra: &str) -> mason_daemon::config::ProjectCfg {
+    let repo = root.join(id);
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join(".git").join("config"),
+        format!("[core]\n\tbare = false\n[remote \"origin\"]\n\turl = {url}\n"),
+    )
+    .unwrap();
+    let text = format!(
+        "path = \"{}\"\nbase = \"main\"\ntest = \"true\"\nremote = \"origin\"\n{extra}\n",
+        repo.display()
+    );
+    mason_daemon::config::parse_project(id, &text).unwrap()
+}
+
+#[test]
+fn an_https_project_without_a_helper_is_flagged_and_helpers_are_scoped_per_remote() {
+    let d = tempfile::tempdir().unwrap();
+    let ok = d.path().join("helper-ok.sh");
+    script(
+        &ok,
+        "cat >/dev/null\necho username=u\necho password=TOPSECRET99",
+    );
+    let empty = d.path().join("helper-empty.sh");
+    script(&empty, "cat >/dev/null\nexit 0");
+    let q = |p: &Path| format!("credential_helper = \"!{}\"", p.display());
+
+    let a = project(d.path(), "gca", "https://a.example/o/r.git", &q(&ok));
+    let b = project(d.path(), "gcb", "https://b.example/o/r.git", &q(&empty));
+    let none = project(d.path(), "gcn", "https://n.example/o/r.git", "");
+    let ssh = project(d.path(), "gcs", "git@github.com:o/r.git", "");
+    mason_daemon::ssh_keys::apply_registrations(d.path(), [&a, &b, &none, &ssh].into_iter());
+
+    // Each helper is in the config under its own host, none is global.
+    let cfg = std::fs::read_to_string(d.path().join("git").join("gitconfig")).unwrap();
+    assert!(
+        cfg.contains(&format!(
+            "[credential \"https://a.example\"]\n\thelper = !{}\n",
+            ok.display()
+        )),
+        "{cfg}"
+    );
+    assert!(
+        cfg.contains(&format!(
+            "[credential \"https://b.example\"]\n\thelper = !{}\n",
+            empty.display()
+        )),
+        "{cfg}"
+    );
+    assert!(!cfg.contains("[credential]"), "{cfg}");
+
+    // No helper: flagged, with the line to add. A working helper and an ssh project: not.
+    let t = mason_daemon::ssh_keys::credential_problem_of("gcn").expect("flagged");
+    assert!(
+        t.contains("gcn") && t.contains("https://n.example/o/r.git"),
+        "{t}"
+    );
+    assert!(t.contains("credential_helper = "), "{t}");
+    assert!(mason_daemon::ssh_keys::credential_problem_of("gca").is_none());
+    assert!(mason_daemon::ssh_keys::credential_problem_of("gcs").is_none());
+    // A helper that gives no password is flagged too; nothing a helper said is repeated.
+    let t2 = mason_daemon::ssh_keys::credential_problem_of("gcb").expect("no password");
+    assert!(t2.contains("no password"), "{t2}");
+    for t in [&t, &t2, &cfg] {
+        assert!(!t.contains("TOPSECRET99"), "{t}");
+    }
+
+    // Fixed by adding a helper: the next application clears it.
+    let none = project(d.path(), "gcn", "https://n.example/o/r.git", &q(&ok));
+    mason_daemon::ssh_keys::apply_registrations(d.path(), [&a, &b, &none, &ssh].into_iter());
+    assert!(mason_daemon::ssh_keys::credential_problem_of("gcn").is_none());
+}

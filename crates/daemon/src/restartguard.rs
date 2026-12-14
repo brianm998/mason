@@ -85,6 +85,11 @@ fn waiting(d: &Daemon, t: &Task) -> Option<String> {
     }
     match &t.activity {
         Activity::Waiting(WaitReason::Slot) => Some("for a free slot".into()),
+        Activity::Waiting(WaitReason::On(on))
+            if mason_core::health::provider_pause_of(on).is_some() =>
+        {
+            Some(format!("on a paused provider ({on})"))
+        }
         Activity::Waiting(WaitReason::On(on)) if on != APPROVAL_WAIT => {
             Some(format!("for capacity ({on})"))
         }

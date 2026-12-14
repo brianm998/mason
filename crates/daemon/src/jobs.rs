@@ -988,8 +988,10 @@ fn execute(c: &Ctx, step: State) {
     // start after this returns. An approval waits for a person, not for the
     // machine, so it takes nothing.
     if c.step.kind == StepType::Agent {
-        // A held account starts no new session; the task waits without a lease.
-        if get_lease(c).is_err() {
+        // A held account starts no new session; the task waits without a lease, or starts
+        // on another account when the owner paused this one.
+        if get_lease_as(c, true).is_err() {
+            start_elsewhere(c);
             return;
         }
     } else if c.step.kind != StepType::Approval
@@ -1265,13 +1267,57 @@ fn still_open(c: &Ctx) -> bool {
 /// wait, once; no lease is held and no time is charged. `Err` when the task
 /// went away meanwhile.
 fn wait_open(c: &Ctx) -> Result<(), ()> {
+    wait_open_as(c, false)
+}
+
+/// The text a provider wait shows for a hold: "paused by brian since Sat 03:58 UTC", "budget".
+fn hold_reason(h: &mason_store::AccountHold) -> String {
+    match h.kind.as_str() {
+        "manual" if !h.why.is_empty() => h.why.clone(),
+        "manual" => "held by the owner".into(),
+        "budget" => "budget".into(),
+        "outage" => "outage".into(),
+        _ => crate::holds::describe_with(h, now_ms(), None),
+    }
+}
+
+/// [`wait_open`]. `movable`: the step has no session here (it is about to start, or resumes
+/// after a limit), so every wait at the gate is a provider wait the owner sees and can move,
+/// and a pause or owner hold sends it to another account that is accepting (task 2579).
+fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
     use crate::holds::Gate;
     let mut announced = false;
+    let mut began = false;
     let mut n = 0u32;
     loop {
         match crate::holds::gate(&c.d, &c.project.account, c.task.0) {
             Gate::Open | Gate::Probe => break,
             Gate::Wait(on) => {
+                if movable && !c.alt {
+                    let hold = crate::holds::hold_of(&c.d, &c.project.account);
+                    let have = c.d.provider_waits.get(c.task.0);
+                    if have.as_ref().is_none_or(|w| w.account != c.project.account) {
+                        if let Some(h) = &hold {
+                            c.d.provider_waits.begin(
+                                c.task.0,
+                                crate::moves::ProviderWait {
+                                    account: c.project.account.clone(),
+                                    until_ms: h.until_ms,
+                                    reason: hold_reason(h),
+                                    since_ms: now_ms(),
+                                },
+                            );
+                            began = true;
+                        }
+                    }
+                    // A pause does not wait for `move_after`: it moves as soon as another
+                    // account accepts.
+                    if hold.is_some_and(|h| h.kind == "manual")
+                        && c.d.provider_waits.moving(c.task.0).is_none()
+                    {
+                        let _ = crate::moves::request(&c.d, c.task.0, None);
+                    }
+                }
                 if !announced {
                     announced = true;
                     if !c.emit(EventKind::WaitStarted {
@@ -1297,21 +1343,48 @@ fn wait_open(c: &Ctx) -> Result<(), ()> {
             }
         }
     }
+    if began {
+        c.d.provider_waits.end(c.task.0);
+    }
     if announced {
         c.emit(EventKind::WaitEnded { task: c.task });
     }
     Ok(())
 }
 
+/// A step that has not started a session waited at a gate and was asked to move: record the
+/// new account, say so in the task's activity, and have the job start again there.
+fn start_elsewhere(c: &Ctx) {
+    let Some(to) = c.d.provider_waits.moving(c.task.0) else {
+        return;
+    };
+    let from = c.project.account.clone();
+    let why =
+        c.d.provider_waits
+            .get(c.task.0)
+            .map_or_else(|| "its account is held".into(), |w| w.reason);
+    let said = format!("moved from {from} ({why}) to {to}");
+    c.d.progress_report(c.run, |p, now| p.set_message(&said, now));
+    c.d.record_account(c.task, &to);
+    tracing::info!(task = c.task.0, %from, %to, "{said}");
+    c.d.provider_waits.end(c.task.0);
+    c.agent_wait.store(true, Ordering::SeqCst);
+}
+
 /// The agent step's session slot, once its account is open. A hold that
 /// begins while the step queues for the slot sends it back to waiting.
 fn get_lease(c: &Ctx) -> Result<(), ()> {
+    get_lease_as(c, false)
+}
+
+/// [`get_lease`]; `movable` as in [`wait_open_as`].
+fn get_lease_as(c: &Ctx, movable: bool) -> Result<(), ()> {
     // Given back for a command of the agent's own: the step takes the slot itself now.
     if !c.alt && c.d.take_over_own_wait(c.task) {
         c.d.set_parked(c.task, false);
     }
     loop {
-        wait_open(c)?;
+        wait_open_as(c, movable)?;
         // A run that was canceled, retried or superseded starts nothing more (#1528).
         if !still_open(c) {
             c.release_lease();
@@ -1333,6 +1406,25 @@ fn get_lease(c: &Ctx) -> Result<(), ()> {
         }
         return Ok(());
     }
+}
+
+/// The gate before every session start in the agent loop, lease held or not. With the
+/// slot already held, a hold on the account gives it back and waits in [`get_lease`]
+/// (gate first, then lease, then launch); an open account launches at once.
+fn relaunch_gate(c: &Ctx) -> Result<(), ()> {
+    let have = c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if have
+        && !matches!(
+            crate::holds::gate(&c.d, &c.project.account, c.task.0),
+            crate::holds::Gate::Wait(_)
+        )
+    {
+        return Ok(());
+    }
+    if have {
+        c.release_lease();
+    }
+    get_lease(c)
 }
 
 /// Wait for this step's resources (Part 7). Says why in the task's wait, once,
@@ -1873,6 +1965,25 @@ fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
     let (json, known) = crate::landing::load_config(&c.d, c.project_id)
         .map(|l| (l.json_union, l.resolve))
         .unwrap_or_default();
+    // A branch the owner waived at exactly this head keeps its diff: a merge of the base would
+    // void the waiver. Landing merges with the base anyway; only a conflict is folded here (#2617).
+    if let Ok(head) = git::rev_parse(&c.wt, "HEAD") {
+        let waived =
+            c.d.store
+                .hold(c.task.0)
+                .ok()
+                .flatten()
+                .is_some_and(|h| h.approved_by.is_some() && h.head == head);
+        if waived {
+            match crate::basefold::would_conflict(&c.wt, &base) {
+                Ok(None) | Err(_) => {
+                    write_prepared(c);
+                    return Ok(None);
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+    }
     match git::catch_up_with(&c.wt, &base, &json, &known)? {
         CatchUp::Conflict(files) => Ok(Some(files.trim().to_string())),
         _ => {
@@ -6133,7 +6244,7 @@ fn change_validator(
                         crate::config::Holds::Review => {
                             for f in &found {
                                 problems.push(format!(
-                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive this exact diff (any later commit needs a new waiver)",
+                                    "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive this exact diff (any later commit, including a merge from the base, voids the waiver and needs a new one; after a waiver submit without merging unless a conflict needs it)",
                                     crate::selfguard::describe_finding(f)
                                 ));
                             }
@@ -7948,7 +8059,7 @@ fn settle_holds(
         }
         // The session slot goes back while the account waits.
         c.release_lease();
-        if get_lease(c).is_err() {
+        if get_lease_as(c, true).is_err() {
             // Moved by the owner (or by `move_after`): the step starts again on another
             // account, in the same worktree, from `run_inner`'s loop.
             if let Some(to) = c.d.provider_waits.moving(c.task.0) {
@@ -8230,7 +8341,9 @@ fn settle_all(
             return None;
         }
         // A session that ended while its slot was given back for a command takes one first.
-        if c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_none() && get_lease(c).is_err() {
+        // A held lease does not skip the hold gate: a pause that began while the task was
+        // parked still stops this launch (#2604).
+        if relaunch_gate(c).is_err() {
             return None;
         }
         if fresh {
@@ -8488,6 +8601,14 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                 .unwrap_or_else(|| mason_adapter_api::card::fallback(&question, &[]));
             c.d.crash.point(&format!("before_event:{:?}", c.state));
             let mut earlier = crate::attention::earlier_answer(&c.d, task, &card.key);
+            // A weakening waiver covers one diff hash. An earlier answer to this card cannot
+            // be acknowledged once the branch has moved on: the owner is asked afresh (#2617).
+            if earlier.is_some() && card.key == "weakening" {
+                if let Some(why) = stale_weakening_why(c) {
+                    card.why = why;
+                    earlier = None;
+                }
+            }
             // Asked a second time after being acknowledged once, the agent is not getting
             // anywhere: the owner is told, and the task waits (task 2170).
             if let Some(prev) = earlier.as_deref() {
@@ -11169,6 +11290,51 @@ fn dir_feedback(c: &Ctx, task: TaskId) -> String {
 }
 
 /// The card for a question the agent keeps asking after the owner answered it.
+/// For a `weakening` question of a self-hosting project: `Some(why)` when no owner waiver covers
+/// the branch's current head and diff hash (the earlier answer can no longer take effect),
+/// naming the waived diff and what was added since. `None` when a waiver covers it, or the
+/// project has no weakening rules (then nothing is waived and the earlier answer stands).
+fn stale_weakening_why(c: &Ctx) -> Option<String> {
+    c.project.self_cfg.as_ref()?;
+    let head = git::rev_parse(&c.project.path, &c.branch).ok()?;
+    let hash = crate::selfguard::submission_hash(
+        &c.project.path,
+        &c.project.base_ref(),
+        &c.project.base,
+        &head,
+    )
+    .ok()?;
+    if crate::selfguard::waiver_covers_at(&c.d, c.task, &head, &hash) {
+        return None;
+    }
+    let hold =
+        c.d.store
+            .hold(c.task.0)
+            .ok()
+            .flatten()
+            .filter(|h| h.approved_by.is_some());
+    Some(match hold {
+        Some(h) => {
+            let count = |extra: &[&str]| -> u64 {
+                let range = format!("{}..{}", h.head, head);
+                let mut a = vec!["rev-list", "--count"];
+                a.extend_from_slice(extra);
+                a.push(&range);
+                git::run(&c.project.path, &a)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0)
+            };
+            let (all, merges) = (count(&[]), count(&["--merges"]));
+            format!(
+                "Your earlier waiver was for diff {} and the branch has changed since ({all} commits added, {merges} of them merges from the base), so it no longer covers the diff. The new diff {hash} needs a new waiver.",
+                h.diff_hash
+            )
+        }
+        None => format!("No waiver covers the branch's current diff {hash}, so the earlier answer cannot take effect. It needs a waiver."),
+    })
+}
+
 fn reasked_card(
     card: &mason_adapter_api::card::Card,
     prev: &str,

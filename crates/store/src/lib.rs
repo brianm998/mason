@@ -509,6 +509,23 @@ impl StandingApproval {
     }
 }
 
+/// The owner's lift of the nightly-red admission hold in one project (#2425). It always ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NightlyLift {
+    pub project: u64,
+    pub by: String,
+    pub reason: String,
+    pub at: u64,
+    pub expires_at: u64,
+}
+
+impl NightlyLift {
+    /// Is it in force at `now_ms`? An expired lift counts as none.
+    pub fn live_at(&self, now_ms: u64) -> bool {
+        now_ms < self.expires_at
+    }
+}
+
 fn standing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingApproval> {
     Ok(StandingApproval {
         project: r.get::<_, i64>(0)? as u64,
@@ -5159,6 +5176,61 @@ impl Store {
             let rows = st.query_map([], standing_row)?;
             rows.collect()
         })
+    }
+
+    /// Lift the nightly-red admission hold of a project until `expires_at` (#2425). A new lift
+    /// replaces the one there.
+    pub fn set_nightly_lift(
+        &self,
+        project: u64,
+        who: &str,
+        reason: &str,
+        now_ms: u64,
+        expires_at: u64,
+    ) -> Result<(), StoreError> {
+        let (w, r) = (who.to_string(), reason.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO nightly_lifts(project, by, reason, at, expires_at) VALUES (?1,?2,?3,?4,?5)",
+                params![project as i64, w, r, now_ms as i64, expires_at as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// End a project's nightly lift; true if there was one.
+    pub fn clear_nightly_lift(&self, project: u64) -> Result<bool, StoreError> {
+        self.write(move |c| {
+            Ok(c.execute(
+                "DELETE FROM nightly_lifts WHERE project = ?1",
+                params![project as i64],
+            )? > 0)
+        })
+    }
+
+    /// The project's nightly lift if it is live at `now_ms`.
+    pub fn nightly_lift(
+        &self,
+        project: u64,
+        now_ms: u64,
+    ) -> Result<Option<NightlyLift>, StoreError> {
+        let l = self.read(move |c| {
+            c.query_row(
+                "SELECT project, by, reason, at, expires_at FROM nightly_lifts WHERE project = ?1",
+                params![project as i64],
+                |r| {
+                    Ok(NightlyLift {
+                        project: r.get::<_, i64>(0)? as u64,
+                        by: r.get(1)?,
+                        reason: r.get(2)?,
+                        at: r.get::<_, i64>(3)? as u64,
+                        expires_at: r.get::<_, i64>(4)? as u64,
+                    })
+                },
+            )
+            .optional()
+        })?;
+        Ok(l.filter(|l| l.live_at(now_ms)))
     }
 
     pub fn hold(&self, task: u64) -> Result<Option<HoldRow>, StoreError> {

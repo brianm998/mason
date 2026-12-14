@@ -40,6 +40,9 @@ jobs:
       ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
+      IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+      IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+      IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
     steps:
       - name: Check the signing inputs
         if: ${{ !inputs.dry_run }}
@@ -51,6 +54,9 @@ jobs:
           [ -n "$ASC_KEY_P8" ] || missing="$missing ASC_KEY_P8"
           [ -n "$APPLE_TEAM_ID" ] || missing="$missing APPLE_TEAM_ID"
           [ -n "$IOS_BUNDLE_ID" ] || missing="$missing IOS_BUNDLE_ID"
+          [ -n "$IOS_DIST_CERT_P12_BASE64" ] || missing="$missing IOS_DIST_CERT_P12_BASE64"
+          [ -n "$IOS_DIST_CERT_PASSWORD" ] || missing="$missing IOS_DIST_CERT_PASSWORD"
+          [ -n "$IOS_PROVISION_PROFILE_BASE64" ] || missing="$missing IOS_PROVISION_PROFILE_BASE64"
           if [ -n "$missing" ]; then
             for n in $missing; do echo "::error::missing: $n"; done
             exit 1
@@ -78,7 +84,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_P8" ] \
-             && [ -n "$APPLE_TEAM_ID" ] && [ -n "$IOS_BUNDLE_ID" ]; then
+             && [ -n "$APPLE_TEAM_ID" ] && [ -n "$IOS_BUNDLE_ID" ] \
+             && [ -n "$IOS_DIST_CERT_P12_BASE64" ] && [ -n "$IOS_DIST_CERT_PASSWORD" ] \
+             && [ -n "$IOS_PROVISION_PROFILE_BASE64" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
@@ -95,6 +103,39 @@ jobs:
           umask 077
           printf '%s' "$ASC_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
           chmod 0600 "$RUNNER_TEMP/AuthKey.p8"
+      - name: Import the Apple Distribution certificate
+        if: steps.mode.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          kc="$RUNNER_TEMP/ios-build.keychain"
+          kcpass=$(openssl rand -hex 24)
+          echo "::add-mask::$kcpass"
+          printf '%s' "$IOS_DIST_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/ios-dist.p12"
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          security import "$RUNNER_TEMP/ios-dist.p12" -k "$kc" -P "$IOS_DIST_CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpass" "$kc"
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$kc"
+          rm -f "$RUNNER_TEMP/ios-dist.p12"
+      - name: Install the provisioning profile
+        id: profile
+        if: steps.mode.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$dir"
+          profile="$dir/mason-ios-appstore.mobileprovision"
+          printf '%s' "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode > "$profile"
+          # The profile's Name is what the archive and the export options refer to.
+          name=$(security cms -D -i "$profile" | plutil -extract Name raw -o - -)
+          test -n "$name" || { echo "::error::the provisioning profile has no Name" >&2; exit 1; }
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "Installed provisioning profile: $name"
       - name: Generate the project
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift/ios
@@ -102,22 +143,26 @@ jobs:
       - name: Archive
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift
+        env:
+          PROFILE_NAME: ${{ steps.profile.outputs.name }}
         run: |
           set -euo pipefail
+          # The signing settings are user-defined variables that clients/swift/ios/project.yml
+          # maps onto the app target only, so the Swift package targets stay unsigned.
           xcodebuild archive -project ios/MasonIOS.xcodeproj -scheme MasonIOS \
             -destination 'generic/platform=iOS' -configuration Release \
             -archivePath "$RUNNER_TEMP/MasonIOS.xcarchive" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            CODE_SIGN_STYLE=Automatic \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            MASON_IOS_SIGN_STYLE=Manual \
+            MASON_IOS_SIGN_IDENTITY="Apple Distribution" \
+            MASON_IOS_PROFILE_SPECIFIER="$PROFILE_NAME" \
             MASON_IOS_BUNDLE_ID="$IOS_BUNDLE_ID" \
             MARKETING_VERSION="${{ steps.ver.outputs.short }}" \
             CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build }}"
       - name: Export (dry run, nothing uploaded)
         if: steps.mode.outputs.signed == 'true' && inputs.dry_run
+        env:
+          PROFILE_NAME: ${{ steps.profile.outputs.name }}
         run: |
           set -euo pipefail
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
@@ -128,7 +173,9 @@ jobs:
             <key>method</key><string>app-store-connect</string>
             <key>destination</key><string>export</string>
             <key>teamID</key><string>$APPLE_TEAM_ID</string>
-            <key>signingStyle</key><string>automatic</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict><key>$IOS_BUNDLE_ID</key><string>$PROFILE_NAME</string></dict>
             <key>manageAppVersionAndBuildNumber</key><false/>
           </dict>
           </plist>
@@ -136,13 +183,11 @@ jobs:
           xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/MasonIOS.xcarchive" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            -exportPath "$RUNNER_TEMP/export" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+            -exportPath "$RUNNER_TEMP/export"
       - name: destinations:testflight
         if: steps.mode.outputs.signed == 'true' && !inputs.dry_run
+        env:
+          PROFILE_NAME: ${{ steps.profile.outputs.name }}
         run: |
           set -euo pipefail
           echo "::release-step destinations:testflight start"
@@ -154,7 +199,9 @@ jobs:
             <key>method</key><string>app-store-connect</string>
             <key>destination</key><string>upload</string>
             <key>teamID</key><string>$APPLE_TEAM_ID</string>
-            <key>signingStyle</key><string>automatic</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict><key>$IOS_BUNDLE_ID</key><string>$PROFILE_NAME</string></dict>
             <key>manageAppVersionAndBuildNumber</key><false/>
           </dict>
           </plist>
@@ -163,11 +210,13 @@ jobs:
             -archivePath "$RUNNER_TEMP/MasonIOS.xcarchive" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
             -exportPath "$RUNNER_TEMP/export" \
-            -allowProvisioningUpdates \
             -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
           echo "::release-step destinations:testflight done build=${{ steps.ver.outputs.build }}"
-      - name: Delete the API key
+      - name: Delete the API key, keychain and profile
         if: always()
-        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
+        run: |
+          rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/ios-dist.p12"
+          security delete-keychain "$RUNNER_TEMP/ios-build.keychain" || true
+          rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/mason-ios-appstore.mobileprovision"
