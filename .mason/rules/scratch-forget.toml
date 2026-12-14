@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# bdc577c6d: filer_storm.rs forgot its `Scratch`, so each test leaked a world slot for the rest of
+# the `it` binary and every later world test waited out its patience (batch #1508, 96 waits).
+id = "scratch-forget"
+paths = ["crates/**/tests/**/*.rs"]
+action = "block"
+# `mem::forget(` or `Box::leak(` of a scratch, a world, a slot, or what `Scratch::new` / `daemon()`
+# built (including the short names `s`, `sc`, `d`).
+pattern = '(?i)\b(?:mem::forget|Box::leak)\s*\(\s*(?:[^;]*?(?:scratch|daemon\s*\(|world|slot)|(?:&\s*)?(?:s|sc|d)\s*[,)])'
+message = """
+Do not `std::mem::forget` or `Box::leak` a `Scratch` (or the world a `daemon()` helper built): its
+drop is what releases the world slot and kills the step hosts, so a forgotten one holds a slot for
+the rest of the test binary and every later world test waits out its patience. Return the scratch
+from the helper and keep it alive in the test (`let (_s, d) = daemon();`), as `filer_storm.rs` does.
+"""

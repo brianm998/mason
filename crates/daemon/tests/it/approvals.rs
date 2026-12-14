@@ -88,6 +88,8 @@ fn the_welcome_says_whether_the_connection_is_the_owner() {
     let port = serve(&w.d);
     let mut a = support::connect(port, Encoding::Json).unwrap();
     assert!(as_owner(&mut a, &owner(&w)));
+    // The flag is what a monitor should draw (the owner's local process may name whom it shows the
+    // screen to); what a connection may do is derived from its credential (principals.rs).
     let mut b = support::connect(port, Encoding::Protobuf).unwrap();
     assert!(!as_owner(&mut b, "mallory"));
     let mut c = support::connect(port, Encoding::Json).unwrap();
@@ -140,14 +142,16 @@ fn approving_sends_the_diff_shown_and_a_different_one_is_refused() {
         .unwrap();
     assert!(!r.ok && r.status == 409, "{r:?}");
     assert!(w.d.store.hold(t.0).unwrap().unwrap().approved_by.is_none());
-    // Not the owner: refused, however right the hash.
+    // A name written in `actor` decides nothing, so a stale diff is refused for any name; what a
+    // non-owner may do is derived from the credential (an agent's run token: principals.rs).
     let (r, _) = c
         .command(
-            with_actor(approve_hold(t.0, &hash), "mallory"),
+            with_actor(approve_hold(t.0, "not-the-diff"), "mallory"),
             Duration::from_secs(5),
         )
         .unwrap();
-    assert!(!r.ok && r.status == 403, "{r:?}");
+    assert!(!r.ok && r.status == 409, "{r:?}");
+    assert!(w.d.store.hold(t.0).unwrap().unwrap().approved_by.is_none());
     let (r, _) = c
         .command(
             with_actor(approve_hold(t.0, &hash), &who),
@@ -174,16 +178,16 @@ fn rejecting_a_hold_cancels_the_task_with_the_reason() {
         reason: String::new(),
     };
     assert!(as_owner(&mut c, &who));
-    let (r, _) = c
-        .command(reject("mallory"), Duration::from_secs(5))
-        .unwrap();
-    assert!(!r.ok && r.status == 403, "{r:?}");
+    // A credential that is not the owner's (a run token no live run holds) is refused at the
+    // door, whatever name it writes; nothing is canceled.
+    assert!(Client::connect_with_token(port, Encoding::Json, "r999999.00").is_err());
     assert_ne!(task_of(&w.d, t).state, State::Canceled);
     let (r, _) = c.command(reject(&who), Duration::from_secs(5)).unwrap();
     assert!(r.ok, "{r:?}");
     wait_for("it to be canceled", 30, || {
         task_of(&w.d, t).state == State::Canceled
     });
+    assert_eq!(task_of(&w.d, t).state, State::Canceled);
     assert!(!w.landed(t));
 }
 

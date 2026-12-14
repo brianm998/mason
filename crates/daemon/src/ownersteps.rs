@@ -25,6 +25,122 @@ const OPENED: &str = "steps chat: option ";
 /// The longest note the owner may leave on one step.
 pub const NOTE_MAX: usize = 500;
 
+/// The first line of the first message of an owner session that is the help chat of an option with
+/// both `open_session` and `owner_steps` (task 2514). The seed follows on the next lines.
+const HELP_OPENED: &str = "help chat: option ";
+
+/// What a help chat's marker says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelpTarget {
+    pub option: usize,
+    pub hash: String,
+    pub diagnosis: u64,
+    /// Its worktree is the fresh one at the project's base, not the task's.
+    pub base: bool,
+}
+
+fn parse_help(text: &str) -> Option<HelpTarget> {
+    let line = text.lines().next()?;
+    let rest = line.strip_prefix(HELP_OPENED)?;
+    let (n, rest) = rest.split_once(", card ")?;
+    let (hash, rest) = rest.split_once(", diagnosis #")?;
+    let (diagnosis, place) = rest.split_once(", where ")?;
+    Some(HelpTarget {
+        option: n.parse().ok()?,
+        hash: hash.to_string(),
+        diagnosis: diagnosis.parse().ok()?,
+        base: place.trim() == "base",
+    })
+}
+
+/// The marker line of a help chat's seed message.
+pub fn help_marker(option: usize, hash: &str, diagnosis: u64, base: bool) -> String {
+    format!(
+        "{HELP_OPENED}{option}, card {hash}, diagnosis #{diagnosis}, where {}",
+        if base { "base" } else { "task" }
+    )
+}
+
+/// What a session is the help chat of, if it is one.
+pub fn help_target(d: &Daemon, session: u64) -> Option<HelpTarget> {
+    d.store
+        .owner_messages(session, 0)
+        .ok()?
+        .iter()
+        .find_map(|m| parse_help(&m.text))
+}
+
+/// The seed of a help chat: what follows the marker line.
+pub fn help_seed(d: &Daemon, session: u64) -> Option<String> {
+    let m = d
+        .store
+        .owner_messages(session, 0)
+        .ok()?
+        .into_iter()
+        .find(|m| parse_help(&m.text).is_some())?;
+    let (_, seed) = m.text.split_once('\n')?;
+    Some(seed.to_string())
+}
+
+/// The open help chat of `task` for `diagnosis`; with `option`, that option's; with `base`, only
+/// one in the base worktree or only one in the task's.
+pub fn help_session(
+    d: &Daemon,
+    task: TaskId,
+    diagnosis: u64,
+    option: Option<usize>,
+    base: Option<bool>,
+) -> Option<mason_store::owner_sessions::OwnerSessionRow> {
+    d.store
+        .open_owner_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.kind == crate::usersession::KIND_TASK && s.task == Some(task.0))
+        .find(|s| {
+            help_target(d, s.id).is_some_and(|h| {
+                h.diagnosis == diagnosis
+                    && option.is_none_or(|o| o == h.option)
+                    && base.is_none_or(|b| b == h.base)
+            })
+        })
+}
+
+/// The first message of a help chat: the brief the plain session would get, the card, the option
+/// and its steps, and what the agent may do. Pure over its inputs.
+pub fn help_prompt(
+    brief: &str,
+    task: u64,
+    card: &Card,
+    option: usize,
+    version: u32,
+    steps: &[OwnerStep],
+) -> String {
+    let steps: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| step_text(i, s))
+        .collect();
+    let label = card
+        .options
+        .get(option.wrapping_sub(1))
+        .map_or("", |o| o.label.as_str());
+    format!(
+        "{brief}\n\n# The question\nMASON asked the owner about task #{task}: {}\nWhy: {}\n\n\
+         # The option the owner chose\nOption {option}: {label}\n\n\
+         # Its steps (version {version})\n{}\n\n\
+         # What I expect of you\nThe owner carries these steps out and presses Done when they \
+         are finished; MASON then carries on with the task. Help them in this chat. You may read \
+         the worktree you are in and change files in it when the owner asks; run no command on a \
+         node or the coordinator yourself. If a step is not quite right, or what the owner \
+         reports means it must change, answer briefly and call revise_steps with option {option} \
+         and the whole corrected list (hosts are `coordinator`, `any` or a registered node's \
+         name).",
+        card.ask,
+        card.why,
+        steps.join("\n"),
+    )
+}
+
 /// An option's steps as they stand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Current {
@@ -327,6 +443,17 @@ pub fn open_session(
     }
     let cur = current(d, task, &hash, &card, option)
         .ok_or((409, format!("option {option} has no owner steps")))?;
+    // An option that also opens a session: its help chat is that session.
+    if let Some((diagnosis, act)) = crate::diagnose::help_action(d, t, option) {
+        let (session, created) =
+            crate::diagcause::open_help(d, task, &act, diagnosis, option, &hash, &card, &cur, who)?;
+        let mut v = session_json(&session);
+        v["option"] = json!(option);
+        v["created"] = json!(created);
+        v["version"] = json!(cur.version);
+        v["steps"] = json!(cur.steps.iter().map(OwnerStep::to_json).collect::<Vec<_>>());
+        return Ok(json!({"session": v}));
+    }
     let existing = d
         .store
         .open_owner_sessions()
@@ -388,11 +515,18 @@ pub fn revise(d: &Arc<Daemon>, session: u64, args: &Value) -> Result<String, Str
         .owner_session(session)
         .map_err(|e| e.to_string())?
         .ok_or("no such session")?;
-    if s.kind != KIND || s.state == "ended" {
+    let target_of = |d: &Daemon| {
+        if s.kind == KIND {
+            session_target(d, session)
+        } else {
+            help_target(d, session).map(|h| (h.option, h.hash))
+        }
+    };
+    if (s.kind != KIND && help_target(d, session).is_none()) || s.state == "ended" {
         return Err("this session is not an open steps chat".into());
     }
     let task = TaskId(s.task.ok_or("the session has no task")?);
-    let (target, hash) = session_target(d, session).ok_or("the session does not name an option")?;
+    let (target, hash) = target_of(d).ok_or("the session does not name an option")?;
     let option = args["option"].as_u64().unwrap_or(0) as usize;
     if option != target {
         return Err(format!(
@@ -448,7 +582,8 @@ pub fn revise(d: &Arc<Daemon>, session: u64, args: &Value) -> Result<String, Str
 /// End the steps chats of a task whose card was answered.
 pub fn end_for_task(d: &Arc<Daemon>, task: TaskId) {
     for s in d.store.open_owner_sessions().unwrap_or_default() {
-        if s.kind == KIND && s.task == Some(task.0) {
+        let help = s.kind == crate::usersession::KIND_TASK && help_target(d, s.id).is_some();
+        if (s.kind == KIND || help) && s.task == Some(task.0) {
             let _ = d
                 .store
                 .add_owner_message(s.id, "tool", "the question was answered", now_ms());
@@ -549,7 +684,47 @@ pub fn steps_run_note(
             step.run
         ));
     }
+    if let Some(text) = help_changes(d, task, hash, option) {
+        lines.push(text);
+    }
     Ok(lines.join("\n"))
+}
+
+/// What the option's help chat changed: its worktree's `git diff --stat`, and the branch for a
+/// fresh base worktree. `None` when the option has no help chat.
+fn help_changes(d: &Daemon, task: TaskId, hash: &str, option: usize) -> Option<String> {
+    let (s, h) = d
+        .store
+        .open_owner_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.kind == crate::usersession::KIND_TASK && s.task == Some(task.0))
+        .find_map(|s| {
+            let h = help_target(d, s.id)?;
+            (h.hash == hash && h.option == option).then_some((s, h))
+        })?;
+    let w = d.world().ok()?;
+    let p = d.project(w.tasks.get(&task)?.project)?.clone();
+    let (dir, against, place) = if h.base {
+        let branch = format!("claude/diag-{}", h.diagnosis);
+        (
+            crate::diagcause::diag_worktree(d, h.diagnosis),
+            p.base_ref(),
+            format!(" on branch {branch}"),
+        )
+    } else {
+        (
+            p.worktree(&d.cfg, task.0),
+            "HEAD".to_string(),
+            String::new(),
+        )
+    };
+    let stat = match mason_landing::git::run(&dir, &["diff", "--stat", &against]) {
+        Ok(out) if out.trim().is_empty() => "no changes to tracked files".to_string(),
+        Ok(out) => out.trim_end().to_string(),
+        Err(e) => format!("its worktree could not be read: {e}"),
+    };
+    Some(format!("Help chat #{} changed{place}:\n{stat}", s.id))
 }
 
 #[cfg(test)]

@@ -345,6 +345,23 @@ min_tests = 1
 # names this level, so only the landing tier runs it.
 level = "landing"
 
+# The Windows build before landing (#2648): Unix-only APIs (`std::os::unix`, `/dev/urandom`) compiled on
+# the Linux and macOS suites and broke CI/windows and the release's windows-package job after the push
+# (#1723, #2047, #2060, #2068, #2162, #2559, #2605, #2618, #2633). `cargo check` only, no tests, on a
+# native Windows runner: it sees MSVC-specific errors that a `x86_64-pc-windows-gnu` cross check on
+# ubuntu would not (decision 2429). Run by the landing `clients` tier (.mason/landing.toml) once per
+# batch, only when the impact map picks it. Not measured: the runner minutes of one run.
+[suite.windows-check]
+command = "cargo check --workspace --all-targets"
+timeout = "40m"
+parser = "regex"
+pass_regex = '^$'
+fail_regex = '^error'
+min_tests = 1
+# No binding names this level, so only the landing tier runs it, as with `lint`.
+level = "landing"
+runs_on = "windows-2022"
+
 # The exit scripts the batch's members add or edit, plus those red for a member in its last round,
 # run once over the merged tree (the `exit` tier of .mason/landing.toml, s669; decision 2200). The
 # daemon gives the list as MASON_EXIT_ONLY and runs nothing when it is empty; the coverage map is
@@ -369,9 +386,9 @@ when = ["development", "test_step"]
 # select the cargo suite, which then runs only the smoke set per task (decisions 0173, 0539); the
 # landing batch runs it whole.
 [impact]
-"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit"]
-"crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance"]
-"Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit"]
+"crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "windows-check"]
+"crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance", "windows-check"]
+"Cargo.*" = ["cargo-workspace", "cargo-build", "cargo-unit", "windows-check"]
 "rust-toolchain.toml" = ["cargo-workspace", "cargo-build", "cargo-unit"]
 "scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards", "exit-census"]
 "clients/swift/**" = ["swift-clients", "guards", "swift-build", "swift-unit"]

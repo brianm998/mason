@@ -671,6 +671,9 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
                 println!("      {l}");
             }
         }
+        for l in node_pool_lines(&r["node"], now) {
+            println!("      {l}");
+        }
         if let Some(name) = r["name"].as_str().filter(|n| n.starts_with("node:")) {
             for l in node_count_lines(&v["nodes"], name) {
                 println!("      {l}");
@@ -725,6 +728,33 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A node pool's holders and waiters (`node` of a `node:` resource), in line order: who holds each
+/// unit and what kind of work it is, then what waits and in which rank, a landing batch first.
+pub fn node_pool_lines(n: &Value, now: u64) -> Vec<String> {
+    let mut out = vec![];
+    for h in n["holders"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "held by {} ({}) for {}",
+            h["label"].as_str().unwrap_or("?"),
+            h["kind"].as_str().unwrap_or("?"),
+            ago(now, now.saturating_sub(h["held_ms"].as_u64().unwrap_or(0)))
+        ));
+    }
+    for w in n["waiting"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "waiting #{}: {} ({}) for {}",
+            w["position"],
+            w["label"].as_str().unwrap_or("?"),
+            w["kind"].as_str().unwrap_or("?"),
+            ago(
+                now,
+                now.saturating_sub(w["waited_ms"].as_u64().unwrap_or(0))
+            )
+        ));
+    }
+    out
 }
 
 /// One line for each queued task the provider proxy has looked at: `#12 -> work (skipped
