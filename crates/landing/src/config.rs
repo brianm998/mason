@@ -687,7 +687,9 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 Some(2) => c.fix_attempts = 2,
                                 _ => p.push("on_red.fix_attempts: must be 1 or 2".into()),
                             },
-                            _ => p.push(format!("on_red: unknown key `{key}`")),
+                            // Other keys were always ignored here (the project's own
+                            // landing.toml has `llm_blame` under [on_red]); keep that.
+                            _ => {}
                         }
                     }
                     let mut earlier = false;
