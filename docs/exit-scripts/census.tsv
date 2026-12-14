@@ -1029,6 +1029,7 @@ s2780.sh	cargo+text	-p mason-adapters --test codex -- a_refused_effort a_support
 s2783.sh	cargo-manifest	-p mason-daemon --test it -- newproject_plan ;; -p mason-daemon --lib newproject_plan	-	n	n	-	-
 s280.sh	text-lint	-	trim(), "6"	n	n	-	-
 s2802.sh	cargo+text	-p mason-daemon --lib -- whole_every::tests ;; -p mason-daemon --test it -- whole_once_per_split::	covers the forced whole_every run for this batch	n	n	-	-
+s2803.sh	cargo+text	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2803.$$ | tail -5	test result: ok	n	n	-	hand-checked
 s2804.sh	e2e	-	^\[\[tier\]\] ;; suites = \[.*\	n	n	-	-
 s2807.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s2809.sh	cargo+text	-p mason-daemon --lib ci_read::tests ;; -p mason-daemon --lib ownersteps::tests ;; -p mason-daemon --test it release_ci_rerun::exit_ -- --test-threads 1	^Summary:  ;; Not verified	n	n	-	mentions docs/stages
