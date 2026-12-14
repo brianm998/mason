@@ -422,6 +422,14 @@ pub enum AgentEvent {
         before: Option<u64>,
         after: Option<u64>,
     },
+    /// The provider refused the configured reasoning effort and the session was started again
+    /// at `used`, the nearest effort it accepts (task 2793). Sent once, before the new run's
+    /// events; `detail` is the provider's own words.
+    EffortRetry {
+        asked: String,
+        used: String,
+        detail: String,
+    },
     /// Always the last event.
     Finished(Outcome),
 }
