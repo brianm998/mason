@@ -39,6 +39,15 @@ final class ReleasesPageTests: XCTestCase {
         XCTAssertTrue(draws(ReleasesPage(model: try model("unconfigured"))))
     }
 
+    func testAllProjectsPageDrawsWithTheNotSetUpCard() throws {
+        let m = MonitorModel()
+        m.releases = .with {
+            $0.projects = [try! releases("idle-train"), try! releases("unconfigured")]
+        }
+        XCTAssertTrue(draws(ReleasesPage(model: m)))
+        XCTAssertTrue(draws(ReleasesPage(model: m, readOnly: true)))
+    }
+
     func testSidebarRowIdAndEntries() throws {
         let m = try model("idle-train")
         let ids = m.sidebarEntries.compactMap { e -> String? in

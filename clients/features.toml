@@ -1143,7 +1143,7 @@ android = "todo"
 android_reason = "Drawn by #1691 and #1702 first; the Android phone app follows (release series, #1682)"
 
 [feature.releases-sidebar-page]
-description = "The sidebar's Releases block (#1691): one row per train of the selected project with a status dot, the last public build, the drafts and the counts, or the building line while a build runs; a click selects the project and opens the Releases page; with no project selected it says Pick a project to see its releases"
+description = "The sidebar's Releases block (#1691): one row per train of the selected project with a status dot, the last public build, the drafts and the counts, or the building line while a build runs; a click selects the project and opens the Releases page; with no project selected it lists every configured project's trains, and the Releases page shows every project's cards plus a final Not set up card with a Set up release button per project"
 platform_reason = "The phone apps (ios, android) have a plain Releases row on their sidebar screen, not the block's status line and dot"
 swift = "done"
 compose = "done"
