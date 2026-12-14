@@ -218,11 +218,29 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.home-view]
-description = "Status, attention queue, active models, session stepper, landing queue, tasks per stage"
+description = "On Swift, Home shows status and version, a Needs you notice and standing approvals, tasks by stage, Task graph, the queue hold and Landing preview, then placement, CPU and disk, Nodes, Hosts and Compilation. The phone uses the same order in a single column"
 swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
+
+[feature.home-needs-you-button]
+description = "Home counts the questions that need the owner and opens the Needs you page with one button. The notice is hidden when there are no questions"
+swift = "done"
+ios = "done"
+compose = "todo"
+android = "todo"
+platform_reason = "Swift monitor first; the Compose monitor follows in its own task"
+android_reason = "The Android monitor follows in its own task"
+
+[feature.home-landing-preview]
+description = "Home previews up to three Landing project cards in Landing order, with batch tasks, queued counts and holds. A project opens its card on Landing and a task opens its task page"
+swift = "done"
+ios = "done"
+compose = "todo"
+android = "todo"
+platform_reason = "Swift monitor first; the Compose monitor follows in its own task"
+android_reason = "The Android monitor follows in its own task"
 
 [feature.home-compilation]
 description = "Home's Compilation section: what holds a compile slot (and how long it has used no CPU), what waits for one and why, in line order (a landing marked), the CPU reading, what the daemon stopped lately, and a stepper for how many compiles may run at once"
@@ -231,15 +249,6 @@ compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
-
-[feature.home-github-runs]
-description = "Home's GitHub section under CPU and Disk: pool use, then a row per remote run (task link and state, kind and suite, run state with elapsed time, progress, last update, open on GitHub); the section page (mason://section/github) lists every shard's job; 'Nothing on GitHub.' when empty, hidden when no project has [remote_runs]"
-swift = "done"
-compose = "done"
-ios = "done"
-android = "todo"
-android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
-
 
 [feature.node-accept-toggle]
 description = "On a Mac that serves as a node (`[node] serve = true`): an 'Accept work from other Macs' switch on Home and in Settings, one click, with a line saying what the node is doing (off and draining N jobs, on and taking work, or on but held and why); absent on a Mac that does not serve"
@@ -251,7 +260,7 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 platform_reason = "Owner decision pending (multi-machine nodes plan, phase 4): the Mac monitor, which the owner runs beside the Studio, comes first; the Compose desktop monitor gets it when the owner asks for it"
 
 [feature.home-nodes]
-description = "Home's Nodes section on a coordinator: a 'Send runs to nodes' switch, how many paired nodes take work, and a row per node found or paired with its state (accepting, not accepting and why, lost, incompatible, not paired) and its CPU, die temperature and jobs; hidden until a node is found or nodes are turned on. Home's GitHub section is now called Remote runs, and a run on a node is a row in it"
+description = "Home's Nodes section on a coordinator: a 'Send runs to nodes' switch, how many paired nodes take work, and a row per node found or paired with its state (accepting, not accepting and why, lost, incompatible, not paired) and its CPU, die temperature and jobs; hidden until a node is found or nodes are turned on"
 swift = "done"
 compose = "todo"
 ios = "done"
@@ -1004,7 +1013,7 @@ android = "todo"
 android_reason = "The first Android phone app has no Request pairing button yet; its Scan and Nearby help text and the doorbell state are done and tested"
 
 [feature.section-detail-pages]
-description = "Each home section has a detail page, mason://section/<name> for active_models, queued, cpu, compilation, exploring, developing, testing, review and failed (landing is the Landing page): only that section with more room. The home section title and a > icon (chevron.right) to its right open it, as does a > at the trailing end of the sidebar section header. A double click on a count tile opens the stage page, or the task when the stage holds exactly one; a single click still reveals the sidebar section. The Testing page lists tasks in the sidebar order, shows suites done of total and has Skip testing per row and for all, sending the sidebar skip command"
+description = "Each home section has a detail page, mason://section/<name> for queued, cpu, compilation, exploring, developing, testing, review and failed (landing is the Landing page): only that section with more room. The home section title and a > icon (chevron.right) to its right open it, as does a > at the trailing end of the sidebar section header. A double click on a count tile opens the stage page, or the task when the stage holds exactly one; a single click still reveals the sidebar section. The Testing page lists tasks in the sidebar order, shows suites done of total and has Skip testing per row and for all, sending the sidebar skip command"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -1033,22 +1042,6 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
-
-[feature.no-task-leases]
-description = "The Compilation section lists every lease that belongs to no task (a person's mason run, starpipe, a hook), held or waiting, with its label, origin, what it asked for and how long (s527)"
-swift = "done"
-compose = "done"
-ios = "done"
-android = "todo"
-android_reason = "Not in the first Android phone app (stage 469): the Android module has no Compilation section yet; the queue-held banner names the lease that blocks"
-
-[feature.active-agents-summary]
-description = "Home's Active models header counts the agents by what they are doing, such as `7 agents: 2 working, 5 waiting on GitHub checks`, each row says its state (working, waiting on a GitHub check or a check here, waiting for a slot), and an On GitHub line shows the runner pool in use and the runs by kind (`13 of 16 runners: 7 checks, 4 test steps, 2 debts; macOS 2 of 4`); with no agent it says Nothing is running. The section's detail page (mason://section/active_models) lists each run on GitHub with a link (#763)"
-swift = "done"
-compose = "done"
-ios = "done"
-android = "todo"
-android_reason = "Not in the first Android phone app (stage 469): the Android module's home does not draw the Active models header yet"
 
 [feature.settings-placement]
 description = "Settings has a Where runs go section after Issue tracker: the global placement mode and the selected project's, each a choice of local, remote, favor-local and favor-remote that saves through POST /remote. It shows why the project runs where it does (set for this project, follows the global mode, or always runs here because the project file has no [remote_runs]; such a project can still be given a mode, and then shows as nodes only with no GitHub setup, #1150), the runner it uses, any problem, who changed the global mode and when, and a line on what the four modes mean (#891)"
