@@ -15,7 +15,7 @@ use mason_core::ci_watch::{
 };
 use mason_core::*;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -581,6 +581,7 @@ pub fn pass(
     let (named, open_auto, open_approved) = who_names(d, pid, &saved, &recs);
     let (recent, landed) = recent_tasks(d, pid, now);
     let named_sigs = who_names_signatures(d, pid, &saved, &recs);
+    let (canceled, open) = canceled_and_open(d, pid);
     let files = rules::step(
         &mut saved.state,
         &recs,
@@ -593,8 +594,20 @@ pub fn pass(
             recent: &recent,
             landed: &landed,
             named_sigs: &named_sigs,
+            canceled: &canceled,
+            open: &open,
         },
     );
+    for (job, dead, adopted) in std::mem::take(&mut saved.state.released) {
+        match adopted {
+            Some(t) => {
+                tracing::info!(project = %p.id, "{job}: fix task #{dead} was canceled; taking up open task #{t}")
+            }
+            None => {
+                tracing::info!(project = %p.id, "{job}: fix task #{dead} was canceled; a new fix is due")
+            }
+        }
+    }
     for a in std::mem::take(&mut saved.state.attached) {
         annotate_attached(d, &a);
     }
@@ -670,6 +683,27 @@ pub(crate) fn recent_tasks(
         }
     }
     (recent, landed)
+}
+
+/// The project's canceled task ids, and its open tasks (a fix that was canceled never lands; an
+/// open one that names a red job can take its place).
+fn canceled_and_open(d: &Daemon, pid: ProjectId) -> (BTreeSet<u64>, Vec<RecentTask>) {
+    let mut canceled = BTreeSet::new();
+    let mut open = vec![];
+    if let Ok(w) = d.world() {
+        for t in w.tasks.values().filter(|t| t.project == pid) {
+            if t.state == State::Canceled {
+                canceled.insert(t.id.0);
+            } else if !t.state.is_terminal() {
+                open.push(RecentTask {
+                    id: t.id.0,
+                    title: t.title.clone(),
+                    body: t.body.clone(),
+                });
+            }
+        }
+    }
+    (canceled, open)
 }
 
 /// The open tasks and issues that name each job, and how many auto-filed tasks are open.
