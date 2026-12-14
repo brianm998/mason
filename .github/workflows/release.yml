@@ -39,6 +39,8 @@ env:
 
 jobs:
   # Runs first on every run. A real run fails naming each missing secret; a dry run only warns.
+  # It reads only whether each secret is set (an expression, never the value) and runs no
+  # repository script: the key-usability checks run in the steps that use the keys (#2417).
   check-secrets:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -47,21 +49,21 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           DRY: ${{ inputs.dry_run }}
-          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD != '' }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD != '' }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 != '' }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID != '' }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID != '' }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD != '' }}
         run: |
           missing=0
           for name in APPLE_CERTIFICATE_P12_BASE64 APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD \
                       ASC_KEY_P8 ASC_KEY_ID ASC_ISSUER_ID APPLE_TEAM_ID \
                       MINISIGN_SECRET_KEY MINISIGN_PASSWORD; do
-            if [ -z "${!name}" ]; then
+            if [ "${!name}" != true ]; then
               echo "::error::the secret $name is not set"
               missing=1
             fi
@@ -72,28 +74,6 @@ jobs:
             else
               exit 1
             fi
-          fi
-      # A set-but-broken key fails here, even in a dry run, not at the last job.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: MINISIGN_SECRET_KEY is a usable minisign key
-        env:
-          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
-        run: |
-          if [ -n "$MINISIGN_SECRET_KEY" ]; then
-            bash scripts/package/apt-update.sh
-            sudo apt-get install -y minisign
-            bash scripts/package/check-minisign-key.sh --sign
-          fi
-      # A set-but-broken .p12 fails here, not four minutes later in macos-package's import.
-      - name: APPLE_CERTIFICATE_P12_BASE64 is a .p12 macOS can import
-        env:
-          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -n "$APPLE_CERTIFICATE_P12_BASE64" ]; then
-            bash scripts/package/check-p12.sh
           fi
 
   # Fails the whole run early when the tag is malformed or differs from Cargo.toml.
@@ -248,6 +228,8 @@ jobs:
   macos-package:
     needs: version
     runs-on: macos-15
+    # Holds the signing certificate; needs the owner's approval once `release` has a reviewer.
+    environment: release
     timeout-minutes: 120
     outputs:
       signed: ${{ steps.mode.outputs.signed }}
@@ -288,6 +270,9 @@ jobs:
           set -e
           KC="$RUNNER_TEMP/build.keychain"
           P12="$RUNNER_TEMP/certs.p12"
+          # A set-but-broken .p12 fails here, with a clear reason, before the import.
+          APPLE_CERTIFICATE_P12_BASE64="$P12_B64" APPLE_CERTIFICATE_PASSWORD="$P12_PASS" \
+            APPLE_TEAM_ID="$TEAM_ID" bash scripts/package/check-p12.sh
           echo "$P12_B64" | base64 --decode > "$P12"
           security create-keychain -p "$KC_PASS" "$KC"
           security set-keychain-settings -lut 21600 "$KC"
@@ -729,6 +714,8 @@ jobs:
       - windows-e2e
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # Holds the minisign key; needs the owner's approval once `release` has a reviewer.
+    environment: release
     permissions:
       contents: write
     env:
@@ -786,6 +773,8 @@ jobs:
           else
             bash scripts/package/apt-update.sh
             sudo apt-get install -y minisign
+            # A set-but-broken key fails here, naming the fault, before anything is signed.
+            bash scripts/package/check-minisign-key.sh --sign
             key="$RUNNER_TEMP/minisign.key"
             umask 077
             printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"

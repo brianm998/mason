@@ -5,8 +5,9 @@
 //! channel drive the tests); the thin glue that reads the mirror, the store and the scheduler
 //! is at the end.
 //!
-//! - **urgent**: a landed urgent task, a fix of a base red or a landing freeze, an
-//!   `Update-Urgent:` line, or a task the owner marked with `mason task update-priority`.
+//! - **urgent**: a landed urgent task, a fix of a base red or a landing freeze, an unreadable
+//!   base config, or a task the owner marked with `mason task update-priority`. A commit
+//!   message never makes an update urgent (agent commits land in the range, #2417).
 //!   Goes as soon as running landing batches finish.
 //! - **normal**: code the daemon runs changed. Waits for a cheap moment, at most
 //!   `normal_max_wait_s`.
@@ -248,17 +249,12 @@ pub struct Urgency {
     pub fix_tasks: BTreeSet<u64>,
     /// Tasks the owner marked with `mason task update-priority`.
     pub marked: BTreeSet<u64>,
-    /// A commit message has an `Update-Urgent:` line.
-    pub urgent_line: bool,
     /// The running build cannot read the base's landing configuration (#1735): why.
     pub config_refused: Option<String>,
 }
 
 /// Why the range is urgent, if it is.
 pub fn urgent_reason(u: &Urgency) -> Option<String> {
-    if u.urgent_line {
-        return Some("a commit carries an Update-Urgent: line".into());
-    }
     if let Some(e) = &u.config_refused {
         return Some(config_reason(e));
     }
@@ -837,9 +833,6 @@ pub fn assess_range(
     let log = git::run(mirror, &["log", "--format=%s%n%b", &range]).unwrap_or_default();
     let landed = task_ids_in(&log);
     let mut u = Urgency {
-        urgent_line: log
-            .lines()
-            .any(|l| l.trim_start().starts_with("Update-Urgent:")),
         marked: marked_tasks(&d.cfg.data_dir),
         config_refused: refused_base_config(d),
         landed: landed.clone(),
@@ -1684,11 +1677,12 @@ mod tests {
             ..Default::default()
         };
         assert!(urgent_reason(&u3).unwrap().contains("owner"));
+        // No commit-message source: a range with nothing from the owner or the daemon is not urgent.
         let u4 = Urgency {
-            urgent_line: true,
+            landed: vec![5],
             ..Default::default()
         };
-        assert!(urgent_reason(&u4).is_some());
+        assert_eq!(urgent_reason(&u4), None);
     }
 
     #[test]
@@ -2056,7 +2050,7 @@ mod tests {
         let adv = render_advice(
             &facts(
                 &["crates/daemon/src/a.rs"],
-                &["a commit carries an Update-Urgent: line"],
+                &["the owner marked #7 urgent for updates"],
                 Priority::Urgent,
             ),
             &a,
@@ -2066,7 +2060,7 @@ mod tests {
         assert_eq!(adv.advice, "now");
         assert!(adv
             .why
-            .contains("Update now because a commit carries an Update-Urgent: line"));
+            .contains("Update now because the owner marked #7 urgent for updates"));
         assert!(adv.headline.starts_with("Update now:"));
     }
 

@@ -33,11 +33,9 @@ jobs:
   testflight:
     runs-on: macos-26
     timeout-minutes: 45
+    # Holds the App Store Connect key; needs the owner's approval once `testflight` has a reviewer.
+    environment: testflight
     env:
-      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID }}
       IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
       IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
@@ -45,6 +43,11 @@ jobs:
     steps:
       - name: Check the signing inputs
         if: ${{ !inputs.dry_run }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           missing=""
@@ -78,6 +81,11 @@ jobs:
       - uses: ./.github/actions/ios-setup
       - name: Decide signed or unsigned
         id: mode
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           if [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_P8" ] \
@@ -95,6 +103,8 @@ jobs:
         run: make ios IOS_SETTINGS="MARKETING_VERSION=${{ steps.ver.outputs.short }} CURRENT_PROJECT_VERSION=${{ steps.ver.outputs.build }}"
       - name: Write the API key
         if: steps.mode.outputs.signed == 'true'
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
         run: |
           set -euo pipefail
           umask 077
@@ -151,6 +161,7 @@ jobs:
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift
         env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PROFILE_NAME: ${{ steps.profile.outputs.name }}
         run: |
           set -euo pipefail
@@ -169,6 +180,7 @@ jobs:
       - name: Export (dry run, nothing uploaded)
         if: steps.mode.outputs.signed == 'true' && inputs.dry_run
         env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PROFILE_NAME: ${{ steps.profile.outputs.name }}
         run: |
           set -euo pipefail
@@ -194,6 +206,9 @@ jobs:
       - name: destinations:testflight
         if: steps.mode.outputs.signed == 'true' && !inputs.dry_run
         env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           PROFILE_NAME: ${{ steps.profile.outputs.name }}
         run: |
           set -euo pipefail

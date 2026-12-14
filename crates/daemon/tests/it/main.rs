@@ -277,6 +277,7 @@ mod release_settings;
 mod release_setup;
 mod release_setup_rehearsal;
 mod release_setup_star_like;
+mod release_trust;
 mod release_version;
 mod releases;
 mod releases_all_projects;
