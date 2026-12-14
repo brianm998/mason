@@ -32,6 +32,43 @@ To adopt a repository that already exists, use Add Project or `mason adopt` inst
    some, then approve. Approved tasks are filed and the proof task is canceled. They run like any
    other task; open the project's page to watch.
 
+## Two modes: skeleton and design
+
+A session opens in one of two modes (`POST /newproject {mode}`; absent means `skeleton`, any other
+word is a 400).
+
+- **Skeleton** is the flow above: a short interview, then Create as soon as the brief is complete.
+- **Design** is for a project you have thought about at length. The agent is your design partner:
+  it reads your description, asks about the problem, who it is for, the approach, the constraints
+  and every open question (a few at a time, each with a recommended answer), records each
+  decision, and writes `STARTUP.md` in the draft directory. The setup interview still runs, because
+  Create needs the brief. The agent does not propose starter tasks in design mode: tasks are
+  planned from the spec after Create.
+
+`STARTUP.md` must have these `## ` headings, each with a body: Problem, Goals, Non-goals, Approach
+(architecture, stack, components), Decisions (each open question and your answer), Open questions
+(it must say `None`; an empty section also passes), Milestones (Milestone 1 is the first iteration
+you can test; it has an "Acceptance criteria" list with at least one item), Acceptance criteria,
+How to try it (what you do to test Milestone 1).
+
+The agent calls `spec_ready`; MASON checks the file and a refusal lists exactly what is missing.
+On a pass the spec is `proposed` and the clients show it (`GET /newproject/{id}/spec` returns
+`{state, text, problems, why}`, `state` being `draft`, `proposed`, `approved` or `blocked`).
+**Approve** (`POST /newproject/{id}/spec/approve`, owner only) works only on a `proposed` spec
+whose file is unchanged, and tells the agent. Any later change to `STARTUP.md` puts the state back
+to `draft`. Until the spec is `approved`, `ready_to_create` is refused for the agent and Create
+answers 409 `spec_not_approved`. Create commits `STARTUP.md` at the repository root.
+
+If the agent cannot reach a detailed spec it calls `spec_blocked` with the reason; the state shows
+as `blocked`, and the client puts Cancel and Fall back in front of you. It is not final: you may
+keep talking, and a later `spec_ready` replaces it.
+
+- **Fall back** (`POST /newproject/{id}/fallback`, owner only) turns the session into a skeleton
+  session: the brief and draft files stay, `STARTUP.md` stays as a plain draft file and gates
+  nothing, and the agent is told to finish as a skeleton with the ordinary starter tasks.
+- **Cancel** is `POST /sessions/{id}/end`, which removes the session's scratch directory with the
+  draft (so `STARTUP.md` too). Nothing was made outside it before Create.
+
 ## Fully local, or on a host
 
 - **Fully local** needs nothing: a repository in the chosen root on this Mac, no remote, no token.

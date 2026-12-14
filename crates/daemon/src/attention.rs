@@ -621,7 +621,11 @@ fn triage_may_answer(
         let stored: Value = serde_json::from_str(&row.card).unwrap_or(Value::Null);
         let opt = &stored["options"][i];
         let label = card.options.get(i).map_or("", |o| o.label.as_str());
-        if let Some(why) = crate::triageguard::option_refusal(label, &opt["action"]) {
+        if let Some(why) = crate::triageguard::option_refusal(
+            label,
+            card.options.get(i).map_or(Default::default(), |o| o.who),
+            &opt["action"],
+        ) {
             return refuse(why);
         }
     } else if let Some(why) = crate::triageguard::answer_refusal(text) {
@@ -1576,6 +1580,23 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
                 format!("approval:{}", t.id.0),
                 "needs_you".into(),
                 format!("Task #{} waits for your approval", t.id.0),
+            ));
+        }
+        if let Some((done, total, rows)) = crate::views::owner_action_open(d, &w, t) {
+            let next = rows
+                .iter()
+                .find(|r| !matches!(r.status, "present" | "ticked"))
+                .map_or("", |r| r.item.name.as_str());
+            out.push((
+                format!("owner_action:{}", t.id.0),
+                "needs_you".into(),
+                format!(
+                    "Task #{} waits for you: {} of {} steps left, next {}",
+                    t.id.0,
+                    total - done,
+                    total,
+                    next
+                ),
             ));
         }
         if t.state == State::Developing {

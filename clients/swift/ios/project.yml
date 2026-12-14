@@ -16,6 +16,11 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     MASON_IOS_BUNDLE_ID: com.brianm998.mason.ios
     DEVELOPMENT_TEAM: ""
+    # Signing, set per run by the TestFlight workflow (manual, Apple Distribution, an App Store
+    # profile). They only reach the app target below, never the Swift package targets.
+    MASON_IOS_SIGN_STYLE: Automatic
+    MASON_IOS_SIGN_IDENTITY: Apple Development
+    MASON_IOS_PROFILE_SPECIFIER: ""
 targets:
   MasonIOS:
     type: application
@@ -43,6 +48,9 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_STYLE: $(MASON_IOS_SIGN_STYLE)
+        "CODE_SIGN_IDENTITY[sdk=iphoneos*]": $(MASON_IOS_SIGN_IDENTITY)
+        PROVISIONING_PROFILE_SPECIFIER: $(MASON_IOS_PROFILE_SPECIFIER)
     # Push environment per configuration: Debug is sandbox, Release is production (PushEnv.current).
     configs:
       Debug:

@@ -19,13 +19,15 @@ data class Announcement(
     val sentence: String,
     val sound: Boolean = true,
     val speech: Boolean = true,
+    val soundFamily: String? = null,
 ) {
-    /** Which family of sound goes with this: "wants a decision" and "broke" differ. */
+    /** The daemon chooses the family. Local alerts and older daemons use the kind. */
     val family: String
-        get() = when (kind) {
-            "needs_you" -> "decision"
-            "failed", "landing", "daemon_down", "credentials", "provider_outage", "stalled", "environment", "runtime", "definition",
-            "disk", "blocked", "host_lost", "tracker", "provider_limit", "provider_overage", "provider_budget" -> "broke"
+        get() = soundFamily ?: when (kind) {
+            "needs_you", "diagnosis", "recovery_handoff" -> "decision"
+            "landed" -> "landed"
+            "failed", "daemon_bug", "landing", "daemon_down", "credentials", "provider_outage", "stalled", "environment", "runtime", "definition",
+            "disk", "blocked", "host_lost", "tracker", "provider_limit", "provider_overage", "provider_budget", "git_stuck", "numbers" -> "broke"
             else -> "info"
         }
 }
@@ -55,16 +57,18 @@ class SilentSink : SpeechSink {
 data class SpeechSettings(
     /** Conditions that make noise. Everything else stays visual. */
     val kinds: Set<String> = DEFAULT_KINDS,
-    /** Sound name per family (decision, broke, info). */
-    val sounds: Map<String, String> = mapOf("decision" to "Glass", "broke" to "Basso", "info" to "Tink"),
+    /** Sound name per family. */
+    val sounds: Map<String, String> = DEFAULT_SOUNDS,
     /** An OS voice name; empty for the system default. */
     val voice: String = "",
     /** How loud announcements are, 0.0 to 1.0. */
     val volume: Double = 1.0,
 ) {
-    fun sound(a: Announcement): String = sounds[a.family] ?: "Tink"
+    fun sound(a: Announcement): String = sounds[a.family] ?: DEFAULT_SOUNDS[a.family] ?: "Tink"
 
     companion object {
+        val DEFAULT_SOUNDS = mapOf("decision" to "Ping", "broke" to "Basso", "landed" to "Glass", "info" to "Tink")
+
         /** Kinds added after the first release. A saved list gains them once (see Announcer.load). */
         val ADDED_KINDS = setOf("disk", "environment", "blocked", "host_lost", "runtime", "definition", "tracker", "provider_limit", "provider_overage", "provider_budget")
         val DEFAULT_KINDS = setOf("needs_you", "failed", "landing", "daemon_down", "credentials", "provider_outage", "stalled", "landed", "review") + ADDED_KINDS
@@ -182,6 +186,7 @@ class Announcer(
                     sentence = x.optString("sentence", ""),
                     sound = x.optBoolean("sound", true),
                     speech = x.optBoolean("speech", true),
+                    soundFamily = x.opt("sound_name") as? String,
                 ),
             )
         }
@@ -234,7 +239,12 @@ class Announcer(
             p.setString("speech.kinds", kinds.sorted().joinToString(","))
         }
         p.setString("speech.kinds.added", "1")
-        val sounds = d.sounds.mapValues { (f, v) -> p.string("speech.sound.$f") ?: v }
+        val legacySounds = p.string("speech.sound.landed") == null
+        val sounds = d.sounds.mapValues { (family, default) ->
+            val saved = p.string("speech.sound.$family")
+            // Older settings also saved the previous decision default when any preference changed.
+            if (legacySounds && family == "decision" && saved == "Glass") default else saved ?: default
+        }
         val volume = p.string("speech.volume")?.toDoubleOrNull()?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 1.0
         return SpeechSettings(kinds, sounds, p.string("speech.voice") ?: "", volume)
     }

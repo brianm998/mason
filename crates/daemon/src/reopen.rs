@@ -19,7 +19,7 @@
 use crate::daemon::now_ms;
 use crate::Daemon;
 use mason_core::ProjectId;
-use mason_store::{BatchRow, ResumeRow};
+use mason_store::{BatchRow, HeldBackRow, ResumeRow};
 use std::sync::Arc;
 
 /// How long the tasks of an offered batch get to rejoin the landing queue after a start.
@@ -42,6 +42,9 @@ pub struct Offer {
     pub round: u64,
     /// When the offer was made (ms since the epoch).
     pub since_ms: u64,
+    /// The members the batch held back before the restart (deferred to the next batch, or sent
+    /// back), which the reopened batch reports again (#2616). They are not in `tasks`.
+    pub held_back: Vec<HeldBackRow>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -76,9 +79,9 @@ pub fn format_heads(v: &[(u64, String)]) -> String {
 
 /// Can this unfinished batch of a dead daemon be reopened? `Err` says why not.
 pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result<Offer, String> {
-    if b.phase != "verifying" && b.phase != "red" {
+    if !matches!(b.phase.as_str(), "verifying" | "red" | "waiting") {
         return Err(format!(
-            "it was {}; only a batch verifying or red is reopened",
+            "it was {}; only a batch verifying, red or waiting is reopened",
             b.phase
         ));
     }
@@ -94,6 +97,7 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
         slot: r.slot as usize,
         round: b.round.max(1),
         since_ms: now_ms,
+        held_back: vec![],
     })
 }
 
@@ -134,7 +138,10 @@ pub fn on_start(d: &Arc<Daemon>, pid: ProjectId, project: &str) {
         }
         let resume = d.store.batch_resume(b.id).ok().flatten();
         match classify(&b, resume.as_ref(), now) {
-            Ok(o) => offers.push(o),
+            Ok(mut o) => {
+                o.held_back = d.store.batch_held_back(b.id).unwrap_or_default();
+                offers.push(o)
+            }
             Err(why) => abandon_one(d, &b, &why, now),
         }
     }
@@ -198,6 +205,7 @@ mod tests {
             slot: 1,
             round: 1,
             since_ms: 1_000,
+            held_back: vec![],
         }
     }
 
@@ -237,6 +245,7 @@ mod tests {
         assert_eq!(o.tasks.len(), 2);
         assert_eq!(o.slot, 1);
         assert!(classify(&row("red", 2), Some(&r), 5).is_ok());
+        assert!(classify(&row("waiting", 2), Some(&r), 5).is_ok());
         assert!(classify(&row("promoting", 1), Some(&r), 5)
             .unwrap_err()
             .contains("promoting"));

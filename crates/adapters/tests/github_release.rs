@@ -346,3 +346,40 @@ fn draft_assets_carry_name_size_sha256_and_url_and_change_nothing() {
     assert!(t.p.draft_assets("v9").unwrap().is_empty());
     assert!(t.http.requests().iter().all(|r| r.method == "GET"));
 }
+
+fn patches(t: &P) -> Vec<serde_json::Value> {
+    t.http
+        .requests()
+        .iter()
+        .filter(|q| q.method == "PATCH")
+        .map(|q| serde_json::from_str(q.body.as_ref().unwrap()).unwrap())
+        .collect()
+}
+
+#[test]
+fn set_notes_sends_the_tag_with_the_body() {
+    let t = provider("set_notes.json", false);
+    t.p.set_notes("v1.0-7", "notes").unwrap();
+    let p = patches(&t);
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0]["tag_name"], "v1.0-7");
+    assert_eq!(p[0]["body"], "notes");
+    assert_eq!(p[0]["target_commitish"], SHA);
+}
+
+#[test]
+fn an_untagged_draft_is_found_by_its_name_and_repaired() {
+    let t = provider("untagged_draft.json", false);
+    assert_eq!(t.p.visibility("v1.0-7").unwrap(), Visibility::Draft);
+    let p = patches(&t);
+    assert_eq!(p[0]["tag_name"], "v1.0-7");
+    // The notes edit finds it too, and still sends the tag.
+    t.p.set_notes("v1.0-7", "n").unwrap();
+    let p = patches(&t);
+    assert!(p.iter().all(|b| b["tag_name"] == "v1.0-7"), "{p:?}");
+    // Another build's untagged draft is left alone.
+    assert_eq!(
+        t.p.visibility("v1.0-8").unwrap_or(Visibility::Missing),
+        Visibility::Missing
+    );
+}

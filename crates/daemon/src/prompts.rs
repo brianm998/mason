@@ -781,6 +781,7 @@ mod tests {
             overlay_text: String::new(),
             services: Default::default(),
             self_cfg: None,
+            protect_minimal: true,
             account: "claude".into(),
             config_dir: PathBuf::new(),
         }

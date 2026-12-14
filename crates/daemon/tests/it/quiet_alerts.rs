@@ -48,7 +48,7 @@ fn a_failure_with_a_diagnosis_running_waits_for_its_card() {
             1,
         )
         .unwrap();
-    d.store.add_diagnosis_wait(t.0, 99, 1, 1).unwrap();
+    d.store.add_diagnosis_wait(t.0, 99, 1, 1, None).unwrap();
     assert!(alert(&d, key.clone()).is_none(), "held while it is handled");
 
     // The card exists: the alert comes and names it.
@@ -94,7 +94,7 @@ fn a_hand_off_raises_the_failed_alert_again() {
             1,
         )
         .unwrap();
-    d.store.add_diagnosis_wait(t.0, 99, 1, 1).unwrap();
+    d.store.add_diagnosis_wait(t.0, 99, 1, 1, None).unwrap();
     assert!(alert(&d, key.clone()).is_none());
     d.store
         .add_recovery(
