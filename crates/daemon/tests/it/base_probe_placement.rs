@@ -130,7 +130,7 @@ fn world(
 }
 
 fn run_with(mode: mason_daemon::place::Mode) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>) {
-    let (url, _n) = crate::landing::silent_github();
+    let (url, _n, _server) = crate::landing::silent_github();
     let (s, d, gate_dir) = world(&url);
     let _t = file_task_as(
         &d,

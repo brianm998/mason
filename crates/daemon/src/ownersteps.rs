@@ -199,6 +199,39 @@ pub fn ensure_branch(d: &Daemon, task: TaskId, steps: &[OwnerStep]) -> Vec<Strin
     }
 }
 
+/// Does this command line start a `gh run|pr|workflow|release` command?
+fn starts_gh_repo_command(cmd: &str) -> bool {
+    let mut w = cmd.split_whitespace();
+    w.next() == Some("gh") && matches!(w.next(), Some("run" | "pr" | "workflow" | "release"))
+}
+
+/// The steps whose `gh run|pr|workflow|release` command names no repository (`-R <owner>/<repo>`
+/// or `--repo`): run outside the project's checkout it would go to the wrong repository or fail
+/// (task 2804). A step's `dir` is shown as text only, so the command itself must carry it.
+pub fn gh_without_repo(steps: &[OwnerStep]) -> Vec<String> {
+    steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.run.lines().any(|l| {
+                let l = l.trim_start();
+                starts_gh_repo_command(l)
+                    && !l.split_whitespace().any(|w| {
+                        w == "--repo"
+                            || w.starts_with("--repo=")
+                            || (w.starts_with("-R") && w.len() >= 2)
+                    })
+            })
+        })
+        .map(|(i, _)| {
+            format!(
+                "steps[{i}].run: a `gh run|pr|workflow|release` command must name its repository \
+                 with `-R <owner>/<repo>` (or `--repo`), so it works from any directory"
+            )
+        })
+        .collect()
+}
+
 /// Have `contract` check each `owner_steps` host against the registered nodes.
 pub fn attach_hosts(contract: &mason_adapter_api::ContractHandle, d: &Arc<Daemon>) {
     attach_hosts_for(contract, d, None)
@@ -210,14 +243,19 @@ pub fn attach_hosts_for(
     d: &Arc<Daemon>,
     task: Option<TaskId>,
 ) {
-    if let Some(task) = task {
-        let weak = Arc::downgrade(d);
-        contract.set_steps_hook(Arc::new(move |steps| {
-            weak.upgrade()
-                .map(|d| ensure_branch(&d, task, steps))
-                .unwrap_or_default()
-        }));
-    }
+    let weak = Arc::downgrade(d);
+    contract.set_steps_hook(Arc::new(move |steps| {
+        // A `gh` command that names no repository only works inside the project's checkout.
+        let mut problems = gh_without_repo(steps);
+        if let Some(task) = task {
+            problems.extend(
+                weak.upgrade()
+                    .map(|d| ensure_branch(&d, task, steps))
+                    .unwrap_or_default(),
+            );
+        }
+        problems
+    }));
     let weak = Arc::downgrade(d);
     contract.set_host_lister(Arc::new(move || {
         weak.upgrade().map(|d| node_names(&d)).unwrap_or_default()
@@ -715,5 +753,33 @@ mod tests {
         assert!(t.contains("Option 1: Restart the relay on marmot"));
         assert!(t.contains("version 2") && t.contains("1. on marmot: launchctl kickstart x"));
         assert!(t.contains("advise only") && t.contains("revise_steps"));
+    }
+
+    fn step(run: &str) -> OwnerStep {
+        OwnerStep {
+            host: "any".into(),
+            run: run.into(),
+            why: "w".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_gh_step_must_name_its_repository() {
+        let bad = gh_without_repo(&[step("gh run rerun 1 --failed")]);
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("-R <owner>/<repo>"), "{bad:?}");
+        for ok in [
+            "gh run rerun 1 --failed -R o/r",
+            "gh pr view 3 --repo o/r",
+            "gh workflow run ci.yml --repo=o/r",
+            "git status",
+            "gh auth status",
+            "cargo run -- gh run x",
+        ] {
+            assert!(gh_without_repo(&[step(ok)]).is_empty(), "{ok}");
+        }
+        // Any line of a multi-line step counts.
+        assert_eq!(gh_without_repo(&[step("cd x\ngh release list")]).len(), 1);
     }
 }

@@ -1584,6 +1584,9 @@ struct NeedsYouQuestions: View {
                         .font(theme.body(.semibold)).foregroundStyle(theme.muted)
                 }.buttonStyle(.plain)
                 if a.hasCard { DecisionCardView(model: model, task: a.task.id, card: a.card) }
+                if let w = model.waitingOnOwner(task: a.task.id) {
+                    WaitingOnYou(label: w, task: a.task.id) { [model] in model.reopenInstructions(task: $0) }
+                }
                 if a.hasApproval { ApprovalView(model: model, task: a.task.id, approval: a.approval, project: a.task.project) }
             }
             .accessibilityIdentifier("needs-you:\(a.task.id)")

@@ -24,6 +24,10 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
 
 ## Tests
 
+- After a long test run with failures, rerun only what failed: save the log, then
+  `python3 -I scripts/rerun-failed.py <log> [--run]` (prints, or with `--run` runs, one
+  `cargo test -p <pkg> <target> -- --exact <names>` per target, failed and world-starved tests only).
+- Never rerun the whole workspace to check a few failures.
 - **No timing assertions.** They go red when the machine is busy, which it usually is.
 - Deleting or renaming a test trips the weakening scan: in the same commit message and in the one
   weakening question, name each removed test and the test (or deleted code) that replaces it; a waiver

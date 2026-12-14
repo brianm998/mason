@@ -120,7 +120,7 @@ fn a_check_with_no_node_and_no_github_waits_and_never_runs_here() {
 
 #[test]
 fn a_project_set_to_favor_remote_with_a_local_fallback_still_stays_off_this_mac() {
-    let (url, _n) = crate::landing::silent_github();
+    let (url, _n, _server) = crate::landing::silent_github();
     std::env::set_var("MASON_COORD_ONLY_TOKEN", "x");
     let s = Scratch::new("true", happy_script());
     s.write_project(
