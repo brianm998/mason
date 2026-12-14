@@ -47,6 +47,7 @@ fn file(d: &Daemon, project: &str, title: &str) -> TaskId {
         .unwrap()
 }
 
+#[cfg(unix)]
 fn enter(d: &Daemon, task: TaskId, state: State, step: &str) {
     append(
         d,
