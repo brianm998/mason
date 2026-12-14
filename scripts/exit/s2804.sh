@@ -16,7 +16,7 @@ import PackageDescription
 let package = Package(name: "P", targets: [.target(name: "P"), .testTarget(name: "PTests", dependencies: ["P"])])
 P
 echo 'public func f() {}' > "$pkg/Sources/P/P.swift"
-echo 'import XCTest' > "$pkg/Tests/PTests/PTests.swift"
+printf 'import XCTest\n@testable import P\nfinal class PTests: XCTestCase {\n  func testOne() { f() }\n}\n' > "$pkg/Tests/PTests/PTests.swift"
 cd "$pkg"
 # Accepting the proposed suites runs them once, which needs a Swift toolchain.
 command -v swift >/dev/null 2>&1 || { echo "s2804 skipped: no swift toolchain on this machine"; exit 0; }
