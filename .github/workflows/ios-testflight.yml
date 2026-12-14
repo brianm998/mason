@@ -140,6 +140,16 @@ jobs:
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift/ios
         run: xcodegen generate --spec project.yml
+      - name: Check the iPhoneOS SDK
+        if: steps.mode.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          xcodebuild -version
+          echo "iPhoneOS SDK $sdk"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::warning::built with the iPhoneOS $sdk SDK; App Store Connect requires the iOS 27 SDK (Xcode 27) for uploads from April 2027 (ITMS-90725)"
+          fi
       - name: Archive
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift
