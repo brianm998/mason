@@ -319,6 +319,7 @@ mod skills;
 mod skip_keeps_cheap;
 mod slowdown_cause;
 mod split_check_units;
+mod split_delta_after_early_land;
 mod split_hosts;
 mod stall;
 mod stall_hold;

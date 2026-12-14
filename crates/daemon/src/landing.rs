@@ -3431,6 +3431,7 @@ impl Runner {
         let mut recheck_note = String::new();
         // Tasks that landed ahead of the rest of a red batch (#1396), and what to say of them.
         let mut early_ids: Vec<u64> = vec![];
+        let mut early_commits: Vec<String> = vec![];
         let mut early_note = String::new();
         // What assembling had to say (a recreated integration worktree), kept for the final note.
         let mut assemble_note = String::new();
@@ -4565,6 +4566,7 @@ impl Runner {
                                 };
                                 let _ = d.store.set_batch_base(batch_id, &onto);
                                 early_ids.extend_from_slice(ids);
+                                early_commits.push(c.clone());
                                 landed.extend_from_slice(ids);
                                 commit = c;
                                 let names = early_ids
@@ -4658,7 +4660,15 @@ impl Runner {
                                         n = format!("{early_note}; {n}");
                                     }
                                     carry = Some(self.split_carry(
-                                        &def, &vr, alone, &asm, &suites, &tested, &active,
+                                        &def,
+                                        &vr,
+                                        alone,
+                                        &asm,
+                                        &suites,
+                                        &tested,
+                                        &active,
+                                        &early_ids,
+                                        &early_commits,
                                     ));
                                     split_note = n.clone();
                                     note = n;
@@ -7719,6 +7729,8 @@ impl Runner {
         suites: &[String],
         tested: &HashMap<u64, String>,
         active: &[BatchTask],
+        early: &[u64],
+        early_commits: &[String],
     ) -> SplitCarry {
         let project_test = self.legacy_cmd(def).map(|t| t.test);
         let why_not = if !vr.unfinished.is_empty() || !vr.timed_out.is_empty() {
@@ -7755,7 +7767,33 @@ impl Runner {
             suites: suites.to_vec(),
             failing: alone.cloned().unwrap_or_default(),
             why_not,
+            early: early.to_vec(),
+            early_commits: early_commits.to_vec(),
         }
+    }
+
+    /// Is every commit between the red round's base and `tip` (first-parent) a landing of an
+    /// early half of this batch (#2775)? Any other movement of the base is not.
+    fn base_moved_only_by_early(&self, c: &SplitCarry, tip: &str) -> bool {
+        if c.early_commits.is_empty() {
+            return false;
+        }
+        let range = format!("{}..{tip}", c.base_tip);
+        let Ok(out) = git::run(
+            &self.project().path,
+            &["rev-list", "--first-parent", &range],
+        ) else {
+            return false;
+        };
+        let commits: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        if commits.is_empty() {
+            return false;
+        }
+        commits.iter().all(|k| {
+            c.early_commits
+                .iter()
+                .any(|e| e == k || (e.len() >= 7 && k.starts_with(e.as_str())))
+        })
     }
 
     /// The re-check of the round after a split (#2262), or why this round verifies the union's
@@ -7775,8 +7813,17 @@ impl Runner {
         if let Some(why) = c.why_not {
             return Err(why);
         }
+        let mut moved_by = String::new();
         if asm.base_tip != c.base_tip {
-            return Err("the base moved since the red round".into());
+            if !self.base_moved_only_by_early(&c, &asm.base_tip) {
+                return Err("the base moved since the red round".into());
+            }
+            moved_by = c
+                .early
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
         }
         let mut now: Vec<(u64, String)> = active.iter().map(|t| (t.id, t.head.clone())).collect();
         now.sort();
@@ -7836,6 +7883,11 @@ impl Runner {
             format!(
                 "re-check narrowed to {groups} test groups over the parked tasks' {files} file(s), plus the {red} red test(s)"
             )
+        };
+        let summary = if moved_by.is_empty() {
+            summary
+        } else {
+            format!("{summary}: the base moved only by {moved_by} from this batch")
         };
         Ok(DeltaPlan {
             tested_head: c.tested_head,
@@ -11444,6 +11496,10 @@ struct SplitCarry {
     failing: BTreeMap<String, Vec<String>>,
     /// Why the red round vouches for nothing beyond what it ran, when it does not.
     why_not: Option<String>,
+    /// The members of this batch that landed early from the red round's split, and the
+    /// commits their landings made on the base (#2775).
+    early: Vec<u64>,
+    early_commits: Vec<String>,
 }
 
 /// The re-check after a split (#2262): each batch-tier suite's pick over what the parked tasks
