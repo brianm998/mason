@@ -12,7 +12,7 @@ use mason_adapter_api::notify_kit::{Message, Notifier, SendError};
 use mason_core::notify::{
     self as n, AlertState, Attempt, Channel, Claim, Delivery, QuietHours, Routing, Rule,
 };
-use mason_core::{State, TaskId};
+use mason_core::{State, StepRunId, TaskId};
 use mason_store::{AlertRow, AnnouncementRow, DeliveryRow};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -548,14 +548,15 @@ fn read_key(path: &str) -> Result<String, String> {
 
 /// The task an alert key names (`question:204`, `failed:204`, ...).
 fn task_of_key(key: &str) -> Option<u64> {
-    let (p, rest) = key.split_once(':')?;
-    matches!(
-        p,
-        "question" | "failed" | "environment" | "landed" | "approval" | "proposed"
-    )
-    .then_some(rest)?
-    .parse()
-    .ok()
+    let (prefix, rest) = key.split_once(':')?;
+    let id = match prefix {
+        "question" | "failed" | "environment" | "landed" | "approval" | "owner_action"
+        | "proposed" | "circling" | "held-blocker" | "extension-approval" | "red-fix" => rest,
+        "recovery-handoff" => rest.split_once(':')?.0,
+        "daemon_bug" => rest.split_once(':')?.1,
+        _ => return None,
+    };
+    id.parse().ok()
 }
 
 /// What the push carries beyond the text: the project (as the thread) and the task.
@@ -712,7 +713,13 @@ fn subject_and_detail(d: &Daemon, key: &str, kind: &str, text: &str) -> (String,
         .and_then(|(p, rest)| {
             matches!(
                 p,
-                "question" | "failed" | "environment" | "landed" | "approval" | "proposed"
+                "question"
+                    | "failed"
+                    | "environment"
+                    | "landed"
+                    | "approval"
+                    | "owner_action"
+                    | "proposed"
             )
             .then_some(rest)
         })
@@ -727,6 +734,7 @@ fn subject_and_detail(d: &Daemon, key: &str, kind: &str, text: &str) -> (String,
             let detail = match kind {
                 "needs_you"
                     if key.starts_with("approval:")
+                        || key.starts_with("owner_action:")
                         || key.starts_with("proposed:")
                         || key.starts_with("circling:") =>
                 {
@@ -787,8 +795,8 @@ fn parse_alert_key(k: &str) -> Option<(String, u64, String, String)> {
 }
 
 /// Playing is delivery: record the sound and speech an alert's announcement carried, now that
-/// something has taken it. `speech_only` is for the daemon, which has no way to play a sound.
-fn record_played(d: &Daemon, rows: &[AnnouncementRow], speech_only: bool, now: u64) {
+/// something has taken it. The daemon can deliver sound on platforms with a player.
+fn record_played(d: &Daemon, rows: &[AnnouncementRow], sound_available: bool, now: u64) {
     for r in rows {
         let Some((key, since, delivery, flags)) = parse_alert_key(&r.key) else {
             continue;
@@ -800,7 +808,7 @@ fn record_played(d: &Daemon, rows: &[AnnouncementRow], speech_only: bool, now: u
         };
         let f = flags.as_bytes();
         for (c, on) in [
-            (Channel::Sound, f.first() == Some(&b'1') && !speech_only),
+            (Channel::Sound, f.first() == Some(&b'1') && sound_available),
             (Channel::Speech, f.get(1) == Some(&b'1')),
         ] {
             if on {
@@ -1143,27 +1151,31 @@ fn daemon_speech(d: &Daemon, s: &Settings, now: u64) {
             .filter(|r| r.speech)
             .cloned()
             .collect::<Vec<_>>(),
-        true,
+        d.cfg.speech_sound_player.is_some(),
         now,
     );
     let rows = fold_for_speech(d, s, "daemon", taken, now);
-    let lines: Vec<String> = rows
-        .into_iter()
-        .filter(|r| r.speech)
-        .map(|r| r.sentence)
-        .collect();
-    if lines.is_empty() {
+    if !rows.iter().any(|r| r.speech) {
         d.notify.speaking.store(false, Ordering::SeqCst);
         return;
     }
     let command = s.speech_command.clone();
+    let sound_player = d.cfg.speech_sound_player.clone();
     let limit = d.cfg.speech_timeout;
     let flag = d.notify.speaking.clone();
     let spawned = std::thread::Builder::new().name("speech".into()).spawn({
         let flag = flag.clone();
         move || {
-            for line in &lines {
-                say(&command, line, limit);
+            let (program, args) = command.split_first().expect("speech command is set");
+            for row in rows.iter().filter(|r| r.speech) {
+                if let Some(player) = sound_player.as_ref().filter(|_| row.sound) {
+                    let sound = n::sound_for(&row.kind).default_sound();
+                    run_audio_command(
+                        Command::new(player).arg(format!("/System/Library/Sounds/{sound}.aiff")),
+                        limit,
+                    );
+                }
+                run_audio_command(Command::new(program).args(args).arg(&row.sentence), limit);
             }
             flag.store(false, Ordering::SeqCst);
         }
@@ -1173,21 +1185,9 @@ fn daemon_speech(d: &Daemon, s: &Settings, now: u64) {
     }
 }
 
-/// What an announcement is about, as `summary_sentence` names kinds: the alert's own kind, or
-/// "approval" / "proposal" for those two key families.
-fn spoken_kind(r: &AnnouncementRow) -> String {
-    match parse_alert_key(&r.key) {
-        Some((k, ..)) if k.starts_with("approval:") => "approval".into(),
-        Some((k, ..)) if k.starts_with("proposed:") => "proposal".into(),
-        _ => r.kind.clone(),
-    }
-}
-
-/// Three or more announcements that carry speech (`settings.summarize_from`) become one summary
-/// announcement, so a mass failure is not read out thirty times. The summary is queued and taken
-/// like any other, with the most-counted kind (ties: decision, broke, info) and sound if any
-/// folded row had it. Rows with sound only stay. The caller records delivery on the rows it
-/// passed in, not on what comes back. A backlog line among the rows is folded in.
+/// Three or more announcements that carry speech (`settings.summarize_from`) become one summary.
+/// The summary uses the most urgent kind and carries sound if any folded row had sound.
+/// Rows with sound only stay. A backlog line among the rows is folded in.
 fn fold_for_speech(
     d: &Daemon,
     settings: &Settings,
@@ -1213,42 +1213,65 @@ fn fold_for_speech(
                 false,
             )
             .unwrap_or_default();
-        if client != "daemon" || !more.is_empty() {
-            // Recorded as played like the first batch.
-            let spoken: Vec<_> = more.iter().filter(|r| r.speech).cloned().collect();
-            record_played(d, &spoken, client == "daemon", now);
-            rows.extend(more);
-        }
+        // Record delivery for the additional spoken rows, just as for the first batch.
+        let spoken: Vec<_> = more.iter().filter(|r| r.speech).cloned().collect();
+        record_played(
+            d,
+            &spoken,
+            client != "daemon" || d.cfg.speech_sound_player.is_some(),
+            now,
+        );
+        rows.extend(more);
     }
     let folded: Vec<AnnouncementRow> = rows
         .iter()
         .filter(|r| r.speech && !is_line(r))
         .cloned()
         .collect();
-    let items: Vec<(String, String)> = folded
+    let world = d.world().ok();
+    let diagnoses = std::cell::OnceCell::new();
+    let items: Vec<_> = folded
         .iter()
-        .map(|r| (spoken_kind(r), String::new()))
+        .map(|r| {
+            let alert_key = parse_alert_key(&r.key);
+            let key = alert_key.as_ref().map_or(r.key.as_str(), |a| a.0.as_str());
+            let kind = match key.split_once(':').map(|(prefix, _)| prefix) {
+                Some("approval" | "extension-approval") => "approval",
+                Some("proposed") => "proposal",
+                _ => &r.kind,
+            };
+            let project = world.as_ref().and_then(|w| {
+                let task = task_of_key(key).map(TaskId).or_else(|| {
+                    let (prefix, id) = key.split_once(':')?;
+                    let id: u64 = id.parse().ok()?;
+                    match prefix {
+                        "diagnosis" | "diagnosis-applied" => diagnoses
+                            .get_or_init(|| d.store.diagnoses(None).unwrap_or_default())
+                            .iter()
+                            .find(|r| r.id == id)
+                            .map(|r| TaskId(r.task)),
+                        "silent" => w.step_runs.get(&StepRunId(id)).map(|r| r.task),
+                        _ => None,
+                    }
+                })?;
+                w.projects.get(&w.tasks.get(&task)?.project)
+            });
+            (
+                kind.to_string(),
+                project.map_or_else(String::new, |p| p.name.clone()),
+            )
+        })
         .collect();
     let sentence = n::summary_sentence(&items);
-    let rank = |k: &str| match n::sound_for(k) {
-        n::Sound::Decision => 0,
-        n::Sound::Broke => 1,
-        n::Sound::Info => 2,
-    };
-    let mut kinds: Vec<(String, usize)> = vec![];
-    for r in &folded {
-        match kinds.iter_mut().find(|(k, _)| *k == r.kind) {
-            Some(e) => e.1 += 1,
-            None => kinds.push((r.kind.clone(), 1)),
-        }
-    }
-    kinds.sort_by_key(|(k, c)| (std::cmp::Reverse(*c), rank(k)));
-    let kind = kinds.first().map(|k| k.0.clone()).unwrap_or_default();
+    let kind = folded
+        .iter()
+        .min_by_key(|r| n::sound_for(&r.kind))
+        .map_or("info", |r| r.kind.as_str());
     let sound = folded.iter().any(|r| r.sound);
     let key = format!("summary:{client}:{now}");
     let mut kept: Vec<AnnouncementRow> = rows.into_iter().filter(|r| !r.speech).collect();
     if d.store
-        .enqueue_announcement(&key, &kind, &sentence, sound, true, now)
+        .enqueue_announcement(&key, kind, &sentence, sound, true, now)
         .unwrap_or(false)
     {
         let got = d
@@ -1262,15 +1285,12 @@ fn fold_for_speech(
     kept
 }
 
-/// One sentence through the speech command; a command that outlives `limit` is killed.
-fn say(command: &[String], sentence: &str, limit: std::time::Duration) {
-    let Some((prog, args)) = command.split_first() else {
-        return;
-    };
-    let mut child = match Command::new(prog).args(args).arg(sentence).spawn() {
+/// Play a sound or speak a sentence, killing the command if it outlives the timeout.
+fn run_audio_command(command: &mut Command, limit: std::time::Duration) {
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
-            tracing::warn!("daemon speech: cannot run {prog}: {e}");
+            tracing::warn!("daemon audio: cannot run {:?}: {e}", command.get_program());
             return;
         }
     };
@@ -1284,11 +1304,14 @@ fn say(command: &[String], sentence: &str, limit: std::time::Duration) {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                tracing::warn!("daemon speech: {prog} did not finish in {limit:?}; killed it");
+                tracing::warn!(
+                    "daemon audio: {:?} did not finish in {limit:?}; killed it",
+                    command.get_program()
+                );
                 return;
             }
             Err(e) => {
-                tracing::warn!("daemon speech: {prog}: {e}");
+                tracing::warn!("daemon audio: {:?}: {e}", command.get_program());
                 return;
             }
         }
@@ -1403,7 +1426,7 @@ pub fn claim_at(d: &Daemon, client: &str, muted: bool, now: u64) -> Value {
     } else {
         vec![]
     };
-    record_played(d, &played, false, now);
+    record_played(d, &played, true, now);
     json!({
         "reaches_without_monitor": settings.reaches_without_monitor(),
         "speaker": me,

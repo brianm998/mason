@@ -280,8 +280,14 @@ impl Routing {
             }
             put(k, r);
         }
-        put("landed", vec![rule(Monitor, 0), rule(Speech, 0)]);
-        put("review", vec![rule(Monitor, 0), rule(Speech, 0)]);
+        put(
+            "landed",
+            vec![rule(Monitor, 0), rule(Speech, 0), rule(Sound, 0)],
+        );
+        put(
+            "review",
+            vec![rule(Monitor, 0), rule(Speech, 0), rule(Sound, 0)],
+        );
         Routing {
             by_kind,
             quiet: BTreeMap::new(),
@@ -437,12 +443,12 @@ pub fn due(
 
 // ---- what is said ----------------------------------------------------------------------
 
-/// Which sound goes with an announcement. "Wants a decision" and "broke"
-/// differ; everything else is a quiet tick.
+/// Announcement sound families, ordered from most urgent to least urgent for folded speech.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Sound {
     Decision,
     Broke,
+    Landed,
     Info,
 }
 
@@ -451,11 +457,22 @@ impl Sound {
         match self {
             Sound::Decision => "decision",
             Sound::Broke => "broke",
+            Sound::Landed => "landed",
             Sound::Info => "info",
         }
     }
+    /// The macOS system sound used when no user preference overrides the family.
+    pub fn default_sound(self) -> &'static str {
+        match self {
+            Sound::Decision => "Ping",
+            Sound::Broke => "Basso",
+            Sound::Landed => "Glass",
+            Sound::Info => "Tink",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Sound> {
-        [Sound::Decision, Sound::Broke, Sound::Info]
+        [Sound::Decision, Sound::Broke, Sound::Landed, Sound::Info]
             .into_iter()
             .find(|k| k.name() == s)
     }
@@ -491,6 +508,8 @@ pub fn sound_for(kind: &str) -> Sound {
         Sound::Decision
     } else if BROKE_KINDS.contains(&kind) {
         Sound::Broke
+    } else if kind == "landed" {
+        Sound::Landed
     } else {
         Sound::Info
     }
@@ -652,67 +671,117 @@ pub fn speakable(s: &str) -> String {
     out
 }
 
-/// One short line for a batch of announcements: how many, of what, in which project. `items` is
-/// (kind, project) per alert; kinds are "failed", "needs_you", "approval" (also proposals),
-/// "landed", or anything else. The project is named when every item has the same one.
+/// One short line for a batch of announcements: how many, of what, in which project.
+/// Each item is (kind, project), with an empty project for pipeline-wide alerts.
 pub fn summary_sentence(items: &[(String, String)]) -> String {
-    let total = items.len();
-    let mut kinds: Vec<(String, usize)> = Vec::new();
-    for (k, _) in items {
-        match kinds.iter_mut().find(|(x, _)| x == k) {
-            Some(e) => e.1 += 1,
-            None => kinds.push((k.clone(), 1)),
+    #[derive(Default)]
+    struct Kind<'a> {
+        name: &'a str,
+        count: usize,
+        projects: Vec<(&'a str, usize)>,
+    }
+
+    let mut kinds: Vec<Kind<'_>> = Vec::new();
+    for (kind, project) in items {
+        let index = kinds
+            .iter()
+            .position(|k| k.name == kind)
+            .unwrap_or_else(|| {
+                kinds.push(Kind {
+                    name: kind,
+                    ..Kind::default()
+                });
+                kinds.len() - 1
+            });
+        let k = &mut kinds[index];
+        k.count += 1;
+        match k.projects.iter_mut().find(|(name, _)| *name == project) {
+            Some((_, count)) => *count += 1,
+            None => k.projects.push((project, 1)),
         }
     }
-    // Most counted first; ties keep the order first seen.
-    kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
-    let one_project = items
-        .first()
-        .map(|f| !f.1.is_empty() && items.iter().all(|i| i.1 == f.1))
-        .unwrap_or(false);
-    let noun = if total == 1 { "issue" } else { "issues" };
-    let who = match (one_project, items.first()) {
-        (true, Some(f)) => format!("{} {noun}", f.1),
-        _ => noun.to_string(),
-    };
-    let phrase = |k: &str, count: usize| -> &'static str {
-        let one = count == 1;
-        match (k, one) {
-            ("failed", false) => "have failed",
-            ("failed", true) => "has failed",
-            ("needs_you", false) => "need a decision",
-            ("needs_you", true) => "needs a decision",
-            ("approval" | "proposal" | "proposed", false) => "are waiting for your approval",
-            ("approval" | "proposal" | "proposed", true) => "is waiting for your approval",
-            ("landed", false) => "have landed",
-            ("landed", true) => "has landed",
-            (_, false) => "need a look",
-            (_, true) => "needs a look",
+    // The most counted come first. Ties keep the order first seen.
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.count));
+    for k in &mut kinds {
+        k.projects.sort_by_key(|p| std::cmp::Reverse(p.1));
+    }
+    let text = match kinds.as_slice() {
+        [] => "0 tasks need a look; come have a look".to_string(),
+        [k] => format!(
+            "{} {}; come have a look",
+            summary_projects(&k.projects, true),
+            summary_verb(k.name, k.count, false)
+        ),
+        _ => {
+            let mut parts: Vec<_> = kinds
+                .iter()
+                .take(3)
+                .map(|k| {
+                    format!(
+                        "{} {}",
+                        summary_projects(&k.projects, false),
+                        summary_verb(k.name, k.count, true)
+                    )
+                })
+                .collect();
+            if kinds.len() > 3 {
+                let rest: usize = kinds.iter().skip(3).map(|k| k.count).sum();
+                parts.push(format!("and {rest} others"));
+            }
+            format!(
+                "{} tasks need you: {}; come have a look",
+                items.len(),
+                parts.join(", ")
+            )
         }
-    };
-    let text = if kinds.len() <= 1 {
-        let (k, c) = kinds.first().cloned().unwrap_or_default();
-        format!("{c} {who} {}; come have a look", phrase(&k, c))
-    } else {
-        // "failed" etc. in the list read as short verbs, not full phrases.
-        let short = |k: &str, c: usize| -> String {
-            let p = match k {
-                "approval" | "proposal" | "proposed" => "waiting for approval",
-                _ => phrase(k, c),
-            };
-            format!("{c} {}", p.strip_prefix("have ").unwrap_or(p))
-        };
-        let mut parts: Vec<String> = kinds.iter().take(3).map(|(k, c)| short(k, *c)).collect();
-        if kinds.len() > 3 {
-            let rest: usize = kinds.iter().skip(3).map(|k| k.1).sum();
-            parts.push(format!("and {rest} others"));
-        }
-        format!(
-            "{total} {who} need you: {}; come have a look",
-            parts.join(", ")
-        )
     };
     format!("{}.", speakable(&text))
+}
+
+fn summary_projects(projects: &[(&str, usize)], task_noun: bool) -> String {
+    let mut parts: Vec<_> = projects
+        .iter()
+        .take(3)
+        .map(|(project, count)| {
+            let mut part = count.to_string();
+            if !project.is_empty() {
+                part.push(' ');
+                part.push_str(project);
+            }
+            if task_noun || (projects.len() > 1 && project.is_empty()) {
+                part.push_str(if *count == 1 { " task" } else { " tasks" });
+            }
+            part
+        })
+        .collect();
+    if projects.len() > 3 {
+        let rest: usize = projects.iter().skip(3).map(|p| p.1).sum();
+        parts.push(format!("{rest} others"));
+    }
+    match parts.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, first)) => format!("{} and {last}", first.join(", ")),
+        None => String::new(),
+    }
+}
+
+fn summary_verb(kind: &str, count: usize, short: bool) -> &'static str {
+    let one = count == 1;
+    match (kind, one, short) {
+        ("failed", _, true) => "failed",
+        ("failed", false, false) => "have failed",
+        ("failed", true, false) => "has failed",
+        ("needs_you" | "diagnosis" | "recovery_handoff", false, _) => "need a decision",
+        ("needs_you" | "diagnosis" | "recovery_handoff", true, _) => "needs a decision",
+        ("approval" | "proposal" | "proposed", _, true) => "waiting for approval",
+        ("approval" | "proposal" | "proposed", false, false) => "are waiting for your approval",
+        ("approval" | "proposal" | "proposed", true, false) => "is waiting for your approval",
+        ("landed", _, true) => "landed",
+        ("landed", false, false) => "have landed",
+        ("landed", true, false) => "has landed",
+        (_, false, _) => "need a look",
+        (_, true, _) => "needs a look",
+    }
 }
 
 /// The one sentence: the task, what happened or is wrong, what to do. `subject` is how the task
@@ -861,15 +930,16 @@ mod tests {
     fn summary_one_kind_one_project() {
         assert_eq!(
             summary_sentence(&items(&[("failed", "mason", 3)])),
-            "3 mason issues have failed; come have a look."
+            "3 mason tasks have failed; come have a look."
         );
     }
 
     #[test]
     fn summary_two_projects_drops_the_name() {
+        // There is no shared project name for the whole batch. Each count names its own.
         assert_eq!(
-            summary_sentence(&items(&[("failed", "mason", 2), ("failed", "star", 1)])),
-            "3 issues have failed; come have a look."
+            summary_sentence(&items(&[("landed", "star", 3), ("landed", "mason", 5)])),
+            "5 mason tasks and 3 star tasks have landed; come have a look."
         );
     }
 
@@ -882,7 +952,41 @@ mod tests {
         ]));
         assert_eq!(
             s,
-            "27 mason issues need you: 20 failed, 4 need a decision, 3 waiting for approval; come have a look."
+            "27 tasks need you: 20 mason failed, 4 mason need a decision, 3 mason waiting for approval; come have a look."
+        );
+    }
+
+    #[test]
+    fn summary_folds_projects_past_three() {
+        let s = summary_sentence(&items(&[
+            ("landed", "star", 2),
+            ("landed", "mason", 5),
+            ("landed", "delta", 1),
+            ("landed", "orbit", 3),
+            ("landed", "luna", 1),
+        ]));
+        assert_eq!(s, "5 mason tasks, 3 orbit tasks, 2 star tasks and 2 others have landed; come have a look.");
+    }
+
+    #[test]
+    fn summary_mixed_kinds_names_projects() {
+        let s = summary_sentence(&items(&[
+            ("failed", "star", 2),
+            ("needs_you", "mason", 1),
+            ("landed", "mason", 5),
+        ]));
+        assert_eq!(s, "8 tasks need you: 5 mason landed, 2 star failed, 1 mason needs a decision; come have a look.");
+    }
+
+    #[test]
+    fn summary_counts_projectless_rows() {
+        assert_eq!(
+            summary_sentence(&items(&[("landed", "mason", 2), ("landed", "", 1)])),
+            "2 mason tasks and 1 task have landed; come have a look."
+        );
+        assert_eq!(
+            summary_sentence(&items(&[("failed", "", 3)])),
+            "3 tasks have failed; come have a look."
         );
     }
 
@@ -1050,7 +1154,9 @@ mod tests {
         }
         // Conditions that only stop one thing do not wake the phone.
         assert!(channels("disk").iter().all(|x| x.0 != Apns));
-        assert_eq!(channels("landed"), vec![(Monitor, 0), (Speech, 0)]);
+        for kind in ["landed", "review"] {
+            assert_eq!(channels(kind), vec![(Monitor, 0), (Speech, 0), (Sound, 0)]);
+        }
         assert_eq!(channels("something_else"), vec![(Monitor, 0)]);
     }
 
@@ -1315,7 +1421,9 @@ mod tests {
         assert_ne!(sound_for("needs_you"), sound_for("failed"));
         assert_eq!(sound_for("needs_you"), Sound::Decision);
         assert_eq!(sound_for("failed"), Sound::Broke);
-        assert_eq!(sound_for("landed"), Sound::Info);
+        assert_eq!(sound_for("landed"), Sound::Landed);
+        assert_eq!(Sound::Landed.name(), "landed");
+        assert_eq!(Sound::parse("landed"), Some(Sound::Landed));
     }
 
     #[test]

@@ -1,0 +1,58 @@
+[
+ {
+  "method": "GET",
+  "url": "/releases?per_page=100",
+  "response": {
+   "status": 200,
+   "body": [
+    {
+     "id": 77,
+     "tag_name": "untagged-663e26a6a2713adc7b62",
+     "name": "1.0 (build 7)",
+     "draft": true,
+     "target_commitish": "1111111111111111111111111111111111111111"
+    }
+   ]
+  }
+ },
+ {
+  "method": "PATCH",
+  "url": "/releases/77",
+  "response": {
+   "status": 200,
+   "body": {}
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/releases?per_page=100",
+  "response": {
+   "status": 200,
+   "body": [
+    {
+     "id": 77,
+     "tag_name": "untagged-663e26a6a2713adc7b62",
+     "name": "1.0 (build 7)",
+     "draft": true,
+     "target_commitish": "1111111111111111111111111111111111111111"
+    }
+   ]
+  }
+ },
+ {
+  "method": "PATCH",
+  "url": "/releases/77",
+  "response": {
+   "status": 200,
+   "body": {}
+  }
+ },
+ {
+  "method": "PATCH",
+  "url": "/releases/77",
+  "response": {
+   "status": 200,
+   "body": {}
+  }
+ }
+]

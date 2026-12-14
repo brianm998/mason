@@ -4340,6 +4340,9 @@ fn main() {
                             }
                         );
                     }
+                    if let Some(w) = t["waits_for"]["text"].as_str() {
+                        println!("  waits     {w}");
+                    }
                     if let Some(w) = t["waiting_for_provider"]["text"].as_str() {
                         println!("  provider  {w}");
                         match t["waiting_for_provider"]["move_to"].as_str() {

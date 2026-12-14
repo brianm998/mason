@@ -7,6 +7,57 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+/// The lane a task lands in. A batch holds one lane only, so a client-only task never waits on
+/// (or is held by) the Rust tests of a batch it cannot have changed (#2736).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lane {
+    /// Anything that maps to a cargo suite (the default).
+    #[default]
+    Rust,
+    /// Only client code (and the task's own new stage, decision and exit files).
+    Clients,
+}
+
+impl Lane {
+    /// What the owner sees on a task that waits for a batch of the other lane.
+    pub fn waits_note(self) -> &'static str {
+        match self {
+            Lane::Clients => "client-only: lands in its own batch",
+            Lane::Rust => "waits for the client-only batch ahead of it",
+        }
+    }
+}
+
+/// The suites that run cargo: a task selecting none of them is client-only.
+pub const CARGO_SUITES: [&str; 6] = [
+    "cargo-workspace",
+    "cargo-build",
+    "cargo-unit",
+    "clippy",
+    "fmt",
+    "client-conformance",
+];
+
+/// The lane of a task: `Clients` when it changes something outside its own new files, and each
+/// such path selects no cargo suite. `selected` is the suites a path selects (`None`: every
+/// suite, the path is unmapped). No such path (only own files) is `Rust`.
+pub fn lane_of<'a>(selected: impl IntoIterator<Item = Option<&'a [String]>>) -> Lane {
+    let mut any = false;
+    for sel in selected {
+        any = true;
+        match sel {
+            None => return Lane::Rust,
+            Some(v) if v.iter().any(|s| CARGO_SUITES.contains(&s.as_str())) => return Lane::Rust,
+            Some(_) => {}
+        }
+    }
+    if any {
+        Lane::Clients
+    } else {
+        Lane::Rust
+    }
+}
+
 /// A task waiting to land.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -18,6 +69,8 @@ pub struct Candidate {
     pub footprint: Footprint,
     /// Tasks that must not share this one's batch (a merge of them needed a conflict resolved).
     pub apart_from: BTreeSet<u64>,
+    /// The lane it lands in.
+    pub lane: Lane,
 }
 
 /// What a task (or batch) touches: the paths it changes and the suites those
@@ -28,6 +81,8 @@ pub struct Footprint {
     pub suites: BTreeSet<String>,
     /// Names of the tests the change adds or changes (`fn` or `func` after a test attribute).
     pub tests: BTreeSet<String>,
+    /// The lane of the task, or of the batch (its first task's).
+    pub lane: Lane,
 }
 
 /// File names so common that two tasks having one says nothing about their behaviour.
@@ -68,6 +123,7 @@ impl Footprint {
             files: files.into_iter().map(String::from).collect(),
             suites: suites.into_iter().map(String::from).collect(),
             tests: BTreeSet::new(),
+            lane: Lane::Rust,
         }
     }
 
@@ -107,6 +163,11 @@ impl Footprint {
             files: self.files.union(&other.files).cloned().collect(),
             suites: self.suites.union(&other.suites).cloned().collect(),
             tests: self.tests.union(&other.tests).cloned().collect(),
+            lane: if self.lane == other.lane {
+                self.lane
+            } else {
+                Lane::Rust
+            },
         }
     }
 }
@@ -164,12 +225,37 @@ fn select(waiting: &[Candidate], max_size: usize) -> Vec<u64> {
         if max_size > 0 && taken.len() >= max_size {
             break;
         }
+        // One lane per batch: the first task's (#2736).
+        if taken.first().is_some_and(|t| t.lane != c.lane) {
+            continue;
+        }
         if taken.iter().any(|t| apart(t, c)) {
             continue;
         }
         taken.push(c);
     }
     taken.iter().map(|c| c.id).collect()
+}
+
+/// The tasks that wait for a batch of the other lane: for each, the first task ranked before it
+/// in the other lane, and the note to show (see [`Lane::waits_note`]). Only a task a task of its
+/// own lane does not already block (that is [`overlaps_of`]'s).
+pub fn lane_waits(waiting: &[Candidate]) -> Vec<(u64, u64, &'static str)> {
+    let mut out = vec![];
+    for c in waiting {
+        let earlier = waiting
+            .iter()
+            .filter(|o| o.lane != c.lane && (o.rank, o.id) < (c.rank, c.id))
+            .map(|o| o.id)
+            .min();
+        let first_of_lane = !waiting
+            .iter()
+            .any(|o| o.lane == c.lane && (o.rank, o.id) < (c.rank, c.id));
+        if let (Some(e), true) = (earlier, first_of_lane) {
+            out.push((c.id, e, c.lane.waits_note()));
+        }
+    }
+    out
 }
 
 /// The tasks that wait for another: for each, the first task waiting that it must be apart
@@ -239,10 +325,19 @@ pub fn plan_groups(
     out
 }
 
-/// May a batch with this footprint run while these are running? Only if it
-/// shares no file and no suite with any of them, and the cap allows it.
+/// May a batch with this footprint run while these are running? Only if it shares no file with
+/// any of them, and no suite with one of its own lane, and the cap allows it. The cap counts
+/// per lane: a client-only batch and a Rust batch share no cargo suite, so each lane has its
+/// own `parallel` places (#2736).
 pub fn may_run_alongside(running: &[Footprint], f: &Footprint, parallel: usize) -> bool {
-    running.len() < parallel && running.iter().all(|r| !r.overlaps(f))
+    running.iter().filter(|r| r.lane == f.lane).count() < parallel
+        && running.iter().all(|r| {
+            if r.lane == f.lane {
+                !r.overlaps(f)
+            } else {
+                r.files.is_disjoint(&f.files)
+            }
+        })
 }
 
 /// How many batches may be in verification at once when later ones are stacked on the merge
@@ -932,7 +1027,114 @@ mod tests {
             ready_at,
             footprint: Footprint::default(),
             apart_from: BTreeSet::new(),
+            lane: Lane::Rust,
         }
+    }
+
+    fn laned(id: u64, lane: Lane) -> Candidate {
+        Candidate {
+            lane,
+            footprint: Footprint {
+                files: [format!("f{id}")].into(),
+                lane,
+                ..Default::default()
+            },
+            ..cand(id, id, 0)
+        }
+    }
+
+    #[test]
+    fn lane_batches_hold_one_lane_in_rank_order() {
+        let w = [
+            laned(1, Lane::Rust),
+            laned(2, Lane::Clients),
+            laned(3, Lane::Rust),
+            laned(4, Lane::Clients),
+        ];
+        assert_eq!(batches(&w), vec![vec![1, 3], vec![2, 4]]);
+    }
+
+    #[test]
+    fn a_clients_task_ranked_first_forms_a_clients_batch() {
+        let w = [
+            laned(1, Lane::Clients),
+            laned(2, Lane::Rust),
+            laned(3, Lane::Clients),
+        ];
+        assert_eq!(
+            form_batch(&w, 0, Duration::ZERO, 0, 0),
+            Formation::Form(vec![1, 3])
+        );
+        assert_eq!(batches(&w), vec![vec![1, 3], vec![2]]);
+    }
+
+    #[test]
+    fn lanes_alternate_when_batches_are_capped() {
+        let w = [
+            laned(1, Lane::Rust),
+            laned(2, Lane::Rust),
+            laned(3, Lane::Clients),
+            laned(4, Lane::Rust),
+        ];
+        let g: Vec<Vec<u64>> = plan_groups(&w, 0, Duration::ZERO, 2, 0)
+            .into_iter()
+            .map(|g| g.tasks)
+            .collect();
+        assert_eq!(g, vec![vec![1, 2], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn the_lane_wait_is_named() {
+        let w = [
+            laned(1, Lane::Rust),
+            laned(2, Lane::Clients),
+            laned(3, Lane::Clients),
+        ];
+        assert_eq!(
+            lane_waits(&w),
+            vec![(2, 1, "client-only: lands in its own batch")]
+        );
+    }
+
+    #[test]
+    fn one_batch_per_lane_may_run_alongside_and_files_still_overlap() {
+        let fp = |file: &str, lane| Footprint {
+            files: [file.to_string()].into(),
+            suites: ["guards".to_string()].into(),
+            lane,
+            ..Default::default()
+        };
+        let rust = fp("a", Lane::Rust);
+        assert!(may_run_alongside(
+            std::slice::from_ref(&rust),
+            &fp("b", Lane::Clients),
+            1
+        ));
+        assert!(!may_run_alongside(
+            std::slice::from_ref(&rust),
+            &fp("a", Lane::Clients),
+            1
+        ));
+        assert!(!may_run_alongside(
+            std::slice::from_ref(&rust),
+            &fp("b", Lane::Rust),
+            1
+        ));
+        let both = [rust, fp("c", Lane::Clients)];
+        assert!(!may_run_alongside(&both, &fp("d", Lane::Clients), 1));
+    }
+
+    #[test]
+    fn lane_of_follows_the_cargo_suites_of_what_is_left() {
+        let sw = vec!["swift-clients".to_string(), "guards".to_string()];
+        let cargo = vec!["cargo-workspace".to_string()];
+        assert_eq!(lane_of([Some(sw.as_slice())]), Lane::Clients);
+        assert_eq!(
+            lane_of([Some(sw.as_slice()), Some(cargo.as_slice())]),
+            Lane::Rust
+        );
+        assert_eq!(lane_of([Some(sw.as_slice()), None]), Lane::Rust);
+        assert_eq!(lane_of(std::iter::empty()), Lane::Rust);
     }
 
     #[test]
@@ -957,6 +1159,7 @@ mod tests {
                 ready_at: 100,
                 footprint: Footprint::default(),
                 apart_from: BTreeSet::new(),
+                lane: Lane::Rust,
             })
             .collect()
     }

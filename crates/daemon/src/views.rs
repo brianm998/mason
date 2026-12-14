@@ -7,6 +7,7 @@
 
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card;
+use mason_core::owner_action::OWNER_ACTION_WAIT;
 use mason_core::*;
 use mason_engine::World;
 use mason_protocol::*;
@@ -63,7 +64,7 @@ fn tile_label_of(s: State) -> String {
 fn tooltip_of(s: State) -> &'static str {
     match s {
         State::NeedsAttention => {
-            "A task has asked you a question, or waits for your approval of a change."
+            "A task has asked you a question, waits for your approval of a change, or waits for steps only you can do."
         }
         State::Queued => "Waiting for a free session or for its turn.",
         State::Exploring => "An agent is reading the repository to plan the work.",
@@ -223,6 +224,28 @@ fn issue_page(d: &Daemon, pid: ProjectId, n: u64) -> String {
         .map_or_else(String::new, |t| {
             format!("https://github.com/{}/issues/{n}", t.repo)
         })
+}
+
+/// `(done, total, rows)` of an owner-action task's checklist.
+pub(crate) type OwnerActionOpen = (u32, u32, Vec<crate::owneraction::Row>);
+
+/// The open items of an owner-action task that waits on the owner now. None for any other task,
+/// a paused one (the owner paused it on purpose) and one whose every item is done (it closes
+/// after the grace). Reads the presence cache, never a request.
+pub(crate) fn owner_action_open(d: &Daemon, w: &World, t: &Task) -> Option<OwnerActionOpen> {
+    if t.state != State::Queued
+        || t.activity != Activity::Waiting(WaitReason::On(OWNER_ACTION_WAIT.into()))
+    {
+        return None;
+    }
+    let items = w.owner_actions.get(&t.id)?;
+    let rows = crate::owneraction::rows(d, w, t.id, items);
+    let done = rows
+        .iter()
+        .filter(|r| matches!(r.status, "present" | "ticked"))
+        .count() as u32;
+    let total = rows.len() as u32;
+    (done < total).then_some((done, total, rows))
 }
 
 impl<'a> Ctx<'a> {
@@ -413,13 +436,30 @@ impl<'a> Ctx<'a> {
             || self.pending_hold(t).is_some()
     }
 
+    /// See [`owner_action_open`].
+    pub(crate) fn owner_action_open(&self, t: &Task) -> Option<OwnerActionOpen> {
+        owner_action_open(self.d, self.w, t)
+    }
+
+    /// Does the task wait only for steps the owner must do by hand?
+    pub(crate) fn waits_on_owner_action(&self, t: &Task) -> bool {
+        self.owner_action_open(t).is_some()
+    }
+
+    /// Everything that wants the owner and is not a failed or proposed task: the one rule
+    /// behind the section, the stuck tile, the header count, Home's list and the task graph.
+    pub(crate) fn wants_owner(&self, t: &Task) -> bool {
+        t.state == State::NeedsAttention || self.needs_approval(t) || self.waits_on_owner_action(t)
+    }
+
     /// Is the task in the "Needs you" section: it asked a question, or it waits for the
-    /// owner's approval of a held change. (Proposed and failed tasks have their own
+    /// owner's approval of a held change, or for steps only the owner can do. (Proposed and failed tasks have their own
     /// sections, which are marked as wanting you.) A held task is in a step state, so
     /// without this it counted in the header but never showed in the section or the tile.
     pub(crate) fn needs_you(&self, t: &Task) -> bool {
         t.state == State::NeedsAttention
             || (t.state != State::Proposed && self.needs_approval(t))
+            || self.waits_on_owner_action(t)
             || self.circling(t)
     }
 
@@ -435,6 +475,27 @@ impl<'a> Ctx<'a> {
         } else {
             t.state == s && !self.needs_you(t)
         }
+    }
+
+    /// What an owner-action task waits for: its summary, the count and the first open item.
+    fn owner_action_need(&self, t: &Task) -> Option<OwnerActionNeed> {
+        let (done, total, rows) = self.owner_action_open(t)?;
+        let next = rows
+            .iter()
+            .find(|r| !matches!(r.status, "present" | "ticked"));
+        Some(OwnerActionNeed {
+            summary: crate::owneraction::summary_of(&t.body),
+            done,
+            total,
+            name: next.map_or_else(String::new, |r| r.item.name.clone()),
+            kind: next.map_or_else(String::new, |r| match &r.item.scope {
+                mason_core::owner_action::ActionScope::Env(_) => "env".to_string(),
+                sc => sc.text(),
+            }),
+            how: next.map_or_else(String::new, |r| {
+                r.item.how.lines().next().unwrap_or("").trim().to_string()
+            }),
+        })
     }
 
     /// What the task is waiting on for approval, in full.
@@ -989,6 +1050,7 @@ impl<'a> Ctx<'a> {
                     t.state,
                     State::NeedsAttention | State::Failed | State::Proposed
                 ) || self.needs_approval(t)
+                    || self.waits_on_owner_action(t)
                     || self.circling(t)
             })
             .count() as u32;
@@ -1696,10 +1758,7 @@ impl<'a> Ctx<'a> {
             .values()
             .filter(|t| self.matches(t, project))
             .collect();
-        let mut attention: Vec<&&Task> = tasks
-            .iter()
-            .filter(|t| t.state == State::NeedsAttention || self.needs_approval(t))
-            .collect();
+        let mut attention: Vec<&&Task> = tasks.iter().filter(|t| self.wants_owner(t)).collect();
         attention.sort_by_key(|t| (t.enqueued_at, t.id));
         let (sessions_used, sessions_limit) = self.d.accounts.iter().fold((0, 0), |(u, l), a| {
             let r = crate::sched::llm_resource(&a.name);
@@ -1725,6 +1784,7 @@ impl<'a> Ctx<'a> {
                     task: Some(self.row(t)),
                     card: self.card(t),
                     approval: self.approval(t),
+                    owner_action: self.owner_action_need(t),
                 })
                 .collect(),
             active: tasks

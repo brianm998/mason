@@ -13,21 +13,25 @@ public struct Announcement: Equatable, Sendable {
     public var sentence: String
     public var sound: Bool
     public var speech: Bool
+    public var soundFamily: String?
 
-    public init(id: String, kind: String, sentence: String, sound: Bool = true, speech: Bool = true) {
+    public init(id: String, kind: String, sentence: String, sound: Bool = true, speech: Bool = true, soundFamily: String? = nil) {
         self.id = id
         self.kind = kind
         self.sentence = sentence
         self.sound = sound
         self.speech = speech
+        self.soundFamily = soundFamily
     }
 
-    /// Which family of sound goes with this: "wants a decision" and "broke" differ.
+    /// The daemon chooses the family. Local alerts and older daemons use the kind.
     public var family: String {
+        if let soundFamily { return soundFamily }
         switch kind {
-        case "needs_you": return "decision"
-        case "failed", "landing", "daemon_down", "credentials", "provider_outage", "stalled", "environment", "runtime", "definition",
-             "disk", "blocked", "host_lost", "tracker", "provider_limit", "provider_overage", "provider_budget":
+        case "needs_you", "diagnosis", "recovery_handoff": return "decision"
+        case "landed": return "landed"
+        case "failed", "daemon_bug", "landing", "daemon_down", "credentials", "provider_outage", "stalled", "environment", "runtime", "definition",
+             "disk", "blocked", "host_lost", "tracker", "provider_limit", "provider_overage", "provider_budget", "git_stuck", "numbers":
             return "broke"
         default: return "info"
         }
@@ -50,7 +54,7 @@ public protocol SpeechSink: AnyObject {
 public struct SpeechSettings: Equatable, Sendable {
     /// Conditions that make noise. Everything else stays visual.
     public var kinds: Set<String>
-    /// Sound name per family (`decision`, `broke`, `info`).
+    /// Sound name per family.
     public var sounds: [String: String]
     /// An OS voice name; empty for the system default.
     public var voice: String
@@ -66,14 +70,16 @@ public struct SpeechSettings: Equatable, Sendable {
         "needs_you", "failed", "landing", "daemon_down", "credentials", "provider_outage", "stalled", "landed", "review",
     ]).union(addedKinds)
 
+    public static let defaultSounds = ["decision": "Ping", "broke": "Basso", "landed": "Glass", "info": "Tink"]
+
     public init(kinds: Set<String> = SpeechSettings.defaultKinds, sounds: [String: String]? = nil, voice: String = "", volume: Double = 1.0) {
         self.kinds = kinds
-        self.sounds = sounds ?? ["decision": "Glass", "broke": "Basso", "info": "Tink"]
+        self.sounds = Self.defaultSounds.merging(sounds ?? [:]) { _, saved in saved }
         self.voice = voice
         self.volume = volume
     }
 
-    public func sound(for a: Announcement) -> String { sounds[a.family] ?? "Tink" }
+    public func sound(for a: Announcement) -> String { sounds[a.family] ?? Self.defaultSounds[a.family] ?? "Tink" }
 }
 
 /// How long the connection must be down before the monitor raises "daemon down" itself.
@@ -188,7 +194,8 @@ public final class Announcer {
                 kind: (x["kind"] as? String) ?? "info",
                 sentence: (x["sentence"] as? String) ?? "",
                 sound: (x["sound"] as? Bool) ?? true,
-                speech: (x["speech"] as? Bool) ?? true
+                speech: (x["speech"] as? Bool) ?? true,
+                soundFamily: x["sound_name"] as? String
             ))
         }
     }
@@ -235,8 +242,12 @@ public final class Announcer {
         p.setString("1", for: kindsMigratedKey)
         s.voice = p.string(voiceKey) ?? ""
         if let v = p.string(volumeKey).flatMap(Double.init), v.isFinite { s.volume = min(1, max(0, v)) }
-        for f in ["decision", "broke", "info"] {
+        for f in SpeechSettings.defaultSounds.keys {
             if let n = p.string(soundKey(f)) { s.sounds[f] = n }
+        }
+        // Older settings also saved the previous decision default when any preference changed.
+        if p.string(soundKey("landed")) == nil, s.sounds["decision"] == "Glass" {
+            s.sounds["decision"] = SpeechSettings.defaultSounds["decision"]
         }
         return s
     }
