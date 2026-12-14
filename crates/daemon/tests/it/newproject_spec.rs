@@ -114,7 +114,10 @@ fn create_is_refused_until_the_spec_is_approved_then_commits_startup_md() {
     );
     let id = open_design(&t);
     wait_idle(&t.d, id, 1);
-    assert_eq!(get(&t, &format!("/newproject/{id}/spec"))["state"], "proposed");
+    assert_eq!(
+        get(&t, &format!("/newproject/{id}/spec"))["state"],
+        "proposed"
+    );
     assert_eq!(notices(&t.d, id, "spec").len(), 1);
 
     let (code, v) = post(&t, id, "create");
@@ -125,7 +128,10 @@ fn create_is_refused_until_the_spec_is_approved_then_commits_startup_md() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["state"], "approved");
     wait_idle(&t.d, id, 2);
-    assert_eq!(get(&t, &format!("/newproject/{id}/spec"))["state"], "approved");
+    assert_eq!(
+        get(&t, &format!("/newproject/{id}/spec"))["state"],
+        "approved"
+    );
 
     let (code, v) = post(&t, id, "create");
     assert_eq!(code, 200, "{v}");
@@ -200,7 +206,10 @@ fn a_blocked_spec_shows_why_and_falling_back_lets_create_run_as_a_skeleton() {
     wait_idle(&t.d, id, 2);
     let v = get(&t, &format!("/newproject/{id}"));
     assert_eq!(v["mode"], "skeleton");
-    assert!(draft(&t, id).join("STARTUP.md").is_file(), "the draft stays");
+    assert!(
+        draft(&t, id).join("STARTUP.md").is_file(),
+        "the draft stays"
+    );
     let (code, v) = post(&t, id, "create");
     assert_eq!(code, 200, "{v}");
 }
