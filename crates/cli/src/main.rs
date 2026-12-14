@@ -3694,11 +3694,18 @@ fn main() {
                 }
             }
             for f in r["freezes"].as_array().into_iter().flatten() {
+                // A fix that is over without landing holds nothing: say so.
+                let dead = f["fix_task_state"].as_str() == Some("canceled");
                 println!(
-                    "FROZEN {}: {} (fix: task #{})",
+                    "FROZEN {}: {} (fix: task #{}{})",
                     f["project"].as_str().unwrap_or("?"),
                     f["reason"].as_str().unwrap_or(""),
-                    f["fix_task"]
+                    f["fix_task"],
+                    if dead {
+                        " (canceled) \u{2014} waiting for a new fix"
+                    } else {
+                        ""
+                    }
                 );
             }
             for b in r["batches"].as_array().into_iter().flatten().take(15) {

@@ -1077,6 +1077,7 @@ fn remote_check(
                         d,
                         &project,
                         crate::nodes::refusal_key(&ps.name, &ps.command),
+                        crate::placetimes::is_whole(&ps.command, &spec.cmd, !kept.is_empty()),
                         f.ran_ms,
                         f.timed_out,
                         &f.ran_on,
