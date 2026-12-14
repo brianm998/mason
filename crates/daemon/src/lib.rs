@@ -61,6 +61,7 @@ pub mod daemon;
 pub mod deadline;
 pub mod debtyield;
 pub mod deferred;
+pub(crate) mod definition_selection;
 pub mod defs;
 pub mod demo;
 pub mod deps_schedule;

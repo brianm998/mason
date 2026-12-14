@@ -21,6 +21,7 @@ pub const TIMED_OUT_ONCE: &str = "timed out once";
 pub const TIMED_OUT_TWICE: &str = "timed out twice";
 
 use crate::daemon::{now_ms, Daemon};
+use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
@@ -858,6 +859,61 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
 
 // ---- the landing job's side ------------------------------------------------------
 
+fn with_replacements(mut names: Vec<String>, impact: &Impact) -> Vec<String> {
+    if let Some(change) = impact.change() {
+        for name in change.replacements.keys() {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// The footprint of the exact commit admitted to landing.
+pub fn task_footprint(
+    d: &Daemon,
+    project: &crate::config::ProjectCfg,
+    task: TaskId,
+    head: &str,
+) -> Footprint {
+    let (paths, mut impact) = Impact::task(d, project, head);
+    impact.require_approval(|change| {
+        change.reasons.is_empty() || definition_selection::approved_head(d, task.0, head)
+    });
+    let def = d
+        .project_id_by_name(&project.id)
+        .map(|pid| d.current_def(pid));
+    let suites = def
+        .as_ref()
+        .map(|def| {
+            let names = def.testing.suites.iter().map(|s| s.name.clone()).collect();
+            impact.names(&def.testing.impact, with_replacements(names, &impact))
+        })
+        .unwrap_or_default();
+    let files = paths.unwrap_or_default();
+    // The landing lane of the commit (#2736), as `lane_of_paths` decides it.
+    let lane = match &def {
+        Some(def) => {
+            let base =
+                mason_landing::git::run(&project.path, &["merge-base", &project.base_ref(), head])
+                    .ok()
+                    .map(|b| b.trim().to_string());
+            let wt = project.path.clone();
+            lane_of_paths(&files, &def.testing.impact, &def_suites(def), |p| {
+                crate::scope::only_new_own_files_since(&wt, base.as_deref(), &[p.to_string()])
+            })
+        }
+        None => plan::Lane::Rust,
+    };
+    Footprint {
+        files: files.into_iter().collect(),
+        suites: suites.into_iter().collect(),
+        tests: test_names(&project.path, &project.base_ref(), head),
+        lane,
+    }
+}
+
 /// Join the project's queue and wait for the verdict. `None`: the task left the
 /// step (cancelled, retried) while waiting.
 pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
@@ -886,26 +942,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     if let Some(v) = check_append_only(c) {
         return Some(v);
     }
-    let paths = crate::suites::changed_paths(&c.project.path, &c.project.base_ref(), &c.branch)
-        .unwrap_or_default();
-    let def = d.current_def(pid);
-    let all: Vec<String> = def.testing.suites.iter().map(|s| s.name.clone()).collect();
-    let suites: BTreeSet<String> = match def.testing.impact.select(&paths, &all) {
-        Selection::All => all.into_iter().collect(),
-        Selection::Some(v) => v.into_iter().collect(),
-    };
-    let lane = {
-        let base = mason_landing::git::run(
-            &c.project.path,
-            &["merge-base", &c.project.base_ref(), &c.branch],
-        )
-        .ok()
-        .map(|b| b.trim().to_string());
-        let wt = c.project.path.clone();
-        lane_of_paths(&paths, &def.testing.impact, &def_suites(&def), |p| {
-            crate::scope::only_new_own_files_since(&wt, base.as_deref(), &[p.to_string()])
-        })
-    };
+    let footprint = task_footprint(d, &c.project, c.task, head);
     let priority = d
         .world()
         .ok()
@@ -918,12 +955,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         head: head.to_string(),
         rank: rank_of(priority, c.task),
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
-        footprint: Footprint {
-            files: paths.into_iter().collect(),
-            suites,
-            tests: test_names(&c.project.path, &c.project.base_ref(), &c.branch),
-            lane,
-        },
+        footprint,
     };
     {
         let mut g = d.landing.lock();
@@ -3928,6 +3960,18 @@ impl Runner {
             } else {
                 self.suites_for(&def, &batch, &asm)
             };
+            let definition_impact = self.definition_impact(
+                &int_wt,
+                definition_selection::paths_between(&int_wt, &asm.base_tip, &asm.head),
+                &asm.base_tip,
+                &asm.head,
+            );
+            if let Some(why) = definition_impact.note() {
+                let mut notes = self.sub_notes.lock().unwrap_or_else(|e| e.into_inner());
+                if !notes.contains(&why) {
+                    notes.push(why);
+                }
+            }
             self.record(
                 batch_id,
                 "verifying",
@@ -4605,7 +4649,9 @@ impl Runner {
                             // red is a product red, and the ladder goes on to the search. Green
                             // is confirmed by the whole rerun below: nothing lands on a
                             // filtered run alone.
-                            if !floor && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing)
+                            if !floor
+                                && !vr.failed.iter().any(|s| definition_impact.whole(s))
+                                && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing)
                             {
                                 let n: usize = vr.failing.values().map(Vec::len).sum();
                                 self.say(&format!(
@@ -4749,6 +4795,7 @@ impl Runner {
                             // The failing tests the red run named, when every red suite
                             // has some and a `rerun` template: the search runs just those.
                             let alone = (!floor
+                                && !vr.failed.iter().any(|s| definition_impact.whole(s))
                                 && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing))
                             .then_some(&vr.failing);
                             // A half that passed its split and landed while the search
@@ -5078,10 +5125,14 @@ impl Runner {
                 ..Default::default()
             };
             let impacts = |path: &str| -> Vec<String> {
-                match def.testing.impact.select(&[path.to_string()], &suites) {
-                    Selection::All => suites.clone(),
-                    Selection::Some(v) => v,
-                }
+                let paths = Some(vec![path.to_string()]);
+                let impact = if path == mason_definition::definition_change::PATH {
+                    let head = git::rev_parse(&p.path, &batch.base_ref()).unwrap_or_default();
+                    Impact::between(&p.path, paths, &asm.base_tip, &head, &d.caps_for(&p))
+                } else {
+                    Impact::paths(paths)
+                };
+                impact.names(&def.testing.impact, suites.clone())
             };
             let legacy = self.legacy_cmd(&def);
             let wt_for_cmd = int_wt.clone();
@@ -5625,6 +5676,41 @@ impl Runner {
         }
     }
 
+    fn definition_impact(
+        &self,
+        repo: &Path,
+        paths: Option<Vec<String>>,
+        base: &str,
+        head: &str,
+    ) -> Impact {
+        if !definition_selection::has_definition(paths.as_deref()) {
+            return Impact::paths(paths);
+        }
+        let project = self.project();
+        let caps = self.d.caps_for(project);
+        let mut impact = Impact::between(repo, paths, base, head, &caps);
+        impact.require_approval(|change| {
+            change.reasons.is_empty()
+                || definition_selection::approved_assembly(
+                    &self.d,
+                    project,
+                    &self.member_tasks,
+                    head,
+                    &caps,
+                    change,
+                )
+        });
+        impact
+    }
+
+    fn worktree_impact(&self, wt: &Path, base: &str, paths: Option<Vec<String>>) -> Impact {
+        if !definition_selection::has_definition(paths.as_deref()) {
+            return Impact::paths(paths);
+        }
+        let head = git::rev_parse(wt, "HEAD").unwrap_or_default();
+        self.definition_impact(wt, paths, base, &head)
+    }
+
     /// The suites to run over this assembly's union diff: the batch tier's and the clients
     /// tier's (#2234), selected by what changed, then the `exit` tier's (decision 2161) unless the
     /// union is docs only. A clients suite the union does not pick is not
@@ -5641,17 +5727,22 @@ impl Runner {
                 tier.push(s.clone());
             }
         }
-        let paths = batch.union_diff(a);
-        let mut picked = if tier.is_empty() {
-            vec![]
-        } else {
-            match def.testing.impact.select(&paths, &tier) {
-                Selection::All => tier,
-                Selection::Some(v) => v,
+        let paths = definition_selection::paths_between(batch.int_wt, &a.base_tip, &a.head);
+        let impact = self.definition_impact(batch.int_wt, paths.clone(), &a.base_tip, &a.head);
+        if let Some(change) = impact.change() {
+            for name in change.suites.keys() {
+                if !tier.contains(name)
+                    && (def.testing.suite(name).is_some() || change.replacements.contains_key(name))
+                {
+                    tier.push(name.clone());
+                }
             }
-        };
-        let exit: Vec<String> = self.cfg.exit_suites().unwrap_or_default().to_vec();
-        crate::suites::add_exit_tier(&mut picked, &exit, &paths, |n| {
+        }
+        let mut picked = impact.names(&def.testing.impact, tier);
+        let exit = self.cfg.exit_suites().unwrap_or_default();
+        let exit_paths =
+            paths.unwrap_or_else(|| vec![mason_definition::definition_change::PATH.to_owned()]);
+        crate::suites::add_exit_tier(&mut picked, exit, &exit_paths, |n| {
             def.testing.suite(n).is_some()
         });
         picked
@@ -5750,6 +5841,10 @@ impl Runner {
             failing: Default::default(),
             ..Default::default()
         };
+        let paths = definition_selection::paths_between(wt, base, "HEAD");
+        let impact = self.worktree_impact(wt, base, paths.clone());
+        let scoped = impact.view(def);
+        let def = scoped.as_ref().unwrap_or(def);
         // Names that are not suites (CI job names) have nothing to run locally.
         let local: Vec<String> = suites
             .iter()
@@ -5761,19 +5856,29 @@ impl Runner {
             .collect();
         let (local, stopped) = self.without_stopped(def, local);
         let mut notes = stopped;
+        notes.extend(impact.note());
         // The batch tier's narrowed selection, when `narrow = true` and the full test stands behind it.
         let mut sized: Vec<crate::batch_progress::SuitePlan> = vec![];
         let mut not_run = vec![];
         self.forced_run
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let narrowed =
-            self.narrowed_def(def, &local, wt, base, &mut notes, &mut not_run, &mut sized);
+        let narrowed = self.narrowed_def(
+            def,
+            &local,
+            wt,
+            base,
+            &impact,
+            &mut notes,
+            &mut not_run,
+            &mut sized,
+        );
         let forced = self.forced_run.load(std::sync::atomic::Ordering::SeqCst);
         let narrowed_exit = self.narrow_exit_tier(
             narrowed.as_ref().unwrap_or(def),
             &local,
             wt,
             base,
+            &impact,
             &mut notes,
             &mut not_run,
         );
@@ -5839,6 +5944,7 @@ impl Runner {
                     // What the batch's lease holds: a suite it holds slots for that falls back
                     // from GitHub runs under it (s911); any other takes its own (s943).
                     &cover,
+                    Some(&impact),
                 );
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 r
@@ -5875,17 +5981,22 @@ impl Runner {
     /// round, never the coverage map. A suite with no script is left out (`not_run`) with a
     /// note. `None` when no exit suite is in `local` or the diff cannot be read (they then run as
     /// before). A bisect or split step reaches this with its own part's tree.
+    #[allow(clippy::too_many_arguments)]
     fn narrow_exit_tier(
         &self,
         def: &mason_definition::Definition,
         local: &[String],
         wt: &Path,
         base: &str,
+        impact: &Impact,
         notes: &mut Vec<String>,
         not_run: &mut Vec<String>,
     ) -> Option<mason_definition::Definition> {
         let exit = self.cfg.exit_suites()?;
-        let names: Vec<&String> = local.iter().filter(|s| exit.contains(s)).collect();
+        let names: Vec<&String> = local
+            .iter()
+            .filter(|s| exit.contains(s) && !impact.whole(s))
+            .collect();
         if names.is_empty() {
             return None;
         }
@@ -6010,6 +6121,7 @@ impl Runner {
         local: &[String],
         wt: &Path,
         base: &str,
+        impact: &Impact,
         notes: &mut Vec<String>,
         not_run: &mut Vec<String>,
         sized: &mut Vec<crate::batch_progress::SuitePlan>,
@@ -6026,7 +6138,10 @@ impl Runner {
         if let Some(delta) = delta {
             let mut out = def.clone();
             let mut any = false;
-            for name in local.iter().filter(|s| tier.contains(s)) {
+            for name in local
+                .iter()
+                .filter(|s| tier.contains(s) && !impact.whole(s))
+            {
                 match delta.get(name) {
                     Some(Some(s)) => {
                         if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name)
@@ -6069,7 +6184,10 @@ impl Runner {
         let extra: Vec<String> = vec![];
         let mut out = def.clone();
         let mut any = false;
-        for name in local.iter().filter(|s| tier.contains(s)) {
+        for name in local
+            .iter()
+            .filter(|s| tier.contains(s) && !impact.whole(s))
+        {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
             };
@@ -6103,13 +6221,14 @@ impl Runner {
                 .store
                 .target_medians(&self.project().id, &suite.name)
                 .ok();
-            match crate::suites::narrow_for_batch_plus(
+            match crate::suites::narrow_for_batch_paths(
                 def,
                 suite,
                 wt,
                 base,
                 &extra,
                 medians.as_ref(),
+                impact.change().and(impact.paths.as_deref()),
             ) {
                 Ok((s, note, groups)) => {
                     self.picks
@@ -6578,13 +6697,15 @@ impl Runner {
         let mut owed: BTreeSet<String> = BTreeSet::new();
         // The fast tier: each selected suite that declares a fast command.
         if self.fast_tier.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Ok(t) = git::run(wt, &["diff", "--name-only", &format!("{base}..HEAD")]) {
-                let paths: Vec<String> = t.lines().map(String::from).collect();
+            if let Ok(paths) = definition_selection::diff_paths(wt, &[base, "HEAD"]) {
                 if !paths.is_empty() {
-                    let names = match def.testing.impact.select(&paths, &step.suites) {
-                        Selection::All => step.suites.clone(),
-                        Selection::Some(v) => v,
-                    };
+                    let impact = self.worktree_impact(wt, base, Some(paths));
+                    let view = impact.view(def);
+                    let def = view.as_ref().unwrap_or(def);
+                    let names = impact.names(
+                        &def.testing.impact,
+                        with_replacements(step.suites.clone(), &impact),
+                    );
                     owed.extend(names.into_iter().filter(|n| {
                         def.testing
                             .suite(n)
@@ -6656,17 +6777,16 @@ impl Runner {
             failing: Default::default(),
             ..Default::default()
         };
-        let paths: Vec<String> =
-            match git::run(wt, &["diff", "--name-only", &format!("{base}..HEAD")]) {
-                Ok(t) => t.lines().map(String::from).collect(),
-                Err(e) => {
-                    let why = format!("the fast tier could not read the batch's diff: {e}");
-                    self.fail_service(why.clone());
-                    out.green = false;
-                    out.notes.push(why);
-                    return out;
-                }
-            };
+        let paths: Vec<String> = match definition_selection::diff_paths(wt, &[base, "HEAD"]) {
+            Ok(paths) => paths,
+            Err(e) => {
+                let why = format!("the fast tier could not read the batch's diff: {e}");
+                self.fail_service(why.clone());
+                out.green = false;
+                out.notes.push(why);
+                return out;
+            }
+        };
         let Some(step) = def
             .steps
             .iter()
@@ -6677,10 +6797,13 @@ impl Runner {
         if paths.is_empty() {
             return out;
         }
-        let names = match def.testing.impact.select(&paths, &step.suites) {
-            Selection::All => step.suites.clone(),
-            Selection::Some(v) => v,
-        };
+        let impact = self.worktree_impact(wt, base, Some(paths));
+        let view = impact.view(def);
+        let def = view.as_ref().unwrap_or(def);
+        let names = impact.names(
+            &def.testing.impact,
+            with_replacements(step.suites.clone(), &impact),
+        );
         let members = self.members(def);
         for name in &names {
             let Some(suite) = def.testing.suite(name) else {
@@ -7258,21 +7381,20 @@ impl Runner {
             failing: Default::default(),
             ..Default::default()
         };
-        let paths: Vec<String> =
-            match git::run(wt, &["diff", "--name-only", &format!("{base}..HEAD")]) {
-                Ok(t) => t.lines().map(String::from).collect(),
-                Err(e) => {
-                    let why = format!("the build floor could not read the batch's diff: {e}");
-                    self.fail_service(why.clone());
-                    return crate::suites::OverRun {
-                        green: false,
-                        failed: BTreeSet::new(),
-                        notes: vec![why],
-                        failing: Default::default(),
-                        ..Default::default()
-                    };
-                }
-            };
+        let paths: Vec<String> = match definition_selection::diff_paths(wt, &[base, "HEAD"]) {
+            Ok(paths) => paths,
+            Err(e) => {
+                let why = format!("the build floor could not read the batch's diff: {e}");
+                self.fail_service(why.clone());
+                return crate::suites::OverRun {
+                    green: false,
+                    failed: BTreeSet::new(),
+                    notes: vec![why],
+                    failing: Default::default(),
+                    ..Default::default()
+                };
+            }
+        };
         let Some(step) = def
             .steps
             .iter()
@@ -7283,10 +7405,13 @@ impl Runner {
         if paths.is_empty() {
             return green();
         }
-        let names = match def.testing.impact.select(&paths, &step.suites) {
-            Selection::All => step.suites.clone(),
-            Selection::Some(v) => v,
-        };
+        let impact = self.worktree_impact(wt, base, Some(paths));
+        let view = impact.view(def);
+        let def = view.as_ref().unwrap_or(def);
+        let names = impact.names(
+            &def.testing.impact,
+            with_replacements(step.suites.clone(), &impact),
+        );
         self.build_suites(def, &names, wt, log_dir, prefix, "the batch", true)
     }
 
@@ -8022,8 +8147,12 @@ impl Runner {
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
         // The mark holds for every suite and tier of that first verification; `run` clears it
         // when the verification is over (#2616).
+        let unchanged_definition = definition_selection::unchanged_definition(wt, base, "HEAD");
         let again = self.d.landing.lock().green_reuse.contains(&batch);
-        if let Some(r) = self.cached_run(base, key, filter, again) {
+        if let Some(r) = unchanged_definition
+            .then(|| self.cached_run(base, key, filter, again))
+            .flatten()
+        {
             let text = format!(
                 "reusing the {} result of an earlier run over the same tree",
                 if r.green { "green" } else { "red" }
@@ -8159,6 +8288,13 @@ impl Runner {
                 "the remaining tasks are not the ones the red round tested, at the same heads"
                     .into(),
             );
+        }
+        let paths = definition_selection::paths_between(wt, &asm.base_tip, &asm.head);
+        if self
+            .definition_impact(wt, paths, &asm.base_tip, &asm.head)
+            .changed_definition()
+        {
+            return Err("the batch changes the definition".into());
         }
         let Some(tier) = self.cfg.batch_suites() else {
             return Err("the project has no batch tier".into());
@@ -9920,7 +10056,12 @@ impl Runner {
             // replays the search over the kept verdicts and must name the run still out (its
             // step host, its node job) the way the dead one did (#2089).
             *tried += 1;
-            if let Some(r) = self.cached_run(&a.base_tip, &run_key, &run_filter, true) {
+            let unchanged_definition =
+                definition_selection::unchanged_definition(wt, &a.base_tip, &a.head);
+            if let Some(r) = unchanged_definition
+                .then(|| self.cached_run(&a.base_tip, &run_key, &run_filter, true))
+                .flatten()
+            {
                 self.say(&format!(
                     "batch #{batch_id} is red: reusing an earlier run of {} task(s)",
                     subset.len()
@@ -10333,7 +10474,12 @@ impl Runner {
                     remaining.join(","),
                     self.narrow_tag()
                 );
-                match self.cached_run(&a.base_tip, &run_key, &filter, false) {
+                let unchanged_definition =
+                    definition_selection::unchanged_definition(int_wt, &a.base_tip, &a.head);
+                match unchanged_definition
+                    .then(|| self.cached_run(&a.base_tip, &run_key, &filter, false))
+                    .flatten()
+                {
                     Some(r) => r,
                     None => {
                         // The finish judges the whole of what is left, CI included: the focus
@@ -10798,10 +10944,21 @@ impl Runner {
             ..Default::default()
         };
         let impacts = |path: &str| -> Vec<String> {
-            match def.testing.impact.select(&[path.to_string()], &suites) {
-                Selection::All => suites.clone(),
-                Selection::Some(v) => v,
-            }
+            let paths = Some(vec![path.to_string()]);
+            let impact = if path == mason_definition::definition_change::PATH {
+                let head =
+                    git::rev_parse(&self.project().path, &batch.base_ref()).unwrap_or_default();
+                Impact::between(
+                    &self.project().path,
+                    paths,
+                    &a.base_tip,
+                    &head,
+                    &self.d.caps_for(self.project()),
+                )
+            } else {
+                Impact::paths(paths)
+            };
+            impact.names(&def.testing.impact, suites.clone())
         };
         let int_wt = batch.int_wt.to_path_buf();
         // The base moved since the half was verified: the same rule as at promotion, and the
@@ -11064,6 +11221,7 @@ impl Runner {
             &crate::suites::Members::default(),
             false,
             &cover,
+            None,
         );
         cleanup();
         Some(r)
@@ -11302,6 +11460,7 @@ impl Runner {
             &crate::suites::Members::default(),
             false,
             &cover,
+            None,
         );
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -11508,6 +11667,7 @@ fn run_for_revert(
             &crate::suites::Members::default(),
             false,
             &cover,
+            None,
         );
         drop(lease);
         match (&r.network, r.unfinished.keys().next()) {

@@ -84,6 +84,7 @@ mod debt_moot;
 mod debt_settle;
 mod debt_settle_thread;
 mod deferred_answer;
+mod definition_change_select;
 mod definitions;
 mod deps_schedule;
 mod develop_red;

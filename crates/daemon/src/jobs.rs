@@ -969,6 +969,16 @@ fn execute(c: &Ctx, step: State) {
         .is_some_and(|s| s.holds == crate::config::Holds::Owner)
     {
         Some(crate::selfguard::gate(c, &gate_head()))
+    } else if c.project.self_cfg.is_none() && c.project.protect_minimal {
+        let head = gate_head();
+        let edits_definition =
+            crate::suites::changed_paths(&c.project.path, &c.project.base_ref(), &head)
+                .is_some_and(|paths| {
+                    paths
+                        .iter()
+                        .any(|p| p == mason_definition::definition_change::PATH)
+                });
+        edits_definition.then(|| crate::selfguard::gate(c, &head))
     } else {
         None
     };
@@ -1000,7 +1010,7 @@ fn execute(c: &Ctx, step: State) {
         && builds_first(c).is_none()
         && !(c.step.kind == StepType::Test
             && !c.step.suites.is_empty()
-            && crate::suites::builds_per_suite(&c.project, &c.def, &c.step, &c.branch))
+            && crate::suites::builds_per_suite(c))
     {
         // A test step with a build queues phase by phase in `command_job`, and one whose
         // suites build or need the whole machine, suite by suite in `suites::run`.
@@ -1436,7 +1446,7 @@ fn acquire(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
     let mut needs = crate::sched::needs_of(&c.step.uses, account);
     if c.step.kind == StepType::Test && !c.step.suites.is_empty() {
         // The step holds what its suites (and their environments) use.
-        let more = crate::suites::needs_for(&c.project, &c.def, &c.step, &c.branch);
+        let more = crate::suites::needs_for(c);
         needs.exclusive |= more.exclusive;
         for (k, v) in more.amounts {
             let have = needs.amounts.entry(k).or_insert(0);
@@ -3287,12 +3297,36 @@ impl TestChecks {
         } else {
             crate::suites::worktree_paths(&self.wt, &dev.base_ref)
         };
-        let sels = crate::suites::plan_for(
+        let caps = self
+            .slots
+            .d
+            .project_id_by_name(&self.project)
+            .and_then(|id| self.slots.d.project(id))
+            .map(|project| self.slots.d.caps_for(project));
+        let impact = match &caps {
+            Some(caps) if !gating => crate::definition_selection::Impact::worktree(
+                &self.wt,
+                paths.clone(),
+                &dev.base_ref,
+                caps,
+            ),
+            _ => crate::definition_selection::Impact::paths(paths.clone()),
+        };
+        let sels = crate::suites::plan_impact(
             &def,
             &dev.step,
-            paths.clone(),
+            &impact,
             mason_testing::When::Development,
+            false,
         );
+        let delta_impact = |paths: Vec<String>, from: &str, now: &str| match &caps {
+            Some(caps) => {
+                crate::definition_selection::Impact::between(&self.wt, Some(paths), from, now, caps)
+            }
+            None => crate::definition_selection::Impact::paths(Some(paths)),
+        };
+        let branch_paths = paths;
+        let paths = branch_paths.as_ref().map(|p| impact.coverage_paths(p));
         let added: Option<crate::newtests::Added> = light
             .then(|| crate::newtests::in_worktree(&self.wt, &dev.base_ref).unwrap_or_default());
         // After a red full run, an unscoped check re-runs the failures and the changed crates.
@@ -3463,23 +3497,32 @@ impl TestChecks {
                 };
                 // The suite's last green (#1283): what changed since its tree, and what failed since.
                 let green = greens.get(&name).cloned();
-                let delta: Option<Vec<String>> = match (apply_delta, &green, &now_tree, &paths) {
-                    (true, Some(g), Some(now), Some(branch)) => {
-                        crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch)
-                    }
-                    _ => None,
-                };
+                let delta: Option<Vec<String>> =
+                    match (apply_delta, &green, &now_tree, &branch_paths) {
+                        (true, Some(g), Some(now), Some(branch)) => {
+                            crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch)
+                        }
+                        _ => None,
+                    };
                 let exit_suite = crate::suites::runs_changed_exit_scripts(&suite);
                 // The exit suite of a check has a short list of its own and keeps no green: a green
                 // of a few scripts must not stand for the suite (1709).
+                let whole = sel.whole
+                    && orig_scope.tests.is_empty()
+                    && orig_scope.packages.is_empty()
+                    && kind.is_none()
+                    && !light;
+                if whole {
+                    lines.push(sel.why.clone());
+                }
                 let check_mine: Option<&crate::exitcov::Selection> =
-                    check_exits.as_ref().filter(|_| exit_suite);
+                    check_exits.as_ref().filter(|_| exit_suite && !whole);
                 if check_mine.is_some() {
                     greens.remove(&name);
                 }
                 let from_green = green
                     .clone()
-                    .filter(|_| delta.is_some() && check_mine.is_none());
+                    .filter(|_| !whole && delta.is_some() && check_mine.is_none());
                 if let Some(sel) = check_mine {
                     lines.push(crate::exitcov::check_words(sel));
                     if sel.picked.is_empty() {
@@ -3489,12 +3532,14 @@ impl TestChecks {
                 let mut exit_handled = false;
                 let exit_picked: Option<Vec<String>> =
                     check_mine.map(|s| s.picked.keys().cloned().collect());
-                if let (Some(g), Some(d), Some(_)) = (&from_green, &delta, &paths) {
-                    let selected = crate::suites::plan_for(
+                if let (Some(g), Some(d), Some(now)) = (&from_green, &delta, &now_tree) {
+                    let impact = delta_impact(d.clone(), &g.tree, now);
+                    let selected = crate::suites::plan_impact(
                         &def,
                         &dev.step,
-                        Some(d.clone()),
+                        &impact,
                         mason_testing::When::Development,
+                        false,
                     )
                     .iter()
                     .any(|s| s.suite.name == name && s.selected);
@@ -3626,7 +3671,7 @@ impl TestChecks {
                     exit_handled = true;
                 }
                 // Only this develop-phase check narrows. The test step runs `command` whole.
-                if exit_handled {
+                if exit_handled || whole {
                 } else if let Some(names) = &red {
                     if let (Some(t), Some(dc)) = (suite.rerun.clone(), suite.dev_command.clone()) {
                         let tests_mode = crate::scope::wants_tests(&dc);
@@ -4380,17 +4425,26 @@ impl TestChecks {
         let cargo_carried = || -> bool {
             let name = crate::suites::CARGO_SUITE;
             let (true, Some(g), Some(now), Some(branch)) =
-                (apply_delta, greens.get(name), &now_tree, &paths)
+                (apply_delta, greens.get(name), &now_tree, &branch_paths)
             else {
                 return false;
             };
             let Some(d) = crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch) else {
                 return false;
             };
-            let selected =
-                crate::suites::plan_for(&def, &dev.step, Some(d), mason_testing::When::Development)
-                    .iter()
-                    .any(|s| s.suite.name == name && s.selected);
+            if impact.whole(name) {
+                return false;
+            }
+            let delta = delta_impact(d, &g.tree, now);
+            let selected = crate::suites::plan_impact(
+                &def,
+                &dev.step,
+                &delta,
+                mason_testing::When::Development,
+                false,
+            )
+            .iter()
+            .any(|s| s.suite.name == name && s.selected);
             crate::greenreuse::plan(selected, &g.failed, false) == crate::greenreuse::Plan::Carry
         };
         let split = !light
