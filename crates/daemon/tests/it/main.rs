@@ -200,6 +200,7 @@ mod node_model;
 mod node_room;
 mod node_warm_slots;
 mod notify;
+mod notify_sounds;
 mod onboarding;
 mod opencode_hold;
 mod orphans;

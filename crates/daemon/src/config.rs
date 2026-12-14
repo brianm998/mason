@@ -93,7 +93,9 @@ pub struct DaemonConfig {
     /// An agent quiet this long while a `mason run` of its task is queued or running gives its
     /// LLM session slot back (decision 1485).
     pub agent_run_park_after: Duration,
-    /// A speech command running longer than this for one sentence is killed.
+    /// The system sound player, when the platform has one. Tests can supply a fake.
+    pub speech_sound_player: Option<PathBuf>,
+    /// A sound or speech command running longer than this is killed.
     pub speech_timeout: Duration,
     /// How often alerts are brought up to date and notifications sent.
     pub attention_interval: Duration,
@@ -1757,6 +1759,8 @@ impl DaemonConfig {
             launch_frozen_alert: true,
             fetch_alert_after: Duration::from_secs(15 * 60),
             agent_run_park_after: Duration::from_secs(60),
+            speech_sound_player: cfg!(target_os = "macos")
+                .then(|| PathBuf::from("/usr/bin/afplay")),
             speech_timeout: Duration::from_secs(30),
             attention_interval: Duration::from_secs(5),
             env_retry: Duration::from_secs(30),
