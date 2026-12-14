@@ -57,7 +57,7 @@ fn turn(rec: &Path) -> Value {
 }
 
 struct World {
-    s: Scratch,
+    _s: Scratch,
     rec: tempfile::TempDir,
     gate: tempfile::TempDir,
     d: Arc<Daemon>,
@@ -71,7 +71,12 @@ fn world() -> World {
     s.write_project("scratch", "false", "auto_retry = false\ndiagnose = false\n");
     s.push_files(&[(".mason/mason.toml", &def(gate.path()))], "project setup");
     let d = s.start_with(|c| c.owner_names = vec!["brian".to_string()]);
-    World { s, rec, gate, d }
+    World {
+        _s: s,
+        rec,
+        gate,
+        d,
+    }
 }
 
 impl World {
