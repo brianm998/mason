@@ -7,8 +7,9 @@ use crate::protocol::{self, Frame, ProtoError};
 use crate::registry::{self, ExitRecord};
 use mason_platform::net::UnixStream;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -16,6 +17,8 @@ pub enum ClientError {
     Proto(ProtoError),
     /// The host refused the Hello (no common protocol version).
     Rejected(String),
+    /// The controller detached, leaving the host and its journal available for recovery.
+    Detached,
     /// The host is gone without an exit record; carries the bytes salvaged.
     HostLost {
         collected: u64,
@@ -107,24 +110,64 @@ impl HostClient {
     }
 
     pub fn next_event(&mut self) -> Result<Event, ClientError> {
-        match protocol::read_frame(&mut self.stream)? {
-            Frame::Data { offset, bytes } => Ok(Event::Data { offset, bytes }),
-            Frame::Exit {
-                code,
-                signal,
-                output_len,
-            } => Ok(Event::Exit(ExitRecord {
-                code,
-                signal,
-                output_len,
-                ended_ms: 0,
-            })),
-            Frame::Heartbeat { seq, at_ms } => Ok(Event::Heartbeat { seq, at_ms }),
-            Frame::Reject { reason } => Err(ClientError::Rejected(reason)),
-            f => Err(ClientError::Proto(ProtoError::Bad(format!(
-                "unexpected {f:?}"
-            )))),
+        event(protocol::read_frame(&mut self.stream)?)
+    }
+
+    /// Read the next frame while the controller is running. Retry socket timeouts within
+    /// each read, so resuming a partial frame never consumes its tail as a new header.
+    pub fn next_event_until(&mut self, stop: &dyn Fn() -> bool) -> Result<Event, ClientError> {
+        self.stream
+            .set_read_timeout(Some(Duration::from_millis(200)))?;
+        let frame = protocol::read_frame(&mut ControllerRead {
+            stream: &mut self.stream,
+            stop,
+        });
+        if stop() {
+            return Err(ClientError::Detached);
         }
+        event(frame?)
+    }
+}
+
+struct ControllerRead<'a> {
+    stream: &'a mut UnixStream,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl Read for ControllerRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while !(self.stop)() {
+            match self.stream.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                result => return result,
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+    }
+}
+
+fn event(frame: Frame) -> Result<Event, ClientError> {
+    match frame {
+        Frame::Data { offset, bytes } => Ok(Event::Data { offset, bytes }),
+        Frame::Exit {
+            code,
+            signal,
+            output_len,
+        } => Ok(Event::Exit(ExitRecord {
+            code,
+            signal,
+            output_len,
+            ended_ms: 0,
+        })),
+        Frame::Heartbeat { seq, at_ms } => Ok(Event::Heartbeat { seq, at_ms }),
+        Frame::Reject { reason } => Err(ClientError::Rejected(reason)),
+        f => Err(ClientError::Proto(ProtoError::Bad(format!(
+            "unexpected {f:?}"
+        )))),
     }
 }
 
@@ -194,6 +237,21 @@ pub fn collect_to_file_observed(
     exit_path: &Path,
     observe: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<ExitRecord, ClientError> {
+    collect_to_file_until(host_dir, received, exit_path, observe, None)
+}
+
+/// As with [collect_to_file_observed], but an optional shutdown predicate allows
+/// the controller to detach without recording an exit or stopping the host.
+pub fn collect_to_file_until(
+    host_dir: &Path,
+    received: &Path,
+    exit_path: &Path,
+    observe: &mut dyn FnMut(u64, &[u8]),
+    stop: Option<&dyn Fn() -> bool>,
+) -> Result<ExitRecord, ClientError> {
+    if stop.is_some_and(|stop| stop()) {
+        return Err(ClientError::Detached);
+    }
     let mut out = OpenOptions::new()
         .create(true)
         .append(true)
@@ -210,7 +268,11 @@ pub fn collect_to_file_observed(
     if let Ok(mut c) = live {
         c.attach(have)?;
         loop {
-            match c.next_event() {
+            let next = match stop {
+                Some(stop) => c.next_event_until(stop),
+                None => c.next_event(),
+            };
+            match next {
                 Ok(Event::Data { offset, bytes }) => {
                     if offset != have {
                         return Err(
@@ -244,6 +306,9 @@ pub fn collect_to_file_observed(
     }
 
     // Host not reachable: read what it left on disk.
+    if stop.is_some_and(|stop| stop()) {
+        return Err(ClientError::Detached);
+    }
     match ExitRecord::read(host_dir) {
         Ok(rec) => {
             while have < rec.output_len {

@@ -16,6 +16,7 @@
 
 pub mod builtin;
 pub mod clarity;
+pub mod definition_change;
 pub mod dryrun;
 pub mod edit;
 pub mod editor;
