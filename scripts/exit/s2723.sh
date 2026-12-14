@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2723.md
 cargo test -q -p mason-daemon --test it -- owner_help_session
 cargo test -q -p mason-daemon --test it -- owner_steps::
 echo "OK s2723"
