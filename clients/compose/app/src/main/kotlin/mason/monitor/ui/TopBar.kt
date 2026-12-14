@@ -38,6 +38,7 @@ import mason.monitor.topBarMascotTooltip
 import mason.monitor.topBarMascotClicked
 import mason.monitor.MonitorModel
 import mason.monitor.Page
+import mason.monitor.SpeechSettings
 import mason.monitor.ProviderTone
 import mason.monitor.TopBarProvider
 import mason.monitor.intakeCount
@@ -752,7 +753,7 @@ private val KIND_LABELS = listOf(
     "provider_outage" to "Provider outage", "stalled" to "Pipeline stalled", "landed" to "Landed", "review" to "Pipeline review",
     "disk" to "Disk nearly full", "environment" to "Environment problem", "blocked" to "Task blocked", "host_lost" to "Host lost", "runtime" to "Runtime update failed", "definition" to "Definition refused", "tracker" to "Tracker problem", "provider_limit" to "Provider limit", "provider_overage" to "Provider overage", "provider_budget" to "Provider budget",
 )
-private val SOUND_NAMES = listOf("Glass", "Basso", "Tink", "Ping", "Pop", "Submarine", "Sosumi", "Funk")
+private val SOUND_NAMES = listOf("Glass", "Basso", "Tink", "Ping", "Pop", "Submarine", "Sosumi", "Funk", "Hero", "Blow")
 
 /** Which conditions make noise, which sound each family uses, and which OS voice speaks (Part 19). */
 @Composable
@@ -776,8 +777,8 @@ private fun SpeechSettingsDialog(model: MonitorModel, onClose: () -> Unit) {
                         Text(label, style = theme.body())
                     }
                 }
-                listOf("decision" to "Wants a decision", "broke" to "Broke", "info" to "Other").forEach { (family, label) ->
-                    Picker(label, s.sounds[family] ?: "Tink", SOUND_NAMES, "speech-sound:$family") {
+                listOf("decision" to "Wants a decision", "broke" to "Broke", "landed" to "Landed", "info" to "Other").forEach { (family, label) ->
+                    Picker(label, s.sounds[family] ?: SpeechSettings.DEFAULT_SOUNDS.getValue(family), SOUND_NAMES, "speech-sound:$family") {
                         a.update(s.copy(sounds = s.sounds + (family to it)))
                     }
                 }
