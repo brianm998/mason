@@ -54,6 +54,16 @@ The list is compiled into the daemon. A change to the rules cannot take effect w
 
 The task shows why it waits (`mason task show N`), the alert says so, and `mason self` lists what is held. Approve with `mason task approve N`, from your own identity: anyone else is refused and the attempt is recorded. **An approval is for that exact diff at that exact commit**: the landing job resolves the branch's head once, the gate, the hold (`mason self` and the task show its short SHA) and the landing pin all use it, and `mason task approve` refuses with "the branch moved since you looked: re-check" if the branch has moved. A different diff, or the same diff at a different head, is held again. A branch that moves after approval ends its landing step red ("the branch moved after the self-guard approved <sha>") and is gated again. **Approve in advance (`holds = "owner"` only).** `mason task approve-protected N` (or the monitor's "Approve protected file changes" toggle in the task detail, `--off` to clear it) lets that task's protected-only change go on without waiting while you are away; the hold is recorded as approved by you in advance, with the files touched, and turning it on releases a task already waiting. It never covers a weakening finding (that keeps `mason task waive-weakening` or the exact-diff approval) or a change that could not be read. It is stored per task, off by default, and under an explicit `holds = "review"` it has no effect and says so.
 
+## Every project: `.mason/**` and `.github/workflows/**` wait for you
+
+In a project with no `[self]` section, a task whose change touches `.mason/**` (the pipeline
+definition and landing rules) or `.github/workflows/**` (CI) waits for you before it lands, with
+the files named in the hold. Nothing else in such a project waits, there is no weakening scan, and
+no limits apply. Release it with `mason task approve N`, in advance with
+`mason task approve-protected N`, or for a window with `mason approve-protected-always`.
+A registration key `protect_minimal = false` turns this off for a project (the old behaviour).
+Once the daemon updates, expect these alerts in projects that edit those paths.
+
 ## Limits
 
 Open self-tasks, tasks filed per week, and agent steps per period (the cap on spend: token cost is not recorded yet, so steps are what is counted) each have a limit in `[self]`. Filing past a limit is refused with the number and the limit, by the command line, the API and the tracker import (an issue left unimported is looked at again later). `mason self` shows where each stands. The urgent fix task the landing freeze files is not counted: restoring the base comes first.

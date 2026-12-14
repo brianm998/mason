@@ -33,12 +33,17 @@ data class PendingCommand(
     val viewsSeen: Int = 0,
     /** For an answer: the text sent ("2" for option 2), so the pressed option's row can say so. */
     val answerText: String = "",
+    /** For a command about a named target (a provider, setting, device...): its key `kind:name`; null for a task's. */
+    val named: String? = null,
+    /** For a provider pause or resume: the paused flag the view must show before this ends. */
+    val expectPaused: Boolean? = null,
 ) {
     /** What the control says while this is pending. */
     val label: String
         get() = when (stage) {
-            PendingStage.SENDING -> verbs(action).first
-            PendingStage.ACCEPTED -> verbs(action).second + ", waiting for the pipeline…"
+            PendingStage.SENDING -> if (named == null) verbs(action).first else namedVerbs(action).first
+            PendingStage.ACCEPTED ->
+                if (named == null) verbs(action).second + ", waiting for the pipeline…" else namedVerbs(action).second + ", waiting for the view…"
             PendingStage.NOT_SENT -> "Not sent: reconnecting"
         }
 
@@ -62,6 +67,78 @@ data class PendingCommand(
 
         /** A batch's place among the task ids a pending command is kept under: batch and task ids are both small numbers, so a batch's is lifted clear of every task's. */
         fun batchKey(batch: Long): Long = (1L shl 62) or batch
+
+        /** The key a command about a named target is kept under (a provider, device, setting). Same keys as the Swift monitor. */
+        fun namedKey(kind: String, name: String): String = "$kind:$name"
+
+        /** The verbs of commands about a named target. Anything without a better verb: "Working on it…". Same words as the Swift monitor. */
+        fun namedVerbs(action: String): Pair<String, String> = when (action) {
+            "pause", "pause_provider" -> "Pausing…" to "Paused"
+            "resume", "resume_provider" -> "Resuming…" to "Resumed"
+            "order_providers" -> "Saving order…" to "Order saved"
+            "add_provider" -> "Adding…" to "Added"
+            "remove_provider" -> "Removing…" to "Removed"
+            "test_provider" -> "Testing…" to "Tested"
+            "move_task" -> "Moving…" to "Moved"
+            "set_routing", "set_policy", "set_limit", "set_gate", "save_settings", "save_remote", "save_review", "save_notify" -> "Saving…" to "Saved"
+            "revoke_device" -> "Revoking…" to "Revoked"
+            "add_task" -> "Filing…" to "Filed"
+            "answer" -> "Sending answer…" to "Answer sent"
+            "pair_code" -> "Making code…" to "Code made"
+            "update" -> "Updating…" to "Update started"
+            else -> "Working on it…" to "Done"
+        }
+
+        /** A command about a named target; [exclusive] is false for background-ish traffic that may overlap. */
+        data class NamedTarget(val action: String, val kind: String, val name: String, val expectPaused: Boolean? = null) {
+            val key: String get() = namedKey(kind, name)
+        }
+
+        /**
+         * The named target a raw write (POST/PUT/DELETE) is about; null for a read and for the announcer's claim and chat messages
+         * (which show their own working state). A path with no better target is still tracked, as "Working on it…", so a new one is never silent.
+         */
+        fun describeRaw(method: String, path: String): NamedTarget? {
+            val m = method.uppercase()
+            if (m != "POST" && m != "PUT" && m != "DELETE") return null
+            val seg = path.substringBefore('?').split('/').filter { it.isNotEmpty() }
+            val first = seg.firstOrNull() ?: return null
+            if (path == "/announce/claim") return null
+            if (first == "sessions" && seg.last() == "messages") return null
+            fun t(a: String, k: String, n: String, paused: Boolean? = null) = NamedTarget(a, k, n, paused)
+            return when {
+                first == "providers" && seg.size == 1 -> t("add_provider", "providers", "add")
+                first == "providers" && seg.size == 2 && seg[1] == "order" -> t("order_providers", "providers", "order")
+                first == "providers" && seg.size == 3 && seg[2] == "pause" -> t("pause_provider", "provider", seg[1], true)
+                first == "providers" && seg.size == 3 && seg[2] == "resume" -> t("resume_provider", "provider", seg[1], false)
+                first == "providers" && seg.size == 3 && seg[2] == "test" -> t("test_provider", "provider", seg[1])
+                first == "llm" && seg.size == 2 && seg[1] == "routing" -> t("set_routing", "setting", "routing")
+                first == "llm" && seg.size == 2 && seg[1] == "policy" -> t("set_policy", "setting", "policy")
+                first == "tasks" && seg.size == 3 && seg[2] == "move" -> t("move_task", "provider-move", seg[1])
+                first == "projects" && seg.size >= 3 && seg[2] == "editor" -> t("editor_" + seg.drop(3).joinToString("_"), "editor", seg[1])
+                first == "devices" && seg.size == 3 && seg[2] == "revoke" -> t("revoke_device", "device", seg[1])
+                first == "pair" -> t("pair_code", "pairing", "code")
+                first == "review" && seg.size == 1 -> t("save_review", "setting", "review")
+                first == "remote" && seg.size == 1 -> t("save_remote", "setting", "remote:$path")
+                first == "notify" && seg.size == 2 && seg[1] == "settings" -> t("save_notify", "setting", "notify")
+                first == "update" -> t("update", "update", seg.joinToString("/"))
+                else -> t("raw_" + seg.joinToString("_"), seg[0], seg.joinToString("/"))
+            }
+        }
+
+        /** The named target of a typed command that is not about one task; null for the task ones and anything untracked. */
+        fun describeNamed(c: Command): NamedTarget? = when {
+            c.add_task != null -> NamedTarget("add_task", "project", c.add_task!!.project)
+            c.pause != null -> NamedTarget("pause", "work", c.pause!!.project)
+            c.resume != null -> NamedTarget("resume", "work", c.resume!!.project)
+            c.set_limit != null -> NamedTarget("set_limit", "limit", c.set_limit!!.resource)
+            c.set_gate != null -> NamedTarget("set_gate", "gate", c.set_gate!!.name)
+            c.pay_debt != null -> NamedTarget("pay_debt", "debt", c.pay_debt!!.debt.toString())
+            c.waive_debt != null -> NamedTarget("waive_debt", "debt", c.waive_debt!!.debt.toString())
+            c.release != null -> c.release!!.let { x -> NamedTarget("release_" + x.action, "release", listOf(x.project, x.train, x.action, x.id).joinToString("/")) }
+            c.raw != null -> describeRaw(c.raw!!.method, c.raw!!.path)
+            else -> null
+        }
 
         fun verbs(action: String): Pair<String, String> = when (action) {
             "approve" -> "Approving…" to "Approved"
@@ -117,13 +194,31 @@ data class PendingCommand(
 
 /** The pending command for this action on this task, if any. */
 fun MonitorModel.pendingCommand(task: Long, action: String): PendingCommand? =
-    pending.values.firstOrNull { it.task == task && it.action == action }
+    pending.values.firstOrNull { it.named == null && it.task == task && it.action == action }
+
+/** The pending command for a named target (a provider, device, setting), if any. */
+fun MonitorModel.pendingNamed(kind: String, name: String): PendingCommand? {
+    val key = PendingCommand.namedKey(kind, name)
+    return pending.values.firstOrNull { it.named == key }
+}
+
+/** What the control for this named target says while pending ("Resuming…"); null when nothing is pending. */
+fun MonitorModel.pendingLabel(kind: String, name: String): String? = pendingNamed(kind, name)?.label
+
+fun MonitorModel.isPending(kind: String, name: String): Boolean = pendingNamed(kind, name) != null
+
+/** The pending label of the raw write to [path], for a control with no name of its own. */
+fun MonitorModel.pendingLabelForPath(path: String, method: String = "POST"): String? =
+    PendingCommand.describeRaw(method, path)?.let { pendingLabel(it.kind, it.name) }
+
+/** The daemon's refusal (or timeout) of the last command about this named target, shown beside its control. */
+fun MonitorModel.namedError(kind: String, name: String): String? = namedErrors[PendingCommand.namedKey(kind, name)]
 
 /** What a control for this action should say instead of its name; null when nothing is pending. */
 fun MonitorModel.pendingLabel(task: Long, action: String): String? = pendingCommand(task, action)?.label
 
 /** True while any command about this task is pending: its other controls are disabled too. */
-fun MonitorModel.isBusy(task: Long): Boolean = pending.values.any { it.task == task }
+fun MonitorModel.isBusy(task: Long): Boolean = pending.values.any { it.named == null && it.task == task }
 
 /** The daemon's refusal of the last command about this task, shown beside its controls. */
 fun MonitorModel.actionError(task: Long): String? = actionErrors[task]
@@ -148,7 +243,7 @@ internal fun MonitorModel.expireUnanswered(nowMs: Long) {
     val late = pending.values.filter { it.stage == PendingStage.SENDING && nowMs - it.sentMs >= PendingCommand.ANSWER_TIMEOUT_MS }
     if (late.isEmpty()) return
     pending = pending - late.map { it.id }.toSet()
-    late.forEach { showRefusal(it.task, PendingCommand.TIMEOUT_MESSAGE) }
+    late.forEach { p -> p.named?.let { namedErrors = namedErrors + (it to PendingCommand.TIMEOUT_MESSAGE) } ?: showRefusal(p.task, PendingCommand.TIMEOUT_MESSAGE) }
 }
 
 /** The sidebar's row for a task, so its page can be drawn before masond sends the task view. */
@@ -162,9 +257,8 @@ internal fun MonitorModel.signature(task: Long): String {
 
 /** Records the command as pending and returns it with its id; null when one for the same control is in flight. */
 internal fun MonitorModel.beginPending(c: Command): Command? {
-    if (c.id.isNotEmpty()) return c
-    val (action, task) = PendingCommand.describe(c) ?: return c
-    pending.values.firstOrNull { it.task == task }?.let {
+    val (action, task) = (if (c.id.isEmpty()) PendingCommand.describe(c) else null) ?: return beginNamedPending(c)
+    pending.values.firstOrNull { it.named == null && it.task == task }?.let {
         showRefusal(task, "Still waiting for ${it.label} on this task")
         return null
     }
@@ -175,12 +269,40 @@ internal fun MonitorModel.beginPending(c: Command): Command? {
     return c.copy(id = id)
 }
 
+/** Records a command about a named target. The pressed control is disabled, not the model, so a second press is still sent. */
+private fun MonitorModel.beginNamedPending(c: Command): Command {
+    val n = PendingCommand.describeNamed(c) ?: return c
+    val key = n.key
+    nextActionId += 1
+    val id = c.id.ifEmpty { "act:${n.action}:$key:$nextActionId" }
+    namedErrors = namedErrors - key
+    pending = pending + (id to PendingCommand(id, n.action, 0L, System.currentTimeMillis(), named = key, expectPaused = n.expectPaused))
+    return c.copy(id = id)
+}
+
+/** True when the view now shows what a named command was after. */
+private fun MonitorModel.namedShowsChange(p: PendingCommand): Boolean {
+    val want = p.expectPaused ?: return true
+    val key = p.named ?: return true
+    if (!key.startsWith("provider:")) return true
+    val name = key.removePrefix("provider:")
+    val card = usage?.providers?.firstOrNull { it.name == name } ?: return false
+    return (ProviderAvailability.of(card.availability) == ProviderAvailability.PAUSED) == want
+}
+
 internal fun MonitorModel.settle(r: CommandResult) {
     try { settleOne(r) } finally { finishSkipBatch() }
 }
 
 private fun MonitorModel.settleOne(r: CommandResult) {
     val p = pending[r.id] ?: return
+    p.named?.let { key ->
+        if (!r.ok) {
+            namedErrors = namedErrors + (key to r.error)
+            pending = pending - r.id
+        } else pending = if (namedShowsChange(p)) pending - r.id else pending + (r.id to p.copy(stage = PendingStage.ACCEPTED))
+        return
+    }
     pending = when {
         !r.ok -> {
             actionErrors = actionErrors + (p.task to r.error)
@@ -192,11 +314,15 @@ private fun MonitorModel.settleOne(r: CommandResult) {
 }
 
 /** A sidebar or task view arrived: an accepted command ends when its task changed, or after VIEWS_TO_WAIT views that did not change it. */
-internal fun MonitorModel.settleAfterView() {
+internal fun MonitorModel.settleAfterView(usage: Boolean = false) {
     var next = pending
     for ((id, p) in pending) {
-        if (p.stage != PendingStage.ACCEPTED) continue
+        if (p.stage != PendingStage.ACCEPTED || (p.named != null) != usage) continue
         val seen = p.viewsSeen + 1
+        if (p.named != null) {
+            next = if (namedShowsChange(p) || seen >= PendingCommand.VIEWS_TO_WAIT) next - id else next + (id to p.copy(viewsSeen = seen))
+            continue
+        }
         next = if ((p.task != 0L && signature(p.task) != p.baseline) || seen >= PendingCommand.VIEWS_TO_WAIT) next - id
         else next + (id to p.copy(viewsSeen = seen))
     }
@@ -204,5 +330,10 @@ internal fun MonitorModel.settleAfterView() {
 }
 
 internal fun MonitorModel.markPendingNotSent() {
-    pending = pending.mapValues { (_, p) -> if (p.stage == PendingStage.SENDING) p.copy(stage = PendingStage.NOT_SENT) else p }
+    // A named control has nothing to wait for: free it and say so beside it.
+    pending.values.filter { it.stage == PendingStage.SENDING }.forEach { p ->
+        p.named?.let { namedErrors = namedErrors + (it to "Not sent: reconnecting; press again") }
+    }
+    pending = pending.filterValues { it.named == null || it.stage != PendingStage.SENDING }
+        .mapValues { (_, p) -> if (p.stage == PendingStage.SENDING) p.copy(stage = PendingStage.NOT_SENT) else p }
 }

@@ -896,7 +896,7 @@ pub fn goes_remote(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
 fn build_choice<'a>(suite: Option<&'a mason_testing::Suite>, cmd: &str) -> Option<&'a str> {
     suite
         .and_then(|s| s.build.as_deref())
-        .filter(|b| !b.contains('{') && !cmd.starts_with(b))
+        .filter(|b| !crate::remote::unfilled(b) && !cmd.starts_with(b))
 }
 
 /// The suite as a landing check's place: its placement rules, but no build step of its own.
@@ -968,7 +968,7 @@ fn remote_check(
             .dev_shard_command
             .as_deref()
             // A narrowed check's own shard command (filled in, #880); else the whole suite's.
-            .filter(|c| !c.contains('{'))
+            .filter(|c| !crate::remote::unfilled(c))
             .or(ps.shard_command.as_deref())
         {
             Some(sc) => {
@@ -1077,6 +1077,7 @@ fn remote_check(
                         d,
                         &project,
                         crate::nodes::refusal_key(&ps.name, &ps.command),
+                        crate::placetimes::is_whole(&ps.command, &spec.cmd, !kept.is_empty()),
                         f.ran_ms,
                         f.timed_out,
                         &f.ran_on,
@@ -1432,7 +1433,7 @@ fn github_shards(
     let sc = ps
         .dev_shard_command
         .as_deref()
-        .filter(|c| !c.contains('{'))
+        .filter(|c| !crate::remote::unfilled(c))
         .or(ps.shard_command.as_deref())
         .ok_or_else(|| env("the suite has no shard command"))?;
     let stopped = || {
@@ -1608,7 +1609,7 @@ fn node_split_plan(
     let sc = ps
         .dev_shard_command
         .as_deref()
-        .filter(|c| !c.contains('{'))
+        .filter(|c| !crate::remote::unfilled(c))
         .or(ps.shard_command.as_deref())?;
     let (max, running) = node_jobs(d, spec, project, rs, nid);
     let jobs = crate::node_split::split(

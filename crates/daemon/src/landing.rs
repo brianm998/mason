@@ -61,6 +61,60 @@ pub enum Verdict {
 /// The batch's phases: forming, integrating, running suites, landing.
 const PHASES: u64 = 4;
 
+/// Does a red run's summary say it was cancelled (a run cut off is no verdict)?
+fn cancelled_summary(summary: &str) -> bool {
+    let s = summary.to_ascii_lowercase();
+    s.contains("cancel") || s.contains("cut off")
+}
+
+/// Remember a member the batch held back (replacing an earlier entry for it).
+fn note_held_back(
+    rows: &mut Vec<mason_store::HeldBackRow>,
+    task: u64,
+    kind: &str,
+    files: &str,
+    mates: &[u64],
+) {
+    rows.retain(|r| r.task != task);
+    rows.push(mason_store::HeldBackRow {
+        task,
+        kind: kind.into(),
+        files: files.into(),
+        mates: mates
+            .iter()
+            .map(|m| format!("#{m}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    });
+}
+
+/// The batch note's line for the members it held back (#2616), or none.
+fn held_back_note(rows: &[mason_store::HeldBackRow]) -> Option<String> {
+    let line = |kind: &str| {
+        rows.iter()
+            .filter(|r| r.kind == kind)
+            .map(|r| {
+                let with = if r.mates.is_empty() {
+                    String::new()
+                } else {
+                    format!("conflicts with {} in ", r.mates)
+                };
+                format!("#{} ({with}{})", r.task, r.files.trim().replace('\n', ", "))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (d, e) = (line("deferred"), line("ejected"));
+    let mut parts = vec![];
+    if !d.is_empty() {
+        parts.push(format!("deferred to the next batch: {d}"));
+    }
+    if !e.is_empty() {
+        parts.push(format!("sent back for a conflict: {e}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 #[derive(Clone, Debug)]
 struct Wait {
     task: TaskId,
@@ -2084,11 +2138,24 @@ fn form_and_start(
                 d.landing.remove_offer(pid, o.batch);
             }
             crate::reopen::Decision::Reopen => {
+                // A member the batch held back is never one of its members, whatever the record
+                // of its heads says (#2616).
                 let members: Vec<Wait> = o
                     .tasks
                     .iter()
+                    .filter(|(t, _)| !o.held_back.iter().any(|h| h.task == *t))
                     .filter_map(|(t, _)| waiting.iter().find(|w| w.task.0 == *t).cloned())
                     .collect();
+                // The deferred ones wait in the queue for a later batch: say so again.
+                for h in o.held_back.iter().filter(|h| h.kind == "deferred") {
+                    if let Some(w) = waiting.iter().find(|w| w.task.0 == h.task) {
+                        let text = format!(
+                            "waits: conflicts with {} in batch #{} ({})",
+                            h.mates, o.batch, h.files
+                        );
+                        d.progress_report(w.run, |p, now| p.set_message(&text, now));
+                    }
+                }
                 for w in &members {
                     take(d, pid, w.task);
                 }
@@ -2552,9 +2619,12 @@ fn run_batch(
                     ci_infra: Default::default(),
                     ci_focus: Default::default(),
                     split_delta: Default::default(),
+                    picks: Default::default(),
+                    cut_rest: Default::default(),
                     forced_why: Default::default(),
                     forced_run: Default::default(),
                     whole_pending: Default::default(),
+                    whole_cover: Default::default(),
                     interacts: Default::default(),
                     sub_notes: Default::default(),
                     ci_red_first: Default::default(),
@@ -2741,12 +2811,21 @@ struct Runner {
     /// While the re-check after a split runs (#2262): each batch-tier suite's pick over what the
     /// parked tasks changed, or `None` for a suite with nothing to run but the red tests.
     split_delta: Mutex<Option<BTreeMap<String, Option<mason_testing::Suite>>>>,
+    /// What `narrowed_def` last picked for each narrowed batch-tier suite: the suite as it ran
+    /// and the groups of its pick. A cut-off run's rerun starts from these (decision 2463).
+    picks: Mutex<BTreeMap<String, (mason_testing::Suite, Vec<String>)>>,
+    /// While the rerun of a cut-off run goes: each suite's pick without the groups that had
+    /// finished green.
+    cut_rest: Mutex<BTreeMap<String, CutRest>>,
     /// Why the batch tier runs whole for this batch (`whole_every`, #2388), once a run was forced.
     forced_why: Mutex<Option<String>>,
     /// Set by `narrowed_def` when the run being set up is a forced whole one.
     forced_run: std::sync::atomic::AtomicBool,
     /// What the latest forced whole run proved, lifted only after the batch has landed.
     whole_pending: Mutex<crate::whole_every::Pending>,
+    /// The forced whole run this batch already finished, and over which base tip: the other
+    /// sub-batches of a split are not forced whole again over that base.
+    whole_cover: Mutex<Option<crate::whole_every::Cover>>,
     /// Tasks of a split that break the red only together with tasks that landed ahead of them
     /// (the interaction of two halves that were each green): each with the tasks it breaks it
     /// with. Read by `settle_pin` for the message the task is sent back with.
@@ -3325,6 +3404,12 @@ impl Runner {
         // Tasks that conflict only with batch-mates: they stay in landing and wait for
         // the next batch (decision 0162).
         let mut deferred: Vec<u64> = vec![];
+        // The members held back (deferred or sent back) with their files and mates, kept with
+        // the reopen record so a reopened batch reports them again (#2616).
+        let mut held_back: Vec<mason_store::HeldBackRow> = reopen
+            .as_ref()
+            .map(|o| o.held_back.clone())
+            .unwrap_or_default();
         // Set when the base kept moving under the batch: contention, not a fault of the change.
         let mut base_busy: Option<String> = None;
         let mut keep_now: Vec<u64> = vec![];
@@ -3350,6 +3435,7 @@ impl Runner {
         let mut recheck_note = String::new();
         // Tasks that landed ahead of the rest of a red batch (#1396), and what to say of them.
         let mut early_ids: Vec<u64> = vec![];
+        let mut early_commits: Vec<String> = vec![];
         let mut early_note = String::new();
         // What assembling had to say (a recreated integration worktree), kept for the final note.
         let mut assemble_note = String::new();
@@ -3533,6 +3619,7 @@ impl Runner {
                 landed.push(*t);
             }
             for e in &asm.ejected {
+                note_held_back(&mut held_back, e.id, "ejected", &e.files, &[]);
                 parked.push(Parked {
                     task: e.id,
                     reason: format!("conflicts with the rest of its batch in {}", e.files),
@@ -3561,6 +3648,7 @@ impl Runner {
                     .map(|m| format!("#{m}"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                note_held_back(&mut held_back, df.id, "deferred", &df.files, &df.with);
                 if let Some(w) = self.waits.iter().find(|w| w.task.0 == df.id) {
                     self.d.progress_report(w.run, |p, now| {
                         p.set_message(
@@ -3705,6 +3793,7 @@ impl Runner {
                     self.slot as u64,
                     now_ms(),
                 );
+                let _ = d.store.put_batch_held_back(batch_id, &held_back);
             }
             self.real_ci_red
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -3775,6 +3864,8 @@ impl Runner {
                     ),
                 ),
             };
+            // The reopened batch's first verification is over: nothing after it reuses a green.
+            d.landing.lock().green_reuse.remove(&batch_id);
             if !force {
                 vr.notes.extend(self.clients_not_selected(&suites));
             }
@@ -4157,10 +4248,25 @@ impl Runner {
                         Rung::RerunFailed if timeout_only => {
                             let again: Vec<String> = vr.failed.iter().cloned().collect();
                             let first = vr.unfinished.clone();
+                            // Only what did not finish runs again, where the cut-off run's log
+                            // says what did; a suite it cannot say for runs its whole pick.
+                            let plans = self.plan_cut_rerun(&def, &vr, &int_wt, &again);
+                            let cut_note = plans
+                                .values()
+                                .map(|p| p.note.clone())
+                                .collect::<Vec<_>>()
+                                .join("; ");
                             self.say(&format!(
-                                "batch #{batch_id} timed out in {}: rerunning it whole once",
-                                again.join(", ")
+                                "batch #{batch_id} timed out in {}: rerunning {} once",
+                                again.join(", "),
+                                if plans.is_empty() {
+                                    "it whole"
+                                } else {
+                                    "what did not finish"
+                                }
                             ));
+                            *self.cut_rest.lock().unwrap_or_else(|e| e.into_inner()) = plans;
+                            let _cut_guard = CutGuard(&self.cut_rest);
                             // The rerun takes the `test-suite` slot again, and taking a slot
                             // waits out the cpu and thermal gates: it starts when the load has
                             // dropped.
@@ -4180,6 +4286,9 @@ impl Runner {
                                     "{} {TIMED_OUT_ONCE} and was green on a rerun",
                                     again.join(", ")
                                 );
+                                if !cut_note.is_empty() {
+                                    note = format!("{note} ({cut_note})");
+                                }
                                 vr.green = true;
                                 resolved = true;
                                 break;
@@ -4279,6 +4388,9 @@ impl Runner {
                             ) {
                                 Settled::Parked(n) => {
                                     split_note = format!("{n} ({TIMED_OUT_TWICE}; bisected on the hanging test(s) alone)");
+                                    if !cut_note.is_empty() {
+                                        split_note = format!("{split_note} ({cut_note})");
+                                    }
                                     note = split_note.clone();
                                     continue 'outer;
                                 }
@@ -4458,6 +4570,7 @@ impl Runner {
                                 };
                                 let _ = d.store.set_batch_base(batch_id, &onto);
                                 early_ids.extend_from_slice(ids);
+                                early_commits.push(c.clone());
                                 landed.extend_from_slice(ids);
                                 commit = c;
                                 let names = early_ids
@@ -4551,7 +4664,15 @@ impl Runner {
                                         n = format!("{early_note}; {n}");
                                     }
                                     carry = Some(self.split_carry(
-                                        &def, &vr, alone, &asm, &suites, &tested, &active,
+                                        &def,
+                                        &vr,
+                                        alone,
+                                        &asm,
+                                        &suites,
+                                        &tested,
+                                        &active,
+                                        &early_ids,
+                                        &early_commits,
                                     ));
                                     split_note = n.clone();
                                     note = n;
@@ -5111,6 +5232,7 @@ impl Runner {
             Ok(()) => false,
         };
         self.link.end();
+        d.landing.lock().green_reuse.remove(&batch_id);
         d.landing.wake();
         if self.cfg.speculate > 0 && !force && !went_red && !commit.is_empty() {
             d.landing.note_outcome(self.pid, self.cfg.speculate, false);
@@ -5135,6 +5257,10 @@ impl Runner {
             format!("{final_note}; reused {reused} run result(s) from an earlier batch over the same base and task heads")
         } else {
             final_note
+        };
+        let final_note = match held_back_note(&held_back) {
+            Some(n) if !final_note.contains(&n) => format!("{final_note}; {n}"),
+            _ => final_note,
         };
         let final_note = if early_note.is_empty() || final_note.contains(&early_note) {
             final_note
@@ -5518,6 +5644,11 @@ impl Runner {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .saw_run(r.green, &whole);
+                // A whole run that reached its verdict covers the batch's other runs over this
+                // base; one that was cut off, stopped or could not build does not.
+                if let Some(c) = crate::whole_every::Cover::of(&r, base, prefix) {
+                    *self.whole_cover.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+                }
             }
             r
         }
@@ -5617,16 +5748,33 @@ impl Runner {
         }
     }
 
-    /// `narrow` or `whole`, for the keys that keep a red result: they prove different things.
-    fn narrow_tag(&self) -> &'static str {
-        // A forced whole run (#2388) must not reuse a narrowed result kept under the same key.
-        let forced = crate::whole_every::forced_reason(
+    /// The round whose finished forced whole run covers runs over `base` (same base tip only).
+    fn whole_covered_by(&self, base: &str) -> Option<String> {
+        let g = self.whole_cover.lock().unwrap_or_else(|e| e.into_inner());
+        crate::whole_every::Cover::round_for(g.as_ref(), base)
+    }
+
+    /// Why a run over `base` is forced whole (`whole_every`), unless a whole run of this batch
+    /// over the same base already finished.
+    fn forced_reason_over(&self, base: &str) -> Option<String> {
+        if self.whole_covered_by(base).is_some() {
+            return None;
+        }
+        crate::whole_every::forced_reason(
             &self.d,
             self.project(),
             &self.cfg,
             crate::daemon::now_ms(),
         )
-        .is_some();
+    }
+
+    /// `narrow` or `whole`, for the keys that keep a red result: they prove different things.
+    fn narrow_tag(&self) -> &'static str {
+        // A forced whole run (#2388) must not reuse a narrowed result kept under the same key.
+        let tip = git::rev_parse(&self.project().path, &self.project().base_ref()).ok();
+        let forced = self
+            .forced_reason_over(tip.as_deref().unwrap_or(""))
+            .is_some();
         if self.cfg.narrows() && !forced {
             "narrow"
         } else {
@@ -5680,12 +5828,19 @@ impl Runner {
         // A due `whole_every` rule (#2388) runs the tier whole whatever the pick says, and
         // whatever the nightly's or the known-red record's state: being red is no reason to skip.
         if local.iter().any(|s| tier.contains(s)) {
-            if let Some(why) = crate::whole_every::forced_reason(
-                &self.d,
-                self.project(),
-                &self.cfg,
-                crate::daemon::now_ms(),
-            ) {
+            if let Some(round) = self.whole_covered_by(base) {
+                if crate::whole_every::forced_reason(
+                    &self.d,
+                    self.project(),
+                    &self.cfg,
+                    crate::daemon::now_ms(),
+                )
+                .is_some()
+                {
+                    notes.push(crate::whole_every::covered_note(&round));
+                }
+            }
+            if let Some(why) = self.forced_reason_over(base) {
                 notes.push(format!("forced whole run: {why}"));
                 *self.forced_why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
                 self.forced_run
@@ -5702,6 +5857,31 @@ impl Runner {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
             };
+            // The rerun of a cut-off run: the pick without what finished.
+            let cut = self
+                .cut_rest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name)
+                .cloned();
+            if let Some(cr) = cut {
+                if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
+                    *slot = cr.suite;
+                    any = true;
+                    notes.push(cr.note);
+                    sized.push(crate::batch_progress::SuitePlan {
+                        suite: name.clone(),
+                        whole: false,
+                        expected: crate::batch_progress::narrowed_expected(
+                            &self.d.store,
+                            &self.project().id,
+                            &suite.name,
+                            &cr.rest,
+                        ),
+                    });
+                    continue;
+                }
+            }
             let medians = self
                 .d
                 .store
@@ -5716,6 +5896,10 @@ impl Runner {
                 medians.as_ref(),
             ) {
                 Ok((s, note, groups)) => {
+                    self.picks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(name.clone(), (s.clone(), groups.clone()));
                     if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
                         *slot = s;
                         any = true;
@@ -5741,6 +5925,72 @@ impl Runner {
             }
         }
         any.then_some(out)
+    }
+
+    /// What the rerun of a cut-off run needs to run, suite by suite (decision 2463): the batch's
+    /// own pick without the groups whose every test executable finished green in the cut-off run,
+    /// with the likely hang named and set apart. A suite whose log cannot say what finished is left
+    /// out, and runs its whole pick again.
+    fn plan_cut_rerun(
+        &self,
+        def: &mason_definition::Definition,
+        vr: &crate::suites::OverRun,
+        wt: &Path,
+        again: &[String],
+    ) -> BTreeMap<String, CutRest> {
+        let mut out = BTreeMap::new();
+        let picks = self.picks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut units: Option<Option<Vec<crate::resume::Unit>>> = None;
+        for name in again {
+            let (Some((picked, groups)), Some(path), Some(suite)) = (
+                picks.get(name),
+                vr.cut_logs.get(name),
+                def.testing.suite(name),
+            ) else {
+                continue;
+            };
+            let Ok(log) = crate::jobs::read_lossy(path) else {
+                continue;
+            };
+            let units = units.get_or_insert_with(|| crate::resume::units_at(wt));
+            let Some(units) = units.as_ref() else {
+                continue;
+            };
+            let Some(rest) = crate::cutrerun::rest_of_pick(units, &log, groups) else {
+                continue;
+            };
+            let id = &self.project().id;
+            let hang = crate::cutrerun::hang_tests(
+                &log,
+                &self.d.store.test_medians(id, name).unwrap_or_default(),
+            );
+            let medians = self.d.store.target_medians(id, name).ok();
+            let Ok(s) = crate::suites::narrow_for_cut_rest(
+                suite,
+                picked,
+                &rest.rest,
+                &hang,
+                medians.as_ref(),
+            ) else {
+                continue;
+            };
+            let mut note = format!("{name}: {}", rest.note());
+            if !hang.is_empty() {
+                note.push_str(&format!(
+                    "; still running at the kill, far past its recorded time, run in a shard of its own: {}",
+                    hang.join(", ")
+                ));
+            }
+            out.insert(
+                name.clone(),
+                CutRest {
+                    suite: s,
+                    rest: rest.rest,
+                    note,
+                },
+            );
+        }
+        out
     }
 
     /// Split off the suites the owner has already stopped for the whole batch (every member
@@ -7408,6 +7658,7 @@ impl Runner {
             // A run the network stopped is never kept (it is a service error).
             network: None,
             timed_out: strs(&v["timed_out"]).into_iter().collect(),
+            cut_logs: Default::default(),
             passed: Default::default(),
         };
         self.floor_red.store(
@@ -7475,12 +7726,23 @@ impl Runner {
         // A batch reopened after a restart may reuse its own green first verification over the
         // same tree (#2033); nothing else reuses a green here.
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
-        let again = self.d.landing.lock().green_reuse.remove(&batch);
+        // The mark holds for every suite and tier of that first verification; `run` clears it
+        // when the verification is over (#2616).
+        let again = self.d.landing.lock().green_reuse.contains(&batch);
         if let Some(r) = self.cached_run(base, key, filter, again) {
-            self.say(&format!(
-                "batch #{batch}: reusing the {} result of an earlier run over the same tree",
+            let text = format!(
+                "reusing the {} result of an earlier run over the same tree",
                 if r.green { "green" } else { "red" }
-            ));
+            );
+            self.say(&format!("batch #{batch}: {text}"));
+            if again {
+                let note = format!("reopened batch: {text}");
+                let _ = self.d.store.append_batch_note(batch, &note);
+                let mut g = self.sub_notes.lock().unwrap_or_else(|e| e.into_inner());
+                if !g.contains(&note) {
+                    g.push(note);
+                }
+            }
             return r;
         }
         let r = self.verify(def, suites, wt, base, log_dir, prefix);
@@ -7500,6 +7762,8 @@ impl Runner {
         suites: &[String],
         tested: &HashMap<u64, String>,
         active: &[BatchTask],
+        early: &[u64],
+        early_commits: &[String],
     ) -> SplitCarry {
         let project_test = self.legacy_cmd(def).map(|t| t.test);
         let why_not = if !vr.unfinished.is_empty() || !vr.timed_out.is_empty() {
@@ -7536,7 +7800,33 @@ impl Runner {
             suites: suites.to_vec(),
             failing: alone.cloned().unwrap_or_default(),
             why_not,
+            early: early.to_vec(),
+            early_commits: early_commits.to_vec(),
         }
+    }
+
+    /// Is every commit between the red round's base and `tip` (first-parent) a landing of an
+    /// early half of this batch (#2775)? Any other movement of the base is not.
+    fn base_moved_only_by_early(&self, c: &SplitCarry, tip: &str) -> bool {
+        if c.early_commits.is_empty() {
+            return false;
+        }
+        let range = format!("{}..{tip}", c.base_tip);
+        let Ok(out) = git::run(
+            &self.project().path,
+            &["rev-list", "--first-parent", &range],
+        ) else {
+            return false;
+        };
+        let commits: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        if commits.is_empty() {
+            return false;
+        }
+        commits.iter().all(|k| {
+            c.early_commits
+                .iter()
+                .any(|e| e == k || (e.len() >= 7 && k.starts_with(e.as_str())))
+        })
     }
 
     /// The re-check of the round after a split (#2262), or why this round verifies the union's
@@ -7556,8 +7846,17 @@ impl Runner {
         if let Some(why) = c.why_not {
             return Err(why);
         }
+        let mut moved_by = String::new();
         if asm.base_tip != c.base_tip {
-            return Err("the base moved since the red round".into());
+            if !self.base_moved_only_by_early(&c, &asm.base_tip) {
+                return Err("the base moved since the red round".into());
+            }
+            moved_by = c
+                .early
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(", ");
         }
         let mut now: Vec<(u64, String)> = active.iter().map(|t| (t.id, t.head.clone())).collect();
         now.sort();
@@ -7617,6 +7916,11 @@ impl Runner {
             format!(
                 "re-check narrowed to {groups} test groups over the parked tasks' {files} file(s), plus the {red} red test(s)"
             )
+        };
+        let summary = if moved_by.is_empty() {
+            summary
+        } else {
+            format!("{summary}: the base moved only by {moved_by} from this batch")
         };
         Ok(DeltaPlan {
             tested_head: c.tested_head,
@@ -8109,6 +8413,30 @@ impl Runner {
     /// A run that got no runner for `stuck_after_s` is cancelled and the same commit is pushed
     /// and triggered under the next `<n>`, once per batch (s1470, decision 1460). `timeout_s`
     /// counts from the first push.
+    /// The CI record a reopened batch may carry on from for the commit `head` (#2616), or none
+    /// when a new push and trigger are due: no record, a run not yet named (the trigger adopts
+    /// it, under the recorded ref and floor), a run that cannot be read or was cancelled. A
+    /// finished run is read again for its verdict by the wait itself.
+    fn recorded_ci(
+        &self,
+        ci: &dyn mason_adapter_api::service::BuildSystemAdapter,
+        rule: &mason_adapter_api::service::CiRule,
+        batch: u64,
+        head: &str,
+    ) -> Option<mason_store::CiRecord> {
+        let rec = self.d.store.batch_ci(batch, head).ok()??;
+        if rec.run.is_empty() {
+            return None;
+        }
+        match ci.verdict(&rec.run, &rec.ref_name, rec.floor, rule) {
+            Ok(CiVerdict::State(CiState::Green | CiState::Pending)) => Some(rec),
+            Ok(CiVerdict::State(CiState::Red { summary, .. })) if !cancelled_summary(&summary) => {
+                Some(rec)
+            }
+            _ => None,
+        }
+    }
+
     fn ci_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
         let (ci, cfg) = self.ci.clone().ok_or("the project has no [ci] section")?;
         self.real_ci_red
@@ -8124,11 +8452,50 @@ impl Runner {
         // What the configured workflow and required jobs must show, and the newest run already on
         // the ref (read before the push, so only this push's runs count).
         let rule = ci_rule(&cfg);
-        let mut floor = self
-            .ci_read(|| ci.runs_floor(&name))
-            .map_err(|e| format!("CI: could not read the runs on {name}: {}", e.detail))?;
+        // A batch reopened after a restart finds the run it waited on for this commit (#2616):
+        // finished green or red it is the verdict, still going it is waited on under its own
+        // floor. A missing, cancelled or other-commit run means a new push and trigger.
+        let reopened = self.d.landing.lock().green_reuse.contains(&batch);
+        let prior = if reopened && focus.is_none() {
+            self.recorded_ci(ci.as_ref(), &rule, batch, head)
+        } else {
+            None
+        };
+        let mut reused_run: Option<String> = None;
+        let mut known_run: Option<String> = None;
+        let mut floor = match &prior {
+            Some(rec) => {
+                name.clone_from(&rec.ref_name);
+                if !rec.run.is_empty() {
+                    reused_run = Some(rec.run.clone());
+                    known_run = Some(rec.run.clone());
+                }
+                rec.floor
+            }
+            None => self
+                .ci_read(|| ci.runs_floor(&name))
+                .map_err(|e| format!("CI: could not read the runs on {name}: {}", e.detail))?,
+        };
         let unverified_key = self.alert_key("ci-unverified");
         let (sha, mut ref_id) = self.push_candidate(wt, head, "ci", &name)?;
+        let _ = self.d.store.put_batch_ci(
+            batch,
+            &sha,
+            &name,
+            floor,
+            known_run.as_deref().unwrap_or(""),
+            now_ms(),
+        );
+        if let Some(run) = &reused_run {
+            let note =
+                format!("reusing CI run {run} of the same commit (reopened after a restart)");
+            let _ = self.d.store.append_batch_note(batch, &note);
+            self.say(&format!("batch #{batch}: {note}"));
+            self.sub_notes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(note);
+        }
         let started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
         match &focus {
@@ -8148,13 +8515,20 @@ impl Runner {
         // The commit until the trigger names the run.
         let mut run_id = sha.clone();
         let r = loop {
-            let run = match self.ask("CI trigger", started, cfg.timeout_s, cfg.poll_s, || {
-                ci.trigger(&name, &sha).map(Some)
-            }) {
-                Ok(run) => run,
-                Err(e) => break Err(e),
+            let run = match known_run.take() {
+                Some(run) => run,
+                None => match self.ask("CI trigger", started, cfg.timeout_s, cfg.poll_s, || {
+                    ci.trigger(&name, &sha).map(Some)
+                }) {
+                    Ok(run) => run,
+                    Err(e) => break Err(e),
+                },
             };
             run_id.clone_from(&run);
+            let _ = self
+                .d
+                .store
+                .put_batch_ci(batch, &sha, &name, floor, &run, now_ms());
             // `Pending` as the answer: no job of the run got a runner, and the batch may
             // dispatch it again. The closure keeps the type of a plain verdict.
             let waited = self.ask("CI", started, cfg.timeout_s, cfg.poll_s, || {
@@ -8235,6 +8609,7 @@ impl Runner {
             // Cancel while the ref is there, then leave its runs out of the commit's state.
             let cancelled = self.cancel_ci(&run, &name);
             ci.disown(&run, &name);
+            reused_run = None;
             let next = next_name();
             floor = match self.ci_read(|| ci.runs_floor(&next)) {
                 Ok(f) => f,
@@ -8267,6 +8642,10 @@ impl Runner {
                     *self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
                     name = next;
                     ref_id = id;
+                    let _ = self
+                        .d
+                        .store
+                        .put_batch_ci(batch, &sha, &name, floor, "", now_ms());
                 }
                 Err(e) => break Err(e),
             }
@@ -8327,14 +8706,22 @@ impl Runner {
         Ok(match r? {
             CiState::Green => {
                 self.d.landing.clear(self.pid, "redbase");
-                (true, vec![format!("CI on {name}: green")], vec![])
+                let reuse = reused_run
+                    .as_ref()
+                    .map(|r| format!(" (reusing CI run {r} of the same commit)"))
+                    .unwrap_or_default();
+                (true, vec![format!("CI on {name}: green{reuse}")], vec![])
             }
             CiState::Red {
                 failed,
                 summary,
                 jobs,
             } => {
-                let mut notes = vec![format!("CI on {name}: {summary}")];
+                let reuse = reused_run
+                    .as_ref()
+                    .map(|r| format!(" (reusing CI run {r} of the same commit)"))
+                    .unwrap_or_default();
+                let mut notes = vec![format!("CI on {name}: {summary}{reuse}")];
                 // Nothing but infrastructure failed: the run says nothing about the change.
                 if !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some()) {
                     *self.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = Some(
@@ -9658,6 +10045,14 @@ impl Runner {
                             .take();
                         let r = self.verify(def, &remaining, int_wt, &a.base_tip, log_dir, &prefix);
                         *self.ci_focus.lock().unwrap_or_else(|e| e.into_inner()) = saved;
+                        // Whether this finish ran whole (#2388) or was covered by an earlier
+                        // whole run of the batch: the batch note says which.
+                        for n in r.notes.iter().filter(|n| {
+                            n.starts_with("forced whole run: ")
+                                || n.contains(crate::whole_every::COVERED)
+                        }) {
+                            note(n.clone());
+                        }
                         self.keep_run(&a.base_tip, &run_key, &filter, &r);
                         r
                     }
@@ -9705,6 +10100,11 @@ impl Runner {
             ) {
                 Some((commit, onto)) => {
                     gone.borrow_mut().extend_from_slice(&k);
+                    crate::whole_every::Cover::advance(
+                        &mut self.whole_cover.lock().unwrap_or_else(|e| e.into_inner()),
+                        &onto,
+                        &commit,
+                    );
                     on_early(&k, commit, onto);
                     F::Landed
                 }
@@ -11142,6 +11542,10 @@ struct SplitCarry {
     failing: BTreeMap<String, Vec<String>>,
     /// Why the red round vouches for nothing beyond what it ran, when it does not.
     why_not: Option<String>,
+    /// The members of this batch that landed early from the red round's split, and the
+    /// commits their landings made on the base (#2775).
+    early: Vec<u64>,
+    early_commits: Vec<String>,
 }
 
 /// The re-check after a split (#2262): each batch-tier suite's pick over what the parked tasks
@@ -11165,6 +11569,25 @@ pub fn split_delta_filter(
         "split-delta|{}|from={tested_head}|failing={failing:?}|narrow={narrow}",
         suites.join(",")
     )
+}
+
+/// A suite's rerun of what a cut-off run did not finish (decision 2463).
+#[derive(Clone)]
+struct CutRest {
+    suite: mason_testing::Suite,
+    /// The groups it runs.
+    rest: Vec<String>,
+    /// For the batch note.
+    note: String,
+}
+
+/// Clears [`Runner::cut_rest`] when the rerun is over, however it ends.
+struct CutGuard<'a>(&'a Mutex<BTreeMap<String, CutRest>>);
+
+impl Drop for CutGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// Clears [`Runner::split_delta`] when the re-check is over, however it ends.
@@ -11659,6 +12082,39 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_batch_note_lists_what_the_batch_held_back() {
+        let mut rows = vec![];
+        assert_eq!(held_back_note(&rows), None);
+        note_held_back(
+            &mut rows,
+            2490,
+            "deferred",
+            "PROCESSING_DESCRIPTION.md",
+            &[2472],
+        );
+        note_held_back(&mut rows, 5, "ejected", "a.rs", &[]);
+        note_held_back(
+            &mut rows,
+            2490,
+            "deferred",
+            "PROCESSING_DESCRIPTION.md",
+            &[2472],
+        );
+        assert_eq!(rows.len(), 2);
+        let n = held_back_note(&rows).unwrap();
+        assert!(n.contains(
+            "deferred to the next batch: #2490 (conflicts with #2472 in PROCESSING_DESCRIPTION.md)"
+        ));
+        assert!(n.contains("sent back for a conflict: #5 (a.rs)"));
+    }
+
+    #[test]
+    fn a_cancelled_ci_run_is_no_verdict() {
+        assert!(cancelled_summary("run was Cancelled"));
+        assert!(!cancelled_summary("trd failed"));
+    }
+
     #[test]
     fn test_names_come_from_added_test_functions() {
         let diff = "+++ b/a.rs\n+    #[test]\n+    fn load_warning_clears() {\n+        helper();\n+    }\n+    fn helper() {}\n+    func testSwift() {}\n";

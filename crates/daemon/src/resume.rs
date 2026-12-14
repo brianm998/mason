@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Lib,
     Bins,
     Test(String),
@@ -34,13 +34,13 @@ enum Kind {
 /// tests, one integration target, or its doc tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
-    pkg: String,
-    kind: Kind,
+    pub(crate) pkg: String,
+    pub(crate) kind: Kind,
     /// The root files cargo prints for its executables (workspace-relative), or for doc tests
     /// the crate name.
-    srcs: Vec<String>,
+    pub(crate) srcs: Vec<String>,
     /// The package directory (workspace-relative), for logs that print paths relative to it.
-    dir: String,
+    pub(crate) dir: String,
 }
 
 /// The units of the workspace in `cargo metadata --no-deps` output (`root` is its canonical
@@ -122,13 +122,13 @@ pub fn units(meta: &Value, root: &Path) -> Option<Vec<Unit>> {
 
 /// One executable's part of a log.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Block {
+pub(crate) struct Block {
     /// The file after `Running` (without `unittests`), or the crate after `Doc-tests`.
-    key: String,
-    doc: bool,
+    pub(crate) key: String,
+    pub(crate) doc: bool,
     /// From its header line to its `test result:` line.
-    text: String,
-    done: bool,
+    pub(crate) text: String,
+    pub(crate) done: bool,
 }
 
 fn header(line: &str) -> Option<(String, bool)> {
@@ -142,7 +142,7 @@ fn header(line: &str) -> Option<(String, bool)> {
     Some((path.trim().to_string(), false))
 }
 
-fn blocks(log: &str) -> Vec<Block> {
+pub(crate) fn blocks(log: &str) -> Vec<Block> {
     let mut out: Vec<Block> = vec![];
     let mut open = false;
     for line in log.split_inclusive('\n') {
@@ -191,19 +191,21 @@ impl Plan {
     }
 }
 
+/// Does the log block `b` belong to the unit `u`?
+pub(crate) fn matches(u: &Unit, b: &Block) -> bool {
+    if u.kind == Kind::Doc {
+        return b.doc && u.srcs.first() == Some(&b.key);
+    }
+    !b.doc
+        && u.srcs
+            .iter()
+            .any(|s| *s == b.key || (!u.dir.is_empty() && *s == format!("{}/{}", u.dir, b.key)))
+}
+
 /// The plan for the lost run's `log` over `units`, or `None` when nothing finished, everything
 /// did (the exit status is unknown then), or a log block names no unit.
 pub fn plan(units: &[Unit], log: &str) -> Option<Plan> {
     let bs = blocks(log);
-    let matches = |u: &Unit, b: &Block| {
-        if u.kind == Kind::Doc {
-            return b.doc && u.srcs.first() == Some(&b.key);
-        }
-        !b.doc
-            && u.srcs
-                .iter()
-                .any(|s| *s == b.key || (!u.dir.is_empty() && *s == format!("{}/{}", u.dir, b.key)))
-    };
     let mut reused = String::new();
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let (mut done, mut total) = (0, 0);
@@ -304,12 +306,9 @@ pub fn command(template: &str, plan: &Plan) -> String {
     scope::expand(template, &Narrow::Targets(plan.rerun.clone()), false)
 }
 
-/// The plan for a lost run: its log at `log`, the workspace at `cwd`. `None` runs everything.
-pub fn plan_for(cwd: &Path, log: &Path) -> Option<Plan> {
-    let text = crate::jobs::read_lossy(log).ok()?;
-    if !text.contains("test result:") {
-        return None;
-    }
+/// The units of the cargo workspace at `cwd`, from `cargo metadata` (`None` when it cannot be
+/// read).
+pub fn units_at(cwd: &Path) -> Option<Vec<Unit>> {
     let out = std::process::Command::new("cargo")
         .args([
             "metadata",
@@ -324,7 +323,16 @@ pub fn plan_for(cwd: &Path, log: &Path) -> Option<Plan> {
         .filter(|o| o.status.success())?;
     let meta: Value = serde_json::from_slice(&out.stdout).ok()?;
     let root = std::fs::canonicalize(cwd).ok()?;
-    plan(&units(&meta, &root)?, &text)
+    units(&meta, &root)
+}
+
+/// The plan for a lost run: its log at `log`, the workspace at `cwd`. `None` runs everything.
+pub fn plan_for(cwd: &Path, log: &Path) -> Option<Plan> {
+    let text = crate::jobs::read_lossy(log).ok()?;
+    if !text.contains("test result:") {
+        return None;
+    }
+    plan(&units_at(cwd)?, &text)
 }
 
 /// The output and exit status to judge: the lost run's finished blocks, then the fresh run's

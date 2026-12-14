@@ -60,6 +60,8 @@ fn a_session_has_the_base_commits_skills_and_none_the_task_adds() {
             "review": [[{"call": {"tool": "submit_review", "args": {"verdict": "approve", "summary": "fine"}}}]],
         }}),
     );
+    // The task adds a `.mason` skill; the test is about skills, not the hold (task 2396).
+    s.write_project("scratch", "true", "protect_minimal = false\n");
     s.push_files(
         &[
             (".mason/mason.toml", DEF),
