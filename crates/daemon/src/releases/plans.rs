@@ -426,7 +426,7 @@ pub fn after_landing(d: &Arc<Daemon>) {
 /// Keep the plans true: look every few seconds.
 pub fn spawn(d: &Arc<Daemon>) {
     crate::bg::spawn_loop(d, "release-plans", move |weak| {
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        crate::bg::sleep(std::time::Duration::from_secs(5));
         let Some(d) = weak.upgrade() else {
             return false;
         };
