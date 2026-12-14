@@ -956,6 +956,7 @@ s2742.sh	e2e	-p mason-daemon --test it -- notify_sounds::the_daemon_plays_the_ty
 s2749.sh	cargo+text	-p mason-landing lane ;; -p mason-daemon --test it landing_client_lane ;; -p mason-daemon --lib lane	^Summary:	n	n	-	mentions docs/stages
 s275.sh	e2e	-	windows-cli-zip:windows-e2e ;; 3571d89e-2987-428c-a619-e8d01075c3a6 ;; crt-static	n	n	-	calls repo gate: actionlint .github/workflows/release.yml
 s2750.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the held action" -p mason-daemon --lib -- the_retry_after_a_wait_is_held ;; run "the migration keeps old rows" -p mason-store --test diagnosis_wait_then ;; run "a real daemon: held, then retried, or ended" -p mason-daemon --test it -- wait_then_retry::	-	n	n	-	cargo via helper function
+s2772.sh	cargo-manifest	-p mason-daemon --test it landing_env_wait::lint_lands_after_two_placements_find_no_room	-	n	n	-	-
 s2754.sh	text-lint	-	Xcode_\*.app ;; show-sdk-version ;; ITMS-90725 ;; ::warning::	n	n	-	-
 s2760.sh	cargo+text	-p mason-daemon --test it -- split_delta_after_early_land::	fn base_moved_only_by_early ;; the base moved only by	n	n	-	-
 s2768.sh	e2e	-	^NONE$	n	n	-	-
