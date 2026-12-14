@@ -1271,6 +1271,8 @@ message CardOption {
   repeated OwnerStep steps = 3;
   // 0: the steps as the agent wrote them; each revision in a steps chat adds one.
   uint32 steps_version = 4;
+  // Who acts when it is picked: "owner", "mason" or "both" (set by the daemon).
+  string who = 5;
 }
 
 message DecisionCard {
