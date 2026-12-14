@@ -36,6 +36,7 @@ mod batch_reopen;
 mod batch_reopen_ci;
 mod batch_reopen_split;
 mod batch_verdicts_before_finish;
+mod blamed_whole;
 mod blockers;
 mod branch_files_cache;
 mod branch_manifest;

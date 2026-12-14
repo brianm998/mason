@@ -10529,6 +10529,10 @@ impl Runner {
             for t in g.iter().filter(|t| !self.left(**t)) {
                 self.leave_jobs(*t, &jobs);
                 crate::batch_jobs::record_landing_red(&self.d, TaskId(*t), &vr.failed, &vr.failing);
+                // Blamed alone: its next test step runs the red suites whole (decision 2502).
+                if g.len() == 1 && with.is_empty() {
+                    crate::blamed_whole::record(&self.d.task_dir(TaskId(*t)), &vr.failed, batch_id);
+                }
                 parked.push(Parked {
                     task: *t,
                     reason: reason.clone(),
