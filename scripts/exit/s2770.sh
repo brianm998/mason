@@ -76,16 +76,27 @@ print(f"sampling {len(tests)} daemon integration tests on {concurrency} test thr
 daemon_samples = scratch / "daemons"
 env = dict(os.environ, MASON_TEST_DAEMON_SAMPLES=str(daemon_samples.resolve()))
 peak = 0
+
+def peak_daemons():
+    if not daemon_samples.exists():
+        return 0
+    return max((int(line) for line in daemon_samples.read_text().splitlines() if line), default=0)
+
+next_report = time.monotonic() + 30
 with subprocess.Popen(
     [binary, "--test-threads", str(concurrency), "--exact", *tests], env=env
 ) as suite:
     while suite.poll() is None:
         peak = max(peak, thread_count(suite.pid))
+        now = time.monotonic()
+        if full_shard and now >= next_report:
+            print(f"sampled peak threads={peak}, live daemons={peak_daemons()}", flush=True)
+            next_report = now + 30
         time.sleep(0.1)
     status = suite.returncode
 
-daemons = [int(line) for line in daemon_samples.read_text().splitlines()] if daemon_samples.exists() else []
-print(f"peak threads={peak}, peak live Scratch daemons={max(daemons, default=0)}")
+daemons = peak_daemons()
+print(f"peak threads={peak}, peak live fixture daemons={daemons}")
 if not peak or not daemons:
     sys.exit("thread or daemon sampler collected no data")
 if not full_shard and peak > 160:
