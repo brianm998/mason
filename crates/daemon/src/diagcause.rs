@@ -2474,10 +2474,11 @@ pub fn waits_of(o: &Value) -> Vec<u64> {
 ///   from the step it names, or the failed step;
 /// - proposed: the wait stays and is marked `queue`, so the owner's answer queues the target
 ///   first (dropped when `can_queue` says no); deferred: dropped, the owner deferred it;
-/// - canceled, failed or gone: the wait goes, the other actions stay (dropped if none is left).
+/// - canceled or failed: the wait goes, the other actions stay (dropped if none is left).
 ///
 /// An action `land_now` stays and stays owner-only.
 pub fn fix_waits(
+    task: u64,
     o: &Value,
     w: &mason_engine::World,
     can_queue: &dyn Fn(&Task) -> bool,
@@ -2495,7 +2496,10 @@ pub fn fix_waits(
         (vec![], vec![], vec![]);
     let mut kept: Vec<Value> = vec![];
     for mut act in acts.drain(..) {
-        let Some(n) = act["task"].as_u64().filter(|_| act["action"] == "wait_for") else {
+        let Some(n) = act["task"]
+            .as_u64()
+            .filter(|n| act["action"] == "wait_for" && *n != task)
+        else {
             kept.push(act);
             continue;
         };
@@ -2509,7 +2513,8 @@ pub fn fix_waits(
                     "failed"
                 },
             )),
-            None => gone.push((n, "gone")),
+            // A task that does not exist is for the refusal to say.
+            None => kept.push(act),
             Some(t) if t.state == State::Proposed => {
                 if !can_queue(t) {
                     tracing::info!(
@@ -2602,6 +2607,7 @@ pub fn fix_waits(
 /// A submission's options through [`fix_waits`]; a recommendation that was dropped is gone.
 /// Returns the submission and whether it changed.
 pub fn fix_options(
+    task: u64,
     a: &Value,
     w: &mason_engine::World,
     can_queue: &dyn Fn(&Task) -> bool,
@@ -2611,7 +2617,7 @@ pub fn fix_options(
     };
     let fixed: Vec<Value> = opts
         .iter()
-        .filter_map(|o| fix_waits(o, w, can_queue))
+        .filter_map(|o| fix_waits(task, o, w, can_queue))
         .collect();
     if fixed.is_empty() || fixed == *opts {
         return (a.clone(), false);
@@ -2775,7 +2781,7 @@ mod tests {
     }
 
     fn fix(o: &Value, state: State) -> Option<Value> {
-        fix_waits(o, &world_with(state), &|_| true)
+        fix_waits(1, o, &world_with(state), &|_| true)
     }
 
     fn compound(label: &str) -> Value {
@@ -2823,7 +2829,7 @@ mod tests {
             .starts_with("Queue #9 and wait for it"));
         assert_eq!(fix(&f, State::Proposed).unwrap(), f);
         // Not from a card that may not queue: the option is dropped.
-        assert!(fix_waits(&compound("x"), &world_with(State::Proposed), &|_| false).is_none());
+        assert!(fix_waits(1, &compound("x"), &world_with(State::Proposed), &|_| false).is_none());
         assert!(fix(&compound("x"), State::Deferred).is_none());
     }
 

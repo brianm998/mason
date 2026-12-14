@@ -1199,7 +1199,7 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
     let Ok(w) = d.world() else { return };
     // A `wait_for` on a task that cannot be waited for is made right before the card is built
     // and before the recommendation is decided (task 2725).
-    let a = crate::diagcause::fix_options(&a, &w, &|t| crate::diagcause::can_queue(d, t)).0;
+    let a = crate::diagcause::fix_options(task.0, &a, &w, &|t| crate::diagcause::can_queue(d, t)).0;
     let (verdict, rec_args) = recommended(&a);
     let Some(t) = w.tasks.get(&task) else { return };
     let failed_at = t.state_entered_at.0;
@@ -1759,7 +1759,7 @@ pub fn refresh_card(d: &Arc<Daemon>, row: &DiagnosisRow) -> Option<DiagnosisRow>
     let a: Value = serde_json::from_str(&row.args).ok()?;
     let w = d.world().ok()?;
     let (fixed, changed) =
-        crate::diagcause::fix_options(&a, &w, &|t| crate::diagcause::can_queue(d, t));
+        crate::diagcause::fix_options(row.task, &a, &w, &|t| crate::diagcause::can_queue(d, t));
     drop(w);
     if !changed {
         return None;
