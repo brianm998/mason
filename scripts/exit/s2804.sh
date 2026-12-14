@@ -4,7 +4,7 @@
 # landing.toml with a `[[tier]]` naming the test step's suite, and the definition accepts it.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo build -q -p mason-cli --bins
+cargo build -q --workspace --bins
 bin=$PWD/target/debug/mason
 root=$(mktemp -d /tmp/mason-s2804.XXXXXX)
 trap 'rm -rf "$root"' EXIT

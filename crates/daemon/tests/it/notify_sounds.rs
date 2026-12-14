@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#[cfg_attr(not(unix), allow(unused_imports))]
 use crate::support::{wait_for, Scratch};
 use mason_core::{Entry, Event, EventKind, Priority, Route, State, TaskId, Timestamp, TrustSource};
+#[cfg_attr(not(unix), allow(unused_imports))]
 use mason_daemon::{attention, daemon::now_ms, notify, Daemon};
 use mason_store::Appended;
 use serde_json::json;
+#[cfg_attr(not(unix), allow(unused_imports))]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -43,6 +47,7 @@ fn file(d: &Daemon, project: &str, title: &str) -> TaskId {
         .unwrap()
 }
 
+#[cfg(unix)]
 fn enter(d: &Daemon, task: TaskId, state: State, step: &str) {
     append(
         d,
@@ -105,6 +110,7 @@ fn a_minority_failure_sets_the_summary_sound() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_daemon_plays_the_type_sound_before_speaking() {
     let s = world();

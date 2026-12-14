@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2802 exit test: a split batch runs its forced whole_every whole run once; the finish runs of
 # its other sub-batches take the normal pick and say so in the batch note.
 set -euo pipefail
