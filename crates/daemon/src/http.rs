@@ -238,6 +238,26 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .unblock_credit_line(t.id)
             .map_or(Value::Null, |s| json!(s));
         v["held_line"] = crate::blockers::held_line(w, t).map_or(Value::Null, |s| json!(s));
+        // An open diagnosis wait: the task is held until another lands, then retried (#2744).
+        if let Some((_, blocker, then)) = d
+            .store
+            .diagnosis_waits()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|x| x.0 == t.id.0)
+        {
+            let then: Value = then
+                .and_then(|x| serde_json::from_str(&x).ok())
+                .unwrap_or(Value::Null);
+            v["waits_for"] = json!({
+                "task": blocker,
+                "then": then,
+                "text": format!(
+                    "waits for #{blocker} to land{}",
+                    crate::diagcause::then_words(&then)
+                ),
+            });
+        }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         let now = crate::daemon::now_ms();
         v["running_on"] = json!(crate::views::Ctx::new(d, w)

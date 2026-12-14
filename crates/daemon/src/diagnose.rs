@@ -1450,11 +1450,22 @@ pub fn apply_args_by(
                 .flatten()
                 .map(|x| x["action"].as_str().unwrap_or("none").to_string())
                 .collect();
-            for (i, act) in a["actions"].as_array().into_iter().flatten().enumerate() {
+            let all: Vec<Value> = a["actions"].as_array().cloned().unwrap_or_default();
+            // The retry after a `wait_for` is stored with the wait, not applied now (#2744).
+            let held = crate::diagcause::held_after_wait(&all);
+            for (i, act) in all.iter().enumerate() {
                 let name = names[i].as_str();
+                if held.as_ref().is_some_and(|h| h.0 == i) {
+                    continue;
+                }
                 let mut act = act.clone();
                 if act["diagnosis"].is_null() {
                     act["diagnosis"] = a["diagnosis"].clone();
+                }
+                if name == "wait_for" {
+                    if let Some((_, then)) = &held {
+                        act["then"] = then.clone();
+                    }
                 }
                 // A wait that names no task waits for the task filed just before it.
                 if name == "wait_for" && act["task"].is_null() {
@@ -2074,6 +2085,29 @@ mod tests {
                 assert_eq!(decide(f), Action::Card, "{v}");
             }
         }
+    }
+
+    #[test]
+    fn the_retry_after_a_wait_is_held_and_stored_with_it() {
+        let acts = vec![
+            json!({"action": "file_task"}),
+            json!({"action": "wait_for", "task": 9}),
+            json!({"action": "retry", "step": "explore", "note": "X"}),
+        ];
+        let (i, then) = crate::diagcause::held_after_wait(&acts).unwrap();
+        assert_eq!(i, 2);
+        assert_eq!(
+            then,
+            json!({"action": "retry", "step": "explore", "note": "X"})
+        );
+        assert_eq!(
+            crate::diagcause::then_words(&then),
+            ", then retries from explore with the note"
+        );
+        // A retry before the wait runs now; a wait alone holds nothing.
+        let before = vec![json!({"action": "retry"}), json!({"action": "wait_for"})];
+        assert!(crate::diagcause::held_after_wait(&before).is_none());
+        assert!(crate::diagcause::held_after_wait(&acts[..2]).is_none());
     }
 
     #[test]

@@ -956,7 +956,7 @@ pub fn held(d: &Daemon, task: u64) -> bool {
         .diagnosis_waits()
         .unwrap_or_default()
         .iter()
-        .any(|(t, _)| *t == task)
+        .any(|(t, _, _)| *t == task)
     {
         return true;
     }
@@ -1545,7 +1545,7 @@ pub fn pass(d: &Arc<Daemon>) {
 pub fn pass_waits(d: &Arc<Daemon>) {
     crate::deferred::pass(d);
     let Ok(w) = d.world() else { return };
-    for (task, blocker) in d.store.diagnosis_waits().unwrap_or_default() {
+    for (task, blocker, then) in d.store.diagnosis_waits().unwrap_or_default() {
         let Some(t) = w.tasks.get(&TaskId(task)) else {
             let _ = d.store.clear_diagnosis_wait(task);
             continue;
@@ -1558,7 +1558,24 @@ pub fn pass_waits(d: &Arc<Daemon>) {
             Some(State::Landed) => {
                 let _ = d.store.clear_diagnosis_wait(task);
                 let latest = crate::http::latest_run(&w, TaskId(task));
+                let then: Value = then
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or(Value::Null);
+                let to = match then["action"].as_str() {
+                    Some("explore") => w
+                        .tasks
+                        .get(&TaskId(task))
+                        .and_then(|t| crate::jobs::first_step_in(d, t, State::Exploring)),
+                    Some("retry") => then["step"].as_str().map(String::from),
+                    _ => None,
+                };
+                let message = then["note"]
+                    .as_str()
+                    .or(then["reason"].as_str())
+                    .map(String::from);
                 let ask = crate::http::RetryAsk {
+                    to,
+                    message,
                     seen: Some(latest),
                     forget_red: true,
                     ..Default::default()
@@ -2111,10 +2128,20 @@ pub fn apply_all(
     let primary = tasks.first().copied().unwrap_or(row.task);
     let mut said: Vec<String> = vec![];
     let mut filed: Option<u64> = None;
+    let held = held_after_wait(&acts);
     for (i, act) in acts.iter().enumerate() {
         let name = act["action"].as_str().unwrap_or("none").to_string();
+        // The retry after a `wait_for` is stored with the wait, not applied now (#2744).
+        if held.as_ref().is_some_and(|h| h.0 == i) {
+            continue;
+        }
         let mut act = act.clone();
         act["diagnosis"] = json!(row.id);
+        if name == "wait_for" {
+            if let Some((_, then)) = &held {
+                act["then"] = then.clone();
+            }
+        }
         // On a slowdown card `close` is the false alarm: it closes the finding, not a task.
         if name == "close" && a["slowdown"].is_object() {
             said.push(close_slowdown(d, &a, &act).map_err(|why| partial(&said, &acts, i, &why))?);
@@ -2387,10 +2414,57 @@ pub fn wait_for(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String>
             blocker,
             a["diagnosis"].as_u64().unwrap_or(0),
             now_ms(),
+            a["then"]
+                .is_object()
+                .then(|| a["then"].to_string())
+                .as_deref(),
         )
         .map_err(|e| e.to_string())?;
     d.poke();
-    Ok(format!("waits for #{blocker} to land"))
+    Ok(format!(
+        "waits for #{blocker} to land{}",
+        then_words(&a["then"])
+    ))
+}
+
+/// The `retry` or `explore` that an option lists after its `wait_for`: it must not run until the
+/// task waited for lands (#2744). Says the index of that action, which the loops skip, and the
+/// action itself, which `wait_for` stores. Only the first one after a `wait_for` is held; a
+/// `wait_for` after it is not looked for.
+pub fn held_after_wait(acts: &[Value]) -> Option<(usize, Value)> {
+    let name = |x: &Value| x["action"].as_str().unwrap_or("").to_string();
+    let w = acts.iter().position(|x| name(x) == "wait_for")?;
+    let i = w
+        + 1
+        + acts[w + 1..]
+            .iter()
+            .position(|x| matches!(name(x).as_str(), "retry" | "explore"))?;
+    let mut then = json!({"action": name(&acts[i])});
+    for k in ["step", "note", "reason"] {
+        if let Some(v) = acts[i][k].as_str().filter(|v| !v.trim().is_empty()) {
+            then[k] = json!(v);
+        }
+    }
+    Some((i, then))
+}
+
+/// ", then retries from <step> with the note" for a stored `then` (empty without one).
+pub fn then_words(then: &Value) -> String {
+    if !then.is_object() {
+        return String::new();
+    }
+    let from = match then["action"].as_str() {
+        Some("explore") => "explore".to_string(),
+        _ => then["step"]
+            .as_str()
+            .unwrap_or("the failed step")
+            .to_string(),
+    };
+    let note = then["note"].as_str().or(then["reason"].as_str());
+    format!(
+        ", then retries from {from}{}",
+        if note.is_some() { " with the note" } else { "" }
+    )
 }
 
 /// `open_session`: an owner session about the task, seeded with the diagnosis and its facts. In
