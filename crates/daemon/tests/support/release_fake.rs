@@ -190,6 +190,15 @@ impl FakeRelease {
         }
     }
 
+    /// A draft MASON did not make (no build record), sitting on the forge.
+    pub fn foreign_draft(&self, tag: &str) {
+        self.s
+            .lock()
+            .unwrap()
+            .archive
+            .push((tag.to_string(), Visibility::Draft));
+    }
+
     /// The asset names the draft carries (none by default).
     pub fn set_assets(&self, names: &[&str]) {
         self.s.lock().unwrap().assets = names.iter().map(|n| n.to_string()).collect();

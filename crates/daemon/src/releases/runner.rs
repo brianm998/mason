@@ -1110,6 +1110,20 @@ impl Runner {
                 errors,
             })?;
         }
+        // The cap on the train's drafts runs after a ready build and never fails it.
+        if outcome == ReleaseOutcome::Ready {
+            let (_, errs) = super::drafts::enforce(
+                self.ledger.as_ref(),
+                self.provider.as_ref(),
+                self.host.as_ref(),
+                r.project,
+                &r.train,
+                job.train.drafts.keep,
+            );
+            for e in errs {
+                tracing::warn!(train = %r.train, build = r.build, "draft cap: {e}");
+            }
+        }
         Ok(finished(&self.record(job, build)?))
     }
 }
