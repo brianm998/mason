@@ -3152,26 +3152,27 @@ pub fn kept_on_skip(d: &Daemon, task: TaskId, suite: &str) -> bool {
 /// An open debt that skips this suite or its whole step (or all of the task's testing). A
 /// suite with `keep_on_skip` is skipped only by a debt that names it.
 pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64> {
+    // The open debts are one shared copy that is read again only when a debt changes: every
+    // waiting check asks this each tick, and most tasks have no open debt at all.
+    let all = d.store.open_debt_scopes().ok()?;
+    let mut mine = all.iter().filter(|x| x.1 == task.0).peekable();
+    mine.peek()?;
     let kept = kept_on_skip(d, task, suite);
-    d.store
-        .debts(Some(task.0), true)
-        .ok()?
-        .into_iter()
-        .find(|x| {
-            x.scope == format!("suite:{suite}")
-                || (!kept && (x.scope == ALL_TESTS || x.scope == format!("step:{step}")))
-        })
-        .map(|x| x.id)
+    mine.find(|x| {
+        x.2 == format!("suite:{suite}")
+            || (!kept && (x.2 == ALL_TESTS || x.2 == format!("step:{step}")))
+    })
+    .map(|x| x.0)
 }
 
 /// The open debt that makes the task immune to testing, if it has one.
 pub(crate) fn immune(d: &Daemon, task: TaskId) -> Option<u64> {
     d.store
-        .debts(Some(task.0), true)
+        .open_debt_scopes()
         .ok()?
-        .into_iter()
-        .find(|x| x.scope == ALL_TESTS)
-        .map(|x| x.id)
+        .iter()
+        .find(|x| x.1 == task.0 && x.2 == ALL_TESTS)
+        .map(|x| x.0)
 }
 
 enum SuiteRun {
@@ -9422,6 +9423,73 @@ const SETTLE_SEEN_FOR: Duration = Duration::from_secs(3600);
 /// [`settle_debts`], and how many open debts it skipped because nothing their proof reads
 /// changed since the last pass that found nothing to close.
 pub fn settle_debts_counting(d: &Arc<Daemon>) -> (usize, usize) {
+    single_flight_settle(Arc::as_ptr(d) as usize, || settle_pass(d))
+}
+
+/// Per daemon: (a pass is running, another was asked for meanwhile).
+static SETTLE_FLIGHT: Mutex<Option<std::collections::HashMap<usize, (bool, bool)>>> =
+    Mutex::new(None);
+
+/// One settling pass at a time per daemon: a call made while a pass runs only marks it dirty
+/// and returns (0, 0); the running pass goes round once more when it ends. Counts are the
+/// sums over the rounds this call ran.
+fn single_flight_settle(me: usize, pass: impl Fn() -> (usize, usize)) -> (usize, usize) {
+    fn state<R>(f: impl FnOnce(&mut (bool, bool)) -> R, me: usize) -> R {
+        let mut m = SETTLE_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        f(m.get_or_insert_with(Default::default)
+            .entry(me)
+            .or_default())
+    }
+    if state(
+        |s| {
+            let was = s.0;
+            if was {
+                s.1 = true;
+            } else {
+                s.0 = true;
+            }
+            was
+        },
+        me,
+    ) {
+        return (0, 0);
+    }
+    // A pass that panics still leaves the daemon idle.
+    struct Done(usize);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            // On a normal return the loop already went idle; clearing again here could undo
+            // a pass another call has started since.
+            if std::thread::panicking() {
+                state(|s| *s = (false, false), self.0);
+            }
+        }
+    }
+    let _done = Done(me);
+    let mut closed = 0;
+    loop {
+        let (c, skipped) = pass();
+        closed += c;
+        // Check for a rerun and go idle under one lock, so a call made in between is never
+        // lost.
+        let again = state(
+            |s| {
+                if s.1 {
+                    s.1 = false;
+                } else {
+                    *s = (false, false);
+                }
+                s.0
+            },
+            me,
+        );
+        if !again {
+            return (closed, skipped);
+        }
+    }
+}
+
+fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
     let Ok(rows) = d.store.debts(None, true) else {
         return (0, 0);
     };
@@ -9547,12 +9615,12 @@ pub fn spawn_debt_settle(d: &Arc<Daemon>) {
 pub const PAY_CANCELLED: &str = "cancelled: the debt was closed or the daemon is shutting down";
 
 /// Whether a payment of `debt` should keep waiting: the daemon runs and the debt is still open.
-fn debt_wait_goes_on(d: &Daemon, debt: u64) -> bool {
+pub fn debt_wait_goes_on(d: &Daemon, debt: u64) -> bool {
     if d.is_shutting_down() {
         return false;
     }
-    match d.store.debts(None, false) {
-        Ok(rows) => rows.iter().any(|x| x.id == debt && x.status == "open"),
+    match d.store.debt(debt) {
+        Ok(row) => row.is_some_and(|x| x.status == "open"),
         Err(_) => true,
     }
 }
@@ -10173,10 +10241,8 @@ pub fn pay(d: &Arc<Daemon>, debt: u64) -> Result<String, String> {
 fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, String> {
     let row = d
         .store
-        .debts(None, false)
+        .debt(debt)
         .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|x| x.id == debt)
         .ok_or("no such debt")?;
     if row.status == "waived" {
         return Ok("already waived".into());
@@ -10217,10 +10283,9 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
                 }
                 // Another payment may have settled this one while it waited.
                 if d.store
-                    .debts(None, false)
+                    .debt(debt)
                     .map_err(|e| e.to_string())?
-                    .iter()
-                    .any(|x| x.id == debt && x.status != "open")
+                    .is_some_and(|x| x.status != "open")
                 {
                     return Err(PAY_CANCELLED.into());
                 }
@@ -10230,10 +10295,9 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
     };
     // Another payment may have settled this one while it waited.
     if d.store
-        .debts(None, false)
+        .debt(debt)
         .map_err(|e| e.to_string())?
-        .iter()
-        .any(|x| x.id == debt && x.status != "open")
+        .is_some_and(|x| x.status != "open")
     {
         return Ok("already paid".into());
     }
@@ -10997,39 +11061,124 @@ pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
             }
         }
     }
-    // A landing may be what a suite's green was waiting for: close what is now proven.
-    let d3 = d.clone();
-    let _ = std::thread::Builder::new()
-        .name(format!("debts-settle-{}", task.0))
-        .spawn(move || {
-            let n = settle_debts(&d3);
-            if n > 0 {
-                tracing::info!(closed = n, "debts closed by a later green");
-            }
-        });
+    // A landing may be what a suite's green was waiting for: the debt-settle loop closes what
+    // is now proven. No thread per landing: thirty of them at once jammed the store (2026-12-14).
+    request_settle(d);
     let Ok(rows) = d.store.debts(Some(task.0), true) else {
         return;
     };
     // Every open debt of the landed task is paid, not only the deferred ones: a skipped
     // check is run once at the new base, so a skip never stays owed for good (s426).
-    // One thread pays them in turn, and `pay` itself runs one at a time behind the test
-    // step's slots: a batch of test-skipped tasks must not start a full run per debt at once.
-    let d = d.clone();
-    let _ = std::thread::Builder::new()
-        .name(format!("debts-{}", task.0))
-        .spawn(move || {
-            for r in rows {
-                // Left for the scheduled full test: it pays and closes the debt.
-                if r.reason.starts_with(OWED_TO_FULL_TEST) {
-                    continue;
-                }
-                match pay(&d, r.id) {
-                    Ok(m) => tracing::info!(debt = r.id, "{m}"),
-                    Err(e) => tracing::warn!(debt = r.id, "deferred run: {e}"),
-                }
-                settle_debts(&d);
+    // The `debt-pay` loop pays the queue one debt at a time, and `pay` itself runs one at a
+    // time behind the test step's slots: a batch of test-skipped tasks must not start a full
+    // run per debt at once. After a restart the queue is empty; `run_idle_debts` (first pass
+    // within a minute of start, then every `debt_interval`) pays the open landed debts by suite.
+    for r in rows {
+        // Left for the scheduled full test: it pays and closes the debt.
+        if r.reason.starts_with(OWED_TO_FULL_TEST) {
+            continue;
+        }
+        d.debt_pay_queue.enqueue(r.id);
+    }
+}
+
+/// Debts waiting to be paid by the `debt-pay` loop, and the one it is paying now.
+#[derive(Default)]
+pub struct PayQueue {
+    inner: Mutex<PayQueueState>,
+}
+
+#[derive(Default)]
+struct PayQueueState {
+    queued: std::collections::VecDeque<u64>,
+    current: Option<u64>,
+}
+
+impl PayQueue {
+    fn state(&self) -> std::sync::MutexGuard<'_, PayQueueState> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue a debt; `false` when it is already queued or being paid.
+    pub fn enqueue(&self, id: u64) -> bool {
+        let mut s = self.state();
+        if s.current == Some(id) || s.queued.contains(&id) {
+            return false;
+        }
+        s.queued.push_back(id);
+        true
+    }
+
+    /// The next debt to pay, in order; `None` when the queue is empty or a debt is being paid
+    /// (that is what makes payments one at a time, whoever asks).
+    pub fn take(&self) -> Option<u64> {
+        let mut s = self.state();
+        if s.current.is_some() {
+            return None;
+        }
+        let id = s.queued.pop_front()?;
+        s.current = Some(id);
+        Some(id)
+    }
+
+    /// The debt taken last has been paid or given up.
+    pub fn finish(&self, id: u64) {
+        let mut s = self.state();
+        if s.current == Some(id) {
+            s.current = None;
+        }
+    }
+
+    /// Debts queued, not counting the one being paid.
+    pub fn len(&self) -> usize {
+        self.state().queued.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Pay what is queued, one debt at a time, with `pay_one`; `stop` ends it early. Returns how
+/// many debts it took.
+fn drain_pay_queue(q: &PayQueue, stop: &dyn Fn() -> bool, mut pay_one: impl FnMut(u64)) -> usize {
+    let mut n = 0;
+    while !stop() {
+        let Some(id) = q.take() else {
+            break;
+        };
+        // Finished however `pay_one` ends, a panic included: a debt left out would hold every
+        // later one back for good.
+        struct Finish<'a>(&'a PayQueue, u64);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.finish(self.1);
             }
+        }
+        let _finish = Finish(q, id);
+        pay_one(id);
+        n += 1;
+    }
+    n
+}
+
+/// The one thread that pays the debts landings queued ([`after_landing`]).
+pub fn spawn_debt_pay(d: &Arc<Daemon>) {
+    crate::bg::spawn_loop(d, "debt-pay", move |weak| {
+        crate::bg::sleep(Duration::from_millis(500));
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        drain_pay_queue(&d.debt_pay_queue, &|| d.is_shutting_down(), |id| {
+            match pay(&d, id) {
+                Ok(m) => tracing::info!(debt = id, "{m}"),
+                Err(e) => tracing::warn!(debt = id, "deferred run: {e}"),
+            }
+            // What the payment recorded may close this and other debts.
+            request_settle(&d);
         });
+        true
+    });
 }
 
 /// The tests of `persistent` that the known-red ledger holds, unexpired, for `suite` (and that
@@ -14645,5 +14794,145 @@ mod compiler_errors_block_tests {
         let cut = compiler_errors_block(&log, Some(Path::new("/logs/x.log")));
         assert!(cut.contains("`/logs/x.log`"));
         assert_eq!(compiler_errors_block("ok\n", None), "");
+    }
+}
+
+#[cfg(test)]
+mod settle_single_flight_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_call_during_a_pass_runs_no_second_pass_but_one_rerun() {
+        let me = 0x5e77_0001;
+        let passes = Cell::new(0);
+        let inner = Cell::new((99, 99));
+        let r = single_flight_settle(me, || {
+            passes.set(passes.get() + 1);
+            if passes.get() == 1 {
+                // Asked for while this pass runs: marks dirty, runs nothing itself.
+                inner.set(single_flight_settle(me, || {
+                    passes.set(passes.get() + 100);
+                    (7, 7)
+                }));
+            }
+            (1, 5)
+        });
+        assert_eq!(inner.get(), (0, 0));
+        assert_eq!(passes.get(), 2, "one pass plus exactly one rerun");
+        assert_eq!(r, (2, 5));
+        // Idle again: the next call runs a pass.
+        assert_eq!(single_flight_settle(me, || (3, 4)), (3, 4));
+    }
+}
+
+#[cfg(test)]
+mod pay_queue_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_debt_is_queued_once_while_it_waits_and_while_it_is_paid() {
+        let q = PayQueue::default();
+        assert!(q.enqueue(7));
+        assert!(!q.enqueue(7), "already queued");
+        assert_eq!(q.take(), Some(7));
+        assert!(!q.enqueue(7), "being paid");
+        q.finish(7);
+        assert!(q.enqueue(7), "paid or given up: it may be queued again");
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn a_payment_that_panics_does_not_hold_the_queue() {
+        let q = PayQueue::default();
+        q.enqueue(1);
+        q.enqueue(2);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drain_pay_queue(&q, &|| false, |_| panic!("payment failed"));
+        }));
+        assert!(r.is_err());
+        assert_eq!(q.take(), Some(2), "the panicked debt was let go");
+    }
+
+    #[test]
+    fn debts_come_out_in_order_and_only_one_is_out_at_a_time() {
+        let q = PayQueue::default();
+        for id in [3, 1, 2] {
+            q.enqueue(id);
+        }
+        assert_eq!(q.take(), Some(3));
+        assert_eq!(q.take(), None, "one is still being paid");
+        q.finish(3);
+        assert_eq!(q.take(), Some(1));
+        q.finish(1);
+        assert_eq!(q.take(), Some(2));
+        q.finish(2);
+        assert_eq!(q.take(), None);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn twenty_landings_pay_every_debt_with_at_most_one_payment_running() {
+        let q = Arc::new(PayQueue::default());
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let paid = Arc::new(Mutex::new(Vec::<u64>::new()));
+        // Twenty tasks land back to back, two open debts each, one of them repeated (a task
+        // landing twice must not queue its debt twice).
+        let landers: Vec<_> = (0..20u64)
+            .map(|t| {
+                let q = q.clone();
+                std::thread::spawn(move || {
+                    for id in [t * 2, t * 2 + 1, t * 2] {
+                        q.enqueue(id);
+                    }
+                })
+            })
+            .collect();
+        for l in landers {
+            l.join().unwrap();
+        }
+        // Several workers ask for work at once; the queue lets one through at a time.
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let (q, running, most, paid) =
+                    (q.clone(), running.clone(), most.clone(), paid.clone());
+                std::thread::spawn(move || {
+                    while !q.is_empty() || q.state().current.is_some() {
+                        drain_pay_queue(&q, &|| false, |id| {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            paid.lock().unwrap().push(id);
+                            running.fetch_sub(1, Ordering::SeqCst);
+                        });
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+        let mut got = paid.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            (0..40).collect::<Vec<u64>>(),
+            "each debt paid exactly once"
+        );
+    }
+
+    #[test]
+    fn draining_stops_when_asked_and_leaves_the_rest_queued() {
+        let q = PayQueue::default();
+        for id in 1..=3 {
+            q.enqueue(id);
+        }
+        let seen = std::cell::Cell::new(0);
+        let n = drain_pay_queue(&q, &|| seen.get() >= 1, |_| seen.set(seen.get() + 1));
+        assert_eq!(n, 1);
+        assert_eq!(q.len(), 2);
     }
 }

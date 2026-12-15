@@ -262,7 +262,7 @@ pub fn cell_of(p: &Progress, state: CellState, label: &str) -> ProgressCell {
         bytes: p.output.bytes,
         last_output_ms: p.output.last_output_ms,
         started_ms: p.started_ms,
-        updated_at_ms: p.updated_at_ms,
+        updated_at_ms: p.shown_times().0,
         run: p.run,
         subs: p
             .subs
