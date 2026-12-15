@@ -700,7 +700,7 @@ fn session(
     };
     let mut spec = if step == "diagnose" || step == "slowdown" {
         let eff = crate::tiermap::effective(&p.config_dir, p.agent().provider, &p.overlay_text);
-        crate::diagnose::session_spec(prompt, wt, p, &eff).0
+        crate::diagnose::session_spec(prompt, wt, p, &eff, p.agent().provider).0
     } else {
         let mut s = SessionSpec::new(kind_of(step), prompt, wt);
         s.model = p.model.clone();
@@ -711,7 +711,7 @@ fn session(
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(900));
     let contract = ContractHandle::new(kind_of(step), Box::new(NoChecks));
-    if let Err(e) = contract.serve(sock) {
+    if let Err(e) = crate::contract_token::serve_with_fresh_token(&contract, sock) {
         return fail(format!("the contract socket could not be made: {e}"));
     }
     let r = drive(adapter, spec, Some(&contract));

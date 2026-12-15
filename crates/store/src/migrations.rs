@@ -1494,6 +1494,17 @@ const STEPS: &[&str] = &[
         ended_at   INTEGER,
         end_reason TEXT NOT NULL DEFAULT ''
      );",
+    // (#2822) Predicted merge conflicts of waiting tasks: a trial merge of two heads (or of one
+    // head and the base tip, head_b = 'base'), keyed by the heads and the base tip it was tried
+    // against. files: the conflicted paths no known resolver handles, newline-separated.
+    "CREATE TABLE conflict_predictions (
+        head_a TEXT NOT NULL,
+        head_b TEXT NOT NULL,
+        base_tip TEXT NOT NULL,
+        files TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (head_a, head_b, base_tip)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

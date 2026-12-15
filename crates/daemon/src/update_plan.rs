@@ -1351,7 +1351,7 @@ pub fn tick(d: &Arc<Daemon>) {
             let d2 = d.clone();
             let spawned = std::thread::Builder::new()
                 .name("update-auto".into())
-                .spawn(move || run_planned(&d2, pending));
+                .spawn(move || guard_update(&d2, "update-auto", || run_planned(&d2, pending)));
             if spawned.is_err() {
                 lock(&d.update_plan).running = None;
             }
@@ -1409,6 +1409,33 @@ fn run_planned(d: &Arc<Daemon>, cur: Pending) {
     p.failed = Some((target, now_ms()));
     p.running = None;
     p.draining = None;
+}
+
+/// Run an update thread's body so that a panic in it leaves nothing set (#2926): the phase
+/// is failed (later updates are accepted), the planner's `running` and `draining` are
+/// cleared, and the landing drain is lifted, which would otherwise hold every new batch.
+pub fn guard_update(d: &Arc<Daemon>, name: &str, body: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_ok() {
+        return;
+    }
+    d.record_bug(
+        "update-thread-panic",
+        &format!("the {name} thread panicked"),
+    );
+    {
+        let mut s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+        s.phase = "failed".into();
+        s.error = Some(format!("the {name} thread panicked"));
+        s.log.push(format!("failed: the {name} thread panicked"));
+    }
+    crate::takeover_cost::abort();
+    {
+        let mut p = lock(&d.update_plan);
+        p.running = None;
+        p.draining = None;
+    }
+    d.landing.set_draining(false);
+    d.poke();
 }
 
 pub fn spawn_planner(d: &Arc<Daemon>) {
