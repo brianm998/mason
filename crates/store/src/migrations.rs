@@ -1475,6 +1475,10 @@ const STEPS: &[&str] = &[
         detail TEXT NOT NULL,
         PRIMARY KEY (batch, suite, name)
      );",
+    // Force binds to the head the owner saw and ends at `expires_at` (#2391); rows from before
+    // have neither and never count as forced.
+    "ALTER TABLE landing_flags ADD COLUMN head TEXT;
+     ALTER TABLE landing_flags ADD COLUMN expires_at INTEGER;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

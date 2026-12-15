@@ -53,9 +53,14 @@ fn ends_on(flag: &str) {
         d.broker.snapshot().to_string().contains("batch #1")
     });
     assert!(rx.try_recv().is_err(), "it waits while nothing is pressed");
-    d.store
-        .set_landing_flag(T, flag, "brian", mason_daemon::daemon::now_ms())
-        .unwrap();
+    let now = mason_daemon::daemon::now_ms();
+    if flag == "force" {
+        d.store
+            .set_force_flag(T, "brian", "abc", now, now + 3_600_000)
+            .unwrap();
+    } else {
+        d.store.set_landing_flag(T, flag, "brian", now).unwrap();
+    }
     let granted = rx
         .recv_timeout(std::time::Duration::from_secs(120))
         .expect("the wait ends");

@@ -98,6 +98,21 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         "explore_returns": t.explore_returns,
     });
     v["can_set_priority"] = json!(t.state.priority_changeable());
+    // A force mark with the head it is bound to and how long it has left (#2391); an expired one
+    // shows as such. The landing engine drops it on its next pass.
+    if let Ok(Some(m)) = d.store.force_mark(t.id.0) {
+        let now = now_ms();
+        let left = m.expires_at.map(|e| e.saturating_sub(now));
+        let state = match (m.head.as_ref(), m.expires_at) {
+            (None, _) | (_, None) => "stale",
+            (_, Some(e)) if now >= e => "expired",
+            _ => "live",
+        };
+        v["force"] = json!({
+            "state": state, "head": m.head, "at": m.at, "owner": m.owner,
+            "expires_at": m.expires_at, "left_ms": left,
+        });
+    }
     if detail {
         // Every state the task entered, with how long it stayed (the last: until now).
         let now = w.now.0;
@@ -4750,8 +4765,34 @@ pub fn mark_land_override(
     if kind == "land-now" && !matches!(t.state, State::Landed | State::Canceled) {
         forget_red_runs(d, TaskId(id));
     }
+    // Force is bound to the head the owner saw and ends after `force_ttl` (#2391): a task with
+    // no submitted head has nothing to bind to.
+    let mut reason = reason.to_string();
+    let forced_head = if flag == "force" && !matches!(t.state, State::Landed | State::Canceled) {
+        let p = d.project(t.project);
+        let head = d.landing.head_of(TaskId(id)).or_else(|| {
+            let p = p.as_ref()?;
+            mason_landing::git::rev_parse(&p.path, &p.branch(id)).ok()
+        });
+        let Some(head) = head.filter(|h| !h.is_empty()) else {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("task #{id} has no submitted head to force: nothing was marked"),
+            ));
+        };
+        let at = now_ms();
+        let end = at.saturating_add(d.cfg.force_ttl.as_millis() as u64);
+        d.store
+            .set_force_flag(id, who, &head, at, end)
+            .map_err(store)?;
+        reason = format!("{reason} [force bound to {head}, until {end} ms]");
+        Some(head)
+    } else {
+        None
+    };
+    let reason = reason.as_str();
     // A mark is for a task that has yet to land.
-    if !matches!(t.state, State::Landed | State::Canceled) {
+    if forced_head.is_none() && !matches!(t.state, State::Landed | State::Canceled) {
         d.store
             .set_landing_flag(id, flag, who, now_ms())
             .map_err(store)?;
@@ -4822,17 +4863,24 @@ async fn land_override(
         ),
         (true, _) => (
             true,
-            "marked; the running landing batch stops verifying and lands it, and the debt stays open",
+            "marked; the running landing batch puts it back in the queue to land alone, without verification, at the marked head; the other members are verified as usual, and the debt stays open",
         ),
         _ => (
             true,
             "marked; the landing engine acts on it when the task is in the landing step, and the debt stays open",
         ),
     };
+    let mark = if kind == "force" {
+        d.store.force_mark(id).ok().flatten()
+    } else {
+        None
+    };
     Ok(Json(json!({
         "debt": debt,
         "applied": applied,
         "note": note,
+        "head": mark.as_ref().and_then(|m| m.head.clone()),
+        "expires_at": mark.as_ref().and_then(|m| m.expires_at),
     })))
 }
 

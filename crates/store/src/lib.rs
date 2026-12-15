@@ -708,6 +708,26 @@ pub struct HostLossRow {
     pub retried: bool,
 }
 
+/// A task's force mark (#2391): bound to the head the owner saw, for a limited time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForceMark {
+    pub at: u64,
+    pub owner: String,
+    /// `None` on a row written before the binding: it never counts.
+    pub head: Option<String>,
+    pub expires_at: Option<u64>,
+}
+
+impl ForceMark {
+    /// Does the mark count at `now_ms`, for `head` (or for any, `None`)?
+    pub fn live_for(&self, head: Option<&str>, now_ms: u64) -> bool {
+        let (Some(bound), Some(end)) = (self.head.as_deref(), self.expires_at) else {
+            return false;
+        };
+        now_ms < end && head.is_none_or(|h| h == bound)
+    }
+}
+
 /// One session start of a step run: what was asked for and what was launched.
 /// Empty strings mean "none" (no tier, the CLI's own default model, no effort).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -7134,6 +7154,62 @@ impl Store {
             )
             .map(|_| ())
         })
+    }
+
+    /// Mark a task `force`, bound to the `head` the owner saw and ending at `expires_at` (ms).
+    pub fn set_force_flag(
+        &self,
+        task: u64,
+        owner: &str,
+        head: &str,
+        now_ms: u64,
+        expires_at: u64,
+    ) -> Result<(), StoreError> {
+        let (o, h) = (owner.to_string(), head.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO landing_flags(task, kind, at, owner, head, expires_at) \
+                 VALUES (?1,'force',?2,?3,?4,?5)",
+                params![task as i64, now_ms as i64, o, h, expires_at as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The task's force mark, if it has one (whatever its age or head).
+    pub fn force_mark(&self, task: u64) -> Result<Option<ForceMark>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT at, owner, head, expires_at FROM landing_flags \
+                 WHERE task = ?1 AND kind = 'force'",
+                params![task as i64],
+                |r| {
+                    Ok(ForceMark {
+                        at: r.get::<_, i64>(0)? as u64,
+                        owner: r.get(1)?,
+                        head: r.get(2)?,
+                        expires_at: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Is the task forced at `head` at `now_ms`? Only a mark of kind `force` that was bound to
+    /// that head and has not expired counts; a row from before the binding never does.
+    pub fn force_for(&self, task: u64, head: &str, now_ms: u64) -> Result<bool, StoreError> {
+        Ok(self
+            .force_mark(task)?
+            .is_some_and(|m| m.live_for(Some(head), now_ms)))
+    }
+
+    /// Like [`Store::force_for`] for a reader that does not know the head (a stop signal): the
+    /// mark must be bound and unexpired.
+    pub fn force_live(&self, task: u64, now_ms: u64) -> Result<bool, StoreError> {
+        Ok(self
+            .force_mark(task)?
+            .is_some_and(|m| m.live_for(None, now_ms)))
     }
 
     pub fn landing_flag(&self, task: u64) -> Result<Option<String>, StoreError> {

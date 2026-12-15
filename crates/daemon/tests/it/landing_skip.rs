@@ -105,8 +105,11 @@ fn forcing_a_task_in_a_running_batch_ends_its_verification_and_lands_it() {
     let t = w.task("blocks", &[("a/hang.alpha", &m.to_string_lossy())]);
     wait_for("the batch's suite to start", 120, || pid_of(&m).is_some());
     let pid = pid_of(&m).unwrap();
+    let head =
+        mason_landing::git::rev_parse(&w.s.repo, &format!("mason/scratch/t{}", t.0)).unwrap();
+    let now = mason_daemon::daemon::now_ms();
     w.d.store
-        .set_landing_flag(t.0, "force", "owner", mason_daemon::daemon::now_ms())
+        .set_force_flag(t.0, "owner", &head, now, now + 3_600_000)
         .unwrap();
     w.d.landing().wake();
     wait_for("it to land", 120, || w.landed(t));

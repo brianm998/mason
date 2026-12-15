@@ -4030,10 +4030,11 @@ impl BatchOwner {
             ..Default::default()
         };
         m.land_now(d).is_some()
-            || self
-                .tasks
-                .iter()
-                .any(|t| d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
+            || self.tasks.iter().any(|t| {
+                d.store
+                    .force_live(t.0, crate::daemon::now_ms())
+                    .unwrap_or(false)
+            })
     }
 
     /// Is anything still waiting for this batch's request?

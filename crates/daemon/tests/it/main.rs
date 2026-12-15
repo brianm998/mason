@@ -122,6 +122,7 @@ mod filer_storm;
 mod flaky_not_green;
 mod flaky_probation;
 mod follow_up_filing;
+mod force_binding;
 mod forced_whole_batch;
 mod foreign_instructions;
 mod gates;

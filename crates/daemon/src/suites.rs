@@ -2461,7 +2461,11 @@ impl Members {
         }
         self.tasks
             .iter()
-            .find(|t| d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
+            .find(|t| {
+                d.store
+                    .force_live(t.0, crate::daemon::now_ms())
+                    .unwrap_or(false)
+            })
             .map(|t| {
                 format!(
                     "forced by the owner (task #{}): landing without verification",
