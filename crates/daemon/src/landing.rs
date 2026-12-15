@@ -8144,11 +8144,8 @@ impl Runner {
     /// An update is waiting to take over: a batch between runs stops at the next boundary
     /// with its results kept (s705).
     fn yield_now(&self) -> bool {
-        if self.forced() {
-            self.yielded
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            true
-        } else if self.d.landing.holds_batch_work(self.pid) {
+        // A forced member also ends the batch here: it queues again and the member lands alone.
+        if self.forced() || self.d.landing.holds_batch_work(self.pid) {
             self.yielded
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             true
