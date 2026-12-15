@@ -700,7 +700,7 @@ fn session(
     };
     let mut spec = if step == "diagnose" || step == "slowdown" {
         let eff = crate::tiermap::effective(&p.config_dir, p.agent().provider, &p.overlay_text);
-        crate::diagnose::session_spec(prompt, wt, p, &eff).0
+        crate::diagnose::session_spec(prompt, wt, p, &eff, p.agent().provider).0
     } else {
         let mut s = SessionSpec::new(kind_of(step), prompt, wt);
         s.model = p.model.clone();

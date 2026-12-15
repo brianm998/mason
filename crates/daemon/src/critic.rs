@@ -347,9 +347,7 @@ fn session(c: &Ctx, text: &str) -> Option<Value> {
         .serve(&c.d.cfg.sockets_dir().join(format!("{key}.sock")))
         .ok()?;
     let mut spec = SessionSpec::new(StepKind::Critique, text, &c.wt);
-    let agent = c.project.agent();
-    let eff =
-        crate::tiermap::effective(&c.d.cfg.config_dir, agent.provider, &c.project.overlay_text);
+    let (agent, eff) = crate::jobs::session_agent(c);
     let deep = eff.mapping.entry(
         mason_definition::tiers::Tier::Deep,
         mason_definition::tiers::Level::default(),
