@@ -84,7 +84,11 @@ impl FileIndex {
 }
 
 fn builtin() -> Arc<Definition> {
-    Arc::new(mason_definition::builtin::builtin())
+    // Parsed once: the text is compiled in, and every reader gets the same immutable value.
+    static BUILTIN: std::sync::OnceLock<Arc<Definition>> = std::sync::OnceLock::new();
+    BUILTIN
+        .get_or_init(|| Arc::new(mason_definition::builtin::builtin()))
+        .clone()
 }
 
 fn describe(what: &str, problems: &[mason_definition::Problem]) -> Vec<String> {
