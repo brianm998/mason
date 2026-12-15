@@ -236,6 +236,7 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
     val vertical = model.graphVertical
     val scale = model.graphScale
     var placed by remember { mutableStateOf(false) }
+    TextButton({ onOpen(Page.Timeline) }, Modifier.padding(horizontal = 8.dp).testTag("graph:timeline")) { Text("Timeline") }
     LaunchedEffect(g != null, vertical) {
         if (g == null) return@LaunchedEffect
         // Vertical starts at the top (Queued); the page's own scroll handles the rest.

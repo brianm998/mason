@@ -41,6 +41,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The latest landed tasks, one column per project; null until it arrives and after the project selection changes. */
     var landed by mutableStateOf<mason.v1.LandedView?>(null)
+    /** The Timeline page's view (#2622); sent only while that page shows. */
+    var timeline by mutableStateOf<mason.v1.TimelineView?>(null)
     var diskSpan by mutableStateOf(DiskSpan.Hour)
     /** True once the daemon has sent any disk history; an older daemon never does, which hides the section. */
     var diskSeen by mutableStateOf(false)
@@ -374,6 +376,31 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
     var graphVertical by mutableStateOf(prefs.bool(KEY_GRAPH_VERTICAL) ?: false)
         private set
+    /** The Timeline page's span (24 h unless the kept value is one of the offered) and hidden states (#2622). */
+    var timelineSpanMs by mutableStateOf(
+        (prefs.double(KEY_TIMELINE_SPAN)?.toLong() ?: 0L).takeIf { v -> TimelineRules.spans.any { it.ms == v } } ?: TimelineRules.DEFAULT_SPAN_MS)
+        private set
+    /** Kept as the hidden states, not the shown ones, so a state added later shows. */
+    var timelineHidden by mutableStateOf(
+        prefs.string(KEY_TIMELINE_HIDDEN)?.split(',')?.filter { it.isNotEmpty() }?.toSet() ?: TimelineGeometry.defaultHidden)
+        private set
+    val timelineVisible: Set<String> get() = TimelineGeometry.barStates.toSet() - timelineHidden
+    fun setTimelineSpan(ms: Long) {
+        if (TimelineRules.spans.none { it.ms == ms } || ms == timelineSpanMs) return
+        timelineSpanMs = ms
+        prefs.setDouble(KEY_TIMELINE_SPAN, ms.toDouble())
+        timeline = null
+        subscribe?.invoke()
+    }
+    fun toggleTimelineState(state: String) {
+        timelineHidden = if (state in timelineHidden) timelineHidden - state else timelineHidden + state
+        prefs.setString(KEY_TIMELINE_HIDDEN, timelineHidden.sorted().joinToString(","))
+    }
+    /** "Show all": every state visible. */
+    fun showAllTimelineStates() {
+        timelineHidden = emptySet()
+        prefs.setString(KEY_TIMELINE_HIDDEN, "")
+    }
     var project: String
         get() = projectState
         set(v) {
@@ -1852,11 +1879,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         downloadsOther = false
         taskGraph = null
         landed = null
+        timeline = null
     }
 
     /** The project a view was computed for, when it is one of the project-scoped views. */
     private fun scopeOf(v: View): String? =
-        v.header_?.project ?: v.sidebar?.project ?: v.home?.project ?: v.landing?.project ?: v.releases?.project ?: v.downloads?.project ?: v.task_graph?.project ?: v.landed?.project
+        v.header_?.project ?: v.sidebar?.project ?: v.home?.project ?: v.landing?.project ?: v.releases?.project ?: v.downloads?.project ?: v.task_graph?.project ?: v.landed?.project ?: v.timeline?.project
 
     /** Chime once when a task that needs the owner appears that was not there before. */
     internal fun noteAttention(s: SidebarView) {
@@ -1893,6 +1921,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.landing?.let { landing = it }
         v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.landed?.let { if (landed != it) landed = it }
+        v.timeline?.let { if (timeline != it) timeline = it }
         v.releases?.let { if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.
         v.downloads?.let { if (it.by_ == downloadsBy && it.other == downloadsOther && downloads != it) downloads = it }
@@ -1958,6 +1987,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val KEY_MUTE = "muted"
         const val KEY_GRAPH_SCALE = "graphScale"
         const val KEY_GRAPH_VERTICAL = "graphVertical"
+        const val KEY_TIMELINE_SPAN = "timeline.spanMs"
+        const val KEY_TIMELINE_HIDDEN = "timeline.hidden"
         const val KEY_HIDDEN_VOLUMES = "disk.hidden"
         const val KEY_SIDEBAR = "sidebarWidth"
         const val KEY_SIDEBAR_HIDDEN = "sidebarHidden"
