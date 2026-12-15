@@ -8,9 +8,17 @@
 //! The pause ends by hand, at its expiry (at most [`MAX_HOURS`] h), or, for `until_empty`,
 //! when the whole set has landed or left. Ending moots the debts of tasks that have not
 //! landed (they are tested normally from then on); the debts of landed tasks stay owed.
+//!
+//! #2813: a pause ends, for every set, once each task of its set has landed or left landing, by
+//! hand, or at its expiry. Ending starts one full test of the project at the base tip with the
+//! trigger `testing-pause` (the project's `full-ci` schedule, forced; without one, every suite
+//! of the batch and clients tiers whole). Green: the pause's debts are paid and one info card
+//! says so. Red: the schedule's own ticket filing has filed the fixes, and one needs_you card
+//! names them. While a pause is on, a standing card shows its progress and a spoken reminder
+//! repeats ([`REMIND_EVERY_MS`]), with a spoken warning an hour before it expires.
 
 use crate::daemon::{now_ms, Daemon};
-use mason_core::{EventKind, ProjectId, State, TaskId, Timestamp};
+use mason_core::{full_test, EventKind, ProjectId, State, TaskId, Timestamp};
 use mason_store::TestingPause;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -232,8 +240,259 @@ pub fn end(
         &format!("testing pause #{} ended ({how})", p.id),
         "",
     );
+    start_full_test(d, pid);
     d.poke();
     Ok(true)
+}
+
+/// Start the one full test that follows a pause, on its own thread (it runs for as long as the
+/// project's full test does). The record is a `full_tests` row with trigger `testing-pause`.
+fn start_full_test(d: &Arc<Daemon>, pid: ProjectId) {
+    let d2 = d.clone();
+    let _ = std::thread::Builder::new()
+        .name("testing-pause-full".into())
+        .spawn(move || {
+            let said = run_full_test(&d2, pid);
+            tracing::info!("testing pause full test: {said}");
+        });
+}
+
+/// The project's full-CI schedule (named `full-ci`, else the first `ci` one), by name.
+pub fn full_schedule(d: &Daemon, pid: ProjectId) -> Option<String> {
+    let specs = d.project(pid)?.schedules();
+    let is_full = |k: &str| k == "ci" || k == "suites";
+    specs
+        .iter()
+        .find(|s| s.name == "full-ci" && is_full(&s.kind))
+        .or_else(|| specs.iter().find(|s| s.kind == "ci"))
+        .map(|s| s.name.clone())
+}
+
+/// Run the full test now, forced (not deferred by `when_quiet` or the full-CI runner share).
+fn run_full_test(d: &Arc<Daemon>, pid: ProjectId) -> String {
+    let Some(project) = d.project(pid).cloned() else {
+        return "no such project".into();
+    };
+    match full_schedule(d, pid) {
+        Some(name) => {
+            let row = crate::schedule::row_name(&project.id, &name);
+            // Another run of the schedule may be going: wait for it (a minute at a time, up to
+            // six hours) rather than lose the full test.
+            let mut tries = 0;
+            loop {
+                match crate::introspect::run_now_as(d, &row, full_test::TESTING_PAUSE, true) {
+                    Err(e) if e.ends_with("is already running") && tries < 360 => {
+                        tries += 1;
+                        if d.is_shutting_down() {
+                            return e;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                    }
+                    Ok(said) => return said,
+                    Err(e) => return e,
+                }
+            }
+        }
+        None => crate::ci_schedule::run_testing_pause_suites(d, &project),
+    }
+}
+
+/// A full test with trigger `testing-pause` has ended. Green: pay the debts of the pause that
+/// asked for it and say so. Anything else leaves them owed (the schedule has filed the fixes).
+pub fn full_finished(d: &Daemon, pid: ProjectId, row: &mason_store::FullTestRow, verdict: &str) {
+    let Some(p) = d.store.latest_testing_pause(pid.0).ok().flatten() else {
+        return;
+    };
+    if verdict != full_test::GREEN {
+        return;
+    }
+    let now = now_ms();
+    let prefix = source_prefix(p.id);
+    let how = format!(
+        "paid by the full test of {} (testing pause #{})",
+        full_test::short(&row.commit),
+        p.id
+    );
+    let mut paid = 0;
+    for x in d.store.debts(None, true).unwrap_or_default() {
+        if x.scope == crate::suites::ALL_TESTS
+            && x.reason.starts_with(&prefix)
+            && d.store.pay_debt(x.id, now, &how).unwrap_or(false)
+        {
+            paid += 1;
+        }
+    }
+    crate::attention::intervene(
+        d,
+        "testing_pause_green",
+        None,
+        "mason",
+        &format!(
+            "testing pause #{}: the full test of {} is green; {paid} debt(s) paid",
+            p.id,
+            full_test::short(&row.commit)
+        ),
+        "",
+    );
+}
+
+// ---- reminders and the standing card ---------------------------------------------------------
+
+/// How often a spoken reminder repeats while a pause is on: 3 h. `MASON_TESTING_PAUSE_REMIND_S`
+/// overrides it (seconds; 0 turns the reminders off).
+pub const REMIND_EVERY_MS: u64 = 3 * 3_600_000;
+/// The spoken warning before a pause expires.
+pub const WARN_BEFORE_MS: u64 = 3_600_000;
+
+fn remind_every() -> u64 {
+    std::env::var("MASON_TESTING_PAUSE_REMIND_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(REMIND_EVERY_MS, |s| s * 1000)
+}
+
+/// Which reminder is due at `now` for a pause that began at `started`: 0 before the first, then
+/// 1, 2, ... one per `every` ms. 0 when reminders are off.
+pub fn reminder_round(started: u64, now: u64, every: u64) -> u64 {
+    if every == 0 {
+        return 0;
+    }
+    now.saturating_sub(started) / every
+}
+
+/// Whether the pre-expiry warning is due: within [`WARN_BEFORE_MS`] of `expires_at`, not past it,
+/// and the pause is longer than that warning (a one-hour pause is not warned at its start).
+pub fn warn_due(started: u64, expires_at: u64, now: u64) -> bool {
+    expires_at.saturating_sub(started) > WARN_BEFORE_MS
+        && now < expires_at
+        && now + WARN_BEFORE_MS >= expires_at
+}
+
+/// The standing card's text.
+pub fn card_text(project: &str, landed: usize, set_size: usize, clock: &str) -> String {
+    format!(
+        "{project}: testing pause on since {clock}: {landed} of {set_size} landed; testing resumes when the rest land",
+    )
+}
+
+/// Queue the spoken reminder or warning that is due for each project's open pause. Each has its
+/// own announcement key, so it is queued once however often this is called.
+pub fn speak(d: &Arc<Daemon>, now: u64) {
+    for (pid, proj) in d.projects() {
+        let Some(p) = d.store.open_testing_pause(pid.0).ok().flatten() else {
+            continue;
+        };
+        if !p.live_at(now) {
+            continue;
+        }
+        let (landed, _) = count(d, &p);
+        let round = reminder_round(p.started_at, now, remind_every());
+        if round > 0 {
+            let line = format!(
+                "Testing is still paused on {}: {landed} of {} tasks have landed.",
+                proj.id,
+                p.tasks.len()
+            );
+            let _ = d.store.enqueue_announcement(
+                &format!("testing-pause:{}:remind{round}", p.id),
+                "notice",
+                &line,
+                false,
+                true,
+                now,
+            );
+        }
+        if warn_due(p.started_at, p.expires_at, now) {
+            let line = format!(
+                "The testing pause on {} expires in about an hour, and then testing resumes.",
+                proj.id
+            );
+            let _ = d.store.enqueue_announcement(
+                &format!("testing-pause:{}:warn", p.id),
+                "notice",
+                &line,
+                false,
+                true,
+                now,
+            );
+        }
+    }
+}
+
+/// How long the green card stays after the full test ends.
+const GREEN_CARD_MS: u64 = 24 * 3_600_000;
+
+/// The cards a pause owns, as alerts `(key, kind, text)`: the standing one while it is on, a
+/// note while its full test runs, the info card when that is green, and one needs_you card
+/// naming the tickets when it is red.
+pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
+    let mut out = vec![];
+    let now = now_ms();
+    for (pid, proj) in d.projects() {
+        if let Some(p) = d.store.open_testing_pause(pid.0).ok().flatten() {
+            if p.live_at(now) {
+                let (landed, _) = count(d, &p);
+                out.push((
+                    format!("testing-pause:{}", proj.id),
+                    "notice".into(),
+                    card_text(&proj.id, landed, p.tasks.len(), &clock_of(p.started_at)),
+                ));
+            }
+        }
+        let mut names: Vec<String> = proj.schedules().into_iter().map(|s| s.name).collect();
+        names.push(crate::ci_schedule::TESTING_PAUSE_SCHEDULE.to_string());
+        let mut rows: Vec<mason_store::FullTestRow> = names
+            .iter()
+            .flat_map(|n| d.store.full_tests(&proj.id, n).unwrap_or_default())
+            .filter(|r| r.trigger == full_test::TESTING_PAUSE)
+            .collect();
+        rows.sort_by_key(|r| r.started_ms);
+        let Some(r) = rows.last() else { continue };
+        let short = full_test::short(&r.commit);
+        if r.finished_ms == 0 {
+            out.push((
+                format!("testing-pause-run:{}", proj.id),
+                "notice".into(),
+                format!(
+                    "{}: testing pause ended; the full test of {short} is running",
+                    proj.id
+                ),
+            ));
+        } else if r.verdict == full_test::GREEN && now < r.finished_ms + GREEN_CARD_MS {
+            out.push((
+                format!("testing-pause-green:{}", r.id),
+                "notice".into(),
+                format!(
+                    "{}: testing pause over; the full test of {short} is green and its debts are paid",
+                    proj.id
+                ),
+            ));
+        } else if r.verdict != full_test::GREEN {
+            let filed = if r.note.trim().is_empty() {
+                "no tickets were filed".to_string()
+            } else {
+                r.note.trim().to_string()
+            };
+            out.push((
+                format!("testing-pause-red:{}", r.id),
+                "needs_you".into(),
+                format!(
+                    "{}: testing pause over; the full test of {short} was {}: {filed}",
+                    proj.id,
+                    if r.verdict.is_empty() {
+                        "cut off"
+                    } else {
+                        &r.verdict
+                    }
+                ),
+            ));
+        }
+    }
+    out
+}
+
+fn clock_of(ms: u64) -> String {
+    crate::ci_schedule::when_text(ms, now_ms())
 }
 
 /// End a pause that has expired or, for `until_empty`, whose set is done. Cheap when none is open.
@@ -245,8 +504,10 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId) {
         let _ = end(d, pid, None, "expired");
         return;
     }
-    if p.set_kind == "until_empty" && !p.tasks.is_empty() && left(d, &p) == 0 {
-        let any_landing = !tasks_in(d, pid, &[State::Landing]).is_empty();
+    if !p.tasks.is_empty() && left(d, &p) == 0 {
+        // An `until_empty` pause also waits for tasks that entered landing after it began.
+        let any_landing =
+            p.set_kind == "until_empty" && !tasks_in(d, pid, &[State::Landing]).is_empty();
         if !any_landing {
             let _ = end(d, pid, None, "empty");
         }
@@ -321,5 +582,48 @@ pub fn status_json(d: &Arc<Daemon>, pid: ProjectId) -> Value {
                 "left": left,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: u64 = 3_600_000;
+
+    #[test]
+    fn reminders_come_every_interval_from_the_start() {
+        let started = 1_000_000;
+        assert_eq!(reminder_round(started, started, REMIND_EVERY_MS), 0);
+        assert_eq!(
+            reminder_round(started, started + 3 * H - 1, REMIND_EVERY_MS),
+            0
+        );
+        assert_eq!(reminder_round(started, started + 3 * H, REMIND_EVERY_MS), 1);
+        assert_eq!(reminder_round(started, started + 7 * H, REMIND_EVERY_MS), 2);
+        // A configured cadence, and off.
+        assert_eq!(reminder_round(started, started + 7 * H, H), 7);
+        assert_eq!(reminder_round(started, started + 7 * H, 0), 0);
+        // A clock before the start is round 0.
+        assert_eq!(reminder_round(started, 0, REMIND_EVERY_MS), 0);
+    }
+
+    #[test]
+    fn the_warning_comes_in_the_last_hour_only() {
+        let (started, expires) = (0, 10 * H);
+        assert!(!warn_due(started, expires, 8 * H));
+        assert!(warn_due(started, expires, 9 * H));
+        assert!(warn_due(started, expires, 10 * H - 1));
+        assert!(!warn_due(started, expires, 10 * H));
+        // A pause of an hour or less is not warned at its start.
+        assert!(!warn_due(0, H, 0));
+    }
+
+    #[test]
+    fn the_card_says_progress_and_when_testing_resumes() {
+        assert_eq!(
+            card_text("mason", 31, 84, "09:00"),
+            "mason: testing pause on since 09:00: 31 of 84 landed; testing resumes when the rest land"
+        );
     }
 }
