@@ -438,12 +438,18 @@ mod tests {
         };
         // Folding the base into the branch: stage 2 is the branch, stage 3 the base.
         assert_eq!(
-            merge_file(&r, "m.rs", base, branch, develop, BaseSide::Theirs).as_deref(),
+            merge_file(&r, "m.rs", base, branch, develop, BaseSide::Theirs, &|_| {
+                false
+            })
+            .as_deref(),
             Some(want)
         );
         // Merging the branch into the base: the other way round, the same result.
         assert_eq!(
-            merge_file(&r, "m.rs", base, develop, branch, BaseSide::Ours).as_deref(),
+            merge_file(&r, "m.rs", base, develop, branch, BaseSide::Ours, &|_| {
+                false
+            })
+            .as_deref(),
             Some(want)
         );
     }
@@ -462,6 +468,7 @@ mod tests {
             "# head\nh1\nh2\nmine\n",
             "# head\nh1\nh2\ndev\n",
             BaseSide::Theirs,
+            &|_| false,
         );
         assert_eq!(m.as_deref(), Some("# head\nh1\nh2\ndev\nmine\n"));
     }
