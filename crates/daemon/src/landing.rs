@@ -676,7 +676,6 @@ impl Landing {
         idle(&g)
     }
 
-    /// Is this task a member of a batch that is running (and owes it a verdict)?
     /// The head a task waits to land with, in the queue or in a running batch.
     pub fn head_of(&self, t: TaskId) -> Option<String> {
         let g = self.lock();
@@ -688,6 +687,7 @@ impl Landing {
             .or_else(|| g.heads.get(&t).cloned())
     }
 
+    /// Is this task a member of a batch that is running (and owes it a verdict)?
     pub fn in_batch(&self, t: TaskId) -> bool {
         self.lock().owed.contains(&t)
     }
@@ -991,13 +991,6 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
         footprint,
     };
-    // A force mark bound to another head (the task went back to development and came again
-    // with new commits) is dropped: it never covers code the owner did not see (#2391).
-    if let Ok(Some(m)) = d.store.force_mark(c.task.0) {
-        if !m.live_for(Some(head), now_ms()) {
-            let _ = d.store.clear_landing_flag(c.task.0);
-        }
-    }
     {
         let mut g = d.landing.lock();
         g.verdicts.remove(&c.task);
@@ -1573,6 +1566,40 @@ fn check_append_only(c: &Ctx) -> Option<Verdict> {
     }
 }
 
+/// A running or waiting task has a fixed head. Otherwise use only an accepted submission,
+/// never a branch tip that may already contain new development.
+pub(crate) fn submitted_head(d: &Daemon, task: TaskId) -> Option<String> {
+    d.landing
+        .head_of(task)
+        .or_else(|| {
+            let bytes = std::fs::read(d.task_dir(task).join("change.json")).ok()?;
+            let change: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            Some(change["head"].as_str()?.to_owned())
+        })
+        .filter(|h| !h.trim().is_empty())
+}
+
+pub(crate) fn force_status(
+    d: &Daemon,
+    task: TaskId,
+    now: u64,
+) -> Option<(mason_store::ForceMark, &'static str, Option<u64>)> {
+    let mark = d.store.force_mark(task.0).ok()??;
+    let (state, left) = match mark.expires_at {
+        Some(end) if end <= now => ("expired", None),
+        Some(end) if submitted_head(d, task).is_some_and(|h| mark.live_for(&h, now)) => {
+            ("live", Some(end - now))
+        }
+        _ => ("stale", None),
+    };
+    Some((mark, state, left))
+}
+
+pub(crate) fn force_stop(d: &Daemon, task: TaskId) -> bool {
+    d.store.landing_flag(task.0).ok().flatten().as_deref() == Some("force")
+        && submitted_head(d, task).is_some_and(|head| forced_at(d, task, &head))
+}
+
 /// Is the task forced at the head it waits with? A mark that is bound to another head, has
 /// expired or predates the binding does not count (#2391).
 fn forced_at(d: &Daemon, task: TaskId, head: &str) -> bool {
@@ -1584,7 +1611,7 @@ fn forced_at(d: &Daemon, task: TaskId, head: &str) -> bool {
 fn flag_of(d: &Daemon, w: &Wait) -> Option<String> {
     let flag = d.store.landing_flag(w.task.0).ok().flatten();
     if flag.as_deref() == Some("force") && !forced_at(d, w.task, &w.head) {
-        let _ = d.store.clear_landing_flag(w.task.0);
+        let _ = d.store.clear_force(w.task.0, Some((&w.head, now_ms())));
         return None;
     }
     flag
@@ -1595,10 +1622,8 @@ fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
         let _ = crate::proposals::file_follow_up(d, task);
     }
     // A task that leaves landing without landing keeps no force mark (#2391).
-    if !matches!(v, Verdict::Landed | Verdict::Held)
-        && d.store.landing_flag(task.0).ok().flatten().as_deref() == Some("force")
-    {
-        let _ = d.store.clear_landing_flag(task.0);
+    if !matches!(v, Verdict::Landed | Verdict::Held) {
+        let _ = d.store.clear_force(task.0, None);
     }
     {
         let mut g = d.landing.lock();
@@ -4224,6 +4249,11 @@ impl Runner {
             if d.is_shutting_down() {
                 return;
             }
+            if self.forced() || self.yielded.load(std::sync::atomic::Ordering::SeqCst) {
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                yield_batch!('outer);
+            }
             // The reopened batch's first verification is over: nothing after it reuses a green.
             d.landing.lock().green_reuse.remove(&batch_id);
             if !force {
@@ -5642,6 +5672,12 @@ impl Runner {
                 ok
             };
             crate::batch_progress::set_promote(batch_id, chase_start(crate::daemon::now_ms()));
+            // A late press can arrive after the last suite or while waiting for promotion.
+            if self.forced() || (force && self.forced_members().is_empty()) {
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                yield_batch!('outer);
+            }
             if self.cfg.mode.uses_pr() && !force {
                 let end = self.finish_pr(&batch, &int_wt);
                 match end {
@@ -5875,7 +5911,9 @@ impl Runner {
         } else {
             format!("{final_note}; {}", sub_notes.join("; "))
         };
-        let final_note = if self.kind == "solo" && !landed.is_empty() {
+        let final_note = if force && !landed.is_empty() {
+            format!("force: landed without verification; {final_note}")
+        } else if self.kind == "solo" && !landed.is_empty() {
             format!("{LANDED_ALONE}; {final_note}")
         } else {
             final_note
@@ -8301,7 +8339,7 @@ impl Runner {
     /// was withdrawn before it ran (#2536), recorded as stopped like a run cut short.
     fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
         let why = if self.forced() {
-            "force by the owner: the batch goes to promotion"
+            "force by the owner: requeue for separate verification"
         } else {
             "land now by the owner: the remaining tests run after the merge"
         };

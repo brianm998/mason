@@ -62,7 +62,14 @@ fn a_skipped_task_whose_new_test_passes_lands() {
 fn land_now_running(w: &W, t: TaskId) {
     fast_track(w, t);
     w.d.store
-        .set_landing_flag(t.0, mason_daemon::suites::LAND_NOW_RUNNING, "brian", 0)
+        .set_landing_flag(
+            t.0,
+            mason_daemon::suites::LAND_NOW_RUNNING,
+            "brian",
+            0,
+            None,
+            None,
+        )
         .unwrap();
 }
 

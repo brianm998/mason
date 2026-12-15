@@ -4354,9 +4354,9 @@ fn main() {
                     println!("  activity  {}", t["activity"].as_str().unwrap_or("?"));
                     if let Some(state) = t["force"]["state"].as_str() {
                         let head = t["force"]["head"].as_str().unwrap_or("none");
-                        let left = t["force"]["left_ms"]
-                            .as_u64()
-                            .map_or(String::new(), |ms| format!(", {} min left", ms / 60_000));
+                        let left = t["force"]["left_ms"].as_u64().map_or(String::new(), |ms| {
+                            format!(", {} min left", ms.div_ceil(60_000))
+                        });
                         println!("  force     {state}: bound to {head}{left}");
                     }
                     if let Some(b) = t["badge"]["text"].as_str() {

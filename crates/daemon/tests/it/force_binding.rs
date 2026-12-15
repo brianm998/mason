@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! #2391: Force is bound to the head the owner saw and ends at a time, and it does not spread to
-//! the other members of a batch. Real git, real suites, the real coordinator; a suite that blocks
-//! (`hang.alpha`) writes its pid to the path the file holds, which is what the tests wait on.
+//! the other members of a batch. Real git, real suites, the real coordinator; the suite signals
+//! entry through a file and waits for the test to release it.
 //! Nothing here sleeps for a duration: expiry is a mark whose `expires_at` is already past.
 
 use crate::support;
@@ -13,19 +13,14 @@ use support::*;
 const BATCH_TIER: &str =
     "window = \"4s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 
-fn pid_of(m: &std::path::Path) -> Option<String> {
-    let t = std::fs::read_to_string(m).ok()?;
-    let t = t.trim();
-    (!t.is_empty()).then(|| t.to_string())
-}
-
-fn alive(pid: &str) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", pid])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+fn force(w: &W, t: TaskId) -> (u16, serde_json::Value) {
+    crate::newproject::call(
+        &w.d,
+        "POST",
+        &w.d.cfg.owner_names[0],
+        &format!("/tasks/{}/force", t.0),
+        serde_json::json!({"reason":"test"}),
+    )
 }
 
 fn head_of(w: &W, t: TaskId) -> String {
@@ -44,35 +39,142 @@ fn landing_force_debts(w: &W, t: TaskId) -> usize {
 #[test]
 fn a_forced_member_lands_alone_and_its_batch_mate_still_needs_its_suites() {
     let w = world_built(BATCH_TIER, &[]);
-    let m = w.s.root.path().join("alpha.pid");
-    let blocked = w.task("blocks", &[("a/hang.alpha", &m.to_string_lossy())]);
+    let gate = w.s.root.path().join("gate");
+    std::fs::write(&gate, "").unwrap();
+    let blocked = w.task(
+        "blocks",
+        &[
+            ("a/gate.alpha", &gate.to_string_lossy()),
+            ("a/red.alpha", "x"),
+        ],
+    );
     let bystander = w.task("forced", &[("b/ok.txt", "1")]);
-    wait_for("the batch's suite to start", 120, || pid_of(&m).is_some());
-    let first = pid_of(&m).unwrap();
-    let now = mason_daemon::daemon::now_ms();
-    w.d.store
-        .set_force_flag(
-            bystander.0,
-            "owner",
-            &head_of(&w, bystander),
-            now,
-            now + 3_600_000,
-        )
-        .unwrap();
-    w.d.landing().wake();
+    wait_for("the batch's suite to start", 120, || {
+        gate.with_extension("entered").exists()
+    });
+    assert!(w.d.store.batches(None, 10).unwrap().iter().any(|b| {
+        let ids: Vec<_> = b.tasks.split(',').collect();
+        ids.contains(&blocked.0.to_string().as_str())
+            && ids.contains(&bystander.0.to_string().as_str())
+    }));
+    let head = head_of(&w, bystander);
+    let (code, body) = force(&w, bystander);
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["head"], head);
+    assert!(body["expires_at"].is_u64());
     wait_for("the forced task to land", 120, || w.landed(bystander));
     assert!(w.on_main("b/ok.txt"));
-    // The other member is verified again in a new batch: its suite starts anew and it has not
-    // landed, though the batch it began in was forced.
-    wait_for("its suite to run again", 120, || {
-        pid_of(&m).is_some_and(|p| p != first && alive(&p))
+    assert!(w
+        .d
+        .store
+        .batches(None, 10)
+        .unwrap()
+        .iter()
+        .any(|b| b.tasks == bystander.0.to_string()
+            && b.landed == b.tasks
+            && b.note.contains("force")));
+    assert!(!w.landed(blocked));
+    std::fs::remove_file(gate).unwrap();
+    wait_for("the red suite to send the other member back", 120, || {
+        w.sent_back(blocked).is_some()
     });
-    assert!(!w.landed(blocked), "it still has to pass its suite");
-    assert!(!w.on_main("a/hang.alpha"));
+    assert!(!w.on_main("a/red.alpha"));
     assert_eq!(landing_force_debts(&w, blocked), 0);
-    if let Some(p) = pid_of(&m) {
-        let _ = std::process::Command::new("kill").arg(&p).status();
-    }
+    assert_eq!(landing_force_debts(&w, bystander), 1);
+}
+
+#[test]
+fn force_requires_a_submission_and_a_send_back_revokes_it_before_resubmission() {
+    let w = world_built(BATCH_TIER, &[]);
+    let t = file_task_as(&w.d, "resubmit", "x", true, TrustSource::Owner, false);
+    let tmp = w.s.root.path().join("develop");
+    add_worktree(&w.s.repo, &format!("mason/scratch/t{}", t.0), &tmp);
+    let commit = |name: &str| {
+        sh(&tmp, &["add", "-A"]);
+        sh(
+            &tmp,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                name,
+            ],
+        );
+        head_of(&w, t)
+    };
+    std::fs::write(tmp.join("first"), "x").unwrap();
+    let old = commit("first");
+    assert_eq!(force(&w, t).0, 409, "the branch alone is not a submission");
+    assert_eq!(landing_force_debts(&w, t), 0);
+    let dir = w.d.task_dir(t);
+    std::fs::create_dir_all(&dir).unwrap();
+    let submit = |head: &str| {
+        std::fs::write(
+            dir.join("change.json"),
+            serde_json::json!({"head": head}).to_string(),
+        )
+        .unwrap()
+    };
+    submit(&old);
+    // Replay the earlier steps without dispatching an agent or a test worker.
+    let replay = |kind| {
+        w.d.store
+            .append(Event {
+                at: Timestamp(mason_daemon::daemon::now_ms()),
+                kind,
+            })
+            .unwrap()
+    };
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    replay(EventKind::Admitted {
+        task: t,
+        entry: Some(Entry {
+            def: w.d.current_def(pid).hash.clone(),
+            step: "test".into(),
+            state: State::Testing,
+            route: Route::Explore,
+        }),
+    });
+    let (code, response) = force(&w, t);
+    assert_eq!(code, 200, "{response}");
+    let mark = w.d.store.force_mark(t.0).unwrap().unwrap();
+    assert_eq!(response["head"], old);
+    assert_eq!(response["expires_at"], mark.at + 86_400_000);
+    replay(EventKind::SentBack {
+        task: t,
+        reason: "test red".into(),
+        to_step: "develop".into(),
+    });
+    assert!(w.d.store.force_mark(t.0).unwrap().is_none());
+    let gate = w.s.root.path().join("resubmitted");
+    std::fs::write(&gate, "").unwrap();
+    std::fs::create_dir_all(tmp.join("a")).unwrap();
+    std::fs::write(tmp.join("a/gate.alpha"), gate.to_str().unwrap()).unwrap();
+    let new = commit("second");
+    assert_ne!(old, new);
+    submit(&new);
+    sh(
+        &w.s.repo,
+        &["worktree", "remove", "--force", tmp.to_str().unwrap()],
+    );
+    w.d.emit(EventKind::StepSucceeded {
+        task: t,
+        next: Some(Next {
+            step: "land".into(),
+            state: State::Landing,
+        }),
+    })
+    .unwrap();
+    wait_for("normal verification of the new commit", 120, || {
+        gate.with_extension("entered").exists()
+    });
+    assert!(!w.landed(t));
+    std::fs::remove_file(gate).unwrap();
+    wait_for("verified resubmission to land", 120, || w.landed(t));
+    assert!(w.on_main("a/gate.alpha"));
 }
 
 #[test]

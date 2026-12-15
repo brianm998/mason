@@ -1,23 +1,16 @@
-# 2601: Force is bound to a task head, ends after a time, and does not spread
+# 2601 — Scope Force to one task submission
 
-Decision: a Force mark (`landing_flags`, kind `force`) carries the head the owner saw and an
-`expires_at` (default 24 h, `force_ttl_h` in `[daemon]` of `daemon.toml`). The engine honours it
-only through `Store::force_for(task, head, now_ms)`: kind `force`, matching head, `now < expires_at`.
-Rows from before the binding have neither column and never count.
+The owner authorizes a specific task head for a limited time. Prefer the head captured on
+entry to landing, including while a batch runs. Otherwise read the accepted submission from
+`change.json`. A branch can move before its next submission, so it cannot supply this value.
+A missing head gives HTTP 409. The default lifetime is 24 hours.
 
-The route refuses Force with 409 for a task that has no submitted head (the queue's head, else the
-task branch's tip). The response and the debt reason show the SHA and the expiry.
+Only a singleton force batch can bypass verification and a freeze. A live mark during
+verification stops the current assembly and returns its members through the existing yield
+path. The queue separates the forced task and builds a fresh assembly for the rest. This
+costs another assembly but keeps the debt and bypass confined to the owner's chosen task.
+The engine rechecks the binding before promotion. Old rows, mismatched heads and expired
+marks cannot authorize a bypass. Queue cleanup preserves a concurrent renewal.
 
-A member forced while its batch verifies no longer forces the batch. We built the first option of
-the ticket, not the "force the whole batch and write a debt per member" one: the batch stops at its
-next boundary through the existing yield path, its members go back in the queue as they were, and
-the forced one gets a batch of its own (kind `force`); the others are verified in a new batch.
-Reason: a force is the owner's decision about one commit; batch-mates never had it.
-
-A mark is dropped when a task joins landing with another head, when it is read as expired or stale
-by the queue, and when the task leaves landing with any verdict but Landed or Held. The task page
-(`mason task show`, `force` in the task JSON) shows the SHA and the time left, or `expired`/`stale`.
-
-Not done: the stop signals that cannot see heads (`Members::forced`, `BatchOwner::owner_stop`) use
-`force_live` (bound and unexpired, any head). A mark that is bound to an old head stops a run that
-the engine then does not treat as forced; the next time the task joins landing the mark is dropped.
+Retry and send-back revoke Force in the same transaction as the event, including when the
+next attempt uses the same commit. A hold retains the original deadline.

@@ -2453,22 +2453,17 @@ impl Members {
             .insert(scope.to_string());
     }
 
-    /// Why the batch is to be landed without verification, if it is: a member is forced. Also
-    /// why its runs are worth nothing any more (`superseded`): both stop every run of it.
+    /// Stop verification when the assembly is superseded or a member must land separately.
     pub fn forced(&self, d: &Daemon) -> Option<String> {
         if let Some(why) = self.superseded.as_ref().and_then(|f| f()) {
             return Some(why);
         }
         self.tasks
             .iter()
-            .find(|t| {
-                d.store
-                    .force_live(t.0, crate::daemon::now_ms())
-                    .unwrap_or(false)
-            })
+            .find(|t| crate::landing::force_stop(d, **t))
             .map(|t| {
                 format!(
-                    "forced by the owner (task #{}): landing without verification",
+                    "forced by the owner (task #{}): requeue to land separately",
                     t.0
                 )
             })

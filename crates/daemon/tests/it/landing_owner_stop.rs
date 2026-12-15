@@ -55,11 +55,16 @@ fn ends_on(flag: &str) {
     assert!(rx.try_recv().is_err(), "it waits while nothing is pressed");
     let now = mason_daemon::daemon::now_ms();
     if flag == "force" {
+        let dir = d.task_dir(TaskId(T));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("change.json"), r#"{"head":"abc"}"#).unwrap();
         d.store
             .set_force_flag(T, "brian", "abc", now, now + 3_600_000)
             .unwrap();
     } else {
-        d.store.set_landing_flag(T, flag, "brian", now).unwrap();
+        d.store
+            .set_landing_flag(T, flag, "brian", now, None, None)
+            .unwrap();
     }
     let granted = rx
         .recv_timeout(std::time::Duration::from_secs(120))
@@ -86,7 +91,14 @@ fn without_a_flag_the_wait_goes_on() {
         d.broker.snapshot().to_string().contains("batch #1")
     });
     d.store
-        .set_landing_flag(T, "now", "brian", mason_daemon::daemon::now_ms())
+        .set_landing_flag(
+            T,
+            "now",
+            "brian",
+            mason_daemon::daemon::now_ms(),
+            None,
+            None,
+        )
         .unwrap();
     assert!(rx.recv_timeout(std::time::Duration::from_secs(3)).is_err());
 }

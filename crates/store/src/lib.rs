@@ -719,12 +719,12 @@ pub struct ForceMark {
 }
 
 impl ForceMark {
-    /// Does the mark count at `now_ms`, for `head` (or for any, `None`)?
-    pub fn live_for(&self, head: Option<&str>, now_ms: u64) -> bool {
+    /// Does the mark count at `now_ms`, for `head`?
+    pub fn live_for(&self, head: &str, now_ms: u64) -> bool {
         let (Some(bound), Some(end)) = (self.head.as_deref(), self.expires_at) else {
             return false;
         };
-        now_ms < end && head.is_none_or(|h| h == bound)
+        now_ms < end && !head.is_empty() && head == bound
     }
 }
 
@@ -1409,6 +1409,16 @@ fn persist(
         params![ev.at.0 as i64, kind, payload],
     )?;
     let seq = tx.last_insert_rowid() as u64;
+    // A retry or send-back revokes Force before the next step can run, even at the same SHA.
+    if let EventKind::Retried { task, .. }
+    | EventKind::SentBack { task, .. }
+    | EventKind::Canceled { task, .. } = &ev.kind
+    {
+        tx.execute(
+            "DELETE FROM landing_flags WHERE task = ?1 AND kind = 'force'",
+            params![task.0 as i64],
+        )?;
+    }
     write_touched(&tx, world, touched)?;
     set_projected(&tx, seq)?;
     tx.commit()?;
@@ -7198,12 +7208,22 @@ impl Store {
         kind: &str,
         owner: &str,
         now_ms: u64,
+        head: Option<&str>,
+        expires_at: Option<u64>,
     ) -> Result<(), StoreError> {
-        let (k, o) = (kind.to_string(), owner.to_string());
+        let (k, o, h) = (kind.to_owned(), owner.to_owned(), head.map(str::to_owned));
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO landing_flags(task, kind, at, owner) VALUES (?1,?2,?3,?4)",
-                params![task as i64, k, now_ms as i64, o],
+                "INSERT OR REPLACE INTO landing_flags(task, kind, at, owner, head, expires_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    task as i64,
+                    k,
+                    now_ms as i64,
+                    o,
+                    h,
+                    expires_at.map(|ms| ms as i64)
+                ],
             )
             .map(|_| ())
         })
@@ -7218,15 +7238,7 @@ impl Store {
         now_ms: u64,
         expires_at: u64,
     ) -> Result<(), StoreError> {
-        let (o, h) = (owner.to_string(), head.to_string());
-        self.write(move |c| {
-            c.execute(
-                "INSERT OR REPLACE INTO landing_flags(task, kind, at, owner, head, expires_at) \
-                 VALUES (?1,'force',?2,?3,?4,?5)",
-                params![task as i64, now_ms as i64, o, h, expires_at as i64],
-            )
-            .map(|_| ())
-        })
+        self.set_landing_flag(task, "force", owner, now_ms, Some(head), Some(expires_at))
     }
 
     /// The task's force mark, if it has one (whatever its age or head).
@@ -7254,15 +7266,21 @@ impl Store {
     pub fn force_for(&self, task: u64, head: &str, now_ms: u64) -> Result<bool, StoreError> {
         Ok(self
             .force_mark(task)?
-            .is_some_and(|m| m.live_for(Some(head), now_ms)))
+            .is_some_and(|m| m.live_for(head, now_ms)))
     }
 
-    /// Like [`Store::force_for`] for a reader that does not know the head (a stop signal): the
-    /// mark must be bound and unexpired.
-    pub fn force_live(&self, task: u64, now_ms: u64) -> Result<bool, StoreError> {
-        Ok(self
-            .force_mark(task)?
-            .is_some_and(|m| m.live_for(None, now_ms)))
+    /// Delete only a force mark, preserving a concurrent Land now or renewed binding.
+    pub fn clear_force(&self, task: u64, stale_at: Option<(&str, u64)>) -> Result<(), StoreError> {
+        let (head, now) = stale_at.unzip();
+        let head = head.map(str::to_owned);
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM landing_flags WHERE task = ?1 AND kind = 'force'
+                 AND (?2 IS NULL OR head IS NOT ?2 OR expires_at IS NULL OR expires_at <= ?3)",
+                params![task as i64, head, now.map(|ms| ms as i64)],
+            )
+            .map(|_| ())
+        })
     }
 
     pub fn landing_flag(&self, task: u64) -> Result<Option<String>, StoreError> {
