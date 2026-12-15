@@ -2142,3 +2142,74 @@ fn commit_runs_lists_every_run_of_a_sha() {
     assert_eq!(runs[1].conclusion, None);
     assert_eq!(runs[1].status, "in_progress");
 }
+
+// ---- a verdict that waits although every run is over (#2611) ------------------------------------
+
+fn held(script: &str, floor: u64, r: &CiRule) -> (CiVerdict, Option<CiHeld>) {
+    let g = gh(script);
+    g.gh.verdict_held("aaa111", CI_REF, floor, r).unwrap()
+}
+
+#[test]
+fn a_verdict_held_by_a_missing_workflow_says_why() {
+    let (v, h) = held("verdict_unrelated_only.json", 0, &rule(Some("ci.yml"), &[]));
+    assert_eq!(v, CiVerdict::State(CiState::Pending));
+    let h = h.expect("every run is over, so the wait is reported");
+    assert!(h.why.contains("ci.yml"), "{}", h.why);
+    assert!(!h.run.is_empty() && !h.conclusion.is_empty());
+}
+
+#[test]
+fn a_verdict_held_by_a_missing_required_job_names_the_job() {
+    let (v, h) = held(
+        "verdict_required_missing.json",
+        0,
+        &rule(Some("ci.yml"), &["CI/build", "CI/test"]),
+    );
+    assert_eq!(v, CiVerdict::State(CiState::Pending));
+    let h = h.unwrap();
+    assert_eq!(h.run, "8");
+    assert_eq!(h.conclusion, "success");
+    assert!(h.why.contains("CI/test"), "{}", h.why);
+}
+
+#[test]
+fn runs_that_are_all_below_the_floor_are_a_held_verdict() {
+    let (v, h) = held("verdict_ignored_runs.json", 10, &rule(Some("ci.yml"), &[]));
+    assert_eq!(v, CiVerdict::State(CiState::Pending));
+    // Whatever the ref's runs are, a held answer never changes the verdict.
+    if let Some(h) = h {
+        assert!(h.why.contains("floor"), "{}", h.why);
+    }
+}
+
+#[test]
+fn a_green_verdict_is_not_held() {
+    let (v, h) = held(
+        "verdict_green.json",
+        0,
+        &rule(Some("ci.yml"), &["CI/build", "ci.yml/build"]),
+    );
+    assert_eq!(v, CiVerdict::State(CiState::Green));
+    assert_eq!(h, None);
+}
+
+#[test]
+fn the_jobs_of_runs_that_are_all_over_are_listed_as_finished() {
+    use serde_json::json;
+    let g = judged_gh(
+        json!([
+            {"method": "GET", "url": "/actions/runs?head_sha=sha1&per_page=20", "response": ok(json!({"workflow_runs": [
+                {"id": 5, "name": "CI", "status": "completed", "conclusion": "success"}]}))},
+            {"method": "GET", "url": "/actions/runs/5/jobs?filter=latest&per_page=100", "response": ok(json!({"jobs": [
+                {"id": 51, "name": "lint", "status": "completed", "conclusion": "success"},
+                {"id": 54, "name": "build", "status": "completed", "conclusion": "success"}]}))},
+        ]),
+        true,
+    );
+    let (state, detail) = g.gh.status_detail("sha1").unwrap();
+    assert_eq!(state, CiState::Green);
+    assert_eq!(detail.len(), 1);
+    assert_eq!(detail[0].jobs.succeeded, 2);
+    assert_eq!(detail[0].jobs.running + detail[0].jobs.queued, 0);
+}
