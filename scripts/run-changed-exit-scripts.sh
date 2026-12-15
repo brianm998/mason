@@ -64,7 +64,7 @@ log=$(mktemp)
 # A `cargo test` that runs no test fails its script (decision 2657): a shim first on PATH.
 shimdir=$(mktemp -d)
 trap 'rm -f "$cpu" "$log"; rm -rf "$shimdir"' EXIT
-real_cargo=$(command -v cargo || true)
+real_cargo=$(command -v cargo)
 if [ -n "$real_cargo" ] && bash "$here/cargo-only.sh" shim "$shimdir"; then
   export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
 fi

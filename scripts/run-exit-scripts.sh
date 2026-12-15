@@ -70,7 +70,7 @@ cpu=$(mktemp); echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
 # A `cargo test` that runs no test fails its script (decision 2657): a shim first on PATH.
 shimdir=$(mktemp -d)
 trap 'rm -f "$cpu"; rm -rf "$shimdir"' EXIT
-real_cargo=$(command -v cargo || true)
+real_cargo=$(command -v cargo)
 if [ -n "$real_cargo" ] && bash "$(dirname "$0")/cargo-only.sh" shim "$shimdir"; then
   export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
 fi

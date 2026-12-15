@@ -8,4 +8,7 @@ cd "$(git rev-parse --show-toplevel)"
 # unchanged behind an old red full test with an unticketed job.
 cargo test -q -p mason-daemon --test it -- \
   nightly_no_narrow_gate::an_old_red_full_test_with_an_unticketed_job_does_not_reduce_narrowing
+cargo test -q -p mason-daemon --test it -- \
+  nightly_no_narrow_gate::a_red_full_test_with_no_jobs_on_record_does_not_reduce_narrowing \
+  nightly_no_narrow_gate::a_project_with_no_full_test_on_record_still_narrows
 echo "s1602 passed"
