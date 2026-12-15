@@ -7,6 +7,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 grep -q '^Summary: ' docs/stages/s2203.md
 grep -q 'pub fn only_new_own_files' crates/daemon/src/scope.rs
-grep -q 'only new stage/exit files changed; smoke set not added' crates/daemon/src/suites.rs
+grep -rq 'only new stage/exit files changed; smoke set not added' crates/daemon/src/suites
 grep -q '^mod new_docs_no_smoke;' crates/daemon/tests/it/main.rs
 echo "OK s2203"
