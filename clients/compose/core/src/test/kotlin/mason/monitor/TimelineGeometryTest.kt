@@ -11,7 +11,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
- * #2622: the Timeline page's row packing, against `schemas/golden/timeline/*.expected.json` and hand-built
+ * #2622: the Timeline page's row packing, against the `.expected.json` files in `schemas/golden/timeline` and hand-built
  * cases (the same ones as the Swift tests). A fixed `now`; nothing here reads a clock.
  */
 class TimelineGeometryTest {

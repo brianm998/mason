@@ -5,7 +5,7 @@ import mason.v1.TimelineView
 
 /**
  * The pure layout of the Timeline page (#2622): a port of the Swift `TimelineGeometry` (#2621), same inputs,
- * same outputs, same rules, tested against the same `schemas/golden/timeline/*.expected.json`.
+ * same outputs, same rules, tested against the same the `.expected.json` files in `schemas/golden/timeline`.
  *
  * Rules, in order:
  * 1. Spans: `landed` and `canceled` are never bars. A span whose state is not in `visible` is dropped; a task
