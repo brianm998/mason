@@ -120,7 +120,7 @@ for id in 0 1; do
 done
 
 echo "== start: both waiting tasks are on the fast track"
-m testing-pause start --project alpha --reason "exit test" --hours 1 > "$root/start.txt" || fail "start refused"
+m testing-pause start --project alpha --reason "exit test" --hours 1 > "$root/start.txt" 2> "$root/start.err" || fail "start refused: $(tr '\n' ' ' < "$root/start.err")"
 for id in 0 1; do
   m task show "$id" --json | grep -q '"test_immune": true' || fail "task $id is not on the fast track"
 done
@@ -128,6 +128,6 @@ m testing-pause status --project alpha | grep -q 'is on' || fail "status does no
 m testing-pause status --project alpha --json | grep -q '"set_size": 2' || fail "the set does not hold both tasks"
 
 echo "== end: the status says ended"
-m testing-pause end --project alpha > /dev/null || fail "end refused"
+m testing-pause end --project alpha > /dev/null 2> "$root/end.err" || fail "end refused: $(tr '\n' ' ' < "$root/end.err")"
 m testing-pause status --project alpha | grep -q 'ended' || fail "status does not say ended"
 echo "s2822 passed"
