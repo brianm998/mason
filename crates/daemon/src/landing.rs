@@ -343,6 +343,8 @@ struct State {
     apart: HashMap<ProjectId, Vec<(u64, u64)>>,
     /// Where each forming batch's assembly stands (task 2818): the words and when it last moved.
     forming: HashMap<u64, (String, u64)>,
+    /// Predicted conflicts of the waiting tasks, by trial merge in the background (#2822).
+    predict: HashMap<ProjectId, crate::conflictpredict::Predict>,
 }
 
 /// Landings waiting for a post-land run: `(batch, commit)` in landing order.
@@ -2235,6 +2237,9 @@ fn coordinate(
             let _ = d
                 .store
                 .prune_batch_runs(now_ms().saturating_sub(2 * 24 * 3600 * 1000));
+            let _ = d
+                .store
+                .prune_conflict_predictions(now_ms().saturating_sub(7 * 24 * 3600 * 1000));
             sweep_integration(&d, pid);
             remove_refs(&d, pid, None, None, &[]);
         }
@@ -2462,6 +2467,30 @@ fn apart_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTreeSet
         .collect()
 }
 
+/// Run `f` on the project's conflict predictions, under the landing lock (so keep it short).
+pub(crate) fn with_predict<R>(
+    d: &Daemon,
+    pid: ProjectId,
+    f: impl FnOnce(&mut crate::conflictpredict::Predict) -> R,
+) -> R {
+    f(d.landing.lock().predict.entry(pid).or_default())
+}
+
+/// Forget the project's conflict predictions.
+pub(crate) fn drop_predict(d: &Daemon, pid: ProjectId) {
+    d.landing.lock().predict.remove(&pid);
+}
+
+/// The tasks a trial merge predicted `task` to conflict with (#2822), among those waiting.
+fn predicted_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTreeSet<u64> {
+    d.landing
+        .lock()
+        .predict
+        .get(&pid)
+        .map(|p| p.apart_of(task))
+        .unwrap_or_default()
+}
+
 /// Remember that a batch's assembly resolved conflicts in `resolved`: each such task stays apart
 /// from the tasks merged before it in that batch (`order`), so the pair is never one batch again.
 fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
@@ -2488,9 +2517,18 @@ fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
     }
     for (later, earlier) in plan::overlaps_of(normal) {
         if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
-            d.progress_report(w.run, |p, now| {
-                p.set_message(&format!("waits: overlaps #{earlier}"), now)
+            // A conflict a trial merge predicted (#2822) says so.
+            let predicted = normal.iter().any(|c| {
+                c.id == later
+                    && c.predicted_apart.contains(&earlier)
+                    && !c.apart_from.contains(&earlier)
             });
+            let text = if predicted {
+                format!("waits: predicted conflict with #{earlier}")
+            } else {
+                format!("waits: overlaps #{earlier}")
+            };
+            d.progress_report(w.run, |p, now| p.set_message(&text, now));
         }
     }
 }
@@ -2612,6 +2650,7 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
             ready_at: w.ready_at,
             footprint: w.footprint.clone(),
             apart_from: apart_of(d, pid, w.task.0),
+            predicted_apart: predicted_of(d, pid, w.task.0),
             lane: w.footprint.lane,
         });
     }
@@ -2882,6 +2921,8 @@ fn form_and_start(
             return (0, None);
         }
     };
+    // Trial merges of the waiting tasks run in the background; forming uses what is cached (#2822).
+    crate::conflictpredict::refresh(d, pid, &cfg, &queued);
     // Batches of the dead daemon that can be reopened start again as they were, before anything
     // new is formed: their tasks may not go into another batch meanwhile.
     let mut hold_for_offer = false;
@@ -2985,6 +3026,7 @@ fn form_and_start(
                     ready_at: w.ready_at,
                     footprint: w.footprint.clone(),
                     apart_from: apart_of(d, pid, w.task.0),
+                    predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
                 });
             }
@@ -15379,6 +15421,7 @@ mod tests {
             ready_at: clock.saturating_sub(age_s),
             footprint: Footprint::default(),
             apart_from: Default::default(),
+            predicted_apart: Default::default(),
             lane: Default::default(),
         };
         assert!(matches!(
