@@ -1048,6 +1048,7 @@ s2822.sh	e2e	-	is on ;; "set_size": 2 ;; ended	y	n	-	-
 s2823.sh	e2e	-	BannersView( ;; PhoneNotificationBar( ;; ^\[feature.phone-notification-bar\]	n	n	-	-
 s2824.sh	cargo+text	-p mason-landing --test parallel_resolve ;; -p mason-daemon --test it forming_progress	^parallel *= 4	n	n	-	-
 s2828.sh	cargo+text	-	testTag(\	n	n	-	hand-checked
+s2829.sh	cargo+text	-p mason-daemon --test it land_now_outcomes::	^Summary:	n	n	-	mentions docs/stages
 s2836.sh	cargo-manifest	-p mason-daemon --test it -- newproject_ready ;; -p mason-daemon --lib newproject_ready ;; -p mason-core project_ready	-	n	n	-	-
 s2837.sh	e2e	-	exclude each other ;; --- spec:  ;; --- plan ;; design session: spec	y	n	-	-
 s2842.sh	e2e	-	^Summary:  ;; Waiting for you to confirm the brief in the chat. ;; Waiting for you to confirm the brief in the chat. ;; createReasonNeedsOwner ;; createReasonNeedsOwner	n	n	-	mentions docs/stages

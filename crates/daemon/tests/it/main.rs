@@ -157,6 +157,7 @@ mod known_red_network;
 mod known_red_output;
 mod ladder_base_first;
 mod lan_doctor;
+mod land_now_outcomes;
 mod landed;
 mod landing;
 mod landing_base_red_verdict;

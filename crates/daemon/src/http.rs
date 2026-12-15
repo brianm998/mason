@@ -4847,6 +4847,9 @@ pub fn mark_land_override(
     let flag = match (kind, in_batch) {
         ("force", _) => "force",
         ("land-now", true) => crate::suites::LAND_NOW_RUNNING,
+        // A queued task is given a batch of its own that skips the suites as a running batch
+        // does: lint, the build floor and the freeze still apply (#2819).
+        ("land-now", false) if t.state == State::Landing => crate::suites::LAND_NOW_RUNNING,
         _ => "now",
     };
     // Land now runs the suites again: a red an earlier batch left is not reused.
@@ -4914,6 +4917,59 @@ pub fn mark_land_override(
     })
 }
 
+/// What Land now will do for a task, said plainly: the freeze, a red batch, the batch it waits
+/// for or runs beside, and what still runs (#2819).
+pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
+    let project = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(id)).map(|t| t.project))
+        .and_then(|p| d.project(p).map(|p| p.id.clone()))
+        .unwrap_or_default();
+    let tail = "lint and the build floor still run (on GitHub, waiting for a runner, when no node is free); the stopped suites run after the merge, as debts";
+    if let Some(f) = d
+        .store
+        .freezes()
+        .ok()
+        .and_then(|v| v.into_iter().find(|f| f.project == project))
+    {
+        if f.fix_task != Some(id) {
+            let fix = f.fix_task.map_or(String::new(), |t| format!(" (fix #{t})"));
+            return format!("held: develop is frozen{fix}; only the fix lands");
+        }
+    }
+    let rows = d.store.batches(None, 100_000).unwrap_or_default();
+    let open: Vec<_> = rows
+        .into_iter()
+        .filter(|b| b.project == project && b.finished_at.is_none())
+        .collect();
+    let mine = |b: &mason_store::BatchRow| {
+        b.tasks
+            .split(',')
+            .any(|x| x.trim().parse::<u64>().ok() == Some(id))
+    };
+    if let Some(b) = open.iter().find(|b| mine(b)) {
+        if matches!(b.phase.as_str(), "red" | "parked") {
+            return format!(
+                "the batch #{} is red; Land now cannot land it until the split finds the culprit: the green part lands as the split proves it, otherwise wait for the split",
+                b.id
+            );
+        }
+    }
+    if in_batch {
+        return format!(
+            "marked; the running landing batch stops its remaining testing and lands; {tail}"
+        );
+    }
+    match open.iter().find(|b| !mine(b)) {
+        Some(b) => format!(
+            "marked; its own batch skips the suites and does not wait for batch #{} (it runs beside it, from the current base tip); {tail}",
+            b.id
+        ),
+        None => format!("marked; its own batch starts at once and skips the suites; {tail}"),
+    }
+}
+
 /// Land now (its own batch, without waiting for the window) and force (no
 /// verification, past a freeze). Each is recorded as an override and leaves a
 /// debt; the landing engine reads the mark when the task is in the queue.
@@ -4951,17 +5007,14 @@ async fn land_override(
         binding,
     } = debt;
     let (applied, note) = match (in_batch, kind.as_str()) {
-        (true, "land-now") => (
-            true,
-            "marked; the running landing batch stops its remaining testing and lands (the freeze and the build floor still apply); the stopped tests run after the merge, as debts",
-        ),
+        (_, "land-now") => (true, land_now_outcome(&d, id, in_batch)),
         (true, _) => (
             true,
-            "marked; the running landing batch puts it back in the queue to land alone, without verification, at the marked head; the other members are verified as usual, and the debt stays open",
+            "marked; the running landing batch puts it back in the queue to land alone, without verification, at the marked head; the other members are verified as usual, and the debt stays open".to_string(),
         ),
         _ => (
             true,
-            "marked; the landing engine acts on it when the task is in the landing step, and the debt stays open",
+            "marked; the landing engine acts on it when the task is in the landing step, and the debt stays open".to_string(),
         ),
     };
     // Use the actual write, even if landing has already consumed the mark.
@@ -5012,11 +5065,8 @@ async fn land_now_batch(
                 if task.state != State::Landing {
                     continue;
                 }
-                let flag = if d2.landing.in_batch(TaskId(t)) {
-                    crate::suites::LAND_NOW_RUNNING
-                } else {
-                    "now"
-                };
+                // Queued members too: their batch of one skips the suites (#2819).
+                let flag = crate::suites::LAND_NOW_RUNNING;
                 forget_red_runs(&d2, TaskId(t));
                 d2.store
                     .set_landing_flag(t, flag, &who, now_ms(), None, None)
