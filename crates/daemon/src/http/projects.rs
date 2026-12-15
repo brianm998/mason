@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 pub(super) fn routes() -> Router<Arc<Daemon>> {
     Router::new()
+        .route("/projects/{name}/plan", get(project_plan))
         .route("/projects/{name}/definition", get(project_definition))
         .route(
             "/projects/{name}/nightly-lift",
@@ -861,4 +862,12 @@ async fn project_settings_set(
         .await
         .map_err(pool_err)?;
     r.map(Json).map_err(|(c, m)| fail(code(c), m))
+}
+
+/// `GET /projects/{name}/plan`: the plan a planning session filed, with each task's milestone and
+/// state.
+async fn project_plan(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    crate::newproject_plan::project_plan(&d, &name)
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
 }

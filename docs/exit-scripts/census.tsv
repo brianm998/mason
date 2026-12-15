@@ -1037,6 +1037,7 @@ s2807.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s2808.sh	cargo-manifest	-p mason-daemon --test nodes a_sharded_suite_on_a_node_runs_every_shard_once_and_a_red_one_makes_it_red -- --exact ;; -p mason-daemon --test nodes a_split_check_waits_for_the_slot_of_a_shard_that_just_ended -- --exact	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2809.sh	cargo+text	-p mason-daemon --lib ci_read::tests ;; -p mason-daemon --lib ownersteps::tests ;; -p mason-daemon --test it release_ci_rerun::exit_ -- --test-threads 1	^Summary:  ;; Not verified	n	n	-	mentions docs/stages
 s281.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "every tool has a spec and is in a step" -p mason-adapter-api --lib -- every_tool_has_a_spec_and_belongs_to_some_ste ;; run "submit_diagnosis is validated" -p mason-adapter-api --lib -- diagnosis	-	n	n	-	cargo via helper function
+s2817.sh	cargo-manifest	-p mason-core --lib every_route_has_exactly_one_row_and_no_row_is_stale ;; -p mason-daemon --test it http_routes::	-	n	n	-	-
 s2821.sh	cargo-manifest	-p mason-daemon --test it basecheck_coordinator::	-	n	n	-	-
 s286.sh	cargo-manifest	-p mason-daemon --lib -- results_file_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s287.sh	cargo-manifest	-p mason-daemon --lib -- review_diff_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only

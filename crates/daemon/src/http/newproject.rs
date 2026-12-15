@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 pub(super) fn routes() -> Router<Arc<Daemon>> {
     Router::new()
+        .route("/newproject/{id}/plan/retry", post(newproject_plan_retry))
         .route("/newproject", post(newproject_open))
         .route("/newproject/choices", get(newproject_choices))
         .route("/newproject/{id}", get(newproject_show))
@@ -233,6 +234,24 @@ async fn newproject_step_mark(
         .run(move || {
             crate::newproject_steps::mark(&d2, id, n, &b, &crate::stepcheck::Live { d: &d2 })
         })
+        .await
+        .map_err(pool_err)?
+        .map(Json)
+        .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// `POST /newproject/{id}/plan/retry`: open a fresh planning session after a failed plan (owner
+/// only).
+async fn newproject_plan_retry(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "retry a new project's planning session")?;
+    let d2 = d.clone();
+    d.pool
+        .run(move || crate::newproject_plan::retry(&d2, id, &who))
         .await
         .map_err(pool_err)?
         .map(Json)
