@@ -7648,6 +7648,7 @@ pub(crate) mod tests {
         }
         drop(b.pass(lock(&b.st)));
         let held = lock(&b.st).ledger.holds(id);
+        drop(b);
         held
     }
 
