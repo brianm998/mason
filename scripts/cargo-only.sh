@@ -22,6 +22,13 @@
 #                              not run: the same tree and the same test name answer the line. The
 #                              others run with MASON_CARGO_ONLY_CARGO_ARGS (the suite's runner
 #                              `--config`) right after `cargo test`, to reuse the suite's build.
+#   cargo-only.sh shim DIR     writes an executable `cargo` into DIR (decision 2657). It runs the real
+#                              cargo (MASON_REAL_CARGO, else the first other `cargo` on PATH) and, for
+#                              `cargo [+toolchain] test` without --no-run/--list/--help/--version, adds up
+#                              the `test result: ok. N passed` lines: a call that exited 0 with a total
+#                              of 0 prints `MASON-VACUOUS: cargo test ARGS ran no test` and exits 3.
+#                              Every other call passes through unchanged. The exit-script runners put
+#                              DIR first on PATH, so every cargo line of every script is covered.
 #
 # What is allowed in a marked script's code (comments and blank lines are free): `set -euo pipefail`,
 # the `cd` to the repository root, `echo "plain text"`, and `cargo test ...` lines with plain words or
@@ -241,9 +248,50 @@ EOT
   return $all
 }
 
+# Writes the cargo shim into directory `$1`.
+shim() {
+  local d=${1:?dir}
+  mkdir -p "$d" || return 1
+  cat > "$d/cargo" <<'SHIM'
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Written by scripts/cargo-only.sh shim: a `cargo test` that runs no test is red (decision 2657).
+real=${MASON_REAL_CARGO:-}
+if [ -z "$real" ] || [ ! -x "$real" ]; then
+  self=$(cd "$(dirname "$0")" && pwd)
+  real=
+  IFS=: read -r -a dirs <<< "$PATH"
+  for p in "${dirs[@]}"; do
+    [ -n "$p" ] || continue
+    [ "$(cd "$p" 2>/dev/null && pwd)" = "$self" ] && continue
+    if [ -x "$p/cargo" ]; then real=$p/cargo; break; fi
+  done
+fi
+[ -n "$real" ] || { echo "cargo shim: no real cargo on PATH" >&2; exit 127; }
+i=1
+case "${1:-}" in +*) i=2 ;; esac
+[ "${!i:-}" = test ] || exec "$real" "$@"
+for a in "$@"; do
+  case "$a" in --no-run|--list|--help|-h|--version|-V) exec "$real" "$@" ;; esac
+done
+out=$(mktemp)
+"$real" "$@" | tee "$out"
+rc=${PIPESTATUS[0]}
+n=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$out" | awk '{t += $1} END {print t + 0}')
+rm -f "$out"
+if [ "$rc" -eq 0 ] && [ "$n" -eq 0 ]; then
+  echo "MASON-VACUOUS: cargo $* ran no test"
+  exit 3
+fi
+exit "$rc"
+SHIM
+  chmod +x "$d/cargo"
+}
+
 case "${1:-}" in
+  shim) shim "${2:?dir}" ;;
   valid) [ -z "$(problems "${2:?file}")" ] ;;
   problems) problems "${2:?file}" ;;
   run) run ;;
-  *) echo "usage: cargo-only.sh valid|problems FILE | run" >&2; exit 2 ;;
+  *) echo "usage: cargo-only.sh valid|problems FILE | run | shim DIR" >&2; exit 2 ;;
 esac
