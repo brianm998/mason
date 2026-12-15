@@ -77,7 +77,7 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
     }
 
     private func draw(_ h: NSView) {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        RunLoop.main.run(mode: .default, before: Date())
         h.layoutSubtreeIfNeeded()
         if let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) { h.cacheDisplay(in: h.bounds, to: rep) }
     }
@@ -92,16 +92,27 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
         max(0, (s.documentView?.frame.height ?? 0) - s.contentView.bounds.height)
     }
 
-    /// Scroll down in steps until the end, drawing each time, so lazy rows realise and estimates settle.
+    /// Most passes a jump to the end may take; only a hang guard, no test depends on the count.
+    private let passCap = 40
+    private var lastPasses = 0
+
+    /// Jump to the end, draw, and repeat until "Settings" is realised and the extent is the same as
+    /// after the previous pass (the lazy stack's estimates have settled).
     private func scrollThrough(_ h: NSView) {
         guard let s = scroller(h) else { return XCTFail("no scroll view") }
-        for _ in 0..<400 {
-            let y = min(s.contentView.bounds.origin.y + 400, maxOffset(s))
-            s.contentView.scroll(to: NSPoint(x: 0, y: y))
+        var previous: (CGFloat, CGFloat)?
+        var extent: (CGFloat, CGFloat) = (0, 0)
+        lastPasses = 0
+        while lastPasses < passCap {
+            lastPasses += 1
+            s.contentView.scroll(to: NSPoint(x: 0, y: maxOffset(s)))
             s.reflectScrolledClipView(s.contentView)
             draw(h)
-            if y >= maxOffset(s) - 1 && SidebarPane.realisedLinks.contains("Settings") { break }
+            extent = (s.documentView?.frame.height ?? 0, maxOffset(s))
+            if SidebarPane.realisedLinks.contains("Settings"), let p = previous, p == extent { return }
+            previous = extent
         }
+        XCTFail("the extent did not settle in \(passCap) passes; last document height \(extent.0), max offset \(extent.1)")
     }
 
     private func model() -> MonitorModel {
@@ -136,6 +147,13 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(s2.contentView.bounds.origin.y, maxOffset(s2) - 1, "scrolled to the end")
         XCTAssertGreaterThanOrEqual(doc.frame.height, s2.contentView.bounds.height)
         XCTAssertGreaterThan(doc.frame.height, 300 * 20, "document covers the content")
+    }
+
+    func testEndOfListIsReachedInFewPasses() {
+        let h = host(model())
+        scrollThrough(h)
+        XCTAssertLessThan(lastPasses, passCap, "the extent settled before the cap")
+        XCTAssertTrue(SidebarPane.realisedLinks.contains("Settings"))
     }
 
     func testScrollTargetStillWorksAfterAProjectChange() {
