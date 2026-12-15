@@ -4387,7 +4387,12 @@ impl Runner {
                                     &log_dir,
                                     &format!("b{batch_id}-r{rounds}-loc"),
                                 );
-                                red_tests::record(&d.store, batch_id, &whole.test_report, TestRun::Round);
+                                red_tests::record(
+                                    &d.store,
+                                    batch_id,
+                                    &whole.test_report,
+                                    TestRun::Round,
+                                );
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
