@@ -1468,6 +1468,13 @@ const STEPS: &[&str] = &[
     // The owner's reason for starting a release build though CI was not green (#2548), kept so a
     // retry can reuse it. Additive.
     "ALTER TABLE releases ADD COLUMN ci_override TEXT NOT NULL DEFAULT '';",
+    "CREATE TABLE batch_red_tests (
+        batch INTEGER NOT NULL,
+        suite TEXT NOT NULL,
+        name TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        PRIMARY KEY (batch, suite, name)
+     );",
     // (#2822) Predicted merge conflicts of waiting tasks: a trial merge of two heads (or of one
     // head and the base tip, head_b = 'base'), keyed by the heads and the base tip it was tried
     // against. files: the conflicted paths no known resolver handles, newline-separated.

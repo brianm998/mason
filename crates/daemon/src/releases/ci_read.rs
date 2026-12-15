@@ -4,8 +4,10 @@
 //! the project's `[ci]` adapter; [`judge_runs`] folds them into green, red or unknown and says
 //! why, so a refusal can name the run. Pure over the runs, so it is tested on fixtures.
 
-use mason_adapter_api::service::{BuildSystemAdapter, CommitRun};
+use mason_adapter_api::service::{BuildSystemAdapter, CommitRun, JobFailure};
 use mason_releases::release_run::Ci;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
 /// The CI of a sha, with the reason and the runs that were judged.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +19,8 @@ pub struct CiReading {
     pub why: String,
     /// One line per judged run (`CI: success`).
     pub runs: Vec<String>,
+    /// Lines for the build's notes: what MASON did while reading (a rerun it asked for).
+    pub notes: Vec<String>,
 }
 
 impl CiReading {
@@ -26,6 +30,7 @@ impl CiReading {
             pending: false,
             why: String::new(),
             runs: vec![],
+            notes: vec![],
         }
     }
 
@@ -115,6 +120,143 @@ pub fn judge_runs(runs: &[CommitRun], which: &Which) -> CiReading {
     out
 }
 
+/// What to do about the red runs of a sha, judged from their red jobs (task 2804).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedPlan {
+    /// A real failure (or a run whose jobs are not known): red as read.
+    Real,
+    /// Every red job never got a runner or hit trouble of the runner's, and a rerun was not yet
+    /// made for these runs: `(run id, attempt, why-lines)`.
+    Rerun(Vec<(String, u32, String)>),
+    /// Infrastructure again after a rerun: red, naming the job and the reason.
+    InfraAgain(String),
+}
+
+/// Judge the red runs by their red jobs. Pure: the runs with their jobs in, the plan out.
+pub fn plan_red(reds: &[(&CommitRun, Vec<JobFailure>)]) -> RedPlan {
+    if reds.is_empty()
+        || reds.iter().any(|(r, jobs)| {
+            r.id.is_empty() || jobs.is_empty() || jobs.iter().any(|j| j.infra.is_none())
+        })
+    {
+        return RedPlan::Real;
+    }
+    let line = |r: &CommitRun, jobs: &[JobFailure]| {
+        let names: Vec<String> = jobs
+            .iter()
+            .map(|j| format!("{} {}", j.job, j.infra.as_deref().unwrap_or_default()))
+            .collect();
+        format!("{}: {}", r.workflow, names.join(", "))
+    };
+    if reds.iter().any(|(r, _)| r.attempt >= 2) {
+        let why: Vec<String> = reds
+            .iter()
+            .filter(|(r, _)| r.attempt >= 2)
+            .map(|(r, jobs)| format!("{} (run {}, attempt {})", line(r, jobs), r.id, r.attempt))
+            .collect();
+        return RedPlan::InfraAgain(format!(
+            "infrastructure again after a rerun: {}",
+            why.join("; ")
+        ));
+    }
+    RedPlan::Rerun(
+        reds.iter()
+            .map(|(r, jobs)| (r.id.clone(), r.attempt.max(1), line(r, jobs)))
+            .collect(),
+    )
+}
+
+/// The completed runs that did not pass, among those that count.
+pub fn red_runs<'a>(runs: &'a [CommitRun], which: &Which) -> Vec<&'a CommitRun> {
+    runs.iter()
+        .filter(|r| counts(r, which))
+        .filter(|r| {
+            r.status == "completed"
+                && !matches!(
+                    r.conclusion.as_deref(),
+                    Some("success" | "neutral" | "skipped")
+                )
+        })
+        .collect()
+}
+
+/// Reruns already requested in this process: `(run id, attempt)`. GitHub shows the new attempt
+/// a moment later, so this keeps the gate from asking twice for the same attempt.
+pub type Requested = Mutex<HashSet<(String, u32)>>;
+
+/// The process-wide record of requested reruns.
+pub fn requested() -> &'static Requested {
+    static R: OnceLock<Requested> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Like [`read`], but a red whose every red job is infrastructure is rerun once (the failed jobs
+/// of the run, through the adapter) and read as pending. A second infrastructure red names the
+/// job and reason; a real failure reads as before.
+pub fn read_rerunning(
+    adapter: Option<&dyn BuildSystemAdapter>,
+    which: &Which,
+    sha: &str,
+    seen: &Requested,
+) -> CiReading {
+    let Some(a) = adapter else {
+        return CiReading::unknown("no `[ci]` in the registration");
+    };
+    let runs = match a.commit_runs(sha) {
+        Ok(r) => r,
+        Err(e) => return CiReading::unknown(format!("the CI could not be read: {e}")),
+    };
+    let mut reading = judge_runs(&runs, which);
+    if reading.ci != Ci::Red {
+        return reading;
+    }
+    let mut reds = vec![];
+    for r in red_runs(&runs, which) {
+        match a.red_jobs(&r.id, &r.workflow) {
+            Ok(jobs) => reds.push((r, jobs)),
+            Err(_) => return reading,
+        }
+    }
+    match plan_red(&reds) {
+        RedPlan::Real => reading,
+        RedPlan::InfraAgain(why) => {
+            reading.why = format!("{}: {why}", reading.why);
+            reading
+        }
+        RedPlan::Rerun(list) => {
+            let mut notes = vec![];
+            for (run, attempt, line) in &list {
+                let key = (run.clone(), *attempt);
+                let fresh = seen
+                    .lock()
+                    .map(|mut s| s.insert(key.clone()))
+                    .unwrap_or(false);
+                if !fresh {
+                    continue;
+                }
+                if let Err(e) = a.rerun_failed_jobs(run) {
+                    if let Ok(mut s) = seen.lock() {
+                        s.remove(&key);
+                    }
+                    reading.why = format!("{}: {line}; the rerun was refused: {e}", reading.why);
+                    return reading;
+                }
+                notes.push(format!(
+                    "CI run {run}: {line}; rerunning its failed jobs (attempt {})",
+                    attempt + 1
+                ));
+            }
+            let what: Vec<String> = list.iter().map(|(_, _, l)| l.clone()).collect();
+            CiReading {
+                pending: true,
+                notes,
+                runs: reading.runs,
+                ..CiReading::unknown(format!("waiting: CI rerunning ({})", what.join("; ")))
+            }
+        }
+    }
+}
+
 /// Read the CI of `sha` through the adapter. No adapter, or one that cannot answer, is unknown
 /// with the reason.
 pub fn read(adapter: Option<&dyn BuildSystemAdapter>, which: &Which, sha: &str) -> CiReading {
@@ -148,8 +290,60 @@ mod tests {
             status: status.into(),
             conclusion: conc.map(String::from),
             url: String::new(),
+            ..Default::default()
         }
     }
+    fn red_run(id: &str, attempt: u32) -> CommitRun {
+        CommitRun {
+            id: id.into(),
+            attempt,
+            ..done("CI", "failure")
+        }
+    }
+    fn job(name: &str, infra: Option<&str>) -> JobFailure {
+        JobFailure {
+            workflow: "CI".into(),
+            job: name.into(),
+            infra: infra.map(String::from),
+            log: None,
+            url: None,
+        }
+    }
+
+    #[test]
+    fn an_infra_only_red_wants_a_rerun() {
+        let r = red_run("7", 1);
+        let p = plan_red(&[(&r, vec![job("macOS App", Some("never got a runner"))])]);
+        let RedPlan::Rerun(list) = p else {
+            panic!("{p:?}")
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].0.as_str(), list[0].1), ("7", 1));
+        assert!(list[0].2.contains("macOS App never got a runner"));
+    }
+
+    #[test]
+    fn a_mixed_red_stays_real() {
+        let r = red_run("7", 1);
+        let jobs = vec![
+            job("macOS App", Some("never got a runner")),
+            job("unit", None),
+        ];
+        assert_eq!(plan_red(&[(&r, jobs)]), RedPlan::Real);
+        assert_eq!(plan_red(&[(&r, vec![])]), RedPlan::Real);
+        assert_eq!(plan_red(&[]), RedPlan::Real);
+    }
+
+    #[test]
+    fn infra_again_on_attempt_two_is_red_with_the_reason() {
+        let r = red_run("7", 2);
+        let p = plan_red(&[(&r, vec![job("macOS App", Some("never got a runner"))])]);
+        let RedPlan::InfraAgain(why) = p else {
+            panic!("{p:?}")
+        };
+        assert!(why.contains("macOS App never got a runner") && why.contains("attempt 2"));
+    }
+
     fn done(wf: &str, c: &str) -> CommitRun {
         run(wf, "", "push", "completed", Some(c))
     }

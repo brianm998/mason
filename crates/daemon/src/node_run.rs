@@ -225,6 +225,8 @@ fn parse_base(v: &Value) -> Option<(String, String)> {
 pub struct Handle {
     pub job: Mutex<Job>,
     pub cancel: AtomicBool,
+    /// Set when the job's thread has given its slot back (or there is no thread).
+    pub released: AtomicBool,
 }
 
 /// Why a job could not be started.
@@ -554,6 +556,7 @@ impl Jobs {
         let h = Arc::new(Handle {
             job: Mutex::new(job),
             cancel: AtomicBool::new(false),
+            released: AtomicBool::new(true),
         });
         self.lock_live().insert(key(coord, id), h.clone());
         Some(h)
@@ -796,6 +799,7 @@ impl Jobs {
         let h = Arc::new(Handle {
             job: Mutex::new(job),
             cancel: AtomicBool::new(false),
+            released: AtomicBool::new(false),
         });
         self.lock_live().insert(
             key(
@@ -921,6 +925,7 @@ impl Jobs {
                     // ran under the job's own directories is stopped, above.
                     jobs.free_slot(&j);
                 }
+                h.released.store(true, Ordering::SeqCst);
             });
     }
 
@@ -1046,6 +1051,14 @@ impl Jobs {
         if h.job.lock().is_ok_and(|j| j.state == JobState::Running) {
             return false;
         }
+        // The coordinator may place its next job on this slot at once: wait (bounded) for the
+        // job's thread to give the slot back first.
+        for _ in 0..6000 {
+            if h.released.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         self.lock_live().remove(&key(coord, id));
         let _ = std::fs::remove_dir_all(self.job_dir(coord, id));
         true
@@ -1120,6 +1133,7 @@ impl Jobs {
                 let h = Arc::new(Handle {
                     job: Mutex::new(job.clone()),
                     cancel: AtomicBool::new(false),
+                    released: AtomicBool::new(false),
                 });
                 self.lock_live().insert(key(&job.coord, &job.id), h.clone());
                 self.spawn(d, &h);

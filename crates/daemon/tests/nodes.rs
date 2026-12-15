@@ -1647,6 +1647,8 @@ fn replay_with_the_second_check_on_a_full_node(
     let cmd = flag_script(p, "wait.sh", &flag);
     let second = check_spec(p, "t1r1-check-b", &cmd, &logs);
     let id = "t1r1-check-b0";
+    // The collected first job has given its slot back, so the second can start on it.
+    assert!(!p.b.node.jobs.slot_held(&coord_of_a(p), "scratch", 1));
     left_on_the_node(p, &second, id);
     poll(p);
     assert!(
@@ -4095,6 +4097,44 @@ fn a_sharded_suite_on_a_node_runs_every_shard_once_and_a_red_one_makes_it_red() 
     .unwrap();
     assert!(!red.passed, "{}", red.full);
     assert!(red.full.contains("FAIL s3"), "{}", red.full);
+}
+
+/// A shard leaves a process that ignores SIGTERM, so the node holds its slot for a few seconds
+/// after the shard reports done. The next shard finds both slots busy for a moment, and the
+/// coordinator waits for the slot rather than giving the node up (#2810).
+#[test]
+fn a_split_check_waits_for_the_slot_of_a_shard_that_just_ended() {
+    use mason_daemon::hostedcheck::run as run_check;
+    let p = working_pair(2);
+    mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let m = tempfile::tempdir().unwrap();
+    let mark = m.path().join("mark");
+    let env = vec![("MASON_TEST_MARK".to_string(), mark.display().to_string())];
+    let cmd = format!("trap '' TERM\nsleep 30 >/dev/null 2>&1 &\n{RECORD_SHARD}");
+    let suite = sharded_suite(4, &cmd);
+    let r = run_check(
+        &p.a,
+        &sharded_check(&p, logs.path(), "t1r1-slow", &suite, env, "tree-s"),
+        &mason_daemon::remote::Grant::attached(),
+    )
+    .unwrap();
+    assert!(r.passed, "{}", r.full);
+    assert!(
+        r.output.contains("split 4 ways, 1 at a time"),
+        "{}",
+        r.output
+    );
+    for i in 1..=4 {
+        assert!(r.full.contains(&format!("PASS s{i}\n")), "{}", r.full);
+    }
+    assert!(!r.full.contains("whole-suite-ran"), "{}", r.full);
+    assert_eq!(
+        shard_marks(&mark, 4, &r.full),
+        ["1/4\n", "2/4\n", "3/4\n", "4/4\n"],
+        "{}",
+        r.full
+    );
 }
 
 /// A rerun of an agent's check on the same tree skips what the first one passed; a check without

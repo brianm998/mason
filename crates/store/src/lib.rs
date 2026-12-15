@@ -4708,7 +4708,34 @@ impl Store {
         })
     }
 
-    /// Record one run of a batch's split search: the tasks it held and whether it was red.
+    /// Read the reporting payloads for a batch's named failures.
+    pub fn batch_red_tests(&self, batch: u64) -> Result<Vec<String>, StoreError> {
+        self.read(move |c| batch_red_test_details(c, batch))
+    }
+
+    /// Merge reporting payloads on the writer so concurrent runs cannot lose each other's evidence.
+    pub fn edit_batch_red_tests(
+        &self,
+        batch: u64,
+        edit: impl FnOnce(Vec<String>) -> Vec<(String, String, String)> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let rows = edit(batch_red_test_details(&tx, batch)?);
+            {
+                let mut put = tx.prepare(
+                    "INSERT INTO batch_red_tests(batch, suite, name, detail) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(batch, suite, name) DO UPDATE SET detail = excluded.detail",
+                )?;
+                for (suite, name, detail) in rows {
+                    put.execute(params![batch as i64, suite, name, detail])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
+    /// Record one run of a batch's split search: the tasks it held and whether it was red. Returns its index.
     pub fn add_batch_split(
         &self,
         batch: u64,
@@ -4717,7 +4744,7 @@ impl Store {
         red: bool,
         why: &str,
         now_ms: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u32, StoreError> {
         let t = tasks
             .iter()
             .map(u64::to_string)
@@ -4725,12 +4752,12 @@ impl Store {
             .join(",");
         let why = why.to_string();
         self.write(move |c| {
-            c.execute(
+            c.query_row(
                 "INSERT INTO batch_splits(batch, round, seq, tasks, red, why, at)
-                 VALUES (?1, ?2, (SELECT COUNT(*) FROM batch_splits WHERE batch = ?1), ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, (SELECT COUNT(*) FROM batch_splits WHERE batch = ?1), ?3, ?4, ?5, ?6) RETURNING seq",
                 params![batch as i64, round as i64, t, i64::from(red), why, now_ms as i64],
+                |r| r.get(0),
             )
-            .map(|_| ())
         })
     }
 
@@ -8010,6 +8037,13 @@ pub fn rank_slowest(
     all.sort_by_key(|b| std::cmp::Reverse(b.median_ms));
     all.truncate(limit);
     all
+}
+
+fn batch_red_test_details(c: &Connection, batch: u64) -> rusqlite::Result<Vec<String>> {
+    let mut st =
+        c.prepare("SELECT detail FROM batch_red_tests WHERE batch = ?1 ORDER BY suite, name")?;
+    let rows = st.query_map([batch as i64], |r| r.get(0))?;
+    rows.collect()
 }
 
 /// The key of a batch's tasks in `batch_runs`: `id@head`, sorted by id, comma separated.
