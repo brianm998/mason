@@ -2236,7 +2236,7 @@ pub const CONFIG_FAILED_PREFIX: &str = "landing failed: landing is not configure
 /// MASON's own project: tasks an older build failed with a refused landing configuration go
 /// back to landing once a build that reads the file is running (#2852). Once per refusal.
 fn requeue_config_failed(d: &Arc<Daemon>, pid: ProjectId) {
-    if !crate::proposals::self_project(d).is_some_and(|(p, _)| p == pid) {
+    if crate::proposals::self_project(d).is_none_or(|(p, _)| p != pid) {
         return;
     }
     if !d.landing.lock().config_swept.insert(pid) {
