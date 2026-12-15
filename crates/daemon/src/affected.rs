@@ -153,6 +153,16 @@ pub(crate) fn ignorable(path: &str) -> bool {
         || path == crate::scope::SMOKE_FILE
 }
 
+/// Does the map record a test reading `path`, or a binary whose build included it? A path that
+/// [`ignorable`] says no test reads is still selected for when it does.
+pub(crate) fn map_knows(cov: Option<&CoverageMap>, path: &str) -> bool {
+    let Some(c) = cov else {
+        return false;
+    };
+    c.inputs.values().any(|i| i.contains(path))
+        || (c.reads_measured && c.bins.keys().any(|b| !c.tests_reading(b, path).is_empty()))
+}
+
 /// Does a change touch only paths no cargo test of ours reads ([`ignorable`])? Empty: no.
 pub fn reads_none(paths: &[String]) -> bool {
     !paths.is_empty() && paths.iter().all(|p| ignorable(p))
@@ -940,7 +950,7 @@ pub(crate) fn select_inner(
         .filter_map(|t| Some((t.src.clone(), dir_target(t, files, read)?)))
         .collect();
     for path in changed {
-        if ignorable(path) {
+        if ignorable(path) && !map_knows(cov, path) {
             continue;
         }
         if reaches_all(path, named) {
@@ -967,6 +977,19 @@ pub(crate) fn select_inner(
             (Old::Absent, true) => Some(crate::covtext::compare(None, after.as_deref())),
             (Old::Text(t), true) => Some(crate::covtext::compare(Some(t), after.as_deref())),
         };
+        // What a binary's compilation read (`include_str!`) reaches all of it, whichever crate
+        // it is in.
+        for (p, id, _) in cov.iter().flat_map(|_| &all_bins) {
+            if cov
+                .and_then(|c| c.inputs.get(id.as_str()))
+                .is_some_and(|i| i.contains(path))
+            {
+                acc.entry(id.clone())
+                    .or_default()
+                    .run_whole(format!("`{path}` is read when it is built"));
+                whole_pkgs.insert(p.name.as_str());
+            }
+        }
         if change.as_ref().is_some_and(|c| c.is_nothing()) {
             continue;
         }
@@ -1200,17 +1223,10 @@ pub(crate) fn select_inner(
                     opened.extend(c.tests_reading(id, &parent));
                 }
                 picked.extend(opened.iter().copied());
-            } else if !is_rs && !is_new {
+            } else if !is_rs && !is_new && !ignorable(path) {
                 a.run_whole(format!(
                     "`{path}` is not Rust and the map has no record of which files tests open"
                 ));
-            }
-            // What the binary's compilation read (`include_str!`) reaches all of it.
-            if !is_rs && c.inputs.get(id.as_str()).is_some_and(|i| i.contains(path)) {
-                a.run_whole(format!("`{path}` is read when it is built"));
-                if let Some(p) = owner_pkg {
-                    whole_pkgs.insert(p.name.as_str());
-                }
             }
             if !near.is_empty() {
                 a.because("changed functions", near.iter().map(|t| t.to_string()));
@@ -3008,6 +3024,78 @@ mod tests {
             .insert("leaf/lib".into(), BTreeSet::from([data.to_string()]));
         let r = fx.lines(&[data], Some(&map));
         assert!(r.contains(&"-p leaf".to_string()), "{r:?}");
+    }
+
+    #[test]
+    fn an_included_toml_listed_in_inputs_runs_that_binary_whole() {
+        let fx = Fx::new();
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let p = ".mason/rules/a.toml";
+        map.inputs
+            .insert("leaf/lib".into(), BTreeSet::from([p.to_string()]));
+        let r = fx.lines(&[p], Some(&map));
+        assert!(r.contains(&"-p leaf".to_string()), "{r:?}");
+        let mut none = fx.map();
+        none.reads_measured = true;
+        assert!(fx.lines(&[p], Some(&none)).is_empty());
+    }
+
+    #[test]
+    fn a_changed_rs_in_another_binarys_inputs_runs_it_whole() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let inc = "crates/top/src/lib.rs";
+        map.inputs
+            .insert("leaf/lib".into(), BTreeSet::from([inc.to_string()]));
+        let before = fx.lines(&[inc], Some(&map));
+        let edited = format!("{}\n// x\n", fx.base[inc]);
+        fx.edit(inc, &edited);
+        let r = fx.lines(&[inc], Some(&map));
+        assert!(
+            r.contains(&"-p leaf".to_string()),
+            "{r:?} (before: {before:?})"
+        );
+    }
+
+    #[test]
+    fn a_doc_or_exit_script_that_a_test_reads_picks_it_and_others_pick_nothing() {
+        let mut fx = Fx::new();
+        for p in [
+            "docs/guide.md",
+            "docs/other.md",
+            "scripts/exit/s1.sh",
+            "scripts/exit/s2.sh",
+        ] {
+            fx.base.insert(p.into(), "a".into());
+            fx.files.insert(p.into(), "b".into());
+        }
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let reads = BTreeSet::from([
+            "docs/guide.md".to_string(),
+            "scripts/exit/s1.sh".to_string(),
+        ]);
+        map.insert_test(
+            "leaf/other",
+            "t_other",
+            &BTreeSet::from(["crates/leaf/tests/other.rs::t_other".to_string()]),
+            &reads,
+        );
+        for p in ["docs/guide.md", "scripts/exit/s1.sh"] {
+            let r = fx.lines(&[p], Some(&map));
+            assert!(r.iter().any(|l| l.contains("leaf")), "{p}: {r:?}");
+        }
+        for p in ["docs/other.md", "scripts/exit/s2.sh"] {
+            assert!(fx.lines(&[p], Some(&map)).is_empty(), "{p}");
+        }
+    }
+
+    #[test]
+    fn without_a_map_docs_are_still_read_by_no_test() {
+        assert!(reads_none(&["docs/x.md".to_string()]));
+        assert!(!map_knows(None, "docs/x.md"));
     }
 
     #[test]
