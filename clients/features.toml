@@ -463,6 +463,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.github-links]
+description = "Every live GitHub run of a landing batch or a task has a clickable link: suites, CI (also while queued), PRs, and the runners page while a run waits for a runner unit; task cards carry a GitHub chip"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose task follows this Swift one (stage 2835)"
+android_reason = "Not in the Android phone app yet: it has no landing batch or task card screens for it"
+
 [feature.landing-batch-size]
 description = "Every batch shows its size at the top, '12 tasks' ('1 task' for one): the card header, the batch page and the Batches lines count the tasks the batch formed with, not the ones still in flight"
 swift = "done"
