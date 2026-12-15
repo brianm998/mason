@@ -640,6 +640,8 @@ enum Meta {
     /// with the kernel: there is no lock to find.
     Host {
         dir: PathBuf,
+        /// The step run the host's command belongs to, when its record says (#2399).
+        run: Option<u64>,
     },
     /// The GitHub runner units of a remote run that outlived the daemon that started it (#700).
     /// Counted as held until the run's record says it has ended (`record`), or the run's own
@@ -664,6 +666,12 @@ struct State {
     /// its cap: shown as waiting, not counted, until they fit or start (#2520).
     adopt_waiting: Vec<crate::remote::RemoteHold>,
     by_task: HashMap<TaskId, u64>,
+    /// Devices the command of an adopted host is on, locked again here by host directory
+    /// (#2399): nobody else is given one while the host's command runs.
+    host_devices: HashMap<PathBuf, Vec<mason_devices::lease::DeviceLease>>,
+    /// Adopted host entries a recovered step took over: its lease owns them now, and
+    /// releases them; the sweep for ended hosts leaves them alone.
+    host_owned: HashSet<u64>,
     /// The task a `mason run` lease was opened for, when it names one.
     lease_tasks: HashMap<u64, TaskId>,
     /// Requests that keep a lease their own caller holds from being released until they end
@@ -1347,6 +1355,8 @@ impl Broker {
                 taken_over: Vec::new(),
                 adopt_waiting: Vec::new(),
                 by_task: HashMap::new(),
+                host_devices: HashMap::new(),
+                host_owned: HashSet::new(),
                 fixed,
                 pools,
                 gha_ceiling: DEFAULT_GHA_CEILING,
@@ -2674,10 +2684,37 @@ impl Broker {
     /// the machine classes would look free. Each is released when its host's command ends.
     /// Only machine classes the broker knows are counted; the rest are not slots.
     pub fn adopt_hosts(&self, holds: &[crate::hostedcheck::HostHold]) {
+        self.adopt_hosts_with(holds, None);
+    }
+
+    /// [`Broker::adopt_hosts`], and with `leases` the devices each command is on are taken
+    /// again too, so that no other task is given one while it runs (#2399). Returns a line for
+    /// each device that could not be taken: someone else holds it, a conflict to be told.
+    pub fn adopt_hosts_with(
+        &self,
+        holds: &[crate::hostedcheck::HostHold],
+        leases: Option<&Arc<mason_devices::lease::Leases>>,
+    ) -> Vec<String> {
+        let mut conflicts = vec![];
         let mut st = lock(&self.st);
         let now = crate::daemon::now_ms();
         let caps = st.ledger.snapshot().capacity;
         for h in holds {
+            if let Some(leases) = leases {
+                for dev in &h.devices {
+                    match leases.try_take(dev, &format!("{} (from before the restart)", h.label)) {
+                        Some(l) => st.host_devices.entry(h.dir.clone()).or_default().push(l),
+                        None => {
+                            let line = format!(
+                                "device {dev} is in use by the command of {} and cannot be locked again: another process holds it",
+                                h.label
+                            );
+                            tracing::warn!(%line, "host conflict");
+                            conflicts.push(line);
+                        }
+                    }
+                }
+            }
             let amounts: BTreeMap<String, u32> = h
                 .uses
                 .iter()
@@ -2697,8 +2734,67 @@ impl Broker {
                 &format!("{} (from before the restart)", h.label),
                 now,
             );
-            st.meta.insert(id, Meta::Host { dir: h.dir.clone() });
+            st.meta.insert(
+                id,
+                Meta::Host {
+                    dir: h.dir.clone(),
+                    run: h.run,
+                },
+            );
         }
+        conflicts
+    }
+
+    /// The step run `run` of `task` asks for units that a host it started before the restart
+    /// still holds: hand it that adopted entry, with the same ledger id and the same units, as
+    /// its lease, instead of queueing a second request beside its own surviving command
+    /// (#2399). `None` when no running host of that run holds all of `needs` (or `needs` asks for
+    /// the whole machine): the step then asks as any other.
+    pub fn take_over_host(
+        self: &Arc<Self>,
+        task: TaskId,
+        run: u64,
+        needs: &Needs,
+        rank: Rank,
+    ) -> Option<Lease> {
+        use mason_step_host::registry::{status_of, HostState};
+        if needs.exclusive {
+            return None;
+        }
+        let mut st = lock(&self.st);
+        let id = st.meta.iter().find_map(|(id, m)| match m {
+            Meta::Host { dir, run: Some(r) }
+                if *r == run
+                    && !st.host_owned.contains(id)
+                    && matches!(status_of(dir), Ok(s) if s.state == HostState::Running) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })?;
+        let held = st.ledger.holder(id)?;
+        let covered = needs
+            .amounts
+            .iter()
+            .all(|(k, n)| held.needs.amounts.get(k).is_some_and(|h| h >= n));
+        if !covered {
+            return None;
+        }
+        let (amounts, label) = (held.needs.amounts.clone(), held.label.clone());
+        st.host_owned.insert(id);
+        st.by_task.insert(task, id);
+        Some(Lease {
+            b: self.clone(),
+            id,
+            task: Some(task),
+            held: None,
+            amounts,
+            rank,
+            asked_ms: crate::daemon::now_ms(),
+            label,
+            flex: false,
+            exclusive: false,
+        })
     }
 
     /// A debt payment's `gha` units count against the `gha-debt` cap too, as the lease that held
@@ -2997,10 +3093,11 @@ impl Broker {
             .meta
             .iter()
             .filter_map(|(id, m)| match m {
-                Meta::Host { dir } => (!matches!(
-                    status_of(dir),
-                    Ok(s) if s.state == HostState::Running
-                ))
+                Meta::Host { dir, .. } => (!st.host_owned.contains(id)
+                    && !matches!(
+                        status_of(dir),
+                        Ok(s) if s.state == HostState::Running
+                    ))
                 .then_some(*id),
                 _ => None,
             })
@@ -3009,7 +3106,29 @@ impl Broker {
             st.ledger.release(*id);
             st.meta.remove(id);
         }
-        !ended.is_empty()
+        // Devices of a host that ended are let go (a lease that took the host over lets go of
+        // its own when it is released).
+        let owned: HashSet<PathBuf> = st
+            .meta
+            .values()
+            .filter_map(|m| match m {
+                Meta::Host { dir, .. } => Some(dir.clone()),
+                _ => None,
+            })
+            .collect();
+        let gone: Vec<PathBuf> = st
+            .host_devices
+            .keys()
+            .filter(|d| {
+                !owned.contains(*d)
+                    && !matches!(status_of(d), Ok(s) if s.state == HostState::Running)
+            })
+            .cloned()
+            .collect();
+        for d in &gone {
+            st.host_devices.remove(d);
+        }
+        !ended.is_empty() || !gone.is_empty()
     }
 
     /// Record, for the length of one `on_wait` call, what the wait is for. The callback reads
@@ -3702,7 +3821,11 @@ impl Broker {
     fn release(&self, id: u64, task: Option<TaskId>) {
         let mut st = lock(&self.st);
         st.ledger.release(id);
-        st.meta.remove(&id);
+        if let Some(Meta::Host { dir, .. }) = st.meta.remove(&id) {
+            // A lease that took an adopted host over: its units and its devices go together.
+            st.host_devices.remove(&dir);
+        }
+        st.host_owned.remove(&id);
         st.hops.remove(&id);
         st.lease_tasks.remove(&id);
         st.self_waits.remove(&id);
@@ -6051,6 +6174,140 @@ pub(crate) mod tests {
         }
         .write(&hd)
         .unwrap();
+        let mut granted = false;
+        for _ in 0..2000 {
+            if matches!(b.lease_poll(second), LeaseState::Granted { .. }) {
+                granted = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(granted, "{}", b.snapshot());
+        assert_eq!(b.used("test-suite"), 1, "only the second holds it now");
+    }
+
+    fn host_broker(dir: &Path) -> Arc<Broker> {
+        let cfg = ResourceCfg {
+            machine: BTreeMap::from([("test-suite".to_string(), 1), ("compile".to_string(), 2)]),
+            ..Default::default()
+        };
+        Broker::new(
+            dir.join("locks"),
+            dir.join("limits.kv"),
+            &cfg,
+            2,
+            crate::cpu::FakeCpu::new(0),
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_adopted_host_keeps_its_device_from_every_other_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = host_broker(dir.path());
+        let leases = mason_devices::lease::Leases::new(dir.path().join("dev")).unwrap();
+        let hd = fake_host(dir.path(), "t9r4-test", "#9 test", "test-suite=1");
+        let hold = crate::hostholds::HostHold {
+            dir: hd,
+            label: "#9 test".into(),
+            uses: BTreeMap::from([("test-suite".to_string(), 1)]),
+            devices: vec!["emu-1".into()],
+            task: Some(9),
+            run: Some(4),
+            ..Default::default()
+        };
+        let conflicts = b.adopt_hosts_with(&[hold], Some(&leases));
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        assert!(leases.is_held("emu-1"), "the device is locked again");
+        assert!(leases.try_take("emu-1", "#10").is_none());
+        assert!(
+            leases.try_take("emu-2", "#10").is_some(),
+            "only that device"
+        );
+    }
+
+    #[test]
+    fn a_device_someone_else_holds_is_a_host_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = host_broker(dir.path());
+        let leases = mason_devices::lease::Leases::new(dir.path().join("dev")).unwrap();
+        let _other = leases.try_take("emu-1", "someone").unwrap();
+        let hd = fake_host(dir.path(), "t9r4-test", "#9 test", "test-suite=1");
+        let hold = crate::hostholds::HostHold {
+            dir: hd,
+            label: "#9 test".into(),
+            uses: BTreeMap::from([("test-suite".to_string(), 1)]),
+            devices: vec!["emu-1".into()],
+            ..Default::default()
+        };
+        let conflicts = b.adopt_hosts_with(&[hold], Some(&leases));
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(conflicts[0].contains("emu-1"));
+    }
+
+    #[test]
+    fn a_recovered_step_takes_over_its_hosts_units_and_releasing_frees_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = host_broker(dir.path());
+        let leases = mason_devices::lease::Leases::new(dir.path().join("dev")).unwrap();
+        let hd = fake_host(dir.path(), "t9r4-test", "#9 test", "test-suite=1");
+        let hold = crate::hostholds::HostHold {
+            dir: hd.clone(),
+            label: "#9 test".into(),
+            uses: BTreeMap::from([("test-suite".to_string(), 1)]),
+            devices: vec!["emu-1".into()],
+            task: Some(9),
+            run: Some(4),
+            ..Default::default()
+        };
+        b.adopt_hosts_with(&[hold], Some(&leases));
+        assert_eq!(b.used("test-suite"), 1);
+        let rank = Rank::new(false, 5, 2, 10, 1, false);
+        let one = |k: &str| Needs {
+            exclusive: false,
+            amounts: BTreeMap::from([(k.to_string(), 1)]),
+            flex: false,
+        };
+        // Another run's host, a class the host does not hold, and the whole machine: no.
+        assert!(b
+            .take_over_host(TaskId(9), 5, &one("test-suite"), rank)
+            .is_none());
+        assert!(b
+            .take_over_host(TaskId(9), 4, &one("compile"), rank)
+            .is_none());
+        let whole = Needs {
+            exclusive: true,
+            ..one("test-suite")
+        };
+        assert!(b.take_over_host(TaskId(9), 4, &whole, rank).is_none());
+        let lease = b
+            .take_over_host(TaskId(9), 4, &one("test-suite"), rank)
+            .expect("the host's entry becomes the step's lease");
+        assert_eq!(b.used("test-suite"), 1, "the units are counted once");
+        assert_eq!(lease.units().get("test-suite"), Some(&1));
+        assert!(
+            b.take_over_host(TaskId(9), 4, &one("test-suite"), rank)
+                .is_none(),
+            "taken over once"
+        );
+        // The host ends while the lease is held: nothing is given back behind its back.
+        mason_step_host::registry::ExitRecord {
+            code: 0,
+            signal: 0,
+            output_len: 0,
+            ended_ms: 2,
+        }
+        .write(&hd)
+        .unwrap();
+        let second = b.lease_open("second", &BTreeMap::from([("test-suite".to_string(), 1)]));
+        for _ in 0..20 {
+            assert!(matches!(b.lease_poll(second), LeaseState::Waiting { .. }));
+            assert_eq!(b.used("test-suite"), 1);
+        }
+        assert!(leases.is_held("emu-1"), "the lease still owns the device");
+        drop(lease);
+        assert!(!leases.is_held("emu-1"), "releasing frees the device");
         let mut granted = false;
         for _ in 0..2000 {
             if matches!(b.lease_poll(second), LeaseState::Granted { .. }) {

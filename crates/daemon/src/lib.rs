@@ -99,6 +99,7 @@ pub mod health_repeat;
 pub mod holds;
 pub mod hostarchive;
 pub mod hostedcheck;
+pub mod hostholds;
 pub mod hostloss;
 pub mod http;
 pub mod https_credentials;

@@ -1726,6 +1726,18 @@ fn run_hosted_once(
         if !key.is_empty() {
             let _ = std::fs::write(host_key_file(&dir), key);
         }
+        // The device the command is on stays locked for it across a restart (#2399). The units
+        // are the attempt's lease's, which this function is not given: they are not recorded.
+        crate::hostholds::write(&crate::hostholds::HostHold {
+            dir: dir.clone(),
+            label: id.to_string(),
+            devices: crate::hostholds::device_in_command(cmd)
+                .into_iter()
+                .collect(),
+            run: run.map(|r| r.0),
+            step: watch.map(|w| w.name.clone()),
+            ..Default::default()
+        });
     }
     let done = Arc::new(AtomicBool::new(false));
     let why = Arc::new(AtomicU8::new(0)); // 0 none, 1 timed out, 2 skipped, 3 gone

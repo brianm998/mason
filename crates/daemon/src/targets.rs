@@ -61,6 +61,11 @@ impl Targets {
         })
     }
 
+    /// The device locks, for a start that takes again those of commands that kept running.
+    pub fn leases(&self) -> &Arc<Leases> {
+        &self.leases
+    }
+
     pub fn provider(&self) -> &Arc<dyn DeviceProvider> {
         &self.provider
     }
