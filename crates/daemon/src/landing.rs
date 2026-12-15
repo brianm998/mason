@@ -1438,10 +1438,21 @@ fn normalize_error(line: &str) -> String {
     line.split_whitespace()
         .map(|tok| {
             let core = tok.trim_matches(|c: char| "\"'`,;:()".contains(c));
+            // A member's added lines move the line numbers of the same error on the base
+            // (`main.rs:337` in the batch is `main.rs:341` alone), so `:line[:col]` goes too.
+            let mut core = core;
+            while let Some((head, tail)) = core.rsplit_once(':') {
+                if tail.is_empty() || !tail.chars().all(|c| c.is_ascii_digit()) {
+                    break;
+                }
+                core = head;
+            }
             if core.starts_with('/') {
                 let parts: Vec<&str> = core.split('/').filter(|p| !p.is_empty()).collect();
                 let keep = parts.len().saturating_sub(2);
                 parts[keep..].join("/")
+            } else if core.contains('/') || core.ends_with(".rs") {
+                core.to_string()
             } else {
                 tok.to_string()
             }
@@ -15011,6 +15022,20 @@ mod tests {
 /// show. A base red needs a finished, red, matching run of the base alone.
 #[cfg(test)]
 mod base_red_verdict_tests {
+    #[test]
+    fn the_same_error_matches_at_shifted_line_numbers() {
+        assert_eq!(
+            super::normalize_error(
+                "Diff in /home/runner/work/mason/mason/crates/daemon/tests/it/main.rs:337:"
+            ),
+            super::normalize_error("Diff in /Users/x/mason/crates/daemon/tests/it/main.rs:355:"),
+        );
+        assert_ne!(
+            super::normalize_error("Diff in /a/it/main.rs:337:"),
+            super::normalize_error("Diff in /a/it/other.rs:337:"),
+        );
+    }
+
     use super::*;
 
     const HTTP: &str = "Error writing files: failed to resolve mod `http`: file for module found at both \"/home/runner/work/mason/mason/crates/daemon/src/http.rs\" and \"/home/runner/work/mason/mason/crates/daemon/src/http/mod.rs\"";
