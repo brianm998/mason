@@ -157,7 +157,7 @@ fn load_reading(
             (p, Some(s))
         }
         (None, Some(f)) => {
-            let p = crate::cpu::FileCpu(f.into()).busy_pct();
+            let p = crate::cpu::FileCpu(f).busy_pct();
             (p, p.map(|_| "file"))
         }
         (None, None) => {

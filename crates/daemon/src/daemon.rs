@@ -338,7 +338,7 @@ impl Daemon {
         let cpu: Arc<dyn crate::cpu::CpuSource> = match (&cfg.cpu, crate::testcfg::path("cpu_file"))
         {
             (Some(c), _) => c.clone(),
-            (None, Some(f)) => Arc::new(crate::cpu::FileCpu(f.into())),
+            (None, Some(f)) => Arc::new(crate::cpu::FileCpu(f)),
             // The demo shows the same thing every run: the conformance check compares two
             // demo daemons' views, and the machine's own reading differed between them.
             (None, None) if demo => crate::cpu::FakeCpu::new(20),
@@ -355,7 +355,7 @@ impl Daemon {
         let disk: Arc<dyn crate::disk::DiskSource> =
             match (&cfg.disk, crate::testcfg::path("disk_file")) {
                 (Some(s), _) => s.clone(),
-                (None, Some(f)) => Arc::new(crate::disk::FileDisk(f.into())),
+                (None, Some(f)) => Arc::new(crate::disk::FileDisk(f)),
                 (None, None) => Arc::new(crate::disk::Statvfs),
             };
         let disk_every = crate::testcfg::num::<u64>("disk_every_ms")
