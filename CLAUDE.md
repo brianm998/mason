@@ -1,7 +1,7 @@
 # MASON
 
 The "How to work in this repository" footer on every pipeline task still applies (SPDX lines,
-`git commit -s`, fmt/clippy/test/exit scripts, no weakening gates, owner approval for trust files).
+`git commit -s`, fmt/clippy/test (and the exit scripts a task adds), no weakening gates, owner approval for trust files).
 This file adds what sessions keep tripping over.
 
 ## Read code from `origin/develop`
@@ -43,11 +43,11 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   target picks it up automatically.
 - `pgrep -x masond` also matches the daemons MASON's own tests start. Stop a daemon by the pid in
   its `daemon.json`.
-- `run_check` `build` and `unit` never run exit scripts: after adding or editing `scripts/exit/sNNNN.sh`,
+- If you add an exit script: `run_check` `build` and `unit` never run exit scripts: after adding or editing `scripts/exit/sNNNN.sh`,
   run `run_check` name `tests` with `tests: ["sNNNN"]` and get it green before `submit_change`.
-- After adding `scripts/exit/sNNNN.sh`, run `python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv`
+- If you add an exit script: After adding `scripts/exit/sNNNN.sh`, run `python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv`
   and commit the census with the script (the `exit-census` suite fails a script without a row).
-- Don't add a line to `scripts/exit/weights.txt` for a new exit script: unknown scripts weigh 60 and
+- If you add an exit script: Don't add a line to `scripts/exit/weights.txt` for a new exit script: unknown scripts weigh 60 and
   `record-exit-weights.sh` measures them; appending there makes batch-mates conflict.
 - An exit-scripts `FAIL sN (not run: out of time; ...)` is not a failure: run the check again to
   continue (or resubmit unchanged and say so); never rework the change for it, and treat only
@@ -72,9 +72,13 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
 
 - Use `--explored` only when the body really is the plan; such a task starts at develop.
 - Body: one paragraph on the problem, **Cause** with file:line on `origin/develop`, **Change**,
-  **Coordinate**, **Trust** (paths in `PROTECTED`, `crates/daemon/src/protect.rs`), **Tests** (no
-  timing assertions), **Exit test**, then the "How to work in this repository" footer (copy it from
-  `mason task show 54`).
+  **Coordinate**, **Trust** (paths in `PROTECTED`, `crates/daemon/src/protect.rs`), **Tests**
+  (no timing assertions) naming the cargo tests that prove the change (package, target, `--exact`
+  names; a new daemon integration test goes in a new module under `crates/daemon/tests/it/`), and
+  **Exit test** naming the command that runs them: `run_check` name `tests` with `tests: [...]`
+  giving those test names. A `scripts/exit/sNNNN.sh` is the exception, only for what a cargo test
+  cannot do (driving several real binaries, building the clients), and the body says why. End with
+  the "How to work in this repository" footer, copied from `.mason/task-footer.md`.
 - Use `--after` only where two tasks change the same function or one needs the other's result.
 - A body that says to start after #N (in Coordinate or anywhere) must be filed with --after N; MASON does not read the body, and the task otherwise starts at once and fails after three returns to exploring.
 - A task for another project (e.g. `--project star`) uses that project's own format and has no

@@ -86,7 +86,13 @@ name   = "exit"
 suites = ["exit-scripts-landing"]
 
 [on_red]
-ladder = ["rerun-failed", "fix", "blame-by-impact", "bisect"]
+# blame-by-author (2026-12-15): a red whose failing tests only one member added sends that member
+# back at once, before a repair is tried or the batch is split.
+ladder = ["rerun-failed", "blame-by-author", "fix", "blame-by-impact", "bisect"]
+# A red batch may take up to 3 successful repairs; a failed attempt does not count against them
+# and is not repeated on the same red, and at most 3 attempts may fail per batch (2026-12-15).
+fix_attempts = 3
+fix_failures = 3
 
 # A red the ladder could not pin goes to a light LLM session before every task is sent back; it may
 # name one task (or an interacting pair). It names none: every task goes back as before (#2100).
@@ -109,3 +115,7 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_rows  = ["docs/exit-scripts/census.tsv"]
+# Resolver sessions of independent conflicts (disjoint files) run this many at once while a batch
+# forms (task 2818); each resolution is merged in queue order and redone in series if it no
+# longer applies.
+parallel     = 4

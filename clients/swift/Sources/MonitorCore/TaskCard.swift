@@ -117,6 +117,8 @@ public struct TaskCardContent: Equatable, Sendable {
     public var badge: Mason_V1_TaskBadge?
     /// The running cell's count (set by the view from the live bar); shown above the bar from M.
     public var countText = ""
+    /// The GitHub chips of a task waiting on GitHub (`active_github`); empty from an older daemon.
+    public var github: [GithubLink] = []
 
     public init() {}
 
@@ -151,6 +153,7 @@ public struct TaskCardContent: Equatable, Sendable {
         proposal = r.proposal
         testImmune = r.testImmune; diagnosis = r.diagnosis
         badge = r.hasBadge ? r.badge : nil
+        github = GithubLinks.chips(r)
     }
 
     /// From a graph node: its `row` when the daemon sent one, else its own fields (every field

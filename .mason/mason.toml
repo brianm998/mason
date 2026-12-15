@@ -50,7 +50,7 @@ count = 2
 type = "test"
 category = "testing"
 uses = { compile = 1, test-suite = 1 }
-suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts", "fmt", "clippy", "client-conformance"]
+suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census"]
 max_rounds = 3
 on_red = "develop"
 next = "land"
@@ -338,9 +338,11 @@ uses = { compile = 1 }
 # lint errors and five unformatted files landed in two days because neither the batch's tests nor
 # the rebuild of a skipped batch ran them (s521).
 [suite.lint]
-command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml'''
+command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml && echo "lint clean"'''
 parser = "regex"
-pass_regex = '^$'
+# Every check above prints nothing when clean, so the command ends with one result line.
+# '^$' would match no line of a clean run (see windows-check) and judge it vacuous.
+pass_regex = '^lint clean$'
 fail_regex = '^error'
 min_tests = 1
 # Not "unit": [binding.unit] would also bind it to run_check and the test step. No binding
@@ -365,7 +367,9 @@ level = "landing"
 command = "cargo check --workspace --all-targets"
 timeout = "40m"
 parser = "regex"
-pass_regex = '^$'
+# A clean check prints one `Finished` line and nothing blank: '^$' matched nothing, so every
+# green Windows compile was judged vacuous (red). Named by the capture so the case keeps one name.
+pass_regex = '^\s*(Finished) '
 fail_regex = '^error'
 min_tests = 1
 # No binding names this level, so only the landing tier runs it, as with `lint`.
@@ -442,6 +446,7 @@ when = ["development", "test_step"]
 "scripts/install.sh" = []
 "scripts/rustdoc-bootstrap.sh" = ["cargo-workspace"]
 "scripts/test-parallel.py" = ["cargo-workspace"]
+"scripts/rerun-failed.py" = ["cargo-workspace"]
 # The shard runner behind shard_command (s729/#722); cargo test runs through it.
 "scripts/test-shard.py" = ["cargo-workspace"]
 "scripts/spike/**" = []

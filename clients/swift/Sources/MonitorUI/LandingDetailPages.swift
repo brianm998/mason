@@ -66,7 +66,7 @@ struct LandingBatchPage: View {
         }
         if !b.suites.isEmpty {
             section("Suites", folded: true) {
-                ForEach(b.suites, id: \.name) { s in Text(LandingCardText.suite(s)).font(theme.body()) }
+                ForEach(b.suites, id: \.name) { s in SuiteLine(suite: s, font: theme.body()) }
             }
         }
         if b.hasCi {
@@ -75,8 +75,13 @@ struct LandingBatchPage: View {
                     Text(batchCiText(.with { $0.workflows = [wf] }).replacingOccurrences(of: "CI: ", with: ""))
                         .font(theme.body()).foregroundStyle(wf.failed > 0 ? theme.attention : theme.text)
                 }
-                if let url = batchCiURL(b.ci) { WebLink(title: "CI run", url: url) }
+                if let c = GithubLinks.ci(b.ci) { GithubWebLink(link: c) }
             }
+        }
+        let live = GithubLinks.batch(b)
+        let all = GithubLinks.all(Array(d.githubLinks))
+        if !all.isEmpty || !live.isEmpty {
+            section("GitHub") { GithubLinkList(links: all.isEmpty ? live : all) }
         }
         if !d.phases.isEmpty {
             section("Phases", folded: true) { ForEach(Array(d.phases.enumerated()), id: \.offset) { _, p in Text(LandingPages.phaseText(p)).font(theme.body()) } }

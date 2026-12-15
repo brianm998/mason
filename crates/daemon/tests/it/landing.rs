@@ -14,8 +14,10 @@ use support::*;
 
 #[test]
 fn a_batch_of_five_lands_three_defers_the_mate_conflict_and_parks_the_culprit() {
+    // The first batch is full whatever the window; only the lone `t4` batch waits it out. 5 s is
+    // far longer than filing five tasks takes, so the first batch never forms short.
     let w = world(
-        "window = \"30s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        "window = \"5s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
         &[],
     );
     let t1 = w.task("one", &[("x/one.txt", "1")]);
@@ -87,7 +89,7 @@ fn a_batch_of_five_lands_three_defers_the_mate_conflict_and_parks_the_culprit() 
 fn the_red_ladder_blames_by_impact_before_it_bisects() {
     // Only `a/**` impacts alpha, so a red alpha points at the task that touched a/.
     let w = world(
-        "window = \"2s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\", \"beta\"]\n",
+        "window = \"2s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\", \"beta\"]\n",
         &[],
     );
     let t1 = w.task("bee", &[("b/ok.txt", "1")]);
@@ -104,7 +106,7 @@ fn the_red_ladder_blames_by_impact_before_it_bisects() {
 fn a_flaky_red_passes_on_the_rerun() {
     // The suite is red the first time it runs and green after (a marker outside the tree).
     let w = world(
-        "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        "window = \"1s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
         &[],
     );
     let marker = w.s.root.path().join("ran-once");
@@ -183,12 +185,14 @@ fn land_now_skips_the_window_and_force_skips_verification_leaving_debts() {
     // One after the other: a forced red on the base would (rightly) fail the
     // verification of whatever lands after it.
     w.d.store
-        .set_landing_flag(now.0, "now", "owner", 1)
+        .set_landing_flag(now.0, "now", "owner", 1, None, None)
         .unwrap();
     w.d.landing().wake();
     wait_for("land now to land", 90, || w.landed(now));
+    let head =
+        mason_landing::git::rev_parse(&w.s.repo, &format!("mason/scratch/t{}", forced.0)).unwrap();
     w.d.store
-        .set_landing_flag(forced.0, "force", "owner", 1)
+        .set_force_flag(forced.0, "owner", &head, 1, u64::MAX / 2)
         .unwrap();
     w.d.landing().wake();
     wait_for("force to land", 90, || w.landed(forced));
@@ -328,7 +332,7 @@ fn a_base_move_that_would_turn_the_suite_red_lands_the_batch_and_owes_the_suite(
     // lint and the build only (P4): the batch lands without running the suite again, the suite is
     // owed by the task, and the repository lock is not held meanwhile.
     let w = world(
-        "window = \"1s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        "window = \"1s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
         &[],
     );
     let t = w.task("slowly", &[("x/slow.integration", "1")]);
@@ -478,11 +482,14 @@ fn a_batch_whose_testing_was_skipped_is_rebuilt_but_not_retested_when_the_base_m
 }
 
 const LINT_TIER: &str = "window = \"1s\"\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n";
+/// `LINT_TIER` for the tests that file one task.
+pub(crate) const LINT_SOLO: &str =
+    "window = \"1s\"\nmax_size = 1\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n";
 
 #[test]
 fn a_batch_that_is_not_lint_clean_is_parked_with_the_lint_in_its_note() {
     // s521: a lint error landed because neither the tests nor the rebuild ran the linter.
-    let w = world_full(LINT_TIER, &|_| String::new(), &[], "true", false);
+    let w = world_full(LINT_SOLO, &|_| String::new(), &[], "true", false);
     let t = w.task("dirty", &[("x/red.lint", "1")]);
     wait_for("the batch to be sent back", 90, || w.sent_back(t).is_some());
     assert!(
@@ -495,7 +502,7 @@ fn a_batch_that_is_not_lint_clean_is_parked_with_the_lint_in_its_note() {
 
 #[test]
 fn a_lint_clean_batch_lands() {
-    let w = world_full(LINT_TIER, &|_| String::new(), &[], "true", false);
+    let w = world_full(LINT_SOLO, &|_| String::new(), &[], "true", false);
     let t = w.task("clean", &[("x/c.txt", "1")]);
     wait_for("the batch to land", 90, || w.landed(t));
     assert!(w.on_main("x/c.txt"));
@@ -503,7 +510,7 @@ fn a_lint_clean_batch_lands() {
 
 #[test]
 fn a_batch_whose_testing_was_skipped_still_runs_the_lint_check() {
-    let w = world_full(LINT_TIER, &|_| String::new(), &[], "true", true);
+    let w = world_full(LINT_SOLO, &|_| String::new(), &[], "true", true);
     let t = w.task("skipped and dirty", &[("x/red.lint", "1")]);
     w.d.store
         .add_debt(
@@ -532,7 +539,9 @@ fn lint_checks_script(log: &std::path::Path) -> String {
     )
 }
 
-const LINT_AND_BATCH: &str = "window = \"2s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n";
+pub(crate) fn lint_and_batch(tasks: usize) -> String {
+    format!("window = \"2s\"\nmax_size = {tasks}\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n")
+}
 
 #[test]
 fn lint_runs_before_the_batch_suite_and_parks_only_the_task_that_touches_the_file() {
@@ -540,7 +549,7 @@ fn lint_runs_before_the_batch_suite_and_parks_only_the_task_that_touches_the_fil
     let probe = tempfile::tempdir().unwrap();
     let log = probe.path().join("calls");
     let script = lint_checks_script(&log);
-    let w = world(LINT_AND_BATCH, &[("checks.sh", &script)]);
+    let w = world(&lint_and_batch(2), &[("checks.sh", &script)]);
     let bad = w.task("unformatted", &[("x/bad.rs", "fn  main(){}")]);
     let good = w.task("clean", &[("a/ok.txt", "1")]);
     wait_for("the clean task to land", 120, || w.landed(good));
@@ -569,7 +578,7 @@ fn a_coloured_clippy_red_parks_the_task_that_touches_the_file_without_a_split() 
         "#!/bin/sh\nn=\"$1\"\necho \"$n\" >> {}\necho \"1..1\"\nif [ \"$n\" = lint ] && [ -f x/bad.rs ]; then\n  printf '\\033[1m\\033[91merror\\033[0m: x\\n  \\033[1m\\033[94m--> \\033[0mx/bad.rs:3:4\\n'\n  echo \"not ok 1 - lint\"; exit 1\nfi\necho \"ok 1 - $n\"\n",
         log.display()
     );
-    let w = world(LINT_AND_BATCH, &[("checks.sh", &script)]);
+    let w = world(&lint_and_batch(3), &[("checks.sh", &script)]);
     let bad = w.task("borrow", &[("x/bad.rs", "fn main() {}")]);
     let g1 = w.task("one", &[("a/one.txt", "1")]);
     let g2 = w.task("two", &[("a/two.txt", "2")]);
@@ -592,7 +601,7 @@ fn a_guard_line_naming_a_file_one_task_added_parks_that_task_without_a_split() {
         "#!/bin/sh\nn=\"$1\"\necho \"$n\" >> {}\necho \"1..1\"\nif [ \"$n\" = lint ] && [ -f scripts/exit/s1.sh ]; then\n  echo \"scripts/exit/s1.sh: runs swift without testing MASON_SKIP_SWIFT\" >&2\n  echo \"not ok 1 - lint\"; exit 1\nfi\necho \"ok 1 - $n\"\n",
         log.display()
     );
-    let w = world(LINT_AND_BATCH, &[("checks.sh", &script)]);
+    let w = world(&lint_and_batch(3), &[("checks.sh", &script)]);
     let bad = w.task("swift", &[("scripts/exit/s1.sh", "swift test")]);
     let g1 = w.task("one", &[("a/one.txt", "1")]);
     let g2 = w.task("two", &[("a/two.txt", "2")]);
@@ -613,7 +622,7 @@ fn a_lint_red_in_a_file_no_task_touches_is_not_blamed_by_file() {
     let log = probe.path().join("calls");
     let script = lint_checks_script(&log);
     let w = world(
-        LINT_AND_BATCH,
+        &lint_and_batch(1),
         &[("checks.sh", &script), ("y/base.rs", "fn  main(){}")],
     );
     let t = w.task("innocent", &[("a/ok.txt", "1")]);

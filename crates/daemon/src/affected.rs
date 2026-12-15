@@ -153,6 +153,16 @@ pub(crate) fn ignorable(path: &str) -> bool {
         || path == crate::scope::SMOKE_FILE
 }
 
+/// Does the map record a test reading `path`, or a binary whose build included it? A path that
+/// [`ignorable`] says no test reads is still selected for when it does.
+pub(crate) fn map_knows(cov: Option<&CoverageMap>, path: &str) -> bool {
+    let Some(c) = cov else {
+        return false;
+    };
+    c.inputs.values().any(|i| i.contains(path))
+        || (c.reads_measured && c.bins.keys().any(|b| !c.tests_reading(b, path).is_empty()))
+}
+
 /// Does a change touch only paths no cargo test of ours reads ([`ignorable`])? Empty: no.
 pub fn reads_none(paths: &[String]) -> bool {
     !paths.is_empty() && paths.iter().all(|p| ignorable(p))
@@ -821,10 +831,12 @@ fn picks(f: &str, t: &str) -> bool {
 /// 2. A changed function selects the tests the map says ran it; a change outside any function
 ///    (a struct, a const), the tests that ran any function of the file; a path a test opened
 ///    (the map records the tracked files each test opens), the tests that opened it.
-/// 3. A comment or a blank selects nothing by itself. A `mod`/`use`/`extern crate` line, a
+/// 3. A comment or a blank selects nothing by itself. A plain private `use` line (no `pub`, no
+///    attribute, no glob, not `as _`) picks the tests that ran any function of its file
+///    (decision 2636). A `mod`/`pub use`/`extern crate` line, a
 ///    `macro_rules!` or a new source file under `src/` runs its package whole with its
 ///    dependents' test targets (a test target's own file: that target whole), for the map cannot
-///    follow imports or expansions (decision 2335, superseding 1656 rule 3).
+///    follow imports or expansions (decision 2335, superseding 1656 rule 3, and 2636 for plain `use`).
 /// 4. A new file in a test target runs as its module (or its own tests) and the tests that
 ///    listed its directory.
 /// 5. A package's `Cargo.toml` or `build.rs` runs that package whole with its dependents'
@@ -958,7 +970,7 @@ pub(crate) fn select_inner(
         .filter_map(|t| Some((t.src.clone(), dir_target(t, files, read)?)))
         .collect();
     for path in changed {
-        if ignorable(path) {
+        if ignorable(path) && !map_knows(cov, path) {
             continue;
         }
         if reaches_all(path, named) {
@@ -985,6 +997,19 @@ pub(crate) fn select_inner(
             (Old::Absent, true) => Some(crate::covtext::compare(None, after.as_deref())),
             (Old::Text(t), true) => Some(crate::covtext::compare(Some(t), after.as_deref())),
         };
+        // What a binary's compilation read (`include_str!`) reaches all of it, whichever crate
+        // it is in.
+        for (p, id, _) in cov.iter().flat_map(|_| &all_bins) {
+            if cov
+                .and_then(|c| c.inputs.get(id.as_str()))
+                .is_some_and(|i| i.contains(path))
+            {
+                acc.entry(id.clone())
+                    .or_default()
+                    .run_whole(format!("`{path}` is read when it is built"));
+                whole_pkgs.insert(p.name.as_str());
+            }
+        }
         if change.as_ref().is_some_and(|c| c.is_nothing()) {
             continue;
         }
@@ -1008,7 +1033,7 @@ pub(crate) fn select_inner(
         // module's own pick.
         if let (Some(ch), true) = (&change, is_rs) {
             let in_src = rel.as_deref().is_some_and(|r| r.starts_with("src/"));
-            let decl = ch.decls && !(owning.is_some() && ch.mods_added_only);
+            let decl = ch.decls && !ch.uses_only && !(owning.is_some() && ch.mods_added_only);
             let new_src = ch.is_new && owning.is_none() && in_src;
             let why = if decl {
                 Some(format!(
@@ -1186,9 +1211,15 @@ pub(crate) fn select_inner(
                 && change
                     .as_ref()
                     .is_some_and(|ch| ch.residue_new_items && !ch.gone);
-            let outside = change
+            // A plain private `use` line picks the tests that ran any function of its file
+            // (decision 2636).
+            let use_line = change
                 .as_ref()
-                .is_some_and(|ch| (ch.residue && !new_items_only) || ch.gone);
+                .is_some_and(|ch| ch.decls && ch.uses_only && !ch.gone && !ch.is_new);
+            let outside = use_line
+                || change
+                    .as_ref()
+                    .is_some_and(|ch| (ch.residue && !new_items_only) || ch.gone);
             let mut in_file: BTreeSet<&str> = BTreeSet::new();
             let mut why_file = String::new();
             if outside {
@@ -1196,7 +1227,11 @@ pub(crate) fn select_inner(
                     Some((keys, _)) => in_file = c.tests_running(id, keys),
                     None => {
                         in_file = c.tests_in_files(id, &BTreeSet::from([path.clone()]));
-                        why_file = file_wide_why.clone();
+                        why_file = if use_line && file_wide_why.is_empty() {
+                            "a `use` line changed".to_string()
+                        } else {
+                            file_wide_why.clone()
+                        };
                     }
                 }
                 picked.extend(in_file.iter().copied());
@@ -1218,17 +1253,10 @@ pub(crate) fn select_inner(
                     opened.extend(c.tests_reading(id, &parent));
                 }
                 picked.extend(opened.iter().copied());
-            } else if !is_rs && !is_new {
+            } else if !is_rs && !is_new && !ignorable(path) {
                 a.run_whole(format!(
                     "`{path}` is not Rust and the map has no record of which files tests open"
                 ));
-            }
-            // What the binary's compilation read (`include_str!`) reaches all of it.
-            if !is_rs && c.inputs.get(id.as_str()).is_some_and(|i| i.contains(path)) {
-                a.run_whole(format!("`{path}` is read when it is built"));
-                if let Some(p) = owner_pkg {
-                    whole_pkgs.insert(p.name.as_str());
-                }
             }
             if !near.is_empty() {
                 a.because("changed functions", near.iter().map(|t| t.to_string()));
@@ -1239,6 +1267,11 @@ pub(crate) fn select_inner(
                 } else if let Some((_, label)) = &item_keys {
                     format!(
                         "`{label}` changed in `{path}` ({} tests reach code naming it)",
+                        in_file.len()
+                    )
+                } else if use_line && !change.as_ref().is_some_and(|ch| ch.residue) {
+                    format!(
+                        "`{path}`: a `use` line changed ({} tests reach the file)",
                         in_file.len()
                     )
                 } else if !why_file.is_empty() {
@@ -1314,6 +1347,23 @@ pub(crate) fn select_inner(
             a.because("code changed since the map was made", fresh);
         }
     }
+    // Tests the checkout holds that the map has never measured run along with the pick of their
+    // binary (decision 2627). They go in the filter itself, so a budget never drops them.
+    if let Some(c) = cov {
+        for (p, id, _) in &all_bins {
+            let Some(a) = acc.get_mut(id) else { continue };
+            if a.whole || (a.names.is_empty() && a.extras.is_empty()) || !c.covers(id) {
+                continue;
+            }
+            let unmeasured = unmeasured_tests(c, id, p, files, read, &dirs);
+            let fresh: Vec<String> = unmeasured
+                .into_iter()
+                .filter(|t| !a.names.iter().any(|n| picks(n, t)))
+                .collect();
+            a.names.extend(fresh.iter().cloned());
+            a.because(NEVER_MEASURED, fresh);
+        }
+    }
     // The budget: rank the map's impact picks and keep what fits.
     let mut deferred: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(b) = budget {
@@ -1385,10 +1435,15 @@ pub(crate) fn select_inner(
             .why
             .iter()
             .map(|(cause, filters)| {
-                let n = all_tests
-                    .iter()
-                    .filter(|t| filters.iter().any(|f| picks(f, t)))
-                    .count();
+                // Tests the map has never measured are not among its tests: count the filters.
+                let n = if cause == NEVER_MEASURED {
+                    filters.len()
+                } else {
+                    all_tests
+                        .iter()
+                        .filter(|t| filters.iter().any(|f| picks(f, t)))
+                        .count()
+                };
                 (cause.clone(), n)
             })
             .filter(|(_, n)| *n > 0)
@@ -1596,6 +1651,192 @@ fn legacy_stale(
         .filter(|(m, text)| c.mod_hashes.get(m) != Some(&hash_text(text)))
         .map(|(m, _)| format!("{m}::"))
         .collect()
+}
+
+const NEVER_MEASURED: &str = "tests the map has never measured";
+
+/// The tests a binary's sources hold that the map neither lists nor marks pending, as libtest
+/// names (or `module::` for a module of a directory target the map has no test of). Only what
+/// the light scanner names exactly: a library's `src/**/*.rs` and an integration target's files;
+/// binaries, `#[cfg]`-gated modules and files with `macro_rules!` are left to the next map
+/// refresh.
+fn unmeasured_tests(
+    c: &CoverageMap,
+    id: &str,
+    p: &Pkg,
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+    dirs: &BTreeMap<String, DirTarget>,
+) -> Vec<String> {
+    // (file, module path of the file as a prefix with a trailing `::`, or empty)
+    let mut sources: Vec<(String, String)> = vec![];
+    let mut whole_modules: Vec<(String, String)> = vec![];
+    if id == crate::covmap::bin_id(&p.name, "lib", "") {
+        let src = format!("{}/src/", p.dir);
+        for f in files {
+            let Some(rel) = f.strip_prefix(&src).and_then(|r| r.strip_suffix(".rs")) else {
+                continue;
+            };
+            if rel == "main" || rel.starts_with("bin/") {
+                continue;
+            }
+            let rel = rel.strip_suffix("/mod").unwrap_or(rel);
+            let m = if rel == "lib" {
+                String::new()
+            } else {
+                format!("{}::", rel.replace('/', "::"))
+            };
+            sources.push((f.clone(), m));
+        }
+    } else if let Some(t) = p
+        .tests
+        .iter()
+        .find(|t| crate::covmap::bin_id(&p.name, "test", &t.name) == id)
+    {
+        match dirs.get(&t.src) {
+            Some(d) => {
+                sources.push((t.src.clone(), String::new()));
+                for f in files {
+                    if f.ends_with(".rs") && d.module_of(f).is_some() {
+                        let rel = f[d.dir.len() + 1..].trim_end_matches(".rs");
+                        let rel = rel.strip_suffix("/mod").unwrap_or(rel);
+                        sources.push((f.clone(), format!("{}::", rel.replace('/', "::"))));
+                    }
+                }
+                // A module the map holds no test of runs as a module.
+                for (m, _) in &d.mods {
+                    let pre = format!("{m}::");
+                    if !c.tests_of_bin(id).any(|n| n.starts_with(&pre)) {
+                        whole_modules.push((m.clone(), pre));
+                    }
+                }
+            }
+            None => sources.push((t.src.clone(), String::new())),
+        }
+    } else {
+        return vec![];
+    }
+    let first_seg = |prefix: &str| {
+        prefix
+            .split_inclusive("::")
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let empty: BTreeSet<&str> = whole_modules.iter().map(|(_, p)| p.as_str()).collect();
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for (f, prefix) in &sources {
+        let module = first_seg(prefix);
+        let Some(names) = read(f).and_then(|t| scannable_tests(&t)) else {
+            continue;
+        };
+        if empty.contains(module.as_str()) {
+            if !names.is_empty() {
+                out.insert(module);
+            }
+            continue;
+        }
+        for n in names {
+            let name = format!("{prefix}{n}");
+            let key = crate::covmap::test_key(id, &name);
+            if !c.has_test(&key) && !c.pending.contains(&key) {
+                out.insert(name);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The tests of one file by name inside the file (`tests::name` for a test in an inline
+/// `mod tests`). `None` when the file cannot be scanned exactly: `macro_rules!`, or a `mod`
+/// carrying a `#[cfg]` other than `cfg(test)`.
+fn scannable_tests(text: &str) -> Option<Vec<String>> {
+    if text.contains("macro_rules!") {
+        return None;
+    }
+    let code = crate::covtext::code_lines(text);
+    let unstr = |l: &str| -> String {
+        let mut out = String::new();
+        let mut in_s = false;
+        let mut esc = false;
+        for ch in l.chars() {
+            if in_s {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_s = false;
+                }
+            } else if ch == '"' {
+                in_s = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    };
+    // The inline modules around each line: (name, brace depth outside it).
+    let mut stack: Vec<(String, i32)> = vec![];
+    let mut depth = 0i32;
+    let mut enclosing: Vec<String> = vec![];
+    for (i, l) in code.iter().enumerate() {
+        enclosing.push(stack.iter().map(|(n, _)| format!("{n}::")).collect());
+        let t = l.trim();
+        let decl = t
+            .strip_prefix("pub(crate) ")
+            .or_else(|| t.strip_prefix("pub "))
+            .unwrap_or(t);
+        if let Some(name) = decl
+            .strip_prefix("mod ")
+            .and_then(|r| r.strip_suffix('{'))
+            .map(str::trim)
+        {
+            let mut k = i;
+            while k > 0 && code[k - 1].trim().starts_with("#[") {
+                let a = code[k - 1].trim();
+                if a.starts_with("#[cfg(") && a != "#[cfg(test)]" {
+                    return None;
+                }
+                k -= 1;
+            }
+            stack.push((name.to_string(), depth));
+        }
+        for ch in unstr(l).chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    while stack.last().is_some_and(|(_, d)| *d >= depth) {
+                        stack.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = vec![];
+    for (name, line, _) in fn_spans(text) {
+        let line = line as usize;
+        let mut k = line - 1;
+        let mut is_test = false;
+        while k > 0 {
+            let above = code[k - 1].trim();
+            if above.starts_with("#[") {
+                let inner = above.trim_start_matches("#[");
+                let path = inner.split(['(', ']', '=']).next().unwrap_or("").trim();
+                is_test |= path == "test" || path.ends_with("::test");
+            } else if !above.is_empty() {
+                break;
+            }
+            k -= 1;
+        }
+        if is_test {
+            let m = enclosing.get(line - 1).cloned().unwrap_or_default();
+            out.push(format!("{m}{name}"));
+        }
+    }
+    Some(out)
 }
 
 /// `-p pkg --lib --bins --test a --test b` for each package, in name order. Doc tests go in a
@@ -2195,15 +2436,58 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_use_line_runs_the_package_whole() {
+    fn a_changed_plain_use_line_picks_the_tests_of_its_file() {
         let mut fx = Fx::new();
-        fx.base
-            .insert("crates/leaf/src/lib.rs".into(), "use a::X;\n".into());
-        fx.files
-            .insert("crates/leaf/src/lib.rs".into(), "use b::X;\n".into());
+        let shapes = fx.base["crates/leaf/src/shapes.rs"].clone();
+        fx.base.insert(
+            "crates/leaf/src/shapes.rs".into(),
+            format!("use a::X;\n{shapes}"),
+        );
+        fx.files.insert(
+            "crates/leaf/src/shapes.rs".into(),
+            format!("use b::X;\n{shapes}"),
+        );
         let map = fx.map();
-        let r = fx.lines(&["crates/leaf/src/lib.rs"], Some(&map));
-        assert_eq!(r, LEAF_WHOLE);
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
+        assert_ne!(r, LEAF_WHOLE);
+        let joined = r.join("\n");
+        assert!(joined.contains("area_works"), "{joined}");
+        assert!(
+            joined.contains("t_own") || joined.contains("--test own"),
+            "{joined}"
+        );
+        assert!(!joined.contains("zzz_works"), "{joined}");
+    }
+
+    #[test]
+    fn pub_use_glob_and_as_underscore_still_run_the_package_whole() {
+        for (a, b) in [
+            ("pub use a::X;\n", "pub use b::X;\n"),
+            ("use a::X;\n", "use a::*;\n"),
+            ("use a::X;\n", "use a::X as _;\n"),
+            ("use a::X;\n", "#[cfg(x)]\nuse a::X;\n"),
+        ] {
+            let mut fx = Fx::new();
+            fx.base.insert("crates/leaf/src/lib.rs".into(), a.into());
+            fx.files.insert("crates/leaf/src/lib.rs".into(), b.into());
+            let map = fx.map();
+            let r = fx.lines(&["crates/leaf/src/lib.rs"], Some(&map));
+            assert_eq!(r, LEAF_WHOLE, "{a:?} -> {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_use_change_in_a_file_the_map_does_not_know_runs_whole() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.base
+            .insert("crates/leaf/src/ghost.rs".into(), "use a::X;\n".into());
+        fx.files
+            .insert("crates/leaf/src/ghost.rs".into(), "use b::X;\n".into());
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/ghost.rs"], Some(&map)),
+            LEAF_WHOLE
+        );
     }
 
     #[test]
@@ -2540,6 +2824,172 @@ mod tests {
         );
     }
 
+    const FRESH_RS: &str =
+        "pub fn f() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn added_later() {}\n}\n";
+
+    /// The checkout holds `fresh.rs` with a test the map never measured.
+    fn with_fresh() -> (Fx, CoverageMap) {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        for m in [&mut fx.base, &mut fx.files] {
+            m.insert("crates/leaf/src/fresh.rs".into(), FRESH_RS.into());
+        }
+        fx.edit(
+            "crates/leaf/src/other_mod.rs",
+            &fx.base["crates/leaf/src/other_mod.rs"].replace("3;", "33;"),
+        );
+        (fx, map)
+    }
+
+    fn select_opts(
+        fx: &Fx,
+        changed: &[&str],
+        map: &CoverageMap,
+        budget: Option<&Budget>,
+        by_item: bool,
+    ) -> Pick {
+        let changed: Vec<String> = changed.iter().map(|s| s.to_string()).collect();
+        let files: Vec<String> = fx.files.keys().cloned().collect();
+        let old = |p: &str| match fx.base.get(p) {
+            Some(t) => Old::Text(t.clone()),
+            None => Old::Absent,
+        };
+        select_inner(
+            &fx.pkgs,
+            &changed,
+            &files,
+            &|p| fx.files.get(p).cloned(),
+            &old,
+            "cargo test",
+            Some(map),
+            budget,
+            true,
+            by_item,
+        )
+    }
+
+    fn notes_text(g: &BTreeMap<String, Group>) -> String {
+        g.values()
+            .flat_map(|g| g.picks.iter().map(|p| p.line("c")))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_test_the_map_never_measured_runs_with_the_pick_of_its_binary() {
+        let (fx, map) = with_fresh();
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/other_mod.rs"], Some(&map)),
+            vec!["-p leaf --lib -- fresh::tests::added_later other_mod::tests::zzz_works"]
+        );
+        let Pick::Some(g) = select_opts(&fx, &["crates/leaf/src/other_mod.rs"], &map, None, false)
+        else {
+            panic!("expected a selection");
+        };
+        let why = notes_text(&g);
+        assert!(why.contains("tests the map has never measured"), "{why}");
+    }
+
+    #[test]
+    fn a_binary_the_change_does_not_reach_does_not_run_its_unmeasured_tests() {
+        let (mut fx, map) = with_fresh();
+        for m in [&mut fx.base, &mut fx.files] {
+            m.insert(
+                "crates/top/tests/plain.rs".into(),
+                "#[test]\nfn t_plain() {}\n#[test]\nfn t_new() {}\n".into(),
+            );
+        }
+        let r = fx.lines(&["crates/leaf/src/other_mod.rs"], Some(&map));
+        assert!(
+            !r.iter().any(|l| l.contains("t_new") || l.contains("top")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn measured_and_pending_tests_are_not_named_twice() {
+        let (fx, mut map) = with_fresh();
+        map.pending
+            .insert("leaf/lib/fresh::tests::added_later".into());
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/other_mod.rs"], Some(&map)),
+            vec!["-p leaf --lib -- fresh::tests::added_later other_mod::tests::zzz_works"]
+        );
+        let Pick::Some(g) = select_opts(&fx, &["crates/leaf/src/other_mod.rs"], &map, None, false)
+        else {
+            panic!("expected a selection");
+        };
+        assert!(!notes_text(&g).contains("never measured"));
+        map.pending.clear();
+        map.insert_test(
+            "leaf/lib",
+            "fresh::tests::added_later",
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/other_mod.rs"], Some(&map)),
+            vec!["-p leaf --lib -- other_mod::tests::zzz_works"]
+        );
+    }
+
+    #[test]
+    fn unmeasured_tests_of_a_directory_target_carry_their_module() {
+        let mut fx = with_dir();
+        let map = with_dir_map(&fx);
+        for (p, t) in [
+            ("crates/top/tests/it/main.rs", "mod a;\nmod b;\nmod c;\n"),
+            (
+                "crates/top/tests/it/a.rs",
+                "#[test]\nfn one() {\n    leaf::shapes::area();\n}\n#[test]\nfn three() {}\n",
+            ),
+            ("crates/top/tests/it/c.rs", "#[test]\nfn four() {}\n"),
+        ] {
+            fx.base.insert(p.into(), t.into());
+            fx.files.insert(p.into(), t.into());
+        }
+        fx.edit("crates/leaf/src/shapes.rs", SHAPES_AREA_5);
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
+        let it = r.iter().find(|l| l.contains("--test it -- ")).expect("it");
+        assert!(it.ends_with("a::one a::three c::"), "{it}");
+    }
+
+    #[test]
+    fn unmeasured_tests_stay_in_the_filter_whatever_the_budget() {
+        let (fx, map) = with_fresh();
+        let b = budget(0, &[], &[]);
+        let Pick::Some(g) = select_opts(
+            &fx,
+            &["crates/leaf/src/other_mod.rs"],
+            &map,
+            Some(&b),
+            false,
+        ) else {
+            panic!("expected a selection");
+        };
+        let r = render(&g);
+        assert!(
+            r.iter().any(|l| l.contains("fresh::tests::added_later")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn by_item_off_and_on_name_the_same_unmeasured_tests() {
+        let (fx, map) = with_fresh();
+        let mut seen = vec![];
+        for by_item in [false, true] {
+            let Pick::Some(g) =
+                select_opts(&fx, &["crates/leaf/src/other_mod.rs"], &map, None, by_item)
+            else {
+                panic!("expected a selection");
+            };
+            seen.push(render(&g));
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert!(seen[0][0].contains("fresh::tests::added_later"), "{seen:?}");
+    }
+
     #[test]
     fn long_filter_lists_become_module_prefixes() {
         let all_names: Vec<String> = (0..6)
@@ -2652,6 +3102,78 @@ mod tests {
             .insert("leaf/lib".into(), BTreeSet::from([data.to_string()]));
         let r = fx.lines(&[data], Some(&map));
         assert!(r.contains(&"-p leaf".to_string()), "{r:?}");
+    }
+
+    #[test]
+    fn an_included_toml_listed_in_inputs_runs_that_binary_whole() {
+        let fx = Fx::new();
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let p = ".mason/rules/a.toml";
+        map.inputs
+            .insert("leaf/lib".into(), BTreeSet::from([p.to_string()]));
+        let r = fx.lines(&[p], Some(&map));
+        assert!(r.contains(&"-p leaf".to_string()), "{r:?}");
+        let mut none = fx.map();
+        none.reads_measured = true;
+        assert!(fx.lines(&[p], Some(&none)).is_empty());
+    }
+
+    #[test]
+    fn a_changed_rs_in_another_binarys_inputs_runs_it_whole() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let inc = "crates/top/src/lib.rs";
+        map.inputs
+            .insert("leaf/lib".into(), BTreeSet::from([inc.to_string()]));
+        let before = fx.lines(&[inc], Some(&map));
+        let edited = format!("{}\n// x\n", fx.base[inc]);
+        fx.edit(inc, &edited);
+        let r = fx.lines(&[inc], Some(&map));
+        assert!(
+            r.contains(&"-p leaf".to_string()),
+            "{r:?} (before: {before:?})"
+        );
+    }
+
+    #[test]
+    fn a_doc_or_exit_script_that_a_test_reads_picks_it_and_others_pick_nothing() {
+        let mut fx = Fx::new();
+        for p in [
+            "docs/guide.md",
+            "docs/other.md",
+            "scripts/exit/s1.sh",
+            "scripts/exit/s2.sh",
+        ] {
+            fx.base.insert(p.into(), "a".into());
+            fx.files.insert(p.into(), "b".into());
+        }
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let reads = BTreeSet::from([
+            "docs/guide.md".to_string(),
+            "scripts/exit/s1.sh".to_string(),
+        ]);
+        map.insert_test(
+            "leaf/other",
+            "t_other",
+            &BTreeSet::from(["crates/leaf/tests/other.rs::t_other".to_string()]),
+            &reads,
+        );
+        for p in ["docs/guide.md", "scripts/exit/s1.sh"] {
+            let r = fx.lines(&[p], Some(&map));
+            assert!(r.iter().any(|l| l.contains("leaf")), "{p}: {r:?}");
+        }
+        for p in ["docs/other.md", "scripts/exit/s2.sh"] {
+            assert!(fx.lines(&[p], Some(&map)).is_empty(), "{p}");
+        }
+    }
+
+    #[test]
+    fn without_a_map_docs_are_still_read_by_no_test() {
+        assert!(reads_none(&["docs/x.md".to_string()]));
+        assert!(!map_knows(None, "docs/x.md"));
     }
 
     #[test]

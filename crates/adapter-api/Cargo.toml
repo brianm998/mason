@@ -14,6 +14,7 @@ workspace = true
 mason-workspace-hack = { path = "../workspace-hack" }
 mason-platform = { path = "../platform" }
 base64 = "0.22"
+libc = "0.2"
 ring = "0.17"
 serde_json = "1.0.154"
 tracing = "0.1.44"

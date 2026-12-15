@@ -311,10 +311,31 @@ impl Daemon {
         self.queued_wait(w, t).map(|(text, _)| text)
     }
 
+    /// [`Self::queued_wait_text`] through a build's [`crate::selfguard::NightlyCache`].
+    pub fn queued_wait_text_in(
+        &self,
+        w: &World,
+        t: &Task,
+        nightly: Option<&crate::selfguard::NightlyCache>,
+    ) -> Option<String> {
+        self.queued_wait_in(w, t, nightly).map(|(text, _)| text)
+    }
+
     /// [`Self::queued_wait_text`], with the task the file hold holds it for when that sentence
     /// is the one shown (#2253): the task graph draws the edge from the same answer, so the
     /// arrow and the words never disagree, and `file_hold` is asked once.
     pub fn queued_wait(&self, w: &World, t: &Task) -> Option<(String, Option<TaskId>)> {
+        self.queued_wait_in(w, t, None)
+    }
+
+    /// [`Self::queued_wait`], with the nightly hold's store reads taken through `nightly` (one
+    /// view build shares one, so each project is read once).
+    pub fn queued_wait_in(
+        &self,
+        w: &World,
+        t: &Task,
+        nightly: Option<&crate::selfguard::NightlyCache>,
+    ) -> Option<(String, Option<TaskId>)> {
         use mason_core::{Activity, WaitReason};
         if t.state != State::Queued || !matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
             return None;
@@ -324,7 +345,9 @@ impl Daemon {
         {
             return Some((crate::agentbin::wait_sentence(&why), None));
         }
-        if let Some(why) = crate::selfguard::nightly_hold_of(self, t, crate::daemon::now_ms()) {
+        if let Some(why) =
+            crate::selfguard::nightly_hold_in(self, t, crate::daemon::now_ms(), nightly)
+        {
             return Some((why, None));
         }
         if let Some((n, limit)) = self.check_hold(w, t) {

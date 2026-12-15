@@ -480,9 +480,21 @@ pub fn forget_child(pid: u32) {
 /// on stderr: `mason-world-hung <held_ms> <test> killed after <s> s`. Returns how many tests
 /// it killed. A holder with no daemon recorded has nothing to kill and is left alone.
 pub fn kill_hung(max: Duration) -> usize {
+    use std::io::Write;
+    let hung = kill_hung_quietly(max);
+    let mut err = std::io::stderr();
+    for (held, test) in &hung {
+        let _ = writeln!(err, "{}", hung_line(held.as_millis(), test, held.as_secs()));
+    }
+    hung.len()
+}
+
+/// [`kill_hung`] without the stderr line: each killed test with how long it held its world.
+/// For a test of the killing itself, run inside the suite: a real `mason-world-hung` line in
+/// the suite's output names a hung test and turns the whole run red.
+pub fn kill_hung_quietly(max: Duration) -> Vec<(Duration, String)> {
     use nix::sys::signal::{kill, killpg, Signal};
     use nix::unistd::Pid;
-    use std::io::Write;
     let mut hung = vec![];
     for w in watched().iter_mut() {
         let held = w.since.elapsed();
@@ -497,11 +509,7 @@ pub fn kill_hung(max: Duration) -> usize {
         }
         hung.push((held, w.test.clone()));
     }
-    let mut err = std::io::stderr();
-    for (held, test) in &hung {
-        let _ = writeln!(err, "{}", hung_line(held.as_millis(), test, held.as_secs()));
-    }
-    hung.len()
+    hung
 }
 
 /// `mason-world-hung <held_ms> <test> killed after <s> s`

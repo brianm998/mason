@@ -263,6 +263,23 @@ pub struct Reading {
     pub limited_ms: Option<u64>,
     /// Power-limit notices in the kernel log over the last minute (`None`: not followed).
     pub notices_per_min: Option<u32>,
+    /// When the sampler took it (ms since the epoch); 0 for none. A reading older than
+    /// [`STALE_MS`] is missing, and a missing reading is never hot (#2926).
+    pub at_ms: u64,
+}
+
+/// How old a [`Reading`] may be before it counts as missing.
+pub const STALE_MS: u64 = 60_000;
+
+impl Reading {
+    /// This reading as of `now`: itself while fresh, the empty one when it is stale.
+    pub fn fresh(self, now: u64) -> Reading {
+        if self.at_ms == 0 || now.saturating_sub(self.at_ms) > STALE_MS {
+            Reading::default()
+        } else {
+            self
+        }
+    }
 }
 
 /// The samples behind a [`Reading`]. Pure: the sampler thread feeds it the clock.
@@ -337,6 +354,7 @@ impl Tracker {
                     _ => 0,
                 }),
             notices_per_min: None,
+            at_ms: now,
         }
     }
 }
@@ -569,6 +587,24 @@ fn follow_notices(rate: Arc<Mutex<NoticeRate>>, on: Arc<std::sync::atomic::Atomi
         });
 }
 
+/// `pmset -g therm`, killed after ten seconds: a hung `pmset` must not freeze the sampler.
+#[cfg(target_os = "macos")]
+fn pmset_therm() -> Option<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new("/usr/bin/pmset")
+        .args(["-g", "therm"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    // The output is a few lines, far under the pipe's buffer: reading after the wait is safe.
+    crate::schedule::wait_limited(child, std::time::Duration::from_secs(10)).ok()?;
+    let mut t = String::new();
+    out.read_to_string(&mut t).ok()?;
+    Some(t)
+}
+
 /// The real source: `pmset`, the SMC and the kernel's power-limit notices, on threads of their
 /// own.
 #[derive(Debug)]
@@ -590,28 +626,33 @@ impl Sampler {
                     let following = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     follow_notices(notices.clone(), following.clone());
                     loop {
-                        let now = crate::daemon::now_ms();
-                        let speed = std::process::Command::new("/usr/bin/pmset")
-                            .args(["-g", "therm"])
-                            .output()
-                            .ok()
-                            .and_then(|o| parse_speed_limit(&String::from_utf8_lossy(&o.stdout)));
-                        if smc.is_none() {
-                            smc = smc::Smc::open();
-                        }
-                        let die = smc.as_ref().and_then(|s| s.die_c());
-                        let per_min = following
-                            .load(Ordering::SeqCst)
-                            .then(|| notices.lock().ok().map(|mut n| n.per_min(now)))
-                            .flatten();
-                        let limited =
-                            limited_now(smc.as_ref().and_then(|s| s.power_limited()), per_min);
-                        tracker.update(now, speed, die, limited);
-                        if let Ok(mut r) = out.lock() {
-                            *r = Reading {
-                                notices_per_min: per_min,
-                                ..tracker.reading(now)
-                            };
+                        // A panic in one sample leaves the last reading to go stale, which
+                        // reads as missing; the sampler goes on (#2926).
+                        let one = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let now = crate::daemon::now_ms();
+                            let speed = pmset_therm().and_then(|t| parse_speed_limit(&t));
+                            if smc.is_none() {
+                                smc = smc::Smc::open();
+                            }
+                            let die = smc.as_ref().and_then(|s| s.die_c());
+                            let per_min = following
+                                .load(Ordering::SeqCst)
+                                .then(|| notices.lock().ok().map(|mut n| n.per_min(now)))
+                                .flatten();
+                            let limited =
+                                limited_now(smc.as_ref().and_then(|s| s.power_limited()), per_min);
+                            tracker.update(now, speed, die, limited);
+                            if let Ok(mut r) = out.lock() {
+                                *r = Reading {
+                                    notices_per_min: per_min,
+                                    ..tracker.reading(now)
+                                };
+                            }
+                        }));
+                        if one.is_err() {
+                            tracing::error!(
+                                "the thermal sampler panicked; its reading will go stale"
+                            );
                         }
                         std::thread::sleep(std::time::Duration::from_secs(5));
                     }
@@ -621,7 +662,23 @@ impl Sampler {
     }
 
     fn get(&self) -> Reading {
-        self.0.lock().map(|r| *r).unwrap_or_default()
+        self.get_at(crate::daemon::now_ms())
+    }
+
+    /// The reading as of `now`: a stale one is missing, and says so once in the log.
+    fn get_at(&self, now: u64) -> Reading {
+        let r = self.0.lock().map(|r| *r).unwrap_or_default();
+        let f = r.fresh(now);
+        if r.at_ms != 0 && f.at_ms == 0 {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::SeqCst) {
+                tracing::error!(
+                    age_ms = now.saturating_sub(r.at_ms),
+                    "the thermal sampler has gone silent; the heat gate ignores its last reading"
+                );
+            }
+        }
+        f
     }
 }
 
@@ -722,5 +779,28 @@ mod tests {
         assert_eq!(held_low(&s, 59_000, HOLD_MS), Some(40));
         assert_eq!(held_low(&s, 61_000, HOLD_MS), Some(100));
         assert_eq!(held_low(&VecDeque::new(), 0, HOLD_MS), None);
+    }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_hot_reading_is_missing_and_never_hot() {
+        let warm = Reading {
+            speed_pct: Some(10),
+            die_c: Some(99.0),
+            limited_ms: Some(u64::MAX),
+            notices_per_min: Some(50),
+            at_ms: 1_000,
+        };
+        let s = Sampler(Arc::new(Mutex::new(warm)));
+        // Fresh: still hot.
+        assert_eq!(s.get_at(1_000 + 30_000).speed_pct, Some(10));
+        // Older than a minute: the sampler is taken to be dead.
+        let stale = s.get_at(1_000 + STALE_MS + 1);
+        assert_eq!(stale, Reading::default());
+        assert!(hot(stale.speed_pct, stale.die_c, stale.limited_ms, true, 50, 90).is_none());
     }
 }

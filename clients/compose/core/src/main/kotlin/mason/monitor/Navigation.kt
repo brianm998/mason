@@ -22,6 +22,8 @@ sealed class Page {
     data object Settings : Page()
     /** The task dependency graph (#2093). */
     data object Graph : Page()
+    /** Each selected task's state history as bars over time (TIMELINE, #2622). */
+    data object Timeline : Page()
     /** A detail page for one section of home: see [sectionNames]. */
     data class Section(val name: String) : Page()
 
@@ -40,12 +42,13 @@ sealed class Page {
             Health -> "mason://health"
             Settings -> "mason://settings"
             Graph -> "mason://graph"
+            Timeline -> "mason://timeline"
             is Section -> "mason://section/$name"
         }
 
     companion object {
         /** The sections that have a page of their own (`mason://section/<name>`). */
-        val sectionNames = listOf("active_models", "landing", "landed", "queued", "cpu", "disk", "github", "compilation",
+        val sectionNames = listOf("landing", "landed", "queued", "cpu", "disk", "compilation",
             "exploring", "developing", "testing", "review", "needs_attention", "proposed", "failed", "intake")
 
         /** The page for a section of home; `landing` is the existing Landing page. */
@@ -75,6 +78,7 @@ sealed class Page {
                 "health" -> if (rest.isEmpty()) Health else null
                 "settings" -> if (rest.isEmpty()) Settings else null
                 "graph" -> if (rest.isEmpty()) Graph else null
+                "timeline" -> if (rest.isEmpty()) Timeline else null
                 "section" -> rest.singleOrNull()?.let(::sectionPage)
                 else -> null
             }

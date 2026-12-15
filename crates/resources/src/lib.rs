@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// What a holder wants from the machine classes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,7 +68,15 @@ impl std::fmt::Display for TakeError {
 #[derive(Clone, Debug)]
 pub struct Locks {
     dir: PathBuf,
+    /// Open marker files for [`Locks::alive`], so asking again after a pass is one `flock` and
+    /// not an open and a close. They hold no lock (see `alive`); only a descriptor.
+    probes: std::sync::Arc<std::sync::Mutex<BTreeMap<u64, (File, Instant)>>>,
 }
+
+/// How long a marker's descriptor is kept after the last time it was asked about, and how many
+/// are kept at most, so a lease that has ended leaves nothing open for long.
+const PROBE_KEPT: Duration = Duration::from_secs(10);
+const PROBES_MAX: usize = 512;
 
 /// Everything one holder has locked. Dropping it (or the process dying)
 /// releases every lock.
@@ -124,7 +133,10 @@ impl Locks {
     pub fn new(dir: impl Into<PathBuf>) -> io::Result<Locks> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
-        Ok(Locks { dir })
+        Ok(Locks {
+            dir,
+            probes: Default::default(),
+        })
     }
 
     pub fn dir(&self) -> &Path {
@@ -196,22 +208,83 @@ impl Locks {
         })
     }
 
+    /// Remove the `lease-<id>.lock` markers of other boots (an id's high 32 bits are its
+    /// epoch) that nobody holds. A held one belongs to a live old client and stays.
+    /// Returns how many were removed.
+    pub fn sweep_other_epochs(&self, epoch: u64) -> usize {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut n = 0;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(id) = name
+                .strip_prefix("lease-")
+                .and_then(|r| r.strip_suffix(".lock"))
+                .and_then(|r| r.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if id >> 32 == epoch {
+                continue;
+            }
+            if let Ok(Some(_ours)) = lock(&e.path(), true) {
+                if std::fs::remove_file(e.path()).is_ok() {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// Is the holder of this lease still running? True while its marker is
     /// locked. A lease that never locked its marker reads as not alive, so a
     /// caller gives a new grant a moment to take its locks before asking.
     pub fn alive(&self, lease: u64) -> bool {
         let m = self.marker(lease);
         if !m.exists() {
+            self.probes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&lease);
             return false;
         }
-        match lock(&m, true) {
-            Ok(Some(_ours)) => {
-                // We got it, so nobody holds it: the holder is gone.
-                let _ = std::fs::remove_file(&m);
-                false
+        // The kernel is asked every time: a kept descriptor saves the open, never the answer.
+        // `flock` locks belong to an open file description, so this one conflicts with the
+        // holder's exactly as a fresh open would.
+        let kept = {
+            let mut g = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            g.retain(|_, (_, at)| now.duration_since(*at) < PROBE_KEPT);
+            g.remove(&lease).map(|(f, _)| f)
+        };
+        let mut kept = kept;
+        loop {
+            let reused = kept.is_some();
+            let f = match kept.take() {
+                Some(f) => f,
+                None => match open(&m) {
+                    Ok(f) => f,
+                    Err(_) => return true,
+                },
+            };
+            match f.try_lock() {
+                // A kept descriptor may be on a file that has been replaced since, so "free" from
+                // one is not believed: it is asked again on a fresh open of the path.
+                Ok(()) if reused => drop(f),
+                Ok(()) => {
+                    // We got it, so nobody holds it: the holder is gone. Dropping `f` frees it.
+                    let _ = std::fs::remove_file(&m);
+                    return false;
+                }
+                Err(_) => {
+                    let mut g = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.len() < PROBES_MAX {
+                        g.insert(lease, (f, Instant::now()));
+                    }
+                    return true;
+                }
             }
-            Ok(None) => true,
-            Err(_) => true,
         }
     }
 
@@ -268,6 +341,33 @@ mod tests {
             classes: caps(items),
             exclusive,
         }
+    }
+
+    #[test]
+    fn a_marker_of_another_epoch_does_not_block_and_is_swept_when_free() {
+        let d = tempfile::tempdir().unwrap();
+        let old = Locks::new(d.path()).unwrap();
+        let new = Locks::new(d.path()).unwrap();
+        let cap = caps(&[("compile", 2)]);
+        let id1 = (1u64 << 32) | 7;
+        let id2 = (2u64 << 32) | 7;
+        let held = old
+            .take(id1, "old", 1, &want(&[("compile", 1)], false), &cap)
+            .unwrap();
+        // The same counter value in a newer boot locks its own marker.
+        let mine = new
+            .take(id2, "new", 2, &want(&[("compile", 1)], false), &cap)
+            .unwrap();
+        assert!(new.alive(id1) && new.alive(id2));
+        // A held old marker survives the sweep; a free one left behind goes.
+        assert_eq!(new.sweep_other_epochs(2), 0);
+        drop(held);
+        let stale = d.path().join(format!("lease-{}.lock", (1u64 << 32) | 9));
+        std::fs::write(&stale, "").unwrap();
+        assert_eq!(new.sweep_other_epochs(2), 1);
+        assert!(!stale.exists());
+        assert!(new.alive(id2), "the current epoch's marker is untouched");
+        drop(mine);
     }
 
     #[test]
@@ -340,5 +440,56 @@ mod tests {
         assert!(l.alive(1));
         drop(h);
         assert!(!l.alive(1));
+    }
+
+    #[test]
+    fn a_kept_descriptor_never_makes_a_dead_lease_alive_or_a_live_one_dead() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Locks::new(d.path()).unwrap();
+        let cap = caps(&[("compile", 1)]);
+        let h = l
+            .take(1, "#1", 0, &want(&[("compile", 1)], false), &cap)
+            .unwrap();
+        // Asked again and again, each answer is the kernel's.
+        for _ in 0..3 {
+            assert!(l.alive(1));
+        }
+        assert_eq!(l.probes.lock().unwrap().len(), 1, "one descriptor kept");
+        drop(h);
+        assert!(
+            !l.alive(1),
+            "the holder is gone: dead at once, not after a while"
+        );
+        assert!(
+            l.probes.lock().unwrap().is_empty(),
+            "nothing kept for a dead lease"
+        );
+        // The same lease taken again: its new marker is not mistaken for the old, dead one.
+        let h = l
+            .take(1, "#1", 0, &want(&[("compile", 1)], false), &cap)
+            .unwrap();
+        assert!(l.alive(1));
+        assert!(l.alive(1));
+        drop(h);
+        assert!(!l.alive(1));
+    }
+
+    #[test]
+    fn a_descriptor_kept_on_a_replaced_marker_is_not_believed() {
+        let d = tempfile::tempdir().unwrap();
+        let l = Locks::new(d.path()).unwrap();
+        let cap = caps(&[("compile", 1)]);
+        let h = l
+            .take(7, "#7", 0, &want(&[("compile", 1)], false), &cap)
+            .unwrap();
+        assert!(l.alive(7));
+        // The marker is removed behind our back, and the lease takes a new one.
+        drop(h);
+        let h = l
+            .take(7, "#7", 0, &want(&[("compile", 1)], false), &cap)
+            .unwrap();
+        assert!(l.alive(7), "the live holder of the new marker is alive");
+        assert!(l.marker(7).exists(), "and its marker was not reaped");
+        drop(h);
     }
 }

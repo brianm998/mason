@@ -93,15 +93,17 @@ impl Mode {
 pub enum Rung {
     RerunFailed,
     Fix,
+    BlameByAuthor,
     BlameByImpact,
     Bisect,
     Ask,
 }
 
 impl Rung {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::RerunFailed,
         Self::Fix,
+        Self::BlameByAuthor,
         Self::BlameByImpact,
         Self::Bisect,
         Self::Ask,
@@ -111,6 +113,7 @@ impl Rung {
         match self {
             Rung::RerunFailed => "rerun-failed",
             Rung::Fix => "fix",
+            Rung::BlameByAuthor => "blame-by-author",
             Rung::BlameByImpact => "blame-by-impact",
             Rung::Bisect => "bisect",
             Rung::Ask => "ask",
@@ -201,7 +204,12 @@ pub struct LandingConfig {
     pub ladder: Vec<Rung>,
     pub fix_max_lines: usize,
     pub fix_timeout: Duration,
+    /// Successful repairs a batch may take (1 to 5): commits that passed the gate and were
+    /// verified green. A failed attempt does not use this budget (see `fix_failures`).
     pub fix_attempts: usize,
+    /// Failed attempts (refused by the gate, no change, timed out, session failed, still red)
+    /// a batch may spend before the rung stops trying (1 to 5).
+    pub fix_failures: usize,
     /// A command that resolves a merge conflict in the integration worktree:
     /// exit 0 with the conflict resolved and the tree clean, or the task is
     /// ejected. (The resolving agent plugs in here.)
@@ -219,6 +227,9 @@ pub struct LandingConfig {
     /// `[resolve]` (#1674): files a known resolver merges (migrations, sorted lines, append
     /// lists), at the test-step fold and at landing.
     pub resolve: crate::resolve::Resolvers,
+    /// `[resolve] parallel = n` (task 2818): resolver sessions of independent conflicts that
+    /// run at once while a batch forms. 1: one after another.
+    pub resolve_parallel: usize,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
     /// `[resolve] max_deferrals`: batches in a row a task may be deferred for a conflict with
@@ -252,6 +263,9 @@ pub struct LandingConfig {
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
     pub verify: Verify,
+    /// `[plan] predict_jobs` (#2822): the most git processes the background conflict prediction
+    /// runs at once. 0: prediction is off.
+    pub predict_jobs: usize,
     /// Keys this build does not know, skipped by [`parse_lenient`] (a newer MASON's file). Never
     /// set by [`parse`], which refuses them. Each is a sentence for the operator.
     pub ignored: Vec<String>,
@@ -292,12 +306,14 @@ impl Default for LandingConfig {
             ],
             fix_max_lines: 200,
             fix_timeout: Duration::from_secs(25 * 60),
-            fix_attempts: 1,
+            fix_attempts: 3,
+            fix_failures: 3,
             resolver: None,
             agent_resolver: false,
             append_only: vec![],
             json_union: vec![],
             resolve: Default::default(),
+            resolve_parallel: 1,
             max_fold: 3,
             max_deferrals: 2,
             ci_local: Default::default(),
@@ -308,6 +324,7 @@ impl Default for LandingConfig {
             llm_blame: false,
             known_red_max: DEFAULT_KNOWN_RED_MAX,
             verify: Verify::Before,
+            predict_jobs: DEFAULT_PREDICT_JOBS,
             ignored: vec![],
         }
     }
@@ -389,6 +406,9 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 /// The default of `known_red_max`.
 pub const DEFAULT_KNOWN_RED_MAX: usize = 20;
 
+/// The default of `[plan] predict_jobs`.
+pub const DEFAULT_PREDICT_JOBS: usize = 4;
+
 pub const TOP: &[&str] = &[
     "mode",
     "base",
@@ -412,6 +432,7 @@ pub const TOP: &[&str] = &[
     "llm_blame",
     "known_red_max",
     "verify",
+    "plan",
 ];
 
 /// Read a `landing.toml`. `Err` lists every problem, each naming its key.
@@ -540,6 +561,15 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "parallel" {
+                            match rv.as_integer() {
+                                Some(n) if (1..=16).contains(&n) => c.resolve_parallel = n as usize,
+                                _ => p.push(
+                                    "resolve.parallel: must be a whole number from 1 to 16".into(),
+                                ),
+                            }
+                            continue;
+                        }
                         let globs: Option<Vec<String>> = rv.as_array().and_then(|a| {
                             a.iter()
                                 .map(|x| {
@@ -561,12 +591,31 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             "json_union" => c.json_union.extend(g),
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
-                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals"
+                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals, \
+                                 parallel"
                             )),
                         }
                     }
                 }
                 None => p.push("resolve: must be a table".into()),
+            },
+            "plan" => match v.as_table_like() {
+                Some(t) => {
+                    for (pk, pv) in t.iter() {
+                        match pk {
+                            "predict_jobs" => match pv.as_integer() {
+                                Some(n) if (0..=64).contains(&n) => c.predict_jobs = n as usize,
+                                _ => p.push(
+                                    "plan.predict_jobs: must be a whole number from 0 to 64".into(),
+                                ),
+                            },
+                            other => unknown.push(format!(
+                                "plan: unknown key `{other}`; the key is predict_jobs"
+                            )),
+                        }
+                    }
+                }
+                None => p.push("plan: must be a table".into()),
             },
             "tier" => match v.as_array_of_tables() {
                 Some(tables) => {
@@ -698,9 +747,12 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 }
                             },
                             "fix_attempts" => match item.as_integer() {
-                                Some(1) => c.fix_attempts = 1,
-                                Some(2) => c.fix_attempts = 2,
-                                _ => p.push("on_red.fix_attempts: must be 1 or 2".into()),
+                                Some(n @ 1..=5) => c.fix_attempts = n as usize,
+                                _ => p.push("on_red.fix_attempts: must be 1 to 5".into()),
+                            },
+                            "fix_failures" => match item.as_integer() {
+                                Some(n @ 1..=5) => c.fix_failures = n as usize,
+                                _ => p.push("on_red.fix_failures: must be 1 to 5".into()),
                             },
                             // Other keys were always ignored here (the project's own
                             // landing.toml has `llm_blame` under [on_red]); keep that.
@@ -1005,6 +1057,14 @@ mod tests {
     }
 
     #[test]
+    fn predict_jobs_defaults_to_four_and_reads_the_plan_table() {
+        assert_eq!(parse("").unwrap().predict_jobs, 4);
+        assert_eq!(parse("[plan]\npredict_jobs = 0\n").unwrap().predict_jobs, 0);
+        assert!(parse("[plan]\npredict_jobs = -1\n").is_err());
+        assert!(parse("[plan]\nother = 1\n").is_err());
+    }
+
+    #[test]
     fn known_red_max_defaults_to_twenty_and_reads_a_count() {
         assert_eq!(parse("").unwrap().known_red_max, 20);
         assert_eq!(parse("known_red_max = 1\n").unwrap().known_red_max, 1);
@@ -1112,6 +1172,24 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
 "#;
 
     #[test]
+    fn blame_by_author_is_a_rung_that_may_come_before_fix() {
+        assert_eq!(
+            Rung::from_name("blame-by-author"),
+            Some(Rung::BlameByAuthor)
+        );
+        assert_eq!(Rung::BlameByAuthor.name(), "blame-by-author");
+        assert!(!LandingConfig::default()
+            .ladder
+            .contains(&Rung::BlameByAuthor));
+        let config = parse(
+            "[on_red]\nladder = [\"rerun-failed\", \"blame-by-author\", \"fix\", \"blame-by-impact\", \"bisect\"]",
+        )
+        .unwrap();
+        assert_eq!(config.ladder[1], Rung::BlameByAuthor);
+        assert_eq!(config.ladder.len(), 5);
+    }
+
+    #[test]
     fn fix_is_opt_in_and_precedes_blame_and_bisect() {
         assert_eq!(Rung::from_name("fix"), Some(Rung::Fix));
         assert_eq!(Rung::Fix.name(), "fix");
@@ -1126,6 +1204,35 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
             let err = parse(&format!("[on_red]\nladder = [\"{earlier}\", \"fix\"]")).unwrap_err();
             assert!(err.iter().any(|e| e.contains("must precede")));
         }
+    }
+
+    #[test]
+    fn fix_budgets_default_to_three_and_accept_one_to_five() {
+        let config = parse("[on_red]\nladder = [\"fix\"]").unwrap();
+        assert_eq!((config.fix_attempts, config.fix_failures), (3, 3));
+        assert_eq!(LandingConfig::default().fix_attempts, 3);
+        assert_eq!(LandingConfig::default().fix_failures, 3);
+        for n in 1..=5 {
+            let config = parse(&format!(
+                "[on_red]\nladder = [\"fix\"]\nfix_attempts = {n}\nfix_failures = {}",
+                6 - n
+            ))
+            .unwrap();
+            assert_eq!((config.fix_attempts, config.fix_failures), (n, 6 - n));
+        }
+        for bad in [0, 6, -1] {
+            for key in ["fix_attempts", "fix_failures"] {
+                let err =
+                    parse(&format!("[on_red]\nladder = [\"fix\"]\n{key} = {bad}")).unwrap_err();
+                assert!(
+                    err.iter()
+                        .any(|e| e.contains(&format!("on_red.{key}: must be 1 to 5"))),
+                    "{err:?}"
+                );
+            }
+        }
+        let err = parse("[on_red]\nladder = [\"fix\"]\nfix_attempts = \"3\"").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("must be 1 to 5")));
     }
 
     #[test]

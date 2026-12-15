@@ -200,6 +200,9 @@ fn main() {
             "--env-retry-ms" => {
                 cfg.env_retry = Duration::from_millis(val().parse().unwrap_or_else(|_| usage()))
             }
+            "--env-wait-ms" => {
+                cfg.env_wait = Duration::from_millis(val().parse().unwrap_or_else(|_| usage()))
+            }
             "--base-red-poll-ms" => {
                 cfg.base_red_poll = Duration::from_millis(val().parse().unwrap_or_else(|_| usage()))
             }
@@ -241,6 +244,14 @@ fn main() {
     };
     match mason_daemon::config::load_retention_days(&cfg.config_dir) {
         Ok(Some(n)) => cfg.retention_days = n,
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    }
+    match mason_daemon::config::load_force_ttl_h(&cfg.config_dir) {
+        Ok(Some(n)) => cfg.force_ttl = std::time::Duration::from_secs(n.saturating_mul(3600)),
         Ok(None) => {}
         Err(e) => {
             eprintln!("masond: {}: {e}", cfg.config_dir.display());
