@@ -230,7 +230,7 @@ struct SessionTotalLine: View {
         let used = model.home?.sessionsUsed ?? 0
         let limit = model.home?.sessionsLimit ?? 0
         Text("Sessions in use, all providers: \(used) of \(limit)")
-            .font(theme.body()).wraps()
+            .font(theme.body()).fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("sessions")
     }
 }
