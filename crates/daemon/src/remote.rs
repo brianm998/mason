@@ -5372,13 +5372,11 @@ pub fn recent_task_roots(
             None => true,
             Some(id) => match age_of(id) {
                 Some(TaskAge::Open) => true,
-                Some(TaskAge::ClosedAt(at)) => now_ms.saturating_sub(at) < OLD_TASK_AGE_MS,
-                None => e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .is_none_or(|t| now_ms.saturating_sub(t.as_millis() as u64) < OLD_TASK_AGE_MS),
+                Some(TaskAge::ClosedAt(at)) if now_ms.saturating_sub(at) < OLD_TASK_AGE_MS => true,
+                // Closed long ago, or unknown to the World: debt and ledger payments and base
+                // checks still write new records into a landed task's dir, so judge it by its
+                // files.
+                _ => touched_recently(&p, now_ms),
             },
         };
         if keep {
@@ -5386,6 +5384,32 @@ pub fn recent_task_roots(
         }
     }
     out
+}
+
+/// Was `dir`, or any directory directly under it, changed less than [`OLD_TASK_AGE_MS`] ago?
+/// Creating, renaming or removing a file updates its parent's mtime, and a record is always
+/// written by `write_kv` (a temp file renamed over it), so a new or rewritten record makes the
+/// directory holding it fresh. Records sit in the task dir or one subdir below it (`ledger/`,
+/// `suites-*`; the live data has none deeper), so those are the dirs read. A dir that cannot be
+/// read is kept.
+fn touched_recently(dir: &Path, now_ms: u64) -> bool {
+    let fresh = |m: &std::fs::Metadata| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_none_or(|t| now_ms.saturating_sub(t.as_millis() as u64) < OLD_TASK_AGE_MS)
+    };
+    let Ok(m) = std::fs::metadata(dir) else {
+        return true;
+    };
+    if fresh(&m) {
+        return true;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    rd.flatten()
+        .any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.metadata().is_ok_and(|m| fresh(&m)))
 }
 
 /// When the last full walk ran, and what a caller keeps from it.
@@ -6473,7 +6497,12 @@ mod tests {
         for n in ["1", "2", "3", "4", "notes"] {
             std::fs::create_dir(t.path().join(n)).unwrap();
         }
-        let now = 10 * OLD_TASK_AGE_MS;
+        let now = now_ms();
+        // Task 3 is closed long ago and quiet: age its dir, as the days since would have.
+        std::fs::File::open(t.path().join("3"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(10 * 24 * 3600))
+            .unwrap();
         let age = |id: u64| match id {
             1 => Some(TaskAge::Open),
             2 => Some(TaskAge::ClosedAt(now - OLD_TASK_AGE_MS / 2)),
@@ -6499,6 +6528,35 @@ mod tests {
         assert_eq!(recent_task_roots(t.path(), &none, real_now).len(), 1);
         let later = real_now + 3 * OLD_TASK_AGE_MS;
         assert!(recent_task_roots(t.path(), &none, later).is_empty());
+    }
+
+    #[test]
+    fn recent_task_roots_keep_a_closed_task_whose_subdir_has_a_fresh_record() {
+        let t = tempfile::tempdir().unwrap();
+        for n in ["5", "6"] {
+            std::fs::create_dir_all(t.path().join(n).join("ledger")).unwrap();
+        }
+        // Both closed long ago. Age every dir by ten days, then give 6's ledger/ a new record.
+        let real_now = now_ms();
+        let closed = |_: u64| Some(TaskAge::ClosedAt(0));
+        let old = std::time::SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
+        for d in ["5", "5/ledger", "6/ledger", "6"] {
+            std::fs::File::open(t.path().join(d))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(recent_task_roots(t.path(), &closed, real_now).is_empty());
+        let rec = record_path(&t.path().join("6").join("ledger"), "u1");
+        State {
+            ref_name: "mason/run/p/u1".into(),
+            sha: "abc".into(),
+            ..State::default()
+        }
+        .save(&rec);
+        let roots = recent_task_roots(t.path(), &closed, real_now);
+        assert_eq!(roots, vec![t.path().join("6")]);
+        assert!(live_run_refs(&roots).contains("mason/run/p/u1"));
     }
 
     #[test]
