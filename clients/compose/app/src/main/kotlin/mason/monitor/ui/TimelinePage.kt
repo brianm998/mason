@@ -65,8 +65,7 @@ fun TimelineLegend(model: MonitorModel) {
                 Text(TimelineGeometry.stateName(s), style = theme.body(color = if (on) theme.text else theme.muted))
             }
         }
-        Text("Show all", style = theme.body(color = theme.accent),
-            modifier = Modifier.clickable { model.showAllTimelineStates() }.padding(4.dp).testTag(TimelineTags.SHOW_ALL))
+        Link("Show all", modifier = Modifier.padding(4.dp).testTag(TimelineTags.SHOW_ALL)) { model.showAllTimelineStates() }
     }
 }
 
@@ -128,7 +127,7 @@ private fun ColumnScope.TimelineBody(model: MonitorModel, now: Long) {
         Text("−", style = theme.title(), modifier = Modifier.clickable { zoom = TimelineRules.clamp(zoom / 1.5) }.padding(horizontal = 8.dp).testTag("timeline:zoom-out")
             .semantics { contentDescription = "Zoom out" })
         if (!pinned) {
-            Text("Now", style = theme.body(color = theme.accent), modifier = Modifier.clickable { scope.launch { scroll.animateScrollTo(scroll.maxValue) } }.padding(4.dp).testTag(TimelineTags.NOW))
+            Link("Now", modifier = Modifier.padding(4.dp).testTag(TimelineTags.NOW)) { scope.launch { scroll.animateScrollTo(scroll.maxValue) } }
         }
         Text(hover.ifEmpty { "Hover a bar for its task, state and length; click it to open the task." }, style = theme.small(),
             modifier = Modifier.testTag(TimelineTags.HOVER))
