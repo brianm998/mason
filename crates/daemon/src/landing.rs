@@ -1348,6 +1348,37 @@ impl RedShape {
     }
 }
 
+/// Did a suite of the batch prove nothing (a vacuous run: no test executed)? Such a red names no
+/// test, so it cannot be compared with the base's (#2920).
+pub fn red_is_vacuous(red: &RedShape) -> bool {
+    red.failed.iter().any(|s| {
+        red.failing.get(s).is_none_or(Vec::is_empty)
+            && red
+                .errors
+                .get(s)
+                .is_some_and(|e| e.contains("proved nothing"))
+    })
+}
+
+/// Does every red suite of the batch reproduce at the base? Each must be red there and share a
+/// failing test with the batch's; a suite that names none (vacuous, a build, a timeout) matches
+/// nothing, so one such suite makes the whole red not the base's (#2920).
+pub fn reproduces_at_base(
+    batch: &RedShape,
+    base_failed: &BTreeSet<String>,
+    base_failing: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    !batch.failed.is_empty()
+        && batch.failed.iter().all(|s| {
+            base_failed.contains(s)
+                && batch.failing.get(s).is_some_and(|names| {
+                    base_failing
+                        .get(s)
+                        .is_some_and(|tests| names.iter().any(|n| tests.contains(n)))
+                })
+        })
+}
+
 /// A run of the failing suites over a subset of the batch; with no member it is the base alone
 /// (the base tip), the evidence of a base red.
 #[derive(Clone, Debug, Default)]
@@ -3249,12 +3280,31 @@ fn start(
             };
             let owed: Vec<TaskId> = members.iter().map(|w| w.task).collect();
             let d3 = d2.clone();
+            let panicked_link = link.clone();
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 run_batch(d2, pid, slot, members, cfg, kind, link)
             }));
             if let Err(p) = r {
                 // A batch that panics lands nothing and says why.
                 crate::bg::report(&d3, &format!("landing batch {slot}"), p.as_ref());
+                // Its row is closed as failed, so its tasks are no longer "in a batch" (#2920).
+                let id = panicked_link
+                    .batch
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if id != 0 {
+                    if let Ok(Some(row)) = d3.store.batch(id) {
+                        let _ = d3.store.set_batch(
+                            id,
+                            "failed",
+                            &row.landed,
+                            &row.parked,
+                            "the landing batch panicked",
+                            &row.head,
+                            true,
+                            now_ms(),
+                        );
+                    }
+                }
                 let open: Vec<TaskId> = {
                     let g = d3.landing.lock();
                     owed.into_iter().filter(|t| g.owed.contains(t)).collect()
@@ -5760,6 +5810,24 @@ impl Runner {
                                                 .to_string()
                                         });
                                         let why = format!("batch #{batch_id}: the failing checks are red on the base alone; evidence: {evidence}");
+                                        // The base-fix task's own batch: the base is red until it
+                                        // lands, so a red here means the fix did not fix it. Send
+                                        // that task back with the real errors; no new freeze (#2920).
+                                        if let Some(fix) = self.freeze_fix_in(&active) {
+                                            self.park_failed_fix(
+                                                &mut parked,
+                                                &mut active,
+                                                fix,
+                                                batch_id,
+                                                &vr,
+                                                &log_dir,
+                                            );
+                                            note = format!(
+                                                "the base-fix task #{fix} is red in {}: it did not fix the base, sent back",
+                                                vr.failed.iter().cloned().collect::<Vec<_>>().join(", ")
+                                            );
+                                            continue 'outer;
+                                        }
                                         self.raise_base(&why, &vr, batch_id, &log_dir);
                                         break 'outer Err(why);
                                     }
@@ -11061,6 +11129,48 @@ impl Runner {
         active.retain(|t| !blamed.contains(&t.id));
     }
 
+    /// The member that is the fix task of the freeze this project holds, if one is in `active`.
+    fn freeze_fix_in(&self, active: &[BatchTask]) -> Option<u64> {
+        let id = &self.project().id;
+        let fix = self
+            .d
+            .store
+            .freezes()
+            .ok()?
+            .into_iter()
+            .find(|f| f.project == *id)?
+            .fix_task?;
+        active.iter().any(|t| t.id == fix).then_some(fix)
+    }
+
+    /// Send the base-fix task `fix` back: its change left the red checks red. The feedback holds
+    /// the tails of the red logs of this batch, saved in the task's folder too (#2920).
+    fn park_failed_fix(
+        &self,
+        parked: &mut Vec<Parked>,
+        active: &mut Vec<BatchTask>,
+        fix: u64,
+        batch_id: u64,
+        vr: &crate::suites::OverRun,
+        log_dir: &Path,
+    ) {
+        self.park(parked, active, &[fix], batch_id, vr);
+        let tails = crate::diagnose::batch_red_tails(
+            log_dir,
+            &self.d.task_dir(TaskId(fix)),
+            batch_id,
+            6,
+            40,
+        );
+        if let Some(p) = parked.iter_mut().rev().find(|p| p.task == fix) {
+            p.reason = format!("the fix did not fix the base: {}", p.reason);
+            p.feedback = format!(
+                "The base is red, and your change is the fix for it, but the failing checks are still red with your change (batch #{batch_id}). It did not fix the base.\n{}\n\n{tails}",
+                p.feedback
+            );
+        }
+    }
+
     /// The CI jobs `vr`'s red is made of, when it is the CI's red alone (not a suite's, which a
     /// task's own test step runs); none otherwise.
     fn ci_jobs_of(&self, vr: &crate::suites::OverRun) -> Vec<String> {
@@ -11139,6 +11249,10 @@ impl Runner {
             return Ok(None);
         }
         let failed: Vec<String> = red.failed.iter().cloned().collect();
+        // A run that proved nothing says nothing about the base (#2920).
+        if red_is_vacuous(&RedShape::of(red)) {
+            return Ok(None);
+        }
         let prefix = format!("b{batch_id}-r{round}-fix-base");
         let mapped = self.local_suites(def, &red.failed);
         let ci_jobs = self.ci_jobs_of(red);
@@ -11205,14 +11319,7 @@ impl Runner {
             let same = base_proof(&RedShape::of(red), std::slice::from_ref(&run)).is_ok()
                 || (mapped.is_some()
                     && run.finished
-                    && result.failed.iter().any(|suite| {
-                        red.failing.get(suite).is_some_and(|names| {
-                            result
-                                .failing
-                                .get(suite)
-                                .is_some_and(|tests| names.iter().any(|name| tests.contains(name)))
-                        })
-                    }));
+                    && reproduces_at_base(&RedShape::of(red), &result.failed, &result.failing));
             self.note_probe_run(run);
             Some(same)
         });
