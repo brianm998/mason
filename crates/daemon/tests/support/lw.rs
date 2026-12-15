@@ -118,12 +118,15 @@ pub fn world_full(
     world_full_window(landing_toml, extra, files, test_cmd, test_step, true, None)
 }
 
+/// The landing config of `world_assembled`: its callers file one task, so a batch of one is full.
+pub const SOLO_WINDOW: &str = "window = \"1s\"\nmax_size = 1\n";
+
 /// A `world_full` with a test step, whose definition has a worktree setup step that runs
 /// `hook` in the landing's integration worktree after each assembly: where a test announces
 /// that a batch is assembled and holds it while the base is moved. It runs in no other
 /// checkout (not a task's own worktree, nor a detached one MASON makes).
 pub fn world_assembled(extra: &dyn Fn(&Scratch) -> String, hook: &str, test_cmd: &str) -> W {
-    world_assembled_in("window = \"1s\"\n", extra, hook, test_cmd)
+    world_assembled_in(SOLO_WINDOW, extra, hook, test_cmd)
 }
 
 /// `world_assembled` with the landing config given.
