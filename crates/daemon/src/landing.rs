@@ -281,6 +281,9 @@ struct State {
     /// Tasks in a running batch that have not been given a verdict yet: what a batch that
     /// panics owes an answer to.
     owed: HashSet<TaskId>,
+    /// The head each task joined the queue with, kept until its verdict (what a force binds to
+    /// once the task is in a running batch and no longer in `waiting`).
+    heads: HashMap<TaskId, String>,
     /// Batches in a row each task was deferred for a conflict with its mates (#2783).
     deferrals: HashMap<TaskId, u32>,
     /// Milliseconds tasks waited with nothing running, per project.
@@ -673,6 +676,17 @@ impl Landing {
         idle(&g)
     }
 
+    /// The head a task waits to land with, in the queue or in a running batch.
+    pub fn head_of(&self, t: TaskId) -> Option<String> {
+        let g = self.lock();
+        g.waiting
+            .values()
+            .flatten()
+            .find(|w| w.task == t)
+            .map(|w| w.head.clone())
+            .or_else(|| g.heads.get(&t).cloned())
+    }
+
     /// Is this task a member of a batch that is running (and owes it a verdict)?
     pub fn in_batch(&self, t: TaskId) -> bool {
         self.lock().owed.contains(&t)
@@ -977,9 +991,11 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
         footprint,
     };
+    crate::testing_pause::on_enter(d, pid, c.task);
     {
         let mut g = d.landing.lock();
         g.verdicts.remove(&c.task);
+        g.heads.insert(c.task, head.to_string());
         let q = g.waiting.entry(pid).or_default();
         q.retain(|w| w.task != c.task);
         q.push(wait);
@@ -991,6 +1007,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     loop {
         let mut g = d.landing.lock();
         if let Some(v) = g.verdicts.remove(&c.task) {
+            g.heads.remove(&c.task);
             return Some(v);
         }
         let in_step = !d.is_shutting_down()
@@ -999,6 +1016,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
             if let Some(q) = g.waiting.get_mut(&pid) {
                 q.retain(|w| w.task != c.task);
             }
+            g.heads.remove(&c.task);
             return None;
         }
         let _ = d
@@ -1549,9 +1567,64 @@ fn check_append_only(c: &Ctx) -> Option<Verdict> {
     }
 }
 
+/// A running or waiting task has a fixed head. Otherwise use only an accepted submission,
+/// never a branch tip that may already contain new development.
+pub(crate) fn submitted_head(d: &Daemon, task: TaskId) -> Option<String> {
+    d.landing
+        .head_of(task)
+        .or_else(|| {
+            let bytes = std::fs::read(d.task_dir(task).join("change.json")).ok()?;
+            let change: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            Some(change["head"].as_str()?.to_owned())
+        })
+        .filter(|h| !h.trim().is_empty())
+}
+
+pub(crate) fn force_status(
+    d: &Daemon,
+    task: TaskId,
+    now: u64,
+) -> Option<(mason_store::ForceMark, &'static str, Option<u64>)> {
+    let mark = d.store.force_mark(task.0).ok()??;
+    let (state, left) = match mark.expires_at {
+        Some(end) if end <= now => ("expired", None),
+        Some(end) if submitted_head(d, task).is_some_and(|h| mark.live_for(&h, now)) => {
+            ("live", Some(end - now))
+        }
+        _ => ("stale", None),
+    };
+    Some((mark, state, left))
+}
+
+pub(crate) fn force_stop(d: &Daemon, task: TaskId) -> bool {
+    d.store.landing_flag(task.0).ok().flatten().as_deref() == Some("force")
+        && submitted_head(d, task).is_some_and(|head| forced_at(d, task, &head))
+}
+
+/// Is the task forced at the head it waits with? A mark that is bound to another head, has
+/// expired or predates the binding does not count (#2391).
+fn forced_at(d: &Daemon, task: TaskId, head: &str) -> bool {
+    d.store.force_for(task.0, head, now_ms()).unwrap_or(false)
+}
+
+/// The landing flag of a waiting task: a `force` mark that does not count is dropped and read
+/// as no flag.
+fn flag_of(d: &Daemon, w: &Wait) -> Option<String> {
+    let flag = d.store.landing_flag(w.task.0).ok().flatten();
+    if flag.as_deref() == Some("force") && !forced_at(d, w.task, &w.head) {
+        let _ = d.store.clear_force(w.task.0, Some((&w.head, now_ms())));
+        return None;
+    }
+    flag
+}
+
 fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
     if matches!(v, Verdict::Landed | Verdict::FixedForward(_)) {
         let _ = crate::proposals::file_follow_up(d, task);
+    }
+    // A task that leaves landing without landing keeps no force mark (#2391).
+    if !matches!(v, Verdict::Landed | Verdict::Held) {
+        let _ = d.store.clear_force(task.0, None);
     }
     {
         let mut g = d.landing.lock();
@@ -1639,6 +1712,7 @@ fn coordinate(
         }
     }
     release_finished_integration(&d, pid);
+    crate::testing_pause::refresh(&d, pid);
     d.crash.panic_point("coordinator");
     let seen = d.landing.lock().gen;
     let (queue_len, wait) = form_and_start(&d, pid, last);
@@ -1989,7 +2063,7 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
     for w in &waiting {
-        let flag = d.store.landing_flag(w.task.0).ok().flatten();
+        let flag = flag_of(d, w);
         let alone = match flag.as_deref() {
             Some("force") => true,
             Some("now" | crate::suites::LAND_NOW_RUNNING) => {
@@ -2345,12 +2419,10 @@ fn form_and_start(
         .freezes()
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
-    let flag = |t: TaskId| d.store.landing_flag(t.0).ok().flatten();
-
     let mut normal: Vec<Candidate> = vec![];
     let mut singles: Vec<(Wait, String)> = vec![];
     for w in &waiting {
-        match flag(w.task).as_deref() {
+        match flag_of(d, w).as_deref() {
             Some("force") => singles.push((w.clone(), "force".to_string())),
             // Land now (also when pressed while the task was in a batch that did not land it)
             // gets a batch of its own without waiting for the window, but not past a freeze.
@@ -3695,10 +3767,17 @@ impl Runner {
                         deferred.push(t.id);
                     }
                 }
-                note = "stopped for an update; its run results are kept for the next batch over the same base and task heads".to_string();
-                self.say(&format!(
-                    "waiting to land again (batch #{batch_id} stopped for an update; its results are kept)"
-                ));
+                if self.forced() {
+                    note = "a member was forced by the owner: the batch stopped and its tasks are queued again; the forced one lands alone".to_string();
+                    self.say(&format!(
+                        "waiting to land again (batch #{batch_id} stopped: a member was forced)"
+                    ));
+                } else {
+                    note = "stopped for an update; its run results are kept for the next batch over the same base and task heads".to_string();
+                    self.say(&format!(
+                        "waiting to land again (batch #{batch_id} stopped for an update; its results are kept)"
+                    ));
+                }
                 break $l Ok(());
             }};
         }
@@ -4111,7 +4190,7 @@ impl Runner {
             );
             // The batches behind may build on this tree from here on; a forced one is never
             // verified, so nothing is built on it.
-            if !force && !self.forced() {
+            if !force {
                 self.link.set_tip(Tip::Verifying(asm.head.clone()));
                 d.landing.wake();
             }
@@ -4171,6 +4250,11 @@ impl Runner {
             red_tests::record(&d.store, batch_id, &vr.test_report, TestRun::Round);
             if d.is_shutting_down() {
                 return;
+            }
+            if self.forced() || self.yielded.load(std::sync::atomic::Ordering::SeqCst) {
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                yield_batch!('outer);
             }
             // The reopened batch's first verification is over: nothing after it reuses a green.
             d.landing.lock().green_reuse.remove(&batch_id);
@@ -5442,7 +5526,7 @@ impl Runner {
             let owed_moved = std::cell::RefCell::new(BTreeSet::<String>::new());
             let fixed_forward = round_fix.is_some();
             let verify_moved = |moved: &[String]| -> bool {
-                if force || self.forced() {
+                if force {
                     return true;
                 }
                 let outside = self.cfg.mode.uses_candidate_ref();
@@ -5634,6 +5718,12 @@ impl Runner {
                 ok
             };
             crate::batch_progress::set_promote(batch_id, chase_start(crate::daemon::now_ms()));
+            // A late press can arrive after the last suite or while waiting for promotion.
+            if self.forced() || (force && self.forced_members().is_empty()) {
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                yield_batch!('outer);
+            }
             if self.cfg.mode.uses_pr() && !force {
                 let end = self.finish_pr(&batch, &int_wt);
                 match end {
@@ -5867,7 +5957,9 @@ impl Runner {
         } else {
             format!("{final_note}; {}", sub_notes.join("; "))
         };
-        let final_note = if self.kind == "solo" && !landed.is_empty() {
+        let final_note = if force && !landed.is_empty() {
+            format!("force: landed without verification; {final_note}")
+        } else if self.kind == "solo" && !landed.is_empty() {
             format!("{LANDED_ALONE}; {final_note}")
         } else {
             final_note
@@ -6844,12 +6936,38 @@ impl Runner {
         }
     }
 
-    /// Is any member of the batch forced? Read live, as the owner may press Force while the
-    /// batch is already verifying; the batch then lands as a forced one would.
-    fn forced(&self) -> bool {
-        self.member_tasks
+    /// The members that are forced at the head they joined with. Read live, as the owner may
+    /// press Force while the batch is already verifying.
+    fn forced_members(&self) -> Vec<TaskId> {
+        self.waits
             .iter()
-            .any(|t| self.d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
+            .filter(|w| self.member_tasks.contains(&w.task) && forced_at(&self.d, w.task, &w.head))
+            .map(|w| w.task)
+            .collect()
+    }
+
+    /// What a verification gives when a member was forced under it: nothing counts, and the
+    /// batch yields at the next boundary so its members queue again.
+    fn forced_out(&self) -> crate::suites::OverRun {
+        self.yielded
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::suites::OverRun {
+            green: false,
+            failed: BTreeSet::new(),
+            notes: vec![format!(
+                "a member was forced by the owner: this batch stops and queues its tasks again; the forced one lands alone, the rest are verified in a new batch (tasks {:?})",
+                self.forced_members().iter().map(|t| t.0).collect::<Vec<_>>()
+            )],
+            failing: Default::default(),
+            ..Default::default()
+        }
+    }
+
+    /// Is a member forced while this batch is not a `force` one? Force does not spread: the
+    /// batch stops where it is and queues its members again, and the forced one then lands
+    /// alone in a batch of its own (#2391).
+    fn forced(&self) -> bool {
+        self.kind != "force" && !self.forced_members().is_empty()
     }
 
     fn verify(
@@ -6878,8 +6996,11 @@ impl Runner {
             .clear();
         *self.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Force lands past verification, CI included.
-        if self.kind == "force" || self.forced() {
+        if self.kind == "force" {
             return green();
+        }
+        if self.forced() {
+            return self.forced_out();
         }
         // Nothing run on a superseded stack counts: do not wait for slots to run it.
         if self.superseded().is_some() {
@@ -6941,11 +7062,9 @@ impl Runner {
         let land_now = self.land_now();
         // Forced while it ran: the suites were stopped, and nothing else is run.
         if self.forced() {
-            r.green = true;
-            r.failed.clear();
-            r.notes
-                .push("forced by the owner: landing without verification".into());
-            return r;
+            let mut out = self.forced_out();
+            out.notes.splice(0..0, r.notes);
+            return out;
         }
         if !r.green {
             return r;
@@ -8266,7 +8385,7 @@ impl Runner {
     /// was withdrawn before it ran (#2536), recorded as stopped like a run cut short.
     fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
         let why = if self.forced() {
-            "force by the owner: the batch goes to promotion"
+            "force by the owner: requeue for separate verification"
         } else {
             "land now by the owner: the remaining tests run after the merge"
         };
@@ -8389,7 +8508,8 @@ impl Runner {
     /// An update is waiting to take over: a batch between runs stops at the next boundary
     /// with its results kept (s705).
     fn yield_now(&self) -> bool {
-        if self.d.landing.holds_batch_work(self.pid) {
+        // A forced member also ends the batch here: it queues again and the member lands alone.
+        if self.forced() || self.d.landing.holds_batch_work(self.pid) {
             self.yielded
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             true
@@ -8472,8 +8592,9 @@ impl Runner {
         {
             return;
         }
-        // Runs stopped because the batch ahead did not hold proved nothing.
-        if self.superseded().is_some() {
+        // Runs stopped because the batch ahead did not hold proved nothing; nor do runs stopped
+        // because a member was forced.
+        if self.superseded().is_some() || self.forced() {
             return;
         }
         let mut test_report = r.test_report.clone();
@@ -11706,7 +11827,10 @@ impl Runner {
         let owed = std::cell::RefCell::new(BTreeSet::<String>::new());
         let mut reverify = |moved: &[String]| -> bool {
             if self.forced() {
-                return true;
+                // Red: the batch yields, nothing is landed unverified.
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return false;
             }
             if !outside && !plan::needs_reverify(moved, &union_fp, &impacts) {
                 return true;

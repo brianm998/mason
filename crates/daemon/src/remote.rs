@@ -4059,11 +4059,7 @@ impl BatchOwner {
             project: self.project.clone(),
             ..Default::default()
         };
-        m.land_now(d).is_some()
-            || self
-                .tasks
-                .iter()
-                .any(|t| d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
+        m.land_now(d).is_some() || m.forced(d).is_some()
     }
 
     /// Is anything still waiting for this batch's request?

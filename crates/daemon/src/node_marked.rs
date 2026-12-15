@@ -37,6 +37,12 @@ pub fn marker_paths(output: &str) -> Vec<&str> {
     out
 }
 
+/// Only the coordinator picks local names. The node's slot path identifies a payload,
+/// never a destination in the checkout.
+pub(crate) fn destination(log: &Path, index: usize) -> PathBuf {
+    log.with_extension("results").join(index.to_string())
+}
+
 /// Copy the files `output` names that are regular files under `slot` (after resolving links)
 /// into `dest`, keeping their slot-relative paths. Returns `(path the output printed, path
 /// relative to the slot)` for each.
