@@ -7182,11 +7182,11 @@ fn progress_runs(d: &Daemon, id: TaskId) -> Vec<Value> {
                 "done": fig(&p.done), "total": fig(&p.total),
                 "total_low": p.total_low, "history_samples": p.history_samples,
                 "percent": p.percent(),
-                "stale_after_ms": p.stale_after_ms,
+                "stale_after_ms": p.shown_times().1,
                 "message": p.message,
                 "output": {"lines": p.output.lines, "bytes": p.output.bytes,
                            "last_output_ms": p.output.last_output_ms},
-                "started_ms": p.started_ms, "updated_at_ms": p.updated_at_ms,
+                "started_ms": p.started_ms, "updated_at_ms": p.shown_times().0,
                 "subs": p.subs.iter().map(|s| json!({
                     "name": s.name, "unit": s.unit,
                     "done": fig(&s.done), "total": fig(&s.total),
