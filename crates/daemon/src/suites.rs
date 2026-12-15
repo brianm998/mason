@@ -9453,10 +9453,15 @@ fn single_flight_settle(me: usize, pass: impl Fn() -> (usize, usize)) -> (usize,
     ) {
         return (0, 0);
     }
+    // A pass that panics still leaves the daemon idle.
     struct Done(usize);
     impl Drop for Done {
         fn drop(&mut self) {
-            state(|s| *s = (false, false), self.0);
+            // On a normal return the loop already went idle; clearing again here could undo
+            // a pass another call has started since.
+            if std::thread::panicking() {
+                state(|s| *s = (false, false), self.0);
+            }
         }
     }
     let _done = Done(me);
@@ -9464,7 +9469,20 @@ fn single_flight_settle(me: usize, pass: impl Fn() -> (usize, usize)) -> (usize,
     loop {
         let (c, skipped) = pass();
         closed += c;
-        if !state(|s| std::mem::replace(&mut s.1, false), me) {
+        // Check for a rerun and go idle under one lock, so a call made in between is never
+        // lost.
+        let again = state(
+            |s| {
+                if s.1 {
+                    s.1 = false;
+                } else {
+                    *s = (false, false);
+                }
+                s.0
+            },
+            me,
+        );
+        if !again {
             return (closed, skipped);
         }
     }
