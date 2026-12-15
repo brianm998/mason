@@ -521,6 +521,11 @@ struct TaskDetailPage: View {
                         if r.hasWait { WaitBadge(cause: r.wait.cause) }
                         LinkedText(model: model, text: OwnerAction.summaryText(r.whyWaiting, detail: d)).accessibilityIdentifier("detail:why-waiting")
                     }
+                    if SettingsPayload.isInFlightHold(r.whyWaiting) {
+                        Button("Change the in-flight cap in Settings") { model.go(.settings) }
+                            .buttonStyle(.link).font(theme.small())
+                            .accessibilityIdentifier("detail:in-flight-settings")
+                    }
                     if r.hasWait {
                         ForEach(Array(QueueWait.chain(r.wait, task: r.key).enumerated()), id: \.offset) { i, line in
                             LinkedText(model: model, text: line, font: theme.small(), color: theme.muted)

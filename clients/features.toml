@@ -1095,6 +1095,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
 
+[feature.settings-in-flight-cap]
+description = "Settings has a Work in progress section after Where runs go: a stepper for the project's in-flight cap (max_in_flight, 1 to 200) and a No cap switch, saved through POST /projects/{name}/settings, and a line with the tasks taking a slot now (not those landing or waiting for the owner) and the queued tasks the cap holds, from the settings answer's in_flight object. A queued task held by the cap links from its task page to this section (#2839)"
+swift = "done"
+compose = "todo"
+platform_reason = "Compose follows in its own task: the Swift monitor gets the section first"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
+
 [feature.settings-review]
 description = "Settings starts with a Pipeline review section: an on/off switch, the time of day, every N days (with Daily and Weekly), each saved through POST /review; the last run with links to the proposals it filed and its summary, the next run, any problem with review.toml, and Run now through POST /review/run, off while a review is running (s1093)"
 swift = "done"
