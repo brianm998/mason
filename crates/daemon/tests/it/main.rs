@@ -388,6 +388,7 @@ mod takeover_survivors;
 mod targets;
 mod task_badge;
 mod task_budget;
+mod task_format;
 mod task_graph;
 mod task_graph_board;
 mod task_graph_hold;
