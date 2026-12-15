@@ -93,15 +93,17 @@ impl Mode {
 pub enum Rung {
     RerunFailed,
     Fix,
+    BlameByAuthor,
     BlameByImpact,
     Bisect,
     Ask,
 }
 
 impl Rung {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::RerunFailed,
         Self::Fix,
+        Self::BlameByAuthor,
         Self::BlameByImpact,
         Self::Bisect,
         Self::Ask,
@@ -111,6 +113,7 @@ impl Rung {
         match self {
             Rung::RerunFailed => "rerun-failed",
             Rung::Fix => "fix",
+            Rung::BlameByAuthor => "blame-by-author",
             Rung::BlameByImpact => "blame-by-impact",
             Rung::Bisect => "bisect",
             Rung::Ask => "ask",
@@ -1119,6 +1122,24 @@ on_red = "freeze"
 [on_red]
 ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
 "#;
+
+    #[test]
+    fn blame_by_author_is_a_rung_that_may_come_before_fix() {
+        assert_eq!(
+            Rung::from_name("blame-by-author"),
+            Some(Rung::BlameByAuthor)
+        );
+        assert_eq!(Rung::BlameByAuthor.name(), "blame-by-author");
+        assert!(!LandingConfig::default()
+            .ladder
+            .contains(&Rung::BlameByAuthor));
+        let config = parse(
+            "[on_red]\nladder = [\"rerun-failed\", \"blame-by-author\", \"fix\", \"blame-by-impact\", \"bisect\"]",
+        )
+        .unwrap();
+        assert_eq!(config.ladder[1], Rung::BlameByAuthor);
+        assert_eq!(config.ladder.len(), 5);
+    }
 
     #[test]
     fn fix_is_opt_in_and_precedes_blame_and_bisect() {
