@@ -708,6 +708,26 @@ pub struct HostLossRow {
     pub retried: bool,
 }
 
+/// A task's force mark (#2391): bound to the head the owner saw, for a limited time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForceMark {
+    pub at: u64,
+    pub owner: String,
+    /// `None` on a row written before the binding: it never counts.
+    pub head: Option<String>,
+    pub expires_at: Option<u64>,
+}
+
+impl ForceMark {
+    /// Does the mark count at `now_ms`, for `head`?
+    pub fn live_for(&self, head: &str, now_ms: u64) -> bool {
+        let (Some(bound), Some(end)) = (self.head.as_deref(), self.expires_at) else {
+            return false;
+        };
+        now_ms < end && !head.is_empty() && head == bound
+    }
+}
+
 /// One session start of a step run: what was asked for and what was launched.
 /// Empty strings mean "none" (no tier, the CLI's own default model, no effort).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1389,6 +1409,16 @@ fn persist(
         params![ev.at.0 as i64, kind, payload],
     )?;
     let seq = tx.last_insert_rowid() as u64;
+    // A retry or send-back revokes Force before the next step can run, even at the same SHA.
+    if let EventKind::Retried { task, .. }
+    | EventKind::SentBack { task, .. }
+    | EventKind::Canceled { task, .. } = &ev.kind
+    {
+        tx.execute(
+            "DELETE FROM landing_flags WHERE task = ?1 AND kind = 'force'",
+            params![task.0 as i64],
+        )?;
+    }
     write_touched(&tx, world, touched)?;
     set_projected(&tx, seq)?;
     tx.commit()?;
@@ -7178,12 +7208,76 @@ impl Store {
         kind: &str,
         owner: &str,
         now_ms: u64,
+        head: Option<&str>,
+        expires_at: Option<u64>,
     ) -> Result<(), StoreError> {
-        let (k, o) = (kind.to_string(), owner.to_string());
+        let (k, o, h) = (kind.to_owned(), owner.to_owned(), head.map(str::to_owned));
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO landing_flags(task, kind, at, owner) VALUES (?1,?2,?3,?4)",
-                params![task as i64, k, now_ms as i64, o],
+                "INSERT OR REPLACE INTO landing_flags(task, kind, at, owner, head, expires_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    task as i64,
+                    k,
+                    now_ms as i64,
+                    o,
+                    h,
+                    expires_at.map(|ms| ms as i64)
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Mark a task `force`, bound to the `head` the owner saw and ending at `expires_at` (ms).
+    pub fn set_force_flag(
+        &self,
+        task: u64,
+        owner: &str,
+        head: &str,
+        now_ms: u64,
+        expires_at: u64,
+    ) -> Result<(), StoreError> {
+        self.set_landing_flag(task, "force", owner, now_ms, Some(head), Some(expires_at))
+    }
+
+    /// The task's force mark, if it has one (whatever its age or head).
+    pub fn force_mark(&self, task: u64) -> Result<Option<ForceMark>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT at, owner, head, expires_at FROM landing_flags \
+                 WHERE task = ?1 AND kind = 'force'",
+                params![task as i64],
+                |r| {
+                    Ok(ForceMark {
+                        at: r.get::<_, i64>(0)? as u64,
+                        owner: r.get(1)?,
+                        head: r.get(2)?,
+                        expires_at: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Is the task forced at `head` at `now_ms`? Only a mark of kind `force` that was bound to
+    /// that head and has not expired counts; a row from before the binding never does.
+    pub fn force_for(&self, task: u64, head: &str, now_ms: u64) -> Result<bool, StoreError> {
+        Ok(self
+            .force_mark(task)?
+            .is_some_and(|m| m.live_for(head, now_ms)))
+    }
+
+    /// Delete only a force mark, preserving a concurrent Land now or renewed binding.
+    pub fn clear_force(&self, task: u64, stale_at: Option<(&str, u64)>) -> Result<(), StoreError> {
+        let (head, now) = stale_at.unzip();
+        let head = head.map(str::to_owned);
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM landing_flags WHERE task = ?1 AND kind = 'force'
+                 AND (?2 IS NULL OR head IS NOT ?2 OR expires_at IS NULL OR expires_at <= ?3)",
+                params![task as i64, head, now.map(|ms| ms as i64)],
             )
             .map(|_| ())
         })

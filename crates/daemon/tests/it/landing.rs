@@ -183,12 +183,14 @@ fn land_now_skips_the_window_and_force_skips_verification_leaving_debts() {
     // One after the other: a forced red on the base would (rightly) fail the
     // verification of whatever lands after it.
     w.d.store
-        .set_landing_flag(now.0, "now", "owner", 1)
+        .set_landing_flag(now.0, "now", "owner", 1, None, None)
         .unwrap();
     w.d.landing().wake();
     wait_for("land now to land", 90, || w.landed(now));
+    let head =
+        mason_landing::git::rev_parse(&w.s.repo, &format!("mason/scratch/t{}", forced.0)).unwrap();
     w.d.store
-        .set_landing_flag(forced.0, "force", "owner", 1)
+        .set_force_flag(forced.0, "owner", &head, 1, u64::MAX / 2)
         .unwrap();
     w.d.landing().wake();
     wait_for("force to land", 90, || w.landed(forced));

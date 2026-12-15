@@ -733,16 +733,27 @@ impl<'a> Ctx<'a> {
         let model_use = crate::launchview::task_use(self.d, self.w, t);
         let live = self.develop_record(t);
         let active_github = self.active_github(t);
+        let mut activity = self
+            .d
+            .queued_wait_text(self.w, t)
+            .unwrap_or_else(|| crate::http::activity_text(&t.activity));
+        if t.state == State::Landing {
+            if let Some((mark, state, left)) = crate::landing::force_status(self.d, t.id, self.now)
+            {
+                let head = mark.head.as_deref().unwrap_or("unbound");
+                let time = left.map_or(String::new(), |ms| {
+                    format!(", {} min left", ms.div_ceil(60_000))
+                });
+                activity = format!("Force {state} {head}{time} · {activity}");
+            }
+        }
         TaskRow {
             id: t.id.0,
             key: format!("#{}", t.id.0),
             title: t.title.clone(),
             project: self.project_name(t),
             state: state_name(t.state).to_string(),
-            activity: self
-                .d
-                .queued_wait_text(self.w, t)
-                .unwrap_or_else(|| crate::http::activity_text(&t.activity)),
+            activity,
             why_waiting: self.why_waiting(t),
             wait: self
                 .wait_view

@@ -98,6 +98,12 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         "explore_returns": t.explore_returns,
     });
     v["can_set_priority"] = json!(t.state.priority_changeable());
+    if let Some((m, state, left)) = crate::landing::force_status(d, t.id, now_ms()) {
+        v["force"] = json!({
+            "state": state, "head": m.head, "at": m.at, "owner": m.owner,
+            "expires_at": m.expires_at, "left_ms": left,
+        });
+    }
     if detail {
         // Every state the task entered, with how long it stayed (the last: until now).
         let now = w.now.0;
@@ -4721,6 +4727,12 @@ async fn answer_task(
     }
 }
 
+pub struct LandOverride {
+    pub debt: Option<u64>,
+    pub in_batch: bool,
+    binding: Option<(String, u64)>,
+}
+
 /// The marking Land now and force make: the landing flag and, outside a running batch, the debt.
 /// Returns the debt and whether the task is in a running batch. The owner's HTTP call and a
 /// diagnosis card's `land_now` both come here.
@@ -4730,7 +4742,7 @@ pub fn mark_land_override(
     kind: &str,
     who: &str,
     reason: &str,
-) -> Result<(Option<u64>, bool), (StatusCode, String)> {
+) -> Result<LandOverride, (StatusCode, String)> {
     let store = |e: StoreError| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let w = d.world().map_err(store)?;
     let t = w
@@ -4750,10 +4762,37 @@ pub fn mark_land_override(
     if kind == "land-now" && !matches!(t.state, State::Landed | State::Canceled) {
         forget_red_runs(d, TaskId(id));
     }
-    // A mark is for a task that has yet to land.
-    if !matches!(t.state, State::Landed | State::Canceled) {
+    // Force is bound to the head the owner saw and ends after `force_ttl` (#2391): a task with
+    // no submitted head has nothing to bind to.
+    let mut reason = reason.to_string();
+    let binding = if flag == "force" {
+        if matches!(t.state, State::Landed | State::Canceled) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("task #{id} is already finished"),
+            ));
+        }
+        let Some(head) = crate::landing::submitted_head(d, t.id) else {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("task #{id} has no submitted head to force: nothing was marked"),
+            ));
+        };
+        let at = now_ms();
+        let end = (u128::from(at) + d.cfg.force_ttl.as_millis()).min(i64::MAX as u128) as u64;
         d.store
-            .set_landing_flag(id, flag, who, now_ms())
+            .set_force_flag(id, who, &head, at, end)
+            .map_err(store)?;
+        reason = format!("{reason} [force bound to {head}, until {end} ms]");
+        Some((head, end))
+    } else {
+        None
+    };
+    let reason = reason.as_str();
+    // A mark is for a task that has yet to land.
+    if binding.is_none() && !matches!(t.state, State::Landed | State::Canceled) {
+        d.store
+            .set_landing_flag(id, flag, who, now_ms(), None, None)
             .map_err(store)?;
     }
     // What a running batch skips is recorded, suite by suite, when it lands; no
@@ -4777,7 +4816,11 @@ pub fn mark_land_override(
     };
     d.landing.wake();
     d.poke();
-    Ok((debt, in_batch))
+    Ok(LandOverride {
+        debt,
+        in_batch,
+        binding,
+    })
 }
 
 /// Land now (its own batch, without waiting for the window) and force (no
@@ -4788,7 +4831,7 @@ async fn land_override(
     headers: axum::http::HeaderMap,
     Path((id, kind)): Path<(u64, String)>,
     body: Option<Json<Value>>,
-) -> Res {
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
     let kind = match kind.as_str() {
         "land-now" | "force" => kind,
         _ => return Err(fail(StatusCode::NOT_FOUND, "not found")),
@@ -4811,10 +4854,11 @@ async fn land_override(
         })
         .await
         .map_err(pool_err)??;
-    let (debt, in_batch) = debt;
-    // A running batch reads `force` while it verifies (it stops, and lands); Land now stops
-    // the testing it still has to do, keeps the freeze and the build floor, and defers the
-    // stopped tests as debts to run after the merge.
+    let LandOverride {
+        debt,
+        in_batch,
+        binding,
+    } = debt;
     let (applied, note) = match (in_batch, kind.as_str()) {
         (true, "land-now") => (
             true,
@@ -4822,18 +4866,26 @@ async fn land_override(
         ),
         (true, _) => (
             true,
-            "marked; the running landing batch stops verifying and lands it, and the debt stays open",
+            "marked; the running landing batch puts it back in the queue to land alone, without verification, at the marked head; the other members are verified as usual, and the debt stays open",
         ),
         _ => (
             true,
             "marked; the landing engine acts on it when the task is in the landing step, and the debt stays open",
         ),
     };
-    Ok(Json(json!({
-        "debt": debt,
-        "applied": applied,
-        "note": note,
-    })))
+    // Use the actual write, even if landing has already consumed the mark.
+    let mut response = Json(json!({
+        "debt": debt, "applied": applied, "note": note,
+        "head": binding.as_ref().map(|(head, _)| head),
+        "expires_at": binding.as_ref().map(|(_, end)| end),
+    }))
+    .into_response();
+    if let Some((head, end)) = binding {
+        response
+            .extensions_mut()
+            .insert(Changed(format!("force bound to {head}, until {end} ms")));
+    }
+    Ok(response)
 }
 
 /// Land now for a whole batch: flags every member of the running batch.
@@ -4876,7 +4928,7 @@ async fn land_now_batch(
                 };
                 forget_red_runs(&d2, TaskId(t));
                 d2.store
-                    .set_landing_flag(t, flag, &who, now_ms())
+                    .set_landing_flag(t, flag, &who, now_ms(), None, None)
                     .map_err(store_err)?;
                 flagged.push(t);
             }
