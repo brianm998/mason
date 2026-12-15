@@ -23,8 +23,8 @@ m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 jq_state() { sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
 fail() {
   set +e
-  echo "FAILED: $*" >&2
-  m task show 0 >&2 2>&1; m task show 1 >&2 2>&1; tail -30 "$root/masond.log" >&2; exit 1
+  m task show 0 >&2 2>&1; m testing-pause status --project alpha --json >&2 2>&1
+  tail -10 "$root/masond.log" >&2; echo "FAILED: $*" >&2; exit 1
 }
 
 echo "== setup: a repository whose landing window is long, so tasks wait in landing"
