@@ -1401,7 +1401,7 @@ pub fn follow(
             "red"
         },
     );
-    let finished = Finished {
+    let mut finished = Finished {
         code: r["code"].as_i64().unwrap_or(-1) as i32,
         signal: r["signal"].as_i64().unwrap_or(0) as i32,
         output: crate::jobs::read_lossy(&log).unwrap_or_default(),
@@ -1422,6 +1422,18 @@ pub fn follow(
         parts: vec![],
         missing: vec![],
     };
+    // A run of the Swift package says which compiler proved it (#2836).
+    let swift = if crate::remote::toolchains(&spec.suite).contains(&"swift") {
+        crate::nodes::swift_of(d, &rec.nid)
+    } else {
+        None
+    };
+    if let Some(sw) = &swift {
+        finished.ran_on = format!("{}, Swift {sw}", finished.ran_on);
+        if finished.code == 0 && finished.signal == 0 {
+            crate::monitor_inplace::record_proof(&d.cfg.data_dir, &name, sw, &spec.id);
+        }
+    }
     let _ = std::fs::write(
         dir.join(format!("{}.where", spec.id)),
         format!("{}\n", finished.ran_on),

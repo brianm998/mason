@@ -1880,7 +1880,18 @@ fn run_hosted_once(
     Ok(Ran {
         code: rec.code,
         signal: rec.signal,
-        output: crate::jobs::read_lossy(&log).unwrap_or_default(),
+        output: match crate::jobs::read_lossy(&log) {
+            Ok(o) => o,
+            // A run that wrote nothing has no log; one that cannot be read says nothing about
+            // the change and is not judged as empty output (#2927).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(HostedErr::Other(format!(
+                    "cannot read the command's log {}: {e}",
+                    log.display()
+                )))
+            }
+        },
         stop: match why.load(Ordering::SeqCst) {
             2 => Stop::Skipped,
             3 => Stop::Gone,
@@ -4053,6 +4064,7 @@ fn run_suite_observed(
     // Runs repeated because tests starved for a test world; once.
     let mut starved_reruns = 0usize;
     let mut waiting = false;
+    let mut wait_since: Option<u64> = None;
     // The lease whose runner units a run gives back when GitHub fails it, and asks for again at
     // its place in line (#822). It holds what was asked again until this function returns.
     let mut own = who.clone();
@@ -4082,8 +4094,18 @@ fn run_suite_observed(
             Stop::Gone => return SuiteRun::Gone,
             Stop::No => {}
         }
-        if let Some(f) = &suite.results_file {
-            remove_results(cwd, f);
+        // A bounded wait: the environment did not come back in `env_wait`.
+        if waiting {
+            let since = *wait_since.get_or_insert_with(now_ms);
+            if env_wait_over(Some(since), now_ms(), d.cfg.env_wait) {
+                on_wait(None);
+                let why = format!(
+                    "the environment did not come back in {} s",
+                    d.cfg.env_wait.as_secs()
+                );
+                tracing::warn!(suite = %suite.name, %why, "environmental wait over: no result");
+                return infra_run(&why, why.clone());
+            }
         }
         let environmental = |why: String,
                              advice: String,
@@ -4147,6 +4169,7 @@ fn run_suite_observed(
         // The first time round after a restart: find what the earlier job started (#1074).
         let recovered =
             recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &key));
+        let reattaching = recovered.attach.is_some();
         let id = match recovered.attach.take() {
             Some(id) => id,
             None if attempt == 0 && !recovered.had_any => {
@@ -4154,6 +4177,12 @@ fn run_suite_observed(
             }
             None => format!("{}-u{}-{}", who.id_prefix, now_ms(), suite.name),
         };
+        // A host that finished while the daemon was down keeps its results file (#2927).
+        if !reattaching {
+            if let Some(f) = &suite.results_file {
+                remove_results(cwd, f);
+            }
+        }
         note_attempt(who, "u", &suite.name, &id, &key);
         // A whole-suite run with no skips can go on after a lost host from what finished (#621).
         let resume = if skipped_cmd.is_none() && suite.results_file.is_none() && !suite.pty {
@@ -4181,6 +4210,10 @@ fn run_suite_observed(
             who.task.is_none().then_some(&who.id_prefix),
         ) {
             Ok(r) => r,
+            Err(e) if host_error(d.is_shutting_down(), &e) == HostErr::Gone => {
+                env_down(who, def, suite, cwd, dev.as_ref());
+                return SuiteRun::Gone;
+            }
             Err(e) if crate::remote::environmental(&e).is_some() => {
                 note_phase(who, &suite.name, "wait", hosted_from, now_ms(), None);
                 // No runner, or GitHub is down: a wait charged to no task, as a missing device is.
@@ -4219,15 +4252,21 @@ fn run_suite_observed(
                 continue;
             }
             Err(e) => {
+                // The host lost twice, no host to spawn, a lease error, an unreadable log:
+                // nothing was proven about the change, so no red round (#2927).
                 env_down(who, def, suite, cwd, dev.as_ref());
-                return SuiteRun::Product {
-                    feedback: format!("`{}` could not run: {e}", suite.name),
-                    failing: vec![],
-                    red: None,
-                };
+                if waiting {
+                    on_wait(None);
+                }
+                return infra_run(&e, format!("`{}` could not run: {e}", suite.name));
             }
         };
         remote_env_fails = 0;
+        if waiting {
+            on_wait(None);
+            waiting = false;
+            wait_since = None;
+        }
         {
             // The time before the command ran is waiting (for a runner, a pickup); the rest is
             // the run. The first phase of a fail-first round has its own name (#1587).
@@ -4482,7 +4521,23 @@ fn run_suite_observed(
                     let from = now_ms();
                     let r = rerun_failing(who, suite, cwd, failures, attempt, dev.as_ref());
                     note_phase(who, &suite.name, "rerun", from, now_ms(), None);
-                    r
+                    match r {
+                        Rerun::Ran(v) => Some(v),
+                        Rerun::Unclear => None,
+                        Rerun::Gone => {
+                            env_down(who, def, suite, cwd, dev.as_ref());
+                            return SuiteRun::Gone;
+                        }
+                        // The rerun did not run: the failures are not persistent for it, and
+                        // the round is no result, not a red charged to the change (#2927).
+                        Rerun::Infra(why) => {
+                            env_down(who, def, suite, cwd, dev.as_ref());
+                            return infra_run(
+                                &why,
+                                format!("the rerun of `{}` could not run: {why}", suite.name),
+                            );
+                        }
+                    }
                 };
                 // A failing test of the change's own that passed the one rerun is run again
                 // `OWN_RERUNS` times: it is flaky only if it passed them all, else it is the
@@ -4522,7 +4577,21 @@ fn run_suite_observed(
                                 dev.as_ref(),
                             );
                             note_phase(who, &suite.name, "rerun", from, now_ms(), None);
-                            let Some(still) = r else { break };
+                            let still = match r {
+                                Rerun::Ran(v) => v,
+                                Rerun::Unclear => break,
+                                Rerun::Gone => {
+                                    env_down(who, def, suite, cwd, dev.as_ref());
+                                    return SuiteRun::Gone;
+                                }
+                                Rerun::Infra(why) => {
+                                    env_down(who, def, suite, cwd, dev.as_ref());
+                                    return infra_run(
+                                        &why,
+                                        format!("a rerun of `{}` could not run: {why}", suite.name),
+                                    );
+                                }
+                            };
                             done += 1;
                             for (i, t) in own_passed.iter().enumerate() {
                                 if still.contains(t) {
@@ -5241,7 +5310,7 @@ fn rerun_failing(
     failures: &[String],
     attempt: u32,
     dev: Option<&Dev>,
-) -> Option<Vec<String>> {
+) -> Rerun {
     let cmd = crate::jobs::pty_wrap(
         suite.pty,
         &lifecycle::with_device(&rerun_command(suite, failures, false), dev_id(dev)),
@@ -5273,12 +5342,15 @@ fn rerun_failing(
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
     note_attempt(who, "r", &suite.name, &id, &key);
-    let still = run_tests_alone(who, suite, cwd, failures, &id, false, dev, None)?;
+    let still = match run_tests_alone_in(who, suite, cwd, failures, &id, false, dev, None) {
+        Rerun::Ran(v) => v,
+        other => return other,
+    };
     if is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some() {
         // The rerun's lines may be worded differently (`over 900 s` against `over 412 s`): a
         // script is still red when its id is.
         let still_ids: Vec<&str> = still.iter().map(|t| exit_id(t)).collect();
-        return Some(
+        return Rerun::Ran(
             failures
                 .iter()
                 .filter(|f| still_ids.contains(&exit_id(f)))
@@ -5286,7 +5358,20 @@ fn rerun_failing(
                 .collect(),
         );
     }
-    Some(still)
+    Rerun::Ran(still)
+}
+
+/// What an immediate rerun of failing tests came to (#2927).
+#[derive(Debug, PartialEq, Eq)]
+enum Rerun {
+    /// It ran: the tests that still fail.
+    Ran(Vec<String>),
+    /// It ran, or was stopped, and could not tell.
+    Unclear,
+    /// The daemon is stopping or the task went away.
+    Gone,
+    /// It could not be run (infrastructure): nothing is known of the tests.
+    Infra(String),
 }
 
 /// The suite's `rerun` template with `{tests}` filled in; one test at a time (`serial`) adds
@@ -5324,12 +5409,35 @@ fn run_tests_alone(
     dev: Option<&Dev>,
     report: Option<&mut crate::batch_red_tests::Report>,
 ) -> Option<Vec<String>> {
+    match run_tests_alone_in(who, suite, cwd, tests, id, serial, dev, report) {
+        Rerun::Ran(v) => Some(v),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tests_alone_in(
+    who: &Who,
+    suite: &Suite,
+    cwd: &Path,
+    tests: &[String],
+    id: &str,
+    serial: bool,
+    dev: Option<&Dev>,
+    report: Option<&mut crate::batch_red_tests::Report>,
+) -> Rerun {
     let cmd = rerun_command(suite, tests, serial);
     let cmd = crate::jobs::pty_wrap(suite.pty, &lifecycle::with_device(&cmd, dev_id(dev)));
-    if let Some(f) = &suite.results_file {
+    // A host that is there already may have finished while the daemon was down: it keeps its
+    // results file (#2927).
+    if let Some(f) = suite
+        .results_file
+        .as_ref()
+        .filter(|_| !results_kept(&who.d.cfg.hosts_dir(), id))
+    {
         remove_results(cwd, f);
     }
-    let ran = run_hosted(
+    let ran = match run_hosted(
         &who.d,
         &who.project,
         id,
@@ -5344,19 +5452,26 @@ fn run_tests_alone(
         who.env.clone(),
         who.place(suite),
         &who.cover,
-    )
-    .ok()?;
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return match host_error(who.d.is_shutting_down(), &e) {
+                HostErr::Gone => Rerun::Gone,
+                HostErr::Env(w) | HostErr::Infra(w) => Rerun::Infra(w),
+            }
+        }
+    };
     if ran.stop != Stop::No {
-        return None;
+        return Rerun::Unclear;
     }
     // A test that hangs is still not green (s702): it stays on the list.
     if ran.timed_out {
-        return Some(tests.to_vec());
+        return Rerun::Ran(tests.to_vec());
     }
     let j = judge_ran_with(suite, &ran, cwd, who.plugin_parser(suite).as_deref());
     if j.results.executed() == 0 {
         // It ran nothing, so it proved nothing: not flaky.
-        return None;
+        return Rerun::Unclear;
     }
     if let Some(report) = report {
         report_passes(report, suite, &j.results);
@@ -5369,7 +5484,13 @@ fn run_tests_alone(
             }
         }
     }
-    Some(j.results.failed_names())
+    Rerun::Ran(j.results.failed_names())
+}
+
+/// Whether a host of run `id` is already there: one a daemon that went down left behind, which
+/// may have finished and written the results file.
+fn results_kept(hosts: &Path, id: &str) -> bool {
+    hosts.join(id).join("host.kv").exists()
 }
 
 /// Whether every red suite in `failing` can be run on its failing tests alone: it names some
@@ -6944,6 +7065,46 @@ const NETWORK_RERUNS: usize = 2;
 const BASE_UNKNOWN_RERUNS: usize = 2;
 const BASE_UNKNOWN_MARK: &str = "base unknown: ";
 
+/// The line of a `SuiteRun::Network` (or `Built::Network`) that is "no result (infrastructure)":
+/// the command could not be run or collected, which says nothing about the change (#2927).
+const INFRA_MARK: &str = "infrastructure: ";
+/// Like [`INFRA_MARK`], for a build that met an environmental failure: `run_build` waits.
+const ENV_BUILD_MARK: &str = "infrastructure: environment: ";
+
+/// What an error of a hosted run is.
+#[derive(Debug, PartialEq, Eq)]
+enum HostErr {
+    /// The daemon is stopping, or the controller detached: the task did not go away, the run
+    /// is taken up again by the next daemon.
+    Gone,
+    /// No runner, or GitHub is down: wait, charged to no task.
+    Env(String),
+    /// Outside the code and not to be mended by waiting here: no result.
+    Infra(String),
+}
+
+fn host_error(shutting_down: bool, e: &str) -> HostErr {
+    if shutting_down || e.contains("Detached") || e.contains("the daemon is stopping") {
+        return HostErr::Gone;
+    }
+    match crate::remote::environmental(e) {
+        Some(w) => HostErr::Env(w.to_string()),
+        None => HostErr::Infra(e.to_string()),
+    }
+}
+
+/// Whether an environmental wait that began at `since` (ms) has lasted `bound` by `now` (ms).
+fn env_wait_over(since: Option<u64>, now: u64, bound: Duration) -> bool {
+    since.is_some_and(|s| now.saturating_sub(s) >= bound.as_millis() as u64)
+}
+
+fn infra_run(why: &str, feedback: String) -> SuiteRun {
+    SuiteRun::Network {
+        line: format!("{INFRA_MARK}{why}"),
+        feedback,
+    }
+}
+
 /// The log line that makes a red the network's: the command ran to its own end, failed, no
 /// test is reported failing, and the end of its log says the network was not there.
 fn network_red(failures: &[String], results: &Results, ran: &Ran, output: &str) -> Option<String> {
@@ -6988,12 +7149,31 @@ fn network_again(who: &Who, suite: &str, seen: &mut usize, line: &str) -> bool {
 /// fails for want of the network is run again, as a suite is (#1185).
 fn run_build(who: &Who, suite: &Suite, build: &str, n: usize, cwd: &Path) -> Built {
     let mut seen = 0;
+    let mut tries = 0u32;
+    let mut waiting_since: Option<u64> = None;
     loop {
-        let id = match seen {
-            0 => format!("{}-b{n}-{}", who.id_prefix, suite.name),
-            k => format!("{}-b{n}n{k}-{}", who.id_prefix, suite.name),
+        let id = match (seen, tries) {
+            (0, 0) => format!("{}-b{n}-{}", who.id_prefix, suite.name),
+            (k, 0) => format!("{}-b{n}n{k}-{}", who.id_prefix, suite.name),
+            (k, t) => format!("{}-b{n}n{k}e{t}-{}", who.id_prefix, suite.name),
         };
         match run_build_once(who, suite, build, id, cwd) {
+            // An environmental failure waits as the suite loop does, up to `env_wait`.
+            Built::Network { line, feedback } if line.starts_with(ENV_BUILD_MARK) => {
+                let since = *waiting_since.get_or_insert_with(now_ms);
+                if env_wait_over(Some(since), now_ms(), who.d.cfg.env_wait) {
+                    return Built::Network {
+                        line: line.replacen(ENV_BUILD_MARK, INFRA_MARK, 1),
+                        feedback,
+                    };
+                }
+                tracing::warn!(suite = %suite.name, %line, "environmental failure in the build: waiting");
+                tries += 1;
+                std::thread::sleep(who.d.cfg.env_retry);
+            }
+            Built::Network { line, feedback } if line.starts_with(INFRA_MARK) => {
+                return Built::Network { line, feedback };
+            }
             Built::Network { line, feedback } => {
                 if !network_again(who, &suite.name, &mut seen, &line) {
                     return Built::Network { line, feedback };
@@ -7032,7 +7212,19 @@ fn run_build_once(who: &Who, suite: &Suite, build: &str, id: String, cwd: &Path)
         &who.cover,
     ) {
         Ok(r) => r,
-        Err(e) => return Built::Red(format!("Building `{}` could not run: {e}", suite.name)),
+        Err(e) => {
+            return match host_error(who.d.is_shutting_down(), &e) {
+                HostErr::Gone => Built::Gone,
+                HostErr::Env(w) => Built::Network {
+                    line: format!("{ENV_BUILD_MARK}{w}"),
+                    feedback: w,
+                },
+                HostErr::Infra(w) => Built::Network {
+                    line: format!("{INFRA_MARK}{w}"),
+                    feedback: format!("Building `{}` could not run: {w}", suite.name),
+                },
+            }
+        }
     };
     drop(counting);
     record_time(who, &suite.name, "build", &ran);
@@ -7837,7 +8029,7 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             SuiteRun::Network { line, feedback } => {
                 let _ = std::fs::write(c.task_dir().join("network-failure.txt"), feedback);
                 // develop's answer never came: a check without a result, outside the code.
-                if line.starts_with(BASE_UNKNOWN_MARK) {
+                if line.starts_with(BASE_UNKNOWN_MARK) || line.starts_with(INFRA_MARK) {
                     return c.fail_cause(FailCause::CheckNoResult, network_reason(&name, &line));
                 }
                 return c.fail(network_reason(&name, &line));
@@ -11755,6 +11947,9 @@ fn timeout_names(feedback: &str) -> Option<Vec<String>> {
 }
 
 fn network_reason(suite: &str, line: &str) -> String {
+    if let Some(rest) = line.strip_prefix(INFRA_MARK) {
+        return format!("suite `{suite}`: no result (infrastructure): {rest}");
+    }
     if let Some(rest) = line.strip_prefix(BASE_UNKNOWN_MARK) {
         return format!(
             "suite `{suite}` is red and develop's answer for it is unknown, in {} runs: {rest}",
@@ -15022,5 +15217,64 @@ mod pay_queue_tests {
         let n = drain_pay_queue(&q, &|| seen.get() >= 1, |_| seen.set(seen.get() + 1));
         assert_eq!(n, 1);
         assert_eq!(q.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod infra_no_result_tests {
+    use super::*;
+
+    #[test]
+    fn detached_and_shutdown_are_gone_not_a_red() {
+        assert_eq!(host_error(false, "Detached"), HostErr::Gone);
+        assert_eq!(host_error(false, "the daemon is stopping"), HostErr::Gone);
+        assert_eq!(host_error(true, "anything at all"), HostErr::Gone);
+    }
+
+    #[test]
+    fn lost_twice_spawn_lease_and_log_errors_are_infrastructure() {
+        for e in [
+            "the command was lost twice in a row (its host died)",
+            "cannot start `cargo test`: no such file",
+            "cannot read the command's log /x/y.log: permission denied",
+            "lease: no slot",
+        ] {
+            assert_eq!(host_error(false, e), HostErr::Infra(e.to_string()), "{e}");
+        }
+    }
+
+    #[test]
+    fn an_infrastructure_run_is_no_result_and_names_itself() {
+        let SuiteRun::Network { line, .. } = infra_run("host lost", "fb".into()) else {
+            panic!("an infrastructure outcome is never a red");
+        };
+        assert!(line.starts_with(INFRA_MARK));
+        assert!(network_reason("cargo", &line).contains("no result (infrastructure)"));
+    }
+
+    #[test]
+    fn a_host_that_finished_while_the_daemon_was_down_keeps_its_results_file() {
+        let t = std::env::temp_dir().join(format!("infra-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        assert!(!results_kept(&t, "r1"));
+        std::fs::create_dir_all(t.join("r1")).unwrap();
+        std::fs::write(t.join("r1").join("host.kv"), "x").unwrap();
+        assert!(results_kept(&t, "r1"));
+        assert!(!results_kept(&t, "r2"));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn an_environmental_wait_ends_after_the_bound_on_an_injected_clock() {
+        let bound = Duration::from_secs(7200);
+        assert!(!env_wait_over(None, 10_000_000, bound));
+        assert!(!env_wait_over(Some(1_000), 1_000 + 7_199_999, bound));
+        assert!(env_wait_over(Some(1_000), 1_000 + 7_200_000, bound));
+    }
+
+    #[test]
+    fn a_rerun_that_did_not_run_is_not_a_list_of_failures() {
+        assert_ne!(Rerun::Infra("x".into()), Rerun::Ran(vec![]));
+        assert_ne!(Rerun::Infra("x".into()), Rerun::Unclear);
     }
 }
