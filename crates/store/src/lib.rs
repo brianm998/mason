@@ -748,6 +748,9 @@ pub struct Appended {
 /// known full, one append per interval is let through to find out whether room came back.
 pub const FULL_PROBE_INTERVAL_MS: u64 = 30_000;
 
+/// The open debts as `(id, task, scope)`.
+pub type OpenDebts = Arc<Vec<(u64, u64, String)>>;
+
 /// State the writer thread and the callers of `append` share: whether the last write failed
 /// for want of disk, and how often the log was replayed.
 #[derive(Default)]
@@ -759,6 +762,13 @@ struct Shared {
     replays: AtomicU64,
     /// The probe interval in force; `FULL_PROBE_INTERVAL_MS` unless a test changed it.
     probe_interval: AtomicU64,
+    /// Bumped after every write that adds an open debt or closes one, so a reader holding a
+    /// copy of the open set knows whether it is still the open set.
+    debt_epoch: AtomicU64,
+    /// The open debts as `(id, task, scope)`, with the epoch they were read at.
+    open_debts: Mutex<Option<(u64, OpenDebts)>>,
+    /// How many times the table was read for it (a test's count).
+    open_debt_reads: AtomicU64,
 }
 
 fn is_sqlite_full(e: &StoreError) -> bool {
@@ -4416,52 +4426,76 @@ impl Store {
             reason.to_string(),
             owner.to_string(),
         );
-        self.write(move |c| {
+        let id = self.write(move |c| {
             c.execute(
                 "INSERT INTO debts(at, task, project, scope, reason, owner, deferred, status) VALUES (?1,?2,?3,?4,?5,?6,?7,'open')",
                 params![now_ms as i64, task as i64, p, s, r, o, i64::from(deferred)],
             )?;
             Ok(c.last_insert_rowid() as u64)
-        })
+        })?;
+        self.debts_changed();
+        Ok(id)
+    }
+
+    /// Every open debt as `(id, task, scope)`, oldest first. The table is read again only after
+    /// a debt was added, paid, mooted or waived: the pollers that ask whether a task's testing
+    /// is skipped (every waiting check, every tick) share one read instead of each taking the
+    /// read connection.
+    pub fn open_debt_scopes(&self) -> Result<OpenDebts, StoreError> {
+        let epoch = self.shared.debt_epoch.load(Ordering::SeqCst);
+        let mut slot = self
+            .shared
+            .open_debts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, rows)) = slot.as_ref() {
+            if *at == epoch {
+                return Ok(Arc::clone(rows));
+            }
+        }
+        self.shared.open_debt_reads.fetch_add(1, Ordering::SeqCst);
+        let rows: OpenDebts = Arc::new(
+            self.debts(None, true)?
+                .into_iter()
+                .map(|d| (d.id, d.task, d.scope))
+                .collect(),
+        );
+        *slot = Some((epoch, Arc::clone(&rows)));
+        Ok(rows)
+    }
+
+    /// How many times [`Store::open_debt_scopes`] read the table (for tests).
+    pub fn open_debt_reads(&self) -> u64 {
+        self.shared.open_debt_reads.load(Ordering::SeqCst)
+    }
+
+    fn debts_changed(&self) {
+        self.shared.debt_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// `(id, at, task, project, scope, reason, owner, deferred, status)`.
     #[allow(clippy::type_complexity)]
     pub fn debts(&self, task: Option<u64>, open_only: bool) -> Result<Vec<DebtRow>, StoreError> {
         self.read(move |c| {
-            let mut st = c.prepare(
-                "SELECT id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
-                 attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0),
-                 red_tests, red_streak, stuck_at FROM debts
-                 WHERE (?1 IS NULL OR task = ?1) AND (?2 = 0 OR status = 'open') ORDER BY id",
+            let mut st = c.prepare(&format!(
+                "SELECT {DEBT_COLS} FROM debts
+                 WHERE (?1 IS NULL OR task = ?1) AND (?2 = 0 OR status = 'open') ORDER BY id"
+            ))?;
+            let rows = st.query_map(
+                params![task.map(|t| t as i64), i64::from(open_only)],
+                debt_row,
             )?;
-            let rows =
-                st.query_map(params![task.map(|t| t as i64), i64::from(open_only)], |r| {
-                    Ok(DebtRow {
-                        id: r.get::<_, i64>(0)? as u64,
-                        at: r.get::<_, i64>(1)? as u64,
-                        task: r.get::<_, i64>(2)? as u64,
-                        project: r.get(3)?,
-                        scope: r.get(4)?,
-                        reason: r.get(5)?,
-                        owner: r.get(6)?,
-                        deferred: r.get::<_, i64>(7)? != 0,
-                        status: r.get(8)?,
-                        how: r.get(9)?,
-                        landed: r.get(10)?,
-                        tried_at: r.get::<_, i64>(11)? as u64,
-                        attempts: r.get::<_, i64>(12)? as u64,
-                        last_result: r.get(13)?,
-                        waived_at: r.get::<_, i64>(14)? as u64,
-                        waived_by: r.get(15)?,
-                        waive_reason: r.get(16)?,
-                        paid_at: r.get::<_, i64>(17)? as u64,
-                        red_tests: r.get(18)?,
-                        red_streak: r.get::<_, i64>(19)? as u64,
-                        stuck_at: r.get::<_, i64>(20)? as u64,
-                    })
-                })?;
             rows.collect()
+        })
+    }
+
+    /// One debt by id, whatever its status; `None` when there is no such debt. A single-row
+    /// read for callers that poll one debt (a waiting payment), instead of loading every row.
+    pub fn debt(&self, id: u64) -> Result<Option<DebtRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(&format!("SELECT {DEBT_COLS} FROM debts WHERE id = ?1"))?;
+            let mut rows = st.query_map(params![id as i64], debt_row)?;
+            rows.next().transpose()
         })
     }
 
@@ -4708,7 +4742,34 @@ impl Store {
         })
     }
 
-    /// Record one run of a batch's split search: the tasks it held and whether it was red.
+    /// Read the reporting payloads for a batch's named failures.
+    pub fn batch_red_tests(&self, batch: u64) -> Result<Vec<String>, StoreError> {
+        self.read(move |c| batch_red_test_details(c, batch))
+    }
+
+    /// Merge reporting payloads on the writer so concurrent runs cannot lose each other's evidence.
+    pub fn edit_batch_red_tests(
+        &self,
+        batch: u64,
+        edit: impl FnOnce(Vec<String>) -> Vec<(String, String, String)> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let rows = edit(batch_red_test_details(&tx, batch)?);
+            {
+                let mut put = tx.prepare(
+                    "INSERT INTO batch_red_tests(batch, suite, name, detail) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(batch, suite, name) DO UPDATE SET detail = excluded.detail",
+                )?;
+                for (suite, name, detail) in rows {
+                    put.execute(params![batch as i64, suite, name, detail])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
+    /// Record one run of a batch's split search: the tasks it held and whether it was red. Returns its index.
     pub fn add_batch_split(
         &self,
         batch: u64,
@@ -4717,7 +4778,7 @@ impl Store {
         red: bool,
         why: &str,
         now_ms: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u32, StoreError> {
         let t = tasks
             .iter()
             .map(u64::to_string)
@@ -4725,12 +4786,12 @@ impl Store {
             .join(",");
         let why = why.to_string();
         self.write(move |c| {
-            c.execute(
+            c.query_row(
                 "INSERT INTO batch_splits(batch, round, seq, tasks, red, why, at)
-                 VALUES (?1, ?2, (SELECT COUNT(*) FROM batch_splits WHERE batch = ?1), ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, (SELECT COUNT(*) FROM batch_splits WHERE batch = ?1), ?3, ?4, ?5, ?6) RETURNING seq",
                 params![batch as i64, round as i64, t, i64::from(red), why, now_ms as i64],
+                |r| r.get(0),
             )
-            .map(|_| ())
         })
     }
 
@@ -7147,14 +7208,18 @@ impl Store {
     /// Close an open debt, saying how it was paid.
     pub fn pay_debt(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
         let how = how.to_string();
-        self.write(move |c| {
+        let changed = self.write(move |c| {
             c.execute(
                 "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, attempts = attempts + 1,
                  last_result = 'green' WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, how],
             )
             .map(|n| n > 0)
-        })
+        })?;
+        if changed {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// Close an open debt as moot: what it skipped can no longer matter (its task was canceled
@@ -7162,14 +7227,18 @@ impl Store {
     /// `moot` and `how` says why. Listed as resolved, like a paid one. `false`: it was not open.
     pub fn moot_debt(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
         let how = how.to_string();
-        self.write(move |c| {
+        let changed = self.write(move |c| {
             c.execute(
                 "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, last_result = 'moot'
                  WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, how],
             )
             .map(|n| n > 0)
-        })
+        })?;
+        if changed {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// Write an open debt off: the owner's decision, with the reason. A waived debt is
@@ -7182,14 +7251,18 @@ impl Store {
         reason: &str,
     ) -> Result<bool, StoreError> {
         let (by, reason) = (by.to_string(), reason.to_string());
-        self.write(move |c| {
+        let changed = self.write(move |c| {
             c.execute(
                 "UPDATE debts SET status = 'waived', waived_at = ?2, waived_by = ?3, waive_reason = ?4
                  WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, by, reason],
             )
             .map(|n| n > 0)
-        })
+        })?;
+        if changed {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// The commit a debt's task landed. Kept once set.
@@ -7955,6 +8028,13 @@ pub fn rank_slowest(
     all
 }
 
+fn batch_red_test_details(c: &Connection, batch: u64) -> rusqlite::Result<Vec<String>> {
+    let mut st =
+        c.prepare("SELECT detail FROM batch_red_tests WHERE batch = ?1 ORDER BY suite, name")?;
+    let rows = st.query_map([batch as i64], |r| r.get(0))?;
+    rows.collect()
+}
+
 /// The key of a batch's tasks in `batch_runs`: `id@head`, sorted by id, comma separated.
 pub fn batch_run_key(tasks: &[(u64, String)]) -> String {
     let mut v: Vec<&(u64, String)> = tasks.iter().collect();
@@ -7971,6 +8051,38 @@ fn probe_key(tests: &[String]) -> String {
     v.sort();
     v.dedup();
     v.join("\n")
+}
+
+/// The columns of a `debts` row, in the order [`debt_row`] reads them.
+const DEBT_COLS: &str =
+    "id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
+                 attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0),
+                 red_tests, red_streak, stuck_at";
+
+fn debt_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DebtRow> {
+    Ok(DebtRow {
+        id: r.get::<_, i64>(0)? as u64,
+        at: r.get::<_, i64>(1)? as u64,
+        task: r.get::<_, i64>(2)? as u64,
+        project: r.get(3)?,
+        scope: r.get(4)?,
+        reason: r.get(5)?,
+        owner: r.get(6)?,
+        deferred: r.get::<_, i64>(7)? != 0,
+        status: r.get(8)?,
+        how: r.get(9)?,
+        landed: r.get(10)?,
+        tried_at: r.get::<_, i64>(11)? as u64,
+        attempts: r.get::<_, i64>(12)? as u64,
+        last_result: r.get(13)?,
+        waived_at: r.get::<_, i64>(14)? as u64,
+        waived_by: r.get(15)?,
+        waive_reason: r.get(16)?,
+        paid_at: r.get::<_, i64>(17)? as u64,
+        red_tests: r.get(18)?,
+        red_streak: r.get::<_, i64>(19)? as u64,
+        stuck_at: r.get::<_, i64>(20)? as u64,
+    })
 }
 
 #[cfg(test)]

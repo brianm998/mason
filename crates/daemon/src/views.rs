@@ -1694,7 +1694,7 @@ impl<'a> Ctx<'a> {
         i.waits_for_runner = mine.iter().any(|r| r.waiting);
         i.last_output_ms = rec
             .iter()
-            .map(|r| r.updated_at_ms.max(r.output.last_output_ms))
+            .map(|r| r.alive_ms().max(r.output.last_output_ms))
             .chain(mine.iter().filter_map(|r| r.polled_ms))
             .max()
             .unwrap_or(0);
@@ -2714,6 +2714,7 @@ impl<'a> Ctx<'a> {
                 duration_ms: phases.get(i + 1).map_or(end, |n| n.at).saturating_sub(p.at),
             })
             .collect();
+        let red_tests = crate::batch_red_tests::read(&self.d.store, id);
         let rows = self.d.store.batch_splits(id).unwrap_or_default();
         let frozen = self
             .d
@@ -2746,6 +2747,7 @@ impl<'a> Ctx<'a> {
             note: b.note.clone(),
             phases: timings,
             splits: split_tree(&rows),
+            red_tests,
             waiting_on,
             waiting_ms,
             members: line
