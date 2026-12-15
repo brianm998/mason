@@ -977,6 +977,19 @@ pub(crate) fn select_inner(
             (Old::Absent, true) => Some(crate::covtext::compare(None, after.as_deref())),
             (Old::Text(t), true) => Some(crate::covtext::compare(Some(t), after.as_deref())),
         };
+        // What a binary's compilation read (`include_str!`) reaches all of it, whichever crate
+        // it is in.
+        for (p, id, _) in cov.iter().flat_map(|_| &all_bins) {
+            if cov
+                .and_then(|c| c.inputs.get(id.as_str()))
+                .is_some_and(|i| i.contains(path))
+            {
+                acc.entry(id.clone())
+                    .or_default()
+                    .run_whole(format!("`{path}` is read when it is built"));
+                whole_pkgs.insert(p.name.as_str());
+            }
+        }
         if change.as_ref().is_some_and(|c| c.is_nothing()) {
             continue;
         }
@@ -1062,16 +1075,6 @@ pub(crate) fn select_inner(
             }
             continue;
         };
-        // What a binary's compilation read (`include_str!`) reaches all of it, whichever crate
-        // it is in.
-        for (p, id, _) in &all_bins {
-            if c.inputs.get(id.as_str()).is_some_and(|i| i.contains(path)) {
-                acc.entry(id.clone())
-                    .or_default()
-                    .run_whole(format!("`{path}` is read when it is built"));
-                whole_pkgs.insert(p.name.as_str());
-            }
-        }
         // A Rust file whose base text could not be read, or an existing one the map has no
         // record of, cannot be placed: its target (or its package) runs whole.
         let unplaced = is_rs && (change.is_none() || (!is_new && !c.knows(path)));
@@ -2684,7 +2687,16 @@ mod tests {
 
     #[test]
     fn a_doc_or_exit_script_that_a_test_reads_picks_it_and_others_pick_nothing() {
-        let fx = Fx::new();
+        let mut fx = Fx::new();
+        for p in [
+            "docs/guide.md",
+            "docs/other.md",
+            "scripts/exit/s1.sh",
+            "scripts/exit/s2.sh",
+        ] {
+            fx.base.insert(p.into(), "a".into());
+            fx.files.insert(p.into(), "b".into());
+        }
         let mut map = fx.map();
         map.reads_measured = true;
         let reads = BTreeSet::from([
@@ -2693,7 +2705,7 @@ mod tests {
         ]);
         map.insert_test(
             "leaf/other",
-            "t_reads",
+            "t_other",
             &BTreeSet::from(["crates/leaf/tests/other.rs::t_other".to_string()]),
             &reads,
         );
