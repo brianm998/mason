@@ -229,7 +229,7 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.home-view]
-description = "On Swift, Home shows status and version, a Needs you notice and standing approvals, tasks by stage, Task graph, the queue hold and Landing preview, then placement, CPU and disk, Nodes, Hosts and Compilation. The phone uses the same order in a single column"
+description = "On Swift and Compose desktop, Home shows status and version, a Needs you notice and standing approvals, tasks by stage, Task graph, the queue hold and Landing preview, then placement, CPU and disk, and Compilation. Swift also shows Nodes and Hosts. The Swift phone uses the same order in a single column"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -239,18 +239,16 @@ android = "done"
 description = "Home counts the questions that need the owner and opens the Needs you page with one button. The notice is hidden when there are no questions"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "todo"
-platform_reason = "Swift monitor first; the Compose monitor follows in its own task"
 android_reason = "The Android monitor follows in its own task"
 
 [feature.home-landing-preview]
 description = "Home previews up to three Landing project cards in Landing order, with batch tasks, queued counts and holds. A project opens its card on Landing and a task opens its task page"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "todo"
-platform_reason = "Swift monitor first; the Compose monitor follows in its own task"
 android_reason = "The Android monitor follows in its own task"
 
 [feature.home-compilation]
