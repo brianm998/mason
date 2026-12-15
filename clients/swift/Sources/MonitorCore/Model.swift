@@ -647,8 +647,10 @@ public final class MonitorModel {
         let hash = ids.hashValue
         guard hash != linkRevision.idsHash || ids != linkRevision.knownTaskIds
             || links != linkRevision.ciLinks else { return }
-        linkCache.removeAll(keepingCapacity: true)
         linkRevision = LinkRevision(knownTaskIds: ids, idsHash: hash, ciLinks: links)
+        // Observation callbacks can synchronously read the old snapshot during willSet.
+        // Clear after assignment so those reads cannot repopulate a stale cache.
+        linkCache.removeAll(keepingCapacity: true)
     }
 
     public func isKnownTask(_ n: UInt64) -> Bool {
