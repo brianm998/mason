@@ -11653,7 +11653,21 @@ impl Runner {
             let lease = self.hold(
                 def, crate::sched::needs_of(&Default::default(), Some(&self.project().account)), true,
             ).map_err(Failure::Unrepaired)?;
-            session(&self.d, self.project(), wt, batch_id, &context, remaining(began, timeout)?)?;
+            let repairable = crate::fixagent::repairable_protected(
+                self.project(),
+                wt,
+                &asm.base_tip,
+                &member_heads,
+            );
+            session(
+                &self.d,
+                self.project(),
+                wt,
+                batch_id,
+                &context,
+                &repairable,
+                remaining(began, timeout)?,
+            )?;
             drop(lease);
             remaining(began, timeout)?;
             let head = check()?;
