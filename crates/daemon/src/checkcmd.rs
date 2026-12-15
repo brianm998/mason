@@ -3,9 +3,8 @@
 //! `mason check [--explain]` (#2203, decision 2009): the suites MASON's test step would select
 //! for a worktree's diff, explained or run, for a person or a session that is not a task.
 //!
-//! The selection is the test step's own: [`select`] asks [`crate::suites::plan_for`] with
-//! [`When::TestStep`], the call `suites::plan` makes for a task's test step, and only adds the
-//! words of why (which changed path and which impact-map glob sent it there). Inside a suite that
+//! The selection uses the test step's planner with [`When::TestStep`] and describes
+//! the changed paths, impact-map globs and definition edits that select each suite. Inside a suite that
 //! narrows by the change (`narrow_packages` with a `dev_command`), the narrowing is
 //! [`crate::scope::narrow_with`], the coverage selection the test step's package narrowing calls,
 //! with the same inputs. Nothing here picks by names or words of its own.
@@ -16,6 +15,7 @@
 //! parser and judged by `mason_testing::verdict::judge`; a suite that did not run is not green.
 
 use crate::daemon::{now_ms, Daemon};
+use crate::definition_selection::Impact;
 use mason_definition::{Definition, Step, StepType};
 use mason_testing::{Selection, Suite, When};
 use serde_json::{json, Value};
@@ -31,7 +31,7 @@ pub struct Pick {
     /// The test step would run it for this change.
     pub selected: bool,
     /// `path` (the impact map sends a changed path to it), `unmapped` (a path no glob names runs
-    /// everything), `unreadable` (the diff could not be read, so everything runs), `named` (asked
+    /// everything), `definition`, `unreadable` (the diff could not be read), `named` (asked
     /// for with `--suite`), `not-selected` or `not-bound`.
     pub reason: &'static str,
     /// The test step's own words for the choice.
@@ -61,6 +61,10 @@ pub fn select(
     paths: Option<Vec<String>>,
     named: &[String],
 ) -> Result<Vec<Pick>, String> {
+    select_impact(def, &Impact::paths(paths), named)
+}
+
+fn select_impact(def: &Definition, impact: &Impact, named: &[String]) -> Result<Vec<Pick>, String> {
     let step = test_step(def).ok_or_else(|| {
         "the project's definition has no test step with suites, so there is nothing to select"
             .to_string()
@@ -72,11 +76,8 @@ pub fn select(
         ));
     }
     let t = &def.testing;
-    let all = match &paths {
-        Some(p) => matches!(t.impact.select(p, &step.suites), Selection::All),
-        None => true,
-    };
-    let plan = crate::suites::plan_for(def, step, paths.clone(), When::TestStep);
+    let all = matches!(impact.select(&t.impact, &step.suites), Selection::All);
+    let plan = crate::suites::plan_impact(def, step, impact, When::TestStep, named.is_empty());
     let bound: Vec<String> = t
         .bound(When::TestStep)
         .iter()
@@ -88,8 +89,10 @@ pub fn select(
         if !named.is_empty() && !named.contains(&name) {
             continue;
         }
-        let reason = if sel.selected {
-            match (&paths, all) {
+        let reason = if sel.selected && sel.whole {
+            "definition"
+        } else if sel.selected {
+            match (&impact.paths, all) {
                 (None, _) => "unreadable",
                 (Some(_), true) => "unmapped",
                 (Some(_), false) => "path",
@@ -110,7 +113,7 @@ pub fn select(
             sel.why.clone()
         };
         let by = if sel.selected && reason == "path" {
-            sending_globs(def, &name, paths.as_deref().unwrap_or_default())
+            sending_globs(def, &name, impact.paths.as_deref().unwrap_or_default())
         } else {
             vec![]
         };
@@ -214,6 +217,8 @@ pub struct Resolved {
     pub paths: Option<Vec<String>>,
     pub from_diff: bool,
     pub picks: Vec<Pick>,
+    coverage_paths: Option<Vec<String>>,
+    definition_note: Option<String>,
 }
 
 /// Find the project `r.dir` belongs to and select its suites.
@@ -241,9 +246,20 @@ pub fn resolve(d: &Daemon, r: &Request) -> Result<Resolved, String> {
     } else {
         (Some(r.paths.clone()), false)
     };
-    let mut picks = select(&def, paths.clone(), &r.suites)?;
-    if let Some(p) = &paths {
+    let impact = if from_diff && crate::definition_selection::has_definition(paths.as_deref()) {
+        Impact::worktree(&wt, paths.clone(), &base, &d.caps_for(&project))
+    } else {
+        Impact::paths(paths.clone())
+    };
+    let definition_note = impact.note();
+    let coverage_paths = paths.as_ref().map(|p| impact.coverage_paths(p));
+    let mut picks = select_impact(&def, &impact, &r.suites)?;
+    if let Some(p) = &coverage_paths {
         for pick in picks.iter_mut().filter(|p| p.selected) {
+            if pick.reason == "definition" {
+                pick.tests = Some(crate::narrowing::whole_json(&pick.why));
+                continue;
+            }
             if let Some(s) = def.testing.suite(&pick.suite) {
                 match narrowed_explained(d, &project, &def, s, &wt, p, None) {
                     Ok(n) => {
@@ -266,6 +282,8 @@ pub fn resolve(d: &Daemon, r: &Request) -> Result<Resolved, String> {
         paths,
         from_diff,
         picks,
+        coverage_paths,
+        definition_note,
     })
 }
 
@@ -277,6 +295,7 @@ pub fn explain_json(r: &Resolved) -> Value {
         "base": r.base,
         "paths_from": if r.from_diff { "diff" } else { "--paths" },
         "paths": r.paths,
+        "definition": r.definition_note,
         "suites": picks_json(&r.picks),
     })
 }
@@ -548,6 +567,9 @@ fn run_all(d: &Arc<Daemon>, r: &Resolved, id: u64, job: &Job) {
         .map(|t| t.test);
     for p in chosen {
         let Some(suite) = r.def.testing.suite(&p.suite) else {
+            let why = "this suite has no command in the project's trusted definition".to_string();
+            job.say(format!("{}: {why}", p.suite));
+            push(job, not_run(&p.suite, why));
             continue;
         };
         let suite = match crate::suites::with_project_test(suite, test.as_deref()) {
@@ -558,18 +580,26 @@ fn run_all(d: &Arc<Daemon>, r: &Resolved, id: u64, job: &Job) {
                 continue;
             }
         };
-        let suite = match r
-            .paths
+        let narrowed = r
+            .coverage_paths
             .as_deref()
-            .and_then(|paths| narrowed(d, &r.project, &r.def, &suite, &r.wt, paths))
-        {
+            .filter(|_| p.reason != "definition")
+            .and_then(|paths| narrowed(d, &r.project, &r.def, &suite, &r.wt, paths));
+        let suite = match narrowed {
             Some(n) => {
                 job.say(format!("{}: {}", p.suite, n.note));
                 n.suite
             }
             None => suite,
         };
-        job.say(format!("{}: running", p.suite));
+        if p.reason == "definition" {
+            job.say(format!(
+                "{}: running the trusted definition's whole command ({})",
+                p.suite, p.why
+            ));
+        } else {
+            job.say(format!("{}: running", p.suite));
+        }
         let v = run_one(d, r, id, &suite);
         job.say(format!(
             "{}: {} {}: {}",

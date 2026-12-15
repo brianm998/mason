@@ -135,6 +135,14 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   lists the superseded drafts and, after confirmation, deletes each with `delete_draft`, asking the
   forge again first: a release that is now published is kept and noted `public`. Nothing runs it
   on a timer.
+- **Draft cap** (task 2524). After a build ends `ready`, the daemon counts the train's MASON-made
+  builds whose draft still exists (`draft`, `superseded` or `failed`, ended `ready` or
+  `failed-after-upload`). Over `[train.drafts] keep` it deletes the oldest first: the draft, then
+  the tag, asking the forge again before each (a release now published is kept and noted `public`).
+  Never deleted: a published release, the newest `ready` build, a build still running, anything
+  without a build record. Each deletion is visibility `discarded`, "over the draft cap of N", and
+  the build number stays spent. A failed delete is logged and retried after the next ready build.
+  See decision 2372.
 
 ## Release contract
 
@@ -227,6 +235,7 @@ A train has:
 - `secrets`: `[{ name, scope }]`, the names the train needs; `scope` is `repo`, `var` or
   `env:<name>`. `mason release secrets <project>` lists, per train, which of these names exist
   (names only, never values); see "Owner-action tasks" in docs/stages/s1723.md.
+- `[train.drafts] keep`: how many drafts of the train MASON keeps, 1 to 50, default 8 (see "Draft cap").
 - `destinations`: `[{ kind, track }]`. Private only: `github-draft` (required),
   `testflight`, `firebase`, `notarized`, `play` with `track` = `internal` or
   `closed:<name>`. A Play `production` or open track, and any publish, submit or

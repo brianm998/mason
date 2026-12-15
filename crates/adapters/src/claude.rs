@@ -1228,6 +1228,13 @@ impl ParseState {
     }
 }
 
+/// Input tokens not served from the cache, for streams whose input figure
+/// includes the cached part (Codex, Antigravity). Without a cached figure the
+/// input stays as reported.
+pub(crate) fn input_without_cache(input: Option<u64>, cached: Option<u64>) -> Option<u64> {
+    input.map(|i| i.saturating_sub(cached.unwrap_or(0)))
+}
+
 pub(crate) fn num(v: &Value, k: &str) -> Option<u64> {
     v.get(k).and_then(Value::as_u64)
 }

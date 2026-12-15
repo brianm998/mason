@@ -11,6 +11,10 @@ use mason_adapter_api::service::*;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+
+// Split probes can open PRs concurrently, even through different FakeHost instances.
+static PR_ALLOCATION: Mutex<()> = Mutex::new(());
 
 pub struct FakeHost {
     /// State directory: `prs/N.json`, `checks/SHA.json`.
@@ -127,13 +131,21 @@ impl FakeHost {
                 );
             }
         }
-        let work = self.dir.join("work").join(sha);
+        // A directory of its own per call, so overlapping calls for one sha cannot remove
+        // each other's tree.
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let uniq = format!(
+            "{sha}-{}-{}",
+            std::process::id(),
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let work = self.dir.join("work").join(&uniq);
         let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::create_dir_all(&work);
         use mason_platform::shell::shell_command;
         // Materialise the tree with git alone (no tar, no shell): a temporary index kept
         // outside the work tree.
-        let index = self.dir.join("work").join(format!("{sha}.index"));
+        let index = self.dir.join("work").join(format!("{uniq}.index"));
         let git_in = |args: &[&str]| -> bool {
             Command::new("git")
                 .arg("--git-dir")
@@ -156,10 +168,11 @@ impl FakeHost {
         } else {
             None
         };
-        // A run that could not happen is not a red result: do not remember it.
+        // A run that could not happen is not a red result: do not remember it, and report it
+        // as pending so the caller asks again.
         let Some(o) = out else {
             let _ = std::fs::remove_dir_all(&work);
-            return (Checks::Red, vec![]);
+            return (Checks::Pending, vec![]);
         };
         let ok = o.status.success();
         let text = String::from_utf8_lossy(&o.stdout).to_string();
@@ -297,13 +310,30 @@ impl GitHostAdapter for FakeHost {
     fn open_pr(&self, base: &str, head: &str, title: &str, body: &str) -> Result<PrRef, ApiError> {
         self.head_sha(head)?;
         self.head_sha(base)?;
-        let n = std::fs::read_dir(self.dir.join("prs")).map_or(0, |d| {
-            d.flatten()
-                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-                .count()
-        }) as u64
-            + 1;
-        self.write(n, &json!({"base": base, "head": head, "title": title, "body": body, "state": "open", "approved": false, "queued": false}));
+        let prs = self.dir.join("prs");
+        let io_error =
+            |err| ApiError::new(ErrorKind::Unavailable, format!("{}: {err}", prs.display()));
+        let record = json!({"base": base, "head": head, "title": title, "body": body, "state": "open", "approved": false, "queued": false});
+        let n = {
+            let _allocation = PR_ALLOCATION.lock().unwrap_or_else(|e| e.into_inner());
+            std::fs::create_dir_all(&prs).map_err(io_error)?;
+            let mut highest = 0_u64;
+            for entry in std::fs::read_dir(&prs).map_err(io_error)? {
+                let name = entry.map_err(io_error)?.file_name();
+                let number = name
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".json"))
+                    .and_then(|stem| stem.parse::<u64>().ok());
+                if let Some(number) = number {
+                    highest = highest.max(number);
+                }
+            }
+            let n = highest
+                .checked_add(1)
+                .ok_or_else(|| invalid("fake host PR numbers exhausted"))?;
+            std::fs::write(self.pr_path(n), record.to_string()).map_err(io_error)?;
+            n
+        };
         Ok(PrRef {
             number: n,
             url: format!("https://fake-host.example/pr/{n}"),
@@ -505,6 +535,34 @@ impl BuildSystemAdapter for CommandCi {
         Ok(parse_status(&out))
     }
 
+    /// A pending answer with a `held: <conclusion> <run id>: <why>` line is a verdict that
+    /// waits although every run is over (#2611): the fake of a GitHub verdict held by its rule.
+    fn verdict_held(
+        &self,
+        run: &str,
+        _git_ref: &str,
+        _floor: u64,
+        _rule: &CiRule,
+    ) -> Result<(CiVerdict, Option<CiHeld>), ApiError> {
+        let out = self.run(&self.status, &[("MASON_RUN", run)])?;
+        let state = parse_status(&out);
+        let held = (state == CiState::Pending)
+            .then(|| {
+                out.lines().find_map(|l| {
+                    let rest = l.trim().strip_prefix("held:")?.trim();
+                    let (head, why) = rest.split_once(':')?;
+                    let mut w = head.split_whitespace();
+                    Some(CiHeld {
+                        conclusion: w.next()?.to_string(),
+                        run: w.next().unwrap_or_default().to_string(),
+                        why: why.trim().to_string(),
+                    })
+                })
+            })
+            .flatten();
+        Ok((CiVerdict::State(state), held))
+    }
+
     /// A pending answer may list its jobs: `running: a, b`, `done: 2` and `queued: 2` lines after
     /// `pending`. Reporting only (the stuck-run alert reads it).
     fn status_detail(&self, run: &str) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
@@ -553,5 +611,51 @@ impl BuildSystemAdapter for CommandCi {
 
     fn doctor(&self, _repo: &Path) -> Vec<Problem> {
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod checks_of_tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_could_not_happen_is_pending_and_not_remembered() {
+        let t = tempfile::tempdir().unwrap();
+        let remote = t.path().join("remote.git");
+        let dir = t.path().join("host");
+        std::fs::create_dir_all(&dir).unwrap();
+        git(t.path(), &["init", "--bare", remote.to_str().unwrap()]).unwrap();
+        let host = FakeHost {
+            dir: dir.clone(),
+            remote: remote.clone(),
+            checks_cmd: Some("true".into()),
+            require_approval: false,
+            merge_queue: false,
+        };
+        // The commit is not in the host yet: the tree cannot be archived.
+        let missing = "0123456789012345678901234567890123456789";
+        assert_eq!(host.checks_of(missing).0, Checks::Pending);
+        assert!(!dir.join("checks").join(format!("{missing}.json")).exists());
+        // Once the commit exists, the same call is green and remembered.
+        let sha = {
+            let o = Command::new("git")
+                .args(["--git-dir"])
+                .arg(&remote)
+                .args([
+                    "commit-tree",
+                    "-m",
+                    "x",
+                    "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                ])
+                .env("GIT_AUTHOR_NAME", "a")
+                .env("GIT_AUTHOR_EMAIL", "a@b")
+                .env("GIT_COMMITTER_NAME", "a")
+                .env("GIT_COMMITTER_EMAIL", "a@b")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(host.checks_of(&sha).0, Checks::Green);
+        assert!(dir.join("checks").join(format!("{sha}.json")).exists());
     }
 }

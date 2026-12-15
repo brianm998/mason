@@ -54,6 +54,8 @@ pub struct Daemon {
     pub(crate) owner_tick_at: Mutex<HashMap<TaskId, u64>>,
     /// A fixed "now" in ms for tests (0: the real clock); see [`Daemon::clock_ms`].
     clock_override_ms: AtomicU64,
+    /// The clock events are stamped from (task 2406).
+    pub clock: crate::clock::Clock,
     pub disk_sizes: Arc<crate::disk::Sizes>,
     /// The measured sizes of the pipeline's worktrees (s1145).
     pub worktree_sizes: crate::worktrees::Sizes,
@@ -170,8 +172,8 @@ pub struct Daemon {
     /// `--demo`: plays a scripted scenario; runs no work.
     pub demo: bool,
     pub(crate) demo_pos: Mutex<usize>,
-    pub(crate) landing: crate::landing::Landing,
-    pub(crate) tracker: crate::tracker::Hub,
+    pub(crate) landing: Arc<crate::landing::Landing>,
+    pub(crate) tracker: Arc<crate::tracker::Hub>,
     pub update_status: Mutex<crate::update::Status>,
     /// The tasks a current health `stuck` finding names, with its summary: kept by the health
     /// loop so the task graph (#2091) colours them without judging again.
@@ -195,8 +197,10 @@ pub struct Daemon {
     pub(crate) idle_run: AtomicBool,
     /// New greens were recorded: the debt-settle loop looks at the open debts (s2700).
     pub(crate) debt_settle_wake: AtomicBool,
+    /// Debts a landing asked to have paid, paid one at a time by the `debt-pay` loop.
+    pub(crate) debt_pay_queue: crate::suites::PayQueue,
     /// The daemon is stopping: waits that would never be serviced end.
-    shutdown: AtomicBool,
+    pub(crate) shutdown: Arc<crate::bg::Shutdown>,
     /// One fetch into the source mirror at a time.
     pub update_fetch: Mutex<()>,
     /// The cancellers of the owner-session turns in flight, by session id (s364).
@@ -247,6 +251,12 @@ pub const NEWER_SCHEMA: &str = "newer database schema: ";
 /// The exit status of a daemon that refused a database from a newer build (EX_CONFIG).
 pub const INCOMPATIBLE_EXIT: i32 = 78;
 
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.shut_down();
+    }
+}
+
 impl Daemon {
     /// Open the store, register the configured projects, resume whatever was
     /// in flight when the last daemon died, and start the reconcile sweep.
@@ -288,6 +298,7 @@ impl Daemon {
 
         // Give each configured project a stable numeric id, registering new ones.
         let world = store.world().map_err(|e| e.to_string())?;
+        let clock = crate::clock::Clock::new(now_ms(), world.now.0);
         let mut next = world
             .projects
             .keys()
@@ -308,7 +319,7 @@ impl Daemon {
                     next += 1;
                     store
                         .append(Event {
-                            at: Timestamp(now_ms()),
+                            at: Timestamp(clock.stamp()),
                             kind: EventKind::ProjectRegistered {
                                 project: id,
                                 name: p.id.clone(),
@@ -400,11 +411,12 @@ impl Daemon {
             .map(|(k, v)| (k, &*Box::leak(Box::new(v))))
             .collect();
         crate::ssh_keys::apply_registrations(&cfg.data_dir, registry.values().copied());
+        let shutdown = Arc::new(crate::bg::Shutdown::default());
         let d = Arc::new(Daemon {
             store,
             registry: std::sync::RwLock::new(registry),
-            pool: Pool::new("blocking", 4, 64),
-            view_pool: Pool::new("views", 4, 64),
+            pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
+            view_pool: Pool::with_workers("views", 4, 64, |t| shutdown.track(t)),
             crash: Crash::from_env(),
             started: Instant::now(),
             started_ms: now_ms(),
@@ -442,6 +454,7 @@ impl Daemon {
             owner_close_grace_ms: rcfg.owner_close_grace_s.saturating_mul(1000),
             owner_tick_at: Mutex::default(),
             clock_override_ms: AtomicU64::new(0),
+            clock,
             disk_sizes: Default::default(),
             worktree_sizes: Default::default(),
             worst_stall_ms: AtomicU64::new(0),
@@ -496,7 +509,8 @@ impl Daemon {
             paying: Mutex::new(()),
             idle_run: AtomicBool::new(false),
             debt_settle_wake: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
+            debt_pay_queue: Default::default(),
+            shutdown,
             update_check: Default::default(),
             update_held: Default::default(),
             update_plan: Default::default(),
@@ -531,6 +545,8 @@ impl Daemon {
             }
             d.recover();
             crate::update::reached(crate::update::Milestone::Recovered);
+            // Posts a restart cut off (task 2406).
+            crate::announce::start_pass(&d);
             // Recovered steps have been started; a takeover that led here is over (#2087).
             let _ = std::fs::remove_file(
                 d.cfg
@@ -540,6 +556,7 @@ impl Daemon {
             crate::landing::abandon_left_behind(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
+            crate::https_credentials::spawn_refresh(&d);
             d.spawn_compile_watch();
             d.spawn_red_watch();
             crate::notices::spawn(&d);
@@ -567,6 +584,7 @@ impl Daemon {
             crate::closer::spawn(&d);
             crate::suites::spawn_debts(&d);
             crate::suites::spawn_debt_settle(&d);
+            crate::suites::spawn_debt_pay(&d);
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
@@ -581,13 +599,27 @@ impl Daemon {
         Ok(d)
     }
 
-    /// Tell waits that nobody will service (a debt payment waiting for a lease) to give up.
+    /// Stop admitting work and wake daemon-owned waits.
     pub fn shut_down(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown.stop();
+        self.landing.wake();
+        self.tracker.wake();
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutdown.load(Ordering::SeqCst)
+        self.shutdown.stopped()
+    }
+
+    /// Wait until the delay ends or the daemon stops. Returns true on shutdown.
+    pub(crate) fn wait_for_shutdown(&self, dur: Duration) -> bool {
+        self.shutdown.wait(dur)
+    }
+
+    /// Observe named daemon threads without holding an Arc to the daemon.
+    #[doc(hidden)]
+    pub fn thread_probe(&self) -> impl Fn() -> Vec<String> + use<> {
+        let shutdown = self.shutdown.clone();
+        move || shutdown.thread_names()
     }
 
     /// Something other than an event changed what a client would see (a pause,
@@ -816,6 +848,7 @@ impl Daemon {
                     &self.cfg.data_dir,
                     self.projects().values().copied(),
                 );
+                crate::https_credentials::spawn_refresh(self);
             }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
         }
@@ -858,6 +891,7 @@ impl Daemon {
             .unwrap_or_else(|e| e.into_inner())
             .insert(pid, leaked);
         crate::ssh_keys::apply_registrations(&self.cfg.data_dir, self.projects().values().copied());
+        crate::https_credentials::spawn_refresh(self);
         self.load_definition_of(pid, leaked);
         tracing::info!(project = name, "project registered while running");
         Ok((pid, true))
@@ -1030,7 +1064,7 @@ impl Daemon {
         let appended = {
             let _g = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.store.append(Event {
-                at: Timestamp(now_ms()),
+                at: Timestamp(self.clock.stamp()),
                 kind,
             })?
         };
@@ -1081,12 +1115,15 @@ impl Daemon {
         let failing = self.failing_task(&kind);
         let appended = {
             let _g = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_shutting_down() {
+                return false;
+            }
             match self.store.world() {
                 Ok(w) if w.open_run(task) == Some(run) => {}
                 _ => return false,
             }
             match self.store.append(Event {
-                at: Timestamp(now_ms()),
+                at: Timestamp(self.clock.stamp()),
                 kind,
             }) {
                 Ok(a) => a,
@@ -1122,9 +1159,12 @@ impl Daemon {
                     // went, since a job still running could race the first removal.
                     let d = self.clone();
                     let task = *task;
-                    let _ = std::thread::Builder::new()
+                    if let Ok(thread) = std::thread::Builder::new()
                         .name(format!("delete-branch-t{}", task.0))
-                        .spawn(move || d.delete_branch_after_job(task));
+                        .spawn(move || d.delete_branch_after_job(task))
+                    {
+                        self.shutdown.track(thread);
+                    }
                 }
                 // Leases and the scheduler arrive in Stage 8; the rest need no work.
                 _ => {}
@@ -1139,7 +1179,9 @@ impl Daemon {
         crate::jobs::cleanup(self, task, true);
         let end = Instant::now() + Duration::from_secs(60);
         while self.has_job_for_task(task) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(100));
+            if self.wait_for_shutdown(Duration::from_millis(100)) {
+                return;
+            }
         }
         for attempt in 0..5 {
             crate::jobs::cleanup(self, task, true);
@@ -1151,7 +1193,9 @@ impl Daemon {
                 attempt,
                 "the branch is still there; retrying"
             );
-            std::thread::sleep(Duration::from_secs(1 << attempt));
+            if self.wait_for_shutdown(Duration::from_secs(1 << attempt)) {
+                return;
+            }
         }
     }
 
@@ -1169,7 +1213,7 @@ impl Daemon {
     pub fn start_job(self: &Arc<Self>, task: TaskId, step: State, run: StepRunId) {
         {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            if jobs.contains_key(&run) {
+            if self.is_shutting_down() || jobs.contains_key(&run) {
                 return;
             }
             jobs.insert(run, task);
@@ -1205,7 +1249,9 @@ impl Daemon {
                     .remove(&run);
                 d.admit();
             });
-        if spawned.is_err() {
+        if let Ok(thread) = spawned {
+            self.shutdown.track(thread);
+        } else {
             self.jobs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1266,7 +1312,7 @@ impl Daemon {
     /// Start queued tasks while an LLM session is free for them, best rank
     /// first across every project (Part 7).
     pub fn admit(self: &Arc<Self>) {
-        if self.demo {
+        if self.demo || self.is_shutting_down() {
             return;
         }
         if self.admission_held() {
@@ -1281,7 +1327,8 @@ impl Daemon {
         self.crash.panic_point("admit");
         loop {
             self.admit_again.store(false, Ordering::SeqCst);
-            while let Ok(w) = self.store.world() {
+            while !self.is_shutting_down() {
+                let Ok(w) = self.store.world() else { break };
                 let Some((id, account)) = self.admission(&w) else {
                     break;
                 };
@@ -1540,6 +1587,7 @@ impl Daemon {
                             used,
                             resets_in: w.resets_at.map(|r| r.saturating_sub(now)),
                             runs_out_in: out.map(|o| o.saturating_sub(now)),
+                            length_secs: w.length_secs,
                         })
                     })
                     .collect();

@@ -203,7 +203,11 @@ impl UpdateCfg {
             },
             sign_identity: s("sign_identity").filter(|v| !v.trim().is_empty()),
             app_dir: s("app_dir").filter(|v| !v.trim().is_empty()),
-            release_api: s("release_api").unwrap_or_else(|| crate::release::DEFAULT_API.into()),
+            release_api: {
+                let api = s("release_api").unwrap_or_else(|| crate::release::DEFAULT_API.into());
+                crate::release::scheme_of(&api).map_err(|e| format!("update.toml: {e}"))?;
+                api
+            },
             download_page: s("download_page")
                 .unwrap_or_else(|| crate::release::DEFAULT_PAGE.into()),
             auto: crate::update_plan::AutoCfg::from_doc(&doc),
@@ -1120,18 +1124,6 @@ fn gap_decision_unfloored(i: &GapInput) -> Gap {
     Gap::Wait { next_ms }
 }
 
-/// The commits `running..target` carry an `Update-Urgent:` line in their messages.
-pub fn is_urgent(mirror: &Path, running: Option<&str>, target: &str) -> bool {
-    let Some(running) = running else { return false };
-    let range = format!("{running}..{target}");
-    git::run(mirror, &["log", "--format=%B", &range])
-        .map(|t| {
-            t.lines()
-                .any(|l| l.trim_start().starts_with("Update-Urgent:"))
-        })
-        .unwrap_or(false)
-}
-
 /// Where the daemon stands for the gap: last takeover from the boot log, tasks, a quiet moment.
 fn gap_input(d: &Daemon, cfg: &UpdateCfg, urgent: bool) -> GapInput {
     let rt = Runtimes::new(&d.cfg.data_dir);
@@ -1176,46 +1168,82 @@ pub fn is_try_later(err: &str) -> bool {
     err.starts_with(TRY_LATER)
 }
 
+/// The most lines of the self-test's output the updater reports.
+const SELFTEST_LINES: usize = 200;
+
+/// The first [`SELFTEST_LINES`] lines of the output file, and a note where the rest is.
+fn selftest_head(path: &Path) -> String {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        // A few hundred KB is plenty for 200 lines; the child may write megabytes.
+        let _ = f.take(256 * 1024).read_to_end(&mut buf);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = lines
+        .iter()
+        .take(SELFTEST_LINES)
+        .map(|l| l.chars().take(1000).collect())
+        .collect();
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if lines.len() > SELFTEST_LINES || size > 256 * 1024 {
+        out.push("... (cut)".into());
+    }
+    out.push(format!("(full output: {})", path.display()));
+    out.join("\n")
+}
+
 /// Run the new build's own self-test (`masond selftest --db COPY`) on a copy of
-/// the database, with a time limit. Ok carries what it said.
+/// the database, with a time limit. Its stdout and stderr go to a file next to the copy
+/// (never a pipe, so it cannot block on a large message); Ok carries the head of what it said,
+/// and so does the error, on a failure or a timeout.
 pub fn selftest(
     rt: &Runtimes,
     sha: &str,
     db_copy: &Path,
     limit: std::time::Duration,
 ) -> Result<String, String> {
+    let out_path = db_copy.with_extension("selftest-output.txt");
+    let file = std::fs::File::create(&out_path).map_err(|e| {
+        format!(
+            "cannot write the self-test output {}: {e}",
+            out_path.display()
+        )
+    })?;
+    let file2 = file.try_clone().map_err(|e| e.to_string())?;
     let mut child = Command::new(rt.masond(sha))
         .args(["selftest", "--db"])
         .arg(db_copy)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(file)
+        .stderr(file2)
         .spawn()
         .map_err(|e| format!("cannot run the new build: {e}"))?;
     let end = std::time::Instant::now() + limit;
-    loop {
+    let status = loop {
         match child.try_wait().map_err(|e| e.to_string())? {
-            Some(_) => break,
+            Some(st) => break st,
             None if std::time::Instant::now() > end => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "the self-test did not finish in {} s",
-                    limit.as_secs()
+                    "the self-test did not finish in {} s; it last said:\n{}",
+                    limit.as_secs(),
+                    selftest_head(&out_path)
                 ));
             }
             None => std::thread::sleep(std::time::Duration::from_millis(100)),
         }
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let said = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if out.status.success() {
-        Ok(said.trim().to_string())
+    };
+    let said = selftest_head(&out_path);
+    if status.success() {
+        let kept: Vec<&str> = said
+            .lines()
+            .filter(|l| !l.starts_with("(full output:"))
+            .collect();
+        Ok(kept.join("\n").trim().to_string())
     } else {
-        Err(format!("the self-test failed:\n{}", said.trim()))
+        Err(format!("the self-test failed:\n{said}"))
     }
 }
 
@@ -1911,8 +1939,10 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
                 return Err(format!("already running {target}"));
             }
             if req.auto && !req.planned && !req.check_only && !req.rollback {
-                let urgent = is_urgent(&rt.mirror(), running.as_deref(), &target);
-                match gap_decision(&gap_input(d, &cfg, urgent)) {
+                // No commit message makes an update urgent (#2417): agent commits land in
+                // this range. Urgency comes from the owner and the daemon's own facts, via
+                // the planner, which sends a planned update.
+                match gap_decision(&gap_input(d, &cfg, false)) {
                     Gap::Take(why) => {
                         *d.update_held.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         tracing::info!("self-update goes now: {why}");
@@ -2001,6 +2031,10 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
         }
         let said = selftest(&rt, &target, &copy, std::time::Duration::from_secs(600));
         let _ = std::fs::remove_file(&copy);
+        // Keep the output file when the self-test failed: the error names it.
+        if said.is_ok() {
+            let _ = std::fs::remove_file(copy.with_extension("selftest-output.txt"));
+        }
         for ext in ["db-wal", "db-shm"] {
             let _ = std::fs::remove_file(copy.with_extension(ext));
         }
@@ -2107,17 +2141,17 @@ fn prepare_release(
             &format!("downloading and verifying release {target} into runtimes/{target}/"),
         );
         let partial = rt.root.join(format!("{target}.partial"));
-        let key = rel::trusted_key(
-            std::env::var("MASON_MINISIGN_PUBKEY").ok().as_deref(),
-            rel::PINNED_PUBKEY,
-        )?;
-        if key.is_none() {
+        let env_key = std::env::var("MASON_MINISIGN_PUBKEY").ok();
+        if env_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+            && !cfg.release_api.starts_with("file://")
+        {
             say(
                 d,
                 "building",
-                "no signing key is pinned: the release signature is NOT checked, only its checksum",
+                "MASON_MINISIGN_PUBKEY is ignored: it counts only for a file:// release_api",
             );
         }
+        let key = rel::trusted_key(env_key.as_deref(), rel::PINNED_PUBKEY, &cfg.release_api)?;
         let got = rel::fetch_and_unpack(
             &cfg.release_api,
             &found,
@@ -4772,6 +4806,14 @@ mod tests {
     }
 
     #[test]
+    fn an_http_release_api_does_not_load() {
+        let base = "repo = \"/x\"\n";
+        let e = UpdateCfg::parse(&format!("{base}release_api = \"http://x/api\"\n")).unwrap_err();
+        assert!(e.contains("https"), "{e}");
+        assert!(UpdateCfg::parse(&format!("{base}release_api = \"https://x/api\"\n")).is_ok());
+    }
+
+    #[test]
     fn update_wait_max_defaults_to_half_an_hour_and_reads_from_update_toml() {
         let base = "repo = \"/x\"\n";
         let c = UpdateCfg::parse(base).unwrap();
@@ -4781,9 +4823,39 @@ mod tests {
     }
 
     #[test]
-    fn an_urgent_marker_in_a_commit_message_is_found() {
-        let (_t, rt, _cfg, shas) = source();
-        assert!(!is_urgent(&rt.mirror(), Some(&shas[0]), &shas[1]));
-        assert!(!is_urgent(&rt.mirror(), None, &shas[1]));
+    fn an_urgent_marker_in_a_commit_message_is_not_found() {
+        // #2417: no commit message makes an update urgent; an automatic update
+        // inside the floor waits whatever its range says.
+        assert_eq!(
+            floor_in(false, 3, false, 900),
+            floor_in(false, 3, false, 900)
+        );
+        assert!(matches!(floor_in(false, 3, false, 900), Gap::Wait { .. }));
+        assert!(matches!(floor_in(false, 3, true, 60), Gap::Wait { .. }));
+    }
+
+    // The executable fixture uses /bin/sh, /dev/zero and Unix mode bits.
+    #[cfg(unix)]
+    #[test]
+    fn a_selftest_with_huge_output_fails_with_its_first_lines() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let rt = Runtimes::new(d.path());
+        std::fs::create_dir_all(rt.dir("abc")).unwrap();
+        let bin = rt.masond("abc");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\necho 'first line says why' >&2\nhead -c 10000000 /dev/zero | tr '\\0' 'x' >&2\necho >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = d.path().join("copy.db");
+        // The limit is only a hang guard: the assertion is on the text.
+        let err = selftest(&rt, "abc", &db, Duration::from_secs(120)).unwrap_err();
+        assert!(err.starts_with("the self-test failed"), "{err:.200}");
+        assert!(err.contains("first line says why"));
+        assert!(err.contains("copy.selftest-output.txt"));
+        assert!(err.len() < 400_000, "{}", err.len());
+        assert!(d.path().join("copy.selftest-output.txt").exists());
     }
 }

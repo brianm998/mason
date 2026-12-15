@@ -155,6 +155,38 @@ pub fn tool_failure(output: &str) -> Option<String> {
     kept.iter().rev().find_map(|l| cause(l))
 }
 
+/// The indented output (`    | `) an exit-scripts run printed under `FAIL <name>`, or an empty list
+/// when `name` has no such block.
+pub fn script_block<'a>(output: &'a str, name: &str) -> Vec<&'a str> {
+    let mut block = vec![];
+    let mut inside = false;
+    for line in output.lines() {
+        if inside {
+            match line.strip_prefix("    | ") {
+                Some(rest) => block.push(rest),
+                None => break,
+            }
+        } else if let Some(rest) = line.strip_prefix("FAIL ") {
+            inside = rest == name || rest.starts_with(&format!("{name} "));
+        }
+    }
+    block
+}
+
+/// The tests of `tests` whose own exit-scripts block says the network was not there (a cause line
+/// of [`log_failure`] in the script's output). Such a failure is nobody's red. The run's tail does
+/// not show them: they sit far above the last `FAIL sNNN (not run: ...)` lines.
+pub fn network_blocked(output: &str, tests: &[String]) -> Vec<String> {
+    tests
+        .iter()
+        .filter(|t| {
+            let block = script_block(output, t);
+            !block.iter().any(|l| refused(l)) && block.iter().any(|l| cause(l).is_some())
+        })
+        .cloned()
+        .collect()
+}
+
 /// Said by an agent CLI that could not reach its API: Node's error codes and the CLI's own
 /// wording. Looked for in the end reason of the run, never in what the agent wrote.
 const AGENT_UNREACHABLE: [&str; 9] = [
@@ -244,6 +276,19 @@ impl Outages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RUN: &str = "FAIL s1022\n    | error: failed to download from `https://index.crates.io/x`\n    | Could not resolve host: index.crates.io\nFAIL s1023\n    | assertion failed: left == right\nFAIL s1024 (not run: out of time)\n";
+
+    #[test]
+    fn a_script_block_naming_dns_is_network_blocked_and_a_real_assertion_is_not() {
+        let names: Vec<String> = ["s1022", "s1023", "s1024"].map(String::from).to_vec();
+        assert_eq!(network_blocked(RUN, &names), vec!["s1022".to_string()]);
+        assert_eq!(
+            script_block(RUN, "s1023"),
+            vec!["assertion failed: left == right"]
+        );
+        assert!(script_block(RUN, "s10").is_empty());
+    }
 
     #[test]
     fn name_resolution_and_no_network_errors_and_the_old_ones_are_the_networks() {

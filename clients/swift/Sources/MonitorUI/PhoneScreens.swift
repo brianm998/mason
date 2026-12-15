@@ -17,7 +17,13 @@ struct PhoneDetailScreen: View {
             switch page {
             case .home: HomePage(model: model, compact: true)
             case .task(let id): TaskDetailPage(model: model, id: id, compact: true)
-            case .landing: LandingPage(model: model, compact: true)
+            case .landing:
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LandingPage(model: model, compact: true)
+                    }
+                    .scrollToLandingFocus(model: model, proxy: proxy, anchor: .top)
+                }
             case .landed: LandedPage(model: model, compact: true)
             case .releases: ReleasesPage(model: model, readOnly: true)
             case .release(let id): ReleaseBuildPage(model: model, id: id, readOnly: true)
@@ -28,6 +34,7 @@ struct PhoneDetailScreen: View {
             case .usage: ProvidersPage(model: model, compact: true)
             case .health: HealthPage(model: model, compact: true)
             case .graph: TaskGraphPage(model: model, compact: true)
+            case .timeline: TimelinePage(model: model, compact: true)
             case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model, compact: true) }
             case .section(let name): SectionPage(model: model, name: name, compact: true)
             case .pipeline:

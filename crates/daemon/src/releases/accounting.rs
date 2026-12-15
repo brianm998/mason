@@ -93,6 +93,7 @@ pub fn wants(k: &EventKind) -> bool {
             | EventKind::Resumed { .. }
             | EventKind::Repinned { .. }
             | EventKind::TrackerEdited { .. }
+            | EventKind::ReleaseCiOverrideRecorded { .. }
             | EventKind::ReleaseStepStarted { .. }
             | EventKind::ReleaseStepDone { .. }
             | EventKind::ReleaseStepFailed { .. }
@@ -246,6 +247,7 @@ fn release_membership(
         })
         .collect();
     records.sort_by_key(|r| r.id);
+    let commits = tag_commits(p);
     let mut releases: Vec<ReleaseTag> = vec![];
     let mut member: BTreeMap<u64, String> = BTreeMap::new();
     for r in records {
@@ -256,11 +258,16 @@ fn release_membership(
             Some(prev) => format!("{}..{}", prev.tag, r.tag),
             None => r.tag.clone(),
         };
-        if let Ok(out) = git::run(&p.path, &["log", "--first-parent", "--format=%s", &range]) {
-            for subject in out.lines() {
-                if let Some(t) = crate::update_plan::task_ids_in(subject).first() {
-                    member.entry(*t).or_insert_with(|| r.tag.clone());
-                }
+        let resolved = commits.as_ref().and_then(|m| {
+            let end = m.get(&r.tag)?;
+            Some(match releases.last() {
+                Some(prev) => format!("{}..{end}", m.get(&prev.tag)?),
+                None => end.clone(),
+            })
+        });
+        if let Some(ids) = range_task_ids(p, &range, resolved) {
+            for t in ids.iter() {
+                member.entry(*t).or_insert_with(|| r.tag.clone());
             }
         }
         releases.push(ReleaseTag {
@@ -313,29 +320,92 @@ fn commits_since(p: &ProjectCfg, tag: Option<&str>) -> Result<Vec<Commit>, Strin
     commits_range(p, tag, &p.base_ref())
 }
 
+/// What `commits_range` and `release_membership` remember between passes, so a pass whose git
+/// inputs (the resolved start and end commits) did not change runs no `git log`.
+type RangeKey = (std::path::PathBuf, Option<String>);
+
+#[derive(Default)]
+struct GitCache {
+    /// (repository, start commit) -> (end commit, the commits `start..end` then).
+    ranges: BTreeMap<RangeKey, (String, Arc<Vec<Commit>>)>,
+    /// (repository, resolved range) -> the first task id of each first-parent subject.
+    members: BTreeMap<(std::path::PathBuf, String), Arc<Vec<u64>>>,
+    /// (repository, base commit, branch commit) -> the files `base...branch` changes.
+    diffs: BTreeMap<(std::path::PathBuf, String, String), Arc<Vec<String>>>,
+}
+
+/// More than this many entries and the cache starts over (old tags leave stale entries).
+const GIT_CACHE_MAX: usize = 128;
+
+static GIT_CACHE: Mutex<Option<GitCache>> = Mutex::new(None);
+
+fn with_cache<R>(f: impl FnOnce(&mut GitCache) -> R) -> R {
+    let mut g = GIT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let c = g.get_or_insert_with(Default::default);
+    if c.ranges.len() > GIT_CACHE_MAX
+        || c.members.len() > GIT_CACHE_MAX
+        || c.diffs.len() > GIT_CACHE_MAX
+    {
+        *c = GitCache::default();
+    }
+    f(c)
+}
+
+/// How many `git log` runs the two readers made per repository (a test reads it).
+#[cfg(test)]
+static LOG_RUNS: Mutex<BTreeMap<std::path::PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn count_log_run(p: &ProjectCfg) {
+    *LOG_RUNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(p.path.clone())
+        .or_default() += 1;
+}
+
+#[cfg(not(test))]
+fn count_log_run(_p: &ProjectCfg) {}
+
 /// The first-parent commits of `<tag>..<end>`, newest first, each with its files and task.
-/// A start the repository does not have starts the range at the root.
+/// A start the repository does not have starts the range at the root. The result is kept by
+/// the resolved start and end commits; when only the end moved forward along its first-parent
+/// line, only the new commits are read.
 pub(super) fn commits_range(
     p: &ProjectCfg,
     tag: Option<&str>,
     end: &str,
 ) -> Result<Vec<Commit>, String> {
-    let base = end.to_string();
-    let range = match tag {
-        Some(t)
-            if git::ok(
-                &p.path,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{t}^{{commit}}"),
-                ],
-            ) =>
-        {
-            format!("{t}..{base}")
+    let start = tag.and_then(|t| git::rev_parse(&p.path, t).ok());
+    let Ok(end_sha) = git::rev_parse(&p.path, end) else {
+        // Not a commit: let the log say why.
+        return log_range(p, start.as_deref(), end);
+    };
+    let key = (p.path.clone(), start.clone());
+    let cached = with_cache(|c| c.ranges.get(&key).cloned());
+    if let Some((old_end, old)) = &cached {
+        if *old_end == end_sha {
+            return Ok((**old).clone());
         }
-        _ => base,
+    }
+    let merged = cached
+        .as_ref()
+        .and_then(|(old_end, old)| extend_range(p, start.as_deref(), old_end, &end_sha, old));
+    let list = match merged {
+        Some(v) => v,
+        None => log_range(p, start.as_deref(), &end_sha)?,
+    };
+    let arc = Arc::new(list);
+    with_cache(|c| c.ranges.insert(key, (end_sha, arc.clone())));
+    Ok((*arc).clone())
+}
+
+/// `start..end` (or all of `end`) from git.
+fn log_range(p: &ProjectCfg, start: Option<&str>, end: &str) -> Result<Vec<Commit>, String> {
+    count_log_run(p);
+    let range = match start {
+        Some(s) => format!("{s}..{end}"),
+        None => end.to_string(),
     };
     let out = git::run(
         &p.path,
@@ -352,6 +422,76 @@ pub(super) fn commits_range(
     )
     .map_err(|e| e.to_string())?;
     Ok(parse_log(&out))
+}
+
+/// The list for `start..new_end` from the one for `start..old_end`, when `old_end` is on
+/// `new_end`'s first-parent line and `start` is behind `old_end`; `None` when that does not
+/// hold (the caller reads the whole range).
+fn extend_range(
+    p: &ProjectCfg,
+    start: Option<&str>,
+    old_end: &str,
+    new_end: &str,
+    old: &[Commit],
+) -> Option<Vec<Commit>> {
+    if let Some(s) = start {
+        if !git::ok(&p.path, &["merge-base", "--is-ancestor", s, old_end]) {
+            return None;
+        }
+    }
+    let mut fresh = log_range(p, Some(old_end), new_end).ok()?;
+    // The oldest new commit must sit directly on the old end.
+    let oldest = fresh.last()?;
+    let parent = git::rev_parse(&p.path, &format!("{}^", oldest.sha)).ok()?;
+    if parent != old_end {
+        return None;
+    }
+    fresh.extend(old.iter().cloned());
+    Some(fresh)
+}
+
+/// The commit each local tag points at (one git run), or `None` when it cannot be read.
+fn tag_commits(p: &ProjectCfg) -> Option<BTreeMap<String, String>> {
+    let out = git::run(
+        &p.path,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(*objectname) %(objectname)",
+            "refs/tags",
+        ],
+    )
+    .ok()?;
+    let mut m = BTreeMap::new();
+    for l in out.lines() {
+        let mut it = l.split(' ');
+        let name = it.next()?.strip_prefix("refs/tags/")?;
+        let peeled = it.next()?;
+        let direct = it.next()?;
+        let sha = if peeled.is_empty() { direct } else { peeled };
+        m.insert(name.to_string(), sha.to_string());
+    }
+    Some(m)
+}
+
+/// The first task id of each first-parent subject in `range`, kept by the resolved range.
+fn range_task_ids(p: &ProjectCfg, range: &str, resolved: Option<String>) -> Option<Arc<Vec<u64>>> {
+    let key = resolved.map(|r| (p.path.clone(), r));
+    if let Some(k) = &key {
+        if let Some(v) = with_cache(|c| c.members.get(k).cloned()) {
+            return Some(v);
+        }
+    }
+    count_log_run(p);
+    let out = git::run(&p.path, &["log", "--first-parent", "--format=%s", range]).ok()?;
+    let ids: Arc<Vec<u64>> = Arc::new(
+        out.lines()
+            .filter_map(|s| crate::update_plan::task_ids_in(s).first().copied())
+            .collect(),
+    );
+    if let Some(k) = key {
+        with_cache(|c| c.members.insert(k, ids.clone()));
+    }
+    Some(ids)
 }
 
 /// Parse `git log --name-only` with the header `\x01<sha>\t<subject>`.
@@ -425,14 +565,36 @@ fn placement(d: &Daemon, p: &ProjectCfg, t: &Task) -> Placement {
     if !has_branch {
         return Placement::default();
     }
-    let range = format!("{}...{}", p.base_ref(), p.branch(t.id.0));
-    let branch_files = git::run(&p.path, &["diff", "--name-only", &range])
-        .map(|o| o.lines().map(String::from).collect())
-        .unwrap_or_default();
+    let branch_files = branch_files(p, &p.base_ref(), &p.branch(t.id.0));
     Placement {
         files: vec![],
         branch_files,
     }
+}
+
+/// The files `base...branch` changes, kept by the two resolved commits (one `rev-parse`);
+/// empty when the diff cannot be read.
+pub(super) fn branch_files(p: &ProjectCfg, base: &str, branch: &str) -> Vec<String> {
+    let shas = git::run(&p.path, &["rev-parse", base, branch])
+        .ok()
+        .map(|o| o.lines().map(String::from).collect::<Vec<_>>())
+        .filter(|v| v.len() == 2);
+    let key = shas.map(|v| (p.path.clone(), v[0].clone(), v[1].clone()));
+    if let Some(k) = &key {
+        if let Some(v) = with_cache(|c| c.diffs.get(k).cloned()) {
+            return (*v).clone();
+        }
+    }
+    count_log_run(p);
+    let range = format!("{base}...{branch}");
+    let Ok(out) = git::run(&p.path, &["diff", "--name-only", &range]) else {
+        return vec![];
+    };
+    let files: Arc<Vec<String>> = Arc::new(out.lines().map(String::from).collect());
+    if let Some(k) = key {
+        with_cache(|c| c.diffs.insert(k, files.clone()));
+    }
+    (*files).clone()
 }
 
 /// The group a task waits in, if it waits on a person. First match wins.
@@ -535,4 +697,162 @@ pub fn accounting_json(
         .map(|(n, s)| train_json(n, s))
         .collect();
     Ok(json!({"project": project, "trains": trains}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        git::run(dir, args).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    fn proj(dir: &Path) -> ProjectCfg {
+        let text = format!(
+            "path = \"{}\"\nbase = \"main\"\ntest = \"true\"\n",
+            dir.display()
+        );
+        crate::config::parse_project("acct", &text).unwrap()
+    }
+
+    fn land(dir: &Path, n: u32) {
+        std::fs::write(dir.join(format!("f{n}.txt")), n.to_string()).unwrap();
+        sh(dir, &["add", "."]);
+        sh(
+            dir,
+            &[
+                "commit",
+                "-q",
+                "-m",
+                &format!("Merge branch 'mason/acct/t{n}'"),
+            ],
+        );
+    }
+
+    fn repo() -> (tempfile::TempDir, ProjectCfg) {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().canonicalize().unwrap();
+        sh(&dir, &["init", "-q", "-b", "main"]);
+        for n in 1..=3 {
+            land(&dir, n);
+        }
+        (t, proj(&dir))
+    }
+
+    fn runs(p: &ProjectCfg) -> usize {
+        LOG_RUNS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p.path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn an_unchanged_tip_and_tags_run_git_log_once() {
+        let (_t, p) = repo();
+        sh(&p.path, &["tag", "v1", "HEAD~1"]);
+        let first = commits_range(&p, Some("v1"), "main").unwrap();
+        assert_eq!(first.len(), 1);
+        let after_first = runs(&p);
+        for _ in 0..5 {
+            assert_eq!(commits_range(&p, Some("v1"), "main").unwrap(), first);
+            commits_range(&p, None, "main").unwrap();
+        }
+        // One more for the untagged range, once.
+        assert_eq!(runs(&p), after_first + 1);
+    }
+
+    #[test]
+    fn a_moved_tip_reads_only_the_new_commits_and_matches_a_full_read() {
+        let (_t, p) = repo();
+        sh(&p.path, &["tag", "v1", "HEAD~2"]);
+        commits_range(&p, Some("v1"), "main").unwrap();
+        commits_range(&p, None, "main").unwrap();
+        land(&p.path, 4);
+        land(&p.path, 5);
+        let before = runs(&p);
+        let got = commits_range(&p, Some("v1"), "main").unwrap();
+        // One log, of the two new commits.
+        assert_eq!(runs(&p), before + 1);
+        let end = sh(&p.path, &["rev-parse", "main"]);
+        let start = sh(&p.path, &["rev-parse", "v1"]);
+        assert_eq!(got, log_range(&p, Some(&start), &end).unwrap());
+        assert_eq!(got.len(), 4);
+        let all = commits_range(&p, None, "main").unwrap();
+        assert_eq!(all, log_range(&p, None, &end).unwrap());
+        assert_eq!(all.len(), 5);
+    }
+
+    #[test]
+    fn a_rewound_or_diverged_end_is_read_in_full() {
+        let (_t, p) = repo();
+        commits_range(&p, None, "main").unwrap();
+        sh(&p.path, &["reset", "-q", "--hard", "HEAD~1"]);
+        land(&p.path, 9);
+        let got = commits_range(&p, None, "main").unwrap();
+        let end = sh(&p.path, &["rev-parse", "main"]);
+        assert_eq!(got, log_range(&p, None, &end).unwrap());
+        assert_eq!(
+            got.iter().map(|c| c.task).collect::<Vec<_>>(),
+            [Some(9), Some(2), Some(1)]
+        );
+    }
+
+    #[test]
+    fn a_new_or_moved_tag_invalidates() {
+        let (_t, p) = repo();
+        sh(&p.path, &["tag", "v1", "HEAD~2"]);
+        assert_eq!(commits_range(&p, Some("v1"), "main").unwrap().len(), 2);
+        sh(&p.path, &["tag", "-f", "v1", "HEAD~1"]);
+        assert_eq!(commits_range(&p, Some("v1"), "main").unwrap().len(), 1);
+        sh(&p.path, &["tag", "v2", "HEAD"]);
+        assert_eq!(commits_range(&p, Some("v2"), "main").unwrap().len(), 0);
+        // A tag the repository does not have starts at the root.
+        assert_eq!(commits_range(&p, Some("nope"), "main").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn release_membership_reads_each_tag_range_once_until_a_tag_moves() {
+        let (_t, p) = repo();
+        sh(&p.path, &["tag", "-a", "-m", "one", "v1", "HEAD~1"]);
+        let tags = local_tags(&p).unwrap();
+        let w = World::default();
+        let (_, m0) = release_membership(&w, ProjectId(1), &p, &tags);
+        assert!(m0.is_empty());
+        // The range reader itself: the same resolved range is not read twice.
+        let m = tag_commits(&p).unwrap();
+        assert_eq!(m["v1"], sh(&p.path, &["rev-parse", "v1^{commit}"]));
+        let r = m["v1"].clone();
+        let a = range_task_ids(&p, "v1", Some(r.clone())).unwrap();
+        let before = runs(&p);
+        let b = range_task_ids(&p, "v1", Some(r)).unwrap();
+        assert_eq!(runs(&p), before);
+        assert_eq!(*a, vec![2, 1]);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_repeat_pass_does_not_rerun_the_branch_diff_until_a_tip_moves() {
+        let (_t, p) = repo();
+        sh(&p.path, &["checkout", "-q", "-b", "work"]);
+        land(&p.path, 7);
+        sh(&p.path, &["checkout", "-q", "main"]);
+        let first = branch_files(&p, "main", "work");
+        assert_eq!(first, vec!["f7.txt".to_string()]);
+        let before = runs(&p);
+        for _ in 0..4 {
+            assert_eq!(branch_files(&p, "main", "work"), first);
+        }
+        assert_eq!(runs(&p), before);
+        // The branch moves: read again.
+        sh(&p.path, &["checkout", "-q", "work"]);
+        land(&p.path, 8);
+        sh(&p.path, &["checkout", "-q", "main"]);
+        assert_eq!(branch_files(&p, "main", "work"), ["f7.txt", "f8.txt"]);
+        assert_eq!(runs(&p), before + 1);
+        // A branch that does not exist: no files, no panic.
+        assert!(branch_files(&p, "main", "nope").is_empty());
+    }
 }

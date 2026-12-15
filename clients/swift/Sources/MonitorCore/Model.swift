@@ -65,7 +65,11 @@ public final class MonitorModel {
     public let disk: DiskModel
     public var taskDetail: TaskDetailView? { didSet { linkRevision &+= 1 } }
     public var landing: LandingView?
+    /// The project to reveal on the next visit from the Home preview.
+    public var landingFocus: String?
     public var landed: LandedView?
+    /// The Timeline page's view (#2621); sent only while that page shows.
+    public var timeline: Mason_V1_TimelineView?
     /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
     public var taskGraph: TaskGraphView?
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
@@ -121,6 +125,9 @@ public final class MonitorModel {
     public var lanStatus: LanStatus?
     public var devices: DeviceList?
     public var pairOffer: PairOffer?
+    /// Set when this monitor's Allow on a pairing request succeeded: the role the "Pair a device"
+    /// sheet opens with, over the code this monitor then issues. Nil when no such sheet is open.
+    public var pairSheetRole: String?
     public var devicesNotice: String?
     /// The high-frequency state (last sequence number, live log, clock offset) lives in its own
     /// object, so a change to it redraws only the views that show it, never the sidebar rows.
@@ -212,6 +219,8 @@ public final class MonitorModel {
     /// Puts the finished build (a path on this machine) in place, launches it and quits.
     /// Only the desktop app sets this; a phone has no way to replace itself.
     @ObservationIgnored public var onInstall: ((String) -> Void)?
+    /// The App Store build never updates itself (the store does) and copies the Open session line.
+    @ObservationIgnored public var flavour: Flavour = .direct
     /// The daemon said this monitor's build is on its way.
     @ObservationIgnored private var monitorAsked = false
     /// The connection is to a daemon on this machine, so a path it gives is one we can open.
@@ -224,7 +233,7 @@ public final class MonitorModel {
     /// Has this monitor's own source changed on the update channel? Never for a build
     /// nobody stamped, so development builds do not nag.
     public var updateAvailable: Bool {
-        guard canAct, localDaemon, onInstall != nil, ownVersion != "dev", let b = monitorBuild else { return false }
+        guard canAct, localDaemon, flavour.installAllowed, onInstall != nil, ownVersion != "dev", let b = monitorBuild else { return false }
         return !b.latest.isEmpty && b.latest != ownVersion
     }
     /// The commit a monitor update would go to.
@@ -428,6 +437,8 @@ public final class MonitorModel {
     }
     /// The panel's width before text-zoom scaling; always inside the token limits.
     public private(set) var sidebarWidth: Double
+    /// The left panel is hidden (View > Hide Sidebar); the stored width is kept.
+    public private(set) var sidebarHidden: Bool
     public var muted: Bool {
         didSet {
             prefs.setBool(muted, for: Keys.mute)
@@ -470,6 +481,7 @@ public final class MonitorModel {
         home = nil
         landing = nil
         landed = nil
+        timeline = nil
         releases = nil
         downloads = nil
         downloadsBy = "day"
@@ -553,6 +565,7 @@ public final class MonitorModel {
         static let scale = "textScale"
         static let mute = "muted"
         static let sidebarWidth = "sidebarWidth"
+        static let sidebarHidden = "sidebarHidden"
         static func section(_ s: String) -> String { "section.\(s).expanded" }
         static func pause(project: String, mode: String) -> String { "paused:\(project):\(mode)" }
         static let pauseIndex = "paused.collapsed.keys"
@@ -567,6 +580,7 @@ public final class MonitorModel {
         textScale = preferences.double(Keys.scale) ?? defaultTextScale
         muted = preferences.bool(Keys.mute) ?? false
         sidebarWidth = Self.clampSidebar(preferences.double(Keys.sidebarWidth) ?? Double(MasonTokens.sizeSidebarWidth))
+        sidebarHidden = preferences.bool(Keys.sidebarHidden) ?? false
         let box = MuteBox()
         announcer = Announcer(sink: SilentSink(), isMuted: { box.value }, preferences: preferences)
         muteBox = box
@@ -599,7 +613,7 @@ public final class MonitorModel {
 
     public var page: Page { history.current }
     /// Bumped by ⌘F; the sidebar search box takes focus when it changes.
-    public var searchFocusTick = 0
+    public var searchFocusTick = 0 { didSet { if searchFocusTick != oldValue { showSidebar() } } }
     public var canGoBack: Bool { history.canGoBack }
     public var canGoForward: Bool { history.canGoForward }
 
@@ -643,11 +657,18 @@ public final class MonitorModel {
     private func navigate(_ f: (inout NavHistory, Double) -> Void) {
         let before = history.visit
         f(&history, liveScroll)
-        if history.visit != before { liveScroll = history.restore }
+        if history.visit != before {
+            liveScroll = history.restore
+            if page != .landing { landingFocus = nil }
+        }
         subscribe?()
     }
 
     public func go(_ p: Page) { navigate { $0.go(p, scroll: $1) } }
+    public func openLanding(project: String) {
+        landingFocus = project
+        go(.landing)
+    }
     public func goBack() { navigate { $0.goBack(scroll: $1) } }
     public func goForward() { navigate { $0.goForward(scroll: $1) } }
     public func goHome() { navigate { $0.goHome(scroll: $1) } }
@@ -709,6 +730,21 @@ public final class MonitorModel {
         guard c != sidebarWidth else { return }
         sidebarWidth = c
         prefs.setDouble(c, for: Keys.sidebarWidth)
+    }
+
+    /// Hides or shows the left panel and stores the choice; the width is untouched.
+    public func toggleSidebar() {
+        sidebarHidden.toggle()
+        prefs.setBool(sidebarHidden, for: Keys.sidebarHidden)
+    }
+
+    /// The menu item and tooltip text for the toggle.
+    public var sidebarToggleTitle: String { sidebarHidden ? "Show Sidebar" : "Hide Sidebar" }
+
+    /// Shows the panel before an action that navigates inside it.
+    public func showSidebar() {
+        guard sidebarHidden else { return }
+        toggleSidebar()
     }
 
     public static func sidebarFactor(scale: Double) -> Double { min(scale, sidebarScaleCap) }
@@ -802,6 +838,7 @@ public final class MonitorModel {
         let secs = tileSections(state)
         for s in secs where s.state != state { setExpanded(s.state, true) }
         setExpanded(state, true)
+        showSidebar()
         scrollTarget = secs.first { !$0.rows.isEmpty }?.state ?? state
     }
 
@@ -960,8 +997,32 @@ public final class MonitorModel {
         guard var s = InstructionsState(task: task, card: card, option: option) else { return false }
         if let kept = instructionTicks[s.key] { s = kept; s.follow(card) }
         instructions = s
+        // Kept at once: an opened, unsent dialog is a wait on the owner (`waitingOnOwner`).
+        instructionTicks[s.key] = s
         instructionsError = nil
         return true
+    }
+
+    /// The label of the owner option whose dialog was opened and not sent, while the card it was
+    /// opened on is still the task's card; nil otherwise.
+    public func waitingOnOwner(task: UInt64) -> String? {
+        var hash: String?
+        if let a = home?.attention.first(where: { $0.task.id == task && $0.hasCard }) { hash = a.card.hash }
+        else if let d = taskDetail, d.hasRow, d.row.id == task, d.hasCard { hash = d.card.hash }
+        guard let h = hash else { return nil }
+        let kept = instructionTicks.values.filter { $0.task == task && $0.cardHash == h }
+        return kept.first?.label
+    }
+
+    /// "Open instructions" on a waiting row: the dialog of the kept option, on this card.
+    public func reopenInstructions(task: UInt64) {
+        var card: Mason_V1_DecisionCard?
+        if let a = home?.attention.first(where: { $0.task.id == task && $0.hasCard }) { card = a.card }
+        else if let d = taskDetail, d.hasRow, d.row.id == task, d.hasCard { card = d.card }
+        guard let c = card,
+              let kept = instructionTicks.values.first(where: { $0.task == task && $0.cardHash == c.hash })
+        else { return }
+        openInstructions(task: task, card: c, option: kept.option)
     }
 
     /// Read the card's current steps into the open dialog (a revision replaces the list).
@@ -988,10 +1049,11 @@ public final class MonitorModel {
         if ownerSessionDialog != nil { closeOwnerSession() }
     }
 
-    /// "Done: send answer": the answer with `steps_run`. Nothing is sent until every step is ticked.
+    /// "Send": the answer with `steps_run`, and the box text (or `context`) as its context. Nothing is
+    /// sent until every step is settled or the box has text; an unticked step goes as `pending`.
     public func sendInstructionsAnswer(context: String = "") {
         guard let s = instructions, s.canSend else { return }
-        finishInstructions(s, withSteps: true, context: context)
+        finishInstructions(s, withSteps: s.sendsSteps, context: context)
     }
 
     /// "Answer without doing them", after the dialog's confirmation.
@@ -1013,7 +1075,7 @@ public final class MonitorModel {
         guard let s = instructions, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         if let id = s.session, ownerSessionDialog == id { sendOwnerMessage(text); return }
         stepsChatFirstMessage = text
-        raw("POST", "/cards/\(s.task)/\(s.option)/steps-session", json: "{}", id: "steps-session:\(s.task)")
+        raw("POST", "/cards/\(s.task)/\(s.cardOption)/steps-session", json: "{}", id: "steps-session:\(s.task)")
     }
 
     func handleInstructions(result r: Mason_V1_CommandResult) {
@@ -1143,7 +1205,7 @@ public final class MonitorModel {
 
     func launchSession(_ task: UInt64, anyway: Bool) {
         let argv = OpenSession.argv(cli: cliPath, task: task, anyway: anyway)
-        if launcher?(argv) == true { return }
+        if flavour.openSessionAction == .launch, launcher?(argv) == true { return }
         let line = OpenSession.commandLine(cli: cliPath, task: task, anyway: anyway)
         copier?(line)
         sessionNotice = OpenSession.copiedNotice(line)
@@ -1450,6 +1512,8 @@ public final class MonitorModel {
         raw("POST", "/pair/codes", json: "{\"role\":\"\(role)\"}", id: "pair-code")
     }
     public func closePairing() { pairOffer = nil }
+    /// The sheet a pairing request's Allow opened was dismissed.
+    public func closePairSheet() { pairSheetRole = nil; pairOffer = nil }
     public func revokeDevice(_ id: UInt64) {
         devicesNotice = nil
         raw("POST", "/devices/\(id)/revoke", json: "{}", id: "device-revoke:\(id)")
@@ -1862,6 +1926,7 @@ public final class MonitorModel {
         case .home(let x)?: return x.project
         case .landing(let x)?: return x.project
         case .landed(let x)?: return x.project
+        case .timeline(let x)?: return x.project
         case .releases(let x)?: return x.project
         case .downloads(let x)?: return x.project
         case .taskGraph(let x)?: return x.project
@@ -1914,6 +1979,7 @@ public final class MonitorModel {
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
+        case .timeline(let x)?: if timeline != x { timeline = x }
         case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
         case .releases(let x)?: if releases != x { releases = x }
         case .downloads(let x)?:
@@ -1980,6 +2046,15 @@ public final class MonitorModel {
         if r.id == "settings", r.ok { settings = SettingsSnapshot(json: r.json) }
         if r.id == "lan", r.ok { lanStatus = LanStatus(json: r.json) }
         if r.id == "devices", r.ok { devices = DeviceList(json: r.json) }
+        if r.id.hasPrefix("pair-allow:") {
+            if r.ok {
+                // The request is a doorbell: this monitor makes the code and shows the QR.
+                let role = String(r.id.dropFirst("pair-allow:".count))
+                pairSheetRole = role == "owner" ? "owner" : "viewer"
+                issuePairCode(role: pairSheetRole ?? "viewer")
+            } else { devicesNotice = r.error }
+        }
+        if r.id == "pair-mute" { devicesNotice = r.ok ? PairRequest.mutedNotice : r.error }
         if r.id == "pair-code" {
             if r.ok {
                 pairOffer = PairOffer(json: r.json, nowMs: UInt64(Date().timeIntervalSince1970 * 1000))

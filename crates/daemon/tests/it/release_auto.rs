@@ -121,11 +121,11 @@ fn rig() -> T {
     T { w, fake, t0 }
 }
 
-/// The local base is the origin's (the runner refuses a base that is not the remote's).
+/// What a landing does right after its push (#2587): the local base follows the remote's, by
+/// fast-forward. The test's pushes stand in for landings, and the schedule reads the train from
+/// the local base before any build runs; the runner's own sync is covered by the gate.
 fn sync(w: &W) {
-    sh(&w.s.repo, &["fetch", "-q", "origin"]);
-    sh(&w.s.repo, &["update-ref", "refs/heads/main", "origin/main"]);
-    sh(&w.s.repo, &["reset", "-q", "--hard", "HEAD"]);
+    mason_landing::promote::sync_after_promote(&w.s.repo, Some("origin"), "main");
 }
 
 impl T {

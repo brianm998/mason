@@ -75,6 +75,9 @@ pub fn end_idle(d: &Arc<Daemon>, now: u64) -> Vec<u64> {
             crate::health::remove_checkout(d, s.id);
             crate::owneraction_help::remove_checkout(d, s.id);
             crate::newproject::remove_scratch(d, s.id);
+            if s.kind == crate::newproject_plan::KIND {
+                crate::newproject_plan::on_end(d, s.id);
+            }
             ended.push(s.id);
         }
     }
@@ -321,6 +324,7 @@ fn advises_only(kind: &str) -> bool {
         || kind == crate::owneraction_help::KIND
         || kind == crate::reviewchat::KIND
         || kind == crate::release_setup::KIND
+        || kind == crate::newproject_plan::KIND
 }
 
 /// The access an owner chat's agent is started with: none for a kind that is read-only by its
@@ -1307,8 +1311,14 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             if let Err(e) = crate::worktrees::restore(d, task) {
                 tracing::warn!(task = task.0, "the worktree could not be added again: {e}");
             }
-            let wt = p.worktree(&d.cfg, task.0);
-            let before = if s.kind == crate::ownersteps::KIND {
+            let help = (s.kind == KIND_TASK)
+                .then(|| crate::ownersteps::help_target(d, id))
+                .flatten();
+            let wt = match &help {
+                Some(h) if h.base => crate::diagcause::diag_worktree(d, h.diagnosis),
+                _ => p.worktree(&d.cfg, task.0),
+            };
+            let before = if s.kind == crate::ownersteps::KIND || help.is_some() {
                 // A steps chat has its own agent session, never the task agent's.
                 Some(s.adapter_session.clone()).filter(|a| !a.is_empty())
             } else if s.adapter_session.is_empty() {
@@ -1355,6 +1365,21 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
                 Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
             )
         }),
+        // A planning session reads the new repository itself and changes nothing in it; like
+        // the design chat it borrows the agent settings of MASON's own (or the first) project.
+        None if s.kind == crate::newproject_plan::KIND => {
+            let repo = s
+                .project
+                .and_then(|p| d.project(ProjectId(p)))
+                .map(|p| p.path.clone());
+            crate::newproject::host_project(d).zip(repo).map(|(p, wt)| {
+                (
+                    p,
+                    wt,
+                    Some(s.adapter_session.clone()).filter(|a| !a.is_empty()),
+                )
+            })
+        }
         None if s.kind == crate::release_setup::KIND => crate::release_setup::project_of(d, &s)
             .map(|p| {
                 let wt = crate::release_setup::checkout(d, id, &p);
@@ -1383,7 +1408,9 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let setup_chat = s.kind == crate::release_setup::KIND;
     let review_chat = s.kind == crate::reviewchat::KIND;
     let new_project_chat = s.kind == crate::newproject::KIND;
+    let plan_chat = s.kind == crate::newproject_plan::KIND;
     let help_chat = s.kind == crate::owneraction_help::KIND;
+    let owner_help = s.kind == KIND_TASK && crate::ownersteps::help_target(d, id).is_some();
     let mut owned_text = text.to_string();
     let contract = if new_project_chat {
         // Every fresh adapter session needs the instructions, not only the first of the chat.
@@ -1403,6 +1430,16 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             owned_text = format!("{owned_text}\n\n{tasks}");
         }
         crate::newproject::contract(d, id, s.turns)
+    } else if plan_chat {
+        // Every fresh adapter session of the planning chat starts from the seed, never from the
+        // design conversation.
+        if before.is_none() {
+            owned_text = format!(
+                "{}\n\n# The owner writes\n{text}",
+                crate::newproject_plan::seed(d, id)
+            );
+        }
+        crate::newproject_plan::contract(d, id, s.turns)
     } else if setup_chat {
         if s.adapter_session.is_empty() && s.turns == 0 {
             owned_text = format!(
@@ -1418,6 +1455,13 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             }
         }
         steps_contract(d, id, s.turns)
+    } else if owner_help {
+        if s.adapter_session.is_empty() {
+            if let Some(seed) = crate::ownersteps::help_seed(d, id) {
+                owned_text = format!("{seed}\n\n# The owner writes\n{text}");
+            }
+        }
+        help_contract(d, id, s.turns)
     } else if help_chat {
         if s.adapter_session.is_empty() {
             if let Some(seed) = crate::owneraction_help::seed_for_session(d, id) {
@@ -1444,7 +1488,7 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
         let transcript = render_transcript(&earlier, REPLAY_MAX_CHARS);
         if !transcript.is_empty() {
             let draft_text = task
-                .filter(|_| !steps_chat && !help_chat)
+                .filter(|_| !steps_chat && !help_chat && !owner_help)
                 .and_then(|t| draft(d, t).ok());
             owned_text = replay_prompt(draft_text.as_deref(), &transcript, &owned_text);
         }
@@ -1466,6 +1510,8 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
     let mut spec = SessionSpec::new(
         if steps_chat {
             StepKind::Steps
+        } else if owner_help {
+            StepKind::OwnerHelp
         } else if help_chat {
             StepKind::OwnerActionHelp
         } else if setup_chat {
@@ -1474,6 +1520,8 @@ fn turn(d: &Arc<Daemon>, id: u64, text: &str, newest: u64) -> Option<String> {
             StepKind::PipelineReview
         } else if new_project_chat {
             StepKind::NewProject
+        } else if plan_chat {
+            StepKind::NewProjectPlan
         } else {
             StepKind::Chat
         },
@@ -1647,6 +1695,33 @@ fn steps_contract(
     Some(contract)
 }
 
+/// The contract an option's help chat talks to (task 2514): as a steps chat's, `revise_steps`
+/// stores a new version of the steps.
+fn help_contract(
+    d: &Arc<Daemon>,
+    id: u64,
+    turns: u32,
+) -> Option<mason_adapter_api::ContractHandle> {
+    use mason_adapter_api::contract::NoChecks;
+    let contract = mason_adapter_api::ContractHandle::new(StepKind::OwnerHelp, Box::new(NoChecks));
+    let weak = Arc::downgrade(d);
+    contract.set_on_state(Arc::new(move |tool, args| {
+        let d = weak.upgrade().ok_or("MASON is shutting down")?;
+        if tool == "revise_steps" {
+            crate::ownersteps::revise(&d, id, args)
+        } else if is_chat_tool(tool) {
+            chat_tool(&d, id, tool, args)
+        } else {
+            Err(format!("{tool} is not available in a help chat"))
+        }
+    }));
+    crate::ownersteps::attach_hosts(&contract, d);
+    contract
+        .serve(&d.cfg.sockets_dir().join(format!("help{id}x{turns}.sock")))
+        .ok()?;
+    Some(contract)
+}
+
 /// The contract a review chat's agent talks to: `file_review_tickets` files the approved tickets.
 /// `None` if its socket could not be made.
 fn review_contract(
@@ -1791,7 +1866,8 @@ pub fn tool_line(name: &str, summary: &str) -> String {
 
 /// End a session. A turn in flight is stopped. Idempotent.
 pub fn end(d: &Arc<Daemon>, id: u64, _who: &str) -> Result<(), String> {
-    d.store
+    let row = d
+        .store
         .owner_session(id)
         .map_err(|e| e.to_string())?
         .ok_or("no such session")?;
@@ -1802,6 +1878,9 @@ pub fn end(d: &Arc<Daemon>, id: u64, _who: &str) -> Result<(), String> {
     crate::release_setup::remove_checkout(d, id);
     crate::owneraction_help::remove_checkout(d, id);
     crate::newproject::remove_scratch(d, id);
+    if row.kind == crate::newproject_plan::KIND && row.state != "ended" {
+        crate::newproject_plan::on_end(d, id);
+    }
     if let Some(c) = d
         .owner_turns
         .lock()

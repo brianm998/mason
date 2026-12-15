@@ -384,6 +384,7 @@ pub fn attach_as(
     let codex_home = crate::codex::home_from(&spec.env);
     {
         let progress = spec.progress.clone();
+        let detach = spec.detach.clone();
         let on_tokens = spec.on_tokens.clone();
         let (sid, cancelled, timed_out, done, idled) = (
             session_id.clone(),
@@ -408,7 +409,12 @@ pub fn attach_as(
                     .map_or(String::new(), |n| n.to_string_lossy().into_owned()),
                 seen,
             };
-            let exit = follow(&dir, &sock, &mut feed);
+            let exit = follow(
+                &dir,
+                &sock,
+                &mut feed,
+                detach.as_deref().map(|stop| stop as &dyn Fn() -> bool),
+            );
             feed.flush();
             done.store(true, Ordering::SeqCst);
             // A re-attached session that had ended on its own within its budget did not time
@@ -664,13 +670,22 @@ fn human(d: Duration) -> String {
 
 /// Stream the journal into `feed`. `Some(record)` if the child exited,
 /// `None` if the host died without one.
-fn follow(dir: &Path, sock: &Path, feed: &mut Feed) -> Option<ExitRecord> {
+fn follow(
+    dir: &Path,
+    sock: &Path,
+    feed: &mut Feed,
+    detach: Option<&dyn Fn() -> bool>,
+) -> Option<ExitRecord> {
     let mut have = 0u64;
-    loop {
+    while !detach.is_some_and(|stop| stop()) {
         if let Ok(mut c) = HostClient::connect(sock, PREVIOUS, CURRENT, "adapter") {
             if c.attach(have).is_ok() {
                 loop {
-                    match c.next_event() {
+                    let next = match detach {
+                        Some(stop) => c.next_event_until(stop),
+                        None => c.next_event(),
+                    };
+                    match next {
                         Ok(Event::Data { offset, bytes }) if offset == have => {
                             let at = have;
                             have += bytes.len() as u64;
@@ -682,6 +697,7 @@ fn follow(dir: &Path, sock: &Path, feed: &mut Feed) -> Option<ExitRecord> {
                             return Some(rec);
                         }
                         Ok(Event::Heartbeat { .. }) => {}
+                        Err(ClientError::Detached) => return None,
                         Ok(Event::Data { .. }) | Err(_) => break,
                     }
                 }
@@ -701,6 +717,7 @@ fn follow(dir: &Path, sock: &Path, feed: &mut Feed) -> Option<ExitRecord> {
             _ => thread::sleep(Duration::from_millis(50)),
         }
     }
+    None
 }
 
 fn drain_disk(dir: &Path, have: &mut u64, until: u64, feed: &mut Feed) {

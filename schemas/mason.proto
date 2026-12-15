@@ -109,6 +109,9 @@ message Subscribe {
   bool downloads_other = 12;
   // The span for TIMELINE, in ms (0: 24 hours; at most 7 days). Additive (#2620).
   uint64 timeline_span_ms = 13;
+  // The task graph's layout: empty or `auto` (board above 20 cards), `timeline` or `board`.
+  // Additive (#2755).
+  string graph_layout = 14;
 }
 
 message Ping {
@@ -726,6 +729,10 @@ message TaskRow {
   // One badge when the task looks wrong (quiet, long wait, slow, circling, needs you, held),
   // decided by the daemon (#2206). Unset when nothing is wrong. Additive.
   TaskBadge badge = 36;
+  // The live GitHub runs of the task's current step (agent check, test step, debt payment) and
+  // of its landing batch: the job's page, else the run's, else the Actions list of its branch,
+  // else the runners page while it waits for a runner unit. Additive.
+  repeated CiLink active_github = 37;
 }
 
 // The task health badge (#2206): the one thing that is not right with a task, and what.
@@ -1186,6 +1193,25 @@ message TaskGraphView {
   uint32 landed_count = 6;
   // One band per priority that has a card, Urgent first; together they cover every lane with a card.
   repeated GraphBand bands = 7;
+  // The layout used: `timeline` (bands, one slot per card) or `board` (groups, shared slots).
+  string layout = 8;
+  // Board layout only: the strips of lanes, one per dependency cluster and one per project's pool
+  // of tasks with no edge. Empty in timeline layout. Additive (#2755).
+  repeated GraphGroup groups = 9;
+}
+
+// A strip of lanes in the board layout.
+message GraphGroup {
+  // "#2111 · 6" for a cluster (its lowest task and size); the project name for a pool.
+  string label = 1;
+  uint32 first_lane = 2;
+  uint32 last_lane = 3;
+  // Cards in the strip.
+  uint32 count = 4;
+  // The projects of its cards.
+  repeated string projects = 5;
+  // `cluster` or `pool`.
+  string kind = 6;
 }
 
 // The landed tasks, one column per project that has any, grouped by release.
@@ -1491,6 +1517,8 @@ message GithubJob {
   string conclusion = 3;
   // The step it is on now ("Set up job", "run").
   string step = 4;
+  // The job's page on GitHub (http or https); empty when not known.
+  string url = 5;
 }
 
 // One run on GitHub: what owns it, where it stands and its jobs.
@@ -1873,7 +1901,9 @@ message DiagnosisRunning {
 message CiLink {
   string label = 1;
   string url = 2;
-  // "pull_request", "check" or "run".
+  // "pull_request", "check" or "run"; for a live GitHub piece also "job" (one job's page),
+  // "actions" (the Actions list of a branch, before the run exists) or "runners" (the
+  // repository's runners page, while a run waits for a runner unit).
   string kind = 3;
 }
 
@@ -1982,10 +2012,15 @@ message BatchLine {
   // Milliseconds since the batch's runs last reported anything (a count, a message, output or
   // an answered poll); 0 when the phase has no run to watch.
   uint64 last_progress_ms = 21;
+  // Every live GitHub piece of the batch (suites, CI, PR, the post-land tier, a debt payment),
+  // each with a label naming what it is.
+  repeated CiLink github_links = 22;
+  // The pull request's address in a PR-mode batch; empty otherwise.
+  string pr_url = 23;
   // #2657: the canonical landing step the batch is in (absent for a batch recorded before
   // steps, and once it has ended), and every step it plans or has entered, in order.
-  optional BatchCurrentStep current_step = 22;
-  repeated BatchStep steps = 23;
+  optional BatchCurrentStep current_step = 24;
+  repeated BatchStep steps = 25;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2031,6 +2066,10 @@ message BatchSuiteProgress {
   // Tests in all, 0 when unknown; `total_expected` when it is an expectation, not a report.
   uint64 total = 5;
   bool total_expected = 6;
+  // For a suite on GitHub: the page that shows it (the job, the run, the Actions list of its
+  // branch, or the runners page) and what that page is ("waiting for a runner unit (3/4)").
+  string url = 7;
+  string url_label = 8;
 }
 
 // A task's standing within its batch: "verifying", "parked by blame", "landed", ...
@@ -2058,6 +2097,9 @@ message BatchCi {
   // queued, running, green or red.
   string state = 4;
   repeated WorkflowJobs workflows = 5;
+  // What `url` is: "run", "job", "actions" (the branch's list, before the run is found) or
+  // "runners". Empty from an older daemon.
+  string url_kind = 6;
 }
 
 // A project whose post-land tier went red: only the fix may land.
@@ -2198,6 +2240,37 @@ message SplitNode {
   uint64 at_ms = 6;
 }
 
+// Evidence for one named test that failed during landing.
+message RedTest {
+  string suite = 1;
+  string name = 2;
+  string first_failure_line = 3;
+  // File and line when the output identifies them.
+  string location = 4;
+  string first_run = 5;
+  string first_run_url = 6;
+  // "reproduced" | "passed" | "not_rerun"
+  string rerun = 7;
+  // "red" | "green" | "red_different" | "not_run"
+  string base = 8;
+  repeated RedTestSuspect suspects = 9;
+  repeated RedTestSplit reproduced_by = 10;
+  // "parked" | "excused" | "flaky" | "unresolved"
+  string outcome = 11;
+  repeated uint64 parked_tasks = 12;
+}
+
+message RedTestSuspect {
+  uint64 task = 1;
+  string reason = 2;
+}
+
+message RedTestSplit {
+  // Zero-based index into BatchDetail.splits.
+  uint32 split = 1;
+  bool reproduced = 2;
+}
+
 // Everything the daemon knows about one batch.
 message BatchDetail {
   BatchLine batch = 1;
@@ -2216,8 +2289,11 @@ message BatchDetail {
   // Members' history: each task with its standing and title.
   repeated BatchMemberDetail members = 11;
   bool found = 12;
+  // The batch's live GitHub links, as in BatchLine.
+  repeated CiLink github_links = 13;
+  repeated RedTest red_tests = 14;
   // #2657: every step entry of the batch, every round's, in the order they were entered.
-  repeated BatchStep steps = 13;
+  repeated BatchStep steps = 15;
 }
 
 message BatchMemberDetail {
@@ -2373,7 +2449,7 @@ message UsageWindow {
   double percent = 5;    // 0..100, only when has_percent
   bool has_reset = 6;
   uint64 resets_at = 7;  // epoch seconds
-  string resets_text = 8; // "resets in 2 h 14 m, at 15:00 UTC"
+  string resets_text = 8; // "resets in 2 h 14 m, at 15:00" (local time; "UTC" only on a UTC machine)
   string state = 9;      // "ok" | "warning" | "blocked"
   string trend = 10;     // "up 12 points over 6 h 0 m" or ""
   string age = 11;
@@ -2712,13 +2788,13 @@ message ReleaseView {
   BuildDownloads downloads = 23;
 }
 
-// A train's downloads for the Releases card. Day and week figures are UTC; history starts at
+// A train's downloads for the Releases card. Day and week figures are in the daemon machine's local days; history starts at
 // MASON's first snapshot, so earlier downloads are not in last_7d, last_30d or daily_30.
 message DownloadsSummary {
   uint64 total = 1;
   uint64 last_7d = 2;
   uint64 last_30d = 3;
-  // 30 entries, the oldest UTC day first, the last being the day of `as_of_ms`.
+  // 30 entries, the oldest local day first, the last being the day of `as_of_ms`.
   repeated uint32 daily_30 = 4;
   // The last poll of GitHub (0: none yet).
   uint64 as_of_ms = 5;
@@ -2749,7 +2825,7 @@ message DownloadRelease {
   // 0: none.
   uint64 build = 7;
   bool legacy = 8;
-  // `YYYY-MM-DD` (UTC), empty when GitHub gave none.
+  // `YYYY-MM-DD` (local date), empty when GitHub gave none.
   string published = 9;
   uint64 total = 10;
   uint64 before_tracking = 11;
@@ -2803,7 +2879,7 @@ message Downloads {
 
 message BuildDownloads {
   uint64 total = 1;
-  // Downloads gained in the UTC day, week (from Monday) and month of `as_of_ms`.
+  // Downloads gained in the local day, week (from Monday) and month of `as_of_ms`.
   uint64 day_total = 2;
   uint64 week_total = 3;
   uint64 month_total = 4;

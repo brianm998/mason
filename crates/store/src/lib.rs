@@ -20,6 +20,7 @@ pub mod notify;
 pub mod owner_sessions;
 pub mod owner_steps;
 mod releases;
+pub mod snapshot;
 pub mod takeovers;
 pub mod timings;
 
@@ -391,7 +392,7 @@ pub struct BatchRow {
     pub project: String,
     pub at: u64,
     pub finished_at: Option<u64>,
-    /// `forming`, `merged`, `verifying`, `red`, `promoting`, `landed`, `parked`, `failed`.
+    /// `forming`, `merged`, `verifying`, `red`, `fixing`, `promoting`, `landed`, `parked`, `failed`.
     pub phase: String,
     /// Task ids, comma separated, in landing order.
     pub tasks: String,
@@ -772,6 +773,9 @@ pub struct Appended {
 /// known full, one append per interval is let through to find out whether room came back.
 pub const FULL_PROBE_INTERVAL_MS: u64 = 30_000;
 
+/// The open debts as `(id, task, scope)`.
+pub type OpenDebts = Arc<Vec<(u64, u64, String)>>;
+
 /// State the writer thread and the callers of `append` share: whether the last write failed
 /// for want of disk, and how often the log was replayed.
 #[derive(Default)]
@@ -783,6 +787,13 @@ struct Shared {
     replays: AtomicU64,
     /// The probe interval in force; `FULL_PROBE_INTERVAL_MS` unless a test changed it.
     probe_interval: AtomicU64,
+    /// Bumped after every write that adds an open debt or closes one, so a reader holding a
+    /// copy of the open set knows whether it is still the open set.
+    debt_epoch: AtomicU64,
+    /// The open debts as `(id, task, scope)`, with the epoch they were read at.
+    open_debts: Mutex<Option<(u64, OpenDebts)>>,
+    /// How many times the table was read for it (a test's count).
+    open_debt_reads: AtomicU64,
 }
 
 fn is_sqlite_full(e: &StoreError) -> bool {
@@ -805,6 +816,8 @@ enum Cmd {
 
 pub struct Store {
     tx: Sender<Cmd>,
+    /// Events the start-up reduced to build the world (the tail after a snapshot, or all).
+    replayed: u64,
     reader: Mutex<Connection>,
     writer: Option<JoinHandle<()>>,
     path: PathBuf,
@@ -954,12 +967,21 @@ fn last_seq(conn: &Connection) -> Result<u64, StoreError> {
 
 /// Replay the whole log through the reducer.
 fn replay(conn: &Connection) -> Result<World, StoreError> {
-    let mut world = World::new();
-    let mut after = 0;
+    Ok(replay_from(conn, World::new(), 0)?.0)
+}
+
+/// Reduce the events after `after` into `world` (the world as of event `after`). Returns
+/// the world and how many events it reduced.
+fn replay_from(
+    conn: &Connection,
+    mut world: World,
+    mut after: u64,
+) -> Result<(World, u64), StoreError> {
+    let mut n = 0;
     loop {
         let batch = read_events(conn, after, 5000)?;
         let Some(last) = batch.last() else {
-            return Ok(world);
+            return Ok((world, n));
         };
         after = last.seq;
         for se in batch {
@@ -968,6 +990,32 @@ fn replay(conn: &Connection) -> Result<World, StoreError> {
                 seq: se.seq,
                 why: format!("{e:?}"),
             })?;
+            n += 1;
+        }
+    }
+}
+
+/// How many events between world snapshots unless `MASON_SNAPSHOT_EVERY` says otherwise.
+pub const SNAPSHOT_EVERY: u64 = 5000;
+
+fn snapshot_interval() -> u64 {
+    std::env::var("MASON_SNAPSHOT_EVERY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(SNAPSHOT_EVERY)
+}
+
+/// Write a snapshot of `world` at `seq` unless `every` is 0. A snapshot is only a cache,
+/// so a failure to write one is reported and otherwise ignored.
+fn snapshot_if_due(conn: &Connection, world: &World, seq: u64, newest: u64, every: u64) -> u64 {
+    if every == 0 || seq == 0 || seq < newest + every {
+        return newest;
+    }
+    match snapshot::write(conn, seq, world) {
+        Ok(()) => seq,
+        Err(e) => {
+            eprintln!("warning: could not write a world snapshot at {seq}: {e}");
+            newest
         }
     }
 }
@@ -1026,6 +1074,35 @@ fn dump_world(w: &World) -> Vec<String> {
 }
 
 /// What the projection tables actually contain, in the same format.
+/// The first `max` lines where two dumps differ (`want` / `got`), each cut to 300 characters,
+/// and the total count of differing lines: a small error instead of both whole dumps.
+fn dump_diff(want: &[String], got: &[String], max: usize) -> String {
+    let cut = |l: &str| -> String { l.chars().take(300).collect() };
+    let n = want.len().max(got.len());
+    let mut total = 0;
+    let mut out = String::new();
+    for i in 0..n {
+        let (w, g) = (want.get(i), got.get(i));
+        if w == g {
+            continue;
+        }
+        total += 1;
+        if total <= max {
+            out.push_str(&format!(
+                " line {i}: want {:?} got {:?}\n",
+                w.map(|l| cut(l)),
+                g.map(|l| cut(l))
+            ));
+        }
+    }
+    out.push_str(&format!(
+        " {total} differing line(s) ({} want, {} got)",
+        want.len(),
+        got.len()
+    ));
+    out
+}
+
 fn dump_db(conn: &Connection) -> Result<Vec<String>, StoreError> {
     let mut v: Vec<String> = vec![];
     let mut st = conn.prepare("SELECT id, name FROM projects")?;
@@ -1203,9 +1280,11 @@ fn writer_loop(
     world: Arc<World>,
     rx: std::sync::mpsc::Receiver<Cmd>,
     shared: Arc<Shared>,
+    every: u64,
+    newest: u64,
 ) {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        writer_run(conn, world, rx, shared)
+        writer_run(conn, world, rx, shared, every, newest)
     }));
     if let Err(e) = r {
         let what = e
@@ -1228,6 +1307,8 @@ fn writer_run(
     mut world: Arc<World>,
     rx: std::sync::mpsc::Receiver<Cmd>,
     shared: Arc<Shared>,
+    every: u64,
+    mut newest: u64,
 ) {
     let mut kinds = load_kinds(&conn).expect("read the recorded event kinds");
     while let Ok(cmd) = rx.recv() {
@@ -1257,6 +1338,11 @@ fn writer_run(
             }
             Cmd::Append(ev, now_ms, reply) => {
                 let r = append_one(&mut conn, &mut world, &mut kinds, &ev);
+                // After the commit, outside the append's transaction: a snapshot is a cache,
+                // so nothing it does can fail or undo the append.
+                if let Ok(a) = &r {
+                    newest = snapshot_if_due(&conn, &world, a.seq, newest, every);
+                }
                 match &r {
                     Ok(_) => shared.full_since.store(0, Ordering::SeqCst),
                     Err(e) if is_sqlite_full(e) => {
@@ -1365,6 +1451,11 @@ impl Store {
     /// Open or create the database, migrate it, and bring projections up to
     /// date with the log.
     pub fn open(path: impl AsRef<Path>) -> Result<Store, StoreError> {
+        Self::open_with_snapshots(path, snapshot_interval())
+    }
+
+    /// `open`, taking a world snapshot every `every` events (0: never, and none is read).
+    pub fn open_with_snapshots(path: impl AsRef<Path>, every: u64) -> Result<Store, StoreError> {
         let path = path.as_ref().to_path_buf();
         let mut conn = open_write(&path)?;
         let shared = Arc::new(Shared::default());
@@ -1372,11 +1463,21 @@ impl Store {
             .probe_interval
             .store(FULL_PROBE_INTERVAL_MS, Ordering::SeqCst);
         shared.replays.fetch_add(1, Ordering::SeqCst);
-        let world = if projected_seq(&conn)? != last_seq(&conn)? {
-            rebuild(&mut conn)?
+        let last = last_seq(&conn)?;
+        let (world, replayed, newest) = if projected_seq(&conn)? != last {
+            // The projections are stale: the log is replayed in full, whatever a snapshot says.
+            let w = rebuild(&mut conn)?;
+            (w, last, 0)
         } else {
-            Arc::new(replay(&conn)?)
+            match snapshot::load(&conn, last).filter(|_| every > 0) {
+                Some((seq, w)) => {
+                    let (w, n) = replay_from(&conn, w, seq)?;
+                    (Arc::new(w), n, seq)
+                }
+                None => (Arc::new(replay(&conn)?), last, 0),
+            }
         };
+        let newest = snapshot_if_due(&conn, &world, last, newest, every);
         let reader = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1387,11 +1488,12 @@ impl Store {
             .name("mason-store-writer".into())
             .spawn({
                 let shared = Arc::clone(&shared);
-                move || writer_loop(conn, world, rx, shared)
+                move || writer_loop(conn, world, rx, shared, every, newest)
             })
             .expect("spawn writer thread");
         Ok(Store {
             tx,
+            replayed,
             reader: Mutex::new(reader),
             writer: Some(writer),
             path,
@@ -1435,6 +1537,12 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// How many events this store's start-up reduced to build its world: the whole log, or
+    /// only the tail after a snapshot.
+    pub fn replayed_events(&self) -> u64 {
+        self.replayed
     }
 
     /// Append an event. Returns once it is durably committed together with
@@ -1485,6 +1593,32 @@ impl Store {
         let mut st = conn.prepare(
             "SELECT at, kind, payload FROM events
              WHERE kind IN ('wait_started', 'wait_ended') AND at >= ?1 ORDER BY seq",
+        )?;
+        let rows = st.query_map(params![at_ms as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = vec![];
+        for row in rows {
+            let (at, kind, payload) = row?;
+            out.push(Event {
+                at: Timestamp(at as u64),
+                kind: codec::decode(&kind, &payload).map_err(StoreError::Codec)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The release outcome and visibility events at or after `at_ms`, oldest first.
+    pub fn release_events_since(&self, at_ms: u64) -> Result<Vec<Event>, StoreError> {
+        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = conn.prepare(
+            "SELECT at, kind, payload FROM events
+             WHERE kind IN ('release_outcome_recorded', 'release_visibility_changed')
+               AND at >= ?1 ORDER BY seq",
         )?;
         let rows = st.query_map(params![at_ms as i64], |r| {
             Ok((
@@ -4083,14 +4217,16 @@ impl Store {
         })
     }
 
-    /// `(suite, test, task, at_ms)` for every flake since `since_ms`.
+    /// `(suite, test, task, at_ms)` for every flake since `since_ms` that was not on the
+    /// recording task's own test: the rows an automatic quarantine counts (#2390).
     pub fn flaky_tasks_since(
         &self,
         since_ms: u64,
     ) -> Result<Vec<(String, String, u64, u64)>, StoreError> {
         self.read(move |c| {
-            let mut st =
-                c.prepare("SELECT suite, test, task, at FROM flaky WHERE at >= ?1 ORDER BY id")?;
+            let mut st = c.prepare(
+                "SELECT suite, test, task, at FROM flaky WHERE at >= ?1 AND own = 0 ORDER BY id",
+            )?;
             let rows = st.query_map(params![since_ms as i64], |r| {
                 Ok((
                     r.get(0)?,
@@ -4103,20 +4239,79 @@ impl Store {
         })
     }
 
+    /// `(suite, test, at_ms)` of every flake since `since_ms` that was on the recording task's
+    /// own test (#2390). They are never counted; the earliest one of a test says it was the
+    /// change that made it flaky.
+    pub fn own_flaky_since(&self, since_ms: u64) -> Result<Vec<(String, String, u64)>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT suite, test, at FROM flaky WHERE at >= ?1 AND own = 1 ORDER BY id",
+            )?;
+            let rows = st.query_map(params![since_ms as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Record a flake. `own`: the test belongs to the recording task's change (it added,
+    /// changed or selected it): such a row never counts toward an automatic quarantine (#2390).
     pub fn record_flaky(
         &self,
         suite: &str,
         test: &str,
         task: u64,
         now_ms: u64,
+        own: bool,
     ) -> Result<(), StoreError> {
-        let (s, t) = (suite.to_string(), test.to_string());
+        self.record_flaky_in(suite, test, task, None, now_ms, own)
+    }
+
+    /// As [`Store::record_flaky`], with the project the flake was seen in.
+    pub fn record_flaky_in(
+        &self,
+        suite: &str,
+        test: &str,
+        task: u64,
+        project: Option<&str>,
+        now_ms: u64,
+        own: bool,
+    ) -> Result<(), StoreError> {
+        let (s, t, p) = (
+            suite.to_string(),
+            test.to_string(),
+            project.map(str::to_string),
+        );
         self.write(move |c| {
             c.execute(
-                "INSERT INTO flaky(at, suite, test, task) VALUES (?1,?2,?3,?4)",
-                params![now_ms as i64, s, t, task as i64],
+                "INSERT INTO flaky(at, suite, test, task, project, own) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![now_ms as i64, s, t, task as i64, p, own as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// `(suite, test, at_ms, task, project)` for every flake since `since_ms`; the project is
+    /// `None` on rows recorded before it was stored.
+    #[allow(clippy::type_complexity)]
+    pub fn flaky_since_with_project(
+        &self,
+        since_ms: u64,
+    ) -> Result<Vec<(String, String, u64, u64, Option<String>)>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT suite, test, at, task, project FROM flaky WHERE at >= ?1 ORDER BY id",
+            )?;
+            let rows = st.query_map(params![since_ms as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get(4)?,
+                ))
+            })?;
+            rows.collect()
         })
     }
 
@@ -4256,52 +4451,76 @@ impl Store {
             reason.to_string(),
             owner.to_string(),
         );
-        self.write(move |c| {
+        let id = self.write(move |c| {
             c.execute(
                 "INSERT INTO debts(at, task, project, scope, reason, owner, deferred, status) VALUES (?1,?2,?3,?4,?5,?6,?7,'open')",
                 params![now_ms as i64, task as i64, p, s, r, o, i64::from(deferred)],
             )?;
             Ok(c.last_insert_rowid() as u64)
-        })
+        })?;
+        self.debts_changed();
+        Ok(id)
+    }
+
+    /// Every open debt as `(id, task, scope)`, oldest first. The table is read again only after
+    /// a debt was added, paid, mooted or waived: the pollers that ask whether a task's testing
+    /// is skipped (every waiting check, every tick) share one read instead of each taking the
+    /// read connection.
+    pub fn open_debt_scopes(&self) -> Result<OpenDebts, StoreError> {
+        let epoch = self.shared.debt_epoch.load(Ordering::SeqCst);
+        let mut slot = self
+            .shared
+            .open_debts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, rows)) = slot.as_ref() {
+            if *at == epoch {
+                return Ok(Arc::clone(rows));
+            }
+        }
+        self.shared.open_debt_reads.fetch_add(1, Ordering::SeqCst);
+        let rows: OpenDebts = Arc::new(
+            self.debts(None, true)?
+                .into_iter()
+                .map(|d| (d.id, d.task, d.scope))
+                .collect(),
+        );
+        *slot = Some((epoch, Arc::clone(&rows)));
+        Ok(rows)
+    }
+
+    /// How many times [`Store::open_debt_scopes`] read the table (for tests).
+    pub fn open_debt_reads(&self) -> u64 {
+        self.shared.open_debt_reads.load(Ordering::SeqCst)
+    }
+
+    fn debts_changed(&self) {
+        self.shared.debt_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// `(id, at, task, project, scope, reason, owner, deferred, status)`.
     #[allow(clippy::type_complexity)]
     pub fn debts(&self, task: Option<u64>, open_only: bool) -> Result<Vec<DebtRow>, StoreError> {
         self.read(move |c| {
-            let mut st = c.prepare(
-                "SELECT id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
-                 attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0),
-                 red_tests, red_streak, stuck_at FROM debts
-                 WHERE (?1 IS NULL OR task = ?1) AND (?2 = 0 OR status = 'open') ORDER BY id",
+            let mut st = c.prepare(&format!(
+                "SELECT {DEBT_COLS} FROM debts
+                 WHERE (?1 IS NULL OR task = ?1) AND (?2 = 0 OR status = 'open') ORDER BY id"
+            ))?;
+            let rows = st.query_map(
+                params![task.map(|t| t as i64), i64::from(open_only)],
+                debt_row,
             )?;
-            let rows =
-                st.query_map(params![task.map(|t| t as i64), i64::from(open_only)], |r| {
-                    Ok(DebtRow {
-                        id: r.get::<_, i64>(0)? as u64,
-                        at: r.get::<_, i64>(1)? as u64,
-                        task: r.get::<_, i64>(2)? as u64,
-                        project: r.get(3)?,
-                        scope: r.get(4)?,
-                        reason: r.get(5)?,
-                        owner: r.get(6)?,
-                        deferred: r.get::<_, i64>(7)? != 0,
-                        status: r.get(8)?,
-                        how: r.get(9)?,
-                        landed: r.get(10)?,
-                        tried_at: r.get::<_, i64>(11)? as u64,
-                        attempts: r.get::<_, i64>(12)? as u64,
-                        last_result: r.get(13)?,
-                        waived_at: r.get::<_, i64>(14)? as u64,
-                        waived_by: r.get(15)?,
-                        waive_reason: r.get(16)?,
-                        paid_at: r.get::<_, i64>(17)? as u64,
-                        red_tests: r.get(18)?,
-                        red_streak: r.get::<_, i64>(19)? as u64,
-                        stuck_at: r.get::<_, i64>(20)? as u64,
-                    })
-                })?;
             rows.collect()
+        })
+    }
+
+    /// One debt by id, whatever its status; `None` when there is no such debt. A single-row
+    /// read for callers that poll one debt (a waiting payment), instead of loading every row.
+    pub fn debt(&self, id: u64) -> Result<Option<DebtRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(&format!("SELECT {DEBT_COLS} FROM debts WHERE id = ?1"))?;
+            let mut rows = st.query_map(params![id as i64], debt_row)?;
+            rows.next().transpose()
         })
     }
 
@@ -4691,7 +4910,34 @@ impl Store {
         })
     }
 
-    /// Record one run of a batch's split search: the tasks it held and whether it was red.
+    /// Read the reporting payloads for a batch's named failures.
+    pub fn batch_red_tests(&self, batch: u64) -> Result<Vec<String>, StoreError> {
+        self.read(move |c| batch_red_test_details(c, batch))
+    }
+
+    /// Merge reporting payloads on the writer so concurrent runs cannot lose each other's evidence.
+    pub fn edit_batch_red_tests(
+        &self,
+        batch: u64,
+        edit: impl FnOnce(Vec<String>) -> Vec<(String, String, String)> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let rows = edit(batch_red_test_details(&tx, batch)?);
+            {
+                let mut put = tx.prepare(
+                    "INSERT INTO batch_red_tests(batch, suite, name, detail) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(batch, suite, name) DO UPDATE SET detail = excluded.detail",
+                )?;
+                for (suite, name, detail) in rows {
+                    put.execute(params![batch as i64, suite, name, detail])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
+    /// Record one run of a batch's split search: the tasks it held and whether it was red. Returns its index.
     pub fn add_batch_split(
         &self,
         batch: u64,
@@ -4700,7 +4946,7 @@ impl Store {
         red: bool,
         why: &str,
         now_ms: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u32, StoreError> {
         let t = tasks
             .iter()
             .map(u64::to_string)
@@ -4708,12 +4954,31 @@ impl Store {
             .join(",");
         let why = why.to_string();
         self.write(move |c| {
-            c.execute(
+            c.query_row(
                 "INSERT INTO batch_splits(batch, round, seq, tasks, red, why, at)
-                 VALUES (?1, ?2, (SELECT COUNT(*) FROM batch_splits WHERE batch = ?1), ?3, ?4, ?5, ?6)",
+                 VALUES (?1, ?2, (SELECT COUNT(*) FROM batch_splits WHERE batch = ?1), ?3, ?4, ?5, ?6) RETURNING seq",
                 params![batch as i64, round as i64, t, i64::from(red), why, now_ms as i64],
+                |r| r.get(0),
             )
-            .map(|_| ())
+        })
+    }
+
+    /// Batches split and probes recorded for the report's batch window.
+    pub fn batch_split_counts(
+        &self,
+        project: Option<&str>,
+        from: u64,
+        to: u64,
+    ) -> Result<(u64, u64), StoreError> {
+        let project = project.map(str::to_owned);
+        self.read(move |c| {
+            c.query_row(
+                "SELECT COUNT(DISTINCT b.id), COUNT(*)
+             FROM batch_splits s JOIN batches b ON b.id = s.batch
+             WHERE b.at >= ?1 AND b.at < ?2 AND (?3 IS NULL OR b.project = ?3)",
+                params![from as i64, to as i64, project],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
         })
     }
 
@@ -7109,6 +7374,20 @@ impl Store {
         })
     }
 
+    /// When (ms) a task's landing flag of `kind` was set.
+    pub fn landing_flag_at(&self, task: u64, kind: &str) -> Result<Option<u64>, StoreError> {
+        let k = kind.to_string();
+        self.read(move |c| {
+            c.query_row(
+                "SELECT at FROM landing_flags WHERE task = ?1 AND kind = ?2",
+                params![task as i64, k],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|o| o.map(|v| v as u64))
+        })
+    }
+
     pub fn clear_landing_flag(&self, task: u64) -> Result<(), StoreError> {
         self.write(move |c| {
             c.execute(
@@ -7122,14 +7401,18 @@ impl Store {
     /// Close an open debt, saying how it was paid.
     pub fn pay_debt(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
         let how = how.to_string();
-        self.write(move |c| {
+        let changed = self.write(move |c| {
             c.execute(
                 "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, attempts = attempts + 1,
                  last_result = 'green' WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, how],
             )
             .map(|n| n > 0)
-        })
+        })?;
+        if changed {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// Close an open debt as moot: what it skipped can no longer matter (its task was canceled
@@ -7137,14 +7420,18 @@ impl Store {
     /// `moot` and `how` says why. Listed as resolved, like a paid one. `false`: it was not open.
     pub fn moot_debt(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
         let how = how.to_string();
-        self.write(move |c| {
+        let changed = self.write(move |c| {
             c.execute(
                 "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, last_result = 'moot'
                  WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, how],
             )
             .map(|n| n > 0)
-        })
+        })?;
+        if changed {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// Write an open debt off: the owner's decision, with the reason. A waived debt is
@@ -7157,14 +7444,18 @@ impl Store {
         reason: &str,
     ) -> Result<bool, StoreError> {
         let (by, reason) = (by.to_string(), reason.to_string());
-        self.write(move |c| {
+        let changed = self.write(move |c| {
             c.execute(
                 "UPDATE debts SET status = 'waived', waived_at = ?2, waived_by = ?3, waive_reason = ?4
                  WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, by, reason],
             )
             .map(|n| n > 0)
-        })
+        })?;
+        if changed {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// The commit a debt's task landed. Kept once set.
@@ -7731,10 +8022,43 @@ impl Store {
             )));
         }
         let world = replay(&conn)?;
+        // Every snapshot this build wrote must decode and, with the events after it, give
+        // exactly the world the full replay gave. (Open ignores a bad snapshot; the proof
+        // that none is bad is here.)
+        let mut st = conn.prepare(
+            "SELECT seq, body FROM world_snapshots WHERE reducer_hash = ?1 AND seq <= ?2 ORDER BY seq",
+        )?;
+        let rows = st
+            .query_map(params![snapshot::reducer_hash(), last as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (seq, body) in rows {
+            let snap = snapshot::decode(&body).map_err(|_| {
+                StoreError::Inconsistent(format!("the world snapshot at {seq} does not decode"))
+            })?;
+            let (tail, _) = replay_from(&conn, snap, seq as u64).map_err(|e| {
+                StoreError::Inconsistent(format!(
+                    "the events after the world snapshot at {seq} do not reduce: {e:?}"
+                ))
+            })?;
+            if tail != world {
+                return Err(StoreError::Inconsistent(format!(
+                    "the world snapshot at {seq} plus the events after it differs from a full replay"
+                )));
+            }
+        }
         let (want, got) = (dump_world(&world), dump_db(&conn)?);
         if want != got {
+            let full = self.path.with_extension("verify-dump.txt");
+            let _ = std::fs::write(
+                &full,
+                format!("want:\n{}\n\ngot:\n{}\n", want.join("\n"), got.join("\n")),
+            );
             return Err(StoreError::Inconsistent(format!(
-                "projection differs from replay:\n want {want:?}\n got  {got:?}"
+                "projection differs from replay:\n{}\n(both full dumps: {})",
+                dump_diff(&want, &got, 5),
+                full.display()
             )));
         }
         Ok(())
@@ -7897,6 +8221,13 @@ pub fn rank_slowest(
     all
 }
 
+fn batch_red_test_details(c: &Connection, batch: u64) -> rusqlite::Result<Vec<String>> {
+    let mut st =
+        c.prepare("SELECT detail FROM batch_red_tests WHERE batch = ?1 ORDER BY suite, name")?;
+    let rows = st.query_map([batch as i64], |r| r.get(0))?;
+    rows.collect()
+}
+
 /// The key of a batch's tasks in `batch_runs`: `id@head`, sorted by id, comma separated.
 pub fn batch_run_key(tasks: &[(u64, String)]) -> String {
     let mut v: Vec<&(u64, String)> = tasks.iter().collect();
@@ -7913,4 +8244,55 @@ fn probe_key(tests: &[String]) -> String {
     v.sort();
     v.dedup();
     v.join("\n")
+}
+
+/// The columns of a `debts` row, in the order [`debt_row`] reads them.
+const DEBT_COLS: &str =
+    "id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
+                 attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0),
+                 red_tests, red_streak, stuck_at";
+
+fn debt_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DebtRow> {
+    Ok(DebtRow {
+        id: r.get::<_, i64>(0)? as u64,
+        at: r.get::<_, i64>(1)? as u64,
+        task: r.get::<_, i64>(2)? as u64,
+        project: r.get(3)?,
+        scope: r.get(4)?,
+        reason: r.get(5)?,
+        owner: r.get(6)?,
+        deferred: r.get::<_, i64>(7)? != 0,
+        status: r.get(8)?,
+        how: r.get(9)?,
+        landed: r.get(10)?,
+        tried_at: r.get::<_, i64>(11)? as u64,
+        attempts: r.get::<_, i64>(12)? as u64,
+        last_result: r.get(13)?,
+        waived_at: r.get::<_, i64>(14)? as u64,
+        waived_by: r.get(15)?,
+        waive_reason: r.get(16)?,
+        paid_at: r.get::<_, i64>(17)? as u64,
+        red_tests: r.get(18)?,
+        red_streak: r.get::<_, i64>(19)? as u64,
+        stuck_at: r.get::<_, i64>(20)? as u64,
+    })
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::dump_diff;
+
+    #[test]
+    fn a_dump_diff_is_small_and_counts() {
+        let want: Vec<String> = (0..1000).map(|i| format!("row {i}")).collect();
+        let mut got = want.clone();
+        got[7] = "row 7 altered".into();
+        let d = dump_diff(&want, &got, 5);
+        assert!(d.contains("line 7"), "{d}");
+        assert!(d.contains("1 differing line(s)"), "{d}");
+        let all: Vec<String> = (0..1000).map(|i| format!("other {i}")).collect();
+        let d = dump_diff(&want, &all, 5);
+        assert!(d.contains("1000 differing"), "{d}");
+        assert!(d.len() < 2000, "{}", d.len());
+    }
 }

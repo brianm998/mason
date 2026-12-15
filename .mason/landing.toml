@@ -75,7 +75,10 @@ narrow = true
 # only for a batch whose union touches their paths; a red goes down the same ladder.
 [[tier]]
 name   = "clients"
-suites = ["swift-clients", "compose-clients"]
+# The Windows build (#2648) rides here: one `cargo check` on a Windows runner per batch, picked by
+# the impact map only when the union touches crates/ or a Cargo manifest. (The tier names landing
+# runs are fixed, see unrun_tier_problems.) A red goes down the same ladder.
+suites = ["swift-clients", "compose-clients", "windows-check"]
 
 # The exit scripts the batch can have broken, once on the merged tree (s669).
 [[tier]]
@@ -83,7 +86,7 @@ name   = "exit"
 suites = ["exit-scripts-landing"]
 
 [on_red]
-ladder = ["rerun-failed", "blame-by-impact", "bisect"]
+ladder = ["rerun-failed", "fix", "blame-by-impact", "bisect"]
 
 # A red the ladder could not pin goes to a light LLM session before every task is sent back; it may
 # name one task (or an interacting pair). It names none: every task goes back as before (#2100).
@@ -106,3 +109,4 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_lines = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
+sorted_rows  = ["docs/exit-scripts/census.tsv"]

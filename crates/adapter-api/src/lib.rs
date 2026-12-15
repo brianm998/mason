@@ -153,6 +153,8 @@ pub struct SessionSpec {
     /// Names this step run so a restarted controller can find its session
     /// again (see [`AgentAdapter::reattach`]). Required for hosted launches.
     pub run_key: Option<String>,
+    /// Detach this controller from a hosted invocation during daemon shutdown.
+    pub detach: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Narrow the step's contract tools to these (a definition's `tools`).
     pub tools: Option<Vec<String>>,
     /// Told of every chunk of a step host's output as it arrives, with the host's
@@ -271,6 +273,7 @@ impl SessionSpec {
             contract: None,
             accepted: SubmissionFlag::default(),
             run_key: None,
+            detach: None,
             tools: None,
             progress: None,
             on_model: None,
@@ -286,6 +289,9 @@ impl SessionSpec {
 /// are never estimated.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TokenReport {
+    /// Input tokens not served from the cache. Cache reads are only in
+    /// `cache_read`; an adapter whose stream counts them in its input figure
+    /// subtracts them.
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub cache_read: Option<u64>,
@@ -421,6 +427,14 @@ pub enum AgentEvent {
         subtype: String,
         before: Option<u64>,
         after: Option<u64>,
+    },
+    /// The provider refused the configured reasoning effort and the session was started again
+    /// at `used`, the nearest effort it accepts (task 2793). Sent once, before the new run's
+    /// events; `detail` is the provider's own words.
+    EffortRetry {
+        asked: String,
+        used: String,
+        detail: String,
     },
     /// Always the last event.
     Finished(Outcome),

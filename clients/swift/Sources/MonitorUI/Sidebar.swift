@@ -49,18 +49,22 @@ struct SidebarPane: View {
                 // A new project is a new scroll view: top offset, no stale content-height estimate from the
                 // old list (#926). Later sidebar updates keep the project, so they keep the realised rows.
                 .id(model.project)
-                .onChange(of: model.scrollTarget) { _, target in
-                    guard let t = target else { return }
-                    model.scrollTarget = nil
-                    // Next turn: the expanded section's rows are laid out by then. The pinned
-                    // area is outside the ScrollView, so the top is below it.
-                    DispatchQueue.main.async { proxy.scrollTo(SidebarEntry.headerId(t), anchor: .top) }
-                }
+                .onChange(of: model.scrollTarget) { _, target in scroll(target, proxy) }
+                // The panel was hidden when the tile was clicked: it appears with the target already set.
+                .onAppear { scroll(model.scrollTarget, proxy) }
             }
             ActiveSessionsPanel(model: model)
         }
         .frame(width: width)
         .background(theme.surface.opacity(0.6))
+    }
+
+    /// Scrolls to a section a tile asked for, once. Next turn: the expanded section's rows are laid
+    /// out by then. The pinned area is outside the ScrollView, so the top is below it.
+    private func scroll(_ target: String?, _ proxy: ScrollViewProxy) {
+        guard let t = target else { return }
+        model.scrollTarget = nil
+        DispatchQueue.main.async { proxy.scrollTo(SidebarEntry.headerId(t), anchor: .top) }
     }
 
     @ViewBuilder func entry(_ e: SidebarEntry) -> some View {
@@ -71,15 +75,11 @@ struct SidebarPane: View {
                 row: r, selected: model.page == .task(r.id), canAct: model.canAct, clock: model.live, store: model.progress,
                 approving: model.pendingLabel(task: r.id, action: "approve"), busy: model.isBusy(task: r.id),
                 account: ProviderCards.accountLabel(r, accounts: model.accountCount),
+                waiting: model.waitingOnOwner(task: r.id), reopen: { [model] id in model.reopenInstructions(task: id) },
                 go: { [model] p in model.go(p) }, approve: { [model] id in model.approve(id) },
                 menuAct: { [model] item, id in model.perform(item, task: id) }
             ).equatable()
         case .rule: Divider().padding(.vertical, theme.spacing)
-        case .releasesHint:
-            Text("Pick a project to see its releases").font(theme.body()).foregroundStyle(theme.muted)
-                .padding(.horizontal, theme.spacing).padding(.vertical, theme.spacingSmall + 2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("sidebar:releases")
         case .releasesRow(let project, let train, let count): releasesRow(project, train, count)
         case .pageLink(let title, let page):
             pageLink(title, icon: Self.icon(page), page: page)
@@ -115,6 +115,7 @@ struct SidebarPane: View {
         switch p {
         case .landing: return "arrow.down.to.line"
         case .releases: return "shippingbox"
+        case .timeline: return "chart.bar.xaxis"
         case .usage: return "gauge"
         case .pipeline: return "point.3.connected.trianglepath.dotted"
         case .settings: return "gearshape"
@@ -253,6 +254,9 @@ struct RowView: View, Equatable {
     var showMarks = false
     /// Task 2180: the account the task runs on, set only when there is more than one account.
     var account: String? = nil
+    /// The owner option whose dialog was opened and not sent: "waiting on you: <label>" in red.
+    var waiting: String? = nil
+    var reopen: (UInt64) -> Void = { _ in }
     let go: (Page) -> Void
     let approve: (UInt64) -> Void
     /// Land now and Cancel from the context menu.
@@ -261,7 +265,7 @@ struct RowView: View, Equatable {
     /// Rows are redrawn only when what they show changes; the closures and the clock do not count.
     static func == (a: RowView, b: RowView) -> Bool {
         a.row == b.row && a.selected == b.selected && a.canAct == b.canAct && a.approving == b.approving && a.busy == b.busy && a.showMarks == b.showMarks
-            && a.account == b.account
+            && a.account == b.account && a.waiting == b.waiting
             && a.clock === b.clock && a.store === b.store
     }
 
@@ -378,6 +382,10 @@ struct RowView: View, Equatable {
                     }
                 }
                 .padding(.horizontal, TaskCardLayout.leftPad).padding(.top, 3)
+            }
+            if let waiting {
+                WaitingOnYou(label: waiting, task: row.id, reopen: reopen)
+                    .padding(.horizontal, TaskCardLayout.leftPad).padding(.top, 3)
             }
         }
         .padding(.horizontal, theme.spacing).padding(.vertical, SidebarCardLook.gap / 2)
@@ -637,5 +645,25 @@ struct RowDuration: View {
             .lineLimit(1).fixedSize()
             .onAppear { SharedTick.shared.join() }
             .onDisappear { SharedTick.shared.leave() }
+    }
+}
+
+/// "waiting on you: <label>" in red with "Open instructions", while an owner option's dialog is
+/// opened and not sent.
+struct WaitingOnYou: View {
+    @Environment(\.theme) var theme
+    let label: String
+    let task: UInt64
+    let reopen: (UInt64) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(OwnerStepsRules.waitingLine(label)).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("waiting:\(task)")
+            Button("Open instructions") { reopen(task) }
+                .buttonStyle(.plain).font(theme.small(.semibold)).underline().foregroundStyle(theme.attention)
+                .accessibilityIdentifier("waiting:\(task):open-instructions")
+        }
     }
 }

@@ -75,23 +75,50 @@ pub fn same_red(kind: RedKind, first_error: &str, base: &BaseSide) -> bool {
     }
 }
 
+/// Does this (trimmed) line report an error? The rule `first_error` uses.
+fn is_error_line(l: &str) -> bool {
+    let low = l.to_ascii_lowercase();
+    low.starts_with("error")
+        || low.contains(" error:")
+        || low.contains("error[")
+        || low.contains(": error")
+        || low.starts_with("e: ")
+        || low.starts_with("fatal")
+        || low.contains("failure: build failed")
+        || low.starts_with("* what went wrong")
+        || low.contains("build failed")
+        || low.contains("panicked at")
+}
+
+/// Every distinct error line of the whole `output` (distinct by `normalise`, at most `max`), each
+/// followed by the line after it, as a block of text; empty when there is none.
+pub fn compiler_errors(output: &str, max: usize) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out: Vec<String> = vec![];
+    for (i, raw) in lines.iter().enumerate() {
+        if out.len() >= max {
+            break;
+        }
+        let l = raw.trim();
+        if l.is_empty() || !is_error_line(l) || !seen.insert(normalise(l)) {
+            continue;
+        }
+        let mut entry: String = l.chars().take(300).collect();
+        if let Some(next) = lines.get(i + 1).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            entry.push('\n');
+            entry.push_str(&next.chars().take(300).collect::<String>());
+        }
+        out.push(entry);
+    }
+    out.join("\n")
+}
+
 /// The first line of `output` that reports an error; the last non-empty line when none does.
 /// Whole-output scans are bounded: a build log can be huge.
 pub fn first_error(output: &str) -> String {
     let lines = || output.lines().map(str::trim).filter(|l| !l.is_empty());
-    let hit = lines().take(20_000).find(|l| {
-        let low = l.to_ascii_lowercase();
-        low.starts_with("error")
-            || low.contains(" error:")
-            || low.contains("error[")
-            || low.contains(": error")
-            || low.starts_with("e: ")
-            || low.starts_with("fatal")
-            || low.contains("failure: build failed")
-            || low.starts_with("* what went wrong")
-            || low.contains("build failed")
-            || low.contains("panicked at")
-    });
+    let hit = lines().take(20_000).find(|l| is_error_line(l));
     let line = match hit {
         // Gradle's "What went wrong" is followed by the line that says it.
         Some(l) if l.starts_with("* What went wrong") => {
@@ -215,6 +242,29 @@ mod tests {
         assert_eq!(
             normalise("Execution failed for task ':app:compileKotlin' after 41 s"),
             normalise("Execution failed for task ':app:compileKotlin' after 7 s")
+        );
+    }
+
+    #[test]
+    fn compiler_errors_are_collected_once_from_the_whole_log() {
+        let mut log =
+            String::from("Compiling\nSources/A.swift:10:5: error: missing await\n   foo()\n");
+        for i in 0..300 {
+            log.push_str(&format!("noise {i}\n"));
+        }
+        log.push_str("Sources/A.swift:10:5: error: missing await\nerror: fatalError\n");
+        let got = compiler_errors(&log, 20);
+        assert_eq!(got.matches("missing await").count(), 1);
+        assert!(got.contains("   foo()") || got.contains("foo()"));
+        assert!(got.contains("error: fatalError"));
+        let rust = "error[E0432]: unresolved import\n --> src/lib.rs:1:5\n";
+        assert!(compiler_errors(rust, 20).starts_with("error[E0432]"));
+        let gradle = "* What went wrong:\nExecution failed for task ':app:compileKotlin'.\n";
+        assert!(compiler_errors(gradle, 20).contains("Execution failed"));
+        assert_eq!(compiler_errors("all fine\n", 20), "");
+        assert_eq!(
+            compiler_errors("error: x\nerror: y\n", 1).lines().count(),
+            2
         );
     }
 

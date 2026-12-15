@@ -225,6 +225,8 @@ fn parse_base(v: &Value) -> Option<(String, String)> {
 pub struct Handle {
     pub job: Mutex<Job>,
     pub cancel: AtomicBool,
+    /// Set when the job's thread has given its slot back (or there is no thread).
+    pub released: AtomicBool,
 }
 
 /// Why a job could not be started.
@@ -513,6 +515,37 @@ impl Jobs {
             .collect()
     }
 
+    /// The running jobs, one by one, for the coordinator's status poll (#2771): id, project,
+    /// phase, when it started, whether it is the asking coordinator's (`mine`), and for how many
+    /// seconds its phase has written no output (`quiet_s`; from when the job started when the
+    /// phase has no log yet).
+    pub fn brief(&self, now: u64, mine: Option<&str>) -> Vec<Value> {
+        let live: Vec<Arc<Handle>> = self.lock_live().values().cloned().collect();
+        let mut out: Vec<Value> = live
+            .iter()
+            .filter_map(|h| h.job.lock().ok().map(|j| j.clone()))
+            .filter(|j| j.state == JobState::Running)
+            .map(|j| {
+                let log = self
+                    .job_dir(&j.coord, &j.id)
+                    .join(format!("{}.log", j.phase));
+                let last = std::fs::metadata(log)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(j.started_ms, |d| d.as_millis() as u64);
+                json!({
+                    "id": j.id, "project": j.project, "phase": j.phase,
+                    "started_ms": j.started_ms,
+                    "mine": mine.is_none_or(|m| m == j.coord),
+                    "quiet_s": now.saturating_sub(last.max(j.started_ms)) / 1000,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        out
+    }
+
     pub fn handle(&self, coord: &str, id: &str) -> Option<Arc<Handle>> {
         if let Some(h) = self.lock_live().get(&key(coord, id)) {
             return Some(h.clone());
@@ -523,6 +556,7 @@ impl Jobs {
         let h = Arc::new(Handle {
             job: Mutex::new(job),
             cancel: AtomicBool::new(false),
+            released: AtomicBool::new(true),
         });
         self.lock_live().insert(key(coord, id), h.clone());
         Some(h)
@@ -765,6 +799,7 @@ impl Jobs {
         let h = Arc::new(Handle {
             job: Mutex::new(job),
             cancel: AtomicBool::new(false),
+            released: AtomicBool::new(false),
         });
         self.lock_live().insert(
             key(
@@ -890,6 +925,7 @@ impl Jobs {
                     // ran under the job's own directories is stopped, above.
                     jobs.free_slot(&j);
                 }
+                h.released.store(true, Ordering::SeqCst);
             });
     }
 
@@ -1015,6 +1051,14 @@ impl Jobs {
         if h.job.lock().is_ok_and(|j| j.state == JobState::Running) {
             return false;
         }
+        // The coordinator may place its next job on this slot at once: wait (bounded) for the
+        // job's thread to give the slot back first.
+        for _ in 0..6000 {
+            if h.released.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         self.lock_live().remove(&key(coord, id));
         let _ = std::fs::remove_dir_all(self.job_dir(coord, id));
         true
@@ -1089,6 +1133,7 @@ impl Jobs {
                 let h = Arc::new(Handle {
                     job: Mutex::new(job.clone()),
                     cancel: AtomicBool::new(false),
+                    released: AtomicBool::new(false),
                 });
                 self.lock_live().insert(key(&job.coord, &job.id), h.clone());
                 self.spawn(d, &h);

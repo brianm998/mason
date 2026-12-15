@@ -27,6 +27,7 @@ use crate::daemon::{now_ms, Daemon};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::Instant;
 use toml_edit::{value, DocumentMut};
 
 /// The placement mode (#831): where runs go. Set for all of MASON (`remote.toml`), per project
@@ -812,10 +813,103 @@ fn workflow_edit_unapproved(d: &Daemon, project: &str, task: u64) -> bool {
     let Some(p) = d.project_id_by_name(project).and_then(|i| d.project(i)) else {
         return false;
     };
-    p.services.remote.is_some()
-        && !crate::submit::workflows_from_branch(d, task)
-        && crate::suites::worktree_paths(&p.worktree(&d.cfg, task), &p.base_ref())
-            .is_some_and(|v| touches_workflows(&v))
+    if p.services.remote.is_none() || crate::submit::workflows_from_branch(d, task) {
+        return false;
+    }
+    let (wt, base) = (p.worktree(&d.cfg, task), p.base_ref());
+    workflow_touch_cached(&wt, &base, || {
+        crate::suites::worktree_paths(&wt, &base).is_some_and(|v| touches_workflows(&v))
+    })
+}
+
+/// How long a worktree's "touches the workflows" answer is reused when nothing in the worktree
+/// changed: the one input the stamp cannot see is the base moving.
+const WORKFLOW_TOUCH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+type WorkflowStamp = Vec<(String, u64, u64)>;
+type WorkflowCache = Mutex<BTreeMap<(std::path::PathBuf, String), (WorkflowStamp, bool, Instant)>>;
+
+static WORKFLOW_TOUCH: WorkflowCache = Mutex::new(BTreeMap::new());
+
+fn stat_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((m.len(), t))
+}
+
+/// What a worktree's workflow answer depends on, read without running git: every file under
+/// `.github/workflows` (size and mtime) and the worktree's own `HEAD` and `index` (a commit or
+/// a staging moves them). Empty when the answer cannot be keyed.
+fn workflow_stamp(wt: &std::path::Path) -> WorkflowStamp {
+    let mut out = vec![];
+    let mut add = |name: String, path: &std::path::Path| {
+        let (len, t) = stat_stamp(path).unwrap_or((0, 0));
+        out.push((name, len, t));
+    };
+    if let Ok(rd) = std::fs::read_dir(wt.join(".github/workflows")) {
+        let mut names: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        names.sort();
+        for p in names {
+            add(p.display().to_string(), &p);
+        }
+    }
+    let gitdir = match std::fs::read_to_string(wt.join(".git")) {
+        Ok(t) => t
+            .trim()
+            .strip_prefix("gitdir:")
+            .map(|g| std::path::PathBuf::from(g.trim())),
+        Err(_) => Some(wt.join(".git")),
+    };
+    match gitdir {
+        Some(g) => {
+            add("HEAD".into(), &g.join("HEAD"));
+            add("index".into(), &g.join("index"));
+            out
+        }
+        None => vec![],
+    }
+}
+
+/// `compute`, unless this worktree's stamp is the one the last answer was computed under, less
+/// than [`WORKFLOW_TOUCH_TTL`] ago. The placement of every waiting check asks this each tick;
+/// the answer is four git runs.
+fn workflow_touch_cached(wt: &std::path::Path, base: &str, compute: impl FnOnce() -> bool) -> bool {
+    workflow_touch_in(&WORKFLOW_TOUCH, wt, base, compute)
+}
+
+fn workflow_touch_in(
+    cache: &WorkflowCache,
+    wt: &std::path::Path,
+    base: &str,
+    compute: impl FnOnce() -> bool,
+) -> bool {
+    let stamp = workflow_stamp(wt);
+    if stamp.is_empty() {
+        return compute();
+    }
+    let key = (wt.to_path_buf(), base.to_string());
+    if let Some((at, got, when)) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        if at == stamp && when.elapsed() < WORKFLOW_TOUCH_TTL {
+            return got;
+        }
+    }
+    let got = compute();
+    let mut m = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 512 {
+        m.retain(|_, v| v.2.elapsed() < WORKFLOW_TOUCH_TTL);
+    }
+    m.insert(key, (stamp, got, Instant::now()));
+    got
 }
 
 /// Does any of `paths` lie under `.github/workflows/`? Pure.
@@ -1065,15 +1159,24 @@ pub fn hop_room(
     task: Option<u64>,
     suite: &mason_testing::Suite,
     spoken_for: &dyn Fn(&str) -> u32,
+    displaces: &dyn Fn(&str) -> bool,
 ) -> Option<NodeRoom> {
     let mut f = facts_for(d, project, task, suite);
+    // A node whose units are all held is still a target for a request that `displaces` the
+    // work holding them (a landing batch): it queues there at its own rank.
+    let full = crate::nodes::rooms_with_full(d, project, Some(suite));
+    for n in full {
+        if displaces(&n.nid) && !f.nodes.iter().any(|x| x.nid == n.nid) {
+            f.nodes.push(n);
+        }
+    }
     if f.prefer_github || shared_stay(&f).is_some() || matches!(decide(&f), Place::Local { .. }) {
         return None;
     }
     let macos = suite.runs_on.as_ref().is_some_and(|r| r.contains("macos"));
     f.nodes.retain_mut(|n| {
         n.free = n.free.saturating_sub(spoken_for(&n.nid));
-        n.free > 0 && (!macos || crate::nodes::has_xcode(d, &n.nid))
+        (n.free > 0 || displaces(&n.nid)) && (!macos || crate::nodes::has_xcode(d, &n.nid))
     });
     best_node(&f.nodes).cloned()
 }
@@ -3354,5 +3457,72 @@ mod workflow_edit_tests {
     #[test]
     fn approved_workflow_edit_goes_to_github() {
         assert!(decide(&facts(true, vec![])).is_github());
+    }
+}
+
+#[cfg(test)]
+mod workflow_touch_cache_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn repo() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".git")).unwrap();
+        std::fs::write(d.path().join(".git/HEAD"), "ref: refs/heads/a\n").unwrap();
+        std::fs::create_dir_all(d.path().join(".github/workflows")).unwrap();
+        std::fs::write(d.path().join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+        d
+    }
+
+    #[test]
+    fn an_unchanged_worktree_is_asked_of_git_once() {
+        let d = repo();
+        let cache: WorkflowCache = Mutex::new(BTreeMap::new());
+        let runs = Cell::new(0);
+        for _ in 0..5 {
+            assert!(workflow_touch_in(
+                &cache,
+                d.path(),
+                "origin/develop",
+                || {
+                    runs.set(runs.get() + 1);
+                    true
+                }
+            ));
+        }
+        assert_eq!(runs.get(), 1, "the repeat calls reuse the answer");
+    }
+
+    #[test]
+    fn a_changed_workflow_file_or_head_or_base_asks_again() {
+        let d = repo();
+        let cache: WorkflowCache = Mutex::new(BTreeMap::new());
+        let runs = Cell::new(0);
+        let ask = |base: &str, want: bool| {
+            workflow_touch_in(&cache, d.path(), base, || {
+                runs.set(runs.get() + 1);
+                want
+            })
+        };
+        assert!(!ask("origin/develop", false));
+        assert!(!ask("origin/develop", true), "unchanged: the first answer");
+        assert_eq!(runs.get(), 1);
+        std::fs::write(
+            d.path().join(".github/workflows/ci.yml"),
+            "on: [push, pull_request]\n",
+        )
+        .unwrap();
+        assert!(ask("origin/develop", true), "an edited workflow is seen");
+        assert_eq!(runs.get(), 2);
+        std::fs::write(d.path().join(".git/HEAD"), "ref: refs/heads/other-branch\n").unwrap();
+        assert!(ask("origin/develop", true));
+        assert_eq!(runs.get(), 3, "a moved HEAD is seen");
+        std::fs::write(d.path().join(".github/workflows/new.yml"), "on: push\n").unwrap();
+        assert!(ask("origin/develop", true));
+        assert_eq!(runs.get(), 4, "a new workflow file is seen");
+        ask("origin/main", true);
+        let after = runs.get();
+        ask("origin/main", true);
+        assert_eq!(runs.get(), after, "a different base is its own entry");
     }
 }

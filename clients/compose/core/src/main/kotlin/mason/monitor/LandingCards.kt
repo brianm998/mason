@@ -10,6 +10,12 @@ import mason.v1.TaskLanding
 
 /** Plain logic of the Landing page's cards (#1570): order, the Waiting card, widths, the split and the planned groups. */
 object LandingCards {
+    /** "12 tasks" / "1 task": the batch's size is every task it formed with; an older daemon sends only `members`, then `rows` (the grouped rows). */
+    fun batchSizeText(b: BatchLine?, rows: Int = 0): String {
+        val n = b?.tasks?.size?.takeIf { it > 0 } ?: b?.members?.size?.takeIf { it > 0 } ?: rows
+        return "$n task${if (n == 1) "" else "s"}"
+    }
+
     /** Phases after which a batch is over. */
     private val finished = setOf("landed", "parked", "failed", "abandoned")
 

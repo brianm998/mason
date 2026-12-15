@@ -5,14 +5,13 @@ import MonitorCore
 import SwiftUI
 
 /// The Instructions dialog (s1685): the steps a decision-card option needs the owner to run on
-/// MASON's machines, one section each, with a chat below for when they turn out to be wrong.
+/// MASON's machines, one section each, with one answer box below.
 /// The rules are in MonitorCore (`InstructionsState`, `OwnerStepsRules`); this draws them.
 struct InstructionsDialog: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     @State private var showPrevious = false
     @State private var confirming = false
-    @State private var draft = ""
 
     private var state: InstructionsState? { model.instructions }
 
@@ -35,8 +34,10 @@ struct InstructionsDialog: View {
                 InstructionsHeader(state: s)
                 ScrollView {
                     VStack(alignment: .leading, spacing: theme.spacing) {
-                        InstructionsSteps(model: model, state: s, showPrevious: $showPrevious)
-                        InstructionsChatArea(model: model, state: s, draft: $draft)
+                        if !s.steps.isEmpty {
+                            InstructionsSteps(model: model, state: s, showPrevious: $showPrevious)
+                        }
+                        InstructionsChatArea(model: model, state: s)
                     }
                 }
                 if let e = model.instructionsError {
@@ -54,7 +55,7 @@ struct InstructionsDialog: View {
                 Button("Answer without doing them", role: .destructive) { model.answerWithoutSteps() }
                 Button("Keep the instructions", role: .cancel) {}
             } message: {
-                Text("The agent is told you picked this option and did none of its steps.")
+                Text(s.steps.isEmpty ? "The agent is told you picked this option." : "The agent is told you picked this option and did none of its steps.")
             }
             .accessibilityIdentifier("instructions-dialog")
         }
@@ -62,16 +63,19 @@ struct InstructionsDialog: View {
 
     private func buttons(_ s: InstructionsState) -> some View {
         HStack(spacing: theme.spacing) {
-            Button("Answer without doing them") { confirming = true }
-                .accessibilityIdentifier("instructions-without")
+            if !s.steps.isEmpty {
+                Button("Answer without doing them") { confirming = true }
+                    .accessibilityIdentifier("instructions-without")
+            }
             Spacer(minLength: 0)
-            if !s.canSend {
+            if s.remaining > 0 {
                 Text("\(s.remaining) to go").font(theme.small()).foregroundStyle(theme.muted)
             }
             Button("Close") { model.closeInstructions() }
                 .keyboardShortcut(.cancelAction)
                 .accessibilityIdentifier("instructions-close")
-            Button("Done: send answer") { model.sendInstructionsAnswer() }
+            Button(s.steps.isEmpty ? "Done" : "Send") { model.sendInstructionsAnswer() }
+                .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!s.canSend)
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("instructions-done")
@@ -192,38 +196,41 @@ struct InstructionStepView: View {
     }
 }
 
-/// The chat under the steps: a plain box until the owner writes (no agent turn is spent on a
-/// dialog that is simply followed), then #1623's `ChatView` on the option's steps session.
+/// The one answer box under the steps: paste what the steps printed, or say what went wrong.
+/// Return adds a line; Command-Return (on "Send") sends. The agent judges the text, not the dialog.
 struct InstructionsChatArea: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let state: InstructionsState
-    @Binding var draft: String
 
     var body: some View {
+        let lines = state.draft.split(separator: "\n", omittingEmptySubsequences: false).count
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             Divider()
-            if let id = state.session, model.ownerSessionDialog == id {
-                ChatView(model: model).frame(minHeight: 280)
-            } else {
-                Text("Something wrong or unclear? Ask the agent; it can correct the steps.")
-                    .font(theme.small()).foregroundStyle(theme.muted)
-                HStack(alignment: .top) {
-                    TextField("Write to the agent…", text: $draft, axis: .vertical)
-                        .textFieldStyle(.roundedBorder).lineLimit(1...5)
-                        .onSubmit(send)
-                        .accessibilityIdentifier("instructions-chat-draft")
-                    Button("Send", action: send)
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityIdentifier("instructions-chat-send")
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: Binding(
+                    get: { state.draft },
+                    set: { t in model.mutateInstructions { $0.draft = t } }))
+                    .font(theme.body())
+                    .scrollContentBackground(.hidden)
+                    .accessibilityIdentifier("instructions-chat-draft")
+                if state.draft.isEmpty {
+                    Text("Paste what the steps printed, or tell the agent what went wrong")
+                        .font(theme.body()).foregroundStyle(theme.muted)
+                        .padding(.horizontal, 5).padding(.vertical, 8)
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("instructions-chat-placeholder")
                 }
             }
+            .frame(height: AnswerBoxLayout.height(lines: lines))
+            .padding(theme.spacingSmall)
+            .background(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.muted.opacity(0.5), lineWidth: 1))
+            // Get help: the chat is open from the start; an empty box sends a plain request.
+            Button("Get help") {
+                model.writeToStepsChat(state.hasText ? state.draft : "Help me with this option")
+                model.mutateInstructions { $0.draft = "" }
+            }
+            .accessibilityIdentifier("instructions-get-help")
         }
-    }
-
-    private func send() {
-        let t = draft
-        draft = ""
-        model.writeToStepsChat(t)
     }
 }

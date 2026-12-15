@@ -176,6 +176,10 @@ pub fn consider_at(
     else {
         return;
     };
+    let own_rows = d
+        .store
+        .own_flaky_since(now.saturating_sub(WINDOW_DAYS * DAY_MS))
+        .unwrap_or_default();
     let active = d.store.quarantined(now).unwrap_or_default();
     for (i, test) in tests.iter().enumerate() {
         let prior = fixes.get(i).map(Vec::as_slice).unwrap_or(&[]);
@@ -207,6 +211,13 @@ pub fn consider_at(
         let Some(first) = first.filter(|_| tasks.len() >= MIN_TASKS) else {
             continue;
         };
+        // The first flake was on the change that made the test flaky: the test is that change's
+        // doing, not a long-standing flake that others met. Never quarantined for it (#2390).
+        if let Some(own_first) = own_flaky_first(&own_rows, scope, test).filter(|o| *o <= first) {
+            tracing::info!(%scope, %test, "first flaked on its own change: not quarantined");
+            file_own_attention(d, project, scope, test, own_first, &tasks);
+            continue;
+        }
         // A name no run of the suite has ever passed is a parser's mistake, not a test.
         if !d.store.seen_passing(scope, test).unwrap_or(false) {
             tracing::info!(%scope, %test, "flaky in {} tasks, but never seen passing: not quarantined", tasks.len());
@@ -242,6 +253,65 @@ pub fn consider_at(
                 .put_flaky_quarantine(scope, test, OWNER, q.expires_at_ms, &full, &note, now);
         tracing::info!(%scope, %test, "quarantined for {QUARANTINE_DAYS} days: {full}");
     }
+}
+
+/// When `(suite, test)` first flaked on its own task's change, from `own` rows
+/// `(suite, test, at_ms)`; `None` if it never did.
+pub fn own_flaky_first(own: &[(String, String, u64)], suite: &str, test: &str) -> Option<u64> {
+    own.iter()
+        .filter(|r| r.0 == suite && r.1 == test)
+        .map(|r| r.2)
+        .min()
+}
+
+/// The title of the proposed task that says a test flaked on the change that made it flaky.
+pub fn own_title(suite: &str, test: &str) -> String {
+    format!("flaky on its own change: {suite} {test}")
+}
+
+/// File (once while one is open) a proposed task for a test that flaked in `tasks` but first on
+/// its own task's change: nothing quarantines it, a person decides.
+fn file_own_attention(
+    d: &Arc<Daemon>,
+    project: ProjectId,
+    suite: &str,
+    test: &str,
+    first: u64,
+    tasks: &BTreeSet<u64>,
+) {
+    let title = own_title(suite, test);
+    if let Ok(w) = d.world() {
+        if w.tasks
+            .values()
+            .any(|t| t.project == project && !t.state.is_terminal() && t.title == title)
+        {
+            return;
+        }
+    }
+    let list = tasks
+        .iter()
+        .map(|t| format!("#{t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let body = format!(
+        "`{test}` of suite `{suite}` flaked in tasks {list}, but its first flake (on {}) was in the \
+         task whose change added, changed or selected it. A test that flakes on the change that \
+         made it flaky is that change's bug, so it is not quarantined automatically: it still \
+         decides test steps. Find out whether the test or the code under it is racy.\n\nFiled by \
+         the automatic quarantine.",
+        date_of(first)
+    );
+    let _ = d.emit(EventKind::TaskFiled {
+        project,
+        title,
+        body,
+        priority: Priority::Normal,
+        trust: TrustSource::Owner,
+        explored: false,
+        proposed: true,
+        blockers: vec![],
+        not_before: None,
+    });
 }
 
 /// `reason` without its `; task #N` tail.

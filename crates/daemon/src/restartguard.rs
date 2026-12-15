@@ -21,7 +21,7 @@ pub fn check(d: &Arc<Daemon>, w: &World, t: &Task, actor: Actor) -> Result<(), S
 }
 
 /// What is true of `t` now.
-pub fn facts(d: &Arc<Daemon>, w: &World, t: &Task) -> Facts {
+pub fn facts(d: &Daemon, w: &World, t: &Task) -> Facts {
     let batch = d.landing.in_batch(t.id).then(|| batch_of(d, t));
     let queued_to_land = d.landing.queued(t.project).contains(&t.id);
     Facts {
@@ -124,11 +124,7 @@ fn live(d: &Daemon, w: &World, task: TaskId) -> Option<String> {
         .open_run(task)
         .and_then(|r| w.step_runs.get(&r))
         .map(|r| r.started_at.0);
-    let progress = d
-        .progress_of_task(task)
-        .iter()
-        .map(|p| p.updated_at_ms)
-        .max();
+    let progress = d.progress_of_task(task).iter().map(|p| p.alive_ms()).max();
     let output = hosts
         .iter()
         .filter_map(|h| {

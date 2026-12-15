@@ -9,4 +9,4 @@ mod reducer;
 mod world;
 
 pub use reducer::{reduce, reduce_in_place, ReduceError, Touched};
-pub use world::{world_clones, World};
+pub use world::{activity_checks, world_clones, World, WorldCounters};

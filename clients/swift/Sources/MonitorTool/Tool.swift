@@ -199,7 +199,7 @@ struct Tool {
     /// The Instructions dialog as the monitor drives it, against a real daemon with a scripted
     /// agent: open the option's dialog (1-based `--option`), tick the second step, write to the
     /// steps chat so the agent revises the steps, follow the revision (ticks stay for steps whose
-    /// command did not change), tick the rest, and send "Done: send answer".
+    /// command did not change), tick the rest, and send "Send".
     @MainActor
     static func instructions(_ model: MonitorModel, _ args: [String]) async {
         func opt(_ n: String) -> String? {
@@ -213,7 +213,7 @@ struct Tool {
         let c = card()!
         print("card: \(c.ask)")
         print("option \(o): \(c.options[o - 1].label) [\(OwnerStepsRules.marker(c.options[o - 1]) ?? "no steps")]")
-        guard model.openInstructions(task: t, card: c, option: o - 1) else { fail("option \(o) has no steps, so no dialog opens") }
+        guard model.openInstructions(task: t, card: c, option: o - 1) else { fail("option \(o) is MASON's own work, so no dialog opens") }
         var s = model.instructions!
         print("dialog: version \(s.version), \(s.steps.count) steps, done enabled: \(s.canSend)")
         // The second step does not change in the revision, so its tick must survive it.

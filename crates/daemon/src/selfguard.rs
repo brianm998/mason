@@ -247,6 +247,11 @@ pub fn change_in(
     }
     let from = scan_base(repo, base_ref, base);
     let range = format!("{from}...{head}");
+    read_change(repo, range)
+}
+
+/// Read a pinned range with the same flags as the task change scan.
+pub(crate) fn read_change(repo: &std::path::Path, range: String) -> Result<Change, String> {
     let names = git::run(
         repo,
         &["diff", "--name-status", "-z", "--no-renames", &range],
@@ -332,9 +337,115 @@ pub fn waiver_covers_at(d: &Daemon, task: TaskId, head: &str, hash: &str) -> boo
         .is_some_and(|h| h.approved_by.is_some() && h.diff_hash == hash && h.head == head)
 }
 
+/// Marks a waived finding in a hold's reasons (one line each).
+const WAIVED_MARK: &str = "\nwaived-finding\t";
+
+/// A finding's identity for a waiver: file, kind, the detail without its numbers, and the
+/// first number of the detail (how much was removed). Not the line, which a base merge moves.
+fn finding_key(f: &protect::Finding) -> String {
+    let first: String = f
+        .detail
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let shape: String = f
+        .detail
+        .chars()
+        .filter(|c| !c.is_ascii_digit() && *c != '\t' && *c != '\n')
+        .collect();
+    format!(
+        "{}\t{}\t{}\t{}",
+        f.file.replace(['\t', '\n'], " "),
+        f.kind,
+        shape,
+        if first.is_empty() { "0" } else { &first }
+    )
+}
+
+fn waived_keys(reasons: &str) -> Vec<(String, u64)> {
+    reasons
+        .split(WAIVED_MARK)
+        .skip(1)
+        .filter_map(|k| {
+            let k = k.lines().next()?;
+            let (id, n) = k.rsplit_once('\t')?;
+            Some((id.to_string(), n.parse().ok()?))
+        })
+        .collect()
+}
+
+fn split_key(k: &str) -> (String, u64) {
+    let (id, n) = k.rsplit_once('\t').unwrap_or((k, "0"));
+    (id.to_string(), n.parse().unwrap_or(0))
+}
+
+/// Reasons text for an owner waiver: the readable list, then one line per waived finding.
+fn waiver_reasons(why: &str, found: &[protect::Finding]) -> String {
+    let mut r = why.to_string();
+    for f in found {
+        r.push_str(WAIVED_MARK);
+        r.push_str(&finding_key(f));
+    }
+    r
+}
+
+/// Does the owner's waiver cover every one of these findings (#2794)? Findings are matched by
+/// identity, not by head or diff hash, so a base merge or a commit that adds no new removal
+/// keeps the waiver; a new or larger removal does not. False for a hold with no waived list.
+pub fn waiver_covers_findings(d: &Daemon, task: TaskId, found: &[protect::Finding]) -> bool {
+    if found.is_empty() {
+        return false;
+    }
+    let Some(h) = d.store.hold(task.0).ok().flatten() else {
+        return false;
+    };
+    if h.approved_by.is_none() {
+        return false;
+    }
+    let mut left = waived_keys(&h.reasons);
+    found.iter().all(|f| {
+        let (id, n) = split_key(&finding_key(f));
+        match left.iter().position(|(i, m)| *i == id && n <= *m) {
+            Some(pos) => {
+                left.remove(pos);
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+/// The findings the current scan reports that the owner's waiver does not cover.
+pub fn uncovered_findings(
+    d: &Daemon,
+    task: TaskId,
+    found: &[protect::Finding],
+) -> Vec<protect::Finding> {
+    let mut left = d
+        .store
+        .hold(task.0)
+        .ok()
+        .flatten()
+        .filter(|h| h.approved_by.is_some())
+        .map(|h| waived_keys(&h.reasons))
+        .unwrap_or_default();
+    let mut out = vec![];
+    for f in found {
+        let (id, n) = split_key(&finding_key(f));
+        match left.iter().position(|(i, m)| *i == id && n <= *m) {
+            Some(pos) => {
+                left.remove(pos);
+            }
+            None => out.push(f.clone()),
+        }
+    }
+    out
+}
+
 /// The owner waives the weakening findings of a task's branch as it stands now: an approved
-/// hold for this diff hash. Owner only; a further commit changes the hash and the refusal
-/// returns. Not the debt "waive" of the landing redesign.
+/// hold for this diff hash, with the waived findings listed in it. Owner only; a new or larger
+/// removal is not in the list and the refusal returns (#2794). Not the debt "waive" of the landing redesign.
 pub fn waive_weakening(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<String, (u16, String)> {
     if !crate::attention::is_owner(d, who) {
         crate::attention::intervene(
@@ -379,6 +490,9 @@ pub fn waive_weakening(d: &Arc<Daemon>, task: TaskId, who: &str) -> Result<Strin
     let hash = submission_hash(&p.path, &p.base_ref(), &p.base, &head).map_err(|e| (409, e))?;
     let list: Vec<String> = found.iter().map(describe_finding).collect();
     let why = format!("owner waived: {}", list.join("; "));
+    let why = waiver_reasons(&why, &found);
+    // put_hold keeps a hold for the same diff and head as it is; the waiver's list must land.
+    let _ = d.store.clear_hold(task.0);
     d.store
         .put_hold(task.0, &head, &hash, &why, now_ms())
         .map_err(|e| (500, e.to_string()))?;
@@ -742,7 +856,10 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str, set: protect::ProtectSet) -> Gat
         }
         return wait_for_owner(c, head, &why, &hash, coverable);
     }
-    if !found.weakening.is_empty() && !waiver_covers_at(d, c.task, head, &hash) {
+    let covered = !found.weakening.is_empty()
+        && (waiver_covers_at(d, c.task, head, &hash)
+            || waiver_covers_findings(d, c.task, &found.weakening));
+    if !found.weakening.is_empty() && !covered {
         let list: Vec<String> = found
             .weakening
             .iter()
@@ -766,6 +883,11 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str, set: protect::ProtectSet) -> Gat
     // Only protected files were touched and nothing was weakened: its tests and review have
     // passed, so it lands. The record keeps what it touched (`mason self`), as approved by
     // the review rather than by a person.
+    let why = if covered {
+        waiver_reasons(&why, &found.weakening)
+    } else {
+        why
+    };
     if d.store
         .put_hold(c.task.0, head, &hash, &why, now_ms())
         .is_ok()
@@ -820,8 +942,9 @@ pub(crate) fn wait_for_owner(
         class: Some("approval".into()),
     });
     let result = loop {
-        std::thread::sleep(Duration::from_millis(300));
-        if !matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run)) {
+        if d.wait_for_shutdown(Duration::from_millis(300))
+            || !matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run))
+        {
             break Gate::Gone;
         }
         if d.store
@@ -1306,6 +1429,7 @@ mod tests {
 
     pub(super) fn task(trust: TrustSource, state: State, started: bool, at: u64) -> Task {
         let mut t = Task {
+            approved_text: None,
             id: TaskId(0),
             project: ProjectId(0),
             title: String::new(),

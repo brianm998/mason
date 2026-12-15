@@ -26,8 +26,31 @@ public struct StepProgress: Equatable, Sendable {
 }
 
 public enum OwnerStepsRules {
-    /// An option with steps opens the dialog instead of answering.
-    public static func opensDialog(_ o: Mason_V1_CardOption) -> Bool { !o.steps.isEmpty }
+    /// The owner does the work of this option: `who` is "owner" or "both". An empty `who` (an older
+    /// daemon) is not owner work.
+    public static func ownerActs(_ o: Mason_V1_CardOption) -> Bool { o.who == "owner" || o.who == "both" }
+
+    /// An option the owner acts on, or with steps, opens the dialog instead of answering.
+    public static func opensDialog(_ o: Mason_V1_CardOption) -> Bool { ownerActs(o) || !o.steps.isEmpty }
+
+    /// The badge in front of an owner option's number; nil for an option MASON carries out.
+    public static func youDoThisBadge(_ o: Mason_V1_CardOption) -> String? { ownerActs(o) ? "YOU DO THIS" : nil }
+
+    /// The line above the options of a card with at least one owner option; nil otherwise.
+    public static func cardPreface(_ card: Mason_V1_DecisionCard) -> String? {
+        card.options.contains(where: ownerActs)
+            ? "Options marked YOU DO THIS are work you do yourself. Picking one opens instructions and a chat for help; MASON waits until you press Done."
+            : nil
+    }
+
+    /// The quieter line under a "both" option; nil unless `who` is "both" and the card gave an action.
+    public static func continuesLine(_ o: Mason_V1_CardOption, action: String?) -> String? {
+        guard o.who == "both", let a = action?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty else { return nil }
+        return "then MASON continues: \(a)"
+    }
+
+    /// "waiting on you: <label>" for the sidebar row and the Needs-you list.
+    public static func waitingLine(_ label: String) -> String { "waiting on you: \(label)" }
 
     /// The machines an option's steps are on, in order, each once.
     public static func hosts(_ o: Mason_V1_CardOption) -> [String] {
@@ -96,10 +119,15 @@ public struct InstructionsState: Equatable, Sendable {
     public private(set) var previous: (version: UInt32, steps: [Mason_V1_OwnerStep])?
     /// The steps session, once the owner first wrote.
     public var session: UInt64?
+    /// The answer box: pasted output or a problem report, kept with the ticks for the card.
+    public var draft = ""
+
+    /// The option number the daemon routes use: cards count options from 1.
+    public var cardOption: Int { option + 1 }
 
     public static func == (a: InstructionsState, b: InstructionsState) -> Bool {
         a.task == b.task && a.option == b.option && a.cardHash == b.cardHash && a.version == b.version
-            && a.steps == b.steps && a.progress == b.progress && a.session == b.session
+            && a.steps == b.steps && a.progress == b.progress && a.session == b.session && a.draft == b.draft
             && a.previous?.version == b.previous?.version && a.previous?.steps == b.previous?.steps
     }
 
@@ -122,8 +150,15 @@ public struct InstructionsState: Equatable, Sendable {
 
     public var revised: Bool { previous != nil }
 
-    /// "Done: send answer" waits until every step is ticked, skipped or changed.
-    public var canSend: Bool { !progress.isEmpty && progress.allSatisfy { $0.status != .pending } }
+    /// The box holds something besides whitespace.
+    public var hasText: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    /// An option without steps has nothing to tick: Done sends the plain answer.
+    public var sendsSteps: Bool { !steps.isEmpty }
+
+    /// "Send" is enabled when every step is ticked, skipped or changed, the box has text, or the
+    /// option has no steps.
+    public var canSend: Bool { hasText || progress.isEmpty || progress.allSatisfy { $0.status != .pending } }
 
     public var remaining: Int { progress.filter { $0.status == .pending }.count }
 
@@ -173,7 +208,7 @@ public struct InstructionsState: Equatable, Sendable {
     public func stepsRunJSON() -> String {
         var steps: [[String: Any]] = []
         for p in progress {
-            var s: [String: Any] = ["status": p.status == .pending ? "skipped" : p.status.rawValue]
+            var s: [String: Any] = ["status": p.status.rawValue]
             let n = p.note.trimmingCharacters(in: .whitespacesAndNewlines)
             if !n.isEmpty { s["note"] = n }
             steps.append(s)
@@ -184,16 +219,33 @@ public struct InstructionsState: Equatable, Sendable {
         return String(decoding: d, as: UTF8.self)
     }
 
-    /// The answer command for "Done: send answer", or for "Answer without doing them"
+    /// The answer command for "Send", or for "Answer without doing them"
     /// (`withSteps: false`: the plain option answer). The daemon takes the actor from the
     /// connection, so the typed `Answer` is sent and not a raw POST.
     public func answer(context: String = "", withSteps: Bool = true) -> Mason_V1_Answer {
         .with {
             $0.task = task
-            $0.answer = String(option + 1)
+            $0.answer = String(cardOption)
             $0.cardHash = cardHash
-            $0.context = contextText(context) ?? ""
+            $0.context = contextText(context.isEmpty ? draft : context) ?? ""
             if withSteps { $0.stepsRun = stepsRunJSON() }
         }
     }
+}
+
+/// The answer box's size: about four lines high at least, growing to a cap, then it scrolls inside itself.
+public enum AnswerBoxLayout {
+    public static let lineHeight = 18.0
+    public static let minLines = 4
+    public static let maxLines = 12
+    public static var minHeight: Double { Double(minLines) * lineHeight }
+    public static var maxHeight: Double { Double(maxLines) * lineHeight }
+
+    /// The height for a text of `lines` lines, kept between the minimum and the cap.
+    public static func height(lines: Int) -> Double {
+        min(maxHeight, max(minHeight, Double(lines) * lineHeight))
+    }
+
+    /// Whether a text of `lines` lines is taller than the box and so scrolls.
+    public static func scrolls(lines: Int) -> Bool { Double(lines) * lineHeight > maxHeight }
 }

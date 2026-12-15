@@ -66,9 +66,9 @@ fun InstructionsDialog(model: MonitorModel) {
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                if (!s.canSend) Text("${s.remaining} to go", style = theme.small())
+                if (!s.allSettled && s.draft.isBlank()) Text("${s.remaining} to go", style = theme.small())
                 TextButton(onClick = { model.closeInstructions() }, modifier = Modifier.testTag("instructions-close")) { Text("Close") }
-                Pill("Done: send answer", prominent = true, enabled = s.canSend, modifier = Modifier.testTag("instructions-done")) { model.sendInstructionsAnswer() }
+                Pill("Send", prominent = true, enabled = s.canSend, modifier = Modifier.testTag("instructions-done")) { model.sendInstructionsAnswer() }
             }
         },
     )
@@ -151,37 +151,30 @@ private fun tick(model: MonitorModel, index: Int, title: String, status: StepSta
 }
 
 /**
- * The chat under the steps: a plain box until the owner writes (no agent turn is spent on a
- * dialog that is simply followed), then the chat on the option's steps session.
+ * The answer box under the steps: one multi-line box (at least about 4 lines, scrolling past a
+ * maximum height). Its text goes with the answer as context; the dialog's Send is the only button.
  */
 @Composable
 private fun InstructionsChatArea(model: MonitorModel, s: InstructionsState) {
     val theme = LocalTheme.current
     val shape = RoundedCornerShape(theme.radius)
-    var draft by remember { mutableStateOf("") }
-    fun send() { val t = draft; draft = ""; model.writeToStepsChat(t) }
     Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         HorizontalDivider(color = theme.border)
-        val id = s.session
-        if (id != null && model.ownerSessionDialog == id) {
-            ChatView(model, Modifier.fillMaxWidth().heightIn(min = 280.dp, max = 420.dp))
-        } else {
-            Text("Something wrong or unclear? Ask the agent; it can correct the steps.", style = theme.small())
-            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.Top) {
-                BasicTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    textStyle = theme.body(),
-                    decorationBox = { inner ->
-                        Box(Modifier.fillMaxWidth().background(theme.background, shape).border(1.dp, theme.border, shape).padding(theme.spacing)) {
-                            if (draft.isEmpty()) Text("Write to the agent…", style = theme.body(color = theme.muted))
-                            inner()
-                        }
-                    },
-                    modifier = Modifier.weight(1f).testTag("instructions-chat-draft"),
-                )
-                Pill("Send", enabled = draft.isNotBlank(), modifier = Modifier.testTag("instructions-chat-send")) { send() }
-            }
-        }
+        Text("Something wrong or unclear? Ask the agent; it can correct the steps.", style = theme.small())
+        BasicTextField(
+            value = s.draft,
+            onValueChange = { model.setInstructionsDraft(it) },
+            textStyle = theme.body(),
+            decorationBox = { inner ->
+                Box(
+                    Modifier.fillMaxWidth().heightIn(min = 96.dp, max = 220.dp).background(theme.background, shape)
+                        .border(1.dp, theme.border, shape).padding(theme.spacing).verticalScroll(rememberScrollState()),
+                ) {
+                    if (s.draft.isEmpty()) Text("Write to the agent…", style = theme.body(color = theme.muted))
+                    inner()
+                }
+            },
+            modifier = Modifier.fillMaxWidth().testTag("instructions-chat-draft"),
+        )
     }
 }

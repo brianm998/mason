@@ -24,16 +24,22 @@ final class BackKeepsScrollTests: XCTestCase {
     private func model() -> MonitorModel {
         let m = MonitorModel()
         m.connected = true
-        var h = HomeView()
-        for i in 1...120 {
-            var a = Mason_V1_ActiveModel()
-            a.task = UInt64(i)
-            a.model = "model \(i)"
-            a.project = "web"
-            a.step = "develop"
-            h.active.append(a)
+        let rows: [TaskRow] = (1...120).map { i in
+            .with {
+                $0.id = UInt64(i)
+                $0.key = "#\(i)"
+                $0.title = "Task \(i)"
+                $0.project = "web"
+                $0.state = "developing"
+            }
         }
-        m.home = h
+        let stage = Mason_V1_SidebarSection.with {
+            $0.state = "developing"
+            $0.title = "Developing"
+            $0.rows = rows
+        }
+        m.home = .with { $0.stages = [stage] }
+        m.sidebar = .with { $0.sections = [stage] }
         m.settings = SettingsSnapshot()
         return m
     }
@@ -107,6 +113,6 @@ final class BackKeepsScrollTests: XCTestCase {
     }
 
     func testHomeKeepsItsPosition() { check(.home, at: 900) }
-    func testSectionPageKeepsItsPosition() { check(.section("active_models"), at: 700) }
+    func testSectionPageKeepsItsPosition() { check(.section("developing"), at: 700) }
     func testSettingsKeepsItsPosition() { check(.settings, at: 120) }
 }
