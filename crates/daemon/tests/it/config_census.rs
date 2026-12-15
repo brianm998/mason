@@ -165,14 +165,26 @@ fn gate_affecting_variables_have_rows_pending_p2_p4_r9_r10() {
     let text = std::fs::read_to_string(r.join("docs/config/census.tsv")).unwrap();
     let r = census_rows(&text).unwrap();
     let pending: Vec<String> = [
-        "CPU_FILE", "DISK_FILE", "DISK_EVERY_MS", "HOST_GRACE_MS", "LAUNCH_FROZEN_MS",
-        "ADHOC_EXIT_START", "TEST_MIN_WAIT_S", "AS", "TASK", "GITHUB_TOKEN",
-        "TESTS_ALREADY_RAN", "STEP", "STEP_KIND", "BASE", "RUN_TOKEN",
+        "CPU_FILE",
+        "DISK_FILE",
+        "DISK_EVERY_MS",
+        "HOST_GRACE_MS",
+        "LAUNCH_FROZEN_MS",
+        "ADHOC_EXIT_START",
+        "TEST_MIN_WAIT_S",
+        "AS",
+        "TASK",
+        "GITHUB_TOKEN",
+        "TESTS_ALREADY_RAN",
+        "STEP",
+        "STEP_KIND",
+        "BASE",
+        "RUN_TOKEN",
     ]
-        .iter()
-        .map(|s| format!("MASON_{s}"))
-        .chain(std::iter::once("RemoteCfg.test_env".to_owned()))
-        .collect();
+    .iter()
+    .map(|s| format!("MASON_{s}"))
+    .chain(std::iter::once("RemoteCfg.test_env".to_owned()))
+    .collect();
     assert!(
         unlisted(&pending, &r).is_empty(),
         "{:?}",
