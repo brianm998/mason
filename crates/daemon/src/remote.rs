@@ -434,6 +434,8 @@ pub struct NodeMove {
 pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
 const NO_RUNNER_PICKED_UP: &str = "no runner picked up ";
+/// An end with no place to run: not red, no round charged, and never a fallback to this machine.
+const NO_RESULT_INFRA: &str = "no result (infrastructure): ";
 
 /// The run made again for a grant of this many runner units.
 pub type ResplitFn = Arc<dyn Fn(RunSpec, u32) -> RunSpec + Send + Sync>;
@@ -2585,7 +2587,7 @@ pub fn execute(
                         {
                             retire(site, &mut st, &rec);
                             return Err(Fail::Environmental(format!(
-                                "no result (infrastructure): no runner picked up {} within {} s and no place has room for it ({why})",
+                                "{NO_RESULT_INFRA}no runner picked up {} within {} s and no place has room for it ({why})",
                                 st.ref_name,
                                 waited / 1000
                             )));
@@ -6091,6 +6093,17 @@ fn run_or_fallback_inner(
             grant.give_back();
             Ok(None)
         }
+        Err(Fail::Environmental(why))
+            if why.starts_with(NO_RESULT_INFRA)
+                || (site.fallback_local && foreign_os(&spec.runs_on)) =>
+        {
+            // This Mac never takes a Windows or Linux suite, and a run that found no place ends
+            // here: its units go back and the caller records "no result (infrastructure)".
+            tracing::warn!(run = %spec.id, "{why}");
+            said(&why);
+            grant.give_back();
+            Err(env_err(&why))
+        }
         Err(Fail::Environmental(why)) if site.fallback_local => {
             if let Some(b) = barred_here(site) {
                 let why = format!("{why}; not running it here: this Mac can't run it ({b})");
@@ -6107,6 +6120,12 @@ fn run_or_fallback_inner(
         Err(Fail::Environmental(why)) => Err(env_err(&why)),
         Err(Fail::Error(e)) => Err(e),
     }
+}
+
+/// Is `runs_on` a Windows or Linux runner, which this Mac cannot stand in for?
+fn foreign_os(runs_on: &str) -> bool {
+    crate::nodes::os_of(runs_on)
+        .is_some_and(|o| o != crate::nodes::Os::Macos && o != crate::nodes::host_os())
 }
 
 /// Why this machine cannot run a run at all now (a hold, or a slot of limit 0), when the site
