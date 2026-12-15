@@ -813,10 +813,12 @@ fn picks(f: &str, t: &str) -> bool {
 /// 2. A changed function selects the tests the map says ran it; a change outside any function
 ///    (a struct, a const), the tests that ran any function of the file; a path a test opened
 ///    (the map records the tracked files each test opens), the tests that opened it.
-/// 3. A comment or a blank selects nothing by itself. A `mod`/`use`/`extern crate` line, a
+/// 3. A comment or a blank selects nothing by itself. A plain private `use` line (no `pub`, no
+///    attribute, no glob, not `as _`) picks the tests that ran any function of its file
+///    (decision 2636). A `mod`/`pub use`/`extern crate` line, a
 ///    `macro_rules!` or a new source file under `src/` runs its package whole with its
 ///    dependents' test targets (a test target's own file: that target whole), for the map cannot
-///    follow imports or expansions (decision 2335, superseding 1656 rule 3).
+///    follow imports or expansions (decision 2335, superseding 1656 rule 3, and 2636 for plain `use`).
 /// 4. A new file in a test target runs as its module (or its own tests) and the tests that
 ///    listed its directory.
 /// 5. A package's `Cargo.toml` or `build.rs` runs that package whole with its dependents'
@@ -1013,7 +1015,7 @@ pub(crate) fn select_inner(
         // module's own pick.
         if let (Some(ch), true) = (&change, is_rs) {
             let in_src = rel.as_deref().is_some_and(|r| r.starts_with("src/"));
-            let decl = ch.decls && !(owning.is_some() && ch.mods_added_only);
+            let decl = ch.decls && !ch.uses_only && !(owning.is_some() && ch.mods_added_only);
             let new_src = ch.is_new && owning.is_none() && in_src;
             let why = if decl {
                 Some(format!(
@@ -1191,9 +1193,15 @@ pub(crate) fn select_inner(
                 && change
                     .as_ref()
                     .is_some_and(|ch| ch.residue_new_items && !ch.gone);
-            let outside = change
+            // A plain private `use` line picks the tests that ran any function of its file
+            // (decision 2636).
+            let use_line = change
                 .as_ref()
-                .is_some_and(|ch| (ch.residue && !new_items_only) || ch.gone);
+                .is_some_and(|ch| ch.decls && ch.uses_only && !ch.gone && !ch.is_new);
+            let outside = use_line
+                || change
+                    .as_ref()
+                    .is_some_and(|ch| (ch.residue && !new_items_only) || ch.gone);
             let mut in_file: BTreeSet<&str> = BTreeSet::new();
             let mut why_file = String::new();
             if outside {
@@ -1201,7 +1209,11 @@ pub(crate) fn select_inner(
                     Some((keys, _)) => in_file = c.tests_running(id, keys),
                     None => {
                         in_file = c.tests_in_files(id, &BTreeSet::from([path.clone()]));
-                        why_file = file_wide_why.clone();
+                        why_file = if use_line && file_wide_why.is_empty() {
+                            "a `use` line changed".to_string()
+                        } else {
+                            file_wide_why.clone()
+                        };
                     }
                 }
                 picked.extend(in_file.iter().copied());
@@ -1237,6 +1249,11 @@ pub(crate) fn select_inner(
                 } else if let Some((_, label)) = &item_keys {
                     format!(
                         "`{label}` changed in `{path}` ({} tests reach code naming it)",
+                        in_file.len()
+                    )
+                } else if use_line && !change.as_ref().is_some_and(|ch| ch.residue) {
+                    format!(
+                        "`{path}`: a `use` line changed ({} tests reach the file)",
                         in_file.len()
                     )
                 } else if !why_file.is_empty() {
@@ -2401,15 +2418,58 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_use_line_runs_the_package_whole() {
+    fn a_changed_plain_use_line_picks_the_tests_of_its_file() {
         let mut fx = Fx::new();
-        fx.base
-            .insert("crates/leaf/src/lib.rs".into(), "use a::X;\n".into());
-        fx.files
-            .insert("crates/leaf/src/lib.rs".into(), "use b::X;\n".into());
+        let shapes = fx.base["crates/leaf/src/shapes.rs"].clone();
+        fx.base.insert(
+            "crates/leaf/src/shapes.rs".into(),
+            format!("use a::X;\n{shapes}"),
+        );
+        fx.files.insert(
+            "crates/leaf/src/shapes.rs".into(),
+            format!("use b::X;\n{shapes}"),
+        );
         let map = fx.map();
-        let r = fx.lines(&["crates/leaf/src/lib.rs"], Some(&map));
-        assert_eq!(r, LEAF_WHOLE);
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
+        assert_ne!(r, LEAF_WHOLE);
+        let joined = r.join("\n");
+        assert!(joined.contains("area_works"), "{joined}");
+        assert!(
+            joined.contains("t_own") || joined.contains("--test own"),
+            "{joined}"
+        );
+        assert!(!joined.contains("zzz_works"), "{joined}");
+    }
+
+    #[test]
+    fn pub_use_glob_and_as_underscore_still_run_the_package_whole() {
+        for (a, b) in [
+            ("pub use a::X;\n", "pub use b::X;\n"),
+            ("use a::X;\n", "use a::*;\n"),
+            ("use a::X;\n", "use a::X as _;\n"),
+            ("use a::X;\n", "#[cfg(x)]\nuse a::X;\n"),
+        ] {
+            let mut fx = Fx::new();
+            fx.base.insert("crates/leaf/src/lib.rs".into(), a.into());
+            fx.files.insert("crates/leaf/src/lib.rs".into(), b.into());
+            let map = fx.map();
+            let r = fx.lines(&["crates/leaf/src/lib.rs"], Some(&map));
+            assert_eq!(r, LEAF_WHOLE, "{a:?} -> {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_use_change_in_a_file_the_map_does_not_know_runs_whole() {
+        let mut fx = Fx::new();
+        let map = fx.map();
+        fx.base
+            .insert("crates/leaf/src/ghost.rs".into(), "use a::X;\n".into());
+        fx.files
+            .insert("crates/leaf/src/ghost.rs".into(), "use b::X;\n".into());
+        assert_eq!(
+            fx.lines(&["crates/leaf/src/ghost.rs"], Some(&map)),
+            LEAF_WHOLE
+        );
     }
 
     #[test]
