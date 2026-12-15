@@ -1079,6 +1079,7 @@ s2877.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_world_sizes
 s288.sh	text-lint	-	wait_share: 0.6,	n	n	-	-
 s2880.sh	e2e	-p mason-daemon --lib panic_guard_tests ;; -p mason-daemon --lib stale_tests ;; -p mason-daemon --test it panic_guards::	-	n	n	-	-
 s2882.sh	cargo-manifest	-p mason-store --lib published_world_tests ;; -p mason-store --test store published_world_includes	-	n	n	-	-
+s2893.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-action-pins.sh
 s2896.sh	cargo+text	-p mason-daemon --test it protocol::a_state_change_reaches_a_local_client_within_250_ms	^Summary:	n	n	-	mentions docs/stages
 s2899.sh	e2e	-p mason-daemon --test it -- settings_in_flight	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s290.sh	cargo-manifest	-p mason-daemon --lib -- the_project_files_own_settings_are_listed_with_an_off_zero_named	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
