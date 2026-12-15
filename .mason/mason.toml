@@ -156,7 +156,7 @@ uses = { test-suite = 1 }
 # and cargo-unit: level "check" is bound to nothing, so no test step or landing runs them.
 [suite.swift-build]
 check = "build"
-command = "cd clients/swift && swift build --build-tests"
+command = 'cd clients/swift && swift build --build-tests --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/clients-swift"'
 parser = "xctest"
 min_tests = 0
 level = "check"
@@ -165,7 +165,7 @@ uses = { compile = 1 }
 
 [suite.swift-unit]
 check = "unit"
-command = "cd clients/swift && swift test --filter MonitorCoreTests"
+command = 'cd clients/swift && swift test --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/clients-swift" --filter MonitorCoreTests'
 parser = "xctest"
 min_tests = 1
 level = "check"
@@ -174,7 +174,7 @@ uses = { test-suite = 1 }
 
 [suite.compose-build]
 check = "build"
-command = "cd clients/compose && gradle testClasses --console=plain"
+command = 'export GRADLE_USER_HOME="${MASON_GRADLE_HOME:-$HOME/.cache/mason-gradle}"; cd clients/compose && gradle testClasses --console=plain'
 parser = "junit"
 min_tests = 0
 level = "check"
@@ -183,7 +183,7 @@ uses = { compile = 1 }
 # The core module's tests, read from Gradle's JUnit XML as compose-clients reads them.
 [suite.compose-unit]
 check = "unit"
-command = '''cd clients/compose && gradle :core:cleanTest :core:test --console=plain; rc=$?; mkdir -p build; { echo '<testsuites>'; for f in core/build/test-results/test/TEST-*.xml; do [ -f "$f" ] && sed '1{/^<?xml/d;}' "$f"; done; echo '</testsuites>'; } > build/mason-test-results-core.xml; exit $rc'''
+command = '''export GRADLE_USER_HOME="${MASON_GRADLE_HOME:-$HOME/.cache/mason-gradle}"; cd clients/compose && gradle :core:cleanTest :core:test --console=plain; rc=$?; mkdir -p build; { echo '<testsuites>'; for f in core/build/test-results/test/TEST-*.xml; do [ -f "$f" ] && sed '1{/^<?xml/d;}' "$f"; done; echo '</testsuites>'; } > build/mason-test-results-core.xml; exit $rc'''
 parser = "junit"
 results_file = "clients/compose/build/mason-test-results-core.xml"
 min_tests = 1
@@ -193,8 +193,8 @@ uses = { test-suite = 1 }
 [suite.swift-clients]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
 ci_jobs = ["monitor-swift"]
-build = "cd clients/swift && swift build --build-tests"
-command = "cd clients/swift && swift test"
+build = 'cd clients/swift && swift build --build-tests --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/clients-swift"'
+command = 'cd clients/swift && swift test --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/clients-swift"'
 parser = "xctest"
 min_tests = 1
 level = "unit"
@@ -203,19 +203,19 @@ runs_on = "macos-latest"
 uses = { test-suite = 1 }
 
 # Read from Gradle's JUnit XML, not its console: Gradle 9 prints no per-test lines even at --info, and it
-# skips `test` as up to date when the worktree already ran it (an agent's run_check does). Both gave 0 tests,
-# and six tasks failed `compose-clients` on 2026-11-12. `cleanTest` forces the run; the per-class XML files are
-# joined into one file for `results_file`, and Gradle's exit status is kept.
+# skips `test` as up to date when the worktree already ran it. Both gave 0 tests on 2026-11-12. Since #2896 Gradle
+# runs once (compile and test together) and its build cache decides what runs; Gradle keeps the XML of an
+# up-to-date or cached test, so the per-class XML files are still joined into one file for `results_file`, and
+# Gradle's exit status is kept.
 [suite.compose-clients]
 # CI job names of the nightly/develop run that prove this suite (#2153, decision 1973).
 ci_jobs = ["monitor-compose (ubuntu-latest)"]
-build = "cd clients/compose && gradle testClasses --console=plain"
-command = '''cd clients/compose && gradle cleanTest test --console=plain; rc=$?; mkdir -p build; { echo '<testsuites>'; for f in */build/test-results/test/TEST-*.xml; do [ -f "$f" ] && sed '1{/^<?xml/d;}' "$f"; done; echo '</testsuites>'; } > build/mason-test-results.xml; exit $rc'''
+command = '''export GRADLE_USER_HOME="${MASON_GRADLE_HOME:-$HOME/.cache/mason-gradle}"; cd clients/compose && gradle test --console=plain; rc=$?; mkdir -p build; { echo '<testsuites>'; for f in */build/test-results/test/TEST-*.xml; do [ -f "$f" ] && sed '1{/^<?xml/d;}' "$f"; done; echo '</testsuites>'; } > build/mason-test-results.xml; exit $rc'''
 parser = "junit"
 results_file = "clients/compose/build/mason-test-results.xml"
 min_tests = 1
 level = "unit"
-uses = { test-suite = 1 }
+uses = { compile = 1, test-suite = 1 }
 
 # The exit scripts this change adds or edits, relative to its merge base (s249). One `PASS sNNN` or
 # `FAIL sNNN` line per script; CI runs all of them, this runs the ones the change can have broken.
