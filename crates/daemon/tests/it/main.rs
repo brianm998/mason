@@ -84,6 +84,7 @@ mod deadline_extension;
 mod debt_moot;
 mod debt_settle;
 mod debt_settle_thread;
+mod debt_wait;
 mod deferred_answer;
 mod definition_change_select;
 mod definitions;
