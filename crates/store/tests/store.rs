@@ -2018,3 +2018,13 @@ fn one_debt_is_read_by_id_whatever_its_status() {
     );
     assert!(s.debt(closed + 100).unwrap().is_none());
 }
+
+#[test]
+fn published_world_includes_an_append_that_returned() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    register(&s);
+    assert!(s.world().unwrap().projects.contains_key(&ProjectId(1)));
+    s.append(ev(2, file(1, "t"))).unwrap();
+    assert_eq!(s.world().unwrap().tasks.len(), 1);
+}

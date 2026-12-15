@@ -398,6 +398,7 @@ mod taskedit;
 mod telemetry;
 mod test_step_own_exits;
 mod testing;
+mod testing_pause_end;
 mod testing_pause_start;
 mod timeline;
 mod token_sink_budget;
