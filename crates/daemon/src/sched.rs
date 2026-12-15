@@ -1247,6 +1247,24 @@ pub fn broker_locks_taken_by_this_thread() -> usize {
     LOCKS_TAKEN.with(|c| c.get())
 }
 
+/// Frees a request that `acquire_at` has not turned into a `Lease` yet, when the code between
+/// the two unwinds (#2926).
+struct AcquireGuard<'a> {
+    b: &'a Arc<Broker>,
+    id: u64,
+    task: TaskId,
+    armed: bool,
+}
+
+impl Drop for AcquireGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(&self.b.st).kernel_waits.remove(&self.id);
+            self.b.release(self.id, Some(self.task));
+        }
+    }
+}
+
 fn lock<'a>(m: &'a Mutex<State>) -> MutexGuard<'a, State> {
     LOCKS_TAKEN.with(|c| c.set(c.get() + 1));
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -3361,6 +3379,14 @@ impl Broker {
             self.quick_pass(&mut st);
             id
         };
+        // From here to `Ok(Lease)` caller code runs (`on_wait`, `alive`); a panic in it must
+        // not leave the entry granted or waiting for good (#2926).
+        let mut guard = AcquireGuard {
+            b: self,
+            id,
+            task,
+            armed: true,
+        };
         let mut announced = false;
         let mut last_check = Instant::now();
         loop {
@@ -3387,12 +3413,18 @@ impl Broker {
                 if st.by_task.get(&task) == Some(&id) {
                     st.by_task.remove(&task);
                 }
-                return Err(Cancelled);
+                {
+                    guard.armed = false;
+                    return Err(Cancelled);
+                }
             }
             if nowait {
                 drop(st);
                 self.release(id, Some(task));
-                return Err(Cancelled);
+                {
+                    guard.armed = false;
+                    return Err(Cancelled);
+                }
             }
             if !announced {
                 let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
@@ -3417,7 +3449,10 @@ impl Broker {
                 last_check = Instant::now();
                 if !alive() {
                     self.release(id, Some(task));
-                    return Err(Cancelled);
+                    {
+                        guard.armed = false;
+                        return Err(Cancelled);
+                    }
                 }
                 continue;
             }
@@ -3501,7 +3536,10 @@ impl Broker {
             if !alive() {
                 lock(&self.st).kernel_waits.remove(&id);
                 self.release(id, Some(task));
-                return Err(Cancelled);
+                {
+                    guard.armed = false;
+                    return Err(Cancelled);
+                }
             }
         };
         {
@@ -3509,6 +3547,7 @@ impl Broker {
             st.kernel_waits.remove(&id);
             st.self_waits.remove(&id);
         }
+        guard.armed = false;
         Ok(Lease {
             b: self.clone(),
             id,
@@ -7500,5 +7539,65 @@ pub(crate) mod tests {
         let view = Broker::gha_view(&lock(&b.st));
         assert_eq!(view["macos"]["other"].as_u64(), Some(2));
         assert_eq!(view["other"].as_u64(), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_on_wait_frees_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ResourceCfg {
+            machine: BTreeMap::from([("compile".to_string(), 1)]),
+            ..Default::default()
+        };
+        let b = Broker::new(
+            dir.path().join("locks"),
+            dir.path().join("limits.kv"),
+            &cfg,
+            2,
+            crate::cpu::FakeCpu::new(0),
+            &[],
+        )
+        .unwrap();
+        let rank = |t: u64| Rank::new(false, 1, 2, t, t, false);
+        let first = b
+            .acquire(
+                TaskId(1),
+                "#1",
+                rank(1),
+                Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        // The second request waits; its announcement panics.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.acquire(
+                TaskId(2),
+                "#2",
+                rank(2),
+                Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| panic!("injected panic in on_wait"),
+            )
+        }));
+        assert!(r.is_err());
+        assert!(!b.has_lease(TaskId(2)), "the panicked request was freed");
+        drop(first);
+        // Nothing is left granted or queued ahead: a third request gets the unit at once.
+        let third = b
+            .acquire(
+                TaskId(3),
+                "#3",
+                rank(3),
+                Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        drop(third);
     }
 }

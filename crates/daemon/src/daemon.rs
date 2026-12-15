@@ -172,7 +172,7 @@ pub struct Daemon {
     /// `--demo`: plays a scripted scenario; runs no work.
     pub demo: bool,
     pub(crate) demo_pos: Mutex<usize>,
-    pub(crate) landing: Arc<crate::landing::Landing>,
+    pub landing: Arc<crate::landing::Landing>,
     pub(crate) tracker: Arc<crate::tracker::Hub>,
     pub update_status: Mutex<crate::update::Status>,
     /// The tasks a current health `stuck` finding names, with its summary: kept by the health
@@ -220,7 +220,7 @@ pub struct Daemon {
     pub provider_waits: crate::moves::Waits,
     /// When each project's `max_in_flight` first held a queued task (#1715).
     pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
-    pub(crate) intro: crate::introspect::Runtime,
+    pub intro: crate::introspect::Runtime,
     pub(crate) notify: crate::notify::Runtime,
     pub lan: crate::lan::LanState,
     /// This daemon as a node: its listener, its coordinators, their settings.
