@@ -1648,10 +1648,10 @@ struct LinkedText: View {
     /// `base` with a `link` on the part of it each task or URL segment covers.
     static func link(_ base: AttributedString, _ segments: [LinkSegment], linkColor: Color) -> AttributedString {
         var out = base
-        var pos = 0
+        var start = out.startIndex
         for s in segments {
-            let n = s.text.count
-            defer { pos += n }
+            let end = out.characters.index(start, offsetBy: s.text.count)
+            defer { start = end }
             var target: URL?
             switch s {
             case .text: continue
@@ -1659,8 +1659,6 @@ struct LinkedText: View {
             case .url(let u, _): target = URL(string: u)
             }
             guard let target else { continue }
-            let start = out.characters.index(out.startIndex, offsetBy: pos)
-            let end = out.characters.index(start, offsetBy: n)
             out[start..<end].link = target
             out[start..<end].foregroundColor = linkColor
             out[start..<end].underlineStyle = .single

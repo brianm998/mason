@@ -140,6 +140,10 @@ struct TaskCard: View {
         HStack(spacing: 4) {
             Text(content.key).font(.system(size: 11, weight: .semibold)).lineLimit(1).layoutPriority(1)
             Text(content.project).font(.system(size: 9)).lineLimit(1).truncationMode(.tail).opacity(0.85)
+            if let g = content.github.first {
+                Spacer(minLength: 0)
+                GithubChip(link: g)
+            }
         }
     }
 

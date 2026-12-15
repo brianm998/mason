@@ -93,6 +93,40 @@ def split_cargo(argv):
     return env, flags, filters, libtest
 
 
+# libtest flags that take their value in the next word.
+LIBTEST_VALUE_FLAGS = {"-Z", "--test-threads", "--skip", "--format", "--color", "--logfile",
+                       "--shuffle-seed"}
+# Flags that take a value only when it is given as a separate word from this set.
+LIBTEST_OPTIONAL_VALUES = {"--report-time": {"plain", "colored"}, "--ensure-time": {"plain", "colored"}}
+
+
+def split_libtest(words):
+    """(flags, name filters, exact) from the libtest words. Flags stay as received, a flag's
+    separate value stays with it; `--exact` is removed from the flags and reported."""
+    flags, names, exact = [], [], False
+    i = 0
+    while i < len(words):
+        a = words[i]
+        if a == "--exact":
+            exact = True
+        elif a in LIBTEST_VALUE_FLAGS and i + 1 < len(words):
+            flags += [a, words[i + 1]]
+            i += 1
+        elif a in LIBTEST_OPTIONAL_VALUES and i + 1 < len(words) and words[i + 1] in LIBTEST_OPTIONAL_VALUES[a]:
+            flags += [a, words[i + 1]]
+            i += 1
+        elif a.startswith("-"):
+            flags.append(a)
+        else:
+            names.append(a)
+        i += 1
+    return flags, names, exact
+
+
+def name_matches(name, wanted, exact):
+    return any((name == w) if exact else (w in name) for w in wanted)
+
+
 def list_executables(flags, root, env):
     """Build the tests and return [{name, src, exe, dir, pkg}] from cargo's JSON messages."""
     cmd = flags + ["--no-run", "--message-format=json-render-diagnostics"]
@@ -300,6 +334,8 @@ def main():
     lists = [set(l) for l in lists]
 
     penv, flags, filters, libtest = split_cargo(words)
+    lt_flags, wanted, exact = split_libtest(libtest)
+    matched = set()  # name filters that matched a listed test, in any binary this shard listed
     env = dict(os.environ)
     env.update(penv)
     root = os.getcwd()
@@ -323,11 +359,16 @@ def main():
             cmd = [item["exe"]] + filters + libtest
             kept = None
         else:
-            mine = [n for n in names if shard_of(lists, n, shards) == shard
-                    and all(f in n for f in filters)]
+            cands = [n for n in names if all(f in n for f in filters)]
+            if wanted:
+                for w in wanted:
+                    if any(name_matches(n, [w], exact) for n in cands):
+                        matched.add(w)
+                cands = [n for n in cands if name_matches(n, wanted, exact)]
+            mine = [n for n in cands if shard_of(lists, n, shards) == shard]
             if not mine:
                 continue
-            cmd = [item["exe"]] + ["--exact"] + mine + libtest
+            cmd = [item["exe"], "--exact"] + mine + (lt_flags if wanted else libtest)
             kept = len(mine)
         rc, out = run(cmd, item["dir"], e, exe_limit())
         emit(f"     Running {item['src']} ({item['exe']})")
@@ -366,15 +407,25 @@ def main():
         doc_cmd = [] if shard_of([], "doc-tests", shards) != shard else \
             flags + ["--doc"] + filters + (["--"] + libtest if libtest else [])
     else:
-        mine = [n for n in docs if shard_of(lists, n, shards) == shard]
-        doc_cmd = flags + ["--doc"] + filters + ["--", "--exact"] + mine + libtest if mine else []
+        cands = docs
+        if wanted:
+            for w in wanted:
+                if any(name_matches(n, [w], exact) for n in docs):
+                    matched.add(w)
+            cands = [n for n in docs if name_matches(n, wanted, exact)]
+        mine = [n for n in cands if shard_of(lists, n, shards) == shard]
+        doc_cmd = flags + ["--doc"] + filters + ["--", "--exact"] + mine + (lt_flags if wanted else libtest) if mine else []
         kept_total += len(mine)
     if doc_cmd:
         rc, out = run(doc_cmd, root, env, exe_limit())
         emit(out)
         if rc != 0:
             failed.append("doc tests")
+    unmatched = [w for w in dict.fromkeys(wanted) if w not in matched]
+    for w in unmatched:
+        print(f"test-shard: name matched no test: {w}")
     print(f"test-shard: shard {shard} of {shards}: {ran_exes} executables, {kept_total} listed tests, "
+          f"{len(unmatched)} unmatched names, "
           f"{len(failed)} failed" + (": " + ", ".join(failed) if failed else ""))
     sys.stdout.flush()
     return 1 if failed else 0
