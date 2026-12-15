@@ -385,8 +385,7 @@ fn session(
         &diffstat,
         &steps,
     );
-    let agent = c.project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &c.project.overlay_text);
+    let (agent, eff) = crate::jobs::session_agent(&c);
     let (mut spec, ran_on) = crate::diagnose::repeat_session_spec(&text, &c.wt, &c.project, &eff);
     mark.ran_on(&ran_on);
     let adapter = crate::jobs::adapter(&c);

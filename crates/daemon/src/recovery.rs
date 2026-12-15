@@ -542,9 +542,8 @@ fn run_repair(d: &Arc<Daemon>, r: Repair) {
     let steps = crate::jobs::task_step_names(d, r.task);
     let to = r.to_step.clone().or_else(|| default_to_step(&steps));
     let text = repair_prompt(r.task.0, &r.title, &r.failure, &r.summary, &steps);
-    let agent = c.project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &c.project.overlay_text);
-    let (diag, _) = crate::diagnose::session_spec(&text, &c.wt, &c.project, &eff);
+    let (agent, eff) = crate::jobs::session_agent(&c);
+    let (diag, _) = crate::diagnose::session_spec(&text, &c.wt, &c.project, &eff, agent.provider);
     let mut spec = SessionSpec::new(StepKind::Develop, &text, &c.wt);
     spec.model = diag.model.clone();
     spec.effort = diag.effort.clone();

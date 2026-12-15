@@ -311,8 +311,7 @@ fn ask_session(d: &Arc<Daemon>, s: &Session, text: &str, n: usize) -> Result<Val
     contract
         .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
         .map_err(|_| "the contract socket could not be made".to_string())?;
-    let agent = c.project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &c.project.overlay_text);
+    let (agent, eff) = crate::jobs::session_agent(&c);
     let mapped = eff.mapping.entry(
         mason_definition::tiers::Tier::Deep,
         mason_definition::tiers::Level::default(),

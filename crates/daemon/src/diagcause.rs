@@ -1273,9 +1273,9 @@ fn run_slowdown(
     let trigger = Trigger::Slowdown { finding: f.id };
     let text = crate::diagslow::prompt(key, &trigger.text(), &facts);
     let checkout = make_checkout(d, f.task, &project);
-    let agent = project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &project.overlay_text);
-    let (mut spec, ran_on) = crate::diagnose::session_spec(&text, &checkout, &project, &eff);
+    let (agent, eff) = crate::jobs::session_agent_for(d, &project);
+    let (mut spec, ran_on) =
+        crate::diagnose::session_spec(&text, &checkout, &project, &eff, agent.provider);
     guard.ran_on(&ran_on);
     let materials = vec![("the facts it was given".to_string(), facts.clone())];
     let validator: mason_adapter_api::contract::Validator =
@@ -1653,9 +1653,8 @@ fn run_cause(
         .clone()
         .or(checkout.clone())
         .unwrap_or_else(|| c.wt.clone());
-    let agent = c.project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &c.project.overlay_text);
-    let (_, ran_on) = crate::diagnose::session_spec(&text, &wt, &c.project, &eff);
+    let (agent, eff) = crate::jobs::session_agent(&c);
+    let (_, ran_on) = crate::diagnose::session_spec(&text, &wt, &c.project, &eff, agent.provider);
     guard.ran_on(&ran_on);
     let adapter = crate::jobs::adapter_for(d, &c.project, &wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
@@ -1715,7 +1714,8 @@ fn run_cause(
             return None;
         }
         // A spec of its own each time: a spec carries its session's acceptance flag.
-        let (mut spec, _) = crate::diagnose::session_spec(text, &wt, &c.project, &eff);
+        let (mut spec, _) =
+            crate::diagnose::session_spec(text, &wt, &c.project, &eff, agent.provider);
         spec.env = c.project.agent_env.clone();
         spec.env.retain(|(k, _)| k != "MASON_TASK");
         spec.env.push(("MASON_TASK".into(), primary.to_string()));

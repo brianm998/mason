@@ -957,9 +957,8 @@ fn diagnose(
         ),
         _ => text,
     };
-    let agent = c.project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &c.project.overlay_text);
-    let (mut spec, ran_on) = session_spec(&text, wt, &c.project, &eff);
+    let (agent, eff) = crate::jobs::session_agent(&c);
+    let (mut spec, ran_on) = session_spec(&text, wt, &c.project, &eff, agent.provider);
     mark.ran_on(&ran_on);
     let adapter = crate::jobs::adapter(&c);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
@@ -1135,10 +1134,11 @@ pub fn session_spec(
     wt: &std::path::Path,
     project: &crate::config::ProjectCfg,
     eff: &crate::tiermap::Effective,
+    provider: crate::config::Provider,
 ) -> (SessionSpec, String) {
     let (entry, from) = crate::tiermap::diagnose_entry(
         eff,
-        project.agent().provider,
+        provider,
         (
             project.diagnose_model.clone(),
             project.diagnose_effort.clone(),
