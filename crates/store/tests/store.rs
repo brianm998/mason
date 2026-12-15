@@ -1799,6 +1799,46 @@ fn context_runs_apply_on_the_step_before_and_merge_a_replayed_session() {
 }
 
 #[test]
+fn the_open_debt_scopes_are_read_once_until_a_debt_changes() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let a = s
+        .add_debt(1, "p", "suite:alpha", "why", "me", false, 10)
+        .unwrap();
+    let first = s.open_debt_scopes().unwrap();
+    assert_eq!(*first, vec![(a, 1, "suite:alpha".to_string())]);
+    let reads = s.open_debt_reads();
+    for _ in 0..5 {
+        assert_eq!(*s.open_debt_scopes().unwrap(), *first);
+    }
+    assert_eq!(s.open_debt_reads(), reads, "repeat calls do not read again");
+    let b = s
+        .add_debt(2, "p", "step:test", "why", "me", false, 11)
+        .unwrap();
+    assert_eq!(
+        s.open_debt_scopes().unwrap().len(),
+        2,
+        "an added debt shows"
+    );
+    assert_eq!(s.open_debt_reads(), reads + 1);
+    assert!(s.waive_debt(a, 20, "owner", "retired").unwrap());
+    assert_eq!(
+        *s.open_debt_scopes().unwrap(),
+        vec![(b, 2, "step:test".to_string())]
+    );
+    assert!(s.pay_debt(b, 30, "proof").unwrap());
+    assert!(s.open_debt_scopes().unwrap().is_empty());
+    let n = s.open_debt_reads();
+    assert!(!s.pay_debt(b, 31, "again").unwrap());
+    assert!(s.open_debt_scopes().unwrap().is_empty());
+    assert_eq!(
+        s.open_debt_reads(),
+        n,
+        "a write that changed nothing keeps the copy"
+    );
+}
+
+#[test]
 fn a_waived_debt_is_resolved_and_not_listed_as_open() {
     let (_d, p) = db();
     let s = Store::open(&p).unwrap();
@@ -1951,4 +1991,30 @@ fn persistent_reds_since_for_lists_only_the_given_tasks_and_caps_after_the_filte
         .unwrap()
         .is_empty());
     assert!(store.persistent_reds_since_for(0, &[]).unwrap().is_empty());
+}
+
+#[test]
+fn one_debt_is_read_by_id_whatever_its_status() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let open = s
+        .add_debt(1, "web", "suite:slow", "late", "me", false, 100)
+        .unwrap();
+    let closed = s
+        .add_debt(2, "web", "suite:slow", "late", "me", false, 200)
+        .unwrap();
+    s.pay_debt(closed, 300, "green").unwrap();
+    let row = s.debt(open).unwrap().unwrap();
+    assert_eq!((row.id, row.status.as_str(), row.task), (open, "open", 1));
+    let row = s.debt(closed).unwrap().unwrap();
+    assert_eq!((row.id, row.status.as_str()), (closed, "paid"));
+    assert_eq!(
+        s.debts(None, false)
+            .unwrap()
+            .iter()
+            .find(|r| r.id == closed),
+        Some(&row),
+        "the same row `debts` returns"
+    );
+    assert!(s.debt(closed + 100).unwrap().is_none());
 }
