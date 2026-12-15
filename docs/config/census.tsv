@@ -304,8 +304,10 @@ MASON_CONFLICT_AGENT_TIMEOUT_SECS	env-read	crates/landing/src/agent.rs:17	not se
 MASON_CONFLICT_FILES	env-read	crates/daemon/tests/it/landing_client_tier.rs:112	the daemon for a child	unset	path	none found	keep
 MASON_CONTRACT_SOCK	env-read	crates/adapters/src/bin/fake-agy.rs:6	tests only + the daemon for a child	unset	path	A scripted stand-in for the `agy` CLI, the counterpart of `fake-claude`. It reads a prompt on stdin, plays one turn of the script named by `FAKE_AGY_SCRIPT` and prints `agy stream-json` events. Tool calls go to	keep
 MASON_COORD_ONLY_TOKEN	env-read	crates/daemon/tests/it/coordinator_only.rs:131	tests only	unset	path	none found	keep
-MASON_COVMAP_BUDGET_SECS	env-read	crates/daemon/src/covmap.rs:1501	not set in the tree	unset	path	The runner's limit is 2 h and the build came first: stop measuring well inside it and hand back what is finished.	keep
-MASON_COVMAP_COMMIT	env-read	crates/daemon/src/covmap.rs:1480	the daemon for a child	unset	path	`masond covmap-job`: make the map of the checkout in the current directory, or one shard of it (`MASON_SHARD`, `MASON_SHARDS`), and write it to [`results_name`]. The commit comes from	keep
+MASON_COVMAP_BUDGET_SECS	env-read	crates/daemon/src/covmap.rs:1904	not set in the tree	unset	path	The runner's limit is 2 h and the build came first: stop measuring well inside it and hand back what is finished.	keep
+MASON_COVMAP_COMMIT	env-read	crates/daemon/src/covmap.rs:1883	tests only + the daemon for a child	unset	path	`masond covmap-job`: make the map of the checkout in the current directory, or one shard of it (`MASON_SHARD`, `MASON_SHARDS`), and write it to [`results_name`]. The commit comes from	keep
+MASON_COVMAP_TAG	env-read	crates/daemon/src/covmap.rs:1785	not set in the tree	unset	path	The environment variable that marks every process a measured test started (inherited by its descendants, also by those that moved to a session of their own). Its value is `<job pid>-<test number>`.	keep
+MASON_COVMAP_TEST_LIMIT_SECS	env-read	crates/daemon/src/covmap.rs:1773	tests only	unset	test hook	none found	make test-only
 MASON_CPU_CORES	env-read	crates/daemon/src/cputasks.rs:410	not set in the tree	unset	path	none found	keep
 MASON_CPU_FILE	env-read	crates/daemon/src/config.rs:42	scripts + tests only	unset	gate	replaces the CPU reading of the compile gate (config.rs doc comment); checked by hand	make test-only
 MASON_CPU_TEST_FALLBACK_FILE	env-read	crates/daemon/src/cpu.rs:378	tests only	unset	test hook	Start a thread that samples for the life of the process. The test hooks	make test-only
@@ -450,8 +452,8 @@ MASON_S1795_X	env-read	scripts/exit/s1795.sh:122	tests only	unset	path	The node 
 MASON_SCHEDULE	env-read	crates/daemon/tests/it/command_schedule.rs:71	scripts + the daemon for a child	unset	path	SPDX-License-Identifier: GPL-3.0-or-later Recurring project commands (`kind = "command"`, decision 1380). Add these to a project's overlay, `<config dir>/projects/<project>.toml`, and run `mason project reload --project <P>`.  MASON runs `command` with `sh -c` in a clean checkout of the base branch's tip, as work below	keep
 MASON_SETTINGS_TEST_TOKEN	env-read	crates/daemon/tests/it/settings.rs:110	not set in the tree	unset	test hook	none found	keep
 MASON_SHA	env-read	crates/adapters/src/fakehost.rs:417	the daemon for a child	unset	path	A build system that is two commands: one starts a run at a commit, one says how it is going. Part 11's generic adapter; with scripts it is also the fake CI of the exit test.	keep
-MASON_SHARD	env-read	crates/daemon/src/covmap.rs:1479	CI + owner config + scripts + tests only + the daemon for a child	unset	path	This job's share (#701): the command reads .mason/run.json and MASON_SHARD.	keep
-MASON_SHARDS	env-read	crates/daemon/src/covmap.rs:1479	CI + owner config + scripts + the daemon for a child	unset	path	`masond covmap-job`: make the map of the checkout in the current directory, or one shard of it	keep
+MASON_SHARD	env-read	crates/daemon/src/covmap.rs:1882	CI + owner config + scripts + tests only + the daemon for a child	unset	path	This job's share (#701): the command reads .mason/run.json and MASON_SHARD.	keep
+MASON_SHARDS	env-read	crates/daemon/src/covmap.rs:1882	CI + owner config + scripts + tests only + the daemon for a child	unset	path	`masond covmap-job`: make the map of the checkout in the current directory, or one shard of it	keep
 MASON_SHELL	env-read	crates/platform/src/shell.rs:6	not set in the tree	unset	path	The shell that runs a project's commands (check commands, hooks, gate scripts).  On Unix it is `sh`. Windows has no `sh`, so MASON uses the `bash.exe` of Git for Windows,	keep
 MASON_SIGN_IDENTITY	env-read	crates/daemon/src/update.rs:2240	not set in the tree	unset	path	Signed ad hoc unless MASON_SIGN_IDENTITY names a Developer ID (s513).	keep
 MASON_SKIP_COMPOSE	env-read	crates/daemon/src/basecheck.rs:378	CI + tests only + the daemon for a child	unset	path	What a fix task's exit script must do when the failing suite is the Swift or the Compose	keep
@@ -499,7 +501,7 @@ MASON_TEST_MINUTE_OF_DAY	env-read	crates/daemon/src/notify.rs:691	not set in the
 MASON_TEST_MIN_WAIT_S	env-read	crates/daemon/src/config.rs:4581	tests only + the daemon for a child	unset	test hook	minimum wait of a test step; checked by hand	make test-only
 MASON_TEST_MODE	env-read	crates/adapter-api/src/netguard.rs:6	tests only	unset	test hook	Test mode: adapters refuse any non-loopback address (Part 23). A test suite once filed real tickets in a live tracker; this makes that impossible.	make test-only
 MASON_TEST_NO_TOKEN	env-read	crates/daemon/tests/it/crash_intake.rs:102	not set in the tree	unset	test hook	none found	keep
-MASON_TEST_REMOTE_TOKEN	env-read	crates/daemon/src/remote.rs:6864	the daemon for a child	unset	test hook	none found	keep
+MASON_TEST_REMOTE_TOKEN	env-read	crates/daemon/src/remote.rs:6911	the daemon for a child	unset	test hook	none found	keep
 MASON_TEST_SECRET_2393	env-read	crates/landing/tests/batch.rs:887	tests only	unset	test hook	none found	keep
 MASON_TEST_STDERR	env-read	crates/daemon/tests/support/mod.rs:1246	tests only	unset	test hook	The test asks for this daemon's log in a file of its own.	keep
 MASON_TEST_SWAP_USED_MB	env-read	crates/daemon/src/node_mem.rs:110	tests only	unset	test hook	The node here is in-process and would judge the host's own swap and memory pressure, and refuse the job on a busy Mac. Pin both readings (1 = normal pressure).	make test-only
