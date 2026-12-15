@@ -15,13 +15,17 @@ fn pid(w: &W) -> ProjectId {
 }
 
 fn record(w: &W, commit: &str, at: u64, verdict: &str) {
+    record_as(w, commit, at, verdict, "nightly");
+}
+
+fn record_as(w: &W, commit: &str, at: u64, verdict: &str, trigger: &str) {
     let id =
         w.d.store
             .add_full_test(&mason_store::FullTestRow {
                 project: "scratch".into(),
                 schedule: "nightly".into(),
                 commit: commit.into(),
-                trigger: "nightly".into(),
+                trigger: trigger.into(),
                 started_ms: at,
                 ..Default::default()
             })
@@ -77,4 +81,23 @@ fn a_red_nightly_holds_normal_tasks_and_a_green_one_releases_them() {
     // A green nightly after it releases the task.
     record(&w, "greensha12345", now, "green");
     assert!(selfguard::nightly_hold_of(&w.d, &normal, now + 1).is_none());
+}
+
+#[test]
+fn a_green_full_test_of_another_trigger_releases_a_red_nightly() {
+    let w = world_with(
+        "mode = \"direct\"\nwindow = \"0s\"\n",
+        &|_| "[self]\nholds = \"owner\"\n".to_string(),
+        &[("docs/notes.md", "notes\n")],
+    );
+    let now = mason_daemon::daemon::now_ms();
+    record(&w, "redsha1234567", now - 1000, "red");
+    let normal = queued(&w, Priority::Normal);
+    assert!(selfguard::nightly_hold_of(&w.d, &normal, now).is_some());
+    record_as(&w, "greensha12345", now - 500, "green", "manual");
+    assert!(selfguard::nightly_hold_of(&w.d, &normal, now).is_none());
+    // A red one after that holds again.
+    record_as(&w, "redsha2345678", now - 100, "red", "quiet");
+    let why = selfguard::nightly_hold_of(&w.d, &normal, now).expect("held");
+    assert!(why.contains("quiet full test of redsha2"), "{why}");
 }
