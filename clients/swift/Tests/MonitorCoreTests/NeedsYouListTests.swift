@@ -39,4 +39,21 @@ final class NeedsYouListTests: XCTestCase {
     func testNoHomeMeansNoQuestions() {
         XCTAssertTrue(MonitorModel().needsYouItems.isEmpty)
     }
+
+    func testOwnerActionBlockSurvivesDecoding() {
+        var it = item(7)
+        it.ownerAction = .with { $0.done = 2; $0.total = 4; $0.name = "Upload"; $0.kind = "manual"; $0.how = "ASC" }
+        var v = Mason_V1_View()
+        v.home = .with { $0.attention = [it, item(8)] }
+        var msg = Mason_V1_ServerMessage()
+        msg.view = .with { $0.seq = 1; $0.view = v }
+        let m = MonitorModel()
+        m.connected = true
+        m.apply(msg)
+        let got = m.needsYouItems
+        XCTAssertEqual(got.count, 2)
+        XCTAssertTrue(got[0].hasOwnerAction)
+        XCTAssertEqual([got[0].ownerAction.done, got[0].ownerAction.total], [2, 4])
+        XCTAssertFalse(got[1].hasOwnerAction)
+    }
 }

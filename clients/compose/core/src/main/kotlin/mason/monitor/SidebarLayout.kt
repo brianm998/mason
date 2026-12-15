@@ -14,8 +14,7 @@ sealed class SidebarEntry {
     data class Row(val row: TaskRow) : SidebarEntry()
     data object Rule : SidebarEntry()
     data class PageLink(val title: String, val page: Page) : SidebarEntry()
-    /** The Releases block (#1691): one row per train of the selected project, or a hint. */
-    data object ReleasesHint : SidebarEntry()
+    /** The Releases block (#1691): one row per configured train, of every project or of the selected one. */
     data class ReleasesRow(val project: String, val train: TrainReleases, val count: Int) : SidebarEntry()
 
     /** What the entry is, not where it is: a lazy list keyed by it keeps a row when a task above moves. */
@@ -25,7 +24,6 @@ sealed class SidebarEntry {
             is Row -> "r:${row.id}"
             Rule -> "rule"
             is PageLink -> "p:$title"
-            ReleasesHint -> "releases:hint"
             is ReleasesRow -> "releases:$project:${train.name}"
         }
 }
@@ -40,10 +38,7 @@ fun MonitorModel.sidebarEntries(): List<SidebarEntry> = buildList {
         if (isExpanded(sec)) filteredRows(sec).forEach { add(SidebarEntry.Row(it)) }
     }
     add(SidebarEntry.Rule)
-    val r = releases
-    val ts = if (r != null && project.isNotEmpty()) Releases.trains(r) else emptyList()
-    if (r != null && ts.isNotEmpty()) ts.forEach { add(SidebarEntry.ReleasesRow(r.project, it, ts.size)) }
-    else add(SidebarEntry.ReleasesHint)
+    Releases.sidebarRows(releases, project).forEach { add(SidebarEntry.ReleasesRow(it.project, it.train, it.count)) }
     add(SidebarEntry.PageLink("Landing", Page.Landing))
     add(SidebarEntry.PageLink("LLM Providers", Page.Usage))
     add(SidebarEntry.PageLink("Pipeline", Page.Pipeline))

@@ -46,6 +46,7 @@
 
 mod adopt;
 mod batch_ci;
+mod batch_red_tests;
 mod check;
 mod client;
 mod definition;
@@ -3750,6 +3751,9 @@ fn main() {
                 if let Some(w) = b["warning"].as_str().filter(|w| !w.is_empty()) {
                     println!("    warning: {w}");
                 }
+                for line in batch_red_tests::lines(b) {
+                    println!("    {line}");
+                }
                 // Where each of the batch's runs went, with its link when it went to GitHub (#702).
                 let prefix = format!("b{}-", b["id"]);
                 for run in r["runs"].as_array().into_iter().flatten() {
@@ -5810,6 +5814,14 @@ fn print_report(r: &serde_json::Value) {
             "landing batches: {}  landed {}  red {}  timed out {} (twice {})",
             b["total"], b["landed"], b["red"], b["timed_out"], b["timed_out_twice"]
         );
+        let fix = &b["fix_forward"];
+        if !fix.is_null() {
+            println!(
+                "  split {} ({} probes)  fix-forward {} (fixed {}, refused {}, still red {}, timed out {})",
+                b["split"], b["split_runs"], fix["attempts"], fix["fixed"],
+                fix["refused"], fix["still_red"], fix["timed_out"],
+            );
+        }
         let m = &b["landed_by_mode"];
         if m["alone"].as_u64().is_some_and(|n| n > 0)
             || b["post_land_reds"].as_u64().is_some_and(|n| n > 0)

@@ -135,8 +135,8 @@ class InstructionsTest {
         assertEquals("", s.answer(withSteps = false).steps_run)
         // No session: the key is left out.
         assertFalse(s.copy(session = null).stepsRunJson().contains("session"))
-        // A step still pending is reported as skipped.
-        assertTrue(InstructionsState.open(3, card(), 0)!!.stepsRunJson().contains(""""status":"skipped""""))
+        // A step still pending is reported as pending.
+        assertTrue(InstructionsState.open(3, card(), 0)!!.stepsRunJson().contains(""""status":"pending""""))
     }
 
     @Test
@@ -159,13 +159,50 @@ class InstructionsTest {
     }
 
     @Test
+    fun theStepsChatOpensOnTheCardsOneBasedOptionForALaterOption() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        val c = card()
+        val two = c.copy(options = c.options.map { it.copy(steps_version = 1, steps = listOf(step("marmot", "kick"))) })
+        m.openInstructions(3, two, 1)
+        m.writeToStepsChat("this step is wrong")
+        assertEquals("/cards/3/2/steps-session", sent.single().raw!!.path)
+    }
+
+    @Test
+    fun sendIsEnabledByTextAndTheBoxTextIsTheContext() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        m.openInstructions(3, card(), 0)
+        m.setInstructionsDraft("   ")
+        assertFalse(m.instructions!!.canSend)
+        m.sendInstructionsAnswer()
+        assertTrue(sent.isEmpty())
+        val paste = (1..20).joinToString("\n") { "line $it" }
+        m.setInstructionsDraft(paste)
+        assertEquals(paste, m.instructions!!.draft)
+        assertTrue(m.instructions!!.canSend)
+        m.mutateInstructions { it.set(0, StepStatus.DONE) }
+        m.closeInstructions()
+        m.openInstructions(3, card(), 0)
+        assertEquals(paste, m.instructions!!.draft)
+        m.sendInstructionsAnswer()
+        val a = sent.single().answer!!
+        assertTrue(a.context.contains("line 20"))
+        assertTrue(a.steps_run.contains(""""status":"pending""""))
+        assertTrue(a.steps_run.contains(""""status":"done""""))
+    }
+
+    @Test
     fun theStepsChatOpensOnTheFirstMessage() {
         val m = MonitorModel()
         val sent = mutableListOf<mason.v1.Command>()
         m.sender = { sent += it }
         m.openInstructions(3, card(), 0)
         m.writeToStepsChat("this step is wrong")
-        assertEquals("/cards/3/0/steps-session", sent.single().raw!!.path)
+        assertEquals("/cards/3/1/steps-session", sent.single().raw!!.path)
         m.apply(ServerMessage(result = CommandResult(id = "steps-session:3", ok = true, json = """{"session":{"id":41}}""")))
         assertEquals(41L, m.instructions?.session)
         assertEquals(41L, m.ownerSessionDialog)

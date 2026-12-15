@@ -1272,10 +1272,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (ownerSessionDialog != null) closeOwnerSession()
     }
 
-    /** "Done: send answer": the answer with `steps_run`. Nothing is sent until every step is ticked. */
+    /** The answer box's text; kept with the ticks. */
+    fun setInstructionsDraft(text: String) = mutateInstructions { it.copy(draft = text) }
+
+    /** "Send": the answer with `steps_run` (unticked steps as pending) and the box text as context. Needs every step settled or some text. */
     fun sendInstructionsAnswer(context: String = "") {
         val s = instructions ?: return
-        if (s.canSend) finishInstructions(s, true, context)
+        if (s.canSend) finishInstructions(s, true, context.ifBlank { s.draft })
     }
 
     /** "Answer without doing them", after the dialog's confirmation. */
@@ -1294,7 +1297,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         val open = s.session
         if (open != null && ownerSessionDialog == open) { sendOwnerMessage(text); return }
         stepsChatFirstMessage = text
-        raw("POST", "/cards/${s.task}/${s.option}/steps-session", id = "steps-session:${s.task}", json = "{}")
+        raw("POST", "/cards/${s.task}/${s.option + 1}/steps-session", id = "steps-session:${s.task}", json = "{}")
     }
 
     private fun handleInstructions(r: CommandResult) {
