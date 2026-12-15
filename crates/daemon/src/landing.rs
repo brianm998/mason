@@ -7350,6 +7350,7 @@ impl Runner {
         let mut not_run = vec![];
         self.forced_run
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut reasons = BTreeMap::new();
         let narrowed = self.narrowed_def(
             def,
             &local,
@@ -7359,6 +7360,7 @@ impl Runner {
             &mut notes,
             &mut not_run,
             &mut sized,
+            &mut reasons,
         );
         let forced = self.forced_run.load(std::sync::atomic::Ordering::SeqCst);
         let narrowed_exit = self.narrow_exit_tier(
@@ -7412,7 +7414,68 @@ impl Runner {
                     )
                 })
                 .collect();
-            crate::batch_progress::note_run(&self.d.store, &format!("{prefix}-{n}"), &plans);
+            let round = format!("{prefix}-{n}");
+            crate::batch_progress::note_run(&self.d.store, &round, &plans);
+            for plan in &plans {
+                let name = &plan.suite;
+                let narrowed = def.testing.suite(name).is_some_and(|s| s.narrowed);
+                let mut reason = reasons.remove(name).unwrap_or_else(|| {
+                    if narrowed && self.cfg.exit_suites().is_some_and(|t| t.contains(name)) {
+                        "changed or previously red exit scripts".into()
+                    } else if narrowed {
+                        "re-check after a split".into()
+                    } else {
+                        "whole suite configured".into()
+                    }
+                });
+                let definition = mason_definition::definition_change::PATH;
+                let path = if let Some(why) = impact.why(name) {
+                    reason = why;
+                    Some(definition)
+                } else if !narrowed
+                    && !forced
+                    && impact.changed_definition()
+                    && impact.change().is_none()
+                {
+                    reason = impact.note().unwrap_or_default();
+                    Some(definition)
+                } else {
+                    paths
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|p| reason == format!("`{p}` changed"))
+                        .map(String::as_str)
+                };
+                if let Some(path) = path {
+                    let owners = self
+                        .member_tasks
+                        .iter()
+                        .filter(|t| self.fps.get(&t.0).is_some_and(|fp| fp.files.contains(path)))
+                        .map(|t| format!("#{}", t.0))
+                        .collect::<Vec<_>>();
+                    let by = if owners.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", owners.join(", "))
+                    };
+                    let detail = if path == definition {
+                        format!("; {reason}")
+                    } else {
+                        String::new()
+                    };
+                    reason = format!("{path} changed{by}{detail}");
+                }
+                crate::batch_suite::plan(
+                    &self.d.store,
+                    &self.project().id,
+                    &round,
+                    name,
+                    narrowed,
+                    plan.expected,
+                    reason,
+                );
+            }
             let stop = std::sync::atomic::AtomicBool::new(false);
             let mut r = std::thread::scope(|sc| {
                 sc.spawn(|| self.mirror(&stop));
@@ -7613,6 +7676,7 @@ impl Runner {
         notes: &mut Vec<String>,
         not_run: &mut Vec<String>,
         sized: &mut Vec<crate::batch_progress::SuitePlan>,
+        reasons: &mut BTreeMap<String, String>,
     ) -> Option<mason_definition::Definition> {
         let tier = self.cfg.batch_suites()?;
         // The re-check after a split (#2262): each tier suite runs its pick over what the parked
@@ -7661,6 +7725,14 @@ impl Runner {
             }
             if let Some(why) = self.forced_reason_over(base) {
                 notes.push(format!("forced whole run: {why}"));
+                for name in local.iter().filter(|s| tier.contains(s)) {
+                    let rule = if why.contains("landings") {
+                        ""
+                    } else {
+                        "max_age, "
+                    };
+                    reasons.insert(name.clone(), format!("whole_every: {rule}{why}"));
+                }
                 *self.forced_why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
                 self.forced_run
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -7690,6 +7762,7 @@ impl Runner {
                 if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
                     *slot = cr.suite;
                     any = true;
+                    reasons.insert(name.clone(), cr.note.clone());
                     notes.push(cr.note);
                     sized.push(crate::batch_progress::SuitePlan {
                         suite: name.clone(),
@@ -7709,6 +7782,7 @@ impl Runner {
                 .store
                 .target_medians(&self.project().id, &suite.name)
                 .ok();
+            let mut explanation = String::new();
             match crate::suites::narrow_for_batch_paths(
                 def,
                 suite,
@@ -7717,8 +7791,10 @@ impl Runner {
                 &extra,
                 medians.as_ref(),
                 impact.change().and(impact.paths.as_deref()),
+                &mut explanation,
             ) {
                 Ok((s, note, groups)) => {
+                    reasons.insert(name.clone(), explanation);
                     self.picks
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -7744,7 +7820,10 @@ impl Runner {
                     notes.push(why[crate::suites::BATCH_NOT_RUN.len()..].to_string());
                     not_run.push(name.clone());
                 }
-                Err(why) => notes.push(format!("{name}: the batch runs it whole because {why}")),
+                Err(why) => {
+                    notes.push(format!("{name}: the batch runs it whole because {why}"));
+                    reasons.insert(name.clone(), why);
+                }
             }
         }
         any.then_some(out)
