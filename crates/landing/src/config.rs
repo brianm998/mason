@@ -227,6 +227,9 @@ pub struct LandingConfig {
     /// `[resolve]` (#1674): files a known resolver merges (migrations, sorted lines, append
     /// lists), at the test-step fold and at landing.
     pub resolve: crate::resolve::Resolvers,
+    /// `[resolve] parallel = n` (task 2818): resolver sessions of independent conflicts that
+    /// run at once while a batch forms. 1: one after another.
+    pub resolve_parallel: usize,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
     /// `[resolve] max_deferrals`: batches in a row a task may be deferred for a conflict with
@@ -307,6 +310,7 @@ impl Default for LandingConfig {
             append_only: vec![],
             json_union: vec![],
             resolve: Default::default(),
+            resolve_parallel: 1,
             max_fold: 3,
             max_deferrals: 2,
             ci_local: Default::default(),
@@ -549,6 +553,15 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "parallel" {
+                            match rv.as_integer() {
+                                Some(n) if (1..=16).contains(&n) => c.resolve_parallel = n as usize,
+                                _ => p.push(
+                                    "resolve.parallel: must be a whole number from 1 to 16".into(),
+                                ),
+                            }
+                            continue;
+                        }
                         let globs: Option<Vec<String>> = rv.as_array().and_then(|a| {
                             a.iter()
                                 .map(|x| {
@@ -570,7 +583,8 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             "json_union" => c.json_union.extend(g),
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
-                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals"
+                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals, \
+                                 parallel"
                             )),
                         }
                     }
