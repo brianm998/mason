@@ -19,6 +19,60 @@ integration branch. Never amend, rebase, reset, switch branches, or change any o
 Do not delete, skip, or weaken tests, raise limits, or edit protected files. Leave the tree clean. \
 Landing will run the checks again.";
 
+/// The instructions, naming the protected files the repair may edit after all: those a task of
+/// this batch added (absent at the base), which the gate lets through. Without the list the agent
+/// reads "do not edit protected files" as covering them and gives up on a red it could fix.
+pub(crate) fn instructions(repairable: &[String]) -> String {
+    if repairable.is_empty() {
+        return INSTRUCTIONS.to_string();
+    }
+    INSTRUCTIONS.replace(
+        "or edit protected files.",
+        &format!(
+            "or edit protected files, except these, which a task of this batch added and \
+             nothing landed depends on yet, so you may repair them: {}.",
+            repairable.join(", ")
+        ),
+    )
+}
+
+/// The protected files a repair may edit: present in a member's head, absent at the base. The
+/// same rule as [`gate`]'s, listed ahead of the session so its instructions can name them.
+pub(crate) fn repairable_protected(
+    p: &ProjectCfg,
+    wt: &Path,
+    base: &str,
+    member_heads: &[&str],
+) -> Vec<String> {
+    let protects = p
+        .self_cfg
+        .as_ref()
+        .map_or(&[][..], |cfg| cfg.protect.as_slice());
+    // The built-in list applies with no owner list too, as in the gate below.
+    let mut out = std::collections::BTreeSet::new();
+    for head in member_heads {
+        let Ok(added) = git::run(
+            wt,
+            &[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=A",
+                base,
+                head,
+            ],
+        ) else {
+            continue;
+        };
+        for path in added.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if crate::protect::protected_because(path, protects).is_some() {
+                out.insert(path.to_string());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 #[derive(Debug)]
 pub(crate) enum Failure {
     Refused(String),
@@ -42,9 +96,10 @@ pub(crate) fn session(
     wt: &Path,
     batch: u64,
     context: &str,
+    repairable: &[String],
     time_left: Duration,
 ) -> Result<(), Failure> {
-    let prompt = format!("{INSTRUCTIONS}\n\n{context}");
+    let prompt = format!("{}\n\n{context}", instructions(repairable));
     let (end, text) = crate::conflictagent::run_session(
         d,
         p,
@@ -307,4 +362,25 @@ pub(crate) fn counts(d: &Daemon, project: Option<&str>, from: u64, to: u64) -> s
         "still_red": counts["still red"],
         "timed_out": counts["timed out"],
     })
+}
+
+#[cfg(test)]
+mod instructions_tests {
+    use super::*;
+
+    #[test]
+    fn no_repairable_file_keeps_the_plain_instructions() {
+        assert_eq!(instructions(&[]), INSTRUCTIONS);
+    }
+
+    #[test]
+    fn repairable_files_are_named_as_the_exception() {
+        let text = instructions(&["scripts/exit/s1.sh".into(), "scripts/exit/s2.sh".into()]);
+        assert!(text.contains(
+            "or edit protected files, except these, which a task of this batch added and nothing \
+             landed depends on yet, so you may repair them: scripts/exit/s1.sh, scripts/exit/s2.sh."
+        ));
+        assert!(!text.contains("or edit protected files. "));
+        assert!(text.contains("Do not delete, skip, or weaken tests"));
+    }
 }
