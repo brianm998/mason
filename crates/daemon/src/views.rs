@@ -7,6 +7,7 @@
 
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card;
+use mason_core::landing_step::{self, place, steps_view, StepId};
 use mason_core::owner_action::OWNER_ACTION_WAIT;
 use mason_core::*;
 use mason_engine::World;
@@ -2333,13 +2334,15 @@ impl<'a> Ctx<'a> {
                 c.mode = m.clone();
             }
         }
+        // A batch in its post-land tier has a finished row but still holds its slot: live.
+        let open_step: Vec<u64> = self.d.store.batches_with_open_step().unwrap_or_default();
         let live: std::collections::BTreeSet<u64> = self
             .d
             .store
             .batches(None, 200)
             .unwrap_or_default()
             .iter()
-            .filter(|b| b.finished_at.is_none())
+            .filter(|b| b.finished_at.is_none() || open_step.contains(&b.id))
             .map(|b| b.id)
             .collect();
         let mut histories = std::collections::HashMap::new();
@@ -2445,6 +2448,29 @@ impl<'a> Ctx<'a> {
         } else {
             vec![]
         };
+        let entries =
+            crate::landing::step_entries(&self.d.store.batch_steps(b.id).unwrap_or_default());
+        let views = steps_view(&entries);
+        let waiting = if self
+            .d
+            .store
+            .freezes()
+            .unwrap_or_default()
+            .iter()
+            .any(|f| f.project == b.project)
+        {
+            "the freeze on landing".to_string()
+        } else {
+            self.d
+                .landing
+                .ci
+                .get(b.id)
+                .map(|c| crate::batch_ci::to_proto(&c))
+                .filter(|c| matches!(c.state.as_str(), "queued" | "running"))
+                .map(|c| format!("CI {}", c.state))
+                .unwrap_or_default()
+        };
+        let current_step = current_step(&entries, &views, waiting);
         let line = BatchLine {
             id: b.id,
             project: b.project.clone(),
@@ -2469,6 +2495,8 @@ impl<'a> Ctx<'a> {
             last_progress_ms: info.last_progress_ms,
             github_links,
             pr_url,
+            current_step,
+            steps: step_lines(&views, &entries),
         };
         if open {
             crate::github_links::check_batch(&base, &line);
@@ -2556,6 +2584,10 @@ impl<'a> Ctx<'a> {
             let mut seen = std::collections::BTreeSet::new();
             for b in &live {
                 let (index, phase) = batch_phase(&b.phase);
+                let entries = crate::landing::step_entries(
+                    &self.d.store.batch_steps(b.id).unwrap_or_default(),
+                );
+                let step = landing_step::current(&entries).map_or(StepId::Forming, |e| e.step);
                 let ci = self
                     .d
                     .landing
@@ -2578,6 +2610,8 @@ impl<'a> Ctx<'a> {
                         batch: b.id,
                         phase: phase.into(),
                         phase_index: index,
+                        step_id: step.id().into(),
+                        step_name: step.name().into(),
                         phase_total: LANDING_PHASES,
                         phase_ms: self.now.saturating_sub(b.at),
                         standing: held_standing(
@@ -2609,6 +2643,8 @@ impl<'a> Ctx<'a> {
                     title: t.title.clone(),
                     project: p.id.clone(),
                     status: "queued".into(),
+                    step_id: StepId::Queued.id().into(),
+                    step_name: StepId::Queued.name().into(),
                     allowed_actions: vec!["land_now".into()],
                     position,
                     why: with_update_hold(
@@ -2874,7 +2910,14 @@ impl<'a> Ctx<'a> {
         let Ok(Some(b)) = self.d.store.batch(id) else {
             return BatchDetail::default();
         };
-        let live: std::collections::BTreeSet<u64> = if b.finished_at.is_none() {
+        let live: std::collections::BTreeSet<u64> = if b.finished_at.is_none()
+            || self
+                .d
+                .store
+                .batches_with_open_step()
+                .unwrap_or_default()
+                .contains(&b.id)
+        {
             [b.id].into()
         } else {
             Default::default()
@@ -2957,6 +3000,9 @@ impl<'a> Ctx<'a> {
             github_links: line.github_links.clone(),
             batch: Some(line),
             found: true,
+            steps: detail_steps(&crate::landing::step_entries(
+                &self.d.store.batch_steps(id).unwrap_or_default(),
+            )),
         }
     }
 
@@ -3935,6 +3981,8 @@ fn member_standing(phase: &str, task: u64, landed: &[u64], parked: &[u64]) -> St
             "fixing" => "fixing forward",
             "promoting" => "pushing",
             "landed" => "landed",
+            "yielded" => "yielded",
+            "abandoned" => "abandoned",
             _ => "forming",
         }
         .into()
@@ -4003,10 +4051,18 @@ fn batch_state(f: &BatchFacts) -> BatchState {
     if let Some(run) = f.run.filter(|_| has_run_to_watch(f.phase)) {
         warns.extend(run.warnings.iter().cloned());
     }
-    if f.frozen && !matches!(f.phase, "landed" | "parked" | "failed" | "abandoned") {
+    if f.frozen
+        && !matches!(
+            f.phase,
+            "landed" | "parked" | "failed" | "abandoned" | "yielded"
+        )
+    {
         stuck.push("the project is frozen".into());
     }
-    let live = !matches!(f.phase, "landed" | "parked" | "failed" | "abandoned");
+    let live = !matches!(
+        f.phase,
+        "landed" | "parked" | "failed" | "abandoned" | "yielded"
+    );
     match f.run.filter(|_| has_run_to_watch(f.phase)) {
         Some(run) => {
             let quiet = f.now.saturating_sub(run.last_progress_ms);
@@ -4075,6 +4131,88 @@ fn batch_state(f: &BatchFacts) -> BatchState {
     }
 }
 
+/// The landing step the batch is in now, with its place among the batch's steps (#2657).
+fn current_step(
+    entries: &[landing_step::Entry],
+    views: &[landing_step::StepView],
+    waiting: String,
+) -> Option<BatchCurrentStep> {
+    let cur = landing_step::current(entries)?;
+    let (index, total) = place(views, cur.step)?;
+    Some(BatchCurrentStep {
+        id: cur.step.id().into(),
+        name: cur.step.name().into(),
+        index,
+        total,
+        round: cur.round as u32,
+        entered_ms: cur.entered_ms,
+        waiting,
+    })
+}
+
+/// A batch's current step and its steps, from its store rows (#2657): what `GET /landing`
+/// and `mason landing` print.
+pub(crate) fn step_report(
+    entries: &[landing_step::Entry],
+) -> (Option<BatchCurrentStep>, Vec<BatchStep>) {
+    let views = steps_view(entries);
+    (
+        current_step(entries, &views, String::new()),
+        step_lines(&views, entries),
+    )
+}
+
+/// The batch's steps as the protocol carries them: one per planned or entered step.
+fn step_lines(views: &[landing_step::StepView], entries: &[landing_step::Entry]) -> Vec<BatchStep> {
+    views
+        .iter()
+        .map(|v| BatchStep {
+            id: v.step.id().into(),
+            name: v.step.name().into(),
+            state: v.state.word().into(),
+            entered_ms: v.entered_ms,
+            left_ms: v.left_ms,
+            round: v.round as u32,
+            outcome: entries
+                .iter()
+                .rfind(|e| e.step == v.step && e.outcome != landing_step::SKIPPED)
+                .filter(|e| e.left_ms.is_some())
+                .map(|e| e.outcome.clone())
+                .filter(|o| o != "done" && o != "failed")
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Every step entry of a batch, every round's, as the batch page lists them.
+fn detail_steps(entries: &[landing_step::Entry]) -> Vec<BatchStep> {
+    entries
+        .iter()
+        .map(|e| BatchStep {
+            id: e.step.id().into(),
+            name: e.step.name().into(),
+            state: if e.outcome == landing_step::SKIPPED {
+                "skipped"
+            } else if e.left_ms.is_none() {
+                "current"
+            } else if e.outcome == "failed" || e.outcome == landing_step::INTERRUPTED {
+                "failed"
+            } else {
+                "done"
+            }
+            .into(),
+            entered_ms: e.entered_ms,
+            left_ms: e.left_ms.unwrap_or(0),
+            round: e.round as u32,
+            outcome: if matches!(e.outcome.as_str(), "done" | "failed" | "") {
+                String::new()
+            } else {
+                e.outcome.clone()
+            },
+        })
+        .collect()
+}
+
 /// Phases a batch goes through while landing: forming, integrating, running suites, landing.
 const LANDING_PHASES: u32 = 4;
 
@@ -4086,6 +4224,9 @@ fn batch_phase(phase: &str) -> (u32, &'static str) {
         "fixing" => (3, "fixing forward"),
         "promoting" => (3, "pushing"),
         "landed" => (LANDING_PHASES, "landed"),
+        // Stopped for an update, or left by a daemon that restarted: neither is forming.
+        "yielded" => (0, "yielded"),
+        "abandoned" => (0, "abandoned"),
         _ => (0, "forming"),
     }
 }

@@ -68,6 +68,12 @@ pub fn forced_reason(
     cfg: &LandingConfig,
     now: u64,
 ) -> Option<String> {
+    // A testing pause (#2812) suspends the rule; the file's rule applies again when it ends.
+    if d.project_id_by_name(&p.id)
+        .is_some_and(|pid| crate::testing_pause::active(d, pid).is_some())
+    {
+        return None;
+    }
     let rule = cfg.whole_every()?;
     let r = record(d, p);
     // The batch being verified is the next landing: with `landings = 2` the second batch since a

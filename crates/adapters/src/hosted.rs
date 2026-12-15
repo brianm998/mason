@@ -808,6 +808,27 @@ mod start_failure_tests {
 }
 
 #[cfg(test)]
+mod run_of_tests {
+    use super::{lost_with_others, run_of};
+
+    #[test]
+    fn run_of_names_the_step_run_of_an_invocation_id() {
+        assert_eq!(run_of("t7r2-3"), "t7r2");
+        assert_eq!(run_of("t7r2u1-3"), "t7r2");
+        assert_eq!(run_of("t7r2"), "t7r2");
+    }
+
+    #[test]
+    fn a_host_with_no_heartbeat_or_no_lost_neighbour_was_not_lost_with_others() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!lost_with_others(d.path(), "t1r1-1"));
+        std::fs::create_dir_all(d.path().join("t1r1-1")).unwrap();
+        std::fs::write(d.path().join("t1r1-1").join("hb"), "1000").unwrap();
+        assert!(!lost_with_others(d.path(), "t1r1-1"));
+    }
+}
+
+#[cfg(test)]
 mod stderr_tests {
     use super::push_stderr;
     use proptest::prelude::*;
