@@ -83,9 +83,7 @@ fn an_urgent_update_for_a_refused_file_skips_the_gap() {
 #[test]
 fn tasks_failed_for_a_refused_file_go_back_to_landing_once_it_reads() {
     let w = own_world(GOOD);
-    let a = w.task("failed one", &[("a.txt", "a\n")]);
-    wait_state(&w.d, a, State::Landed, 60);
-    // A second task an older build failed for the file it could not read.
+    // A task an older build failed for the file it could not read, before landing's first pass.
     let b = file_task_as(&w.d, "failed two", "x", true, TrustSource::Owner, false);
     w.d.emit(EventKind::Admitted {
         task: b,
