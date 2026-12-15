@@ -202,7 +202,7 @@ pub fn review_block(m: &Mine) -> String {
          record under exactly these numbers, which are MASON's counters and are not derived from the task \
          number. Their presence is required, not scope creep, even when the task or plan lists only other \
          files; do not ask for them to be removed or renumbered. Judge their content only (accurate, states \
-         what was not verified). Finding: a new scripts/exit/sNNNN.sh that passes `bash scripts/cargo-only.sh valid` \
+         what was not verified). Finding: a new exit script under scripts/exit that passes `bash scripts/cargo-only.sh valid` \
          (a cargo wrapper), or a body whose Exit test names no cargo test and no reason, is a finding: move the \
          tests into the crate and name them. A task with no new test for new behaviour is a finding too."
     )

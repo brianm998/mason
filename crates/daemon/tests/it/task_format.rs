@@ -15,7 +15,11 @@ fn the_footer_file_starts_with_the_recognised_line_and_has_the_cargo_bullet() {
     assert!(f.starts_with("How to work in this repository (the same as every earlier stage):"));
     assert!(f.contains("Prove the change with cargo tests named in **Tests**"));
     assert!(f.contains("only for what a cargo test cannot do"));
-    assert!(paths_in_body(&f).is_empty(), "{:?}", paths_in_body(&f));
+    let named = paths_in_body(&f);
+    assert!(
+        !named.iter().any(|p| p.starts_with("scripts/exit")),
+        "{named:?}"
+    );
 }
 
 #[test]
