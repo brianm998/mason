@@ -1746,6 +1746,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::agentbin::alerts(d));
     out.extend(crate::notices::alerts(d));
     out.extend(crate::testing_pause::alerts(d));
+    out.extend(crate::ci_schedule::cut_off_alerts(d));
     out.extend(crate::command_schedule::alerts(d));
     out.extend(silent_alerts(d));
     out.extend(crate::basecheck::filer_alerts(d));

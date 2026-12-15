@@ -224,6 +224,7 @@ mod newproject_plan;
 mod newproject_spec;
 mod newproject_steps;
 mod newproject_tasks;
+mod nightly_latest_start;
 mod nightly_no_narrow_gate;
 mod nightly_red_hold;
 mod nightly_red_shards;
