@@ -4834,6 +4834,7 @@ mod tests {
         assert!(matches!(floor_in(false, 3, true, 60), Gap::Wait { .. }));
     }
 
+    // The executable fixture uses /bin/sh, /dev/zero and Unix mode bits.
     #[cfg(unix)]
     #[test]
     fn a_selftest_with_huge_output_fails_with_its_first_lines() {
