@@ -337,7 +337,19 @@ pub fn landing_hold(
     if !is_self {
         return None;
     }
-    let (running, newer) = newer_daemon_build(d)?;
+    let Some((running, newer)) = newer_daemon_build(d) else {
+        // The update check has not seen the build that reads the file yet: hold all the same,
+        // and look again at once instead of waiting for the next poll (#2852).
+        if first {
+            let d2 = d.clone();
+            std::thread::spawn(move || {
+                crate::update::check_once(&d2);
+            });
+        }
+        return Some(format!(
+            "the running build cannot read the base's landing configuration ({err}); landing is held until a build that reads it is running"
+        ));
+    };
     let text = config_hold(
         err,
         &HoldFacts {
@@ -478,6 +490,9 @@ pub struct DecideInput {
     pub last_takeover_ms: Option<u64>,
     /// `min_gap_s` of `update.toml`: the least gap between planned takeovers.
     pub min_gap_s: u64,
+    /// The update is urgent because the running build refuses the base's landing file: landing
+    /// is held until it goes, so the gap after a takeover is not waited for (#2852).
+    pub config_refused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,6 +510,9 @@ pub enum Verdict {
 /// A planned update inside the gap since the last takeover waits for the gap's end, unless a
 /// takeover would interrupt nothing. `Some(wait)` is that wait.
 fn gap_wait(cfg: &AutoCfg, i: &DecideInput) -> Option<Verdict> {
+    if i.config_refused && i.priority == Priority::Urgent {
+        return None;
+    }
     let gap_s = if i.priority == Priority::Urgent {
         cfg.urgent_min_gap_s.unwrap_or(i.min_gap_s)
     } else {
@@ -1297,6 +1315,9 @@ pub fn tick(d: &Arc<Daemon>) {
             quiet: n == 0 && oldest < 3_600_000 && d.landing.busy_projects().is_empty(),
             last_takeover_ms: last_takeover_ms(d),
             min_gap_s: cfg.min_gap_s,
+            config_refused: pending.reasons.iter().any(|r| {
+                r.starts_with("the running build cannot read the base's landing configuration")
+            }),
         },
     );
     match v {
@@ -1760,6 +1781,7 @@ mod tests {
             quiet: false,
             last_takeover_ms: None,
             min_gap_s: 7200,
+            config_refused: false,
         }
     }
     fn check_without_call() -> Cost {

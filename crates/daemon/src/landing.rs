@@ -292,6 +292,9 @@ struct State {
     gen: u64,
     /// Things the owner should know while they are true: `(project, key) -> (kind, text)`.
     attention: HashMap<(ProjectId, String), (String, String)>,
+    /// Projects whose tasks failed by a refused landing configuration were looked at since the
+    /// configuration was last refused (#2852).
+    config_swept: HashSet<ProjectId>,
     /// Since when a project's landing configuration could not be read (git failed).
     unread_since: HashMap<ProjectId, Instant>,
     /// A self-update is waiting for the running batches to finish: no new batch starts and
@@ -2227,6 +2230,47 @@ fn coordinate(
     !shutdown.stopped()
 }
 
+/// Reason prefix of a task failed by a refused landing configuration.
+pub const CONFIG_FAILED_PREFIX: &str = "landing failed: landing is not configured";
+
+/// MASON's own project: tasks an older build failed with a refused landing configuration go
+/// back to landing once a build that reads the file is running (#2852). Once per refusal.
+fn requeue_config_failed(d: &Arc<Daemon>, pid: ProjectId) {
+    if !crate::proposals::self_project(d).is_some_and(|(p, _)| p == pid) {
+        return;
+    }
+    if !d.landing.lock().config_swept.insert(pid) {
+        return;
+    }
+    let Ok(w) = d.world() else { return };
+    let ids: Vec<u64> = w
+        .tasks
+        .values()
+        .filter(|t| {
+            t.project == pid
+                && t.state == mason_core::State::Failed
+                && t.failure
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with(CONFIG_FAILED_PREFIX))
+        })
+        .map(|t| t.id.0)
+        .collect();
+    for id in ids {
+        let ask = crate::http::RetryAsk {
+            to: Some("landing".into()),
+            auto: true,
+            ..Default::default()
+        };
+        match crate::http::retry_task(d, id, ask) {
+            Ok(_) => tracing::info!(
+                task = id,
+                "back to landing: its configuration is readable now"
+            ),
+            Err((code, _)) => tracing::warn!(task = id, "could not requeue for landing: {code}"),
+        }
+    }
+}
+
 /// A finished batch's integration branch is disposable, but the one-shot cleanup after the
 /// batch ignores a momentary git failure (an index.lock in the worktree). Retry it on every
 /// pass: delete `mason/int/<project>/b<id>` for batches whose row is finished. A running
@@ -2807,6 +2851,7 @@ fn form_and_start(
         Ok(c) => {
             note_read(d, pid, None, UNREAD_ALERT_AFTER);
             d.landing.clear(pid, "config-refused");
+            requeue_config_failed(d, pid);
             c
         }
         Err(ConfigError::Unread(e)) => {
@@ -2826,19 +2871,23 @@ fn form_and_start(
                 .lock()
                 .attention
                 .contains_key(&(pid, key.to_string()));
+            d.landing.lock().config_swept.remove(&pid);
             if let Some(text) = crate::update_plan::landing_hold(d, pid, &e, first) {
                 d.landing.raise(pid, key, "landing-config-refused", &text);
                 d.landing.lock().idle_ms.remove(&pid);
                 return (waiting.len(), Some(Duration::from_secs(5)));
             }
             d.landing.clear(pid, key);
-            // Nothing can land with a configuration that is refused: say so, once per look.
+            // Another project's file is a mistake in that repository: say which file and key,
+            // and that fixing the file is the way out.
             for w in &waiting {
                 take(d, pid, w.task);
                 deliver(
                     d,
                     w.task,
-                    Verdict::Failed(format!("landing is not configured: {e}")),
+                    Verdict::Failed(format!(
+                        "landing is not configured: {e}; fix .mason/landing.toml on the base (the file and key named here), then retry the task from landing"
+                    )),
                 );
             }
             return (0, None);

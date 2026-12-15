@@ -1060,6 +1060,7 @@ s2872.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_rerun_binar
 s288.sh	text-lint	-	wait_share: 0.6,	n	n	-	-
 s290.sh	cargo-manifest	-p mason-daemon --lib -- the_project_files_own_settings_are_listed_with_an_off_zero_named	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2901.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_base_red_verdict::a_member_red_with_the_base_alone_green_blames_the_member_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2903.sh	cargo+text	-p mason-daemon --test it -- landing_config_hold	return Some(format!	n	n	-	marked cargo-only
 s292.sh	cargo-manifest	-p mason-daemon --test it plugin_adapters:: ;; -p mason-daemon --lib -- host_ci_and_tracker_can_be_a_plugin ;; -p mason-plugins --test adapters ;; -p mason-testing --test plugin_results	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s293.sh	cargo-manifest	-p mason-definition --test validate what_cannot_run_yet	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s294.sh	cargo-manifest	-p mason-daemon --test it prompt_packs:: ;; -p mason-daemon --lib pack_candidates ;; -p mason-definition prompt ;; -p mason-pipeline missing_prompt	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
