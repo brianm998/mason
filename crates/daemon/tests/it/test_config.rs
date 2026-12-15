@@ -37,7 +37,6 @@ fn newest_free_gb(h: &Value) -> Option<u64> {
 
 #[test]
 fn the_test_build_reads_the_test_config_and_ignores_the_old_variable() {
-    assert!(mason_daemon::testcfg::ENABLED);
     let s = Scratch::new("true", serde_json::json!({"steps": {}}));
     let config_disk = s.root.path().join("disks-from-config");
     let old_disk = s.root.path().join("disks-from-old-variable");

@@ -2015,7 +2015,7 @@ mod load_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("cpu");
         std::fs::write(&f, "37\n").unwrap();
-        assert_eq!(load_reading(None, Some(f.into())), (Some(37), Some("file")));
+        assert_eq!(load_reading(None, Some(f)), (Some(37), Some("file")));
         std::fs::remove_dir_all(&dir).ok();
     }
 
