@@ -94,7 +94,9 @@ fn sent_back_once(toml: &str, now: bool) -> (W, TaskId, tempfile::TempDir, usize
     let w = world(toml, &[("checks.sh", &script)]);
     let t = w.task("red", &[("x/red.integration", "boom")]);
     if now {
-        w.d.store.set_landing_flag(t.0, "now", "owner", 1).unwrap();
+        w.d.store
+            .set_landing_flag(t.0, "now", "owner", 1, None, None)
+            .unwrap();
         w.d.landing().wake();
     }
     wait_for("the red task to be sent back", 180, || {
