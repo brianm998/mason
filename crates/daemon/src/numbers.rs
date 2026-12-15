@@ -174,7 +174,8 @@ pub fn prompt_block(m: &Mine) -> String {
         .unwrap_or_else(|| "docs/decisions/NNNN-<slug>.md".into());
     format!(
         "Your numbers were handed out by MASON: your stage note is {note}, your decision record is {dec}, \
-         your exit script is {script} (and {script_real}, {script_manual} if you need them). Do not look for \
+         the stage note and decision record numbers are the task's own, and the exit script {script} (and {script_real}, {script_manual}) \
+         is yours only if the exception applies: a cargo test cannot prove the change. Do not look for \
          the next number yourself; do not take another number. Do not add an entry to README.md for your \
          change; edit README.md only when your change makes something it says wrong.",
         script_real = script.replace(".sh", "-real.sh"),
@@ -201,7 +202,9 @@ pub fn review_block(m: &Mine) -> String {
          record under exactly these numbers, which are MASON's counters and are not derived from the task \
          number. Their presence is required, not scope creep, even when the task or plan lists only other \
          files; do not ask for them to be removed or renumbered. Judge their content only (accurate, states \
-         what was not verified)."
+         what was not verified). Finding: a new scripts/exit/sNNNN.sh that passes `bash scripts/cargo-only.sh valid` \
+         (a cargo wrapper), or a body whose Exit test names no cargo test and no reason, is a finding: move the \
+         tests into the crate and name them. A task with no new test for new behaviour is a finding too."
     )
 }
 
