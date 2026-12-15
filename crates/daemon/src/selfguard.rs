@@ -247,6 +247,11 @@ pub fn change_in(
     }
     let from = scan_base(repo, base_ref, base);
     let range = format!("{from}...{head}");
+    read_change(repo, range)
+}
+
+/// Read a pinned range with the same flags as the task change scan.
+pub(crate) fn read_change(repo: &std::path::Path, range: String) -> Result<Change, String> {
     let names = git::run(
         repo,
         &["diff", "--name-status", "-z", "--no-renames", &range],
@@ -937,8 +942,9 @@ pub(crate) fn wait_for_owner(
         class: Some("approval".into()),
     });
     let result = loop {
-        std::thread::sleep(Duration::from_millis(300));
-        if !matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run)) {
+        if d.wait_for_shutdown(Duration::from_millis(300))
+            || !matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run))
+        {
             break Gate::Gone;
         }
         if d.store

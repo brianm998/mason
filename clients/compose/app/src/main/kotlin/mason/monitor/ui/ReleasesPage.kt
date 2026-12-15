@@ -28,7 +28,7 @@ import androidx.compose.ui.unit.dp
 import mason.monitor.*
 import mason.v1.TrainReleases
 
-/** The Releases page (#1691): one card per train of the selected project, laid out like the Landing page. */
+/** The Releases page (#1691): one card per train of every project (or the selected one), then a Not set up card. */
 @Composable
 fun ReleasesPage(model: MonitorModel) {
     val theme = LocalTheme.current
@@ -43,21 +43,54 @@ fun ReleasesPage(model: MonitorModel) {
                 dismissButton = { TextButton(onClick = { model.confirmReleaseSetup(false) }, modifier = Modifier.testTag("releases-setup-no")) { Text("No") } },
             )
         }
-        val r = model.releases
-        if (model.project.isEmpty()) {
-            Text("Pick a project to see its releases", style = theme.body(color = theme.muted), modifier = Modifier.testTag("releases:pick"))
-        } else if (r != null) {
-            if (r.problem.isNotEmpty()) Text(r.problem, style = theme.body(color = theme.attention))
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()).testTag("releases:cards"),
-                horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge),
-                verticalAlignment = Alignment.Top,
-            ) {
-                Releases.trains(r).forEach { ReleasesCard(model, r.project, it) }
-            }
+        val views = Releases.projectViews(model.releases, model.project)
+        val cards = Releases.cards(views)
+        val unconfigured = Releases.unconfigured(views)
+        views.filter { it.problem.isNotEmpty() }.forEach { Text(it.problem, style = theme.body(color = theme.attention)) }
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()).testTag("releases:cards"),
+            horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge),
+            verticalAlignment = Alignment.Top,
+        ) {
+            cards.forEach { ReleasesCard(model, it.project, it.train) }
+            if (unconfigured.isNotEmpty()) UnconfiguredCard(model, unconfigured)
         }
         ReleaseDialogUi(model)
         ReleasePlanPickerUi(model)
+    }
+}
+
+/** The final card: every project with no release train, each with its Set up release button (or, while a setup runs, its progress and Open chat). */
+@Composable
+internal fun UnconfiguredCard(model: MonitorModel, entries: List<Releases.Card>) {
+    val theme = LocalTheme.current
+    Column(
+        Modifier.width(LandingCards.defaultWidth(model.sidebarBase).dp).testTag(Releases.UNCONFIGURED_CARD_ID)
+            .background(theme.surface, RoundedCornerShape(theme.radius)).padding(theme.spacingLarge),
+        verticalArrangement = Arrangement.spacedBy(theme.spacing),
+    ) {
+        Text(Releases.UNCONFIGURED_TITLE, style = theme.title())
+        entries.forEach { e ->
+            val setting = e.train.setup == mason.v1.SetupState.SETUP_SETTING_UP
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(e.project, style = theme.body(), modifier = Modifier.weight(1f))
+                if (setting) Text(Releases.statusText(e.train.setup), style = theme.small(color = theme.muted))
+                else TextButton(
+                    onClick = { model.openReleaseSetupFor(e.project) }, enabled = model.canAct,
+                    modifier = Modifier.testTag(Releases.setupButtonId(e.project)),
+                ) { Text("Set up release") }
+            }
+            if (setting) {
+                Column(Modifier.testTag(Releases.setupProgressId(e.project))) {
+                    Releases.setupProgress(e.train).forEach { (step, state) ->
+                        val mark = when (state) { "done" -> "✓"; "doing" -> "…"; else -> "·" }
+                        Text("$mark $step", style = theme.small(color = if (state == "pending") theme.muted else theme.accent))
+                    }
+                }
+                TextButton(onClick = { model.openReleaseSetupChat(e.project) }, modifier = Modifier.testTag(Releases.setupOpenId(e.project))) { Text("Open chat") }
+            }
+            DownloadsLine(model, e.project, e.train, false)
+        }
     }
 }
 
@@ -76,7 +109,7 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             if (!readOnly) {
                 val g = Releases.gear(t.setup)
                 TextButton(
-                    onClick = { model.openReleaseSetup(t.setup) }, enabled = g.enabled,
+                    onClick = { model.openReleaseSetup(t.setup, project) }, enabled = g.enabled,
                     modifier = Modifier.testTag(Releases.gearId(project)).semantics { contentDescription = g.label },
                 ) { Text("⚙") }
             }
@@ -204,13 +237,4 @@ internal fun ReleasesRowView(model: MonitorModel, project: String, t: TrainRelea
         Box(Modifier.padding(top = 5.dp).size(8.dp).background(dot, CircleShape))
         Text(Releases.sidebarLine(project, t, count), style = theme.body())
     }
-}
-
-@Composable
-internal fun ReleasesHintView() {
-    val theme = LocalTheme.current
-    Text(
-        "Pick a project to see its releases", style = theme.body(color = theme.muted),
-        modifier = Modifier.padding(horizontal = theme.spacing, vertical = theme.spacingSmall + 2.dp).testTag("sidebar:releases"),
-    )
 }

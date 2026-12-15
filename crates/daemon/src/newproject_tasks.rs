@@ -61,6 +61,18 @@ pub fn validate(tasks: &[Starter]) -> Result<(), Vec<String>> {
             tasks.len()
         ));
     }
+    p.extend(task_problems(tasks));
+    if p.is_empty() {
+        Ok(())
+    } else {
+        Err(p)
+    }
+}
+
+/// The checks every list of tasks shares, whatever its size: a title, a key used once, and
+/// `after` naming only earlier tasks of the list (which also rules out a cycle). Pure.
+pub fn task_problems(tasks: &[Starter]) -> Vec<String> {
+    let mut p = vec![];
     for (i, t) in tasks.iter().enumerate() {
         let n = i + 1;
         if t.title.trim().is_empty() {
@@ -88,11 +100,76 @@ pub fn validate(tasks: &[Starter]) -> Result<(), Vec<String>> {
             }
         }
     }
-    if p.is_empty() {
-        Ok(())
-    } else {
-        Err(p)
+    p
+}
+
+/// File `tasks` in order in the project as queued, explored tasks, each waiting for the new ids
+/// of the tasks it waited for (an edge to a task that is not filed is dropped). `only` limits it
+/// to some keys; a key already in `filed` is skipped. Returns the tasks filed now and, if one was
+/// refused, why it stopped. Shared by `approve` and the planning session's `file_plan`.
+pub(crate) fn file_in_order(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    tasks: &[Starter],
+    only: Option<&[String]>,
+    filed: &mut serde_json::Map<String, Value>,
+) -> (Vec<(String, u64)>, Option<String>) {
+    let mut ids: Vec<(String, u64)> = vec![];
+    let mut stopped: Option<String> = None;
+    for t in tasks {
+        if only.is_some_and(|w| !w.contains(&t.key)) || filed.contains_key(&t.key) {
+            continue;
+        }
+        let after: Vec<u64> = t
+            .after
+            .iter()
+            .filter_map(|a| {
+                filed
+                    .get(a)
+                    .and_then(Value::as_u64)
+                    .or_else(|| ids.iter().find(|(k, _)| k == a).map(|(_, n)| *n))
+            })
+            .collect();
+        let req = json!({"title": t.title, "body": t.body, "priority": t.priority,
+            "explored": true, "proposed": false, "after": after});
+        match crate::http::file_request(d, pid, &req, TrustSource::Owner) {
+            Ok((Some(n), _)) => {
+                ids.push((t.key.clone(), n));
+                filed.insert(t.key.clone(), json!(n));
+            }
+            Ok((None, _)) => {
+                stopped = Some(format!("{:?} was not filed", t.title));
+                break;
+            }
+            Err((_, j)) => {
+                stopped = Some(format!(
+                    "{:?} was refused: {}",
+                    t.title,
+                    j.0["error"].as_str().unwrap_or("refused")
+                ));
+                break;
+            }
+        }
     }
+    (ids, stopped)
+}
+
+/// Cancel the proof task Create filed as a proposal, when it is still one: the first filed task
+/// proves what it proves, and more. The id when it was canceled.
+pub(crate) fn cancel_proof(d: &Arc<Daemon>, brief: &Value) -> Option<u64> {
+    let p = brief["_proof_task"].as_u64()?;
+    let proposed = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(p)).map(|t| t.state == State::Proposed))
+        .unwrap_or(false);
+    (proposed
+        && d.emit(EventKind::Canceled {
+            task: TaskId(p),
+            delete_branch: false,
+        })
+        .is_ok())
+    .then_some(p)
 }
 
 fn read(brief: &Value) -> (u64, Vec<Starter>, serde_json::Map<String, Value>) {
@@ -273,64 +350,12 @@ pub fn approve(d: &Arc<Daemon>, id: u64, b: &Value) -> Result<Value, (u16, Value
             ));
         }
     }
-    let mut ids: Vec<(String, u64)> = vec![];
-    let mut stopped: Option<String> = None;
-    for t in &tasks {
-        if want.as_ref().is_some_and(|w| !w.contains(&t.key)) || filed.contains_key(&t.key) {
-            continue;
-        }
-        // Edges to tasks that were not approved are dropped.
-        let after: Vec<u64> = t
-            .after
-            .iter()
-            .filter_map(|a| {
-                filed
-                    .get(a)
-                    .and_then(Value::as_u64)
-                    .or_else(|| ids.iter().find(|(k, _)| k == a).map(|(_, n)| *n))
-            })
-            .collect();
-        let req = json!({"title": t.title, "body": t.body, "priority": t.priority,
-            "explored": true, "proposed": false, "after": after});
-        match crate::http::file_request(d, pid, &req, TrustSource::Owner) {
-            Ok((Some(n), _)) => {
-                ids.push((t.key.clone(), n));
-                filed.insert(t.key.clone(), json!(n));
-            }
-            Ok((None, _)) => {
-                stopped = Some(format!("{:?} was not filed", t.title));
-                break;
-            }
-            Err((_, j)) => {
-                stopped = Some(format!(
-                    "{:?} was refused: {}",
-                    t.title,
-                    j.0["error"].as_str().unwrap_or("refused")
-                ));
-                break;
-            }
-        }
-    }
+    let (ids, stopped) = file_in_order(d, pid, &tasks, want.as_deref(), &mut filed);
     write(d, id, version, &tasks, filed).map_err(|e| err(500, e))?;
     // Task 1 proves what the proof task proves, and more.
     let mut canceled = None;
     if !ids.is_empty() {
-        if let Some(p) = brief["_proof_task"].as_u64() {
-            let proposed = d
-                .world()
-                .ok()
-                .and_then(|w| w.tasks.get(&TaskId(p)).map(|t| t.state == State::Proposed))
-                .unwrap_or(false);
-            if proposed
-                && d.emit(EventKind::Canceled {
-                    task: TaskId(p),
-                    delete_branch: false,
-                })
-                .is_ok()
-            {
-                canceled = Some(p);
-            }
-        }
+        canceled = cancel_proof(d, &brief);
         let list = ids
             .iter()
             .map(|(_, n)| format!("#{n}"))

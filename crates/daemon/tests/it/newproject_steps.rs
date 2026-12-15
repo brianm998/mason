@@ -11,7 +11,6 @@ use crate::support;
 use mason_daemon::Daemon;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use support::*;
@@ -50,13 +49,11 @@ fn call(d: &Arc<Daemon>, method: &str, who: &str, path: &str, body: Value) -> (u
 /// A GitHub on loopback that answers `GET /user` by the token in the request: `good-token` works
 /// and reports the scope `repo`, `plain-token` works and reports no scopes header, anything else
 /// is a 401.
-fn fake_host() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            let Ok(mut c) = conn else { continue };
-            std::thread::spawn(move || {
+fn fake_host() -> (String, listener::Listener) {
+    let (addr, server) = listener::Listener::start(move |connections| {
+        std::thread::scope(|scope| {
+            for mut c in connections {
+                scope.spawn(move || {
                 let mut buf = vec![0u8; 8192];
                 let n = c.read(&mut buf).unwrap_or(0);
                 let head = String::from_utf8_lossy(&buf[..n]).to_string();
@@ -78,13 +75,15 @@ fn fake_host() -> u16 {
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
-            });
-        }
+                });
+            }
+        });
     });
-    port
+    (format!("http://{addr}"), server)
 }
 
 struct T {
+    _server: listener::Listener,
     _s: Scratch,
     d: Arc<Daemon>,
     root: tempfile::TempDir,
@@ -97,7 +96,7 @@ fn world() -> T {
     s.write_project("scratch", "true", "");
     let root = tempfile::tempdir().unwrap();
     let roots = vec![root.path().to_path_buf()];
-    let api = format!("http://127.0.0.1:{}", fake_host());
+    let (api, server) = fake_host();
     let d = s.start_with(|c| {
         c.onboarding.roots = roots;
         c.newproject.github_api = api;
@@ -105,6 +104,7 @@ fn world() -> T {
     let owner = d.cfg.owner_names[0].clone();
     let script = s.script.clone();
     T {
+        _server: server,
         _s: s,
         d,
         root,

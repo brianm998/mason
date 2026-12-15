@@ -560,6 +560,16 @@ pub enum CiVerdict {
     NotVerified(String),
 }
 
+/// A CI verdict that is Pending although every run of the commit on the ref is over: the
+/// last run's conclusion and id, and why the verdict still waits (#2611). Data for a report
+/// only; it is never a verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiHeld {
+    pub conclusion: String,
+    pub run: String,
+    pub why: String,
+}
+
 /// What a CI run says about some named jobs of it (decision 1329).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobVerdict {
@@ -626,11 +636,30 @@ pub struct CommitRun {
     /// `success`, `failure`, `skipped`, ... once completed.
     pub conclusion: Option<String>,
     pub url: String,
+    /// The run's id in the system, when it has one (what `red_jobs` and `rerun_failed_jobs` take).
+    pub id: String,
+    /// 1 for the first attempt; a rerun makes it 2. 0: not known.
+    pub attempt: u32,
 }
 
 pub trait BuildSystemAdapter: Send + Sync {
     fn name(&self) -> &'static str;
     fn capabilities(&self) -> BuildCaps;
+    /// The jobs of a finished run that did not pass, each judged (`infra` says a lost or never
+    /// started runner, a dead network, ...). A system that cannot say refuses.
+    fn red_jobs(&self, _run: &str, _workflow: &str) -> Result<Vec<JobFailure>, ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this CI system cannot list the jobs of a run",
+        ))
+    }
+    /// Rerun the failed jobs of a finished run (a new attempt of the same run).
+    fn rerun_failed_jobs(&self, _run: &str) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this CI system cannot rerun the failed jobs of a run",
+        ))
+    }
     /// Every run of the commit `sha`, whatever started it (the release gate's input). A system
     /// that cannot list a commit's runs refuses.
     fn commit_runs(&self, _sha: &str) -> Result<Vec<CommitRun>, ApiError> {
@@ -642,7 +671,7 @@ pub trait BuildSystemAdapter: Send + Sync {
     /// Start CI on `git_ref` at `sha`. Returns the run's id.
     fn trigger(&self, git_ref: &str, sha: &str) -> Result<String, ApiError>;
     fn status(&self, run: &str) -> Result<CiState, ApiError>;
-    /// The state, and while it is pending the jobs of each workflow told apart by state.
+    /// The state, and the jobs of each workflow told apart by state (a finished run's too).
     /// Reporting only: the state is what `status` gives. A system that cannot say gives none.
     fn status_detail(&self, run: &str) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
         Ok((self.status(run)?, vec![]))
@@ -743,6 +772,17 @@ pub trait BuildSystemAdapter: Send + Sync {
         _rule: &CiRule,
     ) -> Result<CiVerdict, ApiError> {
         self.status_own(run, git_ref, floor).map(CiVerdict::State)
+    }
+    /// The verdict, and, when it is Pending although every run is over, why (#2611). The
+    /// default says nothing more than `verdict`.
+    fn verdict_held(
+        &self,
+        run: &str,
+        git_ref: &str,
+        floor: u64,
+        rule: &CiRule,
+    ) -> Result<(CiVerdict, Option<CiHeld>), ApiError> {
+        self.verdict(run, git_ref, floor, rule).map(|v| (v, None))
     }
     /// Job counts per workflow, for display. Systems that cannot say answer empty.
     fn progress(&self, _run: &str) -> Result<CiProgress, ApiError> {
