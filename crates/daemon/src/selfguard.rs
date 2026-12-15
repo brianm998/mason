@@ -247,6 +247,11 @@ pub fn change_in(
     }
     let from = scan_base(repo, base_ref, base);
     let range = format!("{from}...{head}");
+    read_change(repo, range)
+}
+
+/// Read a pinned range with the same flags as the task change scan.
+pub(crate) fn read_change(repo: &std::path::Path, range: String) -> Result<Change, String> {
     let names = git::run(
         repo,
         &["diff", "--name-status", "-z", "--no-renames", &range],
@@ -570,7 +575,7 @@ fn standing_label(by: &str) -> String {
     format!("{by} (standing approval)")
 }
 
-fn refuse_not_owner(d: &Arc<Daemon>, who: &str) -> (u16, String) {
+pub(crate) fn refuse_not_owner(d: &Arc<Daemon>, who: &str) -> (u16, String) {
     crate::attention::intervene(
         d,
         "refused_answer",

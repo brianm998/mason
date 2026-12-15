@@ -392,7 +392,7 @@ pub struct BatchRow {
     pub project: String,
     pub at: u64,
     pub finished_at: Option<u64>,
-    /// `forming`, `merged`, `verifying`, `red`, `promoting`, `landed`, `parked`, `failed`.
+    /// `forming`, `merged`, `verifying`, `red`, `fixing`, `promoting`, `landed`, `parked`, `failed`.
     pub phase: String,
     /// Task ids, comma separated, in landing order.
     pub tasks: String,
@@ -549,6 +549,51 @@ impl NightlyLift {
         now_ms < self.expires_at
     }
 }
+
+/// The owner's testing pause of one project (#2811): the set of tasks it fast-tracks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestingPause {
+    pub id: u64,
+    pub project: u64,
+    pub started_by: String,
+    pub reason: String,
+    pub started_at: u64,
+    pub expires_at: u64,
+    /// `landing` or `all`.
+    pub scope: String,
+    /// `waiting`, `waiting_and_testing`, `until_empty` or `list`.
+    pub set_kind: String,
+    pub tasks: Vec<u64>,
+    pub ended_at: Option<u64>,
+    pub end_reason: String,
+}
+
+impl TestingPause {
+    /// In force at `now_ms`: not ended and not expired.
+    pub fn live_at(&self, now_ms: u64) -> bool {
+        self.ended_at.is_none() && now_ms < self.expires_at
+    }
+}
+
+fn testing_pause_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TestingPause> {
+    let tasks: String = r.get(8)?;
+    Ok(TestingPause {
+        id: r.get::<_, i64>(0)? as u64,
+        project: r.get::<_, i64>(1)? as u64,
+        started_by: r.get(2)?,
+        reason: r.get(3)?,
+        started_at: r.get::<_, i64>(4)? as u64,
+        expires_at: r.get::<_, i64>(5)? as u64,
+        scope: r.get(6)?,
+        set_kind: r.get(7)?,
+        tasks: tasks.split(',').filter_map(|t| t.parse().ok()).collect(),
+        ended_at: r.get::<_, Option<i64>>(9)?.map(|e| e as u64),
+        end_reason: r.get(10)?,
+    })
+}
+
+const TESTING_PAUSE_COLS: &str = "id, project, started_by, reason, started_at, expires_at, scope, \
+     set_kind, tasks, ended_at, end_reason";
 
 fn standing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingApproval> {
     Ok(StandingApproval {
@@ -708,6 +753,26 @@ pub struct HostLossRow {
     pub retried: bool,
 }
 
+/// A task's force mark (#2391): bound to the head the owner saw, for a limited time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForceMark {
+    pub at: u64,
+    pub owner: String,
+    /// `None` on a row written before the binding: it never counts.
+    pub head: Option<String>,
+    pub expires_at: Option<u64>,
+}
+
+impl ForceMark {
+    /// Does the mark count at `now_ms`, for `head`?
+    pub fn live_for(&self, head: &str, now_ms: u64) -> bool {
+        let (Some(bound), Some(end)) = (self.head.as_deref(), self.expires_at) else {
+            return false;
+        };
+        now_ms < end && !head.is_empty() && head == bound
+    }
+}
+
 /// One session start of a step run: what was asked for and what was launched.
 /// Empty strings mean "none" (no tier, the CLI's own default model, no effort).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -751,6 +816,12 @@ pub const FULL_PROBE_INTERVAL_MS: u64 = 30_000;
 /// The open debts as `(id, task, scope)`.
 pub type OpenDebts = Arc<Vec<(u64, u64, String)>>;
 
+/// Scopes and their source reasons from the same read of the open debts.
+pub struct OpenDebtSnapshot {
+    pub scopes: OpenDebts,
+    pub reasons: std::collections::HashMap<u64, String>,
+}
+
 /// State the writer thread and the callers of `append` share: whether the last write failed
 /// for want of disk, and how often the log was replayed.
 #[derive(Default)]
@@ -766,7 +837,7 @@ struct Shared {
     /// copy of the open set knows whether it is still the open set.
     debt_epoch: AtomicU64,
     /// The open debts as `(id, task, scope)`, with the epoch they were read at.
-    open_debts: Mutex<Option<(u64, OpenDebts)>>,
+    open_debts: Mutex<Option<(u64, Arc<OpenDebtSnapshot>)>>,
     /// How many times the table was read for it (a test's count).
     open_debt_reads: AtomicU64,
 }
@@ -1389,6 +1460,16 @@ fn persist(
         params![ev.at.0 as i64, kind, payload],
     )?;
     let seq = tx.last_insert_rowid() as u64;
+    // A retry or send-back revokes Force before the next step can run, even at the same SHA.
+    if let EventKind::Retried { task, .. }
+    | EventKind::SentBack { task, .. }
+    | EventKind::Canceled { task, .. } = &ev.kind
+    {
+        tx.execute(
+            "DELETE FROM landing_flags WHERE task = ?1 AND kind = 'force'",
+            params![task.0 as i64],
+        )?;
+    }
     write_touched(&tx, world, touched)?;
     set_projected(&tx, seq)?;
     tx.commit()?;
@@ -4442,6 +4523,11 @@ impl Store {
     /// is skipped (every waiting check, every tick) share one read instead of each taking the
     /// read connection.
     pub fn open_debt_scopes(&self) -> Result<OpenDebts, StoreError> {
+        Ok(Arc::clone(&self.open_debt_snapshot()?.scopes))
+    }
+
+    /// Include reasons so landing-only pauses can be recognized without another query.
+    pub fn open_debt_snapshot(&self) -> Result<Arc<OpenDebtSnapshot>, StoreError> {
         let epoch = self.shared.debt_epoch.load(Ordering::SeqCst);
         let mut slot = self
             .shared
@@ -4454,12 +4540,15 @@ impl Store {
             }
         }
         self.shared.open_debt_reads.fetch_add(1, Ordering::SeqCst);
-        let rows: OpenDebts = Arc::new(
-            self.debts(None, true)?
-                .into_iter()
-                .map(|d| (d.id, d.task, d.scope))
-                .collect(),
-        );
+        let debts = self.debts(None, true)?;
+        let (scopes, reasons) = debts
+            .into_iter()
+            .map(|d| ((d.id, d.task, d.scope), (d.id, d.reason)))
+            .unzip();
+        let rows = Arc::new(OpenDebtSnapshot {
+            scopes: Arc::new(scopes),
+            reasons,
+        });
         *slot = Some((epoch, Arc::clone(&rows)));
         Ok(rows)
     }
@@ -4791,6 +4880,25 @@ impl Store {
                  VALUES (?1, ?2, (SELECT COUNT(*) FROM batch_splits WHERE batch = ?1), ?3, ?4, ?5, ?6) RETURNING seq",
                 params![batch as i64, round as i64, t, i64::from(red), why, now_ms as i64],
                 |r| r.get(0),
+            )
+        })
+    }
+
+    /// Batches split and probes recorded for the report's batch window.
+    pub fn batch_split_counts(
+        &self,
+        project: Option<&str>,
+        from: u64,
+        to: u64,
+    ) -> Result<(u64, u64), StoreError> {
+        let project = project.map(str::to_owned);
+        self.read(move |c| {
+            c.query_row(
+                "SELECT COUNT(DISTINCT b.id), COUNT(*)
+             FROM batch_splits s JOIN batches b ON b.id = s.batch
+             WHERE b.at >= ?1 AND b.at < ?2 AND (?3 IS NULL OR b.project = ?3)",
+                params![from as i64, to as i64, project],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
             )
         })
     }
@@ -5747,6 +5855,117 @@ impl Store {
             .optional()
         })?;
         Ok(l.filter(|l| l.live_at(now_ms)))
+    }
+
+    /// Record a testing pause (#2811); returns its id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_testing_pause(
+        &self,
+        project: u64,
+        who: &str,
+        reason: &str,
+        now_ms: u64,
+        expires_at: u64,
+        scope: &str,
+        set_kind: &str,
+        tasks: &[u64],
+    ) -> Result<u64, StoreError> {
+        let (w, r, s, k) = (
+            who.to_string(),
+            reason.to_string(),
+            scope.to_string(),
+            set_kind.to_string(),
+        );
+        let ids = tasks
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO testing_pauses(project, started_by, reason, started_at, expires_at, scope, set_kind, tasks)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![project as i64, w, r, now_ms as i64, expires_at as i64, s, k, ids],
+            )?;
+            Ok(c.last_insert_rowid() as u64)
+        })
+    }
+
+    /// Add a task to a pause's set (once).
+    pub fn testing_pause_add_task(&self, id: u64, task: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            let cur: String = c.query_row(
+                "SELECT tasks FROM testing_pauses WHERE id = ?1",
+                params![id as i64],
+                |r| r.get(0),
+            )?;
+            if cur.split(',').any(|t| t == task.to_string()) {
+                return Ok(());
+            }
+            let next = if cur.is_empty() {
+                task.to_string()
+            } else {
+                format!("{cur},{task}")
+            };
+            c.execute(
+                "UPDATE testing_pauses SET tasks = ?2 WHERE id = ?1",
+                params![id as i64, next],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// End a pause that is still open; true if it was.
+    pub fn end_testing_pause(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
+        let h = how.to_string();
+        self.write(move |c| {
+            Ok(c.execute(
+                "UPDATE testing_pauses SET ended_at = ?2, end_reason = ?3 WHERE id = ?1 AND ended_at IS NULL",
+                params![id as i64, now_ms as i64, h],
+            )? > 0)
+        })
+    }
+
+    /// The project's open testing pause (not ended; it may have expired: see `live_at`).
+    pub fn open_testing_pause(&self, project: u64) -> Result<Option<TestingPause>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {TESTING_PAUSE_COLS} FROM testing_pauses WHERE project = ?1 AND ended_at IS NULL
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                params![project as i64],
+                testing_pause_row,
+            )
+            .optional()
+        })
+    }
+
+    /// The project's most recent testing pause, ended or not.
+    pub fn latest_testing_pause(&self, project: u64) -> Result<Option<TestingPause>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {TESTING_PAUSE_COLS} FROM testing_pauses WHERE project = ?1
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                params![project as i64],
+                testing_pause_row,
+            )
+            .optional()
+        })
+    }
+
+    /// One testing pause by id.
+    pub fn testing_pause(&self, id: u64) -> Result<Option<TestingPause>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                &format!("SELECT {TESTING_PAUSE_COLS} FROM testing_pauses WHERE id = ?1"),
+                params![id as i64],
+                testing_pause_row,
+            )
+            .optional()
+        })
     }
 
     pub fn hold(&self, task: u64) -> Result<Option<HoldRow>, StoreError> {
@@ -7159,12 +7378,76 @@ impl Store {
         kind: &str,
         owner: &str,
         now_ms: u64,
+        head: Option<&str>,
+        expires_at: Option<u64>,
     ) -> Result<(), StoreError> {
-        let (k, o) = (kind.to_string(), owner.to_string());
+        let (k, o, h) = (kind.to_owned(), owner.to_owned(), head.map(str::to_owned));
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO landing_flags(task, kind, at, owner) VALUES (?1,?2,?3,?4)",
-                params![task as i64, k, now_ms as i64, o],
+                "INSERT OR REPLACE INTO landing_flags(task, kind, at, owner, head, expires_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    task as i64,
+                    k,
+                    now_ms as i64,
+                    o,
+                    h,
+                    expires_at.map(|ms| ms as i64)
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Mark a task `force`, bound to the `head` the owner saw and ending at `expires_at` (ms).
+    pub fn set_force_flag(
+        &self,
+        task: u64,
+        owner: &str,
+        head: &str,
+        now_ms: u64,
+        expires_at: u64,
+    ) -> Result<(), StoreError> {
+        self.set_landing_flag(task, "force", owner, now_ms, Some(head), Some(expires_at))
+    }
+
+    /// The task's force mark, if it has one (whatever its age or head).
+    pub fn force_mark(&self, task: u64) -> Result<Option<ForceMark>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT at, owner, head, expires_at FROM landing_flags \
+                 WHERE task = ?1 AND kind = 'force'",
+                params![task as i64],
+                |r| {
+                    Ok(ForceMark {
+                        at: r.get::<_, i64>(0)? as u64,
+                        owner: r.get(1)?,
+                        head: r.get(2)?,
+                        expires_at: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Is the task forced at `head` at `now_ms`? Only a mark of kind `force` that was bound to
+    /// that head and has not expired counts; a row from before the binding never does.
+    pub fn force_for(&self, task: u64, head: &str, now_ms: u64) -> Result<bool, StoreError> {
+        Ok(self
+            .force_mark(task)?
+            .is_some_and(|m| m.live_for(head, now_ms)))
+    }
+
+    /// Delete only a force mark, preserving a concurrent Land now or renewed binding.
+    pub fn clear_force(&self, task: u64, stale_at: Option<(&str, u64)>) -> Result<(), StoreError> {
+        let (head, now) = stale_at.unzip();
+        let head = head.map(str::to_owned);
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM landing_flags WHERE task = ?1 AND kind = 'force'
+                 AND (?2 IS NULL OR head IS NOT ?2 OR expires_at IS NULL OR expires_at <= ?3)",
+                params![task as i64, head, now.map(|ms| ms as i64)],
             )
             .map(|_| ())
         })

@@ -133,6 +133,11 @@ class NewProjectTest {
             assertEquals(r.want, NewProjectRules.canCreate(r.ready, r.blocked, r.steps), r.name)
             assertEquals(r.want, NewProjectRules.whyNotCreate(r.ready, r.blocked, r.steps) == null, r.name)
         }
+        assertEquals("Waiting for you to confirm the brief in the chat.", NewProjectRules.whyNotCreate(false, false, emptyList()))
+        assertTrue(NewProjectRules.createReasonNeedsOwner(false, false, emptyList()))
+        assertTrue(NewProjectRules.createReasonNeedsOwner(true, false, listOf(step("file:x", false))))
+        assertFalse(NewProjectRules.createReasonNeedsOwner(false, true, emptyList()))
+        assertFalse(NewProjectRules.createReasonNeedsOwner(true, false, emptyList()))
         assertFalse(NewProjectRules.canCreate(true, false, emptyList(), creating = true))
         assertFalse(NewProjectRules.canCreate(true, false, emptyList(), created = true))
     }

@@ -733,16 +733,27 @@ impl<'a> Ctx<'a> {
         let model_use = crate::launchview::task_use(self.d, self.w, t);
         let live = self.develop_record(t);
         let active_github = self.active_github(t);
+        let mut activity = self
+            .d
+            .queued_wait_text(self.w, t)
+            .unwrap_or_else(|| crate::http::activity_text(&t.activity));
+        if t.state == State::Landing {
+            if let Some((mark, state, left)) = crate::landing::force_status(self.d, t.id, self.now)
+            {
+                let head = mark.head.as_deref().unwrap_or("unbound");
+                let time = left.map_or(String::new(), |ms| {
+                    format!(", {} min left", ms.div_ceil(60_000))
+                });
+                activity = format!("Force {state} {head}{time} · {activity}");
+            }
+        }
         TaskRow {
             id: t.id.0,
             key: format!("#{}", t.id.0),
             title: t.title.clone(),
             project: self.project_name(t),
             state: state_name(t.state).to_string(),
-            activity: self
-                .d
-                .queued_wait_text(self.w, t)
-                .unwrap_or_else(|| crate::http::activity_text(&t.activity)),
+            activity,
             why_waiting: self.why_waiting(t),
             wait: self
                 .wait_view
@@ -3718,6 +3729,7 @@ fn member_standing(phase: &str, task: u64, landed: &[u64], parked: &[u64]) -> St
             "merged" => "integrating",
             "verifying" => "verifying",
             "red" => "verifying, red batch",
+            "fixing" => "fixing forward",
             "promoting" => "pushing",
             "landed" => "landed",
             _ => "forming",
@@ -3868,6 +3880,7 @@ fn batch_phase(phase: &str) -> (u32, &'static str) {
     match phase {
         "merged" => (1, "integrating"),
         "verifying" | "red" => (2, "running suites"),
+        "fixing" => (3, "fixing forward"),
         "promoting" => (3, "pushing"),
         "landed" => (LANDING_PHASES, "landed"),
         _ => (0, "forming"),

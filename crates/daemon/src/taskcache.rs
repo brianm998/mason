@@ -233,10 +233,25 @@ pub fn prune_task_objects(d: &Daemon, p: &ProjectCfg, task: u64, now_ms: u64) {
     }
 }
 
-/// A build directory whose `deps` entry (the directory's own size, from one `stat`) is over this
-/// many bytes is renamed aside before the build. A task's is about 0.5 MB (15k entries); the ones
-/// that stalled every compile on 2026-11-17 were 12.9 to 24.9 MB (390k to 750k entries).
-pub const DEPS_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
+/// The hard bound: a build directory whose `deps` entry (the directory's own size, from one
+/// `stat`) is over this many bytes is renamed aside before the build, without being listed. At or
+/// under it the directory is listed and its stale object sets are pruned ([`stale_objects`]).
+///
+/// Measured on node marmot on 2026-12-15 (`stat` and `ls` only): a directory entry costs 32 bytes
+/// per file, so the size is 32 times the entry count. The `deps` of its twelve landing slots, which
+/// build the whole workspace with every test binary, held 9.6k to 106k entries (0.3 to 3.4 MB),
+/// 94 to 98% of them `.rcgu.o`. The three slots measured in full had 11.9k, 5.2k and 4.8k stale
+/// entries (19%, 30% and 12%): pruning takes a 2.4 MB directory to about 2.0 MB, so most of the
+/// size is the live set and no prune can bring it under a 2 MB limit. A task's is about 0.5 MB
+/// (15k entries). The earlier 2 MB limit therefore renamed a landing slot's live build aside on
+/// 11 of the landing runs logged between 2026-11-26 and 2026-12-15 (2.2 to 5.5 MB), and each of
+/// those compiled the whole workspace from scratch.
+///
+/// The ones that stalled every compile on 2026-11-17 were 12.9 to 24.9 MB (390k to 750k entries).
+/// 8 MB (about 250k entries) is 2.4 times the largest live set measured and 1.6 times under the
+/// smallest stalled one, so the one listing a prune needs stays below the size that was seen to
+/// stall.
+pub const DEPS_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The size of `<dir>/debug/deps` as the directory's own entry reports it, never by listing it.
 /// `None` when there is no such directory.
@@ -251,7 +266,7 @@ pub fn deps_size(dir: &Path) -> Option<u64> {
 pub enum Prepared {
     /// Nothing there yet.
     Absent,
-    /// Within the limit; this many stale object files were removed.
+    /// At or under the bound; this many stale object files were removed.
     Pruned(usize),
     /// Over the limit: renamed to this path, to be removed in the background.
     RenamedAside { size: u64, aside: PathBuf },
@@ -261,8 +276,10 @@ pub enum Prepared {
 /// size (tests give a fake), `remove` is called once with the renamed directory (it must not
 /// block).
 ///
-/// Over [`DEPS_LIMIT_BYTES`] the directory is renamed aside and not listed at all: listing it is
-/// the call that stalls. Otherwise its stale object sets are pruned ([`stale_objects`]).
+/// Over [`DEPS_LIMIT_BYTES`] (the hard bound) the directory is renamed aside and not listed at
+/// all: listing it is the call that stalls. Otherwise its stale object sets are pruned
+/// ([`stale_objects`]), whatever its size: a full-workspace build's live set is most of a size
+/// above 2 MB, and renaming it aside would only make the next build cold.
 pub fn prepare_dir(
     dir: &Path,
     now_ms: u64,
@@ -1066,6 +1083,125 @@ mod tests {
         // Nothing there: nothing to do and nothing removed.
         let r = prepare_dir(&dir, 100, DEPS_LIMIT_BYTES, &|_| None, &mut |_| panic!());
         assert_eq!(r, Prepared::Absent);
+    }
+
+    const H: u64 = 3600 * 1000;
+
+    fn names(deps: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(deps)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A full-workspace landing slot's live `deps` was 2.2 to 3.4 MB: that size is pruned, never
+    /// renamed aside, and nothing is handed to the background removal.
+    #[test]
+    fn a_two_point_four_megabyte_directory_is_pruned_not_renamed() {
+        let t = tempfile::tempdir().unwrap();
+        let now = 10 * 24 * H;
+        let dir = t.path().join("mason-slot-2");
+        let deps = dir.join("debug").join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        touch(&deps, "mason_core-aaaa.1.rcgu.o", now - 5 * H);
+        touch(&deps, "mason_core-bbbb.1.rcgu.o", now - H);
+        let r = prepare_dir(
+            &dir,
+            now,
+            DEPS_LIMIT_BYTES,
+            &|_| Some(2_400_000),
+            &mut |_| panic!("a 2.4 MB directory is not removed"),
+        );
+        assert_eq!(r, Prepared::Pruned(1));
+        assert!(dir.exists());
+        assert_eq!(names(&deps), ["mason_core-bbbb.1.rcgu.o"]);
+    }
+
+    /// The bound itself is still listed and pruned; one byte over is renamed with every file
+    /// untouched, so nothing was listed or pruned in it (a prune would have removed the old set).
+    #[test]
+    fn over_the_hard_bound_is_renamed_without_a_prune_and_at_it_is_pruned() {
+        let t = tempfile::tempdir().unwrap();
+        let now = 10 * 24 * H;
+        let mk = |name: &str| {
+            let deps = t.path().join(name).join("debug").join("deps");
+            std::fs::create_dir_all(&deps).unwrap();
+            touch(&deps, "foo-aaaa.1.rcgu.o", now - 5 * H);
+            touch(&deps, "foo-bbbb.1.rcgu.o", now - H);
+            deps
+        };
+        let at = mk("at");
+        let r = prepare_dir(
+            at.parent().unwrap().parent().unwrap(),
+            now,
+            DEPS_LIMIT_BYTES,
+            &|_| Some(DEPS_LIMIT_BYTES),
+            &mut |_| panic!("not over the bound"),
+        );
+        assert_eq!(r, Prepared::Pruned(1));
+        let over = mk("over");
+        let mut removed = vec![];
+        let r = prepare_dir(
+            over.parent().unwrap().parent().unwrap(),
+            now,
+            DEPS_LIMIT_BYTES,
+            &|_| Some(DEPS_LIMIT_BYTES + 1),
+            &mut |p| removed.push(p),
+        );
+        let Prepared::RenamedAside { aside, .. } = r else {
+            panic!("{r:?}");
+        };
+        assert_eq!(removed, std::slice::from_ref(&aside));
+        assert_eq!(
+            names(&aside.join("debug/deps")),
+            ["foo-aaaa.1.rcgu.o", "foo-bbbb.1.rcgu.o"]
+        );
+    }
+
+    /// Pruning a directory in the size range the old limit renamed keeps the newest set of every
+    /// crate, its rlib and anything that is not an object, and removes only older sets.
+    #[test]
+    fn pruning_a_large_live_directory_keeps_the_newest_set() {
+        let t = tempfile::tempdir().unwrap();
+        let now = 10 * 24 * H;
+        let dir = t.path().join("mason-slot-1");
+        let deps = dir.join("debug").join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        for c in ["a", "b", "c"] {
+            for n in 0..5 {
+                touch(&deps, &format!("{c}-old.{n}.rcgu.o"), now - 9 * H);
+                touch(&deps, &format!("{c}-new.{n}.rcgu.o"), now - 2 * H);
+            }
+            touch(&deps, &format!("lib{c}-new.rlib"), now - 2 * H);
+        }
+        // A set written within the grace period is not stale yet, and neither is its crate's
+        // previous one.
+        touch(&deps, "d-old.0.rcgu.o", now - 2 * H);
+        touch(&deps, "d-new.0.rcgu.o", now - 1000);
+        let r = prepare_dir(
+            &dir,
+            now,
+            DEPS_LIMIT_BYTES,
+            &|_| Some(3_400_000),
+            &mut |_| panic!("not over the bound"),
+        );
+        assert_eq!(r, Prepared::Pruned(15));
+        let left = names(&deps);
+        assert_eq!(left.len(), 15 + 3 + 2);
+        assert!(left
+            .iter()
+            .all(|f| !f.contains("-old.") || f.starts_with('d')));
+        assert!(left.contains(&"libb-new.rlib".to_string()));
+    }
+
+    /// The bound sits between what a full-workspace build holds live (3.4 MB, measured) and
+    /// what stalled compiles (12.9 MB).
+    #[test]
+    fn the_bound_is_above_a_live_workspace_and_below_a_stall() {
+        const { assert!(DEPS_LIMIT_BYTES > 3_400_000 * 2) };
+        const { assert!(DEPS_LIMIT_BYTES < 12_900_000) };
     }
 
     #[test]

@@ -347,6 +347,14 @@ min_tests = 1
 # names this level, so only the landing tier runs it.
 level = "landing"
 
+# Optional mechanical repair for the lint suite. Only the landing fix rung invokes it.
+[suite.lint-fix]
+command = "cargo fmt --all && cargo clippy --fix --allow-dirty --workspace --all-targets && echo 'lint fix complete'"
+parser = "regex"
+pass_regex = '^lint fix complete$'
+min_tests = 1
+level = "landing"
+
 # The Windows build before landing (#2648): Unix-only APIs (`std::os::unix`, `/dev/urandom`) compiled on
 # the Linux and macOS suites and broke CI/windows and the release's windows-package job after the push
 # (#1723, #2047, #2060, #2068, #2162, #2559, #2605, #2618, #2633). `cargo check` only, no tests, on a
@@ -357,7 +365,9 @@ level = "landing"
 command = "cargo check --workspace --all-targets"
 timeout = "40m"
 parser = "regex"
-pass_regex = '^$'
+# A clean check prints one `Finished` line and nothing blank: '^$' matched nothing, so every
+# green Windows compile was judged vacuous (red). Named by the capture so the case keeps one name.
+pass_regex = '^\s*(Finished) '
 fail_regex = '^error'
 min_tests = 1
 # No binding names this level, so only the landing tier runs it, as with `lint`.
@@ -434,6 +444,7 @@ when = ["development", "test_step"]
 "scripts/install.sh" = []
 "scripts/rustdoc-bootstrap.sh" = ["cargo-workspace"]
 "scripts/test-parallel.py" = ["cargo-workspace"]
+"scripts/rerun-failed.py" = ["cargo-workspace"]
 # The shard runner behind shard_command (s729/#722); cargo test runs through it.
 "scripts/test-shard.py" = ["cargo-workspace"]
 "scripts/spike/**" = []

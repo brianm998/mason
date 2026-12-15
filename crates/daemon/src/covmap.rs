@@ -20,11 +20,6 @@ use std::sync::OnceLock;
 
 pub use crate::covtext::hash_text;
 
-/// A map older than this is not used (seconds). Each map is made at a commit, with every test
-/// either measured there or carried over from an older map with its functions unchanged, so a
-/// map is as good as its age says (the daemon asks for a new one every day while sources change).
-pub const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
-
 /// The file format this code writes. A file with no `version=` line is the `it`-only format of
 /// before decision 1655 (version 1): it decodes as a map that covers `mason-daemon/it` and
 /// nothing else.
@@ -44,11 +39,16 @@ pub fn file_in(dir: &Path) -> PathBuf {
     dir.join("covmap.kv")
 }
 
-/// The map file's usable contents now: present, readable and not older than [`MAX_AGE_SECS`].
+/// The map file's usable contents now: present and readable, whatever its age. Staleness is
+/// judged per test (function and file hashes), so age adds only a cliff; an old map raises
+/// [`stale_alert`] instead (decision 2618, which amends the 7-day age).
 pub fn load_fresh(now_secs: u64) -> Option<CoverageMap> {
-    let text = std::fs::read_to_string(file_in(DIR.get()?)).ok()?;
-    let m = CoverageMap::decode(&text)?;
-    (now_secs.saturating_sub(m.made_at) <= MAX_AGE_SECS).then_some(m)
+    load_from(DIR.get()?, now_secs)
+}
+
+fn load_from(dir: &Path, _now_secs: u64) -> Option<CoverageMap> {
+    let text = std::fs::read_to_string(file_in(dir)).ok()?;
+    CoverageMap::decode(&text)
 }
 
 /// The id of a test binary: `pkg/lib` (unit tests of the library), `pkg/bin:name` (of a binary),
@@ -536,9 +536,16 @@ pub fn key_name(key: &str) -> &str {
     key.rsplit_once("::").map_or(key, |(_, n)| n)
 }
 
-/// The bare function name in a mangled symbol (legacy `_ZN..E` or v0 `_R..`): the last
-/// length-prefixed identifier that is not the hash or a closure marker. `None` if there is none.
+/// The bare function name in a mangled symbol. A legacy `_ZN..E` symbol gives its last
+/// length-prefixed identifier that is not the hash or a closure marker (`None` if there is none).
+/// A v0 `_R..` symbol is read by its grammar and gives the name that follows `fn` in the source
+/// (see `v0_fn_name`); one that cannot be read gives the whole symbol, which no source function
+/// has as a name, so the tests that ran it stay stale instead of losing the link. Anything else
+/// gives `None`.
 pub fn bare_fn_name(sym: &str) -> Option<String> {
+    if sym.starts_with("_R") {
+        return Some(v0_fn_name(sym).unwrap_or_else(|| sym.to_string()));
+    }
     let b = sym.as_bytes();
     let mut idents: Vec<String> = vec![];
     let mut i;
@@ -553,38 +560,6 @@ pub fn bare_fn_name(sym: &str) -> Option<String> {
             idents.push(sym.get(i..i + n)?.to_string());
             i += n;
         }
-    } else if sym.starts_with("_R") {
-        i = 2;
-        while i < b.len() {
-            if b[i].is_ascii_digit() {
-                let mut n = 0usize;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    n = n * 10 + (b[i] - b'0') as usize;
-                    i += 1;
-                }
-                if b.get(i) == Some(&b'_') {
-                    i += 1;
-                }
-                match sym.get(i..i + n) {
-                    Some(id) => idents.push(id.to_string()),
-                    None => break,
-                }
-                i += n;
-            } else if b[i] == b's' {
-                // A disambiguator: `s<base62>_`.
-                let mut j = i + 1;
-                while j < b.len() && b[j].is_ascii_alphanumeric() {
-                    j += 1;
-                }
-                i = if b.get(j) == Some(&b'_') {
-                    j + 1
-                } else {
-                    i + 1
-                };
-            } else {
-                i += 1;
-            }
-        }
     } else {
         return None;
     }
@@ -593,6 +568,313 @@ pub fn bare_fn_name(sym: &str) -> Option<String> {
             id.len() == 17 && id.starts_with('h') && id[1..].bytes().all(|c| c.is_ascii_hexdigit());
         !hash && !id.contains('$') && !id.contains("closure") && !id.is_empty()
     })
+}
+
+/// The most nested paths, types and backrefs `V0` follows, and the most steps it takes: a
+/// backref may only point back, but a chain of them can still multiply the work.
+const V0_MAX_DEPTH: usize = 128;
+const V0_MAX_STEPS: usize = 20_000;
+
+/// The byte range of a name in a symbol.
+type Span = (usize, usize);
+
+/// A reader of the v0 symbol grammar (`_R<path>`), only far enough to find the function.
+struct V0<'a> {
+    b: &'a [u8],
+    i: usize,
+    steps: usize,
+}
+
+impl V0<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let c = self.peek()?;
+        self.i += 1;
+        Some(c)
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        let hit = self.peek() == Some(c);
+        if hit {
+            self.i += 1;
+        }
+        hit
+    }
+
+    /// One more nested item: `None` past the depth or step limit.
+    fn enter(&mut self, depth: usize) -> Option<()> {
+        self.steps += 1;
+        (depth < V0_MAX_DEPTH && self.steps < V0_MAX_STEPS).then_some(())
+    }
+
+    /// `<decimal-number>`: `0`, or a digit 1-9 and more digits.
+    fn decimal(&mut self) -> Option<usize> {
+        let first = self.next()?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut n = usize::from(first - b'0');
+        if first != b'0' {
+            while let Some(c) = self.peek().filter(u8::is_ascii_digit) {
+                n = n.checked_mul(10)?.checked_add(usize::from(c - b'0'))?;
+                self.i += 1;
+            }
+        }
+        Some(n)
+    }
+
+    /// `<base-62-number>`: `_` is 0, otherwise the value plus 1.
+    fn base62(&mut self) -> Option<usize> {
+        let mut n = 0usize;
+        if self.eat(b'_') {
+            return Some(0);
+        }
+        loop {
+            let c = self.next()?;
+            let d = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'z' => c - b'a' + 10,
+                b'A'..=b'Z' => c - b'A' + 36,
+                b'_' => return n.checked_add(1),
+                _ => return None,
+            };
+            n = n.checked_mul(62)?.checked_add(usize::from(d))?;
+        }
+    }
+
+    /// `<undisambiguated-identifier>`: its bytes (a punycode one raw).
+    fn bare_ident(&mut self) -> Option<Span> {
+        self.eat(b'u');
+        let n = self.decimal()?;
+        self.eat(b'_');
+        let start = self.i;
+        let end = start.checked_add(n).filter(|e| *e <= self.b.len())?;
+        self.i = end;
+        Some((start, end))
+    }
+
+    /// `<identifier>`: an optional `s<base-62>_` disambiguator, then the name.
+    fn ident(&mut self) -> Option<Span> {
+        if self.eat(b's') {
+            self.base62()?;
+        }
+        self.bare_ident()
+    }
+
+    /// `<impl-path>`: an optional disambiguator, then a path.
+    fn impl_path(&mut self, depth: usize) -> Option<()> {
+        if self.eat(b's') {
+            self.base62()?;
+        }
+        self.path(depth).map(drop)
+    }
+
+    /// A `B<base-62>_` backref: `f` reads what it points at. It must point before the `B`.
+    fn backref<T>(
+        &mut self,
+        at: usize,
+        depth: usize,
+        f: fn(&mut Self, usize) -> Option<T>,
+    ) -> Option<T> {
+        let target = self.base62()?.checked_add(2)?;
+        if target >= at {
+            return None;
+        }
+        let back = std::mem::replace(&mut self.i, target);
+        let r = f(self, depth + 1);
+        self.i = back;
+        r
+    }
+
+    /// `<path>`: the name of the function it ends in, if it ends in one. `Some(None)` is a
+    /// path that reads fine but names no function (a crate, a type, an impl).
+    fn path(&mut self, depth: usize) -> Option<Option<Span>> {
+        self.enter(depth)?;
+        let at = self.i;
+        match self.next()? {
+            b'C' => {
+                self.ident()?;
+                Some(None)
+            }
+            b'M' => {
+                self.impl_path(depth + 1)?;
+                self.ty(depth + 1)?;
+                Some(None)
+            }
+            b'X' => {
+                self.impl_path(depth + 1)?;
+                self.ty(depth + 1)?;
+                self.path(depth + 1)?;
+                Some(None)
+            }
+            b'Y' => {
+                self.ty(depth + 1)?;
+                self.path(depth + 1)?;
+                Some(None)
+            }
+            b'N' => {
+                let ns = self.next().filter(u8::is_ascii_alphabetic)?;
+                let parent = self.path(depth + 1)?;
+                let id = self.ident()?;
+                Some(match ns {
+                    // A fn or method, or a static.
+                    b'v' => Some(id).filter(|(s, e)| s < e),
+                    // A closure, shim or the like belongs to the function around it.
+                    b'A'..=b'Z' => parent,
+                    _ => None,
+                })
+            }
+            b'I' => {
+                let name = self.path(depth + 1)?;
+                while self.peek()? != b'E' {
+                    self.generic_arg(depth + 1)?;
+                }
+                self.i += 1;
+                Some(name)
+            }
+            b'B' => self.backref(at, depth, Self::path),
+            _ => None,
+        }
+    }
+
+    fn generic_arg(&mut self, depth: usize) -> Option<()> {
+        self.enter(depth)?;
+        match self.peek()? {
+            b'L' => {
+                self.i += 1;
+                self.base62().map(drop)
+            }
+            b'K' => {
+                self.i += 1;
+                self.constant(depth + 1)
+            }
+            _ => self.ty(depth + 1),
+        }
+    }
+
+    /// `<const>`: a typed value, `p`, or a backref.
+    fn constant(&mut self, depth: usize) -> Option<()> {
+        self.enter(depth)?;
+        let at = self.i;
+        match self.peek()? {
+            b'p' => {
+                self.i += 1;
+                Some(())
+            }
+            b'B' => {
+                self.i += 1;
+                self.backref(at, depth, Self::constant)
+            }
+            _ => {
+                self.ty(depth + 1)?;
+                self.eat(b'n');
+                while self.peek()?.is_ascii_digit() || matches!(self.peek()?, b'a'..=b'f') {
+                    self.i += 1;
+                }
+                self.eat(b'_').then_some(())
+            }
+        }
+    }
+
+    fn lifetime(&mut self) -> Option<()> {
+        self.eat(b'L').then_some(())?;
+        self.base62().map(drop)
+    }
+
+    fn types_until_e(&mut self, depth: usize) -> Option<()> {
+        while self.peek()? != b'E' {
+            self.ty(depth)?;
+        }
+        self.i += 1;
+        Some(())
+    }
+
+    /// `<type>`.
+    fn ty(&mut self, depth: usize) -> Option<()> {
+        self.enter(depth)?;
+        let at = self.i;
+        let d = depth + 1;
+        match self.peek()? {
+            // Basic types; `s` is `i16` here, not a disambiguator.
+            b'a'..=b'f' | b'h' | b'i' | b'j' | b'l'..=b'p' | b's'..=b'v' | b'x'..=b'z' => {
+                self.i += 1;
+                Some(())
+            }
+            b'C' | b'M' | b'X' | b'Y' | b'N' | b'I' => self.path(d).map(drop),
+            b'B' => {
+                self.i += 1;
+                self.backref(at, depth, Self::ty)
+            }
+            b'A' => {
+                self.i += 1;
+                self.ty(d)?;
+                self.constant(d)
+            }
+            b'S' | b'P' | b'O' => {
+                self.i += 1;
+                self.ty(d)
+            }
+            b'T' => {
+                self.i += 1;
+                self.types_until_e(d)
+            }
+            b'R' | b'Q' => {
+                self.i += 1;
+                if self.peek()? == b'L' {
+                    self.lifetime()?;
+                }
+                self.ty(d)
+            }
+            b'F' => {
+                self.i += 1;
+                if self.eat(b'G') {
+                    self.base62()?;
+                }
+                self.eat(b'U');
+                if self.eat(b'K') && !self.eat(b'C') {
+                    self.bare_ident()?;
+                }
+                self.types_until_e(d)?;
+                self.ty(d)
+            }
+            b'D' => {
+                self.i += 1;
+                if self.eat(b'G') {
+                    self.base62()?;
+                }
+                while self.peek()? != b'E' {
+                    self.path(d)?;
+                    while self.eat(b'p') {
+                        self.bare_ident()?;
+                        self.ty(d)?;
+                    }
+                }
+                self.i += 1;
+                self.lifetime()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The function a v0 symbol (`_R` and a path) is for, as the source names it after `fn`:
+/// the identifier of a `Nv` path, or for a closure, shim or generic instantiation the function
+/// it belongs to. `None` if the symbol cannot be read by the grammar, or names no function.
+fn v0_fn_name(sym: &str) -> Option<String> {
+    let mut p = V0 {
+        b: sym.as_bytes(),
+        i: 2,
+        steps: 0,
+    };
+    // An encoding version, if any, comes before the path; a path never starts with a digit.
+    if p.peek()?.is_ascii_digit() {
+        p.decimal()?;
+    }
+    let (s, e) = p.path(0)??;
+    sym.get(s..e).map(str::to_string)
 }
 
 /// What one `llvm-cov export` (JSON) says a run executed: the `path::fn` keys of every function
@@ -1217,7 +1499,9 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         None => BTreeSet::new(),
     };
     let to_run_all: Vec<String> = all.into_iter().filter(|k| !carried.contains(k)).collect();
-    let tests = shard_of(&to_run_all, j.shard);
+    let (tests, unmeasured): (Vec<String>, Vec<String>) = shard_of(&to_run_all, j.shard)
+        .into_iter()
+        .partition(|k| !not_measured(k));
     (j.say)(&format!(
         "shard {}/{}: {} tests to run of {}, {} carried over",
         j.shard.0,
@@ -1254,11 +1538,10 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         // run and loses every result of the shard (2026-12-06: 400 of 419 measured, then nothing,
         // and no map since 2026-12-05). One killed here is left out, so it stays pending and
         // selection always runs it.
-        if crate::exitcov_job::run_limited(&mut c, std::time::Duration::from_secs(TEST_LIMIT_SECS))?
-            .is_none()
-        {
+        let limit = test_limit_secs();
+        if run_test_limited(&mut c, std::time::Duration::from_secs(limit), n)?.is_none() {
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("over {TEST_LIMIT_SECS} s, killed"));
+            return Err(format!("over {limit} s, killed"));
         }
         let reads = if strace {
             std::fs::read_to_string(dir.join("strace.txt"))
@@ -1312,6 +1595,8 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         ));
     }
     assemble(&mut map, &tests, &done, &cur);
+    // Left pending on purpose: selection always runs them.
+    map.pending.extend(unmeasured);
     // Every Rust file the map should know, with its residue as it stands at this commit.
     for f in tracked_list.iter().filter(|f| f.ends_with(".rs")) {
         if let Some(h) = cur.residue(f) {
@@ -1475,6 +1760,124 @@ const BUDGET_SECS: u64 = 85 * 60;
 /// and stays pending, which selection always runs.
 pub const TEST_LIMIT_SECS: u64 = 900;
 
+/// Tests the job does not measure: they stay pending, which selection always runs. The 27 tests
+/// of `exit_runner_budget` each run the whole exit-script runner in a throwaway repository under
+/// `strace -f`, and 3 to 19 of them per run went past the per-test limit (2026-12-10, 12-14), a
+/// quarter hour each. Their cause was not found (decision 2618); until it is, they are left out
+/// rather than measured without `strace`, because empty reads would let a change to a file they
+/// open go unselected.
+fn not_measured(key: &str) -> bool {
+    split_key(key).is_some_and(|(bin, _)| bin == "mason-daemon/exit_runner_budget")
+}
+
+/// The per-test limit now: [`TEST_LIMIT_SECS`], or `MASON_COVMAP_TEST_LIMIT_SECS` (tests).
+fn test_limit_secs() -> u64 {
+    std::env::var("MASON_COVMAP_TEST_LIMIT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(TEST_LIMIT_SECS)
+}
+
+/// The environment variable that marks every process a measured test started (inherited by its
+/// descendants, also by those that moved to a session of their own). Its value is
+/// `<job pid>-<test number>`.
+const TAG_VAR: &str = "MASON_COVMAP_TAG";
+
+/// The group leaders of the tests that are running now, so the job can end them before it exits.
+static LIVE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Pids of processes (Linux: `/proc`) whose environment carries `MASON_COVMAP_TAG` starting with
+/// `prefix`: what a test left running even after it moved a child to a new session and exited.
+fn tagged_pids(prefix: &str) -> Vec<u32> {
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return vec![];
+    };
+    let want = format!("{TAG_VAR}={prefix}");
+    let me = std::process::id();
+    rd.flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+        .filter(|pid| *pid != me)
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|b| {
+                b.split(|c| *c == 0)
+                    .any(|kv| kv.starts_with(want.as_bytes()))
+            })
+        })
+        .collect()
+}
+
+/// End everything a test started: its group, every process found under it (also those in a new
+/// session, noted in `snap` while they had a parent in the tree) and every process tagged with
+/// `prefix`. Children are found with `ps` (`pgrep -P` where it exists is the same walk).
+fn sweep(snap: &mut mason_platform::process::TreeSnapshot, group: u32, prefix: &str) {
+    use mason_platform::process::{signal_group, signal_process, Signal};
+    snap.refresh();
+    let _ = signal_group(group, Signal::Kill);
+    snap.signal(Signal::Kill);
+    for pid in tagged_pids(prefix) {
+        let _ = signal_process(pid, Signal::Kill);
+    }
+}
+
+/// Run one measured test to its end or `limit`. `Some(code)`: it ended; `None`: it was over the
+/// limit and was killed. Either way nothing it started is left running afterwards: the group,
+/// the descendants noted while it ran and anything tagged with its number are killed (a test
+/// that moved a child to a session of its own got away from the group kill alone, and a child
+/// that outlived it held the shard job open until the runner's limit, 2026-12-14).
+fn run_test_limited(
+    cmd: &mut Command,
+    limit: std::time::Duration,
+    n: usize,
+) -> Result<Option<i32>, String> {
+    use mason_platform::process::{signal_group, spawn_group, Signal, TreeSnapshot};
+    let prefix = format!("{}-{n}", std::process::id());
+    cmd.env(TAG_VAR, &prefix);
+    let mut child = spawn_group(cmd).map_err(|e| e.to_string())?;
+    let pid = child.id();
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+    let mut snap = TreeSnapshot::take(pid, &[]);
+    let end = std::time::Instant::now() + limit;
+    let mut last_look = std::time::Instant::now();
+    let r = loop {
+        match child.try_wait() {
+            Err(e) => break Err(e.to_string()),
+            Ok(Some(st)) => break Ok(st.code()),
+            Ok(None) if std::time::Instant::now() >= end => {
+                snap.refresh();
+                let _ = signal_group(pid, Signal::Kill);
+                let _ = child.kill();
+                let _ = child.wait();
+                break Ok(None);
+            }
+            Ok(None) => {
+                if last_look.elapsed() >= std::time::Duration::from_secs(1) {
+                    snap.refresh();
+                    last_look = std::time::Instant::now();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    };
+    sweep(&mut snap, pid, &prefix);
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| *p != pid);
+    r
+}
+
+/// Kill the group of every test still running and everything tagged by this job (the job is
+/// about to exit).
+fn end_tests() {
+    let live: Vec<u32> = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    for g in live {
+        let _ = mason_platform::process::signal_group(g, mason_platform::process::Signal::Kill);
+    }
+    for pid in tagged_pids(&format!("{}-", std::process::id())) {
+        let _ = mason_platform::process::signal_process(pid, mason_platform::process::Signal::Kill);
+    }
+}
+
 /// `masond covmap-job`: make the map of the checkout in the current directory, or one shard of it
 /// (`MASON_SHARD`, `MASON_SHARDS`), and write it to [`results_name`]. The commit comes from
 /// `MASON_COVMAP_COMMIT` (the runner's checkout is a snapshot commit, not the base tip). Returns
@@ -1522,9 +1925,12 @@ pub fn job_main() -> i32 {
         shard: (shard, shards),
         say: &|l| eprintln!("covmap-job: {l}"),
     });
-    match r {
+    let code = match r {
         Ok(m) => match std::fs::write(cwd.join(results_name(shard)), m.encode()) {
-            Ok(()) => 0,
+            Ok(()) => {
+                eprintln!("covmap-job: shard {shard} wrote {}", results_name(shard));
+                0
+            }
             Err(e) => {
                 eprintln!("covmap-job: cannot write {}: {e}", results_name(shard));
                 1
@@ -1534,7 +1940,11 @@ pub fn job_main() -> i32 {
             eprintln!("covmap-job: {e:?}");
             1
         }
-    }
+    };
+    // The file is written: end the process now, not by returning through whatever a test left
+    // running (a job that outlived its shard held the run to its 2 h limit and lost every shard).
+    end_tests();
+    std::process::exit(code);
 }
 
 /// A map made on GitHub or a node is used only if it is of the commit asked for.
@@ -1587,7 +1997,7 @@ pub fn make_remote(
         Ok(o) => o,
         Err(rm::Fail::Environmental(e)) | Err(rm::Fail::Error(e)) => return Err(e),
     };
-    read_map(out, &site.cwd, want.tip).map(Some)
+    read_map(out, &site.cwd, want.tip, want.shards.max(1)).map(Some)
 }
 
 fn clear_results(cwd: &Path) {
@@ -1649,34 +2059,68 @@ fn log_tail(output: &str, n: usize) -> String {
     format!(": {}", lines[lines.len().saturating_sub(n)..].join(" | "))
 }
 
-/// The map a finished run left in the checkout `cwd`: its shards, put together.
-fn read_map(out: crate::remote::Outcome, cwd: &Path, tip: &str) -> Result<CoverageMap, String> {
+/// The map a finished run left in the checkout `cwd`: its shards, put together. Every shard
+/// file that is there and valid is kept, whatever the run's exit code and whether it was cut at
+/// its limit: a run whose shards measured and whose job then hung still made a map (#2857). A
+/// shard with no usable file is left out (its tests are unknown to the map, so selection runs
+/// them). `Err` only when no file can be read. `asked` is the number of shards the run was
+/// split into, for the log.
+fn read_map(
+    out: crate::remote::Outcome,
+    cwd: &Path,
+    tip: &str,
+    asked: u32,
+) -> Result<CoverageMap, String> {
     let f = match out {
         crate::remote::Outcome::Done(f) => f,
         crate::remote::Outcome::Stopped(_) => return Err("stopped".into()),
     };
-    if f.code != 0 {
-        return Err(format!(
-            "the covmap run exited {}{}",
-            f.code,
-            log_tail(&f.output, 5)
-        ));
-    }
     let files = result_files(cwd);
-    if files.is_empty() {
-        return Err("the covmap run left no covmap-shard-*.kv".to_string());
-    }
     let mut all: Option<CoverageMap> = None;
+    let mut kept = 0u32;
+    let mut first_err: Option<String> = None;
     for p in files {
-        let text =
-            std::fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-        let part = accept(&text, tip)?;
-        match all.as_mut() {
-            Some(m) => m.absorb(&part),
-            None => all = Some(part),
+        let part = std::fs::read_to_string(&p)
+            .map_err(|e| format!("cannot read {}: {e}", p.display()))
+            .and_then(|text| accept(&text, tip));
+        match part {
+            Ok(part) => {
+                kept += 1;
+                match all.as_mut() {
+                    Some(m) => m.absorb(&part),
+                    None => all = Some(part),
+                }
+            }
+            Err(e) => {
+                tracing::warn!("coverage map: {} left out: {e}", p.display());
+                first_err.get_or_insert(e);
+            }
         }
     }
-    all.ok_or_else(|| "no shard result".to_string())
+    match all {
+        Some(m) => {
+            if f.code != 0 || kept < asked {
+                tracing::warn!(
+                    "coverage map: kept {kept} of {asked} shards of a run that ended with code {}{}",
+                    f.code,
+                    if f.timed_out { " (cut at its limit)" } else { "" }
+                );
+            }
+            Ok(m)
+        }
+        None => Err(format!(
+            "{} (0 of {asked} shards kept)",
+            match first_err {
+                Some(e) => e,
+                None if f.code != 0 => format!(
+                    "the covmap run exited {} and left no covmap-shard-*.kv{}",
+                    f.code,
+                    log_tail(&f.output, 5)
+                ),
+                None => "the covmap run left no covmap-shard-*.kv".to_string(),
+            }
+        )),
+    }
 }
 
 /// What the daemon remembers about map runs between passes and restarts (#1618): a run that is
@@ -1693,7 +2137,7 @@ pub struct RunState {
 }
 
 /// Failures in a row that raise an alert.
-pub const ALERT_AFTER: u32 = 3;
+pub const ALERT_AFTER: u32 = 2;
 
 impl RunState {
     pub fn encode(&self) -> String {
@@ -2264,7 +2708,7 @@ fn make_away(
         .map_err(|e| match e {
             crate::remote::Fail::Environmental(e) | crate::remote::Fail::Error(e) => e,
         })
-        .and_then(|out| read_map(out, &wt, want.tip).map(Some)),
+        .and_then(|out| read_map(out, &wt, want.tip, 1).map(Some)),
         None => match crate::remote::site_for(d, project, &wt) {
             Some(site) => {
                 let spec_like = crate::remote::spec_for(
@@ -2973,6 +3417,194 @@ mod tests {
         assert_eq!(bare_fn_name("main"), None);
     }
 
+    /// Symbols `rustc -C symbol-mangling-version=v0 -C instrument-coverage` made for a small
+    /// sample crate (and the std items it instantiates), with the name the source gives each.
+    const V0_REAL: &[(&str, &str)] = &[
+        ("_RNvNtNtCs2I9osUIdZl7_3lib5outer5inner7free_fn", "free_fn"),
+        ("_RNvNtNtCs2I9osUIdZl7_3lib5outer5inner5step2", "step2"),
+        ("_RNvNtNtCs2I9osUIdZl7_3lib5outer5inner7__helper", "_helper"),
+        ("_RNvNtNtCs2I9osUIdZl7_3lib5outer5inner9const_one", "const_one"),
+        ("_RNvMCs2I9osUIdZl7_3libNtB2_3Foo8inherent", "inherent"),
+        ("_RNvMs_Cs2I9osUIdZl7_3libINtB4_3GenNtNtCs8dnTdrJsiec_5alloc6string6StringE10gen_methodB4_", "gen_method"),
+        ("_RNvMs_Cs2I9osUIdZl7_3libINtB4_3GenNtNtCsaLOjE9VYtxK_3std4path7PathBufE10gen_methodB4_", "gen_method"),
+        ("_RINvMs_Cs2I9osUIdZl7_3libINtB5_3GenNtNtCs8dnTdrJsiec_5alloc6string6StringE11gen_genericReEB5_", "gen_generic"),
+        ("_RNvXs0_Cs2I9osUIdZl7_3libNtB5_3FooNtB5_5Speak5speak", "speak"),
+        ("_RNvXs1_Cs2I9osUIdZl7_3libINtNtCs8dnTdrJsiec_5alloc3vec3VecNtNtBs_6string6StringENtB5_5Speak5speak", "speak"),
+        ("_RNvXs2_Cs2I9osUIdZl7_3libNtB5_3FooNtB5_5Shape4area", "area"),
+        ("_RNvYNtCs2I9osUIdZl7_3lib3FooNtB4_5Speak14default_methodB4_", "default_method"),
+        ("_RNvYINtNtCs8dnTdrJsiec_5alloc3vec3VecNtNtB7_6string6StringENtCs2I9osUIdZl7_3lib5Speak14default_methodBX_", "default_method"),
+        ("_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6StringEB2_", "generic_fn"),
+        ("_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCsaLOjE9VYtxK_3std4path7PathBufEB2_", "generic_fn"),
+        ("_RINvCs2I9osUIdZl7_3lib10generic_fnThtEEB2_", "generic_fn"),
+        ("_RINvCs2I9osUIdZl7_3lib10generic_fnAhj3_EB2_", "generic_fn"),
+        ("_RINvCs2I9osUIdZl7_3lib8block_onNCNvB2_8async_fn0EB2_", "block_on"),
+        ("_RNCNvCs2I9osUIdZl7_3lib12closure_user0B3_", "closure_user"),
+        ("_RNCNvCs2I9osUIdZl7_3lib8async_fn0B3_", "async_fn"),
+        ("_RNCNvMs_Cs2I9osUIdZl7_3libINtB6_3GenNtNtCs8dnTdrJsiec_5alloc6string6StringE11gen_closure0B6_", "gen_closure"),
+        ("_RNCNvMs_Cs2I9osUIdZl7_3libINtB6_3GenNtNtCsaLOjE9VYtxK_3std4path7PathBufE11gen_closure0B6_", "gen_closure"),
+        ("_RNvCs2I9osUIdZl7_3lib12closure_user", "closure_user"),
+        ("_RNvCs2I9osUIdZl7_3lib6driver", "driver"),
+        ("_RNvCs2I9osUIdZl7_3lib8async_fn", "async_fn"),
+        ("_RNvNvCs2I9osUIdZl7_3lib8block_on3raw", "raw"),
+        ("_RNvNvNvCs2I9osUIdZl7_3lib8block_on3raw2cl", "cl"),
+        ("_RNvNtCs8dnTdrJsiec_5alloc3fmt6formatCs2I9osUIdZl7_3lib", "format"),
+        ("_RNCNvCs2I9osUIdZl7_3lib6exotic0B3_", "exotic"),
+        ("_RNvCs2I9osUIdZl7_3lib2fp", "fp"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeFG_hRL0_eEhEB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeRDINtNtNtCs6sq8b9ugfBC_4core3ops8function2FnThEEp6OutputhEL_EB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeINtNtCs8dnTdrJsiec_5alloc5boxed3BoxDNtB2_5ShapeNtNtCs6sq8b9ugfBC_4core6marker4SendEL_EEB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeOAhj2_EB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takePAhj2_EB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeQShEB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeuEB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takebEB2_", "take"),
+        ("_RNSNvYNCNvCs2I9osUIdZl7_3lib6exotic0INtNtNtCs6sq8b9ugfBC_4core3ops8function6FnOnceThEE9call_once6vtableB8_", "call_once"),
+        ("_RNvYNCNvCs2I9osUIdZl7_3lib6exotic0INtNtNtCs6sq8b9ugfBC_4core3ops8function6FnOnceThEE9call_onceB6_", "call_once"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeINtNtCs8dnTdrJsiec_5alloc3vec3VecNtNtBL_6string6StringEECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeINtNtCs8dnTdrJsiec_5alloc5boxed3BoxINtNtNtB4_3mem12maybe_uninit11MaybeUninitANtNtBL_6string6Stringj1_EEECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeTmNtNtCs8dnTdrJsiec_5alloc6string6StringBI_BI_BI_EECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeTNtNtCs8dnTdrJsiec_5alloc6string6StringNtNtCsaLOjE9VYtxK_3std4path7PathBufThtEAhj3_EECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeTNtNtCs8dnTdrJsiec_5alloc6string6StringBH_BH_NtNtCsaLOjE9VYtxK_3std4path7PathBufB1p_EECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeDNtCs2I9osUIdZl7_3lib5ShapeNtNtB4_6marker4SendEL_EBJ_", "drop_in_place"),
+        ("_RINvXs_NvMNtCs8dnTdrJsiec_5alloc5sliceSp9to_vec_inhNtB5_10ConvertVec6to_vecNtNtBa_5alloc6GlobalECs2I9osUIdZl7_3lib", "to_vec"),
+        ("_RINvXsl_NtCs6sq8b9ugfBC_4core5arrayhNtB6_14SpecArrayClone5cloneKj3_ECs2I9osUIdZl7_3lib", "clone"),
+        ("_RINvMs2_NtCs6sq8b9ugfBC_4core3fmtNtB6_9Arguments3newKj6_Kj1_ECs2I9osUIdZl7_3lib", "new"),
+        ("_RINvMNtCs6sq8b9ugfBC_4core6optionINtB3_6OptionReE11map_or_elseNtNtCs8dnTdrJsiec_5alloc6string6StringNCNvNtB12_3fmt6format0NvYeNtNtB12_6borrow7ToOwned8to_ownedECs2I9osUIdZl7_3lib", "map_or_else"),
+        ("_RINvYINtNtNtCs6sq8b9ugfBC_4core5slice4iter4IterNtNtCs8dnTdrJsiec_5alloc6string6StringENtNtNtNtBa_4iter6traits8iterator8Iterator8try_foldjNCINvNtNtB1s_8adapters3map12map_try_foldRBJ_jjINtNtBa_6option6OptionjENCNCINvNtBN_3str17join_generic_copyehBJ_E00NvMs9_NtBa_3numj11checked_addE0B2V_ECs2I9osUIdZl7_3lib", "try_fold"),
+        ("_RNCINvNtNtNtCs6sq8b9ugfBC_4core4iter8adapters3map12map_try_foldRNtNtCs8dnTdrJsiec_5alloc6string6StringjjINtNtBa_6option6OptionjENCNCINvNtB14_3str17join_generic_copyehB10_E00NvMs9_NtBa_3numj11checked_addE0Cs2I9osUIdZl7_3lib", "map_try_fold"),
+        ("_RNCNCINvNtCs8dnTdrJsiec_5alloc3str17join_generic_copyehNtNtB8_6string6StringE00Cs2I9osUIdZl7_3lib", "join_generic_copy"),
+        ("_RNvXs_NtCs8dnTdrJsiec_5alloc3strSNtNtB6_6string6StringINtNtB6_5slice4JoinReE4joinCs2I9osUIdZl7_3lib", "join"),
+        ("_RNvXs8_NtCs8dnTdrJsiec_5alloc5boxedINtB5_3BoxNCNvCs2I9osUIdZl7_3lib8async_fn0ENtNtNtCs6sq8b9ugfBC_4core3ops4drop4Drop4dropBL_", "drop"),
+        ("_RNvNvXs2_NtNtCs6sq8b9ugfBC_4core5slice5indexINtNtNtBb_3ops5range5RangejEINtB7_10SliceIndexSpE17get_unchecked_mut18precondition_checkCs2I9osUIdZl7_3lib", "precondition_check"),
+        ("_RNvYNvYeNtNtCs8dnTdrJsiec_5alloc6borrow7ToOwned8to_ownedINtNtNtCs6sq8b9ugfBC_4core3ops8function6FnOnceTReEE9call_onceCs2I9osUIdZl7_3lib", "call_once"),
+        ("_RNvYThtENtNtCs6sq8b9ugfBC_4core5clone5Clone5cloneCs2I9osUIdZl7_3lib", "clone"),
+        ("_RNvMNtCs8dnTdrJsiec_5alloc6stringNtB2_6String3newCs2I9osUIdZl7_3lib", "new"),
+    ];
+
+    #[test]
+    fn v0_symbols_from_a_real_crate_give_the_name_after_fn() {
+        let wrong: Vec<String> = V0_REAL
+            .iter()
+            .filter(|(sym, want)| bare_fn_name(sym).as_deref() != Some(*want))
+            .map(|(sym, want)| format!("{sym}: want {want}, got {:?}", bare_fn_name(sym)))
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_backref_is_an_offset_not_a_length() {
+        // `B4_` reads as "4 bytes", and the old reader took `NtB5_` + the digits after it.
+        assert_eq!(
+            bare_fn_name(
+                "_RNvXs1_Cs2I9osUIdZl7_3libINtNtCs8dnTdrJsiec_5alloc3vec3VecNtNtBs_6string6StringENtB5_5Speak5speak"
+            )
+            .as_deref(),
+            Some("speak")
+        );
+        assert_eq!(
+            bare_fn_name(
+                "_RNvMs_Cs2I9osUIdZl7_3libINtB4_3GenNtNtCs8dnTdrJsiec_5alloc6string6StringE10gen_methodB4_"
+            )
+            .as_deref(),
+            Some("gen_method")
+        );
+    }
+
+    #[test]
+    fn a_generic_instantiation_gives_the_function_not_its_type_argument() {
+        assert_eq!(
+            bare_fn_name(
+                "_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6StringEB2_"
+            )
+            .as_deref(),
+            Some("generic_fn")
+        );
+        assert_eq!(
+            bare_fn_name(
+                "_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCsaLOjE9VYtxK_3std4path7PathBufEB2_"
+            )
+            .as_deref(),
+            Some("generic_fn")
+        );
+    }
+
+    #[test]
+    fn v0_forms_the_sample_does_not_make_are_read_by_the_grammar() {
+        let cases: &[(&str, &str)] = &[
+            // An encoding version after `_R`, and a vendor suffix after the path.
+            ("_R0NvCs1a2b_3lib3foo", "foo"),
+            ("_RNvCs1a2b_3lib3foo.llvm.123456789", "foo"),
+            // Nested closures, and a closure with a disambiguator.
+            ("_RNCNCNvCs1a2b_3lib3foo00B2_", "foo"),
+            ("_RNCNvCs1a2b_3lib3foos_0B2_", "foo"),
+            // An identifier that starts with a digit, and a punycode one: raw, never matching.
+            ("_RNvCs1a2b_3lib4_1abc", "1abc"),
+            ("_RNvCs1a2b_3libu8caf_xyzw", "caf_xyzw"),
+            // Constants and lifetimes among the generic arguments.
+            ("_RINvCs1a2b_3lib3fooKin5_E", "foo"),
+            ("_RINvCs1a2b_3lib3fooKb0_Kj1f_E", "foo"),
+            ("_RINvCs1a2b_3lib3fooKpL_L0_E", "foo"),
+            // A fn pointer and a dyn type in a method's self type.
+            ("_RNvMCs1a2b_3libFUKChEDNtB2_5Shapep4ItemhEL_3foo", "foo"),
+        ];
+        for (sym, want) in cases {
+            assert_eq!(bare_fn_name(sym).as_deref(), Some(*want), "{sym}");
+        }
+    }
+
+    #[test]
+    fn a_v0_symbol_it_cannot_read_keeps_the_whole_symbol_as_its_name() {
+        // Never `None` and never a fragment: a name no source function has keeps the tests that
+        // ran the function stale, where a dropped key would lose the link to it.
+        let bad = [
+            "_R",
+            "_R0",
+            "_RZ",
+            // Cut short at every kind of place.
+            "_RNvCs2I9osUIdZl7_3lib12closure_us",
+            "_RNvCs2I9osUIdZl7_3lib",
+            "_RNvCs2I9osUIdZl",
+            "_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6Strin",
+            "_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6String",
+            "_RNvMCs2I9osUIdZl7_3libNtB2_3Foo",
+            // Tops that name no function.
+            "_RCs2I9osUIdZl7_3lib",
+            "_RNtCs2I9osUIdZl7_3lib3Foo",
+            "_RMCs2I9osUIdZl7_3libNtB2_3Foo",
+            "_RNvCs2I9osUIdZl7_3lib0",
+            // A type tag the grammar does not have.
+            "_RINvCs2I9osUIdZl7_3lib3fooWEB2_",
+            // A backref to itself, forward, to before `_R`, a cycle, and a bad number.
+            "_RB_",
+            "_RNvB9_3foo",
+            "_RNvB_3foo",
+            "_RNvNvB_3foo3bar",
+            "_RNvBz!_3foo",
+        ];
+        for sym in bad {
+            assert_eq!(bare_fn_name(sym).as_deref(), Some(sym), "{sym}");
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_read_to_a_limit_and_then_keeps_the_whole_symbol() {
+        let nested = |n: usize| {
+            format!(
+                "_RINvCs1a2b_3lib3foo{}C3lib{}E",
+                "I".repeat(n),
+                "E".repeat(n)
+            )
+        };
+        assert_eq!(bare_fn_name(&nested(20)).as_deref(), Some("foo"));
+        let deep = nested(3000);
+        assert_eq!(bare_fn_name(&deep), Some(deep));
+    }
+
     #[test]
     fn an_export_gives_the_functions_with_a_count_in_any_rust_file_of_the_workspace() {
         let json = r#"{"data":[{"functions":[
@@ -2987,6 +3619,26 @@ mod tests {
             set(&["crates/c/src/a.rs::foo", "crates/c/tests/b.rs::baz"])
         );
         assert_eq!(files, set(&["crates/c/src/a.rs", "crates/c/tests/b.rs"]));
+    }
+
+    #[test]
+    fn an_export_with_v0_names_gives_the_function_each_names() {
+        let json = r#"{"data":[{"functions":[
+            {"name":"_RNvXs0_Cs2I9osUIdZl7_3libNtB5_3FooNtB5_5Speak5speak","count":1,"filenames":["/w/crates/c/src/a.rs"]},
+            {"name":"_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6StringEB2_","count":3,"filenames":["/w/crates/c/src/a.rs"]},
+            {"name":"_RNCNvCs2I9osUIdZl7_3lib12closure_user0B3_","count":1,"filenames":["/w/crates/c/src/b.rs"]},
+            {"name":"_RNvCs2I9osUIdZl7_3lib4gone","count":0,"filenames":["/w/crates/c/src/b.rs"]},
+            {"name":"_RNvCs2I9osUIdZl7_3lib12closure_us","count":1,"filenames":["/w/crates/c/src/b.rs"]}]}]}"#;
+        let (fns, _) = covered_functions(json, Path::new("/w"));
+        assert_eq!(
+            fns,
+            set(&[
+                "crates/c/src/a.rs::speak",
+                "crates/c/src/a.rs::generic_fn",
+                "crates/c/src/b.rs::closure_user",
+                "crates/c/src/b.rs::_RNvCs2I9osUIdZl7_3lib12closure_us",
+            ])
+        );
     }
 
     #[test]
@@ -3064,10 +3716,15 @@ mod tests {
             );
             assert_eq!(s.alert("mason", Some(0), 2000), None);
         }
-        s.ended(1002, Err("timed out after 118 minutes".into()));
+        s.ended(
+            1002,
+            Err("timed out after 118 minutes (0 of 9 shards kept)".into()),
+        );
         let t = s.alert("mason", Some(1), 1 + 3 * 86_400).unwrap();
         assert!(
-            t.contains("3 times in a row") && t.contains("timed out after 118"),
+            t.contains("2 times in a row")
+                && t.contains("timed out after 118")
+                && t.contains("0 of 9 shards kept"),
             "{t}"
         );
         assert!(t.contains("72h"), "{t}");
@@ -3208,7 +3865,7 @@ mod tests {
             parts: vec![],
             missing: vec![],
         });
-        let m = read_map(done, d.path(), "abc1234def").unwrap();
+        let m = read_map(done, d.path(), "abc1234def", 2).unwrap();
         assert_eq!(m.test_count(), 3);
         // A shard of another commit is refused.
         let bad = crate::remote::Outcome::Done(crate::remote::Finished {
@@ -3225,10 +3882,110 @@ mod tests {
             parts: vec![],
             missing: vec![],
         });
-        assert!(read_map(bad, d.path(), "other")
+        assert!(read_map(bad, d.path(), "other", 2)
             .unwrap_err()
             .contains("not of"));
         clear_results(d.path());
         assert!(result_files(d.path()).is_empty());
+    }
+    fn finished(code: i32, timed_out: bool) -> crate::remote::Outcome {
+        crate::remote::Outcome::Done(crate::remote::Finished {
+            code,
+            signal: if timed_out { 9 } else { 0 },
+            output: String::new(),
+            timed_out,
+            stop: None,
+            ran_ms: None,
+            phase: None,
+            run_s: None,
+            timeout_min: None,
+            ran_on: String::new(),
+            parts: vec![],
+            missing: vec![],
+        })
+    }
+
+    fn shard_map(test: &str) -> CoverageMap {
+        let mut m = CoverageMap {
+            commit: "abc1234def".into(),
+            made_at: 100,
+            version: FORMAT,
+            ..Default::default()
+        };
+        m.insert_test(
+            "c/it",
+            test,
+            &set(&["crates/c/src/a.rs::run"]),
+            &BTreeSet::new(),
+        );
+        m
+    }
+
+    #[test]
+    fn a_run_cut_at_its_limit_keeps_the_shards_that_finished() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(results_name(1)), shard_map("m::a").encode()).unwrap();
+        std::fs::write(d.path().join(results_name(2)), shard_map("m::b").encode()).unwrap();
+        let m = read_map(finished(-1, true), d.path(), "abc1234def", 9).unwrap();
+        assert_eq!(m.test_count(), 2);
+        // One valid file and one corrupt one: the valid one stays.
+        std::fs::write(d.path().join(results_name(2)), "not a map").unwrap();
+        let m = read_map(finished(-1, true), d.path(), "abc1234def", 9).unwrap();
+        assert_eq!(m.test_count(), 1);
+        // None readable: an error that says so.
+        std::fs::write(d.path().join(results_name(1)), "also not").unwrap();
+        let e = read_map(finished(-1, true), d.path(), "abc1234def", 9).unwrap_err();
+        assert!(e.contains("0 of 9 shards kept"), "{e}");
+        clear_results(d.path());
+        let e = read_map(finished(-1, true), d.path(), "abc1234def", 9).unwrap_err();
+        assert!(e.contains("exited -1") && e.contains("0 of 9"), "{e}");
+    }
+
+    #[test]
+    fn a_run_that_exited_non_zero_keeps_the_shard_files_it_left() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(results_name(1)), shard_map("m::a").encode()).unwrap();
+        let m = read_map(finished(1, false), d.path(), "abc1234def", 1).unwrap();
+        assert_eq!(m.test_count(), 1);
+        let stopped = crate::remote::Outcome::Stopped(crate::remote::StopWhy::Gone);
+        assert_eq!(
+            read_map(stopped, d.path(), "abc1234def", 1).unwrap_err(),
+            "stopped"
+        );
+    }
+
+    #[test]
+    fn two_failures_alert_and_a_partial_map_clears_them() {
+        let mut s = RunState::default();
+        s.ended(10, Err("x (0 of 9 shards kept)".into()));
+        assert_eq!(s.alert("mason", Some(0), 20), None);
+        s.ended(11, Err("y (0 of 9 shards kept)".into()));
+        let t = s.alert("mason", Some(0), 20).unwrap();
+        assert!(t.contains("y (0 of 9 shards kept)"), "{t}");
+        let dir = tempfile::tempdir().unwrap();
+        save_state(dir.path(), &s);
+        note(dir.path(), &Made::Partial);
+        let after = load_state(dir.path());
+        assert_eq!(after.failures, 0);
+        assert_eq!(after.alert("mason", Some(0), 20), None);
+    }
+
+    #[test]
+    fn a_map_of_any_age_loads_and_still_raises_the_stale_alert() {
+        let d = tempfile::tempdir().unwrap();
+        let mut m = shard_map("m::a");
+        m.made_at = 1_000_000;
+        std::fs::write(file_in(d.path()), m.encode()).unwrap();
+        let now = m.made_at + 30 * 24 * 3600;
+        let got = load_from(d.path(), now).unwrap();
+        assert_eq!(got.test_count(), 1);
+        assert!(stale_alert(now - got.made_at, 1328, 300).is_some());
+    }
+
+    #[test]
+    fn the_exit_runner_budget_tests_are_not_measured() {
+        assert!(not_measured("mason-daemon/exit_runner_budget/a_test"));
+        assert!(!not_measured("mason-daemon/it/exit_runner_budget::x"));
+        assert!(!not_measured("mason-daemon/lib/covmap::tests::a"));
     }
 }

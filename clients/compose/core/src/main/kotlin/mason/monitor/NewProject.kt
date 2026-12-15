@@ -20,6 +20,8 @@ private fun strings(v: Any?): List<String> = (v as? List<*>)?.mapNotNull { it as
 
 /** The words of the wizard, in one place (the Swift client's, word for word). */
 object NewProjectWords {
+    /** Create's reason while the brief waits for the owner's yes (the agent calls `ready_to_create` only after it). */
+    const val confirmBrief = "Waiting for you to confirm the brief in the chat."
     const val title = "New Project"
     const val menuItem = "New Project…"
     const val pickerEntry = "Start a new project"
@@ -269,8 +271,14 @@ object NewProjectRules {
         if (open.isNotEmpty()) {
             return "Setup step${if (open.size == 1) "" else "s"} ${open.joinToString(", ") { it.n.toString() }} still to pass or skip."
         }
-        if (!ready) return "The agent has not confirmed the brief yet."
+        if (!ready) return NewProjectWords.confirmBrief
         return null
+    }
+
+    /** True when the reason Create is disabled is something the owner must do (shown in the attention colour). */
+    fun createReasonNeedsOwner(ready: Boolean, blocked: Boolean, steps: List<NewProjectStep>, creating: Boolean = false, created: Boolean = false): Boolean {
+        if (created || creating || blocked) return false
+        return whyNotCreate(ready, blocked, steps) != null
     }
 }
 
@@ -308,6 +316,7 @@ data class NewProjectState(
     val canCreate: Boolean
         get() = session != null && NewProjectRules.canCreate(ready, blocked, steps.steps, creating, created != null)
 
+    val createReasonNeedsOwner: Boolean get() = NewProjectRules.createReasonNeedsOwner(ready, blocked, steps.steps, creating, created != null)
     val createDisabledReason: String? get() = NewProjectRules.whyNotCreate(ready, blocked, steps.steps, creating, created != null)
 
     /** Approve acts on the selected tasks, or all that are not filed yet. */
