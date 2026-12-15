@@ -879,6 +879,8 @@ pub fn kinds() -> &'static [&'static str] {
         "step_succeeded",
         "task_filed",
         "task_split",
+        "testing_pause_ended",
+        "testing_pause_started",
         "tick",
         "tracker_edited",
         "undeferred",
