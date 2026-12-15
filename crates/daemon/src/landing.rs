@@ -5218,6 +5218,47 @@ impl Runner {
                                 );
                                 continue;
                             }
+                            let base_fix = !floor
+                                && d.store.freezes().ok().is_some_and(|v| {
+                                    v.iter().any(|f| {
+                                        f.project == self.project().id
+                                            && f.fix_task
+                                                .is_some_and(|t| active.iter().any(|a| a.id == t))
+                                    })
+                                });
+                            if base_fix {
+                                // The batch carries the freeze's own fix: its red is the
+                                // base's red, so judge it on the merged head, not the base.
+                                let r = self.run_alone(
+                                    &def,
+                                    &vr.failing,
+                                    &int_wt,
+                                    &log_dir,
+                                    &format!("b{batch_id}-r{rounds}-merged"),
+                                    false,
+                                    true,
+                                );
+                                red_tests::record(
+                                    &d.store,
+                                    batch_id,
+                                    &r.test_report,
+                                    TestRun::Rerun,
+                                );
+                                if let Some(e) = self.take_service_error() {
+                                    break 'outer Err(e);
+                                }
+                                if r.green {
+                                    note = "the base-fix task's red checks are green on the merged head"
+                                        .to_string();
+                                    vr.green = true;
+                                    resolved = true;
+                                    break;
+                                }
+                                break 'outer Err(format!(
+                                    "batch #{batch_id}: the base-fix task's merged result is still red on: {}",
+                                    red_check_names(&vr)
+                                ));
+                            }
                             if !floor {
                                 let at_base = self.fix_base_reading(
                                     &def, &vr, &batch, &asm, &log_dir, batch_id, rounds,
@@ -5230,7 +5271,7 @@ impl Runner {
                                 }
                                 match at_base {
                                     Ok(Some(true)) => {
-                                        let why = format!("batch #{batch_id}: the failing checks are red on the base alone");
+                                        let why = format!("batch #{batch_id}: the failing checks are red on the base alone: {}", red_check_names(&vr));
                                         self.raise_base(&why, &vr, batch_id, &log_dir);
                                         break 'outer Err(why);
                                     }
@@ -14399,4 +14440,19 @@ mod tests {
         assert_eq!(files, BTreeSet::from(["src/paint.rs".to_string()]));
         assert!(covered_files_of(&map, &["unknown".to_string()]).is_empty());
     }
+}
+
+/// The failing checks of a red run as `suite/test`, plus any failed suite with no named test.
+fn red_check_names(vr: &crate::suites::OverRun) -> String {
+    let mut v: Vec<String> = vr
+        .failing
+        .iter()
+        .flat_map(|(s, ts)| ts.iter().map(move |t| format!("{s}/{t}")))
+        .collect();
+    for s in &vr.failed {
+        if vr.failing.get(s).is_none_or(Vec::is_empty) {
+            v.push(s.clone());
+        }
+    }
+    v.join(", ")
 }
