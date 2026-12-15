@@ -17,3 +17,7 @@ On 2026-12-07 every slot on node marmot held 0.7 to 1.7 million entries in `targ
 ## Not verified
 
 The unit tests of `node_builddirs` and `scripts/exit/s1795.sh` could not be run in the author's session (every `run_check` unit run on the node timed out in its build or in unrelated tests); the build and clippy check passed. The exit test relies on a 120k-entry directory reporting more than 2 MB as its own size, which it checks and reports if the file system differs. The race between the busy-slot check and the rename is not closed by a lock.
+
+## Amendment 2026-12-15: the bound is 8 MB, and every job reports its directories
+
+A node's slot builds the whole workspace, so its live `deps` is 2 to 3.4 MB and the 2 MB limit threw it away on most landing runs (see the amendment to decision 0561: the bound is now 8 MB, pruning applies under it). `node_builddirs::prepare_job` now writes one line per build directory to `prepare.log` and the node's log: the `deps` size before the job and what was done (pruned N and kept, nothing stale and kept, or renamed aside). `scripts/exit/s1795.sh` plants more than 8 MB for the oversized directory. Exit test s2870.
