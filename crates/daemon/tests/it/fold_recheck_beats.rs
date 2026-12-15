@@ -147,20 +147,17 @@ fn a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall() {
     // counts that as activity: no event for ages, but the run answered at `polled`.
     let first: Vec<(TaskId, u64)> = members_in(&w, "verifying")
         .iter()
-        .map(|(t, p)| (*t, p.updated_at_ms))
+        .map(|(t, p)| (*t, p.alive_ms()))
         .collect();
     wait_for("another answered poll of round 1's run", 240, || {
         let m = members_in(&w, "verifying");
         !m.is_empty()
-            && m.iter().all(|(t, p)| {
-                first
-                    .iter()
-                    .any(|(ft, at)| ft == t && p.updated_at_ms > *at)
-            })
+            && m.iter()
+                .all(|(t, p)| first.iter().any(|(ft, at)| ft == t && p.alive_ms() > *at))
     });
     let polled = members_in(&w, "verifying")
         .iter()
-        .map(|(_, p)| p.updated_at_ms)
+        .map(|(_, p)| p.alive_ms())
         .min()
         .unwrap();
     let wd = w.d.world().unwrap();

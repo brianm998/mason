@@ -535,6 +535,34 @@ impl BuildSystemAdapter for CommandCi {
         Ok(parse_status(&out))
     }
 
+    /// A pending answer with a `held: <conclusion> <run id>: <why>` line is a verdict that
+    /// waits although every run is over (#2611): the fake of a GitHub verdict held by its rule.
+    fn verdict_held(
+        &self,
+        run: &str,
+        _git_ref: &str,
+        _floor: u64,
+        _rule: &CiRule,
+    ) -> Result<(CiVerdict, Option<CiHeld>), ApiError> {
+        let out = self.run(&self.status, &[("MASON_RUN", run)])?;
+        let state = parse_status(&out);
+        let held = (state == CiState::Pending)
+            .then(|| {
+                out.lines().find_map(|l| {
+                    let rest = l.trim().strip_prefix("held:")?.trim();
+                    let (head, why) = rest.split_once(':')?;
+                    let mut w = head.split_whitespace();
+                    Some(CiHeld {
+                        conclusion: w.next()?.to_string(),
+                        run: w.next().unwrap_or_default().to_string(),
+                        why: why.trim().to_string(),
+                    })
+                })
+            })
+            .flatten();
+        Ok((CiVerdict::State(state), held))
+    }
+
     /// A pending answer may list its jobs: `running: a, b`, `done: 2` and `queued: 2` lines after
     /// `pending`. Reporting only (the stuck-run alert reads it).
     fn status_detail(&self, run: &str) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
