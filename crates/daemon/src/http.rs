@@ -7057,6 +7057,10 @@ fn forget_uses(d: &Daemon, id: u64) -> Option<std::collections::BTreeMap<String,
 async fn lease_poll(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     use crate::sched::LeaseState;
     let d2 = d.clone();
+    if mason_scheduler::Ledger::epoch_of(id) != d.broker.epoch() {
+        // An id from before this daemon started names nothing here.
+        return Ok(Json(json!({"state": "gone", "stale_epoch": true})));
+    }
     let s = d
         .pool
         .run(move || {
@@ -7144,9 +7148,20 @@ async fn lease_release(
 ) -> Res {
     let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let d2 = d.clone();
-    let (had, resume, stopped) = d
+    let epoch_ok = mason_scheduler::Ledger::epoch_of(id) == d.broker.epoch();
+    if !epoch_ok {
+        // An old client's id from before this daemon started: already released, as far as
+        // this daemon is concerned. Nothing here is touched.
+        return Ok(Json(json!({
+            "released": false, "stale_epoch": true, "resume_task": null, "stopped": null,
+        })));
+    }
+    let closed = d
         .pool
         .run(move || {
+            if d2.broker.external_check_id(id).is_err() {
+                return None;
+            }
             // A command that ran to the end on its own says how long it took (s400).
             if let (Some((cmd, cwd)), Some(ms)) = (run_command(&b), b["ran_ms"].as_u64()) {
                 let (project, key) = run_key(&d2, b["task"].as_u64(), &cmd, &cwd);
@@ -7160,15 +7175,24 @@ async fn lease_release(
             }
             let task = d2.broker.lease_task(id);
             let stopped = d2.broker.take_stopped(id);
-            let had = d2.broker.lease_close(id);
+            let had = match d2.broker.lease_close_external(id) {
+                Ok(had) => had,
+                Err(_) => return None,
+            };
             forget_uses(&d2, id);
             // An agent that gave its session back for the command takes one before the
             // command returns to it (decision 1485).
             let resume = task.filter(|t| d2.resume_after_run(*t)).map(|t| t.0);
-            (had, resume, stopped)
+            Some((had, resume, stopped))
         })
         .await
         .map_err(pool_err)?;
+    let Some((had, resume, stopped)) = closed else {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "that lease is not a `mason run` lease; nothing was released",
+        ));
+    };
     Ok(Json(
         json!({"released": had, "resume_task": resume, "stopped": stopped}),
     ))
