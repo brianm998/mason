@@ -643,6 +643,13 @@ pub(crate) fn run_observed(
         }
         return g.clone().unwrap_or_else(|| Err("no result".into()));
     }
+    // A panic in the collector leaves every joiner waiting for good (#2926): the guard gives
+    // them an error and frees the slot, so the next check of this tree runs again.
+    let mut guard = CollectorGuard {
+        slot: slot.clone(),
+        key: d.cfg.hosts_dir().join(&id),
+        armed: true,
+    };
     let res = collect(d, spec, &id, progress, grant, waiting);
     // A `favor-local` placement stood for this run only (#832).
     if let (Some((t, s)), Some(project)) = (
@@ -682,7 +689,35 @@ pub(crate) fn run_observed(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&d.cfg.hosts_dir().join(&id));
+    guard.armed = false;
     res
+}
+
+/// Ends a run whose collector died: waiters get `Err("collector died")` and the `inflight`
+/// entry goes.
+struct CollectorGuard {
+    slot: Arc<Slot>,
+    key: PathBuf,
+    armed: bool,
+}
+
+impl Drop for CollectorGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        {
+            let mut g = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(Err("collector died".into()));
+            }
+            self.slot.cv.notify_all();
+        }
+        inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
 }
 
 /// Is the step host `id` alive with its command still running?
@@ -2419,5 +2454,45 @@ mod no_runner_wait_tests {
     fn no_runner_wait_is_bounded() {
         assert!(!no_runner_wait_over(Duration::ZERO));
         assert!(no_runner_wait_over(NO_RUNNER_WAIT));
+    }
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_collector_wakes_its_waiters_with_an_error_and_frees_the_slot() {
+        let slot = Arc::new(Slot::default());
+        let key = PathBuf::from("/nonexistent/panic-guard-test-host");
+        inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), slot.clone());
+        let waiter = {
+            let slot = slot.clone();
+            std::thread::spawn(move || {
+                let mut g = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+                while g.is_none() {
+                    g = slot.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                g.clone()
+            })
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = CollectorGuard {
+                slot: slot.clone(),
+                key: key.clone(),
+                armed: true,
+            };
+            panic!("injected collector panic");
+        }));
+        assert!(r.is_err());
+        let got = waiter.join().unwrap();
+        assert!(matches!(got, Some(Err(ref e)) if e == "collector died"));
+        assert!(!inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key));
     }
 }

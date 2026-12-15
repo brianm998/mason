@@ -4029,13 +4029,16 @@ async fn update_start(
     let _ = std::thread::Builder::new()
         .name("update".into())
         .spawn(move || {
-            if let Ok(sha) = crate::update::run(&d2, &req) {
-                if !check {
-                    // Let the answer to `mason update` and any open request leave first.
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    crate::update::drain_and_take_over(&d2, &sha, now);
+            let d3 = d2.clone();
+            crate::update_plan::guard_update(&d3, "update", || {
+                if let Ok(sha) = crate::update::run(&d2, &req) {
+                    if !check {
+                        // Let the answer to `mason update` and any open request leave first.
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        crate::update::drain_and_take_over(&d2, &sha, now);
+                    }
                 }
-            }
+            });
         });
     Ok(Json(json!({"started": true})))
 }
@@ -4851,6 +4854,9 @@ pub fn mark_land_override(
     let flag = match (kind, in_batch) {
         ("force", _) => "force",
         ("land-now", true) => crate::suites::LAND_NOW_RUNNING,
+        // A queued task is given a batch of its own that skips the suites as a running batch
+        // does: lint, the build floor and the freeze still apply (#2819).
+        ("land-now", false) if t.state == State::Landing => crate::suites::LAND_NOW_RUNNING,
         _ => "now",
     };
     // Land now runs the suites again: a red an earlier batch left is not reused.
@@ -4918,6 +4924,59 @@ pub fn mark_land_override(
     })
 }
 
+/// What Land now will do for a task, said plainly: the freeze, a red batch, the batch it waits
+/// for or runs beside, and what still runs (#2819).
+pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
+    let project = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(id)).map(|t| t.project))
+        .and_then(|p| d.project(p).map(|p| p.id.clone()))
+        .unwrap_or_default();
+    let tail = "lint and the build floor still run (on GitHub, waiting for a runner, when no node is free); the stopped suites run after the merge, as debts";
+    if let Some(f) = d
+        .store
+        .freezes()
+        .ok()
+        .and_then(|v| v.into_iter().find(|f| f.project == project))
+    {
+        if f.fix_task != Some(id) {
+            let fix = f.fix_task.map_or(String::new(), |t| format!(" (fix #{t})"));
+            return format!("held: develop is frozen{fix}; only the fix lands");
+        }
+    }
+    let rows = d.store.batches(None, 100_000).unwrap_or_default();
+    let open: Vec<_> = rows
+        .into_iter()
+        .filter(|b| b.project == project && b.finished_at.is_none())
+        .collect();
+    let mine = |b: &mason_store::BatchRow| {
+        b.tasks
+            .split(',')
+            .any(|x| x.trim().parse::<u64>().ok() == Some(id))
+    };
+    if let Some(b) = open.iter().find(|b| mine(b)) {
+        if matches!(b.phase.as_str(), "red" | "parked") {
+            return format!(
+                "the batch #{} is red; Land now cannot land it until the split finds the culprit: the green part lands as the split proves it, otherwise wait for the split",
+                b.id
+            );
+        }
+    }
+    if in_batch {
+        return format!(
+            "marked; the running landing batch stops its remaining testing and lands; {tail}"
+        );
+    }
+    match open.iter().find(|b| !mine(b)) {
+        Some(b) => format!(
+            "marked; its own batch skips the suites and does not wait for batch #{} (it runs beside it, from the current base tip); {tail}",
+            b.id
+        ),
+        None => format!("marked; its own batch starts at once and skips the suites; {tail}"),
+    }
+}
+
 /// Land now (its own batch, without waiting for the window) and force (no
 /// verification, past a freeze). Each is recorded as an override and leaves a
 /// debt; the landing engine reads the mark when the task is in the queue.
@@ -4955,17 +5014,14 @@ async fn land_override(
         binding,
     } = debt;
     let (applied, note) = match (in_batch, kind.as_str()) {
-        (true, "land-now") => (
-            true,
-            "marked; the running landing batch stops its remaining testing and lands (the freeze and the build floor still apply); the stopped tests run after the merge, as debts",
-        ),
+        (_, "land-now") => (true, land_now_outcome(&d, id, in_batch)),
         (true, _) => (
             true,
-            "marked; the running landing batch puts it back in the queue to land alone, without verification, at the marked head; the other members are verified as usual, and the debt stays open",
+            "marked; the running landing batch puts it back in the queue to land alone, without verification, at the marked head; the other members are verified as usual, and the debt stays open".to_string(),
         ),
         _ => (
             true,
-            "marked; the landing engine acts on it when the task is in the landing step, and the debt stays open",
+            "marked; the landing engine acts on it when the task is in the landing step, and the debt stays open".to_string(),
         ),
     };
     // Use the actual write, even if landing has already consumed the mark.
@@ -5016,11 +5072,8 @@ async fn land_now_batch(
                 if task.state != State::Landing {
                     continue;
                 }
-                let flag = if d2.landing.in_batch(TaskId(t)) {
-                    crate::suites::LAND_NOW_RUNNING
-                } else {
-                    "now"
-                };
+                // Queued members too: their batch of one skips the suites (#2819).
+                let flag = crate::suites::LAND_NOW_RUNNING;
                 forget_red_runs(&d2, TaskId(t));
                 d2.store
                     .set_landing_flag(t, flag, &who, now_ms(), None, None)
@@ -7094,6 +7147,10 @@ fn forget_uses(d: &Daemon, id: u64) -> Option<std::collections::BTreeMap<String,
 async fn lease_poll(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     use crate::sched::LeaseState;
     let d2 = d.clone();
+    if mason_scheduler::Ledger::epoch_of(id) != d.broker.epoch() {
+        // An id from before this daemon started names nothing here.
+        return Ok(Json(json!({"state": "gone", "stale_epoch": true})));
+    }
     let s = d
         .pool
         .run(move || {
@@ -7181,9 +7238,20 @@ async fn lease_release(
 ) -> Res {
     let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let d2 = d.clone();
-    let (had, resume, stopped) = d
+    let epoch_ok = mason_scheduler::Ledger::epoch_of(id) == d.broker.epoch();
+    if !epoch_ok {
+        // An old client's id from before this daemon started: already released, as far as
+        // this daemon is concerned. Nothing here is touched.
+        return Ok(Json(json!({
+            "released": false, "stale_epoch": true, "resume_task": null, "stopped": null,
+        })));
+    }
+    let closed = d
         .pool
         .run(move || {
+            if d2.broker.external_check_id(id).is_err() {
+                return None;
+            }
             // A command that ran to the end on its own says how long it took (s400).
             if let (Some((cmd, cwd)), Some(ms)) = (run_command(&b), b["ran_ms"].as_u64()) {
                 let (project, key) = run_key(&d2, b["task"].as_u64(), &cmd, &cwd);
@@ -7197,15 +7265,24 @@ async fn lease_release(
             }
             let task = d2.broker.lease_task(id);
             let stopped = d2.broker.take_stopped(id);
-            let had = d2.broker.lease_close(id);
+            let had = match d2.broker.lease_close_external(id) {
+                Ok(had) => had,
+                Err(_) => return None,
+            };
             forget_uses(&d2, id);
             // An agent that gave its session back for the command takes one before the
             // command returns to it (decision 1485).
             let resume = task.filter(|t| d2.resume_after_run(*t)).map(|t| t.0);
-            (had, resume, stopped)
+            Some((had, resume, stopped))
         })
         .await
         .map_err(pool_err)?;
+    let Some((had, resume, stopped)) = closed else {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "that lease is not a `mason run` lease; nothing was released",
+        ));
+    };
     Ok(Json(
         json!({"released": had, "resume_task": resume, "stopped": stopped}),
     ))

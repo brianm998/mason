@@ -58,6 +58,7 @@ ios-test:
 	@[ -n "$(IOS_TEST_UDID)" ] || { echo "make ios-test: no available iPhone simulator on this runner (xcrun simctl list devices available)" >&2; exit 1; }
 	cd ios && xcodegen generate --spec project.yml
 	xcodebuild test -project ios/MasonIOS.xcodeproj -scheme MasonIOS \
+	  -test-timeouts-enabled YES -default-test-execution-time-allowance 60 \
 	  -destination '$(IOS_TEST_DEST)' -derivedDataPath ios/build \
 	  CODE_SIGNING_ALLOWED=NO $(IOS_SETTINGS)
 

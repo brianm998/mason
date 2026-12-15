@@ -96,6 +96,28 @@ turn interrupted, as for every owner session; write to the session to carry on, 
 (`state` is `planning`, `filed` or `failed`), and `GET /projects/{name}/plan` the same by project
 with each task's current state.
 
+## Milestone ready to test
+
+Each landed task is announced on its own, which does not say when there is something to try. For
+a project with a stored plan, MASON watches the lowest milestone not yet announced. When every
+task of it is landed, or canceled by you with at least one landed, it raises one alert of kind
+`project_ready`, key `project_ready:<project>:<milestone>`: "<project>: Milestone N is done and
+ready for you to test", the `How to try it` section of `STARTUP.md` on the base branch (the first
+eight lines, with a pointer to the file) and the number of tasks landed. A milestone with a task
+that failed or is held raises nothing; the failure alerts cover it, and later milestones wait for
+it. The raise is recorded in the plan (`_plan.announced`), so a restart does not repeat it, and
+the next milestone gets its own alert when it completes.
+
+The alert stays in the alert list until you acknowledge it and is spoken once, with no reminder
+rounds. By default it goes to the monitor, sound, speech, push after 10 minutes, email after 60 and
+the phone. Route or silence it in `notify.toml` like any kind:
+
+```toml
+[routing.project_ready]
+monitor = "0"
+speech = "0"          # leave out push, email and apns to drop them
+```
+
 ## Fully local, or on a host
 
 - **Fully local** needs nothing: a repository in the chosen root on this Mac, no remote, no token.
@@ -147,7 +169,7 @@ MASON will not:
 ## `mason new`
 
 ```
-mason new [--root DIR] [--model M] [--account A]
+mason new [--design | --skeleton] [--prompt-file PATH] [--root DIR] [--model M] [--account A]
 mason new --list
 mason new --resume ID
 ```
@@ -166,8 +188,29 @@ when they change. Anything you type is a message to the agent. Commands:
 | `/create` | Create the repository and register the project. |
 | `/tasks` | The proposed starter tasks. |
 | `/approve [keys]` | File the starter tasks (all, or e.g. `1,3`). |
+| `/spec` | Design mode: the spec's state, its problems, and the `STARTUP.md` text when proposed. |
+| `/approve-spec` | Design mode: approve the proposed spec. |
+| `/fallback` | Design mode: give up the spec and make a skeleton (asks to confirm). |
+| `/cancel` | End the session and discard the draft (asks to confirm; leaves the chat). |
+| `/plan` | The planning state, the filed tasks by milestone with their states, and why it failed. |
+| `/retry-plan` | Start the planning session again after it failed. |
 | `/stop` | Stop the agent's turn in flight. |
 | `/quit` | Leave. The session stays open: `mason new --resume <id>`. |
+
+**Choosing the mode.** `--design` and `--skeleton` pick it. With neither, on a terminal, it asks
+"Design it now and start building, or just create a skeleton? [D/s]" (Enter means design); without
+a terminal it is a skeleton.
+
+**The description (design).** One line cannot hold a design, so: `--prompt-file PATH` reads it from
+a file (`-` is standard input; the flag implies `--design`). Otherwise `$VISUAL` or `$EDITOR` opens
+a temporary file with a short header of `#~` lines (what to write: the problem, the approach, the
+open questions); those lines are removed when you save, and an empty result starts nothing. With no
+editor set, it says so and reads lines until one holding only `.`. The text is sent with
+`mode: "design"` as the first message.
+
+In design mode the `spec`, `spec_blocked`, `plan_filed` and `plan_failed` notices are printed in
+words as they arrive (for example "spec proposed ...: /spec to read it, /approve-spec to approve
+it"). `--resume ID` works for design sessions and prints the spec and plan state first.
 
 `--list` shows the open New Project sessions. `--root` names the root the project goes in.
 `--model` and `--account` override the defaults below.

@@ -2546,7 +2546,10 @@ impl<'a> Ctx<'a> {
                 in_flight,
             )
         });
-        describe_batch(b, h, live.as_ref(), frozen, &held, self.now)
+        let forming = (b.phase == "forming" && b.finished_at.is_none())
+            .then(|| self.d.landing().forming_of(b.id))
+            .flatten();
+        describe_batch_with(b, h, live.as_ref(), frozen, &held, self.now, forming)
     }
 
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
@@ -2934,7 +2937,18 @@ impl<'a> Ctx<'a> {
         } else {
             (line.state_text.clone(), line.phase_ms)
         };
+        let resolver_runs = crate::conflictagent::batch_runs(&self.d.cfg.data_dir, id)
+            .into_iter()
+            .map(|r| ResolverRunDetail {
+                task: r.task,
+                files: r.files,
+                outcome: r.outcome,
+                ms: r.ms,
+                parallel: r.parallel,
+            })
+            .collect();
         BatchDetail {
+            resolver_runs,
             started_ms: b.at,
             finished_ms: b.finished_at.unwrap_or(0),
             base_tip: b.base_tip.clone(),
@@ -3759,6 +3773,7 @@ fn entered_phase(b: &mason_store::BatchRow, h: &PhaseHistory) -> u64 {
 
 /// [`BatchInfo`] of a batch from its row, its project's phase history and what its runs say.
 /// Pure but for the clock text of a stuck reason.
+#[cfg(test)]
 fn describe_batch(
     b: &mason_store::BatchRow,
     h: &PhaseHistory,
@@ -3767,6 +3782,21 @@ fn describe_batch(
     held: &[mason_store::HeldBackRow],
     now: u64,
 ) -> BatchInfo {
+    describe_batch_with(b, h, live, frozen, held, now, None)
+}
+
+/// [`describe_batch`] with how far a forming batch's assembly has got: its words, and when it
+/// last merged or resolved something. A forming batch is stuck when nothing has happened for
+/// the limit, not when the phase as a whole is long (task 2818).
+fn describe_batch_with(
+    b: &mason_store::BatchRow,
+    h: &PhaseHistory,
+    live: Option<&crate::batch_progress::Live>,
+    frozen: bool,
+    held: &[mason_store::HeldBackRow],
+    now: u64,
+    forming: Option<(String, u64)>,
+) -> BatchInfo {
     let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
     let phase_ms = now.saturating_sub(entered_phase(b, h));
     let typical_ms = (!has_run_to_watch(&b.phase))
@@ -3774,7 +3804,11 @@ fn describe_batch(
         .flatten();
     let (landed, parked) = (ids(&b.landed), ids(&b.parked));
     let all = ids(&b.tasks);
-    let state = batch_state(&BatchFacts {
+    // With progress to go by, the time that counts is the time since it last moved.
+    let quiet_ms = forming
+        .as_ref()
+        .map_or(phase_ms, |(_, at)| now.saturating_sub(*at));
+    let mut state = batch_state(&BatchFacts {
         phase: &b.phase,
         note: &b.note,
         round: b.round,
@@ -3784,12 +3818,16 @@ fn describe_batch(
             .count(),
         landed: &landed,
         parked: &parked,
-        phase_ms,
+        phase_ms: quiet_ms,
         typical_ms,
         frozen,
         run: live,
         now,
     });
+    if let Some((words, _)) = &forming {
+        state.text = format!("{}: {words}", state.text);
+        state.phase_words = state.text.clone();
+    }
     let members = all
         .iter()
         .map(|t| BatchMember {
@@ -4581,6 +4619,55 @@ mod batch_state_tests {
             phase: phase.into(),
             at,
         }
+    }
+
+    /// A forming batch whose assembly keeps moving is not stuck whatever its phase has taken;
+    /// one that has not moved for the limit is (task 2818).
+    #[test]
+    fn a_forming_batch_is_stuck_only_when_its_assembly_stops_moving() {
+        let b = mason_store::BatchRow {
+            id: 1559,
+            project: "mason".into(),
+            at: 0,
+            finished_at: None,
+            phase: "forming".into(),
+            tasks: "1,2,3,4".into(),
+            ..Default::default()
+        };
+        let h = PhaseHistory {
+            rows: vec![row(1559, "forming", 0)],
+            finished: Default::default(),
+        };
+        let words = "resolving conflicts: 2 of 3, now #3 (a.rs); merged 2 of 4".to_string();
+        let now = 35 * MIN;
+        // Nothing reported, 35 minutes in the phase (no history: 30): the old judgement.
+        let old = describe_batch_with(&b, &h, None, false, &[], now, None);
+        assert_eq!(old.state.severity, "stuck");
+        // The last resolution ended a minute ago.
+        let moving = describe_batch_with(
+            &b,
+            &h,
+            None,
+            false,
+            &[],
+            now,
+            Some((words.clone(), now - MIN)),
+        );
+        assert_eq!(moving.state.severity, "ok", "{}", moving.state.reason);
+        assert!(
+            moving.state.text.contains("resolving conflicts: 2 of 3"),
+            "{}",
+            moving.state.text
+        );
+        // A resolver that never returns: nothing for 31 minutes.
+        let quiet =
+            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)));
+        assert_eq!(quiet.state.severity, "stuck");
+        assert!(
+            quiet.state.reason.contains("no progress for 31 min"),
+            "{}",
+            quiet.state.reason
+        );
     }
 
     #[test]

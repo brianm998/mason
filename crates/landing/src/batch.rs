@@ -137,8 +137,106 @@ pub struct Unkept {
     pub lines: Vec<Dropped>,
 }
 
+/// How far assembling a batch has got (task 2818): what the forming phase shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AsmProgress {
+    /// Tasks in the batch.
+    pub total: usize,
+    /// Tasks settled so far: merged, already in the base, deferred or sent back.
+    pub done: usize,
+    /// Conflicts found so far (known from the start for those against the base alone).
+    pub conflicts: usize,
+    /// Conflicts whose resolver session has ended.
+    pub conflicts_done: usize,
+    /// Resolver sessions running now: the task and the files it works on.
+    pub running: Vec<(u64, String)>,
+}
+
+impl AsmProgress {
+    /// The progress in words: "resolving conflicts: 12 of 15, now #2649 (src/lib.rs)".
+    pub fn words(&self) -> String {
+        if self.conflicts == 0 {
+            return format!("merging: {} of {}", self.done, self.total);
+        }
+        let mut s = format!(
+            "resolving conflicts: {} of {}",
+            self.conflicts_done, self.conflicts
+        );
+        if let Some((t, f)) = self.running.first() {
+            s.push_str(&format!(", now #{t} ({f})"));
+            if self.running.len() > 1 {
+                s.push_str(&format!(" and {} more", self.running.len() - 1));
+            }
+        }
+        s.push_str(&format!("; merged {} of {}", self.done, self.total));
+        s
+    }
+}
+
+/// One resolver run, kept with the batch (task 2818).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolverRun {
+    pub task: u64,
+    pub files: Vec<String>,
+    /// `resolved`, `audit-refused`, `timed-out`, ... (see [`crate::agent::Outcome::name`]),
+    /// `rules` when the known resolvers settled it, `check-held` when the check hook refused.
+    pub outcome: String,
+    pub ms: u64,
+    /// Resolved in parallel from the base alone and then applied in queue order.
+    pub parallel: bool,
+}
+
+/// What a caller adds to assembling: a progress callback and how many resolver sessions of
+/// independent conflicts may run at once (task 2818).
+#[derive(Clone, Copy, Default)]
+pub struct AssembleOpts<'a> {
+    pub progress: Option<&'a (dyn Fn(&AsmProgress) + Sync)>,
+    /// 0 or 1: one after another, in the queue's order.
+    pub parallel: usize,
+}
+
+struct Tracker<'a> {
+    state: std::sync::Mutex<AsmProgress>,
+    cb: Option<&'a (dyn Fn(&AsmProgress) + Sync)>,
+}
+
+impl Tracker<'_> {
+    fn update(&self, f: impl FnOnce(&mut AsmProgress)) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut s);
+        if let Some(cb) = self.cb {
+            cb(&s);
+        }
+    }
+}
+
+/// A conflict resolved off to the side from the base alone: the commit holding the resolved
+/// merge, to be merged into the batch in queue order.
+struct Pre {
+    /// `None` when the session did not resolve it: the task is sent back, as in series.
+    commit: Option<String>,
+    files: String,
+    run: ResolverRun,
+}
+
+/// Refs that keep the side resolutions alive while assembling; removed on drop.
+struct RefGuard<'a> {
+    repo: &'a Path,
+    names: Vec<String>,
+}
+
+impl Drop for RefGuard<'_> {
+    fn drop(&mut self) {
+        for n in &self.names {
+            let _ = git::run(self.repo, &["update-ref", "-d", n]);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Assembled {
+    /// Every resolver run of the assembly, in the order they ended.
+    pub runs: Vec<ResolverRun>,
     /// The base tip the batch was built on.
     pub base_tip: String,
     /// The integration head.
@@ -202,6 +300,15 @@ enum Resolution {
     Failed,
     /// It edited files outside the conflict (or committed more than the merge).
     Outside(String),
+}
+
+/// The files of a conflict in a few words: the first, and how many more.
+fn files_label(files: &[String]) -> String {
+    match files {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    }
 }
 
 /// The resolver may be an agent working through a conflict. `MASON_RESOLVER_TIMEOUT_SECS`
@@ -308,6 +415,18 @@ impl Batch<'_> {
         tasks: &[BatchTask],
         point: &dyn Fn(&str),
     ) -> Result<Assembled, GitError> {
+        self.assemble_with(onto, tasks, point, AssembleOpts::default())
+    }
+
+    /// [`Batch::assemble_on`] reporting progress and resolving independent conflicts in
+    /// parallel (task 2818).
+    pub fn assemble_with(
+        &self,
+        onto: Option<&str>,
+        tasks: &[BatchTask],
+        point: &dyn Fn(&str),
+        opts: AssembleOpts<'_>,
+    ) -> Result<Assembled, GitError> {
         self.fetch()?;
         let base_ref = self.base_ref();
         let base_tip = git::rev_parse(self.repo, onto.unwrap_or(&base_ref))?;
@@ -331,7 +450,49 @@ impl Batch<'_> {
         if recreated {
             out.notes.push(STALE_LOCK_NOTE.to_string());
         }
+        let tracker = Tracker {
+            state: std::sync::Mutex::new(AsmProgress {
+                total: tasks.len(),
+                ..Default::default()
+            }),
+            cb: opts.progress,
+        };
+        let mut guard = RefGuard {
+            repo: self.repo,
+            names: vec![],
+        };
+        let mut pre: std::collections::HashMap<u64, Pre> = Default::default();
+        // Tasks known to conflict with the base alone; the others are counted as found.
+        let mut expected: std::collections::HashSet<u64> = Default::default();
+        if self.agent.is_some() && self.resolver.is_none() {
+            for t in tasks {
+                if !git::is_ancestor(wt, &t.head, &base_tip)
+                    && git::run(wt, &["merge-tree", "--write-tree", &base_tip, &t.head]).is_err()
+                {
+                    expected.insert(t.id);
+                }
+            }
+            tracker.update(|s| s.conflicts = expected.len());
+            if opts.parallel > 1 && expected.len() > 1 {
+                pre = self.prepass(
+                    tasks,
+                    &base_tip,
+                    &expected,
+                    opts.parallel,
+                    &tracker,
+                    &mut guard,
+                );
+            }
+        }
         for t in tasks {
+            tracker.update(|s| {
+                s.done = out.merged.len()
+                    + out.already.len()
+                    + out.deferred.len()
+                    + out.ejected.len()
+                    + out.unkept.len()
+                    + out.held.len()
+            });
             if git::is_ancestor(wt, &t.head, &base_tip) {
                 out.already.push(t.id);
                 continue;
@@ -356,7 +517,94 @@ impl Batch<'_> {
                         let _ = git::run(wt, &["merge", "--abort"]);
                         return Err(e);
                     }
-                    let resolution = self.resolve(t, &base_tip, &before, &files);
+                    let mut files = files;
+                    let mut applied = None;
+                    let mut redone = false;
+                    if let Some(pr) = pre.remove(&t.id) {
+                        // Apply the side resolution on what the batch holds now; if it no
+                        // longer applies, the conflict is resolved again in series.
+                        let _ = git::run(wt, &["merge", "--abort"]);
+                        let merged = match &pr.commit {
+                            Some(c) => git::run(
+                                wt,
+                                &[
+                                    "merge",
+                                    "--no-edit",
+                                    "--no-ff",
+                                    "-m",
+                                    &format!("Merge branch '{}'", t.branch),
+                                    c,
+                                ],
+                            ),
+                            None => Ok(String::new()),
+                        };
+                        if pr.commit.is_none() {
+                            // The session did not resolve it: sent back or deferred as in series.
+                            files = pr.files.clone();
+                            applied = Some((pr.run, false));
+                        } else if merged.is_ok() {
+                            files = pr.files.clone();
+                            applied = Some((pr.run, true));
+                        } else {
+                            let _ = git::run(wt, &["merge", "--abort"]);
+                            let _ = git::run(wt, &["reset", "--hard", "--quiet", &before]);
+                            let _ = git::run(wt, &["clean", "-fd", "--quiet"]);
+                            redone = true;
+                            out.runs.push(ResolverRun {
+                                outcome: "not-applied".into(),
+                                ..pr.run
+                            });
+                            let _ = git::run(
+                                wt,
+                                &[
+                                    "merge",
+                                    "--no-edit",
+                                    "--no-ff",
+                                    "-m",
+                                    &format!("Merge branch '{}'", t.branch),
+                                    &t.head,
+                                ],
+                            );
+                        }
+                    }
+                    let resolution = match applied {
+                        Some((run, ok)) => {
+                            out.runs.push(run);
+                            if ok {
+                                Resolution::Done
+                            } else {
+                                Resolution::Failed
+                            }
+                        }
+                        None => {
+                            let started = std::time::Instant::now();
+                            let list = crate::gate::file_list(&files);
+                            let label = files_label(&list);
+                            tracker.update(|s| {
+                                if !expected.contains(&t.id) && !redone {
+                                    s.conflicts += 1;
+                                }
+                                s.running.push((t.id, label.clone()));
+                            });
+                            let (r, outcome) = self.resolve(t, &base_tip, &before, &files);
+                            out.runs.push(ResolverRun {
+                                task: t.id,
+                                files: list,
+                                outcome,
+                                ms: started.elapsed().as_millis() as u64,
+                                parallel: false,
+                            });
+                            if !redone {
+                                tracker.update(|s| {
+                                    s.running.retain(|(i, _)| *i != t.id);
+                                    s.conflicts_done += 1;
+                                });
+                            } else {
+                                tracker.update(|s| s.running.retain(|(i, _)| *i != t.id));
+                            }
+                            r
+                        }
+                    };
                     if matches!(resolution, Resolution::Done) {
                         // Whatever the resolver did, the base's landed lines must still be there.
                         let mb = git::run(wt, &["merge-base", &t.head, &base_tip])?;
@@ -365,6 +613,9 @@ impl Batch<'_> {
                         if !lines.is_empty() {
                             git::run(wt, &["reset", "--hard", "--quiet", &before])?;
                             git::run(wt, &["clean", "-fd", "--quiet"])?;
+                            if let Some(r) = out.runs.last_mut().filter(|r| r.task == t.id) {
+                                r.outcome = "audit-refused".into();
+                            }
                             out.unkept.push(Unkept { id: t.id, lines });
                             continue;
                         }
@@ -391,6 +642,9 @@ impl Batch<'_> {
                             Err(text) => {
                                 git::run(wt, &["reset", "--hard", "--quiet", &before])?;
                                 git::run(wt, &["clean", "-fd", "--quiet"])?;
+                                if let Some(r) = out.runs.last_mut().filter(|r| r.task == t.id) {
+                                    r.outcome = "check-held".into();
+                                }
                                 out.held.push(ResolutionHold { id: t.id, text });
                             }
                         }
@@ -443,56 +697,82 @@ impl Batch<'_> {
             }
         }
         out.head = git::rev_parse(wt, "HEAD")?;
+        tracker.update(|s| s.done = tasks.len());
         point("batch_merged");
         Ok(out)
     }
 
     /// Run the resolver on a conflicted merge of `t` onto `before`. `Done` if it left the merge
     /// complete: no conflict markers, only the conflicted files edited, one merge commit.
-    fn resolve(&self, t: &BatchTask, base_tip: &str, before: &str, files: &str) -> Resolution {
+    fn resolve(
+        &self,
+        t: &BatchTask,
+        base_tip: &str,
+        before: &str,
+        files: &str,
+    ) -> (Resolution, String) {
+        self.resolve_in(self.int_wt, t, base_tip, before, files)
+    }
+
+    /// [`Batch::resolve`] in the worktree `wt`, which holds the conflicted merge.
+    fn resolve_in(
+        &self,
+        wt: &Path,
+        t: &BatchTask,
+        base_tip: &str,
+        before: &str,
+        files: &str,
+    ) -> (Resolution, String) {
         let task = t.id;
         let all = crate::gate::file_list(files);
-        let conclude = || match crate::gate::conclude(self.int_wt, before, &t.head, &all) {
+        let conclude = || match crate::gate::conclude(wt, before, &t.head, &all) {
             Ok(()) => Resolution::Done,
             Err(crate::gate::Refusal::Outside(what)) => Resolution::Outside(what),
             Err(crate::gate::Refusal::Unresolved) => Resolution::Failed,
         };
         let mut files = files.to_string();
         if !self.json_union.is_empty() {
-            let left = crate::jsonunion::resolve_files(self.int_wt, self.json_union, &files);
+            let left = crate::jsonunion::resolve_files(wt, self.json_union, &files);
             if left.is_empty() {
-                return conclude();
+                return (conclude(), "rules".into());
             }
             files = left.join("\n");
         }
         if !self.known.is_empty() {
             let left = crate::resolve::resolve_known(
-                self.int_wt,
+                wt,
                 self.known,
                 &files,
                 crate::resolve::BaseSide::Ours,
             );
             if left.is_empty() {
-                return conclude();
+                return (conclude(), "rules".into());
             }
             files = left.join("\n");
         }
         let Some(cmd) = self.resolver else {
             return match self.agent {
-                Some(agent) => match crate::agent::run_gated_in(
+                Some(agent) => match crate::agent::run_gated_outcome(
                     agent,
                     task,
-                    self.int_wt,
+                    wt,
                     &files,
                     &all.join("\n"),
                     &t.head,
                     base_tip,
                     &t.removes,
                 ) {
-                    Ok(true) => Resolution::Done,
-                    _ => Resolution::Failed,
+                    Ok(o) => (
+                        if o == crate::agent::Outcome::Resolved {
+                            Resolution::Done
+                        } else {
+                            Resolution::Failed
+                        },
+                        o.name().to_string(),
+                    ),
+                    Err(_) => (Resolution::Failed, "failed".into()),
                 },
-                None => Resolution::Failed,
+                None => (Resolution::Failed, "no resolver".into()),
             };
         };
         let files = files.as_str();
@@ -520,9 +800,144 @@ impl Batch<'_> {
             self.clear_locks();
         }
         if !matches!(ran, Ok(o) if o.status.success()) {
-            return Resolution::Failed;
+            return (Resolution::Failed, "command-failed".into());
         }
-        conclude()
+        let r = conclude();
+        let name = if matches!(r, Resolution::Done) {
+            "command"
+        } else {
+            "command-refused"
+        };
+        (r, name.into())
+    }
+
+    /// Resolve conflicts with the base alone that touch separate files in parallel, each in
+    /// its own worktree off the base, up to `parallel` sessions at once (task 2818). The
+    /// result of each is a commit holding the resolved merge, kept under a ref; assembling
+    /// merges it in queue order and redoes in series what no longer applies.
+    fn prepass(
+        &self,
+        tasks: &[BatchTask],
+        base_tip: &str,
+        expected: &std::collections::HashSet<u64>,
+        parallel: usize,
+        tracker: &Tracker<'_>,
+        guard: &mut RefGuard<'_>,
+    ) -> std::collections::HashMap<u64, Pre> {
+        struct Pick<'t> {
+            t: &'t BatchTask,
+            dir: PathBuf,
+            files: String,
+        }
+        let mut picks: Vec<Pick> = vec![];
+        let mut taken: std::collections::HashSet<String> = Default::default();
+        for t in tasks.iter().filter(|t| expected.contains(&t.id)) {
+            let dir = PathBuf::from(format!("{}.res{}", self.int_wt.display(), t.id));
+            let _ = git::run(
+                self.repo,
+                &["worktree", "remove", "--force", &dir.display().to_string()],
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = git::run(self.repo, &["worktree", "prune"]);
+            let added = git::run(
+                self.repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    &dir.display().to_string(),
+                    base_tip,
+                ],
+            );
+            if added.is_err() {
+                continue;
+            }
+            let _ = git::run(
+                &dir,
+                &[
+                    "merge",
+                    "--no-edit",
+                    "--no-ff",
+                    "-m",
+                    &format!("Merge branch '{}'", t.branch),
+                    &t.head,
+                ],
+            );
+            let files =
+                git::run(&dir, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+            let list = crate::gate::file_list(&files);
+            if list.is_empty() || list.iter().any(|f| taken.contains(f)) {
+                self.drop_side(&dir);
+                continue;
+            }
+            taken.extend(list);
+            picks.push(Pick { t, dir, files });
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<(u64, Pre)>> = Default::default();
+        let workers = parallel.min(picks.len());
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some(p) = picks.get(i) else { break };
+                    let started = std::time::Instant::now();
+                    let list = crate::gate::file_list(&p.files);
+                    let label = files_label(&list);
+                    tracker.update(|s| s.running.push((p.t.id, label.clone())));
+                    let before = git::rev_parse(&p.dir, "HEAD").unwrap_or_default();
+                    let (r, outcome) = self.resolve_in(&p.dir, p.t, base_tip, &before, &p.files);
+                    tracker.update(|s| {
+                        s.running.retain(|(t, _)| *t != p.t.id);
+                        s.conflicts_done += 1;
+                    });
+                    let commit = matches!(r, Resolution::Done)
+                        .then(|| git::rev_parse(&p.dir, "HEAD").ok())
+                        .flatten();
+                    let pre = Pre {
+                        commit,
+                        files: p.files.clone(),
+                        run: ResolverRun {
+                            task: p.t.id,
+                            files: list.clone(),
+                            outcome: outcome.clone(),
+                            ms: started.elapsed().as_millis() as u64,
+                            parallel: true,
+                        },
+                    };
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((p.t.id, pre));
+                });
+            }
+        });
+        let mut out = std::collections::HashMap::new();
+        for (id, pre) in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            let mut pre = pre;
+            if let Some(c) = &pre.commit {
+                let name = format!("refs/mason/resolved/{}/{id}", self.int_branch);
+                if git::run(self.repo, &["update-ref", &name, c]).is_ok() {
+                    guard.names.push(name);
+                } else {
+                    pre.commit = None;
+                }
+            }
+            out.insert(id, pre);
+        }
+        for p in &picks {
+            self.drop_side(&p.dir);
+        }
+        out
+    }
+
+    fn drop_side(&self, dir: &Path) {
+        let _ = git::run(
+            self.repo,
+            &["worktree", "remove", "--force", &dir.display().to_string()],
+        );
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = git::run(self.repo, &["worktree", "prune"]);
     }
 
     /// After a killed resolver: remove stale lock files so the next git call works.

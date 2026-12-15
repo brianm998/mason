@@ -17,7 +17,7 @@ fn triggers(log: &Path) -> usize {
 /// a run whose output says so as infrastructure.
 fn world(flaky: bool) -> (W, PathBuf) {
     let log = std::sync::Mutex::new(PathBuf::new());
-    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 2\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 1\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
     let w = world_with(
         toml,
         &|s| {

@@ -272,6 +272,27 @@ extension MonitorModel {
         return all.filter { !hidden.contains($0.key) }
     }
 
+    /// What the phone's one compact bar says: nothing without rows, the row's title for one, else
+    /// the count. Dismissed rows are not counted.
+    public struct PhoneNotificationSummary: Equatable {
+        public let count: Int
+        /// The single row's one-line title; nil with none or several rows.
+        public let title: String?
+        public var isEmpty: Bool { count == 0 }
+        /// The words the bar shows: the title, or "3 notifications".
+        public var label: String { title ?? "\(count) notification\(count == 1 ? "" : "s")" }
+    }
+
+    public func phoneNotificationSummary() -> PhoneNotificationSummary {
+        let rows = notificationRows()
+        guard rows.count == 1, let row = rows.first else {
+            return PhoneNotificationSummary(count: rows.count, title: nil)
+        }
+        let flat = row.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let title = flat.isEmpty ? (row.issue.map { "Issue #\($0)" } ?? "Notification") : flat
+        return PhoneNotificationSummary(count: 1, title: title)
+    }
+
     /// Dismissed rows that are present now.
     public func hiddenNotificationCount() -> Int {
         let hidden = Set(dismissedKeys)

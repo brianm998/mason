@@ -82,11 +82,15 @@ fn a_wrong_guess_costs_one_run_and_the_search_still_finds_the_culprit() {
     assert!(!w.on_main("x/red.integration"));
 }
 
-fn ci_world(status_tail: &str) -> (W, PathBuf) {
+pub(crate) fn ci_toml(size: usize) -> String {
+    format!("mode = \"direct-ci\"\nwindow = \"60s\"\nmax_size = {size}\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n")
+}
+
+fn ci_world(status_tail: &str, size: usize) -> (W, PathBuf) {
     let log = std::sync::Mutex::new(PathBuf::new());
-    let toml = "mode = \"direct-ci\"\nwindow = \"60s\"\nmax_size = 4\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+    let toml = ci_toml(size);
     let w = world_with(
-        toml,
+        &toml,
         &|s| {
             let (trigger, status, l) = ci_scripts(s.root.path(), &s.origin);
             // The same CI, its red optionally said to be infrastructure.
@@ -131,7 +135,7 @@ fn batch_logs(w: &W) -> Vec<String> {
 
 #[test]
 fn a_split_of_a_ci_red_runs_no_local_suite() {
-    let (w, log) = ci_world("");
+    let (w, log) = ci_world("", 4);
     let ok: Vec<TaskId> = (0..3)
         .map(|i| w.task(&format!("fine {i}"), &[(&format!("x/ok{i}.txt"), "1")]))
         .collect();
@@ -164,7 +168,7 @@ fn a_split_of_a_ci_red_runs_no_local_suite() {
 
 #[test]
 fn a_ci_that_never_answers_blames_nobody_and_splits_nothing() {
-    let (w, log) = ci_world("infra");
+    let (w, log) = ci_world("infra", 2);
     let a = w.task("one", &[("x/one.txt", "1")]);
     let b = w.task("two", &[("x/two.txt", "2")]);
     wait_for("the batch to be held", 120, || {

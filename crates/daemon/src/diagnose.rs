@@ -28,6 +28,7 @@
 //! shape stay readable.
 
 use crate::attention::Actor;
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card::{Card, OPTION_MAX, WHY_MAX};
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
@@ -957,9 +958,8 @@ fn diagnose(
         ),
         _ => text,
     };
-    let agent = c.project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &c.project.overlay_text);
-    let (mut spec, ran_on) = session_spec(&text, wt, &c.project, &eff);
+    let (agent, eff) = crate::jobs::session_agent(&c);
+    let (mut spec, ran_on) = session_spec(&text, wt, &c.project, &eff, agent.provider);
     mark.ran_on(&ran_on);
     let adapter = crate::jobs::adapter(&c);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
@@ -998,7 +998,7 @@ fn diagnose(
     crate::statetools::attach(&contract, d);
     let key = format!("t{}r{}diag{}", task.0, run.0, so_far);
     let sock = d.cfg.sockets_dir().join(format!("{key}.sock"));
-    if let Err(e) = contract.serve(&sock) {
+    if let Err(e) = contract.serve_session(d, &sock) {
         // Not silent (task 1675): a session that cannot start leaves the owner a brief and an
         // alert, not a failed task nobody looks at and a card that never comes.
         tracing::warn!(task = task.0, sock = %sock.display(), "the diagnosis contract could not be served: {e}");
@@ -1135,10 +1135,11 @@ pub fn session_spec(
     wt: &std::path::Path,
     project: &crate::config::ProjectCfg,
     eff: &crate::tiermap::Effective,
+    provider: crate::config::Provider,
 ) -> (SessionSpec, String) {
     let (entry, from) = crate::tiermap::diagnose_entry(
         eff,
-        project.agent().provider,
+        provider,
         (
             project.diagnose_model.clone(),
             project.diagnose_effort.clone(),
