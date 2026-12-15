@@ -522,8 +522,8 @@ mod tests {
             );
             assert!(e.effort.is_some());
         }
-        assert_eq!(c.rows().count(), 6);
-        assert_eq!(Mapping::builtin("claude").rows().count(), 6);
+        assert_eq!(c.rows().count(), 9);
+        assert_eq!(Mapping::builtin("claude").rows().count(), 9);
     }
 
     #[test]
