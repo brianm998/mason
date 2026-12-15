@@ -366,7 +366,7 @@ pub fn plain_relative(p: &str) -> Option<PathBuf> {
 
 /// Does the relative path `rel` fall under one of the whitespace-separated globs of a job's
 /// declared results file: matching one, or lying under a directory one names?
-pub fn declared_result(results_file: &str, rel: &Path) -> bool {
+fn declared_result(results_file: &str, rel: &Path) -> bool {
     let Some(rel) = rel.to_str() else {
         return false;
     };
@@ -377,79 +377,82 @@ pub fn declared_result(results_file: &str, rel: &Path) -> bool {
     })
 }
 
-/// Is any existing ancestor of `p` inside `cwd` a symlink? A committed link must not redirect
-/// a write out of the run's directory.
-fn has_symlink_parent(cwd: &Path, p: &Path) -> bool {
-    let Ok(rel) = p.strip_prefix(cwd) else {
-        return true;
+/// Check every existing component, including the file itself, before writing.
+fn write_result(root: &Path, path: &Path, bytes: &[u8]) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
     };
-    let mut cur = cwd.to_path_buf();
-    let mut comps: Vec<_> = rel.components().collect();
-    comps.pop();
-    for c in comps {
+    let mut cur = root.to_path_buf();
+    for c in rel.components() {
         cur.push(c);
         match std::fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_symlink() => return true,
+            Ok(m) if m.is_symlink() => return false,
             Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(_) => return false,
         }
     }
-    false
+    path.parent().is_some_and(|parent| {
+        std::fs::create_dir_all(parent).is_ok() && std::fs::write(path, bytes).is_ok()
+    })
 }
 
-/// Write the result files a node's answer carries into `cwd`. Only the declared results file
-/// (`declared_result`) and the files of marker lines the coordinator saw in its own copy of the
-/// output are accepted; anything else, and anything behind a symlinked parent, is refused with one
-/// warning per run naming the node and the first refused path. Returns the accepted markers as
-/// `(path the output printed, written path)`.
+/// Declared results go to the checkout. Marker copies go beside the run log and only
+/// successful copies are used to rewrite the log.
 pub fn write_results(
     cwd: &Path,
     results_file: Option<&str>,
     answer: &Value,
+    log: &Path,
     log_text: &str,
     node: &str,
 ) -> Vec<(String, PathBuf)> {
-    let seen = crate::node_marked::marker_paths(log_text);
-    let moved: Vec<(String, PathBuf)> = answer["marked"]
+    use crate::node_marked;
+    let seen = node_marked::marker_paths(log_text);
+    let marked: Vec<_> = answer["marked"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| {
-            let rel = plain_relative(m["path"].as_str()?)?;
             let from = m["from"].as_str()?;
-            seen.contains(&from).then(|| (from.to_string(), rel))
+            seen.contains(&from)
+                .then_some((from, plain_relative(m["path"].as_str()?)?))
         })
+        .take(node_marked::MAX_FILES)
         .collect();
-    let mut refused: Vec<String> = vec![];
+    let mut moved: Vec<(String, PathBuf)> = Vec::new();
+    let mut warned = false;
     for f in answer["results"].as_array().into_iter().flatten() {
-        let (Some(rel), Some(bytes)) = (
-            f["path"].as_str().and_then(plain_relative),
-            f["b64"].as_str().and_then(base64_decode),
-        ) else {
-            refused.push(f["path"].as_str().unwrap_or("").to_string());
-            continue;
-        };
-        let p = cwd.join(&rel);
-        let ok = (results_file.is_some_and(|g| declared_result(g, &rel))
-            || moved.iter().any(|(_, r)| *r == rel))
-            && !has_symlink_parent(cwd, &p);
-        if !ok {
-            refused.push(rel.display().to_string());
-            continue;
+        let path = f["path"].as_str().unwrap_or_default();
+        let written = plain_relative(path).is_some_and(|rel| {
+            let Some(bytes) = f["b64"].as_str().and_then(base64_decode) else {
+                return false;
+            };
+            let mut ok = results_file.is_some_and(|g| declared_result(g, &rel))
+                && write_result(cwd, &cwd.join(&rel), &bytes);
+            if bytes.len() as u64 <= node_marked::MAX_BYTES {
+                for (i, (from, payload)) in marked.iter().enumerate() {
+                    if *payload != rel || moved.iter().any(|(src, _)| src == *from) {
+                        continue;
+                    }
+                    let dest = node_marked::destination(log, i);
+                    if log
+                        .parent()
+                        .is_some_and(|root| write_result(root, &dest, &bytes))
+                    {
+                        moved.push((from.to_string(), dest));
+                        ok = true;
+                    }
+                }
+            }
+            ok
+        });
+        if !written && !warned {
+            tracing::warn!(node, ?path, "refused node result or could not write it");
+            warned = true;
         }
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(p, bytes);
     }
-    if let Some(first) = refused.first() {
-        tracing::warn!(
-            node,
-            "node returned {} result file(s) it was not asked for; first: {first:?}",
-            refused.len()
-        );
-    }
-    moved.into_iter().map(|(f, r)| (f, cwd.join(r))).collect()
+    moved
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -1375,7 +1378,14 @@ pub fn follow(
     }
     // What the node sent back is written only where this side expects it (`write_results`).
     let log_text = crate::jobs::read_lossy(&log).unwrap_or_default();
-    let moved = write_results(cwd, spec.results_file.as_deref(), &a, &log_text, &name);
+    let moved = write_results(
+        cwd,
+        spec.results_file.as_deref(),
+        &a,
+        &log,
+        &log_text,
+        &name,
+    );
     if !moved.is_empty() {
         let _ = std::fs::write(&log, crate::node_marked::rewrite(&log_text, &moved));
     }
@@ -1884,7 +1894,7 @@ mod tests {
     fn only_the_declared_results_are_written() {
         let cwd = tmp("declared");
         let a = answer(&["r/a.xml", "src/lib.rs", "scripts/exit/s1.sh"]);
-        write_results(&cwd, Some("r/*.xml"), &a, "", "n");
+        write_results(&cwd, Some("r/*.xml"), &a, &cwd.join("run.log"), "", "n");
         assert!(cwd.join("r/a.xml").is_file());
         assert!(!cwd.join("src/lib.rs").exists());
         assert!(!cwd.join("scripts/exit/s1.sh").exists());
@@ -1897,6 +1907,7 @@ mod tests {
             &cwd,
             Some("out other.kv"),
             &answer(&["out/x/y.kv", "z.kv"]),
+            &cwd.join("run.log"),
             "",
             "n",
         );
@@ -1907,7 +1918,14 @@ mod tests {
     #[test]
     fn nothing_declared_and_no_marker_refuses_everything() {
         let cwd = tmp("none");
-        write_results(&cwd, None, &answer(&["a.xml"]), "", "n");
+        write_results(
+            &cwd,
+            None,
+            &answer(&["a.xml"]),
+            &cwd.join("run.log"),
+            "",
+            "n",
+        );
         assert!(!cwd.join("a.xml").exists());
     }
 
@@ -1916,9 +1934,28 @@ mod tests {
         let cwd = tmp("marker");
         let mut a = answer(&["m/x.txt"]);
         a["marked"] = json!([{"from": "/tmp/never-printed", "path": "m/x.txt"}]);
-        let moved = write_results(&cwd, None, &a, "plain output\n", "n");
+        let moved = write_results(&cwd, None, &a, &cwd.join("run.log"), "plain output\n", "n");
         assert!(moved.is_empty());
         assert!(!cwd.join("m/x.txt").exists());
+    }
+
+    #[test]
+    fn a_seen_marker_cannot_choose_a_checkout_destination() {
+        let cwd = tmp("seen");
+        let run = tmp("run");
+        let mut a = answer(&["src/lib.rs"]);
+        a["marked"] = json!([{"from": "/slot/r.xml", "path": "src/lib.rs"}]);
+        let moved = write_results(
+            &cwd,
+            None,
+            &a,
+            &run.join("a.log"),
+            "X-RESULTS /slot/r.xml\n",
+            "n",
+        );
+        assert_eq!(moved, vec![("/slot/r.xml".into(), run.join("a.results/0"))]);
+        assert_eq!(std::fs::read(&moved[0].1).unwrap(), b"x");
+        assert!(!cwd.join("src/lib.rs").exists());
     }
 
     #[cfg(unix)]
@@ -1927,7 +1964,14 @@ mod tests {
         let cwd = tmp("link");
         let out = tmp("link-out");
         std::os::unix::fs::symlink(&out, cwd.join("r")).unwrap();
-        write_results(&cwd, Some("r/*.xml"), &answer(&["r/a.xml"]), "", "n");
+        write_results(
+            &cwd,
+            Some("r/*.xml"),
+            &answer(&["r/a.xml"]),
+            &cwd.join("run.log"),
+            "",
+            "n",
+        );
         assert!(!out.join("a.xml").exists());
     }
 

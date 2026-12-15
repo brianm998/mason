@@ -292,7 +292,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/triage/{id}/review", OwnerOnly),
     ("POST", "/tasks/{id}/skip", OwnerOnly),
     ("POST", "/tasks/{id}/answer", OwnerOnly),
-    ("GET", "/tasks/{id}/session", OwnerOnly),
+    ("GET", "/tasks/{id}/session", Read),
     ("POST", "/tasks/{id}/session", OwnerOnly),
     ("POST", "/tasks/{id}/owner-session", OwnerOnly),
     ("POST", "/cards/{task}/{option}/steps-session", OwnerOnly),

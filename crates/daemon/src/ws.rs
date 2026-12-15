@@ -1304,10 +1304,10 @@ async fn dispatch(
         let Ok(uri) = call.path.parse::<axum::http::Uri>() else {
             return result(&id, false, 400, "the path does not parse", String::new());
         };
-        let decided = uri.path().to_string();
-        if !mason_core::access::is_self_push(call.method, &decided) {
+        let decided = uri.path();
+        if !mason_core::access::is_self_push(call.method, decided) {
             if let mason_core::access::Access::Refuse(code, why) =
-                mason_core::access::authorize(principal.kind(), call.method, &decided)
+                mason_core::access::authorize(principal.kind(), call.method, decided)
             {
                 return result(&id, false, u32::from(code), why, String::new());
             }
@@ -1608,7 +1608,7 @@ mod tests {
             cmd(
                 "x",
                 Cmd::Raw(mason_protocol::Raw {
-                    method: "GET".into(),
+                    method: "POST".into(),
                     path: p.into(),
                     json: String::new(),
                 }),

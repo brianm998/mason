@@ -4903,10 +4903,7 @@ async fn open_session(
     headers: axum::http::HeaderMap,
     Path(id): Path<u64>,
 ) -> Res {
-    let mut who = who_of(&headers);
-    if who.is_empty() {
-        who = d.cfg.owner_names.first().cloned().unwrap_or_default();
-    }
+    let who = who_of(&headers);
     let d2 = d.clone();
     let v = d
         .pool
@@ -4938,7 +4935,7 @@ async fn session_read(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Re
         .map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
     let gone = v["worktree"]
         .as_str()
-        .is_some_and(|w| !std::path::Path::new(w).exists());
+        .is_some_and(|w| !std::path::Path::new(w).join(".git").exists());
     if gone {
         return Err(fail(
             StatusCode::CONFLICT,

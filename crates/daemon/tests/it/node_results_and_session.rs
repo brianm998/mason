@@ -20,7 +20,8 @@ fn a_node_writes_only_the_declared_result_file() {
         {"path": "r/a.xml", "b64": "eA=="},
         {"path": "src/evil.rs", "b64": "eA=="},
     ]});
-    mason_daemon::node_exec::write_results(&cwd, Some("r/*.xml"), &answer, "", "n1");
+    let log = cwd.join("run.log");
+    mason_daemon::node_exec::write_results(&cwd, Some("r/*.xml"), &answer, &log, "", "n1");
     assert!(cwd.join("r/a.xml").is_file());
     assert_eq!(
         std::fs::read_to_string(cwd.join("src/evil.rs")).unwrap(),
@@ -99,9 +100,23 @@ async fn only_an_owner_post_opens_a_session() {
     let path = format!("/tasks/{}/session", t.0);
     assert_eq!(lan_call(&d, "POST", &path, "viewer-token").await, 403);
     assert_eq!(opened(&d), 0);
-    // A GET is a pure read for the owner: no intervention row.
-    let _ = lan_call(&d, "GET", &path, "owner-token").await;
+    // A GET is a pure read, even for the owner: no worktree is added and no intervention row
+    // is written. With the worktree missing it answers 409.
+    let wt = mason_daemon::attention::session_for(&d, t).unwrap()["worktree"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let had = std::path::Path::new(&wt).join(".git").exists();
+    let got = lan_call(&d, "GET", &path, "owner-token").await;
+    if !had {
+        assert_eq!(got, 409);
+        assert!(!std::path::Path::new(&wt).join(".git").exists());
+    }
     assert_eq!(opened(&d), 0);
     assert_eq!(lan_call(&d, "POST", &path, "owner-token").await, 200);
     assert_eq!(opened(&d), 1);
+    let rows = d.store.interventions(0).unwrap();
+    let row = rows.iter().find(|r| r.kind == "open_session").unwrap();
+    assert_eq!(row.who, mason_daemon::lan::owner_identity(&d));
+    assert_eq!(row.task, Some(t.0));
 }
