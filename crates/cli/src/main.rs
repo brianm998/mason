@@ -46,6 +46,7 @@
 
 mod adopt;
 mod batch_ci;
+mod batch_red_tests;
 mod check;
 mod client;
 mod definition;
@@ -3750,6 +3751,9 @@ fn main() {
                 // What looks wrong with it: a count past the whole suite, a split (#2258).
                 if let Some(w) = b["warning"].as_str().filter(|w| !w.is_empty()) {
                     println!("    warning: {w}");
+                }
+                for line in batch_red_tests::lines(b) {
+                    println!("    {line}");
                 }
                 // Where each of the batch's runs went, with its link when it went to GitHub (#702).
                 let prefix = format!("b{}-", b["id"]);
