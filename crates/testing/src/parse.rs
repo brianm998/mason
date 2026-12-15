@@ -192,6 +192,12 @@ pub fn check_regex(p: &str) -> Result<(), String> {
         .map_err(|e| format!("not a valid pattern: {e}"))
 }
 
+/// True when `p` matches the empty string, so it would count every blank line as a result.
+/// A pattern that does not compile answers false (`check_regex` reports that).
+pub fn matches_blank_line(p: &str) -> bool {
+    Regex::new(p).is_ok_and(|r| r.is_match(""))
+}
+
 fn re(p: &str) -> Regex {
     Regex::new(p).expect("a built-in pattern")
 }
