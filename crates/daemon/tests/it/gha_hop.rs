@@ -33,7 +33,7 @@ pub(crate) fn status(running: u64, xcode: bool) -> Value {
 /// A scratch world whose project goes to GitHub or a node (`remote` mode), with `[nodes]` on.
 pub(crate) fn world(nodes_toml: &str) -> (Scratch, Arc<Daemon>) {
     let s = Scratch::new("true", happy_script());
-    let (url, _) = crate::landing::silent_github();
+    let (url, _, _server) = crate::landing::silent_github();
     std::env::set_var("MASON_T1956_TOKEN", "x");
     s.write_project(
         "scratch",

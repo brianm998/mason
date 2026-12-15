@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::support::{lw::world, wait_for};
+use std::sync::Arc;
+
+#[test]
+fn dropping_a_world_releases_its_waiting_landing_job_and_coordinator() {
+    let w = world("window = \"300s\"\n", &[]);
+    let task = w.task("wait for a batch", &[("x/work.txt", "change")]);
+    let project = w.d.project_id_by_name("scratch").unwrap();
+    let daemon = Arc::downgrade(&w.d);
+    let threads = w.d.thread_probe();
+    wait_for("the task to queue in landing", 60, || {
+        w.d.landing().queued(project).contains(&task)
+    });
+    let before = threads();
+    assert!(before.iter().any(|n| n == "landing-scratch"), "{before:?}");
+    assert!(before.iter().any(|n| n.starts_with("job-")), "{before:?}");
+
+    drop(w);
+
+    wait_for(
+        "the world's daemon and its named threads to end",
+        20,
+        || daemon.upgrade().is_none() && threads().is_empty(),
+    );
+}
+
+#[test]
+fn an_idle_coordinator_releases_the_daemon_without_explicit_shutdown() {
+    let w = world("window = \"1s\"\n", &[]);
+    let task = w.task("land before teardown", &[("x/done.txt", "done")]);
+    wait_for("the task to land and its job to end", 90, || {
+        w.landed(task) && w.d.jobs_running() == 0
+    });
+    let daemon = Arc::downgrade(&w.d);
+    let threads = w.d.thread_probe();
+    assert!(threads().iter().any(|n| n == "landing-scratch"));
+    drop(w.d);
+
+    wait_for("the idle daemon and its named threads to end", 20, || {
+        daemon.upgrade().is_none() && threads().is_empty()
+    });
+}
+
+#[test]
+fn shutdown_detaches_a_running_agent_without_stopping_its_host() {
+    use crate::support::{explore_turn, file_task, wait_state, Scratch};
+    use mason_core::State;
+    use mason_step_host::registry::{HostState, Registry};
+    use serde_json::json;
+
+    let gate = tempfile::tempdir().unwrap();
+    let ready = gate.path().join("ready");
+    let script = format!(
+        "touch '{}'; while [ -e '{}' ]; do sleep 1; done",
+        ready.display(),
+        ready.display()
+    );
+    let scratch = Scratch::new(
+        "true",
+        json!({"steps": {"explore": [explore_turn()], "develop": [[{"sh": script}]]}}),
+    );
+    let d = scratch.start();
+    let task = file_task(&d, "run until shutdown");
+    wait_state(&d, task, State::Developing, 60);
+    wait_for("the agent's live command", 30, || ready.exists());
+
+    d.shut_down();
+
+    wait_for("the daemon's job to detach from the host", 20, || {
+        d.jobs_running() == 0
+    });
+    assert!(Registry::new(d.cfg.hosts_dir())
+        .scan()
+        .unwrap()
+        .iter()
+        .any(|host| host.state == HostState::Running));
+    assert_eq!(d.world().unwrap().tasks[&task].state, State::Developing);
+}

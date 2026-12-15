@@ -8,7 +8,6 @@ use crate::support;
 use mason_daemon::{attention, notify, Daemon};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::*;
@@ -16,14 +15,11 @@ use support::*;
 type Received = Arc<Mutex<Vec<(String, String)>>>;
 
 /// A webhook receiver on loopback: records each body and its signature header.
-fn receiver() -> (String, Received) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/hook", l.local_addr().unwrap());
+fn receiver() -> (String, Received, listener::Listener) {
     let got: Received = Arc::default();
     let g = got.clone();
-    std::thread::spawn(move || {
-        for s in l.incoming() {
-            let Ok(mut s) = s else { continue };
+    let (addr, server) = listener::Listener::start(move |connections| {
+        for mut s in connections {
             let mut buf = vec![];
             let mut chunk = [0u8; 4096];
             loop {
@@ -57,7 +53,7 @@ fn receiver() -> (String, Received) {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
     });
-    (url, got)
+    (format!("http://{addr}/hook"), got, server)
 }
 
 fn start(s: &Scratch) -> Arc<Daemon> {
@@ -113,7 +109,7 @@ fn announcements(d: &Daemon) -> usize {
 
 #[test]
 fn one_alert_one_delivery_one_reminder_and_silence_after_it_clears() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let s = world();
     let d = start(&s);
     notify_toml(
@@ -178,7 +174,7 @@ fn one_alert_one_delivery_one_reminder_and_silence_after_it_clears() {
 
 #[test]
 fn acknowledging_stops_the_noise_and_a_return_is_a_new_alert() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let s = world();
     let d = start(&s);
     notify_toml(
@@ -464,7 +460,7 @@ fn stuck_world() -> (Scratch, Arc<Daemon>) {
 
 #[test]
 fn alerts_and_notifications_keep_working_while_the_repository_lock_is_held() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let (s, d) = stuck_world();
     notify_toml(
         &s,
@@ -545,7 +541,7 @@ fn a_disk_below_the_floor_is_announced_with_sound_and_speech_once() {
 
 #[test]
 fn the_disk_alert_survives_a_store_that_refuses_writes_and_is_delivered_once() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let s = world();
     let disk = mason_daemon::disk::FakeDisk::new_gb(5);
     let d = s.start_with(|c| {

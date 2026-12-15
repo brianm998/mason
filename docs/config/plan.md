@@ -64,3 +64,11 @@ A step must never be able to set these; the daemon sets or strips them:
 - #2642 DESIGN.md Part 1 pointer for T5.
 
 Start them after P2, P4, R9 and R10 settle, since those add and remove variables.
+
+## 5. Delete batch 1 result (#2638)
+
+The owner confirmed **N = 0 and M = 0**: nothing is deleted in batch 1. No row is marked `delete`.
+The 27 config rows whose `set by` is "unknown (no key literal)" and the 59 rows whose `set by` is
+"not set in the tree" are not proven dead: a key can be set by a user's own file, and a variable
+can be set by an operator outside the tree. Each stays `keep` (or its existing proposal) until a
+later task shows no reader. The census is unchanged. See decision 2431.

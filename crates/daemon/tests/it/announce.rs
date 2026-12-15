@@ -17,14 +17,11 @@ use std::time::{Duration, Instant};
 
 type Received = Arc<Mutex<Vec<String>>>;
 
-fn receiver() -> (String, Received) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/hook/SECRETPART1234", l.local_addr().unwrap());
+fn receiver() -> (String, Received, listener::Listener) {
     let got: Received = Arc::default();
     let g = got.clone();
-    std::thread::spawn(move || {
-        for s in l.incoming() {
-            let Ok(mut s) = s else { continue };
+    let (addr, server) = listener::Listener::start(move |connections| {
+        for mut s in connections {
             let mut buf = vec![];
             let mut chunk = [0u8; 4096];
             loop {
@@ -53,7 +50,7 @@ fn receiver() -> (String, Received) {
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
     });
-    (url, got)
+    (format!("http://{addr}/hook/SECRETPART1234"), got, server)
 }
 
 fn wait_for(what: &str, f: impl Fn() -> bool) {
@@ -139,7 +136,7 @@ fn count(got: &Received) -> usize {
 
 #[test]
 fn a_ready_build_posts_once_and_a_failed_one_posts_nothing() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let (_s, d) = world(&url, "ready = true");
     let pid = created(&d, 1);
     d.emit(EventKind::ReleaseArtifactRecorded {
@@ -178,7 +175,7 @@ fn a_ready_build_posts_once_and_a_failed_one_posts_nothing() {
 
 #[test]
 fn a_ready_tag_posts_once_across_a_replay() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let (s, d) = world(&url, "ready = true");
     let pid = created(&d, 1);
     outcome(&d, pid, 1, ReleaseOutcome::Ready);
@@ -200,7 +197,7 @@ fn a_ready_tag_posts_once_across_a_replay() {
 
 #[test]
 fn public_posts_once_per_build_and_other_visibilities_post_nothing() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let (_s, d) = world(&url, "public = true");
     let pid = created(&d, 1);
     for v in [
@@ -222,7 +219,7 @@ fn public_posts_once_per_build_and_other_visibilities_post_nothing() {
 
 #[test]
 fn nothing_is_posted_with_the_switches_off_or_no_table() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let (_s, d) = world(&url, "ready = false\npublic = false");
     let pid = created(&d, 1);
     outcome(&d, pid, 1, ReleaseOutcome::Ready);
@@ -272,7 +269,7 @@ fn a_dead_receiver_fails_without_printing_the_url() {
 
 #[test]
 fn exit_two_builds_one_failing_publish_the_good_one_counts_two_posts() {
-    let (url, got) = receiver();
+    let (url, got, _server) = receiver();
     let (_s, d) = world(&url, "ready = true\npublic = true");
     let pid = created(&d, 1);
     created(&d, 2);
