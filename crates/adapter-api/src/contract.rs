@@ -561,7 +561,16 @@ const OWNER_STEPS_DESCRIPTION: &str =
      own `command` with a filter added. A branch a step names must be on the remote (MASON pushes \
      the task's branch, or refuses the card). Prefer run_check with a suite when one can do it. \
      Say who acts: a label that needs the owner starts with \"You \", and work by hand counts as \
-     owner work, not only commands (leave `run` empty where it is only a judgement or labelling).";
+     owner work, not only commands (leave `run` empty where it is only a judgement or labelling). \
+     A step's `dir` must already exist when it starts: never the directory its own `run` creates \
+     (`git worktree add`, `git clone`, `mkdir`); repository commands (`git worktree`, `git \
+     checkout`, `.mason/…`, repo-relative scripts) must `cd` into the project's checkout first or \
+     use `git -C`; a refusal names the checkout. A node has no checkout unless the project names \
+     one. Under `[nodes] coordinator_only` the coordinator Mac only coordinates: a `coordinator` \
+     or `any` step that starts `mason run`, `cargo build|test`, `swift build|test` or `xcodebuild` \
+     is refused, so name a node. A step that runs a script whose header or `why` names \
+     prerequisites (built binaries, fetched data) must include them or come after a step that \
+     does; use the suite's own `command` prefix for builds.";
 
 /// Name, description and JSON Schema for a tool, as shown to the agent.
 pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
