@@ -62,11 +62,11 @@ fun InstructionsDialog(model: MonitorModel) {
             }
         },
         dismissButton = {
-            TextButton(onClick = { confirming = true }, modifier = Modifier.testTag("instructions-without")) { Text("Answer without doing them") }
+            if (s.steps.isNotEmpty()) TextButton(onClick = { confirming = true }, modifier = Modifier.testTag("instructions-without")) { Text("Answer without doing them") }
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                if (!s.allSettled && s.draft.isBlank()) Text("${s.remaining} to go", style = theme.small())
+                if (s.steps.isNotEmpty() && !s.allSettled && s.draft.isBlank()) Text("${s.remaining} to go", style = theme.small())
                 TextButton(onClick = { model.closeInstructions() }, modifier = Modifier.testTag("instructions-close")) { Text("Close") }
                 Pill("Send", prominent = true, enabled = s.canSend, modifier = Modifier.testTag("instructions-done")) { model.sendInstructionsAnswer() }
             }

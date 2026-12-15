@@ -215,4 +215,71 @@ class InstructionsTest {
         assertEquals("cd /srv/mason && make test", OwnerStepsRules.oneLine(step("marmot", "make test", dir = "/srv/mason")))
         assertEquals("cd '/Users/me/my dir'\\''s' && ls", OwnerStepsRules.oneLine(step("marmot", "ls", dir = "/Users/me/my dir's")))
     }
+
+    private fun ownerCard(hash: String = "h9") = DecisionCard(
+        ask = "Unlock the key?", hash = hash,
+        options = listOf(
+            CardOption(label = "Do it myself", who = "owner"),
+            CardOption(label = "Retry", who = "mason"),
+            CardOption(label = "Fix then retry", who = "both"),
+            CardOption(label = "Old daemon option"),
+        ),
+    )
+
+    @Test
+    fun ownerOptionsOpenTheDialogEvenWithoutSteps() {
+        val c = ownerCard()
+        assertTrue(OwnerStepsRules.opensDialog(c.options[0]))
+        assertFalse(OwnerStepsRules.opensDialog(c.options[1]))
+        assertTrue(OwnerStepsRules.opensDialog(c.options[2]))
+        assertFalse(OwnerStepsRules.opensDialog(c.options[3]))
+        val s = InstructionsState.open(3, c, 0)!!
+        assertTrue(s.steps.isEmpty())
+        assertTrue(s.canSend)
+        assertFalse(s.sendsSteps)
+        assertNull(OwnerStepsRules.marker(c.options[0]))
+    }
+
+    @Test
+    fun badgePrefaceContinuesAndWaitingLines() {
+        val c = ownerCard()
+        assertEquals("YOU DO THIS", OwnerStepsRules.youDoThisBadge(c.options[0]))
+        assertNull(OwnerStepsRules.youDoThisBadge(c.options[1]))
+        assertEquals("YOU DO THIS", OwnerStepsRules.youDoThisBadge(c.options[2]))
+        assertNull(OwnerStepsRules.youDoThisBadge(c.options[3]))
+        assertEquals(
+            "Options marked YOU DO THIS are work you do yourself. Picking one opens instructions and a chat for help; MASON waits until you press Done.",
+            OwnerStepsRules.cardPreface(c),
+        )
+        assertNull(OwnerStepsRules.cardPreface(card()))
+        assertNull(OwnerStepsRules.continuesLine(c.options[2], null))
+        assertNull(OwnerStepsRules.continuesLine(c.options[2], "  "))
+        assertNull(OwnerStepsRules.continuesLine(c.options[0], "retries"))
+        assertEquals("then MASON continues: retries", OwnerStepsRules.continuesLine(c.options[2], "retries"))
+        assertEquals("waiting on you: Fix it", OwnerStepsRules.waitingLine("Fix it"))
+    }
+
+    @Test
+    fun anOwnerOptionSendsNothingOnOpenAndDoneSendsThePlainAnswerAndWaitingClears() {
+        val m = MonitorModel()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        val c = ownerCard()
+        m.home = mason.v1.HomeView(attention = listOf(mason.v1.AttentionItem(task = mason.v1.TaskRow(id = 3), card = c)))
+        assertNull(m.waitingOnOwner(3))
+        assertTrue(m.openInstructions(3, c, 0))
+        assertTrue(sent.isEmpty())
+        assertEquals("Do it myself", m.waitingOnOwner(3))
+        assertNull(m.waitingOnOwner(4))
+        m.sendInstructionsAnswer()
+        assertEquals("answer-steps:3", sent.single().id)
+        assertEquals("", sent.single().answer!!.steps_run)
+        assertEquals("1", sent.single().answer!!.answer)
+        m.apply(ServerMessage(result = CommandResult(id = "answer-steps:3", ok = true)))
+        assertNull(m.waitingOnOwner(3))
+        // A card that changed under the dialog no longer waits.
+        assertTrue(m.openInstructions(3, c, 0))
+        m.home = mason.v1.HomeView(attention = listOf(mason.v1.AttentionItem(task = mason.v1.TaskRow(id = 3), card = ownerCard("h10"))))
+        assertNull(m.waitingOnOwner(3))
+    }
 }

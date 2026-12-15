@@ -44,11 +44,14 @@ pub type Lift = mason_store::NightlyLift;
 /// The longest a lift of the nightly hold may last: switches expire.
 pub const LIFT_MAX_HOURS: u64 = 24;
 
-/// Why this queued task must wait while the nightly full test is red (#2425), or `None`.
+/// Why this queued task must wait while the full test is red (#2425), or `None`.
 /// `rows` are the project's whole-suite records, newest first (every schedule's rows may be
-/// passed; only `nightly` ones count). A task of a project that is not MASON's own, an urgent
-/// task (the fix), and any task while a live lift stands are never held. One cut-off run leaves
-/// the previous verdict standing; two in a row count as red ("unfinished is not green").
+/// passed; those of any trigger, `nightly`, `quiet` or `manual`, count alike). The newest
+/// finished row that was not cut off decides: red holds, green ends the hold, so a green full
+/// test of any trigger clears a red nightly. A task of a project that is not MASON's own, an
+/// urgent task (the fix: the schedule files its red fixes urgent), and any task while a live
+/// lift stands are never held. One cut-off run leaves the previous verdict standing; two in a
+/// row count as red ("unfinished is not green").
 pub fn nightly_hold(
     rows: &[mason_core::full_test::Tested],
     task: &Task,
@@ -62,10 +65,8 @@ pub fn nightly_hold(
     if lift.is_some_and(|l| l.live_at(now)) {
         return None;
     }
-    let mut nightly: Vec<&mason_core::full_test::Tested> = rows
-        .iter()
-        .filter(|r| r.trigger == "nightly" && !r.running())
-        .collect();
+    let mut nightly: Vec<&mason_core::full_test::Tested> =
+        rows.iter().filter(|r| !r.running()).collect();
     nightly.sort_by_key(|r| std::cmp::Reverse(r.started_ms));
     let cut = |r: &&mason_core::full_test::Tested| r.verdict == "cut off";
     let leading = nightly.iter().take_while(|r| cut(r)).count();
@@ -88,7 +89,8 @@ pub fn nightly_hold(
         "red"
     };
     Some(format!(
-        "the nightly full test of {} on {} is {what} ({red} red jobs); only urgent fixes start",
+        "the {} full test of {} on {} is {what} ({red} red jobs); only urgent fixes start",
+        shown.trigger,
         mason_core::full_test::short(&shown.commit),
         date_text(shown.started_ms)
     ))
@@ -173,22 +175,78 @@ pub fn end_nightly_lift(
 
 /// The nightly hold's text for a queued task, read from the store (#2425).
 pub fn nightly_hold_of(d: &Daemon, t: &Task, now: u64) -> Option<String> {
+    nightly_hold_in(d, t, now, None)
+}
+
+/// What the nightly hold reads for one project: its full-test rows and the owner's lift.
+type NightlyInputs = (Vec<mason_core::full_test::Tested>, Option<Lift>);
+
+/// The nightly hold's store reads, kept per project for one view build, so a sidebar of many
+/// queued tasks reads each project's rows once and not once per task. It lives as long as the
+/// build that made it (milliseconds), so a row it serves is as fresh as the build.
+#[derive(Default)]
+pub struct NightlyCache(
+    std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<NightlyInputs>>>,
+);
+
+impl NightlyCache {
+    /// How many projects have been read.
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// [`nightly_hold_of`], reading through `cache` when there is one.
+pub fn nightly_hold_in(
+    d: &Daemon,
+    t: &Task,
+    now: u64,
+    cache: Option<&NightlyCache>,
+) -> Option<String> {
     let p = d.project(t.project)?;
     if !is_self(p) {
         return None;
     }
-    let mut names: Vec<String> = p.schedules().into_iter().map(|s| s.name).collect();
-    if !names.iter().any(|n| n == "nightly") {
-        names.push("nightly".to_string());
-    }
-    let mut rows = vec![];
-    for name in names {
-        rows.extend(crate::ci_schedule::tested(
-            &d.store.full_tests(&p.id, &name).unwrap_or_default(),
-        ));
-    }
-    let lift = d.store.nightly_lift(t.project.0, now).ok().flatten();
-    nightly_hold(&rows, t, true, lift.as_ref(), now)
+    let read = || -> NightlyInputs {
+        let mut names: Vec<String> = p.schedules().into_iter().map(|s| s.name).collect();
+        if !names.iter().any(|n| n == "nightly") {
+            names.push("nightly".to_string());
+        }
+        let mut rows = vec![];
+        for name in names {
+            rows.extend(crate::ci_schedule::tested(
+                &d.store.full_tests(&p.id, &name).unwrap_or_default(),
+            ));
+        }
+        let lift = d.store.nightly_lift(t.project.0, now).ok().flatten();
+        (rows, lift)
+    };
+    let inputs = match cache {
+        None => std::sync::Arc::new(read()),
+        Some(c) => {
+            let hit =
+                c.0.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&t.project.0)
+                    .cloned();
+            match hit {
+                Some(h) => h,
+                None => {
+                    // Read outside the lock; a racing read of the same value is harmless.
+                    let h = std::sync::Arc::new(read());
+                    c.0.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(t.project.0, h.clone());
+                    h
+                }
+            }
+        }
+    };
+    nightly_hold(&inputs.0, t, true, inputs.1.as_ref(), now)
 }
 
 pub enum Gate {
@@ -247,6 +305,11 @@ pub fn change_in(
     }
     let from = scan_base(repo, base_ref, base);
     let range = format!("{from}...{head}");
+    read_change(repo, range)
+}
+
+/// Read a pinned range with the same flags as the task change scan.
+pub(crate) fn read_change(repo: &std::path::Path, range: String) -> Result<Change, String> {
     let names = git::run(
         repo,
         &["diff", "--name-status", "-z", "--no-renames", &range],
@@ -570,7 +633,7 @@ fn standing_label(by: &str) -> String {
     format!("{by} (standing approval)")
 }
 
-fn refuse_not_owner(d: &Arc<Daemon>, who: &str) -> (u16, String) {
+pub(crate) fn refuse_not_owner(d: &Arc<Daemon>, who: &str) -> (u16, String) {
     crate::attention::intervene(
         d,
         "refused_answer",
@@ -1649,13 +1712,42 @@ mod nightly_hold_tests {
         );
     }
     #[test]
-    fn only_nightly_rows_count() {
+    fn a_red_row_of_any_trigger_holds() {
         let mut r = row(NOW - 10, "red");
         r.trigger = "manual".into();
+        let h = nightly_hold(&[r], &task(Priority::Normal), true, None, NOW).unwrap();
+        assert!(h.contains("manual full test"), "{h}");
+    }
+    #[test]
+    fn a_green_non_nightly_row_newer_than_a_red_nightly_clears_it() {
+        let mut g = row(NOW - 10, "green");
+        g.trigger = "manual".into();
+        let rows = [g, row(NOW - 20, "red")];
         assert_eq!(
-            nightly_hold(&[r], &task(Priority::Normal), true, None, NOW),
+            nightly_hold(&rows, &task(Priority::Normal), true, None, NOW),
             None
         );
+    }
+    #[test]
+    fn a_red_non_nightly_row_newer_than_a_green_keeps_holding() {
+        let mut r = row(NOW - 10, "red");
+        r.trigger = "quiet".into();
+        let rows = [r, row(NOW - 20, "green")];
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).is_some());
+    }
+    #[test]
+    fn a_cut_off_non_nightly_row_leaves_the_red_nightly_standing() {
+        let mut c = row(NOW - 10, "cut off");
+        c.trigger = "manual".into();
+        let rows = [c, row(NOW - 20, "red")];
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).is_some());
+    }
+    #[test]
+    fn a_running_row_does_not_decide() {
+        let mut r = row(NOW - 10, "green");
+        r.finished_ms = 0;
+        let rows = [r, row(NOW - 20, "red")];
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).is_some());
     }
     #[test]
     fn dates_read_right() {

@@ -212,7 +212,72 @@ fn host_is_running(dir: &Path, info: &HostInfo) -> bool {
         return false;
     }
     let kv = read_kv(&dir.join("host.kv")).unwrap_or_default();
-    kv_matches(&kv, "host_start", info.host_pid) && !is_zombie(info.host_pid)
+    let pid = info.host_pid;
+    let same = match kv.get("host_start") {
+        Some(want) if !want.is_empty() => start_is_cached(pid, want),
+        _ => true,
+    };
+    same && not_zombie_cached(pid)
+}
+
+/// How long "this pid started at this time" is trusted without asking `ps` again. A process
+/// keeps its start time for as long as it lives, and the pid is checked live (`pid_alive`) on
+/// every call, so only a pid reused inside this window by a process that began at the same
+/// second could be taken for the host.
+const START_TRUST: Duration = Duration::from_secs(60);
+
+/// How long "not a zombie" is trusted: the pollers of every host (the heat shed, the CPU
+/// sampler, the restart guard) share one `ps` per host per window instead of one each.
+const ZOMBIE_TRUST: Duration = Duration::from_secs(2);
+
+type Seen<K> = std::sync::Mutex<HashMap<K, std::time::Instant>>;
+static STARTS_SEEN: std::sync::LazyLock<Seen<(u32, String)>> =
+    std::sync::LazyLock::new(Default::default);
+static LIVE_SEEN: std::sync::LazyLock<Seen<u32>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// How many times this thread asked `ps` (a test's count).
+    static PS_ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn seen_within<K: std::hash::Hash + Eq + Clone>(seen: &Seen<K>, key: &K, ttl: Duration) -> bool {
+    let mut m = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 4096 {
+        m.retain(|_, t| t.elapsed() < ttl);
+    }
+    m.get(key).is_some_and(|t| t.elapsed() < ttl)
+}
+
+fn note_seen<K: std::hash::Hash + Eq>(seen: &Seen<K>, key: K) {
+    seen.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, std::time::Instant::now());
+}
+
+/// `proc_start(pid) == want`, asking `ps` only when the answer was not found true lately.
+fn start_is_cached(pid: u32, want: &str) -> bool {
+    let key = (pid, want.to_string());
+    if seen_within(&STARTS_SEEN, &key, START_TRUST) {
+        return true;
+    }
+    let same = proc_start(pid).as_deref() == Some(want);
+    if same {
+        note_seen(&STARTS_SEEN, key);
+    }
+    same
+}
+
+/// Not a zombie, asking `ps` only when that was not found true lately.
+fn not_zombie_cached(pid: u32) -> bool {
+    if seen_within(&LIVE_SEEN, &pid, ZOMBIE_TRUST) {
+        return true;
+    }
+    let live = !is_zombie(pid);
+    if live {
+        note_seen(&LIVE_SEEN, pid);
+    }
+    live
 }
 
 /// Whether `pid` is a zombie. Always false where `ps` has no such state (Windows).
@@ -260,7 +325,7 @@ impl Registry {
         self.root.join(id)
     }
 
-    /// Every host that ever started under this root, sorted by id. Directories
+    /// Every host under this root (not the retired ones in `done/`), sorted by id. Directories
     /// without a `host.kv` (a host that never finished starting) are skipped.
     pub fn scan(&self) -> io::Result<Vec<HostStatus>> {
         self.scan_where(|_| true)
@@ -277,7 +342,8 @@ impl Registry {
         };
         for e in entries {
             let e = e?;
-            if !keep(&e.file_name().to_string_lossy()) {
+            let name = e.file_name();
+            if name == DONE_DIR || !keep(&name.to_string_lossy()) {
                 continue;
             }
             let p = e.path();
@@ -289,6 +355,107 @@ impl Registry {
         }
         out.sort_by(|a, b| a.info.id.cmp(&b.info.id));
         Ok(out)
+    }
+}
+
+/// Where finished hosts go once nothing is likely to look at them: `<root>/done/<id>`.
+pub const DONE_DIR: &str = "done";
+
+/// The directory of host `id` under `root`: the live one, else the retired one in `done/`
+/// when only that exists, else the live path (which may not exist).
+pub fn find_dir(root: &Path, id: &str) -> PathBuf {
+    let live = root.join(id);
+    if live.join("host.kv").exists() {
+        return live;
+    }
+    let done = root.join(DONE_DIR).join(id);
+    if done.join("host.kv").exists() {
+        done
+    } else {
+        live
+    }
+}
+
+/// What one retention pass did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Retired {
+    /// Ids moved from the root to `done/`.
+    pub moved: Vec<String>,
+    /// Ids deleted from `done/`.
+    pub deleted: Vec<String>,
+}
+
+/// The newest modification time among the files a host keeps writing, and the directory
+/// itself when `with_dir` (moving a directory can change its own time).
+fn last_touched(dir: &Path, with_dir: bool) -> Option<SystemTime> {
+    let dirs: &[&str] = if with_dir { &[""] } else { &[] };
+    dirs.iter()
+        .chain(["journal", "exit.kv", "hb", "host.kv"].iter())
+        .filter_map(|f| fs::metadata(dir.join(f)).and_then(|m| m.modified()).ok())
+        .max()
+}
+
+fn older_than(dir: &Path, now: SystemTime, age: Duration, with_dir: bool) -> bool {
+    last_touched(dir, with_dir)
+        .and_then(|t| now.duration_since(t).ok())
+        .is_some_and(|d| d > age)
+}
+
+impl Registry {
+    /// Like [`find_dir`] under this registry's root.
+    pub fn find_dir(&self, id: &str) -> PathBuf {
+        find_dir(&self.root, id)
+    }
+
+    /// Retire hosts nobody scans for any more. A host whose command has exited, whose host
+    /// process is gone and whose files were last touched more than `finished_after` before
+    /// `now` moves to `done/<id>` (with its `<id>.in` input file); one in `done/` untouched
+    /// for more than `keep_done` is deleted. A host that is running, or whose state cannot
+    /// be read, stays. Ids `skip` accepts are left to whoever else looks after them.
+    pub fn retire_finished(
+        &self,
+        now: SystemTime,
+        finished_after: Duration,
+        keep_done: Duration,
+        skip: impl Fn(&str) -> bool,
+    ) -> Retired {
+        let mut out = Retired::default();
+        let done = self.root.join(DONE_DIR);
+        for e in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let dir = e.path();
+            if name == DONE_DIR || skip(&name) || !dir.is_dir() {
+                continue;
+            }
+            if !older_than(&dir, now, finished_after, true) {
+                continue;
+            }
+            let Ok(st) = status_of(&dir) else { continue };
+            if !matches!(st.state, HostState::Exited(_)) || pid_alive(st.info.host_pid) {
+                continue;
+            }
+            if fs::create_dir_all(&done).is_err() || fs::rename(&dir, done.join(&name)).is_err() {
+                continue;
+            }
+            let input = self.root.join(format!("{name}.in"));
+            if input.exists() {
+                let _ = fs::rename(&input, done.join(format!("{name}.in")));
+            }
+            out.moved.push(name);
+        }
+        for e in fs::read_dir(&done).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let p = e.path();
+            if name.ends_with(".in") {
+                continue;
+            }
+            if p.is_dir() && older_than(&p, now, keep_done, false) && fs::remove_dir_all(&p).is_ok()
+            {
+                let _ = fs::remove_file(done.join(format!("{name}.in")));
+                out.deleted.push(name);
+            }
+        }
+        out
     }
 }
 
@@ -306,6 +473,8 @@ pub fn read_journal(dir: &Path, offset: u64, max: usize) -> io::Result<Vec<u8>> 
 
 #[cfg(unix)]
 fn ps_field(pid: u32, field: &str) -> Option<String> {
+    #[cfg(all(test, unix))]
+    PS_ASKED.with(|c| c.set(c.get() + 1));
     let out = std::process::Command::new("ps")
         .args(["-o", &format!("{field}="), "-p", &pid.to_string()])
         .output()
@@ -879,5 +1048,202 @@ mod reboot_tests {
         let k = vec![format!("{} x pid=1", BEAT + 500)];
         let a = attribute_with_boots(&k, "", &boots, Some(BEAT), BEAT + 9000, 120_000);
         assert!(a.starts_with("killed by"), "{a}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ps_cache_tests {
+    use super::*;
+
+    fn host(dir: &Path, pid: u32, start: &str) {
+        write_kv(
+            &dir.join("host.kv"),
+            &[
+                ("id", "h1".into()),
+                ("host_pid", pid.to_string()),
+                ("child_pid", pid.to_string()),
+                ("sock", "sock".into()),
+                ("started_ms", "1".into()),
+                ("heartbeat_ms", "1".into()),
+                ("host_start", start.into()),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_running_host_is_not_asked_of_ps_again_and_a_death_or_other_start_is_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = proc_start(pid).unwrap();
+        host(d.path(), pid, &start);
+        PS_ASKED.with(|c| c.set(0));
+        assert_eq!(status_of(d.path()).unwrap().state, HostState::Running);
+        let first = PS_ASKED.with(|c| c.get());
+        assert!(first >= 1);
+        for _ in 0..5 {
+            assert_eq!(status_of(d.path()).unwrap().state, HostState::Running);
+        }
+        assert_eq!(
+            PS_ASKED.with(|c| c.get()),
+            first,
+            "repeat scans ask ps nothing"
+        );
+        // A different recorded start is another process: asked again, and not the host.
+        host(d.path(), pid, "Thu Jan  1 00:00:00 1970");
+        assert_eq!(status_of(d.path()).unwrap().state, HostState::Lost);
+        assert!(PS_ASKED.with(|c| c.get()) > first);
+        // The process dying is seen at once, cache or not.
+        host(d.path(), pid, &start);
+        assert_eq!(status_of(d.path()).unwrap().state, HostState::Running);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(status_of(d.path()).unwrap().state, HostState::Lost);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod retire_tests {
+    use super::*;
+    use std::time::Duration as D;
+
+    const DAY: D = D::from_secs(86_400);
+
+    fn age(p: &Path, by: D) {
+        let f = fs::File::open(p).unwrap();
+        f.set_modified(SystemTime::now() - by).unwrap();
+    }
+
+    /// A host dir `id` whose command exited, every file last touched `by` ago.
+    fn finished(root: &Path, id: &str, by: D) -> PathBuf {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        write_kv(
+            &dir.join("host.kv"),
+            &[
+                ("id", id.into()),
+                ("host_pid", "999999999".into()),
+                ("child_pid", "2".into()),
+                ("sock", "sock".into()),
+                ("started_ms", "1".into()),
+                ("heartbeat_ms", "1".into()),
+            ],
+        )
+        .unwrap();
+        ExitRecord {
+            code: 0,
+            signal: 0,
+            output_len: 0,
+            ended_ms: 5,
+        }
+        .write(&dir)
+        .unwrap();
+        fs::write(dir.join("journal"), b"out").unwrap();
+        fs::write(root.join(format!("{id}.in")), b"in").unwrap();
+        for f in ["host.kv", "exit.kv", "journal"] {
+            age(&dir.join(f), by);
+        }
+        age(&dir, by);
+        dir
+    }
+
+    fn retire(reg: &Registry) -> Retired {
+        reg.retire_finished(SystemTime::now(), DAY, 14 * DAY, |_| false)
+    }
+
+    #[test]
+    fn a_finished_old_host_moves_to_done_and_is_still_found() {
+        let d = tempfile::tempdir().unwrap();
+        let reg = Registry::new(d.path());
+        finished(d.path(), "old", 2 * DAY);
+        finished(d.path(), "fresh", D::from_secs(60));
+        let r = retire(&reg);
+        assert_eq!(r.moved, vec!["old".to_string()]);
+        assert!(!d.path().join("old").exists());
+        assert!(!d.path().join("old.in").exists());
+        assert!(d.path().join("done/old/journal").exists());
+        assert!(d.path().join("done/old.in").exists());
+        assert!(d.path().join("fresh").exists());
+        assert_eq!(reg.find_dir("old"), d.path().join("done/old"));
+        assert_eq!(reg.find_dir("fresh"), d.path().join("fresh"));
+        assert_eq!(reg.find_dir("none"), d.path().join("none"));
+        assert_eq!(read_journal(&reg.find_dir("old"), 0, 10).unwrap(), b"out");
+    }
+
+    #[test]
+    fn a_running_host_or_one_that_cannot_be_read_stays() {
+        let d = tempfile::tempdir().unwrap();
+        let reg = Registry::new(d.path());
+        let run = finished(d.path(), "run", 2 * DAY);
+        // Its host process is this test's own, and there is no exit record.
+        fs::remove_file(run.join("exit.kv")).unwrap();
+        let kv = fs::read_to_string(run.join("host.kv"))
+            .unwrap()
+            .replace("999999999", &std::process::id().to_string());
+        fs::write(run.join("host.kv"), kv).unwrap();
+        age(&run.join("host.kv"), 2 * DAY);
+        age(&run, 2 * DAY);
+        // An exited command whose host process is still alive.
+        let linger = finished(d.path(), "linger", 2 * DAY);
+        let kv = fs::read_to_string(linger.join("host.kv"))
+            .unwrap()
+            .replace("999999999", &std::process::id().to_string());
+        fs::write(linger.join("host.kv"), kv).unwrap();
+        age(&linger.join("host.kv"), 2 * DAY);
+        age(&linger, 2 * DAY);
+        // No host.kv at all.
+        let bare = finished(d.path(), "bare", 2 * DAY);
+        fs::remove_file(bare.join("host.kv")).unwrap();
+        age(&bare, 2 * DAY);
+        assert_eq!(retire(&reg), Retired::default());
+        assert!(run.exists() && linger.exists() && bare.exists());
+    }
+
+    #[test]
+    fn a_host_written_to_lately_stays_and_skipped_ids_stay() {
+        let d = tempfile::tempdir().unwrap();
+        let reg = Registry::new(d.path());
+        let busy = finished(d.path(), "busy", 2 * DAY);
+        fs::write(busy.join("journal"), b"more").unwrap();
+        finished(d.path(), "t1r2-x", 2 * DAY);
+        let r = reg.retire_finished(SystemTime::now(), DAY, 14 * DAY, |n| n.starts_with('t'));
+        assert_eq!(r, Retired::default());
+    }
+
+    #[test]
+    fn a_done_host_past_its_keep_time_is_deleted() {
+        let d = tempfile::tempdir().unwrap();
+        let reg = Registry::new(d.path());
+        finished(d.path(), "gone", 20 * DAY);
+        finished(d.path(), "kept", 2 * DAY);
+        let r = retire(&reg);
+        assert_eq!(r.moved.len(), 2);
+        assert_eq!(r.deleted, vec!["gone".to_string()]);
+        assert_eq!(retire(&reg), Retired::default(), "nothing more to do");
+        assert!(!d.path().join("done/gone").exists());
+        assert!(!d.path().join("done/gone.in").exists());
+        assert!(d.path().join("done/kept").exists());
+    }
+
+    #[test]
+    fn scan_skips_done() {
+        let d = tempfile::tempdir().unwrap();
+        let reg = Registry::new(d.path());
+        finished(d.path(), "a", 2 * DAY);
+        finished(d.path(), "b", 2 * DAY);
+        assert_eq!(reg.scan().unwrap().len(), 2);
+        // A host sitting where `scan` would read it as `done` is not listed.
+        fs::create_dir_all(d.path().join("done")).unwrap();
+        fs::rename(d.path().join("b"), d.path().join("done/b")).unwrap();
+        // Even a `host.kv` directly in `done/` is not a host of the root.
+        fs::copy(d.path().join("a/host.kv"), d.path().join("done/host.kv")).unwrap();
+        let ids: Vec<_> = reg.scan().unwrap().into_iter().map(|h| h.info.id).collect();
+        assert_eq!(ids, vec!["a".to_string()]);
+        let hacked = Registry::new(d.path().join("done")).scan().unwrap();
+        assert_eq!(hacked.len(), 1);
     }
 }

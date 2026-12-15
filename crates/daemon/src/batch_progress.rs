@@ -798,7 +798,7 @@ pub fn assemble(i: &Inputs) -> Live {
     let reported = i
         .records
         .iter()
-        .map(|p| p.updated_at_ms.max(p.output.last_output_ms))
+        .map(|p| p.alive_ms().max(p.output.last_output_ms))
         .chain(i.remote.iter().filter_map(|r| r.polled_ms))
         .max()
         .unwrap_or(0);
@@ -1167,10 +1167,10 @@ mod tests {
                 p.message,
                 "batch: cargo-workspace on GitHub: step 4 of 7 (cargo test)"
             );
-            assert_eq!(p.updated_at_ms, 10 * MIN);
+            assert_eq!(p.alive_ms(), 10 * MIN);
             // The same answer again still says the run is alive.
             assert_ne!(beat(p, &msg, 12 * MIN, 90_000), Change::None);
-            assert_eq!(p.updated_at_ms, 12 * MIN);
+            assert_eq!(p.alive_ms(), 12 * MIN);
             assert!(p.stale_after_ms >= 270_000);
         }
     }
