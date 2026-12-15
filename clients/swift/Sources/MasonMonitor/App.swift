@@ -20,15 +20,14 @@ final class Session: ObservableObject {
     init() {
         // Sounds and sentences come from the daemon's announcements, spoken by this sink when this
         // monitor is the one that speaks. The plain chime stays for a daemon that sends none.
-        model.announcer.sink = SystemSink()
+        let sink = SystemSink()
+        model.announcer.sink = sink
         // The commit stamped on this build by scripts/bundle-monitor.sh.
         if model.ownVersion == "dev", let build = Bundle.main.object(forInfoDictionaryKey: "MasonBuild") as? String, !build.isEmpty {
             model.ownVersion = build
         }
         model.ownPath = Bundle.main.executablePath ?? ""
-        model.onAttention = {
-            if let s = NSSound(named: NSSound.Name("Glass")) { s.play() } else { NSSound.beep() }
-        }
+        model.onAttention = { sink.chime() }
         model.copier = { copyToPasteboard($0) }
         #if MASON_APP_STORE
         // The sandbox cannot run the CLI or replace the app: copy the line, and let the store update.
