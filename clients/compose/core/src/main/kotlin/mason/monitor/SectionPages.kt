@@ -9,12 +9,10 @@ import mason.v1.*
  */
 object SectionPages {
     fun title(name: String): String = when (name) {
-        "active_models" -> "Active models"
         "landing" -> "Landing queue"
         "queued" -> "Queued"
         "cpu" -> "CPU"
         "disk" -> "Disk"
-        "github" -> "GitHub"
         "compilation" -> "Compilation"
         "exploring" -> "Exploring"
         "developing" -> "Developing"

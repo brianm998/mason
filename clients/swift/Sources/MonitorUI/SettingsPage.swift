@@ -26,6 +26,7 @@ struct SettingsPage: View {
                     schedules(s)
                     tracker(s)
                     placement(s)
+                    inFlight(s)
                     approvals()
                 } else {
                     Text("Loading the project's settings.").font(theme.body()).foregroundStyle(theme.muted)
@@ -115,6 +116,30 @@ struct SettingsPage: View {
             NodeAcceptToggle(model: model)
             NodesPoller(model: model)
         }
+    }
+
+    /// Work in progress (#2839): the project's in-flight cap and what it counts.
+    func inFlight(_ s: SettingsSnapshot) -> some View {
+        section("Work in progress", theme: theme) {
+            if let f = s.inFlight {
+                let n = f.cap ?? 20
+                Toggle("No cap", isOn: Binding(get: { f.cap == nil },
+                    set: { model.changeProjectSetting(SettingsPayload.inFlightCap($0 ? nil : max(1, min(200, f.takingSlots > 0 ? f.takingSlots : 20)))) }))
+                    .font(theme.body())
+                    .accessibilityIdentifier("settings:in-flight:none")
+                if f.cap != nil {
+                    Stepper("At most \(n) tasks in flight", value: Binding(get: { n },
+                        set: { model.changeProjectSetting(SettingsPayload.inFlightCap(max(1, min(200, $0)))) }), in: 1...200)
+                        .font(theme.body())
+                        .accessibilityIdentifier("settings:in-flight:cap")
+                }
+                Text(f.line).font(theme.body()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("settings:in-flight:line")
+            } else {
+                Text("This daemon does not report the in-flight cap.").font(theme.body()).foregroundStyle(theme.muted)
+            }
+        }
+        .id("settings:in-flight")
     }
 
     /// Standing approvals of protected-file changes (#2497): who set each, when it ends, Turn off.

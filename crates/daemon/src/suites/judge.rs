@@ -750,6 +750,46 @@ pub(super) const BASE_UNKNOWN_RERUNS: usize = 2;
 
 pub(super) const BASE_UNKNOWN_MARK: &str = "base unknown: ";
 
+/// The line of a `SuiteRun::Network` (or `Built::Network`) that is "no result (infrastructure)":
+/// the command could not be run or collected, which says nothing about the change (#2927).
+pub(super) const INFRA_MARK: &str = "infrastructure: ";
+/// Like [`INFRA_MARK`], for a build that met an environmental failure: `run_build` waits.
+pub(super) const ENV_BUILD_MARK: &str = "infrastructure: environment: ";
+
+/// What an error of a hosted run is.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HostErr {
+    /// The daemon is stopping, or the controller detached: the task did not go away, the run
+    /// is taken up again by the next daemon.
+    Gone,
+    /// No runner, or GitHub is down: wait, charged to no task.
+    Env(String),
+    /// Outside the code and not to be mended by waiting here: no result.
+    Infra(String),
+}
+
+pub(super) fn host_error(shutting_down: bool, e: &str) -> HostErr {
+    if shutting_down || e.contains("Detached") || e.contains("the daemon is stopping") {
+        return HostErr::Gone;
+    }
+    match crate::remote::environmental(e) {
+        Some(w) => HostErr::Env(w.to_string()),
+        None => HostErr::Infra(e.to_string()),
+    }
+}
+
+/// Whether an environmental wait that began at `since` (ms) has lasted `bound` by `now` (ms).
+pub(super) fn env_wait_over(since: Option<u64>, now: u64, bound: Duration) -> bool {
+    since.is_some_and(|s| now.saturating_sub(s) >= bound.as_millis() as u64)
+}
+
+pub(super) fn infra_run(why: &str, feedback: String) -> SuiteRun {
+    SuiteRun::Network {
+        line: format!("{INFRA_MARK}{why}"),
+        feedback,
+    }
+}
+
 /// The log line that makes a red the network's: the command ran to its own end, failed, no
 /// test is reported failing, and the end of its log says the network was not there.
 pub(super) fn network_red(
@@ -1221,6 +1261,9 @@ pub(super) fn timeout_names(feedback: &str) -> Option<Vec<String>> {
 }
 
 pub(super) fn network_reason(suite: &str, line: &str) -> String {
+    if let Some(rest) = line.strip_prefix(INFRA_MARK) {
+        return format!("suite `{suite}`: no result (infrastructure): {rest}");
+    }
     if let Some(rest) = line.strip_prefix(BASE_UNKNOWN_MARK) {
         return format!(
             "suite `{suite}` is red and develop's answer for it is unknown, in {} runs: {rest}",

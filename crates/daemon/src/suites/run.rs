@@ -456,7 +456,10 @@ pub(super) fn run_hosted_resuming(
         // `fallback = "local"` (or no node with room) sent it here. Its step holds runner pool units, not this
         // machine's slots (#761), so it takes what the definition's test step `uses` before it
         // starts, under the same limits and CPU and thermal holds as a local test step.
-        if !d.cfg.hosts_dir().join(id).join("host.kv").exists() {
+        if !mason_step_host::registry::find_dir(&d.cfg.hosts_dir(), id)
+            .join("host.kv")
+            .exists()
+        {
             let uses = test_step_uses(d, project);
             let task = place.and_then(|(t, _)| t);
             let label = format!(
@@ -481,7 +484,10 @@ pub(super) fn run_hosted_resuming(
         // Placed here, though the batch's lease holds nothing for this suite (it was bound for
         // GitHub when the batch took its slots, or the run is a baseline or a build that never
         // goes there): it takes its slots as the batch before it starts (s943).
-        if !d.cfg.hosts_dir().join(id).join("host.kv").exists() {
+        if !mason_step_host::registry::find_dir(&d.cfg.hosts_dir(), id)
+            .join("host.kv")
+            .exists()
+        {
             fallback = crate::remote::batch_lease(
                 d,
                 project,
@@ -1289,7 +1295,18 @@ pub(super) fn run_hosted_once(
     Ok(Ran {
         code: rec.code,
         signal: rec.signal,
-        output: crate::jobs::read_lossy(&log).unwrap_or_default(),
+        output: match crate::jobs::read_lossy(&log) {
+            Ok(o) => o,
+            // A run that wrote nothing has no log; one that cannot be read says nothing about
+            // the change and is not judged as empty output (#2927).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(HostedErr::Other(format!(
+                    "cannot read the command's log {}: {e}",
+                    log.display()
+                )))
+            }
+        },
         stop: match why.load(Ordering::SeqCst) {
             2 => Stop::Skipped,
             3 => Stop::Gone,
@@ -1716,7 +1733,7 @@ pub(super) fn rerun_failing(
     failures: &[String],
     attempt: u32,
     dev: Option<&Dev>,
-) -> Option<Vec<String>> {
+) -> Rerun {
     let cmd = crate::jobs::pty_wrap(
         suite.pty,
         &lifecycle::with_device(&rerun_command(suite, failures, false), dev_id(dev)),
@@ -1748,12 +1765,15 @@ pub(super) fn rerun_failing(
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
     note_attempt(who, "r", &suite.name, &id, &key);
-    let still = run_tests_alone(who, suite, cwd, failures, &id, false, dev, None)?;
+    let still = match run_tests_alone_in(who, suite, cwd, failures, &id, false, dev, None) {
+        Rerun::Ran(v) => v,
+        other => return other,
+    };
     if is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some() {
         // The rerun's lines may be worded differently (`over 900 s` against `over 412 s`): a
         // script is still red when its id is.
         let still_ids: Vec<&str> = still.iter().map(|t| exit_id(t)).collect();
-        return Some(
+        return Rerun::Ran(
             failures
                 .iter()
                 .filter(|f| still_ids.contains(&exit_id(f)))
@@ -1761,7 +1781,20 @@ pub(super) fn rerun_failing(
                 .collect(),
         );
     }
-    Some(still)
+    Rerun::Ran(still)
+}
+
+/// What an immediate rerun of failing tests came to (#2927).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Rerun {
+    /// It ran: the tests that still fail.
+    Ran(Vec<String>),
+    /// It ran, or was stopped, and could not tell.
+    Unclear,
+    /// The daemon is stopping or the task went away.
+    Gone,
+    /// It could not be run (infrastructure): nothing is known of the tests.
+    Infra(String),
 }
 
 /// The suite's `rerun` template with `{tests}` filled in; one test at a time (`serial`) adds
@@ -1799,12 +1832,35 @@ pub(super) fn run_tests_alone(
     dev: Option<&Dev>,
     report: Option<&mut crate::batch_red_tests::Report>,
 ) -> Option<Vec<String>> {
+    match run_tests_alone_in(who, suite, cwd, tests, id, serial, dev, report) {
+        Rerun::Ran(v) => Some(v),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_tests_alone_in(
+    who: &Who,
+    suite: &Suite,
+    cwd: &Path,
+    tests: &[String],
+    id: &str,
+    serial: bool,
+    dev: Option<&Dev>,
+    report: Option<&mut crate::batch_red_tests::Report>,
+) -> Rerun {
     let cmd = rerun_command(suite, tests, serial);
     let cmd = crate::jobs::pty_wrap(suite.pty, &lifecycle::with_device(&cmd, dev_id(dev)));
-    if let Some(f) = &suite.results_file {
+    // A host that is there already may have finished while the daemon was down: it keeps its
+    // results file (#2927).
+    if let Some(f) = suite
+        .results_file
+        .as_ref()
+        .filter(|_| !results_kept(&who.d.cfg.hosts_dir(), id))
+    {
         remove_results(cwd, f);
     }
-    let ran = run_hosted(
+    let ran = match run_hosted(
         &who.d,
         &who.project,
         id,
@@ -1819,19 +1875,26 @@ pub(super) fn run_tests_alone(
         who.env.clone(),
         who.place(suite),
         &who.cover,
-    )
-    .ok()?;
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return match host_error(who.d.is_shutting_down(), &e) {
+                HostErr::Gone => Rerun::Gone,
+                HostErr::Env(w) | HostErr::Infra(w) => Rerun::Infra(w),
+            }
+        }
+    };
     if ran.stop != Stop::No {
-        return None;
+        return Rerun::Unclear;
     }
     // A test that hangs is still not green (s702): it stays on the list.
     if ran.timed_out {
-        return Some(tests.to_vec());
+        return Rerun::Ran(tests.to_vec());
     }
     let j = judge_ran_with(suite, &ran, cwd, who.plugin_parser(suite).as_deref());
     if j.results.executed() == 0 {
         // It ran nothing, so it proved nothing: not flaky.
-        return None;
+        return Rerun::Unclear;
     }
     if let Some(report) = report {
         report_passes(report, suite, &j.results);
@@ -1844,7 +1907,13 @@ pub(super) fn run_tests_alone(
             }
         }
     }
-    Some(j.results.failed_names())
+    Rerun::Ran(j.results.failed_names())
+}
+
+/// Whether a host of run `id` is already there: one a daemon that went down left behind, which
+/// may have finished and written the results file.
+pub(super) fn results_kept(hosts: &Path, id: &str) -> bool {
+    hosts.join(id).join("host.kv").exists()
 }
 
 /// Whether every red suite in `failing` can be run on its failing tests alone: it names some
@@ -2507,12 +2576,31 @@ pub(super) fn held_env(c: &Ctx, held: &Needs) -> Vec<(String, String)> {
 /// fails for want of the network is run again, as a suite is (#1185).
 pub(super) fn run_build(who: &Who, suite: &Suite, build: &str, n: usize, cwd: &Path) -> Built {
     let mut seen = 0;
+    let mut tries = 0u32;
+    let mut waiting_since: Option<u64> = None;
     loop {
-        let id = match seen {
-            0 => format!("{}-b{n}-{}", who.id_prefix, suite.name),
-            k => format!("{}-b{n}n{k}-{}", who.id_prefix, suite.name),
+        let id = match (seen, tries) {
+            (0, 0) => format!("{}-b{n}-{}", who.id_prefix, suite.name),
+            (k, 0) => format!("{}-b{n}n{k}-{}", who.id_prefix, suite.name),
+            (k, t) => format!("{}-b{n}n{k}e{t}-{}", who.id_prefix, suite.name),
         };
         match run_build_once(who, suite, build, id, cwd) {
+            // An environmental failure waits as the suite loop does, up to `env_wait`.
+            Built::Network { line, feedback } if line.starts_with(ENV_BUILD_MARK) => {
+                let since = *waiting_since.get_or_insert_with(now_ms);
+                if env_wait_over(Some(since), now_ms(), who.d.cfg.env_wait) {
+                    return Built::Network {
+                        line: line.replacen(ENV_BUILD_MARK, INFRA_MARK, 1),
+                        feedback,
+                    };
+                }
+                tracing::warn!(suite = %suite.name, %line, "environmental failure in the build: waiting");
+                tries += 1;
+                std::thread::sleep(who.d.cfg.env_retry);
+            }
+            Built::Network { line, feedback } if line.starts_with(INFRA_MARK) => {
+                return Built::Network { line, feedback };
+            }
             Built::Network { line, feedback } => {
                 if !network_again(who, &suite.name, &mut seen, &line) {
                     return Built::Network { line, feedback };
@@ -2557,7 +2645,19 @@ pub(super) fn run_build_once(
         &who.cover,
     ) {
         Ok(r) => r,
-        Err(e) => return Built::Red(format!("Building `{}` could not run: {e}", suite.name)),
+        Err(e) => {
+            return match host_error(who.d.is_shutting_down(), &e) {
+                HostErr::Gone => Built::Gone,
+                HostErr::Env(w) => Built::Network {
+                    line: format!("{ENV_BUILD_MARK}{w}"),
+                    feedback: w,
+                },
+                HostErr::Infra(w) => Built::Network {
+                    line: format!("{INFRA_MARK}{w}"),
+                    feedback: format!("Building `{}` could not run: {w}", suite.name),
+                },
+            }
+        }
     };
     drop(counting);
     record_time(who, &suite.name, "build", &ran);
@@ -3360,7 +3460,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             SuiteRun::Network { line, feedback } => {
                 let _ = std::fs::write(c.task_dir().join("network-failure.txt"), feedback);
                 // develop's answer never came: a check without a result, outside the code.
-                if line.starts_with(BASE_UNKNOWN_MARK) {
+                if line.starts_with(BASE_UNKNOWN_MARK) || line.starts_with(INFRA_MARK) {
                     return c.fail_cause(FailCause::CheckNoResult, network_reason(&name, &line));
                 }
                 return c.fail(network_reason(&name, &line));

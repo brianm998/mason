@@ -937,14 +937,33 @@ fn refresh_in_background(d: &Arc<Daemon>, now: u64, max_age_ms: u64) -> bool {
     let spawned = std::thread::Builder::new()
         .name("worktree-sizes".into())
         .spawn(move || {
-            refresh(&me, now, max_age_ms);
-            me.worktree_sizes.lock().working = false;
+            // `working` is cleared when this ends, also by a panic, which is recorded (#2926).
+            let _clear = WorkingGuard(&me.worktree_sizes);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                refresh(&me, now, max_age_ms)
+            }))
+            .is_err()
+            {
+                me.record_bug(
+                    "worktree-sizes-panic",
+                    "the worktree size measurer panicked",
+                );
+            }
         });
     if spawned.is_err() {
         d.worktree_sizes.lock().working = false;
         return false;
     }
     true
+}
+
+/// Clears `working` when the measuring thread ends, however it ends.
+pub(crate) struct WorkingGuard<'a>(pub(crate) &'a Sizes);
+
+impl Drop for WorkingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().working = false;
+    }
 }
 
 /// How old the CLI's report may be before it is measured again.
@@ -1272,5 +1291,22 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_measurer_clears_working() {
+        let s = Sizes::default();
+        s.lock().working = true;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = WorkingGuard(&s);
+            panic!("injected measurer panic");
+        }));
+        assert!(r.is_err());
+        assert!(!s.lock().working);
     }
 }
