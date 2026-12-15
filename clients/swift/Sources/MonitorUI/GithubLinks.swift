@@ -98,7 +98,7 @@ struct ActiveGithubLines: View {
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
                 ForEach(rows, id: \.0.task) { a, l in
                     HStack(spacing: theme.spacingSmall) {
-                        Text("#\(a.task) \(ActiveSummary.state(a))").font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
+                        LinkedText(model: model, text: "#\(a.task) \(ActiveSummary.state(a))", font: theme.small(), color: theme.muted)
                         GithubWebLink(link: l, font: theme.small())
                     }
                     .accessibilityIdentifier("active-github:\(a.task)")
