@@ -57,4 +57,17 @@ class DiagnosisCardTest {
         assertNull(diagnosisBadge(""))
         assertEquals("idle · diagnosis ready", QueueWait.line(TaskRow(activity = "idle", diagnosis = "ready")))
     }
+
+    @Test
+    fun aDecisionCardMarksOwnerOptionsWithTheBadgeAndPreface() {
+        val card = mason.v1.DecisionCard(
+            ask = "Why?", hash = "x",
+            options = listOf(mason.v1.CardOption(label = "You", who = "owner"), mason.v1.CardOption(label = "Mason", who = "mason")),
+        )
+        assertEquals("YOU DO THIS", OwnerStepsRules.youDoThisBadge(card.options[0]))
+        assertNull(OwnerStepsRules.youDoThisBadge(card.options[1]))
+        assertTrue(OwnerStepsRules.cardPreface(card)!!.startsWith("Options marked YOU DO THIS"))
+        assertTrue(OwnerStepsRules.opensDialog(card.options[0]))
+        assertFalse(OwnerStepsRules.opensDialog(card.options[1]))
+    }
 }
