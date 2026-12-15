@@ -42,6 +42,20 @@ final class InstructionsTests: XCTestCase {
         XCTAssertEqual(m.instructions?.steps.count, 3)
     }
 
+    func testTheStepsChatOpensOnTheCardsOneBasedOption() {
+        var c = card()
+        c.options[1].steps = [step("marmot", "kick")]
+        c.options[1].stepsVersion = 1
+        for (index, path) in [(0, "/cards/3/1/steps-session"), (1, "/cards/3/2/steps-session")] {
+            let m = MonitorModel()
+            var paths: [String] = []
+            m.sender = { paths.append($0.raw.path) }
+            XCTAssertTrue(m.openInstructions(task: 3, card: c, option: index))
+            m.writeToStepsChat("this step is wrong")
+            XCTAssertEqual(paths, [path])
+        }
+    }
+
     func testTheMarkerNamesTheHostsOnce() {
         let c = card()
         XCTAssertEqual(OwnerStepsRules.hosts(c.options[0]), ["marmot", "coordinator"])
