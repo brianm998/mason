@@ -50,7 +50,7 @@ count = 2
 type = "test"
 category = "testing"
 uses = { compile = 1, test-suite = 1 }
-suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts", "fmt", "clippy", "client-conformance"]
+suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census"]
 max_rounds = 3
 on_red = "develop"
 next = "land"
