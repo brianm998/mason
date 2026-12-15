@@ -17,6 +17,8 @@ private func uint(_ v: Any?) -> UInt64? { (v as? NSNumber)?.uint64Value }
 
 /// The words of the wizard, in one place.
 public enum NewProjectWords {
+    /// Create's reason while the brief waits for the owner's yes (the agent calls `ready_to_create` only after it).
+    public static let confirmBrief = "Waiting for you to confirm the brief in the chat."
     public static let title = "New Project"
     public static let menuItem = "New Project…"
     /// The two top-bar buttons; the File menu says the same.
@@ -33,6 +35,47 @@ public enum NewProjectWords {
     public static let openProject = "Open project"
     public static let intro = "Tell the agent what you want to build. It asks what it needs, checks that your machines can build it, and creates the repository when you press Create."
     public static let secretNote = "Never type a secret here: a token step says which file to create, and the check confirms it."
+
+    // The start choice (design or skeleton).
+    public static let startQuestion = "How do you want to start?"
+    public static let designChoice = "Design it now and start building"
+    public static let designChoiceNote = "A design chat writes a detailed STARTUP.md with you. Once you approve it, MASON creates the project and files the work."
+    public static let skeletonChoice = "Just create a skeleton"
+    public static let skeletonChoiceNote = "The setup interview, then Create. File tasks into the project later."
+    public static let descriptionHint = "Describe the problem, how you want to solve it, and any open questions"
+    public static let loadFromFile = "Load from file…"
+    public static let start = "Start"
+    // The Specification section.
+    public static let specification = "Specification"
+    public static let approveSpec = "Approve spec"
+    public static let fallBack = "Fall back to skeleton"
+    public static let fallBackConfirm = "Keep the brief and finish as a skeleton? STARTUP.md stays as a draft file."
+    public static let cancelProject = "Cancel project"
+    public static let cancelProjectConfirm = "Cancel this project? The session ends and the window closes. Nothing has been created."
+    public static let approveSpecFirst = "Approve the specification first"
+    public static let specNoProblems = "No problems found yet."
+    // The Plan section.
+    public static let plan = "Plan"
+    public static let planning = "Planning from STARTUP.md…"
+    public static let openPlanningChat = "Open the planning chat"
+    public static let retryPlanning = "Retry planning"
+    public static let planNoTasks = "No tasks filed yet."
+
+    public static func specState(_ s: NewProjectSpec.State) -> String {
+        switch s {
+        case .draft: return "Draft"
+        case .proposed: return "Ready for your review"
+        case .approved: return "Approved"
+        case .blocked: return "Stuck"
+        }
+    }
+
+    public static func milestone(_ n: UInt64) -> String { "Milestone \(n)" }
+
+    /// "Milestone 1: 2 of 5 landed".
+    public static func milestoneLanded(_ n: UInt64, landed: Int, of total: Int) -> String {
+        "Milestone \(n): \(landed) of \(total) landed"
+    }
 
     public static func steps(_ n: Int) -> String { "\(n) step\(n == 1 ? "" : "s") for you" }
 
@@ -264,6 +307,99 @@ public struct NewProjectTasks: Equatable, Sendable {
     public var allFiled: Bool { !tasks.isEmpty && tasks.allSatisfy { $0.filed != nil } }
 }
 
+// MARK: design mode
+
+/// How a session starts: a design chat that writes STARTUP.md, or just a skeleton.
+public enum NewProjectMode: String, Equatable, Sendable {
+    case design
+    case skeleton
+}
+
+/// The design-mode specification (STARTUP.md) as `GET /newproject/{id}/spec` says it.
+public struct NewProjectSpec: Equatable, Sendable {
+    public enum State: String, Sendable { case draft, proposed, approved, blocked }
+    public var state: State = .draft
+    public var text: String?
+    public var problems: [String] = []
+    /// The agent's reason when it called `spec_blocked`.
+    public var why: String?
+
+    public init() {}
+
+    public init(object o: [String: Any]) {
+        state = State(rawValue: o["state"] as? String ?? "") ?? .draft
+        text = o["text"] as? String
+        problems = o["problems"] as? [String] ?? []
+        why = (o["why"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    public init?(json: String) {
+        guard let o = jsonObject(json) else { return nil }
+        self.init(object: o)
+    }
+
+    public var approved: Bool { state == .approved }
+    /// Approve is offered only for a proposed spec.
+    public var canApprove: Bool { state == .proposed }
+    /// The checker's problems are shown while the spec is a draft.
+    public var shownProblems: [String] { state == .draft ? problems : [] }
+}
+
+/// One task the planning session filed.
+public struct PlanTaskRow: Equatable, Sendable, Identifiable {
+    public var id: UInt64
+    public var title: String
+    public var milestone: UInt64
+    /// The task's state (`landed`, `developing`, ...); nil until the daemon says.
+    public var state: String?
+}
+
+public struct PlanMilestone: Equatable, Sendable, Identifiable {
+    public var number: UInt64
+    public var tasks: [PlanTaskRow]
+    public var id: UInt64 { number }
+    public var landed: Int { tasks.filter { $0.state == "landed" }.count }
+    public var label: String { NewProjectWords.milestoneLanded(number, landed: landed, of: tasks.count) }
+}
+
+/// The planning session's plan: `planning`, `filed` or `failed`.
+public struct NewProjectPlan: Equatable, Sendable {
+    public var session: UInt64?
+    public var state = "planning"
+    public var why: String?
+    public var tasks: [PlanTaskRow] = []
+
+    public init() {}
+
+    public init(object o: [String: Any]) {
+        session = uint(o["session"])
+        state = o["state"] as? String ?? "planning"
+        why = (o["why"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        tasks = (o["tasks"] as? [[String: Any]] ?? []).compactMap { t in
+            guard let id = uint(t["id"]) else { return nil }
+            return PlanTaskRow(id: id, title: t["title"] as? String ?? "", milestone: uint(t["milestone"]) ?? 1, state: t["state"] as? String)
+        }
+    }
+
+    public init?(json: String) {
+        guard let o = jsonObject(json) else { return nil }
+        self.init(object: o)
+    }
+
+    public var failed: Bool { state == "failed" }
+    public var planning: Bool { state == "planning" }
+
+    /// The tasks grouped by milestone, in milestone order, each group in the order they were filed.
+    public var milestones: [PlanMilestone] {
+        Dictionary(grouping: tasks, by: \.milestone).keys.sorted().map { n in
+            PlanMilestone(number: n, tasks: tasks.filter { $0.milestone == n })
+        }
+    }
+
+    /// The first iteration: Milestone 1's count, once there are tasks.
+    public var firstIteration: PlanMilestone? { milestones.first }
+}
+
 // MARK: Create
 
 /// What Create answered.
@@ -287,22 +423,35 @@ public struct NewProjectCreated: Equatable, Sendable {
 public enum NewProjectRules {
     /// Create is allowed once the agent called `ready_to_create`, the assessment does not block, and
     /// every step with a check has passed or been skipped. Not while it runs or after it is done.
-    public static func canCreate(ready: Bool, blocked: Bool, steps: [NewProjectStep], creating: Bool = false, created: Bool = false) -> Bool {
-        whyNotCreate(ready: ready, blocked: blocked, steps: steps, creating: creating, created: created) == nil
+    public static func canCreate(ready: Bool, blocked: Bool, steps: [NewProjectStep], creating: Bool = false, created: Bool = false, spec: NewProjectSpec? = nil) -> Bool {
+        whyNotCreate(ready: ready, blocked: blocked, steps: steps, creating: creating, created: created, spec: spec) == nil
+    }
+
+    /// Start is allowed for a skeleton, and for a design only once it has a description.
+    public static func canStart(mode: NewProjectMode, prompt: String) -> Bool {
+        mode == .skeleton || !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Why Create is disabled, in words; nil when it is enabled.
-    public static func whyNotCreate(ready: Bool, blocked: Bool, steps: [NewProjectStep], creating: Bool = false, created: Bool = false) -> String? {
+    /// `spec` is the design-mode specification; nil in skeleton mode.
+    public static func whyNotCreate(ready: Bool, blocked: Bool, steps: [NewProjectStep], creating: Bool = false, created: Bool = false, spec: NewProjectSpec? = nil) -> String? {
         if created { return "The project is created." }
         if creating { return "Creating…" }
+        if let spec, !spec.approved { return NewProjectWords.approveSpecFirst }
         if blocked { return "No machine can test this project yet." }
         let open = steps.filter { $0.hasCheck && !$0.passed }
         if !open.isEmpty {
             let list = open.map { String($0.n) }.joined(separator: ", ")
             return "Setup step\(open.count == 1 ? "" : "s") \(list) still to pass or skip."
         }
-        if !ready { return "The agent has not confirmed the brief yet." }
+        if !ready { return NewProjectWords.confirmBrief }
         return nil
+    }
+
+    /// True when the reason Create is disabled is something the owner must do (shown in the attention colour).
+    public static func createReasonNeedsOwner(ready: Bool, blocked: Bool, steps: [NewProjectStep], creating: Bool = false, created: Bool = false) -> Bool {
+        if created || creating || blocked { return false }
+        return whyNotCreate(ready: ready, blocked: blocked, steps: steps) != nil
     }
 }
 
@@ -314,6 +463,9 @@ public struct NewProjectRefresh: OptionSet, Sendable {
     public init(rawValue: Int) { self.rawValue = rawValue }
     public static let steps = NewProjectRefresh(rawValue: 1)
     public static let tasks = NewProjectRefresh(rawValue: 2)
+    public static let show = NewProjectRefresh(rawValue: 4)
+    public static let spec = NewProjectRefresh(rawValue: 8)
+    public static let plan = NewProjectRefresh(rawValue: 16)
 }
 
 public struct NewProjectState: Equatable, Sendable {
@@ -339,17 +491,39 @@ public struct NewProjectState: Equatable, Sendable {
     public var expandedTasks: Set<String> = []
     public var approved: [UInt64] = []
     public var approving = false
+    /// What the owner chose at the start; the daemon's `mode` replaces it.
+    public var mode = NewProjectMode.skeleton
+    /// The specification, in design mode only.
+    public var spec: NewProjectSpec?
+    public var plan: NewProjectPlan?
+    public var specApproving = false
+    public var planRetrying = false
 
     public init() {}
+
+    public var isDesign: Bool { mode == .design }
+    /// The spec Create waits for: only in design mode.
+    var gateSpec: NewProjectSpec? { isDesign ? (spec ?? NewProjectSpec()) : nil }
+    /// Fall back and Cancel are offered in design mode until Create.
+    public var canFallBack: Bool { session != nil && isDesign && created == nil && !creating }
+    public var canCancel: Bool { session != nil && isDesign && created == nil && !creating }
+    public var canApproveSpec: Bool { session != nil && isDesign && spec?.canApprove == true && !specApproving && created == nil }
+    /// The Plan section shows after Create in design mode.
+    public var showsPlan: Bool { isDesign && created != nil }
+    public var canRetryPlan: Bool { plan?.failed == true && !planRetrying }
 
     public var blocked: Bool { blockedReason != nil || assessment?.blocking == true }
 
     public var canCreate: Bool {
-        session != nil && NewProjectRules.canCreate(ready: ready, blocked: blocked, steps: steps.steps, creating: creating, created: created != nil)
+        session != nil && NewProjectRules.canCreate(ready: ready, blocked: blocked, steps: steps.steps, creating: creating, created: created != nil, spec: gateSpec)
     }
 
     public var createDisabledReason: String? {
-        NewProjectRules.whyNotCreate(ready: ready, blocked: blocked, steps: steps.steps, creating: creating, created: created != nil)
+        NewProjectRules.whyNotCreate(ready: ready, blocked: blocked, steps: steps.steps, creating: creating, created: created != nil, spec: gateSpec)
+    }
+
+    public var createReasonNeedsOwner: Bool {
+        NewProjectRules.createReasonNeedsOwner(ready: ready, blocked: blocked, steps: steps.steps, creating: creating, created: created != nil)
     }
 
     /// Tasks Approve acts on: the selected ones, or all that are not filed yet.
@@ -365,6 +539,33 @@ public struct NewProjectState: Equatable, Sendable {
         ready = o["ready"] as? Bool ?? false
         assessment = (o["assessment"] as? [String: Any]).map(NewProjectAssessment.init(object:))
         blockedReason = o["blocked"] as? String
+        mode = NewProjectMode(rawValue: o["mode"] as? String ?? "") ?? .skeleton
+        if mode == .design {
+            // The summary has no text: keep the text already fetched while the state agrees.
+            if let sp = o["spec"] as? [String: Any] {
+                var n = NewProjectSpec(object: sp)
+                if let old = spec, old.state == n.state { n.text = old.text }
+                spec = n
+            }
+        } else { spec = nil }
+        plan = (o["plan"] as? [String: Any]).map { p in
+            var n = NewProjectPlan(object: p)
+            if let old = plan, old.tasks.map(\.id) == n.tasks.map(\.id) {
+                for i in n.tasks.indices { n.tasks[i].state = old.tasks[i].state }
+            }
+            return n
+        }
+    }
+
+    public mutating func apply(spec json: String) {
+        specApproving = false
+        if let s = NewProjectSpec(json: json) { spec = s }
+    }
+
+    /// `GET /projects/{name}/plan`: the same plan with each task's state.
+    public mutating func apply(plan json: String) {
+        planRetrying = false
+        if let p = NewProjectPlan(json: json) { plan = p }
     }
 
     public mutating func apply(steps new: NewProjectSteps) {
@@ -398,6 +599,13 @@ public struct NewProjectState: Equatable, Sendable {
                 blockedReason = meta["reason"] as? String
             case "steps", "step_check_failed": refresh.insert(.steps)
             case "tasks", "tasks_approved": refresh.insert(.tasks)
+            case "spec", "spec_blocked", "spec_approved": refresh.formUnion([.show, .spec])
+            case "fallback":
+                mode = .skeleton
+                spec = nil
+                refresh.insert(.show)
+            case "plan_started", "plan_filed", "plan_failed": refresh.formUnion([.show, .plan])
+            case "registered" where isDesign: refresh.formUnion([.show, .plan]); if !m.text.isEmpty { progress.append(m.text) }
             case "creating_repo", "repo_created", "repo_reused", "repo_local", "registered", "proof_filed", "progress":
                 if !m.text.isEmpty { progress.append(m.text) }
             case "create_failed":
@@ -449,13 +657,58 @@ extension MonitorModel {
     public var canStartNewProject: Bool { canAct }
 
     /// Start a session (the agent's first message is `prompt`, or the daemon's default).
-    public func startNewProject(prompt: String = "") {
+    public func startNewProject(prompt: String = "", mode: NewProjectMode = .skeleton) {
         guard canStartNewProject, newProject == nil || newProject?.session == nil, newProject?.starting != true else { return }
+        guard NewProjectRules.canStart(mode: mode, prompt: prompt) else { return }
         var s = NewProjectState()
         s.starting = true
+        s.mode = mode
         newProject = s
         let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        raw("POST", "/newproject", json: p.isEmpty ? "{}" : "{\"prompt\":\(Self.jsonString(p))}", id: "np-open")
+        let body = (p.isEmpty ? "{" : "{\"prompt\":\(Self.jsonString(p)),") + "\"mode\":\"\(mode.rawValue)\"}"
+        raw("POST", "/newproject", json: body, id: "np-open")
+    }
+
+    /// Approve the proposed STARTUP.md.
+    public func approveNewProjectSpec() {
+        guard let id = newProject?.session, newProject?.canApproveSpec == true else { return }
+        newProject?.specApproving = true
+        raw("POST", "/newproject/\(id)/spec/approve", json: "{}", id: "np-spec-approve")
+    }
+
+    /// Keep the brief and finish as a skeleton.
+    public func fallBackNewProject() {
+        guard let id = newProject?.session, newProject?.canFallBack == true else { return }
+        raw("POST", "/newproject/\(id)/fallback", json: "{}", id: "np-fallback")
+    }
+
+    /// End the session and forget the window's state; the view closes the window.
+    public func cancelNewProject() {
+        guard let id = newProject?.session, newProject?.canCancel == true else { return }
+        raw("POST", "/sessions/\(id)/end", json: "{}", id: "np-cancel")
+        dismissNewProject()
+    }
+
+    public func retryNewProjectPlan() {
+        guard let id = newProject?.session, newProject?.canRetryPlan == true else { return }
+        newProject?.planRetrying = true
+        raw("POST", "/newproject/\(id)/plan/retry", json: "{}", id: "np-plan-retry")
+    }
+
+    /// Show the planning session's chat in the window's chat pane.
+    public func openNewProjectPlanChat() {
+        guard let id = newProject?.plan?.session else { return }
+        openOwnerSession(id)
+    }
+
+    func fetchNewProjectSpec() {
+        guard let id = newProject?.session, newProject?.isDesign == true else { return }
+        raw("GET", "/newproject/\(id)/spec", id: "np-spec")
+    }
+
+    func fetchNewProjectPlan() {
+        guard let p = newProject?.created?.project, newProject?.isDesign == true else { return }
+        raw("GET", "/projects/\(p)/plan", id: "np-plan")
     }
 
     /// Show a New Project session that is already open (the Active sessions panel's entry, after a
@@ -547,6 +800,9 @@ extension MonitorModel {
         guard let r = newProject?.apply(notices: rows) else { return }
         if r.contains(.steps), let id = newProject?.session { raw("GET", "/newproject/\(id)/steps", id: "np-steps") }
         if r.contains(.tasks), let id = newProject?.session { raw("GET", "/newproject/\(id)/tasks", id: "np-tasks") }
+        if r.contains(.show), let id = newProject?.session { raw("GET", "/newproject/\(id)", id: "np-show") }
+        if r.contains(.spec) { fetchNewProjectSpec() }
+        if r.contains(.plan) { fetchNewProjectPlan() }
     }
 
     func handleNewProject(result r: Mason_V1_CommandResult) {
@@ -559,13 +815,28 @@ extension MonitorModel {
                 newProject?.session = o.id
                 attachNewProject(o.id)
             } else { newProject = nil; ownerSessionError = r.ok ? "The daemon's answer had no session." : r.error }
-        case "np-show": if r.ok { newProject?.apply(show: r.json) } else { fail(r.error) }
+        case "np-show":
+            if r.ok {
+                newProject?.apply(show: r.json)
+                if newProject?.isDesign == true { fetchNewProjectSpec(); fetchNewProjectPlan() }
+            } else { fail(r.error) }
+        case "np-spec": if r.ok { newProject?.apply(spec: r.json) }
+        case "np-plan": if r.ok { newProject?.apply(plan: r.json) }
+        case "np-spec-approve":
+            if r.ok { fetchNewProjectSpec(); newProject?.error = nil }
+            else { newProject?.specApproving = false; fail(Self.newProjectError(r.json, fallback: r.error)) }
+        case "np-fallback":
+            if r.ok { newProject?.mode = .skeleton; newProject?.spec = nil; newProject?.error = nil; refreshNewProject() }
+            else { fail(Self.newProjectError(r.json, fallback: r.error)) }
+        case "np-plan-retry":
+            if r.ok { newProject?.planRetrying = false; newProject?.error = nil; refreshNewProject() }
+            else { newProject?.planRetrying = false; fail(Self.newProjectError(r.json, fallback: r.error)) }
         case "np-steps": if r.ok, let s = NewProjectSteps(json: r.json) { newProject?.apply(steps: s) }
         case "np-tasks": if r.ok, let t = NewProjectTasks(json: r.json) { newProject?.apply(tasks: t) }
         case "np-assess":
             if !r.ok { newProject?.assessing = false; fail(r.error) }
         case "np-create":
-            if r.ok { newProject?.apply(created: r.json); refreshNewProject() }
+            if r.ok { newProject?.apply(created: r.json); refreshNewProject(); fetchNewProjectPlan() }
             else { newProject?.creating = false; fail(Self.newProjectError(r.json, fallback: r.error)) }
         case "np-approve":
             if r.ok { newProject?.apply(approved: r.json); raw("GET", "/newproject/\(newProject?.session ?? 0)/tasks", id: "np-tasks") }

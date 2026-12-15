@@ -523,6 +523,34 @@ pub fn encode(k: &EventKind) -> (&'static str, String) {
             w.n(task.0);
             "revived"
         }
+        TestingPauseStarted {
+            project,
+            pause,
+            by,
+            scope,
+            set,
+            expires_at,
+            reason,
+            tasks,
+        } => {
+            w.n(project.0)
+                .n(*pause)
+                .s(by)
+                .s(scope)
+                .s(set)
+                .n(expires_at.0)
+                .s(reason)
+                .ids(tasks);
+            "testing_pause_started"
+        }
+        TestingPauseEnded {
+            project,
+            pause,
+            how,
+        } => {
+            w.n(project.0).n(*pause).s(how);
+            "testing_pause_ended"
+        }
         TrackerEdited {
             task,
             title,
@@ -851,6 +879,8 @@ pub fn kinds() -> &'static [&'static str] {
         "step_succeeded",
         "task_filed",
         "task_split",
+        "testing_pause_ended",
+        "testing_pause_started",
         "tick",
         "tracker_edited",
         "undeferred",
@@ -1095,6 +1125,21 @@ pub fn decode(kind: &str, payload: &str) -> Result<EventKind, CodecError> {
             task: t(&mut r)?,
             reason: r.s()?,
             to_step: r.s()?,
+        },
+        "testing_pause_started" => TestingPauseStarted {
+            project: ProjectId(r.n()?),
+            pause: r.n()?,
+            by: r.s()?,
+            scope: r.s()?,
+            set: r.s()?,
+            expires_at: Timestamp(r.n()?),
+            reason: r.s()?,
+            tasks: r.ids()?,
+        },
+        "testing_pause_ended" => TestingPauseEnded {
+            project: ProjectId(r.n()?),
+            pause: r.n()?,
+            how: r.s()?,
         },
         "tracker_edited" => TrackerEdited {
             task: t(&mut r)?,
@@ -1588,6 +1633,21 @@ mod tests {
                 reason: "red\ton the base\n".into(),
                 to_step: "develop".into(),
             },
+            TestingPauseStarted {
+                project: ProjectId(1),
+                pause: 3,
+                by: "owner".into(),
+                scope: "landing".into(),
+                set: "waiting".into(),
+                expires_at: Timestamp(99),
+                reason: nasty.into(),
+                tasks: vec![TaskId(2), TaskId(3)],
+            },
+            TestingPauseEnded {
+                project: ProjectId(1),
+                pause: 3,
+                how: "owner".into(),
+            },
             TrackerEdited {
                 task: t,
                 title: nasty.into(),
@@ -1820,6 +1880,8 @@ mod tests {
             EventKind::BlockersChanged { .. } => {}
             EventKind::Reopened { .. } => {}
             EventKind::Revived { .. } => {}
+            EventKind::TestingPauseStarted { .. } => {}
+            EventKind::TestingPauseEnded { .. } => {}
             EventKind::TrackerEdited { .. } => {}
             EventKind::ReleaseBuildCreated { .. } => {}
             EventKind::ReleaseCiOverrideRecorded { .. } => {}

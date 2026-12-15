@@ -42,7 +42,7 @@ class NewProjectSnapshotTest {
         onNodeWithTag("new-project-section:Brief").assertIsDisplayed()
         onNodeWithTag("new-project-machine:coordinator").assertIsDisplayed()
         onNodeWithTag("new-project-create").assertIsNotEnabled()
-        onNodeWithTag("new-project-why-not").assertTextContains("The agent has not confirmed the brief yet.")
+        onNodeWithTag("new-project-why-not").assertTextContains("Waiting for you to confirm the brief in the chat.")
         onNodeWithTag("new-project-brief:name:edit").performClick()
         assertEquals("Change name to ", m.chatComposer.draft)
     }

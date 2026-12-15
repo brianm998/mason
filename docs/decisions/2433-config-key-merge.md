@@ -4,7 +4,7 @@
 ## Decision
 
 No key is merged in batch 1. `docs/config/census.tsv` has exactly one row marked
-`merge into`: `MASON_AS` (crates/cli/src/client.rs:119), "merge into the principal of P2's
+`merge into`: `MASON_AS` (read in crates/cli/src/client.rs and others; the census lists files, not lines), "merge into the principal of P2's
 plan". `docs/config/plan.md` section 1 lists the same single merge.
 
 ## Why nothing was merged

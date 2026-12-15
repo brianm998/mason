@@ -320,7 +320,7 @@ fun CountTile(model: MonitorModel, count: StateCount) {
 }
 
 @Composable
-fun Pill(text: String, prominent: Boolean = false, modifier: Modifier = Modifier, enabled: Boolean = true, working: Boolean = false, onClick: () -> Unit) {
+fun Pill(text: String, prominent: Boolean = false, modifier: Modifier = Modifier, enabled: Boolean = true, working: Boolean = false, badge: String? = null, onClick: () -> Unit) {
     val theme = LocalTheme.current
     val shape = RoundedCornerShape(theme.radius)
     Row(
@@ -333,6 +333,12 @@ fun Pill(text: String, prominent: Boolean = false, modifier: Modifier = Modifier
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (working) androidx.compose.material3.CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
+        if (badge != null) {
+            Text(
+                badge, style = theme.small(FontWeight.Bold, Color.White),
+                modifier = Modifier.background(theme.attention, RoundedCornerShape(3.dp)).padding(horizontal = 4.dp).testTag("option-badge"),
+            )
+        }
         Text(text, style = theme.body(if (prominent) FontWeight.SemiBold else FontWeight.Normal, if (prominent) Color.White else theme.text))
     }
 }
@@ -478,6 +484,9 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
         }
         if (card.why.isNotEmpty()) LinkedText(model, card.why, theme.body(color = theme.muted))
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+            OwnerStepsRules.cardPreface(card)?.let {
+                Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("card:$task:owner-preface"))
+            }
             card.options.forEachIndexed { i, o ->
                 val needs = OwnerStepsRules.marker(o)
                 val first = "${i + 1}.  ${o.label}${if (needs != null) "   $needs" else ""}${if (o.recommended) "   recommended" else ""}"
@@ -502,8 +511,14 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
                         if (optionPending != null) "${i + 1}.  $optionPending" else label,
                         prominent = o.recommended,
                         working = optionPending != null,
+                        badge = OwnerStepsRules.youDoThisBadge(o),
                         modifier = Modifier.fillMaxWidth()
-                            .border(BorderStroke(if (selection.index == i) 2.dp else 0.dp, theme.text), shape)
+                            .border(
+                                if (selection.index == i) BorderStroke(2.dp, theme.text)
+                                else if (OwnerStepsRules.ownerActs(o)) BorderStroke(1.5.dp, theme.attention)
+                                else BorderStroke(0.dp, theme.text),
+                                shape,
+                            )
                             .semantics { contentDescription = OwnerStepsRules.accessibility(o) }
                             .testTag("card:$task:option:${i + 1}"),
                     ) {
@@ -513,6 +528,7 @@ fun DecisionCardView(model: MonitorModel, task: Long, card: DecisionCard) {
                 } else {
                     Text(label, style = theme.body())
                 }
+                OwnerStepsRules.continuesLine(o, null)?.let { Text(it, style = theme.small(color = theme.muted)) }
             }
             if (model.canAct && card.multi_select) {
                 Pill("Send the checked options", modifier = Modifier.testTag("card:$task:send-checked")) {

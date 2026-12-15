@@ -125,6 +125,13 @@ pub(crate) fn gate(
         .map_or(&[][..], |cfg| cfg.protect.as_slice());
     for file in change.files {
         if let Some(why) = crate::protect::protected_because(&file.path, protects) {
+            // A protected file that is new in this batch (absent at the base, added by a
+            // member) may be repaired: nothing landed depends on it yet. The weakening scan
+            // and the dropped-line audit below still cover it.
+            let at = |rev: &str| git::run(wt, &["cat-file", "-e", &format!("{rev}:{}", file.path)]);
+            if at(base).is_err() && member_heads.iter().any(|m| at(m).is_ok()) {
+                continue;
+            }
             return Err(Failure::Refused(format!(
                 "protected path {} ({why})",
                 file.path
@@ -172,6 +179,75 @@ pub(crate) struct Record<'a> {
     pub attempt: usize,
     pub outcome: &'a str,
     pub detail: &'a str,
+}
+
+/// What a red is, for remembering that an attempt failed on it: the sorted failing suites and,
+/// under each, its sorted failing test names. Nothing else (notes, timings) goes in, so the
+/// same red reads the same in every round.
+pub(crate) fn signature(
+    failed: &std::collections::BTreeSet<String>,
+    failing: &std::collections::BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut parts: Vec<String> = failed.iter().cloned().collect();
+    for (suite, tests) in failing {
+        let mut tests: Vec<&String> = tests.iter().collect();
+        tests.sort();
+        tests.dedup();
+        parts.extend(tests.into_iter().map(|t| format!("{suite}::{t}")));
+    }
+    parts.sort();
+    parts.dedup();
+    parts
+        .join(",")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The failed attempts of one batch, kept in its log directory so a reopened batch has them
+/// too: one `outcome<TAB>signature` line each.
+const FAILURES_FILE: &str = "fix-failures";
+/// Written before an attempt and removed after it: one left behind means the daemon died
+/// mid-attempt, which counts as a failure on that red.
+const INFLIGHT_FILE: &str = "fix-inflight";
+
+/// The failed attempts so far as (outcome, signature), after settling an interrupted one.
+pub(crate) fn failures(log_dir: &Path) -> Vec<(String, String)> {
+    if let Ok(sig) = std::fs::read_to_string(log_dir.join(INFLIGHT_FILE)) {
+        append_failure(log_dir, "interrupted", sig.trim());
+        let _ = std::fs::remove_file(log_dir.join(INFLIGHT_FILE));
+    }
+    std::fs::read_to_string(log_dir.join(FAILURES_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(o, s)| (o.to_string(), s.to_string()))
+        .collect()
+}
+
+fn append_failure(log_dir: &Path, outcome: &str, signature: &str) {
+    let line = format!("{outcome}\t{signature}\n");
+    if let Err(e) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join(FAILURES_FILE))
+        .and_then(|mut f| f.write_all(line.as_bytes()))
+    {
+        tracing::warn!("could not remember a failed fix-forward attempt: {e}");
+    }
+}
+
+/// Mark an attempt on `signature` as started.
+pub(crate) fn begin(log_dir: &Path, signature: &str) -> std::io::Result<()> {
+    std::fs::write(log_dir.join(INFLIGHT_FILE), signature)
+}
+
+/// The attempt ended: remember it against its red when it failed.
+pub(crate) fn finish(log_dir: &Path, signature: &str, failure: Option<&str>) {
+    if let Some(outcome) = failure {
+        append_failure(log_dir, outcome, signature);
+    }
+    let _ = std::fs::remove_file(log_dir.join(INFLIGHT_FILE));
 }
 
 pub(crate) fn record(d: &Daemon, record: Record<'_>) {
