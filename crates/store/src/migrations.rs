@@ -1468,6 +1468,13 @@ const STEPS: &[&str] = &[
     // The owner's reason for starting a release build though CI was not green (#2548), kept so a
     // retry can reuse it. Additive.
     "ALTER TABLE releases ADD COLUMN ci_override TEXT NOT NULL DEFAULT '';",
+    "CREATE TABLE batch_red_tests (
+        batch INTEGER NOT NULL,
+        suite TEXT NOT NULL,
+        name TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        PRIMARY KEY (batch, suite, name)
+     );",
     // (#2811) The owner's testing pause: one row per pause, with its set of tasks (comma
     // separated ids), its scope, its expiry and how it ended. Additive.
     "CREATE TABLE testing_pauses (

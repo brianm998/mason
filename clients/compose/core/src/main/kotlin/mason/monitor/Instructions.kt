@@ -82,6 +82,8 @@ data class InstructionsState(
     val previous: Previous? = null,
     /** The steps session, once the owner first wrote. */
     val session: Long? = null,
+    /** The answer box's text: kept with the ticks on Close, sent as the answer's context. */
+    val draft: String = "",
 ) {
     data class Previous(val version: Int, val steps: List<OwnerStep>)
 
@@ -90,8 +92,11 @@ data class InstructionsState(
 
     val revised: Boolean get() = previous != null
 
-    /** "Done: send answer" waits until every step is ticked, skipped or changed. */
-    val canSend: Boolean get() = progress.isNotEmpty() && progress.all { it.status != StepStatus.PENDING }
+    /** Every step is ticked, skipped or changed. */
+    val allSettled: Boolean get() = progress.isNotEmpty() && progress.all { it.status != StepStatus.PENDING }
+
+    /** "Send" is enabled when every step is settled or the answer box has text. */
+    val canSend: Boolean get() = allSettled || draft.isNotBlank()
 
     val remaining: Int get() = progress.count { it.status == StepStatus.PENDING }
 
@@ -134,7 +139,7 @@ data class InstructionsState(
      */
     fun stepsRunJson(): String {
         val steps = progress.map { p ->
-            val s = sortedMapOf<String, Any?>("status" to (if (p.status == StepStatus.PENDING) "skipped" else p.status.wire))
+            val s = sortedMapOf<String, Any?>("status" to p.status.wire)
             val n = p.note.trim()
             if (n.isNotEmpty()) s["note"] = n
             s
@@ -145,7 +150,7 @@ data class InstructionsState(
     }
 
     /**
-     * The answer for "Done: send answer", or for "Answer without doing them" (`withSteps` false:
+     * The answer for "Send", or for "Answer without doing them" (`withSteps` false:
      * the plain option answer). The daemon takes the actor from the connection, so the typed
      * `Answer` is sent and not a raw POST.
      */

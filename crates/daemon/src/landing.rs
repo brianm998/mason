@@ -20,13 +20,14 @@ pub const TIMED_OUT_ONCE: &str = "timed out once";
 /// The second kill of the same batch.
 pub const TIMED_OUT_TWICE: &str = "timed out twice";
 
+use crate::batch_red_tests::{self as red_tests, Run as TestRun};
 use crate::daemon::{now_ms, Daemon};
 use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapter_api::service::{
-    BuildSystemAdapter, CheckCounts, Checks, CiJobCounts, CiRunJobs, CiState, CiVerdict,
+    BuildSystemAdapter, CheckCounts, Checks, CiHeld, CiJobCounts, CiRunJobs, CiState, CiVerdict,
     GitHostAdapter, Observed, PollEvent, Poller, PrState, Review,
 };
 use mason_core::progress::{Change, Figure};
@@ -120,6 +121,14 @@ fn held_back_note(rows: &[mason_store::HeldBackRow]) -> Option<String> {
         parts.push(format!("sent back for a conflict: {e}"));
     }
     (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// The progress line of a task deferred out of a batch that ended without it.
+pub(crate) fn deferred_message(batch: u64, why: &str, place: Option<usize>) -> String {
+    let place = place.map_or(String::new(), |k| {
+        format!(", place {k} in the landing queue")
+    });
+    format!("deferred from batch #{batch} ({why}): waiting for the next batch{place}")
 }
 
 #[derive(Clone, Debug)]
@@ -430,6 +439,15 @@ impl Landing {
             return None;
         }
         Some(std::mem::take(&mut q.pending))
+    }
+
+    /// A task's place in its project's landing queue, counting from 1 (#2611).
+    pub fn queue_place(&self, task: TaskId) -> Option<usize> {
+        self.lock()
+            .waiting
+            .values()
+            .find_map(|q| q.iter().position(|w| w.task == task))
+            .map(|i| i + 1)
     }
 
     pub fn wake(&self) {
@@ -1344,7 +1362,7 @@ struct SplitJob {
 /// What preparing a subset came to: its answer already (`red`, with the notes of an earlier red
 /// run), or a job to run.
 enum Prep {
-    Done(bool, Option<Vec<String>>),
+    Done(bool, Option<Vec<String>>, Option<Box<red_tests::Report>>),
     Run(Box<SplitJob>),
 }
 
@@ -1662,9 +1680,43 @@ fn release_finished_integration(d: &Arc<Daemon>, pid: ProjectId) {
     if finished.is_empty() {
         return;
     }
+    // Almost always every branch is long gone: one `for-each-ref` says so without the repo lock
+    // (and without a `rev-parse` per finished batch under it, on every pass).
+    let finished = existing_branches(&p.path, finished);
+    if finished.is_empty() {
+        return;
+    }
     let lock = d.repo_lock(pid);
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
     delete_branches(&p.path, &finished);
+}
+
+/// Those of `branches` (all under one `mason/int/<project>/` prefix) that exist as local
+/// branches now. A listing that fails keeps them all, so the locked pass looks as before.
+fn existing_branches(repo: &Path, branches: Vec<String>) -> Vec<String> {
+    let Some(prefix) = branches
+        .first()
+        .and_then(|b| b.rsplit_once('/'))
+        .map(|(p, _)| format!("refs/heads/{p}/"))
+    else {
+        return branches;
+    };
+    if branches
+        .iter()
+        .any(|b| !format!("refs/heads/{b}").starts_with(&prefix))
+    {
+        return branches;
+    }
+    match git::run(repo, &["for-each-ref", "--format=%(refname)", &prefix]) {
+        Ok(out) => {
+            let have: std::collections::HashSet<&str> = out.lines().collect();
+            branches
+                .into_iter()
+                .filter(|b| have.contains(format!("refs/heads/{b}").as_str()))
+                .collect()
+        }
+        Err(_) => branches,
+    }
 }
 
 /// Delete each of `branches` that exists, detaching any worktree standing on it first. A git
@@ -2714,6 +2766,7 @@ fn run_batch(
                     fps,
                     member_runs,
                     early_runs: Default::default(),
+                    deferred_runs: Default::default(),
                     waits: members.clone(),
                     member_tasks,
                     runs: Default::default(),
@@ -2945,6 +2998,9 @@ struct Runner {
     member_runs: Vec<StepRunId>,
     /// The runs of members that landed while the rest of the batch went on (#1396).
     early_runs: Mutex<Vec<StepRunId>>,
+    /// The runs of members the batch deferred to the next one: the batch no longer reports on
+    /// them, so its messages do not replace what they say about waiting (#2611).
+    deferred_runs: Mutex<Vec<StepRunId>>,
     /// The members as they waited in the queue: a task deferred to the next batch is
     /// put back as it was, so it keeps its place.
     waits: Vec<Wait>,
@@ -3180,7 +3236,7 @@ impl Runner {
     /// name of the one it is in. (Suite counts and check counts are sub-counts.)
     fn phase(&self, done: u64, name: &str) {
         let msg = format!("batch: {name}");
-        for run in &self.member_runs {
+        for run in &self.live_runs() {
             self.d.progress_report(*run, |p, now| {
                 let before = (p.done, p.total, p.unit.clone());
                 p.unit = "phases".into();
@@ -3204,7 +3260,7 @@ impl Runner {
 
     /// What the batch is waiting on, as each member's message.
     fn say(&self, msg: &str) {
-        for run in &self.member_runs {
+        for run in &self.live_runs() {
             self.d
                 .progress_report(*run, |p, now| p.set_message(msg, now));
         }
@@ -3213,7 +3269,7 @@ impl Runner {
     /// The host's checks, finished out of listed, as a sub-count of each member.
     fn checks(&self, c: &CheckCounts) {
         let msg = c.running.as_ref().map(|r| format!("check running: {r}"));
-        for run in &self.member_runs {
+        for run in &self.live_runs() {
             self.d.progress_sub(*run, "checks", msg.clone(), |s| {
                 s.unit = "checks".into();
                 s.done = Figure::reported(c.done);
@@ -3235,7 +3291,7 @@ impl Runner {
         let mut sum = CiJobCounts::default();
         for w in detail {
             sum.merge(&w.jobs);
-            for run in &self.member_runs {
+            for run in &self.live_runs() {
                 self.d.progress_sub(*run, &w.workflow, None, |s| {
                     s.unit = "jobs".into();
                     s.done = Figure::reported(w.jobs.succeeded + w.jobs.failed);
@@ -3251,10 +3307,20 @@ impl Runner {
 
     /// A poll got an answer and the work is still going: restart the quiet clock.
     fn alive(&self, poll_s: u64) {
-        for run in &self.member_runs {
+        for run in &self.live_runs() {
             self.d
                 .progress_report(*run, |p, now| p.heartbeat(now, poll_s.saturating_mul(1000)));
         }
+    }
+
+    /// The member runs the batch still reports on: those not deferred out of it.
+    fn live_runs(&self) -> Vec<StepRunId> {
+        let gone = self.deferred_runs.lock().unwrap_or_else(|e| e.into_inner());
+        self.member_runs
+            .iter()
+            .filter(|r| !gone.contains(r))
+            .copied()
+            .collect()
     }
 
     /// The run that shows the batch's suites (the first member's); the others are mirrored.
@@ -3573,6 +3639,8 @@ impl Runner {
             .as_ref()
             .map(|o| o.held_back.clone())
             .unwrap_or_default();
+        // Why a task was deferred, for its progress line once the batch ends (#2611).
+        let mut deferred_why: HashMap<u64, String> = HashMap::new();
         // Set when the base kept moving under the batch: contention, not a fault of the change.
         let mut base_busy: Option<String> = None;
         let mut keep_now: Vec<u64> = vec![];
@@ -3844,6 +3912,7 @@ impl Runner {
                     deferred.push(df.id);
                 }
                 note_held_back(&mut held_back, df.id, "deferred", &df.files, &df.with);
+                deferred_why.insert(df.id, format!("conflicts with {mates} in {}", df.files));
                 if let Some(w) = self.waits.iter().find(|w| w.task.0 == df.id) {
                     self.d.progress_report(w.run, |p, now| {
                         p.set_message(
@@ -4088,6 +4157,7 @@ impl Runner {
                     ),
                 ),
             };
+            red_tests::record(&d.store, batch_id, &vr.test_report, TestRun::Round);
             if d.is_shutting_down() {
                 return;
             }
@@ -4262,6 +4332,7 @@ impl Runner {
                             &log_dir,
                             &format!("b{batch_id}-r{rounds}-loc"),
                         );
+                        red_tests::record(&d.store, batch_id, &whole.test_report, TestRun::Round);
                         if let Some(e) = self.take_service_error() {
                             break 'outer Err(e);
                         }
@@ -4505,6 +4576,7 @@ impl Runner {
                                 &log_dir,
                                 &format!("b{batch_id}-r{rounds}x"),
                             );
+                            red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
@@ -4668,6 +4740,12 @@ impl Runner {
                                     false,
                                     true,
                                 );
+                                red_tests::record(
+                                    &d.store,
+                                    batch_id,
+                                    &r1.test_report,
+                                    TestRun::Rerun,
+                                );
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
@@ -4689,6 +4767,7 @@ impl Runner {
                                 &run_key,
                                 &format!("rerun|{}", rerun.join(",")),
                             );
+                            red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
@@ -4725,6 +4804,34 @@ impl Runner {
                                 .filter_map(|t| self.fps.get(&t.id).map(|f| (t.id, f)))
                                 .collect();
                             let blamed = plan::blame_by_impact(&vr.failed, &fps);
+                            if !vr.failing.is_empty() {
+                                let candidates = vr
+                                    .failing
+                                    .keys()
+                                    .map(|suite| {
+                                        let suspects = fps
+                                            .iter()
+                                            .filter(|(id, f)| {
+                                                blamed.contains(id) && f.suites.contains(suite)
+                                            })
+                                            .map(|(id, f)| mason_protocol::RedTestSuspect {
+                                                task: *id,
+                                                reason: format!(
+                                                    "changed files impact {suite}: {}",
+                                                    f.files
+                                                        .iter()
+                                                        .take(5)
+                                                        .cloned()
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                ),
+                                            })
+                                            .collect();
+                                        (suite.clone(), suspects)
+                                    })
+                                    .collect();
+                                red_tests::suspects(&d.store, batch_id, &vr.failing, candidates);
+                            }
                             if !blamed.is_empty() && active.len() == 1 {
                                 self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
                                 continue 'outer;
@@ -5641,6 +5748,23 @@ impl Runner {
                 }
             }
             d.landing.wake();
+            // A deferred task is waiting in the landing queue, not landing: its line says so,
+            // with its place, and the batch stops reporting on it (#2611).
+            for id in &deferred {
+                let Some(w) = self.waits.iter().find(|w| w.task.0 == *id) else {
+                    continue;
+                };
+                self.deferred_runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(w.run);
+                let why = deferred_why
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "the batch ended before it landed".to_string());
+                let msg = deferred_message(batch_id, &why, d.landing.queue_place(TaskId(*id)));
+                d.progress_report(w.run, |p, now| p.set_message(&msg, now));
+            }
         }
         // Every member has its verdict: now the batch reads finished (#2597).
         self.gate_before_finish();
@@ -8081,6 +8205,11 @@ impl Runner {
             timed_out: strs(&v["timed_out"]).into_iter().collect(),
             cut_logs: Default::default(),
             passed: Default::default(),
+            test_report: red_tests::Report {
+                reds: serde_json::from_value(v["test_report"]["reds"].clone()).unwrap_or_default(),
+                passes: serde_json::from_value(v["test_report"]["passes"].clone())
+                    .unwrap_or_default(),
+            },
         };
         self.floor_red.store(
             v["floor"].as_bool().unwrap_or(false),
@@ -8110,7 +8239,15 @@ impl Runner {
         if self.superseded().is_some() {
             return;
         }
+        let mut test_report = r.test_report.clone();
+        if filter.starts_with("split") || filter.starts_with("rerun|") {
+            let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+            test_report.retain_passes(&red_tests::read(&self.d.store, batch));
+        } else {
+            test_report.passes.clear();
+        }
         let detail = serde_json::json!({
+            "test_report": { "reds": test_report.reds, "passes": test_report.passes },
             "failed": r.failed,
             "notes": r.notes,
             "failing": r.failing,
@@ -8719,6 +8856,7 @@ impl Runner {
         after_s: u64,
         at: (&str, &str, &str),
         detail: &[CiRunJobs],
+        finished: bool,
     ) -> bool {
         use mason_core::ci_stuck::{
             never_started, no_runner, span, stuck_for, waiting_for_runner, Look,
@@ -8737,8 +8875,9 @@ impl Runner {
             sum.failed,
             names.join("|")
         );
-        // No job detail at all: the run is pending, so something is unfinished.
-        let unfinished = sum.total == 0 || sum.queued + sum.running > 0;
+        // No job detail at all: the run is pending, so something is unfinished. Runs that are
+        // over while the verdict waits (`finished`) are a wait that went wrong all the same.
+        let unfinished = finished || sum.total == 0 || sum.queued + sum.running > 0;
         // Only the stretch of the last signature matters: keep its first and latest look.
         if looks.last().is_some_and(|l| l.signature != signature) {
             looks.clear();
@@ -8785,7 +8924,7 @@ impl Runner {
                 return false;
             }
         }
-        let starved = no_runner(&workflows) || empty || waiting;
+        let starved = no_runner(&workflows) || empty || waiting || finished;
         let again = self
             .redispatched
             .lock()
@@ -8796,7 +8935,9 @@ impl Runner {
             return true;
         }
         let (branch, run, url) = at;
-        let jobs = if sum.total == 0 {
+        let jobs = if finished {
+            "every run of it is finished but the verdict still waits".to_string()
+        } else if sum.total == 0 {
             "the CI gave no job detail".to_string()
         } else {
             let mut parts = vec![];
@@ -8843,6 +8984,45 @@ impl Runner {
         self.d.landing.raise(self.pid, key, "landing", &text);
         self.d.poke();
         false
+    }
+
+    /// One poll's verdict, for the "CI finished but the verdict still waits" alert (#2611): the
+    /// second Pending poll in a row with every run over raises it under its own key
+    /// (`ci-held`, apart from `ci-stuck` and `ci-stuck-outside`) and logs it once; any other
+    /// poll clears it. Reporting only: the verdict is not read or changed here.
+    #[allow(clippy::too_many_arguments)]
+    fn note_held(
+        &self,
+        key: &str,
+        polls: &std::cell::Cell<u32>,
+        logged: &std::cell::Cell<bool>,
+        batch: u64,
+        git_ref: &str,
+        verdict: &CiVerdict,
+        held: Option<CiHeld>,
+    ) {
+        let Some(h) = held.filter(|_| matches!(verdict, CiVerdict::State(CiState::Pending))) else {
+            polls.set(0);
+            logged.set(false);
+            self.d.landing.clear(self.pid, key);
+            return;
+        };
+        polls.set(polls.get().saturating_add(1));
+        if polls.get() < 2 {
+            return;
+        }
+        let text = format!(
+            "{}: batch {batch}: CI on {git_ref} finished ({}, run {}) but the verdict still waits: {}",
+            self.project().id,
+            h.conclusion,
+            h.run,
+            h.why
+        );
+        if !logged.replace(true) {
+            tracing::warn!("{text}");
+        }
+        self.d.landing.raise(self.pid, key, "landing", &text);
+        self.d.poke();
     }
 
     /// `direct-ci` and `local-only-ci`: push `mason/ci/<project>-b<batch>-<n>`, run CI
@@ -8948,6 +9128,11 @@ impl Runner {
         let skipped = std::cell::Cell::new(false);
         let looks = std::cell::RefCell::new(Vec::<mason_core::ci_stuck::Look>::new());
         let stuck_key = self.alert_key("ci-stuck");
+        // Polls in a row that found every run over and the verdict still Pending (#2611).
+        let held_key = self.alert_key("ci-held");
+        let held_polls = std::cell::Cell::new(0u32);
+        let held_logged = std::cell::Cell::new(false);
+        let finished_note = std::cell::Cell::new(false);
         // Why the last stall asked for a re-dispatch when it was no job at all (s1610).
         let no_jobs = std::cell::RefCell::new(None::<&str>);
         // The commit until the trigger names the run.
@@ -8975,8 +9160,16 @@ impl Runner {
                     skipped.set(true);
                     return Ok(Some(CiState::Green));
                 }
+                let verdict = match &focus {
+                    None => {
+                        let (v, h) = ci.verdict_held(&run, &name, floor, &rule)?;
+                        self.note_held(&held_key, &held_polls, &held_logged, batch, &name, &v, h);
+                        Some(v)
+                    }
+                    Some(_) => None,
+                };
                 let (state, detail) = match &focus {
-                    None => match ci.verdict(&run, &name, floor, &rule)? {
+                    None => match verdict.expect("read above") {
                         CiVerdict::State(CiState::Pending) => {
                             // The jobs by state are for the display and the stall watch only.
                             let detail = ci.status_detail(&run).map(|d| d.1).unwrap_or_default();
@@ -9022,13 +9215,17 @@ impl Runner {
                             cfg.stuck_after_s,
                             (&name, &run, &url),
                             &detail,
+                            held_polls.get() > 0,
                         );
                         if again {
+                            finished_note.set(held_polls.get() > 0);
                             let jobs: Vec<(u64, u64)> = detail
                                 .iter()
                                 .map(|w| (w.jobs.total, w.jobs.queued))
                                 .collect();
-                            *no_jobs.borrow_mut() = if !mason_core::ci_stuck::never_started(&jobs) {
+                            *no_jobs.borrow_mut() = if held_polls.get() > 0 {
+                                Some("the runs on it are finished but its verdict still waits")
+                            } else if !mason_core::ci_stuck::never_started(&jobs) {
                                 None
                             } else if detail.is_empty() {
                                 Some("no workflow run exists for it, so GitHub dropped the trigger")
@@ -9064,6 +9261,11 @@ impl Runner {
                 Ok((_, id)) => {
                     self.drop_candidate(&name, ref_id);
                     let note = match no_jobs.borrow_mut().take() {
+                        Some(why) if finished_note.get() => format!(
+                            "CI on {name} finished ({why}) and the verdict waited for {}: {}, re-dispatched once as {next}",
+                            mason_core::ci_stuck::span(cfg.stuck_after_s),
+                            runs_cancelled(cancelled)
+                        ),
                         Some(why) => format!(
                             "CI on {name} showed no job for {} ({why}): {}, re-dispatched once as {next} for want of a job",
                             mason_core::ci_stuck::span(cfg.stuck_after_s),
@@ -9088,10 +9290,14 @@ impl Runner {
                 Err(e) => break Err(e),
             }
             looks.borrow_mut().clear();
+            held_polls.set(0);
+            held_logged.set(false);
+            self.d.landing.clear(self.pid, &held_key);
             self.d.landing.ci.start(batch, &name, now_ms());
         };
         // The alert never outlives the run: finished, red, yielded, timed out or failed.
         self.d.landing.clear(self.pid, &stuck_key);
+        self.d.landing.clear(self.pid, &held_key);
         self.d
             .landing
             .clear(self.pid, &self.alert_key("ci-stuck-outside"));
@@ -9631,6 +9837,11 @@ impl Runner {
         batch_id: u64,
         vr: &crate::suites::OverRun,
     ) {
+        if let [task] = active.as_slice() {
+            if blamed.contains(&task.id) {
+                red_tests::park_alone(&self.d.store, batch_id, &vr.failing, task.id);
+            }
+        }
         let jobs = self.ci_jobs_of(vr);
         for id in blamed {
             self.leave_jobs(*id, &jobs);
@@ -10017,7 +10228,7 @@ impl Runner {
             };
             // A base that cannot be checked out keeps the old answer (the base's), not a blame.
             let Ok(a) = a else {
-                return Prep::Done(subset.is_empty(), None);
+                return Prep::Done(subset.is_empty(), None, None);
             };
             // A checkout made for a probe has the definition's worktree setup, as the batch's.
             if !set_up[slot].replace(true) {
@@ -10029,7 +10240,7 @@ impl Runner {
                 // The search stops here; the caller sees it and leaves the batch.
                 self.pin_cut
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                return Prep::Done(false, None);
+                return Prep::Done(false, None, None);
             }
             // The CI could not say (an earlier run of this search gave no answer): the search is
             // over, and the caller leaves the batch with that reason. Nothing more is run.
@@ -10039,7 +10250,7 @@ impl Runner {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_some()
             {
-                return Prep::Done(false, None);
+                return Prep::Done(false, None, None);
             }
             let run_key = mason_store::batch_run_key(
                 &sub.iter()
@@ -10071,7 +10282,11 @@ impl Runner {
                 if r.green {
                     mark_green(subset, &a);
                 }
-                return Prep::Done(!r.green, (!r.green).then(|| r.notes.clone()));
+                return Prep::Done(
+                    !r.green,
+                    (!r.green).then_some(r.notes),
+                    Some(Box::new(r.test_report)),
+                );
             }
             let which = if subset.is_empty() {
                 "the base alone".to_string()
@@ -10239,11 +10454,24 @@ impl Runner {
         let tried = std::cell::Cell::new(0usize);
         // Keep each run of the search for the batch's detail (#1568): a failed write changes
         // nothing about the search.
-        let keep = |subset: &[u64], red: bool, why: String| {
-            let _ =
+        let keep = |subset: &[u64], red: bool, why: String, report: Option<&red_tests::Report>| {
+            if let Ok(index) =
                 self.d
                     .store
-                    .add_batch_split(batch_id, rounds as u64, subset, red, &why, now_ms());
+                    .add_batch_split(batch_id, rounds as u64, subset, red, &why, now_ms())
+            {
+                if let Some(report) = report {
+                    red_tests::record(
+                        &self.d.store,
+                        batch_id,
+                        report,
+                        TestRun::Split {
+                            index,
+                            base: subset.is_empty(),
+                        },
+                    );
+                }
+            }
             // The verdict is kept (here and in `batch_runs`): a restart from now on replays it.
             self.point("batch_split_verdict");
         };
@@ -10285,11 +10513,12 @@ impl Runner {
             let mut out = vec![];
             for ((p, r), sub) in preps.iter().zip(results).zip(sets) {
                 match (p, r) {
-                    (Prep::Done(red, notes), _) => {
+                    (Prep::Done(red, notes, report), _) => {
                         keep(
                             sub,
                             *red,
                             split_why(*red, "an earlier result", notes.as_deref()),
+                            report.as_deref(),
                         );
                         if let Some(n) = notes {
                             note_red(&mut runs.borrow_mut(), sub, n.clone());
@@ -10297,7 +10526,12 @@ impl Runner {
                         out.push(*red);
                     }
                     (Prep::Run(_), Some(r)) => {
-                        keep(sub, !r.green, split_why(!r.green, "run", Some(&r.notes)));
+                        keep(
+                            sub,
+                            !r.green,
+                            split_why(!r.green, "run", Some(&r.notes)),
+                            Some(&r.test_report),
+                        );
                         if !r.green {
                             note_red(&mut runs.borrow_mut(), sub, r.notes.clone());
                             let mut k = sub.clone();
@@ -10511,11 +10745,21 @@ impl Runner {
             }
             if !r.green {
                 note("red in what it still had to run: not landed".into());
-                keep(&k, true, split_why(true, "finish run", Some(&r.notes)));
+                keep(
+                    &k,
+                    true,
+                    split_why(true, "finish run", Some(&r.notes)),
+                    Some(&r.test_report),
+                );
                 note_red(&mut runs.borrow_mut(), &k, r.notes.clone());
                 return F::RedElsewhere;
             }
-            keep(&k, false, format!("green (finish run{proven_note})"));
+            keep(
+                &k,
+                false,
+                format!("green (finish run{proven_note})"),
+                Some(&r.test_report),
+            );
             // The red test(s) again over the tree a moved base was folded into (P4); lint alone
             // is the whole of R for a lint-only split, and the finish ran it.
             let rerun_r = |prefix: &str| -> bool {
@@ -10764,6 +11008,24 @@ impl Runner {
         let ranked = plan::rank_suspects(&ev, &diffs);
         let top = plan::top_suspect(&ranked);
         if let Some(id) = top {
+            if let Some(diff) = diffs.iter().find(|d| d.id == id) {
+                let reason = red_tests::rank_reason(&ev, diff);
+                let candidates = vr
+                    .failing
+                    .keys()
+                    .map(|suite| {
+                        (
+                            suite.clone(),
+                            vec![mason_protocol::RedTestSuspect {
+                                task: id,
+                                reason: reason.clone(),
+                            }],
+                        )
+                    })
+                    .collect();
+                let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+                red_tests::suspects(&self.d.store, batch, &vr.failing, candidates);
+            }
             self.say(&format!(
                 "the failure points at #{id} (score {:.1}); trying it alone first",
                 ranked.first().map_or(0.0, |r| r.1)
@@ -11050,6 +11312,7 @@ impl Runner {
             }
             plan::Pin::Groups(g) => g,
         };
+        let parked_before = parked.len();
         let red_in = vr.failed.iter().cloned().collect::<Vec<_>>().join(", ");
         let mut said = vec![];
         for g in &groups {
@@ -11132,6 +11395,10 @@ impl Runner {
             } else {
                 format!("{names} reproduce it only together")
             });
+        }
+        let just_parked: Vec<_> = parked[parked_before..].iter().map(|p| p.task).collect();
+        if let Ok(Some(b)) = self.d.store.batch(batch_id) {
+            red_tests::park_split(&self.d.store, batch_id, b.round, &groups, &just_parked);
         }
         let all: Vec<u64> = groups.iter().flatten().copied().collect();
         active.retain(|t| !all.contains(&t.id));
@@ -13025,6 +13292,37 @@ mod tests {
         let left = list(&repo);
         assert!(!left.contains("b1"), "{left}");
         assert!(left.contains("b2"), "{left}");
+    }
+
+    #[test]
+    fn only_the_finished_batches_branches_that_exist_are_left_for_the_locked_pass() {
+        fn g(dir: &Path, args: &[&str]) {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{args:?}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q", "-b", "main"]);
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let finished = names(&["mason/int/p/b1", "mason/int/p/b2", "mason/int/p/b3"]);
+        assert!(
+            existing_branches(&repo, finished.clone()).is_empty(),
+            "none exist: nothing for the locked pass"
+        );
+        g(&repo, &["branch", "mason/int/p/b2"]);
+        g(&repo, &["branch", "mason/int/p/b9"]);
+        assert_eq!(
+            existing_branches(&repo, finished),
+            names(&["mason/int/p/b2"]),
+            "a changed set of branches is seen; one that is not finished is left out"
+        );
     }
 
     #[test]

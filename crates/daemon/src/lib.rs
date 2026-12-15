@@ -26,6 +26,7 @@ pub mod baselift;
 pub mod batch_ci;
 pub mod batch_jobs;
 pub mod batch_progress;
+mod batch_red_tests;
 pub mod bg;
 pub mod blamed_whole;
 pub mod blamejudge;

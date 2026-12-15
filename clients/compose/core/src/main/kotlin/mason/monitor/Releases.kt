@@ -31,6 +31,43 @@ object Releases {
         return listOf(TrainReleases(name = v.project, setup = v.setup, problem = v.problem, downloads = d))
     }
 
+    /**
+     * One project's view per entry: with no project selected the daemon's per-project entries (`projects`); a
+     * selected project gets its own single view (which has no entries), and an entry named [selected] narrows a
+     * full view to it.
+     */
+    fun projectViews(v: ReleasesView?, selected: String): List<ReleasesView> {
+        if (v == null) return emptyList()
+        // A view with no entries is the daemon's answer for the selected project alone: it is its own entry.
+        if (v.projects.isEmpty()) return listOf(v)
+        return if (selected.isEmpty()) v.projects else v.projects.filter { it.project == selected }
+    }
+
+    data class Card(val project: String, val train: TrainReleases)
+
+    /** The cards of the page: one per train of every project whose setup is configured. */
+    fun cards(views: List<ReleasesView>): List<Card> =
+        views.flatMap { v -> trains(v).filter { it.setup == SetupState.SETUP_CONFIGURED }.map { Card(v.project, it) } }
+
+    /** The final "Not set up" card's entries: each project with no release train (none, or being set up). */
+    fun unconfigured(views: List<ReleasesView>): List<Card> = views.mapNotNull { v ->
+        val ts = trains(v)
+        if (ts.isEmpty() || ts.any { it.setup == SetupState.SETUP_CONFIGURED }) null else Card(v.project, ts[0])
+    }
+
+    data class SidebarRow(val project: String, val train: TrainReleases, val count: Int)
+
+    /** The sidebar block's rows: every configured train of every project, or all trains of the selected project. */
+    fun sidebarRows(v: ReleasesView?, selected: String): List<SidebarRow> =
+        projectViews(v, selected).flatMap { pv ->
+            val ts = trains(pv).filter { selected.isNotEmpty() || it.setup == SetupState.SETUP_CONFIGURED }
+            ts.map { SidebarRow(pv.project, it, ts.size) }
+        }
+
+    const val UNCONFIGURED_CARD_ID = "releases-unconfigured"
+    const val UNCONFIGURED_TITLE = "Not set up"
+    fun setupButtonId(project: String) = "releases-setup-button:$project"
+
     /** "1.0.0 (b1)". */
     fun buildText(r: ReleaseRef): String = "${r.version} (b${r.build})"
 
@@ -153,18 +190,22 @@ object Releases {
  * The one hook behind every gear: a configured project opens the release settings sheet; one with no releases asks
  * first (`releaseSetupAsk`, #1692).
  */
-fun MonitorModel.openReleaseSetup(setup: SetupState): Boolean {
+fun MonitorModel.openReleaseSetup(setup: SetupState, p: String = project): Boolean {
     if (!Releases.gear(setup).enabled) return false
     if (setup == SetupState.SETUP_CONFIGURED) {
+        if (p.isNotEmpty() && project != p) project = p
         releaseTriggerDiff = null
         releaseTriggerNotice = null
         releaseSettingsOpen = true
     } else {
-        if (project.isEmpty()) return false
-        releaseSetupAsk = project
+        if (p.isEmpty()) return false
+        releaseSetupAsk = p
     }
     return true
 }
+
+/** The "Set up release" button of a project with no release train: ask for that project. */
+fun MonitorModel.openReleaseSetupFor(p: String): Boolean = openReleaseSetup(SetupState.SETUP_NONE, p)
 
 /** The answer to the confirmation: Yes starts the setup session, No does nothing. */
 fun MonitorModel.confirmReleaseSetup(yes: Boolean) {

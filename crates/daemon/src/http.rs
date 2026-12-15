@@ -3822,6 +3822,12 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     } else {
                         None
                     };
+                    let red_tests = crate::batch_red_tests::read(&d2.store, b.id);
+                    let splits = if red_tests.is_empty() {
+                        vec![]
+                    } else {
+                        crate::views::split_tree(&d2.store.batch_splits(b.id).unwrap_or_default())
+                    };
                     json!({
                         "land_now_at": land_now_at,
                         // Every live GitHub piece of the batch, each with a link (#2663).
@@ -3831,6 +3837,8 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,
                         "suites": lines,
+                        "red_tests": red_tests,
+                        "splits": splits,
                         "warning": warning,
                         // What a promoting batch is doing about a moving base (#2183).
                         "promote": crate::batch_progress::promote_of(b.id)
@@ -7260,11 +7268,11 @@ fn progress_runs(d: &Daemon, id: TaskId) -> Vec<Value> {
                 "done": fig(&p.done), "total": fig(&p.total),
                 "total_low": p.total_low, "history_samples": p.history_samples,
                 "percent": p.percent(),
-                "stale_after_ms": p.stale_after_ms,
+                "stale_after_ms": p.shown_times().1,
                 "message": p.message,
                 "output": {"lines": p.output.lines, "bytes": p.output.bytes,
                            "last_output_ms": p.output.last_output_ms},
-                "started_ms": p.started_ms, "updated_at_ms": p.updated_at_ms,
+                "started_ms": p.started_ms, "updated_at_ms": p.shown_times().0,
                 "subs": p.subs.iter().map(|s| json!({
                     "name": s.name, "unit": s.unit,
                     "done": fig(&s.done), "total": fig(&s.total),
