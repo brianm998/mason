@@ -362,6 +362,7 @@ mod slowdown_cause;
 mod split_check_units;
 mod split_delta_after_early_land;
 mod split_hosts;
+mod split_partial_node;
 mod stall;
 mod stall_hold;
 mod standing_approval;
