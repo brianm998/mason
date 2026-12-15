@@ -116,9 +116,20 @@ final class NewProjectSnapshotTests: XCTestCase {
 
     // MARK: design mode (offscreen)
 
+    static func designShow(spec: String, plan: String = "null") -> String {
+        "{\"session\":{\"id\":7},\"ready\":true,\"mode\":\"design\",\"spec\":\(spec),\"plan\":\(plan),\"brief\":{\"name\":\"Trail\"}}"
+    }
+
+    static let planJSON = """
+    {"session":9,"state":"filed","why":null,"tasks":[
+      {"id":101,"title":"Skeleton","milestone":1,"state":"landed"},
+      {"id":102,"title":"Login","milestone":1,"state":"developing"},
+      {"id":103,"title":"Profile","milestone":2,"state":"queued"}]}
+    """
+
     private func design(spec: String, text: String? = nil, plan: String = "null", created: Bool = false) -> NewProjectState {
         var s = NewProjectState()
-        s.apply(show: NewProjectTests.designShow(spec: spec, plan: plan))
+        s.apply(show: Self.designShow(spec: spec, plan: plan))
         if let t = text {
             let o: [String: Any] = ["state": "proposed", "text": t, "problems": [String]()]
             s.apply(spec: String(decoding: (try? JSONSerialization.data(withJSONObject: o)) ?? Data(), as: UTF8.self))
@@ -153,7 +164,7 @@ final class NewProjectSnapshotTests: XCTestCase {
     func testPlanSectionFiledAndFailed() {
         let approved = "{\"state\":\"approved\",\"problems\":[]}"
         var filed = design(spec: approved, created: true)
-        filed.apply(plan: NewProjectTests.planJSON)
+        filed.apply(plan: Self.planJSON)
         let failed = design(spec: approved, plan: "{\"session\":9,\"state\":\"failed\",\"why\":\"it ended\",\"tasks\":[]}", created: true)
         let planning = design(spec: approved, plan: "{\"session\":9,\"state\":\"planning\",\"tasks\":[]}", created: true)
         let pics = [filed, failed, planning].map { column($0) }
