@@ -67,7 +67,13 @@ if [ -n "${MASON_EXIT_PLAN:-}" ]; then plan; exit 0; fi
 # CPU reading would also replace the compile counts the scripts set up. A script
 # that drives the gate itself sets its own file.
 cpu=$(mktemp); echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
-trap 'rm -f "$cpu"' EXIT
+# A `cargo test` that runs no test fails its script (decision 2657): a shim first on PATH.
+shimdir=$(mktemp -d)
+trap 'rm -f "$cpu"; rm -rf "$shimdir"' EXIT
+real_cargo=$(command -v cargo || true)
+if [ -n "$real_cargo" ] && bash "$(dirname "$0")/cargo-only.sh" shim "$shimdir"; then
+  export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
+fi
 
 # Ends whatever is left of a script's process group: TERM, a short grace period, then KILL.
 # A leftover child (a daemon, a `sleep`) would otherwise hold the output pipe into `tee` and
@@ -127,7 +133,7 @@ cause_of() {
   local clean; clean=$(mktemp)
   sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$1" > "$clean"
   local n c=""
-  local re='panicked at|FAIL|not ok|timed out waiting|(^|:)[[:space:]]*error(\[E[0-9]+\])?:|^[[:space:]]*(Error|fatal):|[A-Za-z]Error:|##\[error\]'
+  local re='panicked at|FAIL|MASON-VACUOUS|not ok|timed out waiting|(^|:)[[:space:]]*error(\[E[0-9]+\])?:|^[[:space:]]*(Error|fatal):|[A-Za-z]Error:|##\[error\]'
   n=$(grep -naE "$re" "$clean" | grep -vaE '^[0-9]+:== ' | head -n 1 | cut -d: -f1)
   if [ -n "$n" ]; then
     c=$(sed -n "${n}p" "$clean")
