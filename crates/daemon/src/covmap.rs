@@ -2637,13 +2637,36 @@ fn stale_from_git(repo: &Path, old: &CoverageMap, tip: &str) -> Option<usize> {
         .lines()
         .map(String::from)
         .collect();
-    let read = |p: &str| git::run(repo, &["show", &format!("{tip}:{p}")]).ok();
+    // The files the check below reads are those of the functions of every test whose reads hold
+    // (the others stop at `reads_hold`): all of them are read in one `git cat-file --batch`
+    // and not one `git show` each. A file the batch did not answer is asked for alone, as before.
+    let files: BTreeSet<String> = old
+        .test_keys()
+        .filter(|k| reads_hold(old, k, &changed))
+        .flat_map(|k| old.fns_of(k).map(|f| key_file(f).to_string()))
+        .collect();
+    let batch = git::texts_at(repo, tip, &files.into_iter().collect::<Vec<_>>());
+    Some(stale_with(old, &changed, &batch, |p| {
+        git::run(repo, &["show", &format!("{tip}:{p}")]).ok()
+    }))
+}
+
+/// [`stale_from_git`]'s count, with each file's text from `batch` when it has it and from `alone`
+/// when it does not.
+fn stale_with(
+    old: &CoverageMap,
+    changed: &BTreeSet<String>,
+    batch: &BTreeMap<String, Option<String>>,
+    alone: impl Fn(&str) -> Option<String>,
+) -> usize {
+    let read = |p: &str| match batch.get(p) {
+        Some(t) => t.clone(),
+        None => alone(p),
+    };
     let cur = Current::new(&read);
-    Some(
-        old.test_keys()
-            .filter(|k| !(reads_hold(old, k, &changed) && entry_holds(old, k, &cur)))
-            .count(),
-    )
+    old.test_keys()
+        .filter(|k| !(reads_hold(old, k, changed) && entry_holds(old, k, &cur)))
+        .count()
 }
 
 /// Make the map away from this machine, from a checkout of the tip, and keep it: on the node
@@ -3122,6 +3145,37 @@ mod tests {
         assert!(stale_alert(ALERT_AGE_SECS, 300, 300).is_none());
         let t = stale_alert(ALERT_AGE_SECS, 1328, 300).unwrap();
         assert!(t.contains("12 h") && t.contains("1,328"), "{t}");
+    }
+
+    #[test]
+    fn the_stale_count_is_the_same_from_a_batch_of_files_as_from_one_read_each() {
+        let m = map();
+        let mut f = files();
+        // One function the tests ran has changed.
+        f.insert("crates/c/src/a.rs".into(), A_RS.replace("1;", "9;"));
+        let changed: BTreeSet<String> = ["crates/c/src/a.rs".to_string()].into();
+        let alone = |p: &str| f.get(p).cloned();
+        let none = BTreeMap::new();
+        let each = stale_with(&m, &changed, &none, alone);
+        assert!(each > 0, "the changed function makes a test stale");
+        // Every file from the batch, none from the batch, and a mixture: the same count, and a
+        // file the batch does not answer is read alone.
+        let all: BTreeMap<String, Option<String>> = f
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect();
+        let boom = |p: &str| -> Option<String> { panic!("read {p} alone") };
+        assert_eq!(stale_with(&m, &changed, &all, boom), each);
+        let some: BTreeMap<String, Option<String>> = all
+            .iter()
+            .filter(|(k, _)| k.ends_with("a.rs"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(stale_with(&m, &changed, &some, |p| f.get(p).cloned()), each);
+        // A file the batch says is gone is gone, whatever `alone` would say.
+        let gone: BTreeMap<String, Option<String>> =
+            all.keys().map(|k| (k.clone(), None)).collect();
+        assert!(stale_with(&m, &changed, &gone, |p| f.get(p).cloned()) >= each);
     }
 
     #[test]

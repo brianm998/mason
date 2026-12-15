@@ -173,22 +173,78 @@ pub fn end_nightly_lift(
 
 /// The nightly hold's text for a queued task, read from the store (#2425).
 pub fn nightly_hold_of(d: &Daemon, t: &Task, now: u64) -> Option<String> {
+    nightly_hold_in(d, t, now, None)
+}
+
+/// What the nightly hold reads for one project: its full-test rows and the owner's lift.
+type NightlyInputs = (Vec<mason_core::full_test::Tested>, Option<Lift>);
+
+/// The nightly hold's store reads, kept per project for one view build, so a sidebar of many
+/// queued tasks reads each project's rows once and not once per task. It lives as long as the
+/// build that made it (milliseconds), so a row it serves is as fresh as the build.
+#[derive(Default)]
+pub struct NightlyCache(
+    std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<NightlyInputs>>>,
+);
+
+impl NightlyCache {
+    /// How many projects have been read.
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// [`nightly_hold_of`], reading through `cache` when there is one.
+pub fn nightly_hold_in(
+    d: &Daemon,
+    t: &Task,
+    now: u64,
+    cache: Option<&NightlyCache>,
+) -> Option<String> {
     let p = d.project(t.project)?;
     if !is_self(p) {
         return None;
     }
-    let mut names: Vec<String> = p.schedules().into_iter().map(|s| s.name).collect();
-    if !names.iter().any(|n| n == "nightly") {
-        names.push("nightly".to_string());
-    }
-    let mut rows = vec![];
-    for name in names {
-        rows.extend(crate::ci_schedule::tested(
-            &d.store.full_tests(&p.id, &name).unwrap_or_default(),
-        ));
-    }
-    let lift = d.store.nightly_lift(t.project.0, now).ok().flatten();
-    nightly_hold(&rows, t, true, lift.as_ref(), now)
+    let read = || -> NightlyInputs {
+        let mut names: Vec<String> = p.schedules().into_iter().map(|s| s.name).collect();
+        if !names.iter().any(|n| n == "nightly") {
+            names.push("nightly".to_string());
+        }
+        let mut rows = vec![];
+        for name in names {
+            rows.extend(crate::ci_schedule::tested(
+                &d.store.full_tests(&p.id, &name).unwrap_or_default(),
+            ));
+        }
+        let lift = d.store.nightly_lift(t.project.0, now).ok().flatten();
+        (rows, lift)
+    };
+    let inputs = match cache {
+        None => std::sync::Arc::new(read()),
+        Some(c) => {
+            let hit =
+                c.0.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&t.project.0)
+                    .cloned();
+            match hit {
+                Some(h) => h,
+                None => {
+                    // Read outside the lock; a racing read of the same value is harmless.
+                    let h = std::sync::Arc::new(read());
+                    c.0.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(t.project.0, h.clone());
+                    h
+                }
+            }
+        }
+    };
+    nightly_hold(&inputs.0, t, true, inputs.1.as_ref(), now)
 }
 
 pub enum Gate {
