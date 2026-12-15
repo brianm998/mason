@@ -4835,6 +4835,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_selftest_with_huge_output_fails_with_its_first_lines() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
