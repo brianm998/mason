@@ -128,6 +128,7 @@ mod gates;
 mod gates_from_base;
 mod gha_hop;
 mod ghost_batch;
+mod git_credentials;
 mod git_hygiene;
 mod git_read_tool;
 mod github_links;

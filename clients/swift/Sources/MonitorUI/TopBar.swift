@@ -643,7 +643,9 @@ struct BannersView: View {
         case .push: if let b { model.chooseSSHKey(project: MonitorModel.pushAuthProject(b)) }
         case .health: if let b { model.openOwnerSession(b.session) }
         default:
-            if row.kind == .banner, let b, MonitorModel.noticeActPath(b.action) != nil {
+            if row.kind == .banner, let b, b.kind == "git_credentials" {
+                if !b.actionLabel.isEmpty { model.useSSHInstead(project: MonitorModel.pushAuthProject(b)) }
+            } else if row.kind == .banner, let b, MonitorModel.noticeActPath(b.action) != nil {
                 model.actOnNotice(b.action)
             } else if row.kind == .banner, let b, !b.target.isEmpty, let url = URL(string: b.target) {
                 model.open(url: url)

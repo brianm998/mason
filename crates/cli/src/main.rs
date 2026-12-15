@@ -1782,6 +1782,9 @@ fn main() {
                 }
                 _ => println!("Nothing changed"),
             }
+            if r["credentials_cleared"].as_bool() == Some(true) {
+                println!("The git-credentials alert for {project} is cleared");
+            }
         }
         "definition" => {
             let sub = a

@@ -985,6 +985,14 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         }
     }
 
+    /** The button of a `git_credentials` banner: the daemon's label when the remote can switch to SSH; owner only. */
+    fun gitCredentialsButton(b: Banner): String? = if (canAct && b.action_label.isNotEmpty()) b.action_label else null
+
+    /** Switch a GitHub https remote to its SSH form (the daemon derives the URL), then open the key sheet. */
+    fun useSshInstead(project: String) {
+        raw("POST", "/projects/$project/ssh-remote", id = "use-ssh:$project")
+    }
+
     /** Open the key sheet for [project] and ask the daemon which keys it could use. */
     fun chooseSshKey(project: String) {
         sshKeyProject = project
@@ -1770,6 +1778,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             handleOwnerAction(r)
             handleInstructions(r)
             if (r.id.startsWith("release-")) handleReleases(r)
+            if (r.id.startsWith("use-ssh:")) {
+                val project = r.id.removePrefix("use-ssh:")
+                if (r.ok) chooseSshKey(project) else { sshKeyProject = project; sshKeyResult = r.error }
+            }
             if (r.id.startsWith("ssh-keys:")) { if (r.ok) sshKeys = SshKeyList.parse(r.json) else sshKeyResult = r.error }
             if (r.id.startsWith("ssh-key:")) {
                 sshKeyBusy = false

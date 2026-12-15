@@ -848,6 +848,12 @@ impl Daemon {
             }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
         }
+        // The repository's own remote is not part of the registration, so the credential look
+        // is repeated for every reload, changed file or not.
+        if let Some(p) = self.project(pid) {
+            crate::ssh_keys::recheck_credentials(p);
+        }
+        crate::https_credentials::spawn_refresh(self);
         self.poke();
         Ok(changed)
     }

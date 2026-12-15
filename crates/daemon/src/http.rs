@@ -3152,18 +3152,25 @@ async fn registration_reload(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<St
     let r = d
         .pool
         .run(move || {
+            let had = crate::ssh_keys::credential_problem_of(&name).is_some();
             let r = d2.reload_registration(&name);
+            let cleared = had && crate::ssh_keys::credential_problem_of(&name).is_none();
             // A hold the reload lifted lets claims go at once.
             d2.admit();
-            r
+            (r, cleared)
         })
         .await
         .map_err(pool_err)?;
-    Ok(Json(match r {
+    let (r, cleared) = r;
+    let mut v = match r {
         Ok(changed) if changed.is_empty() => json!({"result": "unchanged"}),
         Ok(changed) => json!({"result": "applied", "changed": changed}),
         Err(errors) => json!({"result": "refused", "errors": errors}),
-    }))
+    };
+    if cleared {
+        v["credentials_cleared"] = json!(true);
+    }
+    Ok(Json(v))
 }
 
 /// Git repositories the owner could add (`[onboarding] roots`). Owner only.
@@ -5528,6 +5535,39 @@ async fn ssh_key_choose(
     }
 }
 
+/// `POST /projects/{name}/ssh-remote`: switch a GitHub https remote to its SSH form (owner
+/// only). Nothing in the request is written: the URL is derived from the existing remote.
+async fn ssh_remote_use(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "switch a remote to SSH")?;
+    project_of(&d, &name)?;
+    let d2 = d.clone();
+    let n2 = name.clone();
+    let r = d
+        .pool
+        .run(move || crate::ssh_keys::use_ssh(&d2, &n2))
+        .await
+        .map_err(pool_err)?;
+    match r {
+        Ok(v) => {
+            crate::attention::intervene(
+                &d,
+                "ssh_remote",
+                None,
+                &who,
+                &format!("{name}: {}", v["url"].as_str().unwrap_or_default()),
+                "",
+            );
+            Ok(Json(v))
+        }
+        Err(e) => Err(fail(StatusCode::BAD_REQUEST, e)),
+    }
+}
+
 async fn pause_set(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
@@ -7542,6 +7582,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/providers/{name}/resume", post(provider_resume))
         .route("/projects/{name}/ssh-keys", get(ssh_keys_list))
         .route("/projects/{name}/ssh-key", post(ssh_key_choose))
+        .route("/projects/{name}/ssh-remote", post(ssh_remote_use))
         .route("/pause", post(pause_set))
         .route("/resume", post(pause_clear))
         .route("/pauses", get(pauses_list))

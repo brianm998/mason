@@ -271,6 +271,75 @@ pub fn apply_registrations<'a>(
     }
 }
 
+/// Look again at one project's credentials (a registration reload does this whether or not the
+/// file changed, so an alert that came from the repository's remote is not stale after the owner
+/// fixes the remote). Probes only when the registration names a helper. `true` when an alert
+/// that was there is gone.
+pub fn recheck_credentials(p: &crate::config::ProjectCfg) -> bool {
+    let before = credential_problem_of(&p.id).is_some();
+    let problem = credential_problem(p, true);
+    let now = problem.is_some();
+    credentials_map(|m| match problem {
+        Some(t) => {
+            m.insert(p.id.clone(), t);
+        }
+        None => {
+            m.remove(&p.id);
+        }
+    });
+    before && !now
+}
+
+/// The banner kind of an alert from [`alerts`]: the https-credentials ones (no key helps them)
+/// are `git_credentials`; the push-refused holds and the `ssh-command:` upgrade stay `push_auth`.
+pub fn banner_kind(key: &str, category: &str) -> &'static str {
+    if key.starts_with("git-credentials:")
+        || key == "credential-helper-conflict"
+        || (key.starts_with("push-auth:") && category == "needs_you")
+    {
+        "git_credentials"
+    } else {
+        "push_auth"
+    }
+}
+
+/// The scp form of a GitHub https remote (`git@github.com:o/r.git`); `None` for any other
+/// host or an ssh remote already. Never takes anything but the existing remote's own text.
+pub fn ssh_remote_url(url: &str) -> Option<String> {
+    let u = url.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) {
+        return None;
+    }
+    github_repo(u).map(|r| format!("git@github.com:{r}.git"))
+}
+
+/// Switch `project`'s repository remote from its GitHub https URL to the SSH form, then look at
+/// the credentials again. `Ok` has the new URL.
+pub fn use_ssh(d: &Arc<Daemon>, project: &str) -> Result<Value, String> {
+    let pid = d
+        .project_id_by_name(project)
+        .ok_or_else(|| format!("no project {project:?}"))?;
+    let p = d.project(pid).ok_or("no such project")?;
+    let remote = p.remote.clone().ok_or("the project has no remote")?;
+    if remote.contains("://") || remote.contains(':') || remote.contains('/') {
+        return Err(format!(
+            "{project}'s registration names a URL, not a remote of the repository; change `remote` in the registration"
+        ));
+    }
+    let url = repo_remote_url(&p.path, &remote).ok_or("the repository has no such remote")?;
+    let new = ssh_remote_url(&url).ok_or_else(|| {
+        format!(
+            "{project}'s remote is not a GitHub https URL, so there is no SSH form to switch to"
+        )
+    })?;
+    git::run(&p.path, &["remote", "set-url", &remote, &new])
+        .map_err(|e| e.stderr.trim().to_string())?;
+    let cleared = recheck_credentials(p);
+    crate::https_credentials::spawn_refresh(d);
+    crate::attention::sync_alerts(d);
+    Ok(json!({"ok": true, "url": new, "cleared": cleared}))
+}
+
 /// What is wrong with `project`'s credentials as of the last look, if anything.
 pub fn credential_problem_of(project: &str) -> Option<String> {
     credentials_map(|m| m.get(project).cloned())
@@ -691,6 +760,11 @@ pub fn choose_in(
     path: &str,
     askpass: Option<&Path>,
 ) -> Result<Value, String> {
+    if repo_remote_url(repo, remote).is_some_and(|u| git::credential_origin(&u).is_some()) {
+        return Err(format!(
+            "{project}'s remote is https, so an SSH key is not used; switch the remote to SSH or add a credential_helper"
+        ));
+    }
     let wanted = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
     // Only a key that was offered: a request cannot point git at an arbitrary file.
     let key = candidates(ssh_dir)
@@ -730,5 +804,46 @@ pub fn hold_if_refused(d: &Arc<Daemon>, project: &str, text: &str) -> bool {
             true
         }
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod git_credentials_tests {
+    use super::*;
+
+    #[test]
+    fn a_github_https_remote_becomes_the_scp_form_and_nothing_else_does() {
+        for u in [
+            "https://github.com/o/r.git",
+            "https://github.com/o/r",
+            "https://user@github.com/o/r.git",
+            "http://github.com/o/r/",
+        ] {
+            assert_eq!(
+                ssh_remote_url(u).as_deref(),
+                Some("git@github.com:o/r.git"),
+                "{u}"
+            );
+        }
+        for u in [
+            "https://gitlab.com/o/r.git",
+            "https://example.org/o/r",
+            "git@github.com:o/r.git",
+            "ssh://git@github.com/o/r.git",
+            "https://github.com/o",
+        ] {
+            assert_eq!(ssh_remote_url(u), None, "{u}");
+        }
+    }
+
+    #[test]
+    fn only_the_https_credentials_alerts_get_their_own_banner_kind() {
+        assert_eq!(
+            banner_kind("git-credentials:p", "needs_you"),
+            "git_credentials"
+        );
+        assert_eq!(banner_kind("push-auth:p", "needs_you"), "git_credentials");
+        assert_eq!(banner_kind("push-auth:p", "landing"), "push_auth");
+        assert_eq!(banner_kind("ssh-command:p", "needs_you"), "push_auth");
     }
 }
