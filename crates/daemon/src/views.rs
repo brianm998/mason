@@ -121,6 +121,33 @@ pub struct Ctx<'a> {
     red_held: std::collections::BTreeMap<u64, crate::redwatch::Held>,
     /// The unfinished landing batches, read once when a landing task's row first needs them.
     live_batches: std::sync::OnceLock<Vec<mason_store::BatchRow>>,
+    /// Per-build bulk reads that stand in for one store query per row. Each is read once, on the
+    /// first row that needs it; `per_row` turns them off and every row asks the store itself.
+    bulk: Bulk,
+}
+
+/// What a build of many rows reads once instead of once per row. Every value is the same
+/// answer the per-row query gives, read at one moment of the build.
+#[derive(Default)]
+struct Bulk {
+    /// Rows read for each row separately, as before (tests compare the two).
+    off: bool,
+    /// Every diagnosis, in id order.
+    diagnoses: std::sync::OnceLock<Vec<mason_store::DiagnosisRow>>,
+    /// The pending cause rows among them.
+    causes: std::sync::OnceLock<Vec<(mason_store::DiagnosisRow, serde_json::Value)>>,
+    /// Every proposal by task.
+    proposals: std::sync::OnceLock<std::collections::HashMap<u64, mason_store::ProposalRow>>,
+    /// Every self-hold by task.
+    holds: std::sync::OnceLock<std::collections::HashMap<u64, mason_store::HoldRow>>,
+    /// The newest step run of each task.
+    latest_run: std::sync::OnceLock<std::collections::HashMap<TaskId, u64>>,
+    /// Each project's tracker rows and deps, by project id.
+    tracker: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<crate::blockers::TrackerRead>>,
+    >,
+    /// The nightly hold's reads, by project.
+    nightly: crate::selfguard::NightlyCache,
 }
 
 type LogCache = std::collections::HashMap<u64, (Vec<crate::http::LogStamp>, String)>;
@@ -271,6 +298,7 @@ impl<'a> Ctx<'a> {
             now,
             red_held: crate::redwatch::held(d, w, now),
             live_batches: std::sync::OnceLock::new(),
+            bulk: Bulk::default(),
             issues,
             owner_sessions: d.store.open_owner_sessions().unwrap_or_default(),
             runs: RunIndex::of_world(w),
@@ -302,6 +330,138 @@ impl<'a> Ctx<'a> {
                 .map(|x| x.task)
                 .collect(),
         }
+    }
+
+    /// Read for each row separately, as before the bulk reads (for tests that compare the two).
+    pub fn per_row(mut self) -> Self {
+        self.bulk.off = true;
+        self
+    }
+
+    /// The nightly hold's store reads, when this build shares them.
+    fn nightly(&self) -> Option<&crate::selfguard::NightlyCache> {
+        (!self.bulk.off).then_some(&self.bulk.nightly)
+    }
+
+    /// `store.diagnoses(Some(task))`.
+    fn diagnoses_of(&self, task: u64) -> Vec<mason_store::DiagnosisRow> {
+        if self.bulk.off {
+            return self.d.store.diagnoses(Some(task)).unwrap_or_default();
+        }
+        self.bulk
+            .diagnoses
+            .get_or_init(|| self.d.store.diagnoses(None).unwrap_or_default())
+            .iter()
+            .filter(|r| r.task == task)
+            .cloned()
+            .collect()
+    }
+
+    /// [`crate::diagcause::open_card_of`].
+    fn open_card(&self, t: &Task) -> Option<mason_store::DiagnosisRow> {
+        if self.bulk.off {
+            return crate::diagcause::open_card_of(self.d, t);
+        }
+        if !crate::diagcause::serves(t) {
+            return None;
+        }
+        let causes = self.bulk.causes.get_or_init(|| {
+            let all = self
+                .bulk
+                .diagnoses
+                .get_or_init(|| self.d.store.diagnoses(None).unwrap_or_default());
+            crate::diagcause::causes_in(all.clone())
+        });
+        crate::diagcause::open_card_in(causes, t)
+    }
+
+    /// [`crate::diagnose::pending_for`].
+    fn pending_card_row(&self, t: &Task) -> Option<mason_store::DiagnosisRow> {
+        if self.bulk.off {
+            return crate::diagnose::pending_for(self.d, t);
+        }
+        let rows = self.diagnoses_of(t.id.0);
+        crate::diagnose::pending_in(&rows, t)
+            .cloned()
+            .or_else(|| self.open_card(t))
+    }
+
+    /// `store.proposal(task)`.
+    fn proposal_of(&self, task: u64) -> Option<mason_store::ProposalRow> {
+        if self.bulk.off {
+            return self.d.store.proposal(task).ok().flatten();
+        }
+        self.bulk
+            .proposals
+            .get_or_init(|| {
+                let mut m = std::collections::HashMap::new();
+                for r in self.d.store.proposals().unwrap_or_default() {
+                    // The per-row query takes the first row of the task.
+                    m.entry(r.task).or_insert(r);
+                }
+                m
+            })
+            .get(&task)
+            .cloned()
+    }
+
+    /// `store.hold(task)`.
+    fn hold_of(&self, task: u64) -> Option<mason_store::HoldRow> {
+        if self.bulk.off {
+            return self.d.store.hold(task).ok().flatten();
+        }
+        self.bulk
+            .holds
+            .get_or_init(|| {
+                self.d
+                    .store
+                    .holds()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| (h.task, h))
+                    .collect()
+            })
+            .get(&task)
+            .cloned()
+    }
+
+    /// [`crate::http::latest_run`].
+    fn latest_run(&self, id: TaskId) -> u64 {
+        if self.bulk.off {
+            return crate::http::latest_run(self.w, id);
+        }
+        self.bulk
+            .latest_run
+            .get_or_init(|| {
+                // Run ids ascend, so the last write for a task is its newest run.
+                let mut m = std::collections::HashMap::new();
+                for (rid, r) in self.w.step_runs.iter() {
+                    m.insert(r.task, rid.0);
+                }
+                m
+            })
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// [`crate::blockers::links`].
+    fn blocker_links(&self, t: &Task) -> Vec<crate::blockers::Link> {
+        if self.bulk.off {
+            return crate::blockers::links(self.d, self.w, t);
+        }
+        let read = |project: &str| {
+            let mut m = self.bulk.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            m.entry(project.to_string())
+                .or_insert_with(|| {
+                    std::sync::Arc::new((
+                        self.d.store.tracker_items(project).unwrap_or_default(),
+                        self.d.store.tracker_deps(project).unwrap_or_default(),
+                    ))
+                })
+                .clone()
+        };
+        crate::blockers::links_in(self.d, self.w, t, Some(&read))
     }
 
     /// A proposed task imported from the tracker: it has its own section.
@@ -344,7 +504,7 @@ impl<'a> Ctx<'a> {
             State::Landing => {
                 let mut a = vec!["cancel", "skip_test", "land_now", "force"];
                 // A cause's card for a batch that is stuck (s1176).
-                if crate::diagcause::open_card_of(self.d, t).is_some() {
+                if self.open_card(t).is_some() {
                     a.insert(0, "answer");
                 }
                 a
@@ -383,8 +543,8 @@ impl<'a> Ctx<'a> {
     /// A failed task's actions: `answer` first when it holds a diagnosis card, and `diagnose`
     /// when one may be asked for (none pending or running, and the budget allows).
     fn failed_actions(&self, t: &Task) -> Vec<&'static str> {
-        let rows = self.d.store.diagnoses(Some(t.id.0)).unwrap_or_default();
-        let pending = crate::diagnose::pending_for(self.d, t);
+        let rows = self.diagnoses_of(t.id.0);
+        let pending = self.pending_card_row(t);
         let mut a = vec![];
         if pending
             .as_ref()
@@ -412,7 +572,7 @@ impl<'a> Ctx<'a> {
         if crate::diagnose::running(self.d, t.id.0).is_some() {
             return "running".into();
         }
-        let rows = self.d.store.diagnoses(Some(t.id.0)).unwrap_or_default();
+        let rows = self.diagnoses_of(t.id.0);
         match crate::diagnose::pending_in(&rows, t).and_then(crate::diagnose::row_card) {
             Some(_) => "ready".into(),
             None => String::new(),
@@ -424,12 +584,7 @@ impl<'a> Ctx<'a> {
         if !t.state.is_step() {
             return None;
         }
-        self.d
-            .store
-            .hold(t.id.0)
-            .ok()
-            .flatten()
-            .filter(|h| h.approved_by.is_none())
+        self.hold_of(t.id.0).filter(|h| h.approved_by.is_none())
     }
 
     /// Does the task wait for the owner's decision on something other than a question?
@@ -621,7 +776,7 @@ impl<'a> Ctx<'a> {
         if matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
             return self
                 .d
-                .queued_wait(self.w, t)
+                .queued_wait_in(self.w, t, self.nightly())
                 .unwrap_or_else(|| plain("Waiting for an LLM session to be free".into()));
         }
         plain(match &t.activity {
@@ -735,7 +890,7 @@ impl<'a> Ctx<'a> {
         let active_github = self.active_github(t);
         let mut activity = self
             .d
-            .queued_wait_text(self.w, t)
+            .queued_wait_text_in(self.w, t, self.nightly())
             .unwrap_or_else(|| crate::http::activity_text(&t.activity));
         if t.state == State::Landing {
             if let Some((mark, state, left)) = crate::landing::force_status(self.d, t.id, self.now)
@@ -789,7 +944,7 @@ impl<'a> Ctx<'a> {
             allowed_actions: self.allowed_actions(t),
             test_immune: self.immune.contains(&t.id.0),
             blockers: t.blockers.iter().map(|b| b.0).collect(),
-            last_run: crate::http::latest_run(self.w, t.id),
+            last_run: self.latest_run(t.id),
             check: live
                 .as_ref()
                 .map_or_else(String::new, |p| p.check_short(self.now)),
@@ -808,7 +963,8 @@ impl<'a> Ctx<'a> {
                     working: s.state == "working",
                     kind: s.kind.clone(),
                 }),
-            blocker_links: crate::blockers::links(self.d, self.w, t)
+            blocker_links: self
+                .blocker_links(t)
                 .into_iter()
                 .map(|l| BlockerLink {
                     task: l.task.0,
@@ -837,11 +993,7 @@ impl<'a> Ctx<'a> {
             step: t.step.clone(),
             body: t.body.chars().take(2000).collect(),
             proposal: self
-                .d
-                .store
-                .proposal(t.id.0)
-                .ok()
-                .flatten()
+                .proposal_of(t.id.0)
                 .map_or_else(String::new, |r| crate::proposals::tag(&r)),
             issue: self.issues.get(&t.id.0).copied().unwrap_or(0),
             issue_url: self
@@ -909,7 +1061,7 @@ impl<'a> Ctx<'a> {
 
     /// The proposal behind a task, if it is one, and where its improvement branch is.
     fn proposal_info(&self, t: &Task) -> Option<ProposalInfo> {
-        let r = self.d.store.proposal(t.id.0).ok().flatten()?;
+        let r = self.proposal_of(t.id.0)?;
         let channel = crate::improve::switched(self.d)
             .filter(|s| s["task"].as_u64() == Some(r.task))
             .and_then(|s| s["branch"].as_str().map(|b| format!("branch:{b}")))
