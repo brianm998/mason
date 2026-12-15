@@ -119,28 +119,83 @@ struct TimelinePage: View {
     }
 }
 
+/// One entry per mounted timeline. Swift arrays share storage across copies of the
+/// same snapshot, so equality can skip walking unchanged tasks and spans.
+@MainActor
+final class TimelineCache {
+    private struct Key: Equatable {
+        let span: UInt64
+        let visible: Set<String>
+        let minute: UInt64
+        let zone: Int64
+    }
+
+    private var snapshot: Mason_V1_TimelineView?
+    private var key: Key?
+    private var layout: TimelineGeometry.Layout?
+    private(set) var titles: [UInt64: String] = [:]
+    private(set) var passes = 0
+
+    func resolve(_ view: Mason_V1_TimelineView, span: UInt64, visible: Set<String>,
+                 nowMs: UInt64) -> TimelineGeometry.Layout {
+        let next = Key(span: span, visible: visible, minute: nowMs / 60_000,
+                       zone: Int64(TimeZone.current.secondsFromGMT()) * 1000)
+        if snapshot != view {
+            snapshot = view
+            titles = Dictionary(view.tasks.lazy.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        } else if key == next, let layout {
+            return layout
+        }
+        passes += 1
+        let result = TimelineGeometry.layout(view, visible: visible, fromMs: nowMs > span ? nowMs - span : 0,
+                                             nowMs: nowMs, tzOffsetMs: next.zone)
+        key = next
+        layout = result
+        return result
+    }
+}
+
+struct TimelineSelection: Equatable {
+    let taskId: UInt64
+    let start: UInt64
+
+    func locate(in layout: TimelineGeometry.Layout, width: CGFloat, height: CGFloat)
+        -> (segment: TimelineGeometry.Segment, rect: CGRect)? {
+        for (i, row) in layout.rows.enumerated() {
+            if let s = row.segments.first(where: { $0.taskId == taskId && $0.realStart == start }) {
+                return (s, CGRect(x: CGFloat(s.x0) * width, y: CGFloat(i) * (height + TimelineRules.rowGap),
+                                  width: max(1, CGFloat(s.x1 - s.x0) * width), height: height))
+            }
+        }
+        return nil
+    }
+}
+
 /// The axis and the rows, scrolling and zooming.
 struct TimelineBody: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let compact: Bool
     let nowMs: UInt64
-    @State private var zoom = 1.0
+    @State var cache = TimelineCache()
+    @State var zoom = 1.0
+    @State var popover: TimelineSelection? = nil
+    var onSegmentBuilt: ((TimelineGeometry.Segment) -> Void)?
     @State private var pinned = true
-    @State private var popover: String?
+    @State private var trailingDistance: CGFloat = 0
+    private static let stridePoints: CGFloat = 128
 
     var body: some View {
         let span = model.timelineSpanMs
-        let from = nowMs > span ? nowMs - span : 0
         let layout = model.timeline.map {
-            TimelineGeometry.layout($0, visible: model.timelineVisible, fromMs: from, nowMs: nowMs,
-                                    tzOffsetMs: Int64(TimeZone.current.secondsFromGMT()) * 1000)
+            cache.resolve($0, span: span, visible: model.timelineVisible, nowMs: nowMs)
         }
+        let titles = cache.titles
         VStack(alignment: .leading, spacing: 0) {
             if let layout, !layout.isEmpty {
                 zoomBar
                 GeometryReader { geo in
-                    chart(layout, viewport: geo.size.width)
+                    chart(layout, titles: titles, viewport: geo.size.width)
                 }
                 if let h = model.timeline?.hidden, h > 0 {
                     Text("\(h) older tasks not shown").font(theme.body()).foregroundStyle(theme.muted).padding(theme.spacing)
@@ -170,9 +225,16 @@ struct TimelineBody: View {
         .padding(.bottom, 4)
     }
 
-    private func chart(_ layout: TimelineGeometry.Layout, viewport: CGFloat) -> some View {
+    private func chart(_ layout: TimelineGeometry.Layout, titles: [UInt64: String], viewport: CGFloat) -> some View {
         let width = max(100, viewport - 2 * (compact ? theme.spacing : theme.spacingLarge)) * zoom
         let rowH = (compact ? TimelineRules.rowHeightPhone : TimelineRules.rowHeight) * CGFloat(theme.scale)
+        // Track the padded right edge in steps. Overscan covers the distance
+        // between updates, including the one-point minimum bar width.
+        let padding = compact ? theme.spacing : theme.spacingLarge
+        let right = width + padding - min(trailingDistance, max(0, width + 2 * padding - viewport))
+        let margin = 2 * Self.stridePoints
+        let window = (right - viewport - margin)...(right + margin)
+        let selected = popover?.locate(in: layout, width: width, height: rowH)
         return ScrollViewReader { proxy in
             ScrollView([.vertical]) {
                 ScrollView(.horizontal) {
@@ -180,7 +242,7 @@ struct TimelineBody: View {
                         axis(layout, width: width)
                         ZStack(alignment: .topLeading) {
                             ForEach(Array(layout.rows.enumerated()), id: \.offset) { i, row in
-                                rowView(row, width: width, height: rowH)
+                                rowView(row, titles: titles, window: window, width: width, height: rowH)
                                     .offset(y: CGFloat(i) * (rowH + TimelineRules.rowGap))
                             }
                             Rectangle().fill(theme.accent).frame(width: 1.5)
@@ -189,9 +251,24 @@ struct TimelineBody: View {
                                 .accessibilityIdentifier("timeline:now-line")
                         }
                         .frame(width: width, height: CGFloat(layout.rows.count) * (rowH + TimelineRules.rowGap), alignment: .topLeading)
+                        .popover(isPresented: Binding(get: { selected != nil }, set: { if !$0 { popover = nil } }),
+                                 attachmentAnchor: .rect(.rect(selected?.rect ?? .zero))) {
+                            if let s = selected?.segment {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(TimelineGeometry.hover(s, clock: TimelineRules.clock))
+                                        .font(theme.body()).fixedSize(horizontal: false, vertical: true)
+                                    Button("Open \(s.key)") { popover = nil; model.go(.task(s.taskId)) }
+                                }
+                                .padding(theme.spacing).presentationCompactAdaptation(.popover)
+                            }
+                        }
+                        .onChange(of: selected == nil) { _, missing in if missing { popover = nil } }
+                        Color.clear.frame(width: width, height: 1)
+                    }
+                    .padding(.horizontal, padding)
+                    .overlay(alignment: .bottomTrailing) {
                         Color.clear.frame(width: 1, height: 1).id("timeline-end")
                     }
-                    .padding(.horizontal, compact ? theme.spacing : theme.spacingLarge)
                     .background(GeometryReader { g in
                         Color.clear.preference(key: TimelineOffsetKey.self, value: g.frame(in: .named("timeline-scroll")).maxX)
                     })
@@ -199,7 +276,10 @@ struct TimelineBody: View {
                 .coordinateSpace(name: "timeline-scroll")
                 .onPreferenceChange(TimelineOffsetKey.self) { maxX in
                     // Scrolled away from now once the right edge is more than a few points past the viewport.
-                    let away = maxX - viewport > 4
+                    let distance = max(0, maxX - viewport)
+                    let step = (distance / Self.stridePoints).rounded() * Self.stridePoints
+                    if step != trailingDistance { trailingDistance = step }
+                    let away = distance > 4
                     if away == pinned { pinned = !away }
                 }
                 .onChange(of: pinned) { _, p in if p { proxy.scrollTo("timeline-end", anchor: .trailing) } }
@@ -224,13 +304,18 @@ struct TimelineBody: View {
         .accessibilityIdentifier("timeline:axis")
     }
 
-    private func rowView(_ row: TimelineGeometry.Row, width: CGFloat, height: CGFloat) -> some View {
-        ZStack(alignment: .topLeading) {
-            ForEach(Array(row.segments.enumerated()), id: \.offset) { _, s in
-                segment(s, width: width, height: height)
+    private func rowView(_ row: TimelineGeometry.Row, titles: [UInt64: String], window: ClosedRange<CGFloat>,
+                         width: CGFloat, height: CGFloat) -> some View {
+        let indices = row.segments.indices.filter { i in
+            let s = row.segments[i]
+            return CGFloat(s.x1) * width >= window.lowerBound && CGFloat(s.x0) * width <= window.upperBound
+        }
+        return ZStack(alignment: .topLeading) {
+            ForEach(indices, id: \.self) { i in
+                segment(row.segments[i], width: width, height: height)
             }
             ForEach(Array(row.badges.enumerated()), id: \.offset) { _, b in
-                badge(b, row: row, width: width, height: height)
+                badge(b, title: titles[b.taskId] ?? "", width: width, height: height)
             }
             ForEach(Array(row.ticks.enumerated()), id: \.offset) { _, t in
                 Rectangle().fill(theme.muted).frame(width: 2, height: height)
@@ -245,7 +330,7 @@ struct TimelineBody: View {
     private func segment(_ s: TimelineGeometry.Segment, width: CGFloat, height: CGFloat) -> some View {
         let w = max(1, CGFloat(s.x1 - s.x0) * width)
         let text = TimelineGeometry.hover(s, clock: TimelineRules.clock)
-        let id = "\(s.taskId):\(s.realStart)"
+        onSegmentBuilt?(s)
         return RoundedRectangle(cornerRadius: 4)
             .fill(theme.stateColor(s.state))
             .overlay(alignment: .leading) {
@@ -258,20 +343,12 @@ struct TimelineBody: View {
             .offset(x: CGFloat(s.x0) * width)
             .help(text)
             .onTapGesture(count: 2) { model.go(.task(s.taskId)) }
-            .onTapGesture { if compact { popover = id } }
-            .popover(isPresented: Binding(get: { popover == id }, set: { if !$0 { popover = nil } })) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(text).font(theme.body()).fixedSize(horizontal: false, vertical: true)
-                    Button("Open \(s.key)") { popover = nil; model.go(.task(s.taskId)) }
-                }
-                .padding(theme.spacing).presentationCompactAdaptation(.popover)
-            }
+            .onTapGesture { if compact { popover = TimelineSelection(taskId: s.taskId, start: s.realStart) } }
             .accessibilityLabel(text)
             .accessibilityIdentifier("timeline:segment:\(s.taskId):\(s.state)")
     }
 
-    private func badge(_ b: TimelineGeometry.Mark, row: TimelineGeometry.Row, width: CGFloat, height: CGFloat) -> some View {
-        let title = model.timeline?.tasks.first { $0.id == b.taskId }?.title ?? ""
+    private func badge(_ b: TimelineGeometry.Mark, title: String, width: CGFloat, height: CGFloat) -> some View {
         let side = height
         return Group {
             if let image = Mascot.icon("landed", size: MasonTokens.sizeMascotIconSmall) {
