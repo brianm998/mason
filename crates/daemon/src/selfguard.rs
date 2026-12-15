@@ -575,7 +575,7 @@ fn standing_label(by: &str) -> String {
     format!("{by} (standing approval)")
 }
 
-fn refuse_not_owner(d: &Arc<Daemon>, who: &str) -> (u16, String) {
+pub(crate) fn refuse_not_owner(d: &Arc<Daemon>, who: &str) -> (u16, String) {
     crate::attention::intervene(
         d,
         "refused_answer",

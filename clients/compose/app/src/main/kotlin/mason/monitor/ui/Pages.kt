@@ -1297,6 +1297,9 @@ fun NeedsYouQuestions(model: MonitorModel, items: List<AttentionItem>) {
         val t = a.task ?: return@forEach
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("needs-you:${t.id}")) {
             Link("${t.project} ${t.key}: ${t.title}", theme.body(FontWeight.SemiBold)) { model.go(Page.Task(t.id)) }
+            model.waitingOnOwner(t.id)?.let {
+                Text(OwnerStepsRules.waitingLine(it), style = theme.small(color = theme.attention), modifier = Modifier.testTag("needs-you:${t.id}:waiting"))
+            }
             a.card?.let { DecisionCardView(model, t.id, it) }
             a.approval?.let { ApprovalView(model, t.id, it, t.project) }
         }

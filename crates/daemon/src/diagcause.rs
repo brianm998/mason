@@ -2353,7 +2353,7 @@ pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value, owner: bool) -> Result<S
 pub fn land_now(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String> {
     let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
     let reason = s_of(a, "reason").unwrap_or_else(|| "chosen on a diagnosis card".into());
-    let (debt, in_batch) =
+    let crate::http::LandOverride { debt, in_batch, .. } =
         crate::http::mark_land_override(d, task, "land-now", &who, &reason).map_err(|(_, e)| e)?;
     let failed = d
         .world()
