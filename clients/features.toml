@@ -379,9 +379,8 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 
 [feature.owner-action-needs-you]
 description = "Needs you shows an owner-action task's open steps under its link line: 'Steps only you can do: N of M done', the next item (name, kind, one-line how) and an Open checklist button that goes to the task page"
-platform_reason = "Compose gets it in its own task (the daemon block is already sent)"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"

@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
 import mason.monitor.*
 import mason.v1.AttentionItem
+import mason.v1.OwnerActionNeed
 import mason.v1.CellState
 import mason.v1.StepPhase
 import mason.v1.Compilation
@@ -1303,7 +1304,22 @@ fun NeedsYouQuestions(model: MonitorModel, items: List<AttentionItem>) {
             }
             a.card?.let { DecisionCardView(model, t.id, it) }
             a.approval?.let { ApprovalView(model, t.id, it, t.project) }
+            a.owner_action?.let { OwnerActionNeedView(model, t.id, it) }
         }
+    }
+}
+
+/** An owner-action task under Needs you: how far it is, the next open step and a button to its checklist. */
+@Composable
+fun OwnerActionNeedView(model: MonitorModel, id: Long, n: OwnerActionNeed) {
+    val theme = LocalTheme.current
+    Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("needs-you:owner-action:$id")) {
+        Text("Steps only you can do: ${n.done} of ${n.total} done", style = theme.body(FontWeight.SemiBold), modifier = Modifier.testTag("needs-you:progress:$id"))
+        if (n.name.isNotEmpty()) {
+            val how = if (n.how.isEmpty()) "" else ": ${n.how}"
+            Text("Next: ${n.name} (${n.kind})$how", style = theme.body(color = theme.muted), modifier = Modifier.testTag("needs-you:next:$id"))
+        }
+        androidx.compose.material3.Button(onClick = { model.go(Page.Task(id)) }, modifier = Modifier.testTag("needs-you:open-checklist:$id")) { Text("Open checklist") }
     }
 }
 
