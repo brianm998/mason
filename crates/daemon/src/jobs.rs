@@ -7438,7 +7438,6 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         v => v,
     };
     let contract = ContractHandle::with_validator(kind, checks, validator);
-    crate::ownersteps::attach_hosts_for(&contract, &c.d, Some(c.task));
     if let Some(tools) = &c.step.tools {
         contract.restrict_tools(tools.clone());
     }
@@ -7490,6 +7489,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
     // MASON's own state, for the read-only kinds that have no Bash (task 1495).
     crate::statetools::attach_in(&contract, &c.d, &c.wt);
+    // After `attach_in`, which sets the same steps hook without a task and would replace this one:
+    // a node step naming the task's branch gets the branch pushed.
+    crate::ownersteps::attach_hosts_for(&contract, &c.d, Some(c.task));
     {
         // Kept as the call is accepted, so a round that then fails leaves its notes.
         let (dir, run, step) = (dir.clone(), c.run.0, c.step.name.clone());
@@ -9940,9 +9942,17 @@ fn land_job(c: &Ctx) {
         break v;
     };
     match verdict {
-        crate::landing::Verdict::Landed => {
+        crate::landing::Verdict::Landed | crate::landing::Verdict::FixedForward(_) => {
             c.d.crash.point("land_before_event");
-            c.green();
+            if let crate::landing::Verdict::FixedForward(head) = verdict {
+                c.conclude(
+                    Outcome::Green,
+                    format!("batch was fixed forward by commit {head}"),
+                    None,
+                );
+            } else {
+                c.green();
+            }
             c.d.crash.point("land_after_event");
             cleanup(&c.d, c.task, true);
             // The base branch just moved, perhaps including this project's own definition.
