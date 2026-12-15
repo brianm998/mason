@@ -158,6 +158,7 @@ mod ladder_base_first;
 mod lan_doctor;
 mod landed;
 mod landing;
+mod landing_base_red_verdict;
 mod landing_blame_author;
 mod landing_blame_proof;
 mod landing_cards;
