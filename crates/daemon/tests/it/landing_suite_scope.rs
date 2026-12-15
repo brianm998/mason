@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::ci_schedule::{narrowing_world, narrowing_world_landing, SUITES_SCHEDULE};
+use super::ci_schedule::{
+    narrowing_world, narrowing_world_landing, narrowing_world_on, SUITES_SCHEDULE,
+};
 use crate::support::{lw, sh, wait_for};
 use mason_core::TaskId;
 use mason_daemon::{batch_suite, place, placetimes, views::Ctx};
@@ -27,7 +29,7 @@ fn landed(w: &lw::W, task: TaskId) -> BatchSuiteRun {
 #[test]
 fn definition_then_one_crate_in_landing_after_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let w = narrowing_world(&dir.path().join("ran"));
+    let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
     let path = ".mason/mason.toml";
     let def = sh(&w.s.repo, &["show", "origin/main:.mason/mason.toml"]);
     let edit = def.replace("whole\"", "whole changed\"");
