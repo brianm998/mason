@@ -9422,6 +9422,73 @@ const SETTLE_SEEN_FOR: Duration = Duration::from_secs(3600);
 /// [`settle_debts`], and how many open debts it skipped because nothing their proof reads
 /// changed since the last pass that found nothing to close.
 pub fn settle_debts_counting(d: &Arc<Daemon>) -> (usize, usize) {
+    single_flight_settle(Arc::as_ptr(d) as usize, || settle_pass(d))
+}
+
+/// Per daemon: (a pass is running, another was asked for meanwhile).
+static SETTLE_FLIGHT: Mutex<Option<std::collections::HashMap<usize, (bool, bool)>>> =
+    Mutex::new(None);
+
+/// One settling pass at a time per daemon: a call made while a pass runs only marks it dirty
+/// and returns (0, 0); the running pass goes round once more when it ends. Counts are the
+/// sums over the rounds this call ran.
+fn single_flight_settle(me: usize, pass: impl Fn() -> (usize, usize)) -> (usize, usize) {
+    fn state<R>(f: impl FnOnce(&mut (bool, bool)) -> R, me: usize) -> R {
+        let mut m = SETTLE_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        f(m.get_or_insert_with(Default::default)
+            .entry(me)
+            .or_default())
+    }
+    if state(
+        |s| {
+            let was = s.0;
+            if was {
+                s.1 = true;
+            } else {
+                s.0 = true;
+            }
+            was
+        },
+        me,
+    ) {
+        return (0, 0);
+    }
+    // A pass that panics still leaves the daemon idle.
+    struct Done(usize);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            // On a normal return the loop already went idle; clearing again here could undo
+            // a pass another call has started since.
+            if std::thread::panicking() {
+                state(|s| *s = (false, false), self.0);
+            }
+        }
+    }
+    let _done = Done(me);
+    let mut closed = 0;
+    loop {
+        let (c, skipped) = pass();
+        closed += c;
+        // Check for a rerun and go idle under one lock, so a call made in between is never
+        // lost.
+        let again = state(
+            |s| {
+                if s.1 {
+                    s.1 = false;
+                } else {
+                    *s = (false, false);
+                }
+                s.0
+            },
+            me,
+        );
+        if !again {
+            return (closed, skipped);
+        }
+    }
+}
+
+fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
     let Ok(rows) = d.store.debts(None, true) else {
         return (0, 0);
     };
@@ -14645,5 +14712,34 @@ mod compiler_errors_block_tests {
         let cut = compiler_errors_block(&log, Some(Path::new("/logs/x.log")));
         assert!(cut.contains("`/logs/x.log`"));
         assert_eq!(compiler_errors_block("ok\n", None), "");
+    }
+}
+
+#[cfg(test)]
+mod settle_single_flight_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_call_during_a_pass_runs_no_second_pass_but_one_rerun() {
+        let me = 0x5e77_0001;
+        let passes = Cell::new(0);
+        let inner = Cell::new((99, 99));
+        let r = single_flight_settle(me, || {
+            passes.set(passes.get() + 1);
+            if passes.get() == 1 {
+                // Asked for while this pass runs: marks dirty, runs nothing itself.
+                inner.set(single_flight_settle(me, || {
+                    passes.set(passes.get() + 100);
+                    (7, 7)
+                }));
+            }
+            (1, 5)
+        });
+        assert_eq!(inner.get(), (0, 0));
+        assert_eq!(passes.get(), 2, "one pass plus exactly one rerun");
+        assert_eq!(r, (2, 5));
+        // Idle again: the next call runs a pass.
+        assert_eq!(single_flight_settle(me, || (3, 4)), (3, 4));
     }
 }
