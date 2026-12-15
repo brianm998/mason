@@ -647,11 +647,41 @@ impl RoomCache {
 /// `<remote>/<base>` when the repository has it, else the local branch.
 pub(crate) fn remote_base_ref(repo: &Path, remote: &str, base: &str) -> String {
     let r = format!("{remote}/{base}");
-    if git::ok(repo, &["rev-parse", "--verify", "--quiet", &r]) {
+    let key = (repo.to_path_buf(), r.clone());
+    let has = base_ref_memo(&BASE_REFS, key, std::time::Instant::now(), || {
+        git::ok(repo, &["rev-parse", "--verify", "--quiet", &r])
+    });
+    if has {
         r
     } else {
         base.to_string()
     }
+}
+
+/// How long "the repository has `<remote>/<base>`" is reused. A remote-tracking branch appears
+/// or goes only with a fetch or a prune, and the snapshots and node jobs that ask are many per
+/// second at times.
+const BASE_REF_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+type BaseRefMemo = Mutex<std::collections::HashMap<(PathBuf, String), (bool, std::time::Instant)>>;
+static BASE_REFS: std::sync::LazyLock<BaseRefMemo> = std::sync::LazyLock::new(Default::default);
+
+fn base_ref_memo(
+    memo: &BaseRefMemo,
+    key: (PathBuf, String),
+    now: std::time::Instant,
+    compute: impl FnOnce() -> bool,
+) -> bool {
+    if let Some((has, at)) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if now.saturating_duration_since(*at) < BASE_REF_TTL {
+            return *has;
+        }
+    }
+    let has = compute();
+    memo.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (has, now));
+    has
 }
 
 // ---- other workflows' jobs (#766, #819) ----------------------------------------------------
@@ -6133,6 +6163,31 @@ pub(crate) fn run_retrying_check(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_base_ref_is_looked_up_once_until_its_window_passes() {
+        let memo: BaseRefMemo = Default::default();
+        let key = || (PathBuf::from("/r"), "origin/main".to_string());
+        let t0 = std::time::Instant::now();
+        let runs = std::cell::Cell::new(0);
+        let ask = |at: std::time::Instant, has: bool| {
+            base_ref_memo(&memo, key(), at, || {
+                runs.set(runs.get() + 1);
+                has
+            })
+        };
+        assert!(ask(t0, true));
+        assert!(
+            ask(t0 + std::time::Duration::from_secs(1), false),
+            "inside the window"
+        );
+        assert_eq!(runs.get(), 1);
+        assert!(
+            !ask(t0 + BASE_REF_TTL, false),
+            "past the window: asked again"
+        );
+        assert_eq!(runs.get(), 2);
+    }
+
     #[test]
     fn the_sweep_deletes_only_old_refs_with_no_live_record() {
         use std::collections::{HashMap, HashSet};
