@@ -67,10 +67,12 @@ fn start_node(s: &Scratch) -> GroupChild {
             .output()
             .unwrap()
     };
-    wait_for("the loopback node to answer", 60, || {
+    let node_log = || std::fs::read_to_string(s.root.path().join("node.log")).unwrap_or_default();
+    try_wait_for_exact("the loopback node to answer", 60, 100, || {
         assert!(node.try_wait().unwrap().is_none(), "node exited");
         node_cli(&["node", "status"]).status.success()
-    });
+    })
+    .unwrap_or_else(|e| panic!("{e}\nnode log:\n{}", node_log()));
     let pair = node_cli(&["node", "pair-code", "--json"]);
     assert!(pair.status.success(), "{pair:?}");
     let pair: Value = serde_json::from_slice(&pair.stdout).unwrap();
@@ -89,10 +91,17 @@ fn start_node(s: &Scratch) -> GroupChild {
     let accepted = node_cli(&["node", "accept", "on"]);
     assert!(accepted.status.success(), "{accepted:?}");
     s.mason_ok(&["node", "use", "on"]);
-    wait_for("the coordinator to see the node accepting work", 90, || {
-        let v: Value = serde_json::from_str(&s.mason_ok(&["node", "list", "--json"])).unwrap();
-        v["nodes"][0]["usable"] == true
-    });
+    let listed = || s.mason_ok(&["node", "list", "--json"]);
+    try_wait_for_exact(
+        "the coordinator to see the node accepting work",
+        90,
+        100,
+        || {
+            let v: Value = serde_json::from_str(&listed()).unwrap();
+            v["nodes"][0]["usable"] == true
+        },
+    )
+    .unwrap_or_else(|e| panic!("{e}\nnode list:\n{}\nnode log:\n{}", listed(), node_log()));
     node
 }
 
@@ -192,11 +201,24 @@ fn check_capacity(s: &Scratch) -> String {
 }
 
 fn through_testing(s: &Scratch, runs: &Path) {
-    wait_for("the task to pass testing after a base check", 120, || {
-        check_capacity(s);
-        let t = s.task_json(0);
-        assert_ne!(t["state"], "failed", "{t}");
-        matches!(t["state"].as_str(), Some("landing" | "landed"))
+    try_wait_for_exact(
+        "the task to pass testing after a base check",
+        120,
+        100,
+        || {
+            check_capacity(s);
+            let t = s.task_json(0);
+            assert_ne!(t["state"], "failed", "{t}");
+            matches!(t["state"].as_str(), Some("landing" | "landed"))
+        },
+    )
+    .unwrap_or_else(|e| {
+        let ran = std::fs::read_to_string(runs).unwrap_or_default();
+        let log = std::fs::read_to_string(s.root.path().join("node.log")).unwrap_or_default();
+        panic!(
+            "{e}\nruns:\n{ran}\n{}\nnode log:\n{log}",
+            s.mason_ok(&["task", "show", "0"])
+        )
     });
     let ran = std::fs::read_to_string(runs).unwrap();
     assert!(ran.lines().any(|line| line == "base 1"), "{ran}");

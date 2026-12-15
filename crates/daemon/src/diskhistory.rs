@@ -13,7 +13,7 @@ use crate::Daemon;
 use mason_protocol::{DiskHistory, DiskPoint, DiskReading, DiskVolume};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// Raw readings kept (the same as the CPU's).
 pub const FINE_CAP: usize = crate::cpuhistory::FINE_CAP;
@@ -258,7 +258,7 @@ pub fn spawn(d: &Arc<Daemon>, src: Arc<dyn DiskSource>) {
         .map_or(DEFAULT_EVERY, std::time::Duration::from_millis);
     let mut first = true;
     let mut n = 0u64;
-    crate::bg::spawn_loop(d, "disk-history", move |weak: &Weak<Daemon>| {
+    crate::bg::spawn_loop(d, "disk-history", move |weak| {
         if !std::mem::take(&mut first) {
             crate::bg::sleep(every);
         }

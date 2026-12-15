@@ -1584,10 +1584,40 @@ struct NeedsYouQuestions: View {
                         .font(theme.body(.semibold)).foregroundStyle(theme.muted)
                 }.buttonStyle(.plain)
                 if a.hasCard { DecisionCardView(model: model, task: a.task.id, card: a.card) }
+                if let w = model.waitingOnOwner(task: a.task.id) {
+                    WaitingOnYou(label: w, task: a.task.id) { [model] in model.reopenInstructions(task: $0) }
+                }
                 if a.hasApproval { ApprovalView(model: model, task: a.task.id, approval: a.approval, project: a.task.project) }
+                if a.hasOwnerAction { OwnerActionNeedView(model: model, task: a.task.id, need: a.ownerAction) }
             }
             .accessibilityIdentifier("needs-you:\(a.task.id)")
         }
+    }
+}
+
+/// An owner-action task in Needs you: how far its steps are, the next one, and a button to the
+/// task page, where the item cards (Done/Undo) live. The checklist itself is not copied here.
+struct OwnerActionNeedView: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let task: UInt64
+    let need: Mason_V1_OwnerActionNeed
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacingSmall) {
+            Text("Steps only you can do: \(need.done) of \(need.total) done")
+                .font(theme.body(.semibold)).foregroundStyle(theme.attention)
+                .accessibilityIdentifier("needs-you:owner-action:\(task)")
+            if !need.name.isEmpty {
+                let how = need.how.isEmpty ? "" : ": \(need.how)"
+                Text("Next: \(need.name) (\(need.kind))\(how)")
+                    .font(theme.body()).foregroundStyle(theme.attention)
+            }
+            Button("Open checklist") { model.go(.task(task)) }
+                .accessibilityIdentifier("needs-you:open-checklist:\(task)")
+        }
+        .padding(theme.spacingSmall)
+        .background(theme.attentionTint)
     }
 }
 

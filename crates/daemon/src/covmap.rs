@@ -536,9 +536,16 @@ pub fn key_name(key: &str) -> &str {
     key.rsplit_once("::").map_or(key, |(_, n)| n)
 }
 
-/// The bare function name in a mangled symbol (legacy `_ZN..E` or v0 `_R..`): the last
-/// length-prefixed identifier that is not the hash or a closure marker. `None` if there is none.
+/// The bare function name in a mangled symbol. A legacy `_ZN..E` symbol gives its last
+/// length-prefixed identifier that is not the hash or a closure marker (`None` if there is none).
+/// A v0 `_R..` symbol is read by its grammar and gives the name that follows `fn` in the source
+/// (see `v0_fn_name`); one that cannot be read gives the whole symbol, which no source function
+/// has as a name, so the tests that ran it stay stale instead of losing the link. Anything else
+/// gives `None`.
 pub fn bare_fn_name(sym: &str) -> Option<String> {
+    if sym.starts_with("_R") {
+        return Some(v0_fn_name(sym).unwrap_or_else(|| sym.to_string()));
+    }
     let b = sym.as_bytes();
     let mut idents: Vec<String> = vec![];
     let mut i;
@@ -553,38 +560,6 @@ pub fn bare_fn_name(sym: &str) -> Option<String> {
             idents.push(sym.get(i..i + n)?.to_string());
             i += n;
         }
-    } else if sym.starts_with("_R") {
-        i = 2;
-        while i < b.len() {
-            if b[i].is_ascii_digit() {
-                let mut n = 0usize;
-                while i < b.len() && b[i].is_ascii_digit() {
-                    n = n * 10 + (b[i] - b'0') as usize;
-                    i += 1;
-                }
-                if b.get(i) == Some(&b'_') {
-                    i += 1;
-                }
-                match sym.get(i..i + n) {
-                    Some(id) => idents.push(id.to_string()),
-                    None => break,
-                }
-                i += n;
-            } else if b[i] == b's' {
-                // A disambiguator: `s<base62>_`.
-                let mut j = i + 1;
-                while j < b.len() && b[j].is_ascii_alphanumeric() {
-                    j += 1;
-                }
-                i = if b.get(j) == Some(&b'_') {
-                    j + 1
-                } else {
-                    i + 1
-                };
-            } else {
-                i += 1;
-            }
-        }
     } else {
         return None;
     }
@@ -593,6 +568,313 @@ pub fn bare_fn_name(sym: &str) -> Option<String> {
             id.len() == 17 && id.starts_with('h') && id[1..].bytes().all(|c| c.is_ascii_hexdigit());
         !hash && !id.contains('$') && !id.contains("closure") && !id.is_empty()
     })
+}
+
+/// The most nested paths, types and backrefs `V0` follows, and the most steps it takes: a
+/// backref may only point back, but a chain of them can still multiply the work.
+const V0_MAX_DEPTH: usize = 128;
+const V0_MAX_STEPS: usize = 20_000;
+
+/// The byte range of a name in a symbol.
+type Span = (usize, usize);
+
+/// A reader of the v0 symbol grammar (`_R<path>`), only far enough to find the function.
+struct V0<'a> {
+    b: &'a [u8],
+    i: usize,
+    steps: usize,
+}
+
+impl V0<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.i).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let c = self.peek()?;
+        self.i += 1;
+        Some(c)
+    }
+
+    fn eat(&mut self, c: u8) -> bool {
+        let hit = self.peek() == Some(c);
+        if hit {
+            self.i += 1;
+        }
+        hit
+    }
+
+    /// One more nested item: `None` past the depth or step limit.
+    fn enter(&mut self, depth: usize) -> Option<()> {
+        self.steps += 1;
+        (depth < V0_MAX_DEPTH && self.steps < V0_MAX_STEPS).then_some(())
+    }
+
+    /// `<decimal-number>`: `0`, or a digit 1-9 and more digits.
+    fn decimal(&mut self) -> Option<usize> {
+        let first = self.next()?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let mut n = usize::from(first - b'0');
+        if first != b'0' {
+            while let Some(c) = self.peek().filter(u8::is_ascii_digit) {
+                n = n.checked_mul(10)?.checked_add(usize::from(c - b'0'))?;
+                self.i += 1;
+            }
+        }
+        Some(n)
+    }
+
+    /// `<base-62-number>`: `_` is 0, otherwise the value plus 1.
+    fn base62(&mut self) -> Option<usize> {
+        let mut n = 0usize;
+        if self.eat(b'_') {
+            return Some(0);
+        }
+        loop {
+            let c = self.next()?;
+            let d = match c {
+                b'0'..=b'9' => c - b'0',
+                b'a'..=b'z' => c - b'a' + 10,
+                b'A'..=b'Z' => c - b'A' + 36,
+                b'_' => return n.checked_add(1),
+                _ => return None,
+            };
+            n = n.checked_mul(62)?.checked_add(usize::from(d))?;
+        }
+    }
+
+    /// `<undisambiguated-identifier>`: its bytes (a punycode one raw).
+    fn bare_ident(&mut self) -> Option<Span> {
+        self.eat(b'u');
+        let n = self.decimal()?;
+        self.eat(b'_');
+        let start = self.i;
+        let end = start.checked_add(n).filter(|e| *e <= self.b.len())?;
+        self.i = end;
+        Some((start, end))
+    }
+
+    /// `<identifier>`: an optional `s<base-62>_` disambiguator, then the name.
+    fn ident(&mut self) -> Option<Span> {
+        if self.eat(b's') {
+            self.base62()?;
+        }
+        self.bare_ident()
+    }
+
+    /// `<impl-path>`: an optional disambiguator, then a path.
+    fn impl_path(&mut self, depth: usize) -> Option<()> {
+        if self.eat(b's') {
+            self.base62()?;
+        }
+        self.path(depth).map(drop)
+    }
+
+    /// A `B<base-62>_` backref: `f` reads what it points at. It must point before the `B`.
+    fn backref<T>(
+        &mut self,
+        at: usize,
+        depth: usize,
+        f: fn(&mut Self, usize) -> Option<T>,
+    ) -> Option<T> {
+        let target = self.base62()?.checked_add(2)?;
+        if target >= at {
+            return None;
+        }
+        let back = std::mem::replace(&mut self.i, target);
+        let r = f(self, depth + 1);
+        self.i = back;
+        r
+    }
+
+    /// `<path>`: the name of the function it ends in, if it ends in one. `Some(None)` is a
+    /// path that reads fine but names no function (a crate, a type, an impl).
+    fn path(&mut self, depth: usize) -> Option<Option<Span>> {
+        self.enter(depth)?;
+        let at = self.i;
+        match self.next()? {
+            b'C' => {
+                self.ident()?;
+                Some(None)
+            }
+            b'M' => {
+                self.impl_path(depth + 1)?;
+                self.ty(depth + 1)?;
+                Some(None)
+            }
+            b'X' => {
+                self.impl_path(depth + 1)?;
+                self.ty(depth + 1)?;
+                self.path(depth + 1)?;
+                Some(None)
+            }
+            b'Y' => {
+                self.ty(depth + 1)?;
+                self.path(depth + 1)?;
+                Some(None)
+            }
+            b'N' => {
+                let ns = self.next().filter(u8::is_ascii_alphabetic)?;
+                let parent = self.path(depth + 1)?;
+                let id = self.ident()?;
+                Some(match ns {
+                    // A fn or method, or a static.
+                    b'v' => Some(id).filter(|(s, e)| s < e),
+                    // A closure, shim or the like belongs to the function around it.
+                    b'A'..=b'Z' => parent,
+                    _ => None,
+                })
+            }
+            b'I' => {
+                let name = self.path(depth + 1)?;
+                while self.peek()? != b'E' {
+                    self.generic_arg(depth + 1)?;
+                }
+                self.i += 1;
+                Some(name)
+            }
+            b'B' => self.backref(at, depth, Self::path),
+            _ => None,
+        }
+    }
+
+    fn generic_arg(&mut self, depth: usize) -> Option<()> {
+        self.enter(depth)?;
+        match self.peek()? {
+            b'L' => {
+                self.i += 1;
+                self.base62().map(drop)
+            }
+            b'K' => {
+                self.i += 1;
+                self.constant(depth + 1)
+            }
+            _ => self.ty(depth + 1),
+        }
+    }
+
+    /// `<const>`: a typed value, `p`, or a backref.
+    fn constant(&mut self, depth: usize) -> Option<()> {
+        self.enter(depth)?;
+        let at = self.i;
+        match self.peek()? {
+            b'p' => {
+                self.i += 1;
+                Some(())
+            }
+            b'B' => {
+                self.i += 1;
+                self.backref(at, depth, Self::constant)
+            }
+            _ => {
+                self.ty(depth + 1)?;
+                self.eat(b'n');
+                while self.peek()?.is_ascii_digit() || matches!(self.peek()?, b'a'..=b'f') {
+                    self.i += 1;
+                }
+                self.eat(b'_').then_some(())
+            }
+        }
+    }
+
+    fn lifetime(&mut self) -> Option<()> {
+        self.eat(b'L').then_some(())?;
+        self.base62().map(drop)
+    }
+
+    fn types_until_e(&mut self, depth: usize) -> Option<()> {
+        while self.peek()? != b'E' {
+            self.ty(depth)?;
+        }
+        self.i += 1;
+        Some(())
+    }
+
+    /// `<type>`.
+    fn ty(&mut self, depth: usize) -> Option<()> {
+        self.enter(depth)?;
+        let at = self.i;
+        let d = depth + 1;
+        match self.peek()? {
+            // Basic types; `s` is `i16` here, not a disambiguator.
+            b'a'..=b'f' | b'h' | b'i' | b'j' | b'l'..=b'p' | b's'..=b'v' | b'x'..=b'z' => {
+                self.i += 1;
+                Some(())
+            }
+            b'C' | b'M' | b'X' | b'Y' | b'N' | b'I' => self.path(d).map(drop),
+            b'B' => {
+                self.i += 1;
+                self.backref(at, depth, Self::ty)
+            }
+            b'A' => {
+                self.i += 1;
+                self.ty(d)?;
+                self.constant(d)
+            }
+            b'S' | b'P' | b'O' => {
+                self.i += 1;
+                self.ty(d)
+            }
+            b'T' => {
+                self.i += 1;
+                self.types_until_e(d)
+            }
+            b'R' | b'Q' => {
+                self.i += 1;
+                if self.peek()? == b'L' {
+                    self.lifetime()?;
+                }
+                self.ty(d)
+            }
+            b'F' => {
+                self.i += 1;
+                if self.eat(b'G') {
+                    self.base62()?;
+                }
+                self.eat(b'U');
+                if self.eat(b'K') && !self.eat(b'C') {
+                    self.bare_ident()?;
+                }
+                self.types_until_e(d)?;
+                self.ty(d)
+            }
+            b'D' => {
+                self.i += 1;
+                if self.eat(b'G') {
+                    self.base62()?;
+                }
+                while self.peek()? != b'E' {
+                    self.path(d)?;
+                    while self.eat(b'p') {
+                        self.bare_ident()?;
+                        self.ty(d)?;
+                    }
+                }
+                self.i += 1;
+                self.lifetime()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The function a v0 symbol (`_R` and a path) is for, as the source names it after `fn`:
+/// the identifier of a `Nv` path, or for a closure, shim or generic instantiation the function
+/// it belongs to. `None` if the symbol cannot be read by the grammar, or names no function.
+fn v0_fn_name(sym: &str) -> Option<String> {
+    let mut p = V0 {
+        b: sym.as_bytes(),
+        i: 2,
+        steps: 0,
+    };
+    // An encoding version, if any, comes before the path; a path never starts with a digit.
+    if p.peek()?.is_ascii_digit() {
+        p.decimal()?;
+    }
+    let (s, e) = p.path(0)??;
+    sym.get(s..e).map(str::to_string)
 }
 
 /// What one `llvm-cov export` (JSON) says a run executed: the `path::fn` keys of every function
@@ -1321,19 +1603,115 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     Ok(map)
 }
 
+/// Stale entries above which a landing asks for a new map (`[coverage] refresh_stale` in
+/// `daemon.toml` overrides it).
+pub const REFRESH_STALE: usize = 300;
+/// The least time between two incremental runs started for staleness.
+pub const REFRESH_FLOOR_SECS: u64 = 2 * 3600;
+/// With stale entries above the threshold, no map for this long raises an attention line.
+pub const ALERT_AGE_SECS: u64 = 12 * 3600;
+
+/// `[coverage] refresh_stale` from `daemon.toml`, read live; [`REFRESH_STALE`] without it.
+pub fn refresh_stale(config_dir: &Path) -> usize {
+    std::fs::read_to_string(config_dir.join("daemon.toml"))
+        .ok()
+        .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|doc| {
+            doc.get("coverage")?
+                .as_table_like()?
+                .get("refresh_stale")?
+                .as_integer()
+        })
+        .map_or(REFRESH_STALE, |n| n.max(0) as usize)
+}
+
 /// Is a new map due? None yet, or the one on disk is of the old format, or a run was cut short,
 /// or it is a day old and Rust sources or manifests changed since its commit (`changed_src`), or
-/// somebody asked for one (`forced`).
-pub fn due(old: Option<&CoverageMap>, now_secs: u64, changed_src: bool, forced: bool) -> bool {
+/// more entries are stale than the threshold (`stale_over`) and the map is at least
+/// [`REFRESH_FLOOR_SECS`] old, or somebody asked for one (`forced`: honoured at once).
+pub fn due(
+    old: Option<&CoverageMap>,
+    now_secs: u64,
+    changed_src: bool,
+    forced: bool,
+    stale_over: bool,
+) -> bool {
     match old {
         None => true,
         Some(m) => {
+            let age = now_secs.saturating_sub(m.made_at);
             forced
                 || m.legacy()
-                || (m.partial() && now_secs.saturating_sub(m.made_at) >= 6 * 3600)
-                || (now_secs.saturating_sub(m.made_at) >= 24 * 3600 && changed_src)
+                || (m.partial() && age >= 6 * 3600)
+                || (age >= 24 * 3600 && changed_src)
+                || (stale_over && age >= REFRESH_FLOOR_SECS)
         }
     }
+}
+
+/// Should a landing ask for a new map: more entries stale than `threshold`, and the map not
+/// younger than the age floor. Pure.
+pub fn should_refresh(
+    old: Option<&CoverageMap>,
+    now_secs: u64,
+    stale: Option<usize>,
+    threshold: usize,
+) -> bool {
+    match (old, stale) {
+        (Some(m), Some(n)) => {
+            n > threshold && now_secs.saturating_sub(m.made_at) >= REFRESH_FLOOR_SECS
+        }
+        _ => false,
+    }
+}
+
+/// `1328` as `1,328`.
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// How old the map is and how many of its entries no longer hold, for the test-step note and
+/// `mason check --explain`: "map 9 h old, 1,328 entries stale". Pure.
+pub fn age_note(m: &CoverageMap, now_secs: u64, stale: usize) -> String {
+    let age = now_secs.saturating_sub(m.made_at);
+    let how = if age < 3600 {
+        format!("{} min", age / 60)
+    } else {
+        format!("{} h", age / 3600)
+    };
+    format!("map {how} old, {} entries stale", thousands(stale))
+}
+
+/// How many of the map's tests no longer hold against the text `read` gives. The picker's own
+/// test, so it is the number of tests staleness adds to a pick of every binary.
+pub fn stale_count(m: &CoverageMap, read: &dyn Fn(&str) -> Option<String>) -> usize {
+    if m.legacy() {
+        return 0;
+    }
+    let cur = Current::new(read);
+    m.test_keys().filter(|k| !entry_holds(m, k, &cur)).count()
+}
+
+/// The attention text when no map has finished for [`ALERT_AGE_SECS`] while the stale count is
+/// above `threshold`. Pure.
+pub fn stale_alert(age_secs: u64, stale: usize, threshold: usize) -> Option<String> {
+    (age_secs >= ALERT_AGE_SECS && stale > threshold).then(|| {
+        format!(
+            "No coverage map refresh has finished for {} h and {} entries are stale (threshold {}): \
+             every test step runs them again. The refresh runs after landings: check the coverage map job.",
+            age_secs / 3600,
+            thousands(stale),
+            thousands(threshold)
+        )
+    })
 }
 
 /// How many runners a map run is split over: a map made from nothing is a full build and run of
@@ -1474,7 +1852,9 @@ pub fn make_remote(
     stop: &dyn Fn() -> Option<crate::remote::StopWhy>,
 ) -> Result<Option<CoverageMap>, String> {
     use crate::remote as rm;
-    if !due(want.old, want.now_secs, want.changed_src, want.forced) {
+    // `pass` already decided a run is due (staleness included): only the other causes are
+    // checked again here, and a stale-entry run is let through once the map is past the floor.
+    if !due(want.old, want.now_secs, want.changed_src, want.forced, true) {
         return Ok(None);
     }
     clear_results(&site.cwd);
@@ -1716,11 +2096,65 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
         .into_values()
         .find(|p| maps_project(p))
         .map_or("mason".to_string(), |p| p.id.clone());
-    load_state(&dir)
+    let mut out: Vec<(String, String, String)> = load_state(&dir)
         .alert(&project, made, now_secs())
         .map(|t| ("covmap".to_string(), "covmap".to_string(), t))
         .into_iter()
-        .collect()
+        .collect();
+    // No refresh for 12 h while the stale count is over the threshold.
+    if let (Some(made), Some(p)) = (made, d.projects().into_values().find(|p| maps_project(p))) {
+        let age = now_secs().saturating_sub(made);
+        if age >= ALERT_AGE_SECS {
+            let old = std::fs::read_to_string(file_in(&dir))
+                .ok()
+                .and_then(|t| CoverageMap::decode(&t));
+            let tip = mason_landing::git::run(&p.path, &["rev-parse", &p.base_ref()])
+                .map(|t| t.trim().to_string())
+                .unwrap_or_default();
+            let n = stale_estimate(&p.path, old.as_ref(), &tip).unwrap_or(0);
+            if let Some(t) = stale_alert(age, n, refresh_stale(&d.cfg.config_dir)) {
+                out.push(("covmap-stale".to_string(), "covmap".to_string(), t));
+            }
+        }
+    }
+    out
+}
+
+/// A batch landed on the base: if the map has gone stale past the threshold, ask for a new one
+/// (the incremental run measures only the stale tests). Works in a thread: git calls.
+pub fn after_landing(d: &std::sync::Arc<crate::daemon::Daemon>, pid: mason_core::ProjectId) {
+    let d = d.clone();
+    std::thread::spawn(move || {
+        use mason_landing::git;
+        let Some(dir) = DIR.get().cloned() else {
+            return;
+        };
+        let Some(p) = d.projects().remove(&pid).filter(|p| maps_project(p)) else {
+            return;
+        };
+        if request_file(&dir).exists() {
+            return;
+        }
+        let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
+            return;
+        };
+        let old = std::fs::read_to_string(file_in(&dir))
+            .ok()
+            .and_then(|t| CoverageMap::decode(&t));
+        let stale = stale_estimate(&p.path, old.as_ref(), tip.trim());
+        if !should_refresh(
+            old.as_ref(),
+            now_secs(),
+            stale,
+            refresh_stale(&d.cfg.config_dir),
+        ) {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::write(request_file(&dir), b"requested\n").is_ok() {
+            pass(&d);
+        }
+    });
 }
 
 /// How a try at a map ended.
@@ -1871,7 +2305,13 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             .map_or(true, |o| !o.trim().is_empty())
         });
         let forced = request_file(&dir).exists();
-        if !due(old.as_ref(), now_secs(), changed_src, forced) {
+        // Staleness is looked at only once the age floor has passed: it costs git calls.
+        let stale_over = old.as_ref().is_some_and(|m| {
+            now_secs().saturating_sub(m.made_at) >= REFRESH_FLOOR_SECS
+                && stale_estimate(&p.path, Some(m), &tip)
+                    .is_some_and(|n| n > refresh_stale(&d.cfg.config_dir))
+        });
+        if !due(old.as_ref(), now_secs(), changed_src, forced, stale_over) {
             continue;
         }
         // One run at a time, and not again at once after a failure (#1618).
@@ -1921,7 +2361,8 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             {
                 return;
             }
-        } else if !c.pending.is_empty() || (c.limit > 0 && c.used >= c.limit) {
+        } else if !forced && (!c.pending.is_empty() || (c.limit > 0 && c.used >= c.limit)) {
+            // A requested map (the owner's, or a landing's) is not idle-only.
             return;
         }
         let mut uses = BTreeMap::new();
@@ -1984,8 +2425,51 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
 /// How many of the older map's tests no longer hold at `tip` (their functions or files changed):
 /// what a new run would measure again. `None` without a map of this format: all of them.
 fn stale_estimate(repo: &Path, old: Option<&CoverageMap>, tip: &str) -> Option<usize> {
-    use mason_landing::git;
     let old = old.filter(|m| !m.legacy())?;
+    let key = (
+        repo.to_path_buf(),
+        old.commit.clone(),
+        old.made_at,
+        tip.to_string(),
+    );
+    stale_memo(&STALE_MEMO, key, || stale_from_git(repo, old, tip))
+}
+
+type StaleKey = (PathBuf, String, u64, String);
+type StaleMemo = std::sync::Mutex<Vec<(StaleKey, Option<usize>)>>;
+
+/// The last few answers of [`stale_estimate`]. It reads every file the map's tests depend on
+/// from the tip (a `git show` each), and its inputs are two commits and the map made on one of
+/// them, so the same question gets the same answer until the tip or the map moves.
+static STALE_MEMO: StaleMemo = std::sync::Mutex::new(Vec::new());
+
+fn stale_memo(
+    memo: &StaleMemo,
+    key: StaleKey,
+    compute: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    if let Some((_, n)) = memo
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
+        return *n;
+    }
+    let n = compute();
+    // A failed read is not kept: git may answer next time.
+    if n.is_some() {
+        let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= 8 {
+            m.remove(0);
+        }
+        m.push((key, n));
+    }
+    n
+}
+
+fn stale_from_git(repo: &Path, old: &CoverageMap, tip: &str) -> Option<usize> {
+    use mason_landing::git;
     let changed: BTreeSet<String> = git::run(repo, &["diff", "--name-only", &old.commit, tip])
         .ok()?
         .lines()
@@ -2217,6 +2701,49 @@ pub const AMBIENT_MIN_TESTS: usize = 10;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stale_estimate_is_worked_out_once_per_map_and_tip() {
+        let memo: StaleMemo = std::sync::Mutex::new(Vec::new());
+        let key = |tip: &str| {
+            (
+                PathBuf::from("/r"),
+                "old".to_string(),
+                7u64,
+                tip.to_string(),
+            )
+        };
+        let runs = std::cell::Cell::new(0);
+        let ask = |k: StaleKey, n: Option<usize>| {
+            stale_memo(&memo, k, || {
+                runs.set(runs.get() + 1);
+                n
+            })
+        };
+        assert_eq!(ask(key("t1"), Some(3)), Some(3));
+        assert_eq!(
+            ask(key("t1"), Some(9)),
+            Some(3),
+            "same inputs: the first answer"
+        );
+        assert_eq!(runs.get(), 1);
+        assert_eq!(
+            ask(key("t2"), Some(9)),
+            Some(9),
+            "a moved tip is asked again"
+        );
+        assert_eq!(runs.get(), 2);
+        assert_eq!(ask(key("t3"), None), None);
+        assert_eq!(
+            ask(key("t3"), Some(1)),
+            Some(1),
+            "a failed read is not kept"
+        );
+        assert_eq!(runs.get(), 4);
+        let mut other_map = key("t1");
+        other_map.2 = 8;
+        assert_eq!(ask(other_map, Some(5)), Some(5), "a new map is asked again");
+    }
+
     use super::*;
     use crate::covtext::{fn_hashes, residue_hash};
 
@@ -2364,7 +2891,7 @@ mod tests {
         // The module a stopped run never finished is pending as a whole.
         assert_eq!(m.pending, set(&["mason-daemon/it/late::"]));
         // It always asks for a new map, and nothing carries over from it.
-        assert!(due(Some(&m), m.made_at, false, false));
+        assert!(due(Some(&m), m.made_at, false, false, false));
         let mut fresh = CoverageMap::default();
         let cur_read = |_: &str| None;
         let cur = Current::new(&cur_read);
@@ -2376,16 +2903,63 @@ mod tests {
     fn due_when_missing_old_format_partial_asked_for_or_old_and_the_sources_changed() {
         let mut m = map();
         m.pending.clear();
-        assert!(due(None, 0, false, false));
-        assert!(due(Some(&m), 101, false, true));
-        assert!(!due(Some(&m), 101, true, false));
-        assert!(due(Some(&m), 100 + 24 * 3600, true, false));
-        assert!(!due(Some(&m), 100 + 24 * 3600, false, false));
+        assert!(due(None, 0, false, false, false));
+        assert!(due(Some(&m), 101, false, true, false));
+        assert!(!due(Some(&m), 101, true, false, false));
+        assert!(due(Some(&m), 100 + 24 * 3600, true, false, false));
+        assert!(!due(Some(&m), 100 + 24 * 3600, false, false, false));
+        // Stale entries over the threshold: due once the age floor has passed, not before; a
+        // forced request needs no floor.
+        assert!(!due(
+            Some(&m),
+            100 + REFRESH_FLOOR_SECS - 1,
+            false,
+            false,
+            true
+        ));
+        assert!(due(Some(&m), 100 + REFRESH_FLOOR_SECS, false, false, true));
+        assert!(due(Some(&m), 101, false, true, true));
+        assert!(!due(
+            Some(&m),
+            100 + REFRESH_FLOOR_SECS,
+            false,
+            false,
+            false
+        ));
         // A partial map is finished, but not at once after the run that left it.
         let mut p = m.clone();
         p.pending.insert("c/it/x".into());
-        assert!(!due(Some(&p), 101, false, false));
-        assert!(due(Some(&p), 100 + 6 * 3600, false, false));
+        assert!(!due(Some(&p), 101, false, false, false));
+        assert!(due(Some(&p), 100 + 6 * 3600, false, false, false));
+    }
+
+    #[test]
+    fn a_landing_asks_for_a_map_only_above_the_threshold_and_past_the_floor() {
+        let mut m = map();
+        m.pending.clear();
+        let late = 100 + REFRESH_FLOOR_SECS;
+        assert!(should_refresh(Some(&m), late, Some(301), 300));
+        assert!(!should_refresh(Some(&m), late, Some(300), 300));
+        assert!(!should_refresh(Some(&m), late - 1, Some(900), 300));
+        assert!(!should_refresh(Some(&m), late, None, 300));
+        assert!(!should_refresh(None, late, Some(900), 300));
+    }
+
+    #[test]
+    fn the_note_shows_the_maps_age_and_stale_count_and_the_alert_waits_twelve_hours() {
+        let m = map();
+        assert_eq!(
+            age_note(&m, 100 + 9 * 3600, 1328),
+            "map 9 h old, 1,328 entries stale"
+        );
+        assert_eq!(
+            age_note(&m, 100 + 600, 7),
+            "map 10 min old, 7 entries stale"
+        );
+        assert!(stale_alert(ALERT_AGE_SECS - 1, 900, 300).is_none());
+        assert!(stale_alert(ALERT_AGE_SECS, 300, 300).is_none());
+        let t = stale_alert(ALERT_AGE_SECS, 1328, 300).unwrap();
+        assert!(t.contains("12 h") && t.contains("1,328"), "{t}");
     }
 
     #[test]
@@ -2681,6 +3255,194 @@ mod tests {
         assert_eq!(bare_fn_name("main"), None);
     }
 
+    /// Symbols `rustc -C symbol-mangling-version=v0 -C instrument-coverage` made for a small
+    /// sample crate (and the std items it instantiates), with the name the source gives each.
+    const V0_REAL: &[(&str, &str)] = &[
+        ("_RNvNtNtCs2I9osUIdZl7_3lib5outer5inner7free_fn", "free_fn"),
+        ("_RNvNtNtCs2I9osUIdZl7_3lib5outer5inner5step2", "step2"),
+        ("_RNvNtNtCs2I9osUIdZl7_3lib5outer5inner7__helper", "_helper"),
+        ("_RNvNtNtCs2I9osUIdZl7_3lib5outer5inner9const_one", "const_one"),
+        ("_RNvMCs2I9osUIdZl7_3libNtB2_3Foo8inherent", "inherent"),
+        ("_RNvMs_Cs2I9osUIdZl7_3libINtB4_3GenNtNtCs8dnTdrJsiec_5alloc6string6StringE10gen_methodB4_", "gen_method"),
+        ("_RNvMs_Cs2I9osUIdZl7_3libINtB4_3GenNtNtCsaLOjE9VYtxK_3std4path7PathBufE10gen_methodB4_", "gen_method"),
+        ("_RINvMs_Cs2I9osUIdZl7_3libINtB5_3GenNtNtCs8dnTdrJsiec_5alloc6string6StringE11gen_genericReEB5_", "gen_generic"),
+        ("_RNvXs0_Cs2I9osUIdZl7_3libNtB5_3FooNtB5_5Speak5speak", "speak"),
+        ("_RNvXs1_Cs2I9osUIdZl7_3libINtNtCs8dnTdrJsiec_5alloc3vec3VecNtNtBs_6string6StringENtB5_5Speak5speak", "speak"),
+        ("_RNvXs2_Cs2I9osUIdZl7_3libNtB5_3FooNtB5_5Shape4area", "area"),
+        ("_RNvYNtCs2I9osUIdZl7_3lib3FooNtB4_5Speak14default_methodB4_", "default_method"),
+        ("_RNvYINtNtCs8dnTdrJsiec_5alloc3vec3VecNtNtB7_6string6StringENtCs2I9osUIdZl7_3lib5Speak14default_methodBX_", "default_method"),
+        ("_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6StringEB2_", "generic_fn"),
+        ("_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCsaLOjE9VYtxK_3std4path7PathBufEB2_", "generic_fn"),
+        ("_RINvCs2I9osUIdZl7_3lib10generic_fnThtEEB2_", "generic_fn"),
+        ("_RINvCs2I9osUIdZl7_3lib10generic_fnAhj3_EB2_", "generic_fn"),
+        ("_RINvCs2I9osUIdZl7_3lib8block_onNCNvB2_8async_fn0EB2_", "block_on"),
+        ("_RNCNvCs2I9osUIdZl7_3lib12closure_user0B3_", "closure_user"),
+        ("_RNCNvCs2I9osUIdZl7_3lib8async_fn0B3_", "async_fn"),
+        ("_RNCNvMs_Cs2I9osUIdZl7_3libINtB6_3GenNtNtCs8dnTdrJsiec_5alloc6string6StringE11gen_closure0B6_", "gen_closure"),
+        ("_RNCNvMs_Cs2I9osUIdZl7_3libINtB6_3GenNtNtCsaLOjE9VYtxK_3std4path7PathBufE11gen_closure0B6_", "gen_closure"),
+        ("_RNvCs2I9osUIdZl7_3lib12closure_user", "closure_user"),
+        ("_RNvCs2I9osUIdZl7_3lib6driver", "driver"),
+        ("_RNvCs2I9osUIdZl7_3lib8async_fn", "async_fn"),
+        ("_RNvNvCs2I9osUIdZl7_3lib8block_on3raw", "raw"),
+        ("_RNvNvNvCs2I9osUIdZl7_3lib8block_on3raw2cl", "cl"),
+        ("_RNvNtCs8dnTdrJsiec_5alloc3fmt6formatCs2I9osUIdZl7_3lib", "format"),
+        ("_RNCNvCs2I9osUIdZl7_3lib6exotic0B3_", "exotic"),
+        ("_RNvCs2I9osUIdZl7_3lib2fp", "fp"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeFG_hRL0_eEhEB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeRDINtNtNtCs6sq8b9ugfBC_4core3ops8function2FnThEEp6OutputhEL_EB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeINtNtCs8dnTdrJsiec_5alloc5boxed3BoxDNtB2_5ShapeNtNtCs6sq8b9ugfBC_4core6marker4SendEL_EEB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeOAhj2_EB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takePAhj2_EB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeQShEB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takeuEB2_", "take"),
+        ("_RINvCs2I9osUIdZl7_3lib4takebEB2_", "take"),
+        ("_RNSNvYNCNvCs2I9osUIdZl7_3lib6exotic0INtNtNtCs6sq8b9ugfBC_4core3ops8function6FnOnceThEE9call_once6vtableB8_", "call_once"),
+        ("_RNvYNCNvCs2I9osUIdZl7_3lib6exotic0INtNtNtCs6sq8b9ugfBC_4core3ops8function6FnOnceThEE9call_onceB6_", "call_once"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeINtNtCs8dnTdrJsiec_5alloc3vec3VecNtNtBL_6string6StringEECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeINtNtCs8dnTdrJsiec_5alloc5boxed3BoxINtNtNtB4_3mem12maybe_uninit11MaybeUninitANtNtBL_6string6Stringj1_EEECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeTmNtNtCs8dnTdrJsiec_5alloc6string6StringBI_BI_BI_EECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeTNtNtCs8dnTdrJsiec_5alloc6string6StringNtNtCsaLOjE9VYtxK_3std4path7PathBufThtEAhj3_EECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeTNtNtCs8dnTdrJsiec_5alloc6string6StringBH_BH_NtNtCsaLOjE9VYtxK_3std4path7PathBufB1p_EECs2I9osUIdZl7_3lib", "drop_in_place"),
+        ("_RINvNtCs6sq8b9ugfBC_4core3ptr13drop_in_placeDNtCs2I9osUIdZl7_3lib5ShapeNtNtB4_6marker4SendEL_EBJ_", "drop_in_place"),
+        ("_RINvXs_NvMNtCs8dnTdrJsiec_5alloc5sliceSp9to_vec_inhNtB5_10ConvertVec6to_vecNtNtBa_5alloc6GlobalECs2I9osUIdZl7_3lib", "to_vec"),
+        ("_RINvXsl_NtCs6sq8b9ugfBC_4core5arrayhNtB6_14SpecArrayClone5cloneKj3_ECs2I9osUIdZl7_3lib", "clone"),
+        ("_RINvMs2_NtCs6sq8b9ugfBC_4core3fmtNtB6_9Arguments3newKj6_Kj1_ECs2I9osUIdZl7_3lib", "new"),
+        ("_RINvMNtCs6sq8b9ugfBC_4core6optionINtB3_6OptionReE11map_or_elseNtNtCs8dnTdrJsiec_5alloc6string6StringNCNvNtB12_3fmt6format0NvYeNtNtB12_6borrow7ToOwned8to_ownedECs2I9osUIdZl7_3lib", "map_or_else"),
+        ("_RINvYINtNtNtCs6sq8b9ugfBC_4core5slice4iter4IterNtNtCs8dnTdrJsiec_5alloc6string6StringENtNtNtNtBa_4iter6traits8iterator8Iterator8try_foldjNCINvNtNtB1s_8adapters3map12map_try_foldRBJ_jjINtNtBa_6option6OptionjENCNCINvNtBN_3str17join_generic_copyehBJ_E00NvMs9_NtBa_3numj11checked_addE0B2V_ECs2I9osUIdZl7_3lib", "try_fold"),
+        ("_RNCINvNtNtNtCs6sq8b9ugfBC_4core4iter8adapters3map12map_try_foldRNtNtCs8dnTdrJsiec_5alloc6string6StringjjINtNtBa_6option6OptionjENCNCINvNtB14_3str17join_generic_copyehB10_E00NvMs9_NtBa_3numj11checked_addE0Cs2I9osUIdZl7_3lib", "map_try_fold"),
+        ("_RNCNCINvNtCs8dnTdrJsiec_5alloc3str17join_generic_copyehNtNtB8_6string6StringE00Cs2I9osUIdZl7_3lib", "join_generic_copy"),
+        ("_RNvXs_NtCs8dnTdrJsiec_5alloc3strSNtNtB6_6string6StringINtNtB6_5slice4JoinReE4joinCs2I9osUIdZl7_3lib", "join"),
+        ("_RNvXs8_NtCs8dnTdrJsiec_5alloc5boxedINtB5_3BoxNCNvCs2I9osUIdZl7_3lib8async_fn0ENtNtNtCs6sq8b9ugfBC_4core3ops4drop4Drop4dropBL_", "drop"),
+        ("_RNvNvXs2_NtNtCs6sq8b9ugfBC_4core5slice5indexINtNtNtBb_3ops5range5RangejEINtB7_10SliceIndexSpE17get_unchecked_mut18precondition_checkCs2I9osUIdZl7_3lib", "precondition_check"),
+        ("_RNvYNvYeNtNtCs8dnTdrJsiec_5alloc6borrow7ToOwned8to_ownedINtNtNtCs6sq8b9ugfBC_4core3ops8function6FnOnceTReEE9call_onceCs2I9osUIdZl7_3lib", "call_once"),
+        ("_RNvYThtENtNtCs6sq8b9ugfBC_4core5clone5Clone5cloneCs2I9osUIdZl7_3lib", "clone"),
+        ("_RNvMNtCs8dnTdrJsiec_5alloc6stringNtB2_6String3newCs2I9osUIdZl7_3lib", "new"),
+    ];
+
+    #[test]
+    fn v0_symbols_from_a_real_crate_give_the_name_after_fn() {
+        let wrong: Vec<String> = V0_REAL
+            .iter()
+            .filter(|(sym, want)| bare_fn_name(sym).as_deref() != Some(*want))
+            .map(|(sym, want)| format!("{sym}: want {want}, got {:?}", bare_fn_name(sym)))
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_backref_is_an_offset_not_a_length() {
+        // `B4_` reads as "4 bytes", and the old reader took `NtB5_` + the digits after it.
+        assert_eq!(
+            bare_fn_name(
+                "_RNvXs1_Cs2I9osUIdZl7_3libINtNtCs8dnTdrJsiec_5alloc3vec3VecNtNtBs_6string6StringENtB5_5Speak5speak"
+            )
+            .as_deref(),
+            Some("speak")
+        );
+        assert_eq!(
+            bare_fn_name(
+                "_RNvMs_Cs2I9osUIdZl7_3libINtB4_3GenNtNtCs8dnTdrJsiec_5alloc6string6StringE10gen_methodB4_"
+            )
+            .as_deref(),
+            Some("gen_method")
+        );
+    }
+
+    #[test]
+    fn a_generic_instantiation_gives_the_function_not_its_type_argument() {
+        assert_eq!(
+            bare_fn_name(
+                "_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6StringEB2_"
+            )
+            .as_deref(),
+            Some("generic_fn")
+        );
+        assert_eq!(
+            bare_fn_name(
+                "_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCsaLOjE9VYtxK_3std4path7PathBufEB2_"
+            )
+            .as_deref(),
+            Some("generic_fn")
+        );
+    }
+
+    #[test]
+    fn v0_forms_the_sample_does_not_make_are_read_by_the_grammar() {
+        let cases: &[(&str, &str)] = &[
+            // An encoding version after `_R`, and a vendor suffix after the path.
+            ("_R0NvCs1a2b_3lib3foo", "foo"),
+            ("_RNvCs1a2b_3lib3foo.llvm.123456789", "foo"),
+            // Nested closures, and a closure with a disambiguator.
+            ("_RNCNCNvCs1a2b_3lib3foo00B2_", "foo"),
+            ("_RNCNvCs1a2b_3lib3foos_0B2_", "foo"),
+            // An identifier that starts with a digit, and a punycode one: raw, never matching.
+            ("_RNvCs1a2b_3lib4_1abc", "1abc"),
+            ("_RNvCs1a2b_3libu8caf_xyzw", "caf_xyzw"),
+            // Constants and lifetimes among the generic arguments.
+            ("_RINvCs1a2b_3lib3fooKin5_E", "foo"),
+            ("_RINvCs1a2b_3lib3fooKb0_Kj1f_E", "foo"),
+            ("_RINvCs1a2b_3lib3fooKpL_L0_E", "foo"),
+            // A fn pointer and a dyn type in a method's self type.
+            ("_RNvMCs1a2b_3libFUKChEDNtB2_5Shapep4ItemhEL_3foo", "foo"),
+        ];
+        for (sym, want) in cases {
+            assert_eq!(bare_fn_name(sym).as_deref(), Some(*want), "{sym}");
+        }
+    }
+
+    #[test]
+    fn a_v0_symbol_it_cannot_read_keeps_the_whole_symbol_as_its_name() {
+        // Never `None` and never a fragment: a name no source function has keeps the tests that
+        // ran the function stale, where a dropped key would lose the link to it.
+        let bad = [
+            "_R",
+            "_R0",
+            "_RZ",
+            // Cut short at every kind of place.
+            "_RNvCs2I9osUIdZl7_3lib12closure_us",
+            "_RNvCs2I9osUIdZl7_3lib",
+            "_RNvCs2I9osUIdZl",
+            "_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6Strin",
+            "_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6String",
+            "_RNvMCs2I9osUIdZl7_3libNtB2_3Foo",
+            // Tops that name no function.
+            "_RCs2I9osUIdZl7_3lib",
+            "_RNtCs2I9osUIdZl7_3lib3Foo",
+            "_RMCs2I9osUIdZl7_3libNtB2_3Foo",
+            "_RNvCs2I9osUIdZl7_3lib0",
+            // A type tag the grammar does not have.
+            "_RINvCs2I9osUIdZl7_3lib3fooWEB2_",
+            // A backref to itself, forward, to before `_R`, a cycle, and a bad number.
+            "_RB_",
+            "_RNvB9_3foo",
+            "_RNvB_3foo",
+            "_RNvNvB_3foo3bar",
+            "_RNvBz!_3foo",
+        ];
+        for sym in bad {
+            assert_eq!(bare_fn_name(sym).as_deref(), Some(sym), "{sym}");
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_read_to_a_limit_and_then_keeps_the_whole_symbol() {
+        let nested = |n: usize| {
+            format!(
+                "_RINvCs1a2b_3lib3foo{}C3lib{}E",
+                "I".repeat(n),
+                "E".repeat(n)
+            )
+        };
+        assert_eq!(bare_fn_name(&nested(20)).as_deref(), Some("foo"));
+        let deep = nested(3000);
+        assert_eq!(bare_fn_name(&deep), Some(deep));
+    }
+
     #[test]
     fn an_export_gives_the_functions_with_a_count_in_any_rust_file_of_the_workspace() {
         let json = r#"{"data":[{"functions":[
@@ -2695,6 +3457,26 @@ mod tests {
             set(&["crates/c/src/a.rs::foo", "crates/c/tests/b.rs::baz"])
         );
         assert_eq!(files, set(&["crates/c/src/a.rs", "crates/c/tests/b.rs"]));
+    }
+
+    #[test]
+    fn an_export_with_v0_names_gives_the_function_each_names() {
+        let json = r#"{"data":[{"functions":[
+            {"name":"_RNvXs0_Cs2I9osUIdZl7_3libNtB5_3FooNtB5_5Speak5speak","count":1,"filenames":["/w/crates/c/src/a.rs"]},
+            {"name":"_RINvCs2I9osUIdZl7_3lib10generic_fnNtNtCs8dnTdrJsiec_5alloc6string6StringEB2_","count":3,"filenames":["/w/crates/c/src/a.rs"]},
+            {"name":"_RNCNvCs2I9osUIdZl7_3lib12closure_user0B3_","count":1,"filenames":["/w/crates/c/src/b.rs"]},
+            {"name":"_RNvCs2I9osUIdZl7_3lib4gone","count":0,"filenames":["/w/crates/c/src/b.rs"]},
+            {"name":"_RNvCs2I9osUIdZl7_3lib12closure_us","count":1,"filenames":["/w/crates/c/src/b.rs"]}]}]}"#;
+        let (fns, _) = covered_functions(json, Path::new("/w"));
+        assert_eq!(
+            fns,
+            set(&[
+                "crates/c/src/a.rs::speak",
+                "crates/c/src/a.rs::generic_fn",
+                "crates/c/src/b.rs::closure_user",
+                "crates/c/src/b.rs::_RNvCs2I9osUIdZl7_3lib12closure_us",
+            ])
+        );
     }
 
     #[test]

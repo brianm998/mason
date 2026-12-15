@@ -247,8 +247,11 @@ const WORKFLOW: &str = "name: mason-run\non:\n  workflow_dispatch:\n";
 
 type Reqs = Arc<std::sync::Mutex<Vec<String>>>;
 
-fn floor_github_world(landing: &str, files: &[(&str, &str)]) -> (W, Arc<AtomicUsize>, Reqs) {
-    let (url, n, reqs) = crate::landing::recording_github();
+fn floor_github_world(
+    landing: &str,
+    files: &[(&str, &str)],
+) -> (W, Arc<AtomicUsize>, Reqs, listener::Listener) {
+    let (url, n, reqs, server) = crate::landing::recording_github();
     std::env::set_var("MASON_T816_TOKEN", "x");
     let extra = format!(
         "[remote_runs]\nkind = \"github-actions\"\napi = \"{url}\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T816_TOKEN\"\nruns_on = \"ubuntu-latest\"\n"
@@ -258,12 +261,12 @@ fn floor_github_world(landing: &str, files: &[(&str, &str)]) -> (W, Arc<AtomicUs
     all.extend_from_slice(files);
     let w = world_built_extra(landing, &extra, &all, false);
     mason_daemon::place::set_global(&w.d, mason_daemon::place::Mode::Remote, "test").unwrap();
-    (w, n, reqs)
+    (w, n, reqs, server)
 }
 
 #[test]
 fn the_floor_builds_here_while_the_switch_says_github_and_lands() {
-    let (w, github, reqs) = floor_github_world("window = \"1s\"\n", &[]);
+    let (w, github, reqs, _server) = floor_github_world("window = \"1s\"\n", &[]);
     let t = w.task("alpha", &[("a/ok.txt", "1")]);
     wait_for("the batch to land", 90, || w.landed(t));
     // Other runs in this world (the task's own suites) follow the global switch and may reach
@@ -282,7 +285,8 @@ fn the_floor_builds_here_while_the_switch_says_github_and_lands() {
 
 #[test]
 fn a_floor_set_to_github_goes_there() {
-    let (w, github, reqs) = floor_github_world("floor_where = \"github\"\nwindow = \"1s\"\n", &[]);
+    let (w, github, reqs, _server) =
+        floor_github_world("floor_where = \"github\"\nwindow = \"1s\"\n", &[]);
     let _t = w.task("alpha", &[("a/ok.txt", "1")]);
     wait_for("the floor to reach GitHub", 90, || {
         github.load(Ordering::SeqCst) > 0
@@ -299,7 +303,7 @@ fn a_floor_set_to_github_goes_there() {
 
 #[test]
 fn a_floor_red_built_here_parks_the_task() {
-    let (w, github, reqs) = floor_github_world("window = \"1s\"\n", &[]);
+    let (w, github, reqs, _server) = floor_github_world("window = \"1s\"\n", &[]);
     let t = w.task("alpha does not build", &[("a/red.build.alpha", "x")]);
     wait_for("the task to be sent back", 90, || w.sent_back(t).is_some());
     assert!(!w.on_main("a/red.build.alpha"));

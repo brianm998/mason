@@ -4,6 +4,7 @@
 //! A scratch world for end-to-end tests: a bare "origin", a clone, a project
 //! file pointing at the scripted stand-in for `claude`, and a daemon config.
 
+pub mod listener;
 pub mod lw;
 pub mod release_fake;
 #[cfg(unix)]
@@ -61,6 +62,7 @@ pub struct Scratch {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub script: PathBuf,
+    daemons: std::sync::Mutex<Vec<std::sync::Weak<Daemon>>>,
     /// Held for as long as this scratch world lives (declared last, so released last).
     _slot: Option<Slot>,
     /// The root's `owner.lock`, held while this world lives.
@@ -84,7 +86,8 @@ pub fn world_limit() -> usize {
         })
 }
 
-/// How long a test waits for a world slot before it goes ahead without one.
+/// The margin a test waits for a world slot beyond the longest a holder may hold one
+/// (`MASON_TEST_WORLD_MAX_S`, see [`slots::patience`]), before it goes ahead without one.
 ///
 /// Going ahead is what the wait always ends in when it ends badly: a test that makes two worlds
 /// cannot deadlock on its own slot, and a slot held by a leaked or hung process cannot stop the
@@ -102,7 +105,10 @@ struct Slot(#[allow(dead_code)] slots::Claim);
 impl Slot {
     fn take() -> Slot {
         let t = std::time::Instant::now();
-        let claim = slots::claim(&slots::shared_dir(), world_limit(), WORLD_PATIENCE);
+        // Outlast the watchdog: a hung holder is killed after `slots::max_hold()`, and its
+        // waiters must still be waiting then.
+        let patience = slots::patience(WORLD_PATIENCE, slots::max_hold());
+        let claim = slots::claim(&slots::shared_dir(), world_limit(), patience);
         // The wait counts in libtest's `--report-time`; say how long it was so the parser can
         // take it off (#778). The thread's name is the test's name.
         let ms = t.elapsed().as_millis();
@@ -145,7 +151,15 @@ static PROCESS_WORLD: std::sync::OnceLock<Slot> = std::sync::OnceLock::new();
 /// to its whole patience ([`WORLD_PATIENCE`]) for it with the lock held while other binaries held every slot, and the
 /// waits of the tests queued behind added up. Call it with the lock held.
 pub fn hold_world_for_process() {
-    PROCESS_WORLD.get_or_init(Slot::take);
+    PROCESS_WORLD.get_or_init(|| {
+        let slot = Slot::take();
+        // Held on purpose for the whole process, so not a hang.
+        #[cfg(unix)]
+        if let Some(h) = &slot.0.held {
+            h.unwatch();
+        }
+        slot
+    });
 }
 
 /// What the scripted agent commits. Every task's worktree also gets a file of its
@@ -164,6 +178,10 @@ impl Drop for Scratch {
     /// Step hosts outlive their daemon by design, so a test's temp dir going away
     /// would leave them (and their agents) running for ever. Runs on a panic too.
     fn drop(&mut self) {
+        let daemons = self.daemons.get_mut().unwrap_or_else(|e| e.into_inner());
+        for daemon in daemons.iter().filter_map(std::sync::Weak::upgrade) {
+            daemon.shut_down();
+        }
         kill_hosts(&self.data_dir);
     }
 }
@@ -577,6 +595,7 @@ impl Scratch {
             config_dir,
             data_dir: r.join("d"),
             script: script_path,
+            daemons: Default::default(),
             _slot: slot,
             _owner: owner,
         };
@@ -659,6 +678,9 @@ impl Scratch {
         let mut c = self.config();
         f(&mut c);
         let d = Daemon::start(c).expect("daemon starts");
+        let weak = Arc::downgrade(&d);
+        self.daemons.lock().unwrap().push(weak.clone());
+        sample_live_daemons(weak);
         // Admission waits for the first definitions pass; a test that files work and looks at
         // admission right away would otherwise be looking at that wait.
         let end = Instant::now() + Duration::from_secs(60);
@@ -700,6 +722,50 @@ impl Scratch {
             .map(String::from)
             .collect()
     }
+}
+
+/// Lifetime guard for an in-process daemon fixture with its own temporary directory.
+pub struct DaemonDir {
+    daemon: std::sync::Weak<Daemon>,
+    dir: tempfile::TempDir,
+}
+
+impl DaemonDir {
+    pub fn new(daemon: &Arc<Daemon>, dir: tempfile::TempDir) -> Self {
+        let daemon = Arc::downgrade(daemon);
+        sample_live_daemons(daemon.clone());
+        Self { daemon, dir }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for DaemonDir {
+    fn drop(&mut self) {
+        if let Some(daemon) = self.daemon.upgrade() {
+            daemon.shut_down();
+        }
+    }
+}
+
+/// The number of live tracked daemons can only increase when another daemon starts.
+fn sample_live_daemons(daemon: std::sync::Weak<Daemon>) {
+    use std::io::Write;
+    static LIVE: std::sync::Mutex<Vec<std::sync::Weak<Daemon>>> = std::sync::Mutex::new(Vec::new());
+    let Some(path) = std::env::var_os("MASON_TEST_DAEMON_SAMPLES") else {
+        return;
+    };
+    let mut live = LIVE.lock().unwrap();
+    live.retain(|d| d.strong_count() != 0);
+    live.push(daemon);
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(log, "{}", live.len()).unwrap();
 }
 
 /// What MASON puts in the environment of a step, and what its exit-scripts runner reads.
@@ -939,6 +1005,21 @@ thread_local! {
     static DAEMONS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Tell the world-hang watchdog that this test started daemon `pid` (see [`slots::note_child`]).
+fn note_daemon(pid: u32) {
+    #[cfg(unix)]
+    slots::note_child(pid);
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn forget_daemon(pid: u32) {
+    #[cfg(unix)]
+    slots::forget_child(pid);
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 /// A test daemon of this thread that has exited and is still waiting to be reaped: it died
 /// on its own (a panic, a crash), because a test that stops one reaps it at once. A daemon
 /// already reaped is not reported.
@@ -1104,6 +1185,7 @@ impl Drop for Masond {
     fn drop(&mut self) {
         let pid = self.child.id();
         DAEMONS.with(|d| d.borrow_mut().retain(|p| *p != pid));
+        forget_daemon(pid);
         let _ = self.child.kill();
         let _ = self.child.wait();
         kill_hosts(&self.data_dir);
@@ -1191,6 +1273,7 @@ impl Scratch {
         }
         let child = cmd.spawn().expect("masond starts");
         DAEMONS.with(|d| d.borrow_mut().push(child.id()));
+        note_daemon(child.id());
         Masond {
             child,
             data_dir: self.data_dir.clone(),

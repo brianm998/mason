@@ -530,7 +530,14 @@ fn narrow_with_old(
     let mut bins: Vec<crate::affected::BinPick> =
         groups.values().flat_map(|g| g.picks.clone()).collect();
     if !bins.is_empty() {
-        notes.insert(0, crate::affected::summary(&bins));
+        let mut line = crate::affected::summary(&bins);
+        if let Some(c) = &cov {
+            line.push_str(&format!(
+                "; {}",
+                crate::covmap::age_note(c, now, crate::covmap::stale_count(c, &read))
+            ));
+        }
+        notes.insert(0, line);
     }
     // A package run whole for its manifest or build script has no binary pick: say it too.
     for (name, g) in &groups {
