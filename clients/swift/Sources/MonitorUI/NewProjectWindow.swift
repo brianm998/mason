@@ -181,7 +181,7 @@ struct NewProjectColumn: View {
             }
             CreateSection(model: model, state: state)
             if state.showsPlan {
-                PlanSection(model: model, state: state)
+                NewProjectPlanSection(model: model, state: state)
             }
             if !state.isDesign && !state.tasks.tasks.isEmpty {
                 StarterTasksSection(model: model, state: state, edit: edit)
@@ -380,7 +380,7 @@ struct SpecificationSection: View {
     }
 }
 
-struct PlanSection: View {
+struct NewProjectPlanSection: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let state: NewProjectState
