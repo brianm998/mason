@@ -266,8 +266,10 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         let now = crate::daemon::now_ms();
+        // Every host is read once for both uses below.
+        let runs = crate::running::runs(d, w);
         v["running_on"] = json!(crate::views::Ctx::new(d, w)
-            .running_on(t.id.0)
+            .running_on_in(t.id.0, &runs)
             .iter()
             .map(|r| crate::running::run_json(r, now))
             .collect::<Vec<_>>());
@@ -286,7 +288,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             v["waiting_for_provider"] = j;
         }
         // What its agent waits for (#1524): the lines the home page's agent list is made from.
-        if let Some(a) = crate::views::Ctx::new(d, w).agent_wait_of(t) {
+        if let Some(a) = crate::views::Ctx::new(d, w).agent_wait_with(t, &runs) {
             v["agent_wait"] = json!({
                 "state": a.state, "summary": a.summary, "detail": a.detail,
                 "queue": a.queue, "queue_place": a.queue_place,

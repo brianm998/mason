@@ -339,6 +339,7 @@ mod review_validate;
 mod rollback_health;
 mod round_feedback;
 mod row_bodies;
+mod sidebar_bulk;
 mod run_check_beside;
 mod run_check_diagnostic;
 mod run_check_kinds;
