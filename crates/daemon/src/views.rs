@@ -1712,7 +1712,7 @@ impl<'a> Ctx<'a> {
         i.waits_for_runner = mine.iter().any(|r| r.waiting);
         i.last_output_ms = rec
             .iter()
-            .map(|r| r.updated_at_ms.max(r.output.last_output_ms))
+            .map(|r| r.alive_ms().max(r.output.last_output_ms))
             .chain(mine.iter().filter_map(|r| r.polled_ms))
             .max()
             .unwrap_or(0);
