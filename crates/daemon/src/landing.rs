@@ -4848,7 +4848,8 @@ impl Runner {
                             {
                                 continue;
                             }
-                            // A reopened batch has the same attempt budget as the original.
+                            // A reopened batch has the same budgets as the original: the
+                            // markers of its successful repairs and its failed-attempt file.
                             while fix_attempts < self.cfg.fix_attempts
                                 && log_dir
                                     .join(format!("fix-attempt-{}", fix_attempts + 1))
@@ -4857,6 +4858,24 @@ impl Runner {
                                 fix_attempts += 1;
                             }
                             if fix_attempts >= self.cfg.fix_attempts {
+                                continue;
+                            }
+                            // Failed attempts use their own budget, and none is retried on the
+                            // red it already failed on.
+                            let failed_before = crate::fixagent::failures(&log_dir);
+                            let signature = crate::fixagent::signature(&vr.failed, &vr.failing);
+                            if failed_before.len() >= self.cfg.fix_failures {
+                                fix_notes.push(format!(
+                                    "fix-forward skipped ({} failed attempts, the fix_failures cap)",
+                                    failed_before.len()
+                                ));
+                                continue;
+                            }
+                            if failed_before.iter().any(|(_, s)| *s == signature) {
+                                fix_notes.push(
+                                    "fix-forward skipped (an attempt already failed on this red)"
+                                        .to_string(),
+                                );
                                 continue;
                             }
                             if !floor {
@@ -4880,19 +4899,16 @@ impl Runner {
                                     Err(e) => break 'outer Err(e),
                                 }
                             }
-                            while fix_attempts < self.cfg.fix_attempts {
-                                fix_attempts += 1;
-                                let prefix = format!("b{batch_id}-r{rounds}-fix{fix_attempts}");
-                                let marker = log_dir.join(format!("fix-attempt-{fix_attempts}"));
-                                if let Err(e) = std::fs::OpenOptions::new()
-                                    .write(true)
-                                    .create_new(true)
-                                    .open(marker)
-                                {
+                            'attempt: {
+                                // Every attempt has its own number; `fix_attempts` counts the
+                                // successful ones only.
+                                let number = fix_attempts + failed_before.len() + 1;
+                                let prefix = format!("b{batch_id}-r{rounds}-fix{number}");
+                                if let Err(e) = crate::fixagent::begin(&log_dir, &signature) {
                                     self.say(&format!(
                                         "could not reserve fix-forward attempt: {e}"
                                     ));
-                                    break;
+                                    break 'attempt;
                                 }
                                 self.record(
                                     batch_id, "fixing", &landed, &parked, &note, &asm.head, false,
@@ -4905,6 +4921,21 @@ impl Runner {
                                     Ok(head) => ("fixed", head.as_str()),
                                     Err(failure) => failure.result(),
                                 };
+                                crate::fixagent::finish(
+                                    &log_dir,
+                                    &signature,
+                                    repair.as_ref().err().map(|_| outcome),
+                                );
+                                if repair.is_ok() {
+                                    fix_attempts += 1;
+                                    let marker =
+                                        log_dir.join(format!("fix-attempt-{fix_attempts}"));
+                                    if let Err(e) = std::fs::write(marker, &signature) {
+                                        self.say(&format!(
+                                            "could not remember fix-forward attempt: {e}"
+                                        ));
+                                    }
+                                }
                                 crate::fixagent::record(
                                     d,
                                     crate::fixagent::Record {
@@ -4912,7 +4943,7 @@ impl Runner {
                                         batch: batch_id,
                                         project: &p.id,
                                         round: rounds,
-                                        attempt: fix_attempts,
+                                        attempt: number,
                                         outcome,
                                         detail,
                                     },
@@ -4924,12 +4955,25 @@ impl Runner {
                                     .chars()
                                     .take(1000)
                                     .collect();
-                                fix_notes.push(format!("fix-forward {outcome} ({one_line})"));
+                                let budget = if repair.is_ok() {
+                                    format!(
+                                        "counted against fix_attempts, {} of {}",
+                                        fix_attempts, self.cfg.fix_attempts
+                                    )
+                                } else {
+                                    format!(
+                                        "failed: counted against fix_failures, {} of {}, not against fix_attempts",
+                                        failed_before.len() + 1,
+                                        self.cfg.fix_failures
+                                    )
+                                };
+                                fix_notes
+                                    .push(format!("fix-forward {outcome} ({one_line}) [{budget}]"));
                                 if let Ok(head) = repair {
                                     asm.head = head.clone();
                                     round_fix = Some(head);
                                     resolved = true;
-                                    break;
+                                    break 'attempt;
                                 }
                                 if let Err(e) =
                                     crate::fixagent::restore(&int_wt, &int_branch, &asm.head)

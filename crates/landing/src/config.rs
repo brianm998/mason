@@ -201,7 +201,12 @@ pub struct LandingConfig {
     pub ladder: Vec<Rung>,
     pub fix_max_lines: usize,
     pub fix_timeout: Duration,
+    /// Successful repairs a batch may take (1 to 5): commits that passed the gate and were
+    /// verified green. A failed attempt does not use this budget (see `fix_failures`).
     pub fix_attempts: usize,
+    /// Failed attempts (refused by the gate, no change, timed out, session failed, still red)
+    /// a batch may spend before the rung stops trying (1 to 5).
+    pub fix_failures: usize,
     /// A command that resolves a merge conflict in the integration worktree:
     /// exit 0 with the conflict resolved and the tree clean, or the task is
     /// ejected. (The resolving agent plugs in here.)
@@ -292,7 +297,8 @@ impl Default for LandingConfig {
             ],
             fix_max_lines: 200,
             fix_timeout: Duration::from_secs(25 * 60),
-            fix_attempts: 1,
+            fix_attempts: 3,
+            fix_failures: 3,
             resolver: None,
             agent_resolver: false,
             append_only: vec![],
@@ -698,9 +704,12 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 }
                             },
                             "fix_attempts" => match item.as_integer() {
-                                Some(1) => c.fix_attempts = 1,
-                                Some(2) => c.fix_attempts = 2,
-                                _ => p.push("on_red.fix_attempts: must be 1 or 2".into()),
+                                Some(n @ 1..=5) => c.fix_attempts = n as usize,
+                                _ => p.push("on_red.fix_attempts: must be 1 to 5".into()),
+                            },
+                            "fix_failures" => match item.as_integer() {
+                                Some(n @ 1..=5) => c.fix_failures = n as usize,
+                                _ => p.push("on_red.fix_failures: must be 1 to 5".into()),
                             },
                             // Other keys were always ignored here (the project's own
                             // landing.toml has `llm_blame` under [on_red]); keep that.
@@ -1126,6 +1135,35 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
             let err = parse(&format!("[on_red]\nladder = [\"{earlier}\", \"fix\"]")).unwrap_err();
             assert!(err.iter().any(|e| e.contains("must precede")));
         }
+    }
+
+    #[test]
+    fn fix_budgets_default_to_three_and_accept_one_to_five() {
+        let config = parse("[on_red]\nladder = [\"fix\"]").unwrap();
+        assert_eq!((config.fix_attempts, config.fix_failures), (3, 3));
+        assert_eq!(LandingConfig::default().fix_attempts, 3);
+        assert_eq!(LandingConfig::default().fix_failures, 3);
+        for n in 1..=5 {
+            let config = parse(&format!(
+                "[on_red]\nladder = [\"fix\"]\nfix_attempts = {n}\nfix_failures = {}",
+                6 - n
+            ))
+            .unwrap();
+            assert_eq!((config.fix_attempts, config.fix_failures), (n, 6 - n));
+        }
+        for bad in [0, 6, -1] {
+            for key in ["fix_attempts", "fix_failures"] {
+                let err =
+                    parse(&format!("[on_red]\nladder = [\"fix\"]\n{key} = {bad}")).unwrap_err();
+                assert!(
+                    err.iter()
+                        .any(|e| e.contains(&format!("on_red.{key}: must be 1 to 5"))),
+                    "{err:?}"
+                );
+            }
+        }
+        let err = parse("[on_red]\nladder = [\"fix\"]\nfix_attempts = \"3\"").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("must be 1 to 5")));
     }
 
     #[test]
