@@ -591,8 +591,8 @@ pub(crate) fn run_observed(
                     let reusable = same
                         && delivered
                         && spec.reuse_delivered
-                        && kv.get("superseded").is_none()
-                        && kv.get("released").is_none()
+                        && !kv.contains_key("superseded")
+                        && !kv.contains_key("released")
                         && !map.contains_key(&mapkey)
                         && spec.log_dir.join(format!("{id}.log")).exists();
                     if reusable {
