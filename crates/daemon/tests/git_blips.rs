@@ -128,6 +128,10 @@ fn a_missing_landing_toml_is_the_defaults_and_an_unreadable_one_is_no_answer() {
         Duration::from_secs(600)
     );
 
+    // The text is kept by base tip, so move the tip: the reads below must reach git.
+    s.push_files(&[("tip.txt", "moved\n")], "move the base tip");
+    mason_landing::git::run(&s.repo, &["fetch", "-q", "origin"]).unwrap();
+
     // Git failing is not "no file": no answer, never the defaults.
     stub.fail(
         "always",
