@@ -2748,6 +2748,7 @@ impl<'a> Ctx<'a> {
             phases: timings,
             splits: split_tree(&rows),
             red_tests,
+            suite_runs: crate::batch_suite::read(&self.d.store, id),
             waiting_on,
             waiting_ms,
             members: line

@@ -440,8 +440,8 @@ fn counts_of(shards: u32, granted: Option<u32>) -> Option<(u32, u32)> {
 }
 
 /// Record one phase of a suite in this test step's run (#1587): what the owner reads in
-/// `task show` to see where a long step went. Recording only; a run with no task (a debt run, a
-/// landing batch) records nothing, and so does a phase that ended before it began.
+/// `task show` to see where a long step went. Batches keep waits and reruns alongside their
+/// host-specific run segments.
 fn note_phase(
     who: &Who,
     suite: &str,
@@ -450,7 +450,19 @@ fn note_phase(
     end_ms: u64,
     runners: Option<(u32, u32)>,
 ) {
-    let Some((task, run)) = who.task else { return };
+    let Some((task, run)) = who.task else {
+        if matches!(phase, "wait" | "rerun") && end_ms >= start_ms {
+            crate::batch_suite::segment(
+                &who.d.store,
+                &who.id_prefix,
+                suite,
+                phase,
+                end_ms - start_ms,
+                None,
+            );
+        }
+        return;
+    };
     if end_ms < start_ms || (phase == "wait" && end_ms == start_ms) {
         return;
     }
@@ -698,6 +710,7 @@ fn run_hosted(
 ) -> Result<Ran, String> {
     run_hosted_resuming(
         d, project, id, cmd, cwd, limit, log_dir, check, run, watch, th, env, None, place, cover,
+        None,
     )
 }
 
@@ -721,6 +734,7 @@ fn run_hosted_resuming(
     resume: Option<&str>,
     place: Option<(Option<TaskId>, &Suite)>,
     cover: &Cover,
+    batch_round: Option<&str>,
 ) -> Result<Ran, String> {
     use crate::hostloss as hl;
     let covered = cover.covered;
@@ -731,7 +745,17 @@ fn run_hosted_resuming(
     // Held until this function returns, so for the whole local run.
     let mut fallback: Option<crate::sched::Lease> = None;
     // A node returns the same `Ran` GitHub does (`run_on_node`, the multi-machine plan).
-    let exec = crate::remote::executor_for(d, project, crate::remote::Kind::Suite, place);
+    let exec = crate::remote::executor_observed(
+        d,
+        project,
+        crate::remote::Kind::Suite,
+        place,
+        |decision| {
+            if let Some((round, suite)) = batch_round.zip(watch) {
+                crate::batch_suite::placed(d, project, round, &suite.name, decision);
+            }
+        },
+    );
     // Why a node cannot be sent the run at all (not a loss that a wait mends).
     let mut refused: Option<String> = None;
     if exec.is_off_machine() {
@@ -4133,6 +4157,7 @@ fn run_suite_observed(
             resume.as_deref(),
             who.place(suite),
             &who.cover,
+            who.task.is_none().then_some(&who.id_prefix),
         ) {
             Ok(r) => r,
             Err(e) if crate::remote::environmental(&e).is_some() => {
@@ -4190,6 +4215,16 @@ fn run_suite_observed(
                 .saturating_sub(ran.ran_ms.unwrap_or(end.saturating_sub(hosted_from)))
                 .max(hosted_from);
             note_phase(who, &suite.name, "wait", hosted_from, began, None);
+            if who.task.is_none() {
+                crate::batch_suite::segment(
+                    &d.store,
+                    &who.id_prefix,
+                    &suite.name,
+                    "run",
+                    end.saturating_sub(began),
+                    Some(ran.ran_on.as_deref().unwrap_or("ran on this Mac")),
+                );
+            }
             let phase = if who.fail_first { "fail-first" } else { "run" };
             note_phase(
                 who,
@@ -4224,6 +4259,14 @@ fn run_suite_observed(
             Stop::No => {}
         }
         let j = judge_ran_with(suite, &ran, cwd, who.plugin_parser(suite).as_deref());
+        if who.task.is_none() && suite.narrowed && run_finished(&ran) {
+            crate::batch_suite::counted(
+                &d.store,
+                &who.id_prefix,
+                &suite.name,
+                j.results.executed(),
+            );
+        }
         if let Some(report) = report.as_deref_mut() {
             report_passes(report, suite, &j.results);
         }
@@ -5473,7 +5516,8 @@ pub fn run_alone(
             }
         }
         let id = format!("{id_prefix}-n-{name}");
-        match run_tests_alone(
+        let rerun_start = now_ms();
+        let result = run_tests_alone(
             who,
             &suite,
             wt,
@@ -5482,7 +5526,9 @@ pub fn run_alone(
             serial,
             None,
             Some(&mut out.test_report),
-        ) {
+        );
+        note_phase(who, name, "rerun", rerun_start, now_ms(), None);
+        match result {
             Some(still) if still.is_empty() => out.notes.push(format!(
                 "{name}: {} failing test(s) green on their own",
                 tests.len()
@@ -6285,9 +6331,19 @@ pub fn narrow_for_batch_plus(
     extra: &[String],
     medians: Option<&std::collections::BTreeMap<String, u64>>,
 ) -> Result<(Suite, String, Vec<String>), String> {
-    narrow_for_batch_paths(def, suite, wt, base, extra, medians, None)
+    narrow_for_batch_paths(
+        def,
+        suite,
+        wt,
+        base,
+        extra,
+        medians,
+        None,
+        &mut String::new(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn narrow_for_batch_paths(
     def: &Definition,
     suite: &Suite,
@@ -6296,6 +6352,7 @@ pub(crate) fn narrow_for_batch_paths(
     extra: &[String],
     medians: Option<&std::collections::BTreeMap<String, u64>>,
     ordinary_paths: Option<&[String]>,
+    explanation: &mut String,
 ) -> Result<(Suite, String, Vec<String>), String> {
     let dc = suite
         .dev_command
@@ -6330,14 +6387,20 @@ pub(crate) fn narrow_for_batch_paths(
     let own_only = extra.is_empty()
         && crate::scope::wants_tests(dc)
         && crate::scope::only_new_own_files_since(wt, Some(base), &paths);
-    let mut n = match crate::scope::narrow_for(
+    let mut n = match crate::scope::narrow_noted(
         wt,
         &paths,
         crate::scope::wants_tests(dc),
         !own_only,
         &named,
     ) {
-        Ok(n) => n,
+        Ok((n, notes)) => {
+            *explanation = notes
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| format!("{} changed file(s), {}", all.len(), n.describe()));
+            n
+        }
         Err(why) if own_only && why == "no test target reads what changed" => {
             return Err(format!(
                 "{BATCH_NOT_RUN}{}: only new stage/exit files and client paths changed; not run at landing; the nightly full test runs it",
@@ -11950,12 +12013,16 @@ pub(crate) fn run_over(
         let suite = left_out.as_ref().unwrap_or(suite);
         // A suite placed on GitHub queues for its own runner units, as the batch, and may move
         // to a node while it waits. One already green for this tree, or skipped, waits for none.
+        let wait_from = now_ms();
         let runners =
             if (!who.fresh && proven(d, &tree, name)) || members.stop_running(d, name).is_some() {
                 None
             } else {
                 cover.runner_lease(d, &p.id, def, suite, members, &format!("batch {id_prefix}"))
             };
+        if runners.is_some() {
+            note_phase(&who, name, "wait", wait_from, now_ms(), None);
+        }
         let runners = match runners {
             Some(Ok((lease, pool))) => {
                 who.cover = who.cover.clone().with_runner_pool(pool);

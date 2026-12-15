@@ -77,6 +77,37 @@ pub fn lines(t: &Value) -> Vec<String> {
     out
 }
 
+pub fn batch_lines(batch: &Value) -> Vec<String> {
+    let runs: Vec<mason_protocol::BatchSuiteRun> =
+        serde_json::from_value(batch["suite_runs"].clone()).unwrap_or_default();
+    let mut lines = vec![];
+    for run in runs {
+        lines.push(format!("{} ({}): {}", run.suite, run.round, run.actual));
+        if !run.scope.is_empty() {
+            lines.push(format!("  scope: {}", run.scope));
+        }
+        if !run.placed.is_empty() {
+            lines.push(format!("  placed: {}", run.placed));
+        }
+        let parts: Vec<_> = run
+            .segments
+            .iter()
+            .map(|s| {
+                let time = clock(s.duration_ms);
+                match s.phase.as_str() {
+                    "wait" => format!("waited {time} for a runner"),
+                    phase if s.host.is_empty() => format!("{phase} {time}"),
+                    phase => format!("{phase} {time} on {}", s.host),
+                }
+            })
+            .collect();
+        if !parts.is_empty() {
+            lines.push(format!("  segments: {}", parts.join(", ")));
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
