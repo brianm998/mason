@@ -992,7 +992,7 @@ s273.sh	e2e	-	RowView(model:	n	n	-	-
 s2730.sh	cargo+text	-p mason-daemon --test it -- a_projects_digest_leaves_out_other_projects	^Summary:	n	n	-	mentions docs/stages
 s2731.sh	text-lint	-	^Summary:  ;; ^$n.sh	n	n	-	mentions docs/stages
 s2733.sh	text-lint	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
-s2735.sh	e2e	-	func testPasteboardCopierWritesTheSystemPasteboard ;; CommandPasteboard.copy( ;; changeCount ;; hasStrings ;; wait(for: \[done\], timeout:	n	n	-	-
+s2735.sh	e2e	-	func testPasteboardCopierWritesTheSystemPasteboard ;; CommandPasteboard.copy( ;; changeCount ;; hasStrings ;; -test-timeouts-enabled YES ;; -default-test-execution-time-allowance 60	n	n	-	-
 s2739.sh	cargo+text	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "idle build output reported and removed, sources kept" -p mason-daemon --test it a_waiting_developing_task_loses_idl	^Summary:	n	n	-	mentions docs/stages; cargo via helper function
 s274.sh	e2e	-	^PINNED_PUBKEY="\$PUBKEY_PLACEHOLDER"$ ;; ^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$ ;; $2 ;; signature ok ;; not a key ;; http:// base URL is refused	n	n	-	-
 s2740.sh	cargo-manifest	-p mason-daemon --test it -- newproject_spec ;; -p mason-daemon --lib newproject_spec	-	n	n	-	-
@@ -1060,6 +1060,7 @@ s2846.sh	e2e	-	-	n	n	-	-
 s2847.sh	e2e	-	^Summary:  ;; Not verified ;; ^swift = "done"$	n	n	-	mentions docs/stages
 s2848.sh	text-lint	-	owner_action ;; needs-you:open-checklist: ;; ^compose = "done"	n	n	-	-
 s2850.sh	e2e	-p mason-daemon --test it a_node_step_without_dir_and_expect ;; -p mason-adapter-api a_node_step_needs_dir_and_expect	-	n	n	-	-
+s2855.sh	e2e	-	type: application ;; SUPPORTED_PLATFORMS: iphonesimulator ;; target: MasonIOSTestHost ;; TEST_HOST: $(BUILT_PRODUCTS_DIR)/MasonIOSTestHost.app/MasonIOSTestHost ;; BUNDLE_LOADER: $(TEST_HOST) ;; ^final class IOSOnlyTests: ;; ^@MainActor$ ;; XCTAssertTrue(CommandPasteboard.copy("mason pair --now"))	n	n	-	-
 s2859.sh	cargo+text	-p mason-daemon --lib -- --exact update::tests::a_selftest_with_huge_output_fails_with_its_first_lines) || { echo "$out"	test result: ok. 1 passed	n	n	-	-
 s286.sh	cargo-manifest	-p mason-daemon --lib -- results_file_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2862.sh	cargo-manifest	-p mason-daemon --lib -- --exact covmap::tests::a_run_cut_at_its_limit_keeps_the_shards_that_finished covmap::tests::a_r ;; -p mason-daemon --test it -- --exact covmap_shard_exit::the_job_ends_by_itself_and_leaves_no_child_a_test_moved_to_its_o	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
