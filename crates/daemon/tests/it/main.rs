@@ -192,6 +192,7 @@ mod landing_red_tests;
 mod landing_rerun_binaries;
 mod landing_shard_width;
 mod landing_skip;
+mod landing_solo_batch;
 mod landing_split;
 mod landing_split_recheck;
 mod landing_subbatches;

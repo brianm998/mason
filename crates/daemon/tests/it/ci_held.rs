@@ -16,7 +16,7 @@ const HELD: &str = "echo pending; echo 'held: success 42: the required job CI/te
 /// A `direct-ci` world whose scripted CI writes down every trigger; a `release` file in the
 /// directory replaces its answer.
 fn world_held(dir: &Path, status: &str, stuck_after: &str) -> W {
-    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 2\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 1\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
     let dir = dir.display().to_string();
     let status = status.to_string();
     let stuck_after = stuck_after.to_string();

@@ -13,7 +13,7 @@ use support::lw::*;
 use support::*;
 
 fn world(release: &Path) -> W {
-    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 2\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 1\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
     let release = release.to_path_buf();
     world_with(
         toml,
@@ -71,7 +71,7 @@ fn the_alert_is_cleared_when_the_run_turns_red() {
 /// is a shell command; `$t` in it is how many times CI has been triggered, and a `release` file in
 /// the directory replaces its answer.
 fn counted(dir: &Path, status: &str) -> W {
-    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 2\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 1\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
     let dir = dir.display().to_string();
     let status = status.to_string();
     world_with(
