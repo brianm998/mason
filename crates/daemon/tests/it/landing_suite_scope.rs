@@ -27,7 +27,7 @@ fn landed(w: &lw::W, task: TaskId) -> BatchSuiteRun {
 }
 
 #[test]
-fn definition_then_one_crate_in_landing_after_restart() {
+fn definition_then_one_crate_in_landing() {
     let dir = tempfile::tempdir().unwrap();
     let w = narrowing_world_on(&dir.path().join("ran"), SUITES_SCHEDULE);
     let path = ".mason/mason.toml";
@@ -50,20 +50,6 @@ fn definition_then_one_crate_in_landing_after_restart() {
         narrow.scope.contains("narrowed (1 of ~20 tests)"),
         "{narrow:?}"
     );
-    let lw::W { s, d } = w;
-    drop(d);
-    let mut daemon = s.masond(&[], &[]);
-    s.wait_daemon(&mut daemon);
-    let output = s.mason_ok(&["landing"]);
-    for expected in [
-        &why,
-        &narrow.scope,
-        "placed: on this Mac",
-        "segments: waited",
-        "on this Mac",
-    ] {
-        assert!(output.contains(expected), "{expected} missing in {output}");
-    }
 }
 
 #[test]

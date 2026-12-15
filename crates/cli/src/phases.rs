@@ -112,6 +112,23 @@ pub fn batch_lines(batch: &Value) -> Vec<String> {
 mod tests {
     use serde_json::json;
 
+    #[test]
+    fn batch_lines_print_scope_placement_and_segments() {
+        let batch = json!({"suite_runs": [{
+            "round": "b1-r", "suite": "cargo", "actual": "ran on node marmot (arm64); took 35 min",
+            "scope": "whole: .mason/mason.toml changed (#7)", "placed": "on marmot",
+            "segments": [{"phase": "wait", "duration_ms": 723000, "host": ""},
+                         {"phase": "run", "duration_ms": 2110000, "host": "marmot"}]}]});
+        let text = super::batch_lines(&batch).join("\n");
+        assert!(
+            text.contains("scope: whole: .mason/mason.toml changed (#7)"),
+            "{text}"
+        );
+        assert!(text.contains("placed: on marmot"), "{text}");
+        assert!(text.contains("segments: waited"), "{text}");
+        assert!(text.contains("on marmot"), "{text}");
+    }
+
     fn row(
         run: u64,
         suite: &str,
