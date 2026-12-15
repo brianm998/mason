@@ -1647,6 +1647,8 @@ fn replay_with_the_second_check_on_a_full_node(
     let cmd = flag_script(p, "wait.sh", &flag);
     let second = check_spec(p, "t1r1-check-b", &cmd, &logs);
     let id = "t1r1-check-b0";
+    // The collected first job has given its slot back, so the second can start on it.
+    assert!(!p.b.node.jobs.slot_held(&coord_of_a(p), "scratch", 1));
     left_on_the_node(p, &second, id);
     poll(p);
     assert!(
