@@ -197,6 +197,8 @@ pub struct Daemon {
     pub(crate) idle_run: AtomicBool,
     /// New greens were recorded: the debt-settle loop looks at the open debts (s2700).
     pub(crate) debt_settle_wake: AtomicBool,
+    /// Debts a landing asked to have paid, paid one at a time by the `debt-pay` loop.
+    pub(crate) debt_pay_queue: crate::suites::PayQueue,
     /// The daemon is stopping: waits that would never be serviced end.
     pub(crate) shutdown: Arc<crate::bg::Shutdown>,
     /// One fetch into the source mirror at a time.
@@ -507,6 +509,7 @@ impl Daemon {
             paying: Mutex::new(()),
             idle_run: AtomicBool::new(false),
             debt_settle_wake: AtomicBool::new(false),
+            debt_pay_queue: Default::default(),
             shutdown,
             update_check: Default::default(),
             update_held: Default::default(),
@@ -581,6 +584,7 @@ impl Daemon {
             crate::closer::spawn(&d);
             crate::suites::spawn_debts(&d);
             crate::suites::spawn_debt_settle(&d);
+            crate::suites::spawn_debt_pay(&d);
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
