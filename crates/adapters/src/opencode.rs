@@ -122,6 +122,9 @@ impl OpencodeAdapter {
         }
         if let Some(s) = &sock {
             menv.insert("MASON_CONTRACT_SOCK".into(), json!(s.display().to_string()));
+            if let Some(t) = spec.contract.as_ref().and_then(|c| c.token()) {
+                menv.insert("MASON_CONTRACT_TOKEN".into(), json!(t));
+            }
         }
         // Read-only steps may read and search but never edit or run commands. The others may
         // edit and run commands inside the worktree (the sandbox bounds them). Nothing may ask,

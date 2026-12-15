@@ -121,20 +121,68 @@ struct ChoiceMenu: View {
     }
 }
 
+/// Only the sampled text drives the bubble. The view's task supplies ticks while
+/// the partial exists and SwiftUI cancels it when the stored reply replaces it.
+@Observable final class ChatPartial {
+    @ObservationIgnored private var latest: String
+    private(set) var displayed: String
+
+    init(_ text: String) {
+        latest = text
+        displayed = text
+    }
+
+    func offer(_ text: String) { latest = text }
+
+    func tick() {
+        if displayed != latest { displayed = latest }
+    }
+}
+
+private struct ChatPartialView: View {
+    let model: MonitorModel
+    let text: String
+    let cache: ChatMarkdownCache
+    @State private var partial: ChatPartial
+
+    init(model: MonitorModel, text: String, cache: ChatMarkdownCache) {
+        self.model = model
+        self.text = text
+        self.cache = cache
+        _partial = State(initialValue: ChatPartial(text))
+    }
+
+    var body: some View {
+        ChatBubble(model: model, text: partial.displayed, owner: false, cache: cache, messageID: nil)
+            .equatable()
+            .onChange(of: text, initial: true) { partial.offer(text) }
+            .task {
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(100)) }
+                    catch { return }
+                    partial.tick()
+                }
+            }
+    }
+}
+
 /// The rows, the live text, the working indicator and the bottom marker.
 struct ChatTranscriptContent: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let session: OwnerSessionTranscript
 
+    var cache = ChatMarkdownCache()
+
     static let bottom = "chat-bottom"
 
     var body: some View {
         ForEach(ChatRows.rows(session.messages)) { row in
-            ChatRowView(model: model, row: row)
+            ChatRowView(model: model, row: row, cache: cache)
         }
         if ChatControls.showsPartial(session) {
-            ChatBubble(model: model, text: session.partial, owner: false)
+            ChatPartialView(model: model, text: session.partial, cache: cache)
+                .id("partial-\(session.id)")
                 .accessibilityIdentifier("chat-partial")
         }
         if ChatControls.showsWorking(session) {
@@ -164,22 +212,48 @@ struct ChatViewportKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-/// The transcript. Whether it follows is `ChatFollow`'s: the scroll view reports its offset and
-/// heights, and every content change (messages, live text, the working indicator, the queue, a
-/// turn starting or ending, a row that grows) scrolls to the bottom while pinned, or offers Jump to
-/// latest when the owner has scrolled up. Sending always goes to the bottom.
+/// Absorb lazy-stack estimates during a scroll. Offset changes can also arrive
+/// after layout settles, so only stationary growth starts another follow.
+struct ChatScrollGate {
+    private var baseline: CGFloat?
+    private(set) var pending = false
+
+    mutating func begin(at height: CGFloat) {
+        baseline = height
+        pending = true
+    }
+
+    mutating func settled() { pending = false }
+
+    mutating func shouldScroll(from old: ChatScrollMetrics, to new: ChatScrollMetrics) -> Bool {
+        let previous = baseline ?? old.content
+        if pending || old.offset != new.offset || new.content < previous {
+            baseline = new.content
+            return false
+        }
+        baseline = previous
+        guard new.content > old.content, new.content - previous >= 1 else { return false }
+        begin(at: new.content)
+        return true
+    }
+}
+
+/// Follow measured growth while pinned. Logical changes still offer Jump to
+/// latest when scrolled up, even if wrapping left the height unchanged.
 struct ChatTranscriptView: View {
     @Environment(\.theme) var theme
     @Environment(\.chatLazy) var lazy
     let model: MonitorModel
     let session: OwnerSessionTranscript
     @Binding var follow: ChatFollow
+    @State private var cache = ChatMarkdownCache()
+    @State private var scroll = ChatScrollGate()
     @State private var viewport: CGFloat = 0
     @State private var metrics = ChatScrollMetrics()
 
     private static let space = "chat-scroll"
 
-    private var content: ChatTranscriptContent { ChatTranscriptContent(model: model, session: session) }
+    private var content: ChatTranscriptContent { ChatTranscriptContent(model: model, session: session, cache: cache) }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -221,24 +295,38 @@ struct ChatTranscriptView: View {
             .onPreferenceChange(ChatScrollKey.self) { metrics = $0 }
             .onChange(of: metrics) { old, m in
                 follow.scrolled(offset: Double(m.offset), content: Double(m.content), viewport: Double(viewport))
-                // A row that grew (a long message, a tool row opening) is new content too.
-                if m.content > old.content { changed(proxy) }
+                if follow.pinned {
+                    if scroll.shouldScroll(from: old, to: m) {
+                        proxy.scrollTo(ChatTranscriptContent.bottom, anchor: .bottom)
+                    }
+                } else if m.content > old.content {
+                    follow.contentChanged()
+                }
             }
-            .onChange(of: session.messages) { changed(proxy) }
-            .onChange(of: session.partial) { changed(proxy) }
-            .onChange(of: session.working) { changed(proxy) }
-            .onChange(of: ChatControls.showsWorking(session)) { changed(proxy) }
-            .onChange(of: model.chatComposer.queued) { changed(proxy) }
+            .task(id: scroll.pending ? metrics : nil) {
+                guard scroll.pending else { return }
+                // Wait for a quiet layout interval, including any estimates
+                // reported on subsequent frames of the same scroll.
+                do { try await Task.sleep(for: .milliseconds(50)) }
+                catch { return }
+                scroll.settled()
+            }
+            .onChange(of: session.messages) { markUnread() }
+            .onChange(of: session.partial) { markUnread() }
+            .onChange(of: session.working) { markUnread() }
+            .onChange(of: ChatControls.showsWorking(session)) { markUnread() }
+            .onChange(of: model.chatComposer.queued) { markUnread() }
             .onChange(of: model.chatComposer.submitted) { if follow.sent() { toBottom(proxy) } }
             .onAppear { toBottom(proxy) }
         }
     }
 
-    private func changed(_ proxy: ScrollViewProxy) {
-        if follow.contentChanged().scroll { toBottom(proxy) }
+    private func markUnread() {
+        if !follow.pinned && !follow.showsJump { follow.contentChanged() }
     }
 
     private func toBottom(_ proxy: ScrollViewProxy) {
+        scroll.begin(at: metrics.content)
         proxy.scrollTo(ChatTranscriptContent.bottom, anchor: .bottom)
     }
 }
@@ -247,11 +335,12 @@ struct ChatRowView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let row: ChatRows.Row
+    let cache: ChatMarkdownCache
 
     var body: some View {
         switch row {
-        case .owner(let m): ChatBubble(model: model, text: m.text, owner: true)
-        case .agent(let m): ChatBubble(model: model, text: m.text, owner: false)
+        case .owner(let m): ChatBubble(model: model, text: m.text, owner: true, cache: cache, messageID: m.id)
+        case .agent(let m): ChatBubble(model: model, text: m.text, owner: false, cache: cache, messageID: m.id)
         case .tool(let m, let edit):
             if let e = edit?.edit { ChatEditCard(title: ChatRows.toolLine(m), edit: e) }
             else { ChatToolLine(message: m) }
@@ -268,18 +357,93 @@ struct ChatRowView: View {
     }
 }
 
+struct ChatInline {
+    let source: String
+    let base: AttributedString
+
+    init(_ text: String) {
+        source = text
+        base = (try? AttributedString(
+            markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    }
+}
+
+enum ChatParsedBlock {
+    case heading(Int, ChatInline)
+    case paragraph(ChatInline)
+    case list(Bool, [ChatInline])
+    case code(String, String)
+
+    init(_ block: ChatBlock) {
+        switch block {
+        case .heading(let level, let text): self = .heading(level, ChatInline(text))
+        case .paragraph(let text): self = .paragraph(ChatInline(text))
+        case .list(let ordered, let items): self = .list(ordered, items.map(ChatInline.init))
+        case .code(let language, let text): self = .code(language, text)
+        }
+    }
+}
+
+/// Transcript-local FIFO. Dictionary hashing includes the source and checks
+/// equality on collisions. Streaming revisions share a separate single slot.
+final class ChatMarkdownCache {
+    private struct Key: Hashable {
+        let id: UInt64
+        let text: String
+    }
+
+    private var entries: [Key: [ChatParsedBlock]] = [:]
+    private var keys: [Key] = []
+    private var oldest = 0
+    private var partial: (text: String, blocks: [ChatParsedBlock])?
+    private(set) var parseCount = 0
+
+    func blocks(id: UInt64?, text: String) -> [ChatParsedBlock] {
+        guard let id else {
+            if let partial, partial.text == text { return partial.blocks }
+            let blocks = parse(text)
+            partial = (text, blocks)
+            return blocks
+        }
+        let key = Key(id: id, text: text)
+        if let hit = entries[key] { return hit }
+        if keys.count < 256 {
+            keys.append(key)
+        } else {
+            entries.removeValue(forKey: keys[oldest])
+            keys[oldest] = key
+            oldest = (oldest + 1) % keys.count
+        }
+        let blocks = parse(text)
+        entries[key] = blocks
+        return blocks
+    }
+
+    private func parse(_ text: String) -> [ChatParsedBlock] {
+        parseCount += 1
+        return ChatMarkdown.blocks(text).map(ChatParsedBlock.init)
+    }
+}
+
 /// A message with markdown: headings, lists, inline styling, links and fenced code.
-struct ChatBubble: View {
+struct ChatBubble: View, Equatable {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let text: String
     let owner: Bool
+    let cache: ChatMarkdownCache
+    let messageID: UInt64?
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.model === rhs.model && lhs.cache === rhs.cache && lhs.messageID == rhs.messageID
+            && lhs.owner == rhs.owner && lhs.text == rhs.text
+    }
 
     var body: some View {
         HStack(spacing: 0) {
             if owner { Spacer(minLength: theme.spacingLarge * 3) }
             VStack(alignment: .leading, spacing: theme.spacing / 2) {
-                ForEach(Array(ChatMarkdown.blocks(text).enumerated()), id: \.offset) { _, b in block(b) }
+                ForEach(Array(cache.blocks(id: messageID, text: text).enumerated()), id: \.offset) { _, b in block(b) }
             }
             .padding(theme.spacing)
             .background(RoundedRectangle(cornerRadius: theme.radius).fill(owner ? theme.accent.opacity(0.15) : theme.surface))
@@ -288,7 +452,7 @@ struct ChatBubble: View {
         .accessibilityIdentifier(owner ? "chat-owner" : "chat-agent")
     }
 
-    @ViewBuilder private func block(_ b: ChatBlock) -> some View {
+    @ViewBuilder private func block(_ b: ChatParsedBlock) -> some View {
         switch b {
         case .heading(let level, let t):
             inline(t, font: level <= 1 ? theme.title() : theme.body(.semibold))
@@ -308,10 +472,8 @@ struct ChatBubble: View {
         }
     }
 
-    private func inline(_ s: String, font: Font) -> some View {
-        let base = (try? AttributedString(
-            markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
-        return LinkedText(model: model, text: s, font: font, selectable: true, base: base)
+    private func inline(_ item: ChatInline, font: Font) -> some View {
+        LinkedText(model: model, text: item.source, font: font, selectable: true, base: item.base)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

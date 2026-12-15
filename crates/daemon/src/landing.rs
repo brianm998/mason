@@ -30,6 +30,7 @@ use mason_adapter_api::service::{
     BuildSystemAdapter, CheckCounts, Checks, CiHeld, CiJobCounts, CiRunJobs, CiState, CiVerdict,
     GitHostAdapter, Observed, PollEvent, Poller, PrState, Review,
 };
+use mason_core::landing_step::{place, steps_view, StepId};
 use mason_core::progress::{Change, Figure};
 use mason_core::*;
 use mason_landing::audit::{self, Removal};
@@ -62,8 +63,29 @@ pub enum Verdict {
     Held,
 }
 
-/// The batch's phases: forming, integrating, running suites, landing.
-const PHASES: u64 = 4;
+/// The store's step rows as the pure module reads them.
+pub(crate) fn step_entries(
+    rows: &[mason_store::BatchStepRow],
+) -> Vec<mason_core::landing_step::Entry> {
+    rows.iter()
+        .filter_map(|r| {
+            Some(mason_core::landing_step::Entry {
+                step: StepId::from_id(&r.step)?,
+                round: r.round,
+                entered_ms: r.entered_at,
+                left_ms: r.left_at,
+                outcome: r.outcome.clone(),
+            })
+        })
+        .collect()
+}
+
+/// What a batch's runner knows of its steps between store reads.
+#[derive(Default)]
+struct StepTrack {
+    /// The step the batch is in, with the round it was entered in.
+    current: Option<(StepId, u64)>,
+}
 
 /// Whether every task of a batch is immune to testing (`flags`, one per task, true when the task
 /// has a `tests:all` debt). An empty batch is not.
@@ -341,6 +363,10 @@ struct State {
     /// Pairs of tasks whose merge needed a conflict resolved: they never share a batch while
     /// both wait (#2493). Dropped when a task leaves the queue.
     apart: HashMap<ProjectId, Vec<(u64, u64)>>,
+    /// Where each forming batch's assembly stands (task 2818): the words and when it last moved.
+    forming: HashMap<u64, (String, u64)>,
+    /// Predicted conflicts of the waiting tasks, by trial merge in the background (#2822).
+    predict: HashMap<ProjectId, crate::conflictpredict::Predict>,
 }
 
 /// Landings waiting for a post-land run: `(batch, commit)` in landing order.
@@ -496,6 +522,11 @@ impl Landing {
             .get(&p)
             .map(|v| v.iter().map(|w| w.task).collect())
             .unwrap_or_default()
+    }
+
+    /// Where a forming batch's assembly stands: the words and when it last moved (task 2818).
+    pub fn forming_of(&self, batch: u64) -> Option<(String, u64)> {
+        self.lock().forming.get(&batch).cloned()
     }
 
     /// Hold new batches back (`true`) or let them start again. Queued tasks keep their place.
@@ -2197,6 +2228,9 @@ fn coordinate(
             let _ = d
                 .store
                 .prune_batch_runs(now_ms().saturating_sub(2 * 24 * 3600 * 1000));
+            let _ = d
+                .store
+                .prune_conflict_predictions(now_ms().saturating_sub(7 * 24 * 3600 * 1000));
             sweep_integration(&d, pid);
             remove_refs(&d, pid, None, None, &[]);
         }
@@ -2395,6 +2429,12 @@ fn note_read(d: &Daemon, pid: ProjectId, unread: Option<&str>, after: Duration) 
 /// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
 /// speculative batches that went red.
 fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
+    // A testing pause (#2812) sets the size; landing.toml's value applies again when it ends.
+    if cfg.mode != config::Mode::PrEach {
+        if let Some(p) = crate::testing_pause::active(d, pid) {
+            return p.batch_size as usize;
+        }
+    }
     let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
     if cfg.mode == config::Mode::PrEach {
         1
@@ -2424,6 +2464,30 @@ fn apart_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTreeSet
         .collect()
 }
 
+/// Run `f` on the project's conflict predictions, under the landing lock (so keep it short).
+pub(crate) fn with_predict<R>(
+    d: &Daemon,
+    pid: ProjectId,
+    f: impl FnOnce(&mut crate::conflictpredict::Predict) -> R,
+) -> R {
+    f(d.landing.lock().predict.entry(pid).or_default())
+}
+
+/// Forget the project's conflict predictions.
+pub(crate) fn drop_predict(d: &Daemon, pid: ProjectId) {
+    d.landing.lock().predict.remove(&pid);
+}
+
+/// The tasks a trial merge predicted `task` to conflict with (#2822), among those waiting.
+fn predicted_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTreeSet<u64> {
+    d.landing
+        .lock()
+        .predict
+        .get(&pid)
+        .map(|p| p.apart_of(task))
+        .unwrap_or_default()
+}
+
 /// Remember that a batch's assembly resolved conflicts in `resolved`: each such task stays apart
 /// from the tasks merged before it in that batch (`order`), so the pair is never one batch again.
 fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
@@ -2450,9 +2514,18 @@ fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
     }
     for (later, earlier) in plan::overlaps_of(normal) {
         if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
-            d.progress_report(w.run, |p, now| {
-                p.set_message(&format!("waits: overlaps #{earlier}"), now)
+            // A conflict a trial merge predicted (#2822) says so.
+            let predicted = normal.iter().any(|c| {
+                c.id == later
+                    && c.predicted_apart.contains(&earlier)
+                    && !c.apart_from.contains(&earlier)
             });
+            let text = if predicted {
+                format!("waits: predicted conflict with #{earlier}")
+            } else {
+                format!("waits: overlaps #{earlier}")
+            };
+            d.progress_report(w.run, |p, now| p.set_message(&text, now));
         }
     }
 }
@@ -2574,6 +2647,7 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
             ready_at: w.ready_at,
             footprint: w.footprint.clone(),
             apart_from: apart_of(d, pid, w.task.0),
+            predicted_apart: predicted_of(d, pid, w.task.0),
             lane: w.footprint.lane,
         });
     }
@@ -2844,6 +2918,8 @@ fn form_and_start(
             return (0, None);
         }
     };
+    // Trial merges of the waiting tasks run in the background; forming uses what is cached (#2822).
+    crate::conflictpredict::refresh(d, pid, &cfg, &queued);
     // Batches of the dead daemon that can be reopened start again as they were, before anything
     // new is formed: their tasks may not go into another batch meanwhile.
     let mut hold_for_offer = false;
@@ -2947,6 +3023,7 @@ fn form_and_start(
                     ready_at: w.ready_at,
                     footprint: w.footprint.clone(),
                     apart_from: apart_of(d, pid, w.task.0),
+                    predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
                 });
             }
@@ -3333,6 +3410,8 @@ fn run_batch(
                     member_tasks,
                     runs: Default::default(),
                     batch_id: Default::default(),
+                    steps: Default::default(),
+                    step_round: Default::default(),
                     ci,
                     real_ci_red: std::sync::atomic::AtomicBool::new(false),
                     ci_red_jobs: Default::default(),
@@ -3358,6 +3437,7 @@ fn run_batch(
                     pin_cut: std::sync::atomic::AtomicBool::new(false),
                     lint_files: Mutex::new(vec![]),
                     lint_where: Mutex::new(String::new()),
+                    lint_text: Mutex::new(String::new()),
                     host,
                     pr: Mutex::new(None),
                     merged_ref: Mutex::new(None),
@@ -3572,6 +3652,10 @@ struct Runner {
     /// Makes each suite run's host id its own: a host id names one run.
     runs: std::sync::atomic::AtomicU64,
     batch_id: std::sync::atomic::AtomicU64,
+    /// The landing step the batch is in (#2657): reporting only.
+    steps: Mutex<StepTrack>,
+    /// The verification round the batch is in, as its steps are recorded.
+    step_round: std::sync::atomic::AtomicU64,
     ci: Option<crate::services::Ci>,
     /// Set by the last CI or PR verdict when a red job was judged a real failure (the
     /// judge is on): the red ladder then sends the batch back without a rerun.
@@ -3640,6 +3724,8 @@ struct Runner {
     /// The `file:line` places of the last red lint, as ` (at a.rs:1)`: a task parked for a
     /// lint red is told where to look.
     lint_where: Mutex<String>,
+    /// The whole output of the last red lint or build, for blaming a compile error by its cause.
+    lint_text: Mutex<String>,
     host: Option<Arc<dyn GitHostAdapter>>,
     /// The pull request the batch is about to merge (pr modes).
     pr: Mutex<Option<OpenPr>>,
@@ -3802,23 +3888,22 @@ impl Runner {
             .join(format!("{}-b{}", self.project().id, self.slot))
     }
 
-    /// The batch's phases, for each member's landing run: `done` of [`PHASES`] with the
-    /// name of the one it is in. (Suite counts and check counts are sub-counts.)
-    fn phase(&self, done: u64, name: &str) {
-        let msg = format!("batch: {name}");
+    /// Show each member's landing record where the batch is: `done` of the batch's steps
+    /// (the planned ones that are not skipped) and a message naming the step. The unit stays
+    /// `phases`: it marks a landing record. Deferred members (#2611) are not written to.
+    fn members_progress(&self, done: u64, total: u64, msg: &str) {
         for run in &self.live_runs() {
             self.d.progress_report(*run, |p, now| {
                 let before = (p.done, p.total, p.unit.clone());
                 p.unit = "phases".into();
                 p.done = Figure::counted(done);
-                p.total =
-                    Figure::reported(PHASES + u64::from(self.cfg.ladder.contains(&Rung::Fix)));
+                p.total = Figure::reported(total);
                 let mut c = if before == (p.done, p.total, p.unit.clone()) {
                     Change::None
                 } else {
                     Change::Urgent
                 };
-                if p.set_message(&msg, now) == Change::Urgent {
+                if p.set_message(msg, now) == Change::Urgent {
                     c = Change::Urgent;
                 }
                 if c != Change::None {
@@ -3827,6 +3912,104 @@ impl Runner {
                 c
             });
         }
+    }
+
+    /// The batch's recorded step entries, oldest first.
+    fn step_rows(&self, batch: u64) -> Vec<mason_core::landing_step::Entry> {
+        step_entries(&self.d.store.batch_steps(batch).unwrap_or_default())
+    }
+
+    /// Enter a landing step (reporting only: no decision reads it). Ends the step the batch was
+    /// in, records the new one and tells the members. The checks a verification round runs do
+    /// not move a batch that is finding the cause of a red, waiting for the batch ahead,
+    /// promoting or past landing: the red ladder's reruns and the re-check after the base moved
+    /// call the same functions.
+    fn step(&self, id: StepId) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if batch == 0 {
+            return;
+        }
+        let round = self.step_round.load(std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut g = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+            if g.current == Some((id, round)) {
+                return;
+            }
+            if id.is_check()
+                && matches!(
+                    g.current.map(|c| c.0),
+                    Some(
+                        StepId::FindingCause
+                            | StepId::WaitingAhead
+                            | StepId::Promoting
+                            | StepId::PostLand
+                    )
+                )
+            {
+                return;
+            }
+            let now = now_ms();
+            let outcome = if id == StepId::FindingCause {
+                "failed"
+            } else {
+                "done"
+            };
+            let _ = self.d.store.end_batch_step(batch, outcome, now);
+            let _ = self.d.store.add_batch_step(batch, id.id(), round, now);
+            g.current = Some((id, round));
+        }
+        self.step_progress(batch, id);
+        self.d.poke();
+    }
+
+    fn step_progress(&self, batch: u64, id: StepId) {
+        let views = steps_view(&self.step_rows(batch));
+        if let Some((i, n)) = place(&views, id) {
+            self.members_progress(
+                u64::from(i) - 1,
+                u64::from(n),
+                &format!("batch: step {i} of {n}, {}", id.name()),
+            );
+        }
+    }
+
+    /// The batch has landed: every member's record is complete.
+    fn steps_landed(&self) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let n = place(&steps_view(&self.step_rows(batch)), StepId::Promoting)
+            .map_or(1, |(_, n)| u64::from(n));
+        self.members_progress(n, n, "batch: landed");
+    }
+
+    /// Record which of a verification's optional steps apply, once `suites_for` has decided
+    /// what runs: the others are reported as skipped, not pending.
+    fn plan_steps(&self, suites: &[String]) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if batch == 0 {
+            return;
+        }
+        let ci = self.cfg.mode.uses_candidate_ref() || self.cfg.mode.uses_pr();
+        let mut skipped: Vec<&str> = vec![];
+        if self.cfg.tier("lint").is_none() {
+            skipped.push(StepId::Lint.id());
+        }
+        if ci || self.cfg.batch_suites().is_some() {
+            skipped.push(StepId::Build.id());
+        }
+        if suites.is_empty() {
+            skipped.push(StepId::Suites.id());
+        }
+        if !self.fast_tier.load(std::sync::atomic::Ordering::SeqCst) {
+            skipped.push(StepId::Fast.id());
+        }
+        if !ci {
+            skipped.push(StepId::Ci.id());
+        }
+        let round = self.step_round.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = self
+            .d
+            .store
+            .set_batch_plan(batch, round, &skipped, now_ms());
     }
 
     /// What the batch is waiting on, as each member's message.
@@ -4034,17 +4217,11 @@ impl Runner {
             .collect::<Vec<_>>()
             .join(",");
         match phase {
-            "merged" => self.phase(1, "integrating"),
-            "verifying" => self.phase(2, "running suites"),
-            "fixing" => self.phase(3, "fixing forward"),
-            "promoting" => self.phase(
-                3 + u64::from(self.cfg.ladder.contains(&Rung::Fix)),
-                "pushing",
-            ),
-            "landed" => self.phase(
-                PHASES + u64::from(self.cfg.ladder.contains(&Rung::Fix)),
-                "landed",
-            ),
+            // The steps record the other phases as they are entered (#2657).
+            "promoting" => self.step(StepId::Promoting),
+            "landed" => self.steps_landed(),
+            // The fix-forward rung is inside the finding-cause step: its message stays.
+            "fixing" => self.say("batch: fixing forward"),
             _ => {}
         }
         let note = match &*self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -4072,6 +4249,34 @@ impl Runner {
     }
 
     fn run(&self, tasks: Vec<(TaskId, String)>) {
+        self.run_inner(tasks);
+        // The runner is done, post-land tier included: the batch ends (#2657).
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if batch == 0 {
+            return;
+        }
+        let phase = self
+            .d
+            .store
+            .batch(batch)
+            .ok()
+            .flatten()
+            .map(|b| b.phase)
+            .unwrap_or_default();
+        if mason_core::landing_step::ENDINGS.contains(&phase.as_str()) {
+            let now = now_ms();
+            let _ = self.d.store.end_batch_step(batch, "done", now);
+            let round = self.step_round.load(std::sync::atomic::Ordering::SeqCst);
+            let _ = self
+                .d
+                .store
+                .add_batch_step(batch, StepId::Ended.id(), round, now);
+            let _ = self.d.store.end_batch_step(batch, &phase, now);
+            self.d.poke();
+        }
+    }
+
+    fn run_inner(&self, tasks: Vec<(TaskId, String)>) {
         let d = &self.d;
         let p = self.project().clone();
         let ids: Vec<u64> = tasks.iter().map(|t| t.0 .0).collect();
@@ -4099,8 +4304,33 @@ impl Runner {
         self.link
             .batch
             .store(batch_id, std::sync::atomic::Ordering::SeqCst);
+        // A testing pause (#2812) is named on the batch: its size and that whole runs wait.
+        if reopen.is_none() {
+            if let Some(tp) = crate::testing_pause::active(d, self.pid) {
+                let _ = d
+                    .store
+                    .append_batch_note(batch_id, &crate::testing_pause::note(&tp));
+            }
+        }
         self.point("batch_formed");
-        self.phase(0, "forming");
+        // A reopened batch: the step the old daemon left open ended with it, and the step is
+        // entered again (#2657). A new batch starts in `forming`.
+        match reopen.as_ref() {
+            Some(o) => {
+                self.step_round
+                    .store(o.round.max(1), std::sync::atomic::Ordering::SeqCst);
+                let left = d
+                    .store
+                    .end_batch_step(batch_id, mason_core::landing_step::INTERRUPTED, now_ms())
+                    .ok()
+                    .flatten();
+                match left.and_then(|(s, _)| StepId::from_id(&s)) {
+                    Some(prev) if prev != StepId::Ended => self.step(prev),
+                    _ => self.step(StepId::Forming),
+                }
+            }
+            None => self.step(StepId::Forming),
+        }
         let def = d.current_def(self.pid);
         let remote = if self.cfg.mode.local_only() {
             None
@@ -4166,6 +4396,13 @@ impl Runner {
             max_fold: self.cfg.max_fold,
             push_backoff: &d.cfg.network_backoff,
         };
+        // Each merge and each resolver outcome is progress of the forming phase (task 2818).
+        let forming_progress = |a: &mason_landing::batch::AsmProgress| {
+            d.landing
+                .lock()
+                .forming
+                .insert(batch_id, (a.words(), now_ms()));
+        };
         let lock = d.repo_lock(self.pid);
         let log_dir = d
             .cfg
@@ -4206,6 +4443,12 @@ impl Runner {
             })
             .collect();
         let mut parked: Vec<Parked> = vec![];
+        // Tasks parked by a lint blame not yet proved by the next round, and the error
+        // signature that blame answered (#2821).
+        let mut provisional: Vec<BatchTask> = vec![];
+        let mut provisional_sig = String::new();
+        // Tasks a blame was disproved for: no later lint blame by file names them again.
+        let mut cleared: HashSet<u64> = HashSet::new();
         // The head each task had when the union was last sent to verification.
         let mut tested: HashMap<u64, String>;
         // Tasks that conflict only with batch-mates: they stay in landing and wait for
@@ -4283,11 +4526,19 @@ impl Runner {
             if d.is_shutting_down() {
                 return;
             }
-            for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
+            // A task blamed for a compile error waits a round: if the same error comes back it
+            // was not the cause and returns to the batch (#2821).
+            for pk in parked
+                .iter()
+                .filter(|x| !provisional.iter().any(|t| t.id == x.task))
+                .filter(|x| delivered.insert(x.task))
+            {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
             rounds += 1;
             let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
+            self.step_round
+                .store(rounds as u64, std::sync::atomic::Ordering::SeqCst);
             self.stopped
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4353,6 +4604,7 @@ impl Runner {
             self.link.set_tip(Tip::Assembling);
             self.set_stack(None);
             let stack = self.stack_target();
+            self.step(StepId::Merging);
             // A reopened batch finds the tree it verified where it left it; a different one, or
             // none, means what is running is not for this tree: it starts over in a new round.
             let mut resumed = false;
@@ -4379,17 +4631,31 @@ impl Runner {
                         rounds += 1;
                         limit += 1;
                         let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
+                        self.step_round
+                            .store(rounds as u64, std::sync::atomic::Ordering::SeqCst);
                         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
                         batch.assemble_on(None, &active, &point)
                     }
                 }
                 _ => {
                     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    batch.assemble_on(stack.as_ref().map(|s| s.sha.as_str()), &active, &point)
+                    let opts = mason_landing::batch::AssembleOpts {
+                        progress: Some(&forming_progress),
+                        parallel: self.cfg.resolve_parallel,
+                    };
+                    let r = batch.assemble_with(
+                        stack.as_ref().map(|s| s.sha.as_str()),
+                        &active,
+                        &point,
+                        opts,
+                    );
+                    d.landing.lock().forming.remove(&batch_id);
+                    r
                 }
             };
             let mut asm = match asm {
                 Ok(a) => {
+                    crate::conflictagent::record_batch_runs(&d.cfg.data_dir, batch_id, &a.runs);
                     for n in &a.notes {
                         let _ = d.store.append_batch_note(batch_id, n);
                         if !assemble_note.contains(n.as_str()) {
@@ -4408,6 +4674,9 @@ impl Runner {
                         fetch_wait.as_secs()
                     );
                     rounds -= 1;
+                    self.step_round
+                        .store(rounds as u64, std::sync::atomic::Ordering::SeqCst);
+                    self.step(StepId::Forming);
                     if crate::net::is_network(&e.to_string()) {
                         d.net.note(now_ms(), 0);
                     }
@@ -4521,7 +4790,11 @@ impl Runner {
                     conflict: false,
                 });
             }
-            for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
+            for pk in parked
+                .iter()
+                .filter(|x| !provisional.iter().any(|t| t.id == x.task))
+                .filter(|x| delivered.insert(x.task))
+            {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
             for h in &asm.held {
@@ -4631,6 +4904,7 @@ impl Runner {
                     notes.push(why);
                 }
             }
+            self.plan_steps(&suites);
             self.record(
                 batch_id,
                 "verifying",
@@ -4775,6 +5049,7 @@ impl Runner {
                         .failed
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
+                self.step(StepId::WaitingAhead);
                 if !self.wait_for_ahead(s) {
                     // Thrown away, whatever it said: rebuild on the last good tree. That is
                     // not one of the batch's own rounds.
@@ -4843,6 +5118,7 @@ impl Runner {
                 };
             }
             if !vr.green {
+                self.step(StepId::FindingCause);
                 self.point("batch_red");
                 self.record(
                     batch_id,
@@ -5045,6 +5321,8 @@ impl Runner {
                         }
                         // A lint red (or a red only in the fmt/SPDX gate tests) names its files:
                         // the tasks whose diff touches one are sent back, the rest stay (s691).
+                        // The compile errors among them are blamed on the task whose diff changed
+                        // what they name, not on the file they show in (#2821).
                         if let Some(files) = self.lint_blame_files(
                             &def,
                             &vr,
@@ -5053,16 +5331,90 @@ impl Runner {
                             &format!("b{batch_id}-r{rounds}-lintblame"),
                             floor,
                         ) {
-                            let blamed = blame_by_files(&files, &active, &self.fps);
+                            let text = self
+                                .lint_text
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let sig = error_signature(&text);
+                            // The same error at the same place after a blame: that blame was wrong.
+                            // Its tasks return to the batch, and the cause (or a bisection) decides.
+                            let mut disproved: Vec<u64> = vec![];
+                            if !sig.is_empty() && sig == provisional_sig && !provisional.is_empty()
+                            {
+                                for t in provisional.drain(..) {
+                                    parked.retain(|p| p.task != t.id);
+                                    disproved.push(t.id);
+                                    cleared.insert(t.id);
+                                    active.push(t);
+                                }
+                                active.sort_by_key(|t| ids.iter().position(|i| *i == t.id));
+                                self.say(&format!(
+                                    "batch #{batch_id}: the same error came back after task(s) {} were blamed; they return to the batch",
+                                    disproved.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ")
+                                ));
+                            } else {
+                                provisional.clear();
+                            }
+                            let diffs: Vec<(u64, String)> = active
+                                .iter()
+                                .filter(|t| !disproved.contains(&t.id))
+                                .map(|t| {
+                                    let d = mason_landing::git::run(
+                                        &self.project().path,
+                                        &[
+                                            "diff",
+                                            "-U3",
+                                            "--no-color",
+                                            &format!("{}...{}", asm.base_tip, t.head),
+                                        ],
+                                    )
+                                    .unwrap_or_default();
+                                    (t.id, d)
+                                })
+                                .collect();
+                            let by_cause = blame_by_cause(&text, &diffs);
+                            let (blamed, evidence): (Vec<u64>, Vec<String>) = if !by_cause
+                                .is_empty()
+                            {
+                                by_cause.into_iter().unzip()
+                            } else if disproved.is_empty() {
+                                let open: Vec<BatchTask> = active
+                                    .iter()
+                                    .filter(|t| !cleared.contains(&t.id))
+                                    .cloned()
+                                    .collect();
+                                let b = blame_by_files(&files, &open, &self.fps);
+                                let e = vec![format!("lint file {}", files.join(", ")); b.len()];
+                                (b, e)
+                            } else {
+                                // Nothing explains the error but the blame that was wrong: run the
+                                // restored batch again, and search it as any red.
+                                continue 'outer;
+                            };
                             if !blamed.is_empty() {
                                 self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
                                 let n = parked.len();
-                                for p in &mut parked[n - blamed.len()..] {
-                                    p.reason.push_str(&format!(
-                                        "; evidence: lint file {}",
-                                        files.join(", ")
-                                    ));
+                                for (p, ev) in parked[n - blamed.len()..].iter_mut().zip(&evidence)
+                                {
+                                    p.reason.push_str(&format!("; evidence: {ev}"));
+                                    p.feedback.push_str(&format!("\n\nWhy you: {ev}"));
                                 }
+                                provisional = parked[n - blamed.len()..]
+                                    .iter()
+                                    .filter_map(|p| tasks.iter().find(|(t, _)| t.0 == p.task))
+                                    .map(|(t, b)| BatchTask {
+                                        id: t.0,
+                                        branch: b.clone(),
+                                        head: self
+                                            .waits
+                                            .iter()
+                                            .find(|w| w.task == *t)
+                                            .map_or_else(|| b.clone(), |w| w.head.clone()),
+                                        removes: removals_in(&d.task_dir(*t)),
+                                    })
+                                    .collect();
+                                provisional_sig = sig;
                                 continue 'outer;
                             }
                         }
@@ -6988,6 +7340,9 @@ impl Runner {
             .cloned()
             .collect();
         let (local, stopped) = self.without_stopped(def, local);
+        if !local.is_empty() {
+            self.step(StepId::Suites);
+        }
         let mut notes = stopped;
         notes.extend(impact.note());
         // The batch tier's narrowed selection, when `narrow = true` and the full test stands behind it.
@@ -6995,6 +7350,7 @@ impl Runner {
         let mut not_run = vec![];
         self.forced_run
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut reasons = BTreeMap::new();
         let narrowed = self.narrowed_def(
             def,
             &local,
@@ -7004,6 +7360,7 @@ impl Runner {
             &mut notes,
             &mut not_run,
             &mut sized,
+            &mut reasons,
         );
         let forced = self.forced_run.load(std::sync::atomic::Ordering::SeqCst);
         let narrowed_exit = self.narrow_exit_tier(
@@ -7057,7 +7414,68 @@ impl Runner {
                     )
                 })
                 .collect();
-            crate::batch_progress::note_run(&self.d.store, &format!("{prefix}-{n}"), &plans);
+            let round = format!("{prefix}-{n}");
+            crate::batch_progress::note_run(&self.d.store, &round, &plans);
+            for plan in &plans {
+                let name = &plan.suite;
+                let narrowed = def.testing.suite(name).is_some_and(|s| s.narrowed);
+                let mut reason = reasons.remove(name).unwrap_or_else(|| {
+                    if narrowed && self.cfg.exit_suites().is_some_and(|t| t.contains(name)) {
+                        "changed or previously red exit scripts".into()
+                    } else if narrowed {
+                        "re-check after a split".into()
+                    } else {
+                        "whole suite configured".into()
+                    }
+                });
+                let definition = mason_definition::definition_change::PATH;
+                let path = if let Some(why) = impact.why(name) {
+                    reason = why;
+                    Some(definition)
+                } else if !narrowed
+                    && !forced
+                    && impact.changed_definition()
+                    && impact.change().is_none()
+                {
+                    reason = impact.note().unwrap_or_default();
+                    Some(definition)
+                } else {
+                    paths
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|p| reason == format!("`{p}` changed"))
+                        .map(String::as_str)
+                };
+                if let Some(path) = path {
+                    let owners = self
+                        .member_tasks
+                        .iter()
+                        .filter(|t| self.fps.get(&t.0).is_some_and(|fp| fp.files.contains(path)))
+                        .map(|t| format!("#{}", t.0))
+                        .collect::<Vec<_>>();
+                    let by = if owners.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", owners.join(", "))
+                    };
+                    let detail = if path == definition {
+                        format!("; {reason}")
+                    } else {
+                        String::new()
+                    };
+                    reason = format!("{path} changed{by}{detail}");
+                }
+                crate::batch_suite::plan(
+                    &self.d.store,
+                    &self.project().id,
+                    &round,
+                    name,
+                    narrowed,
+                    plan.expected,
+                    reason,
+                );
+            }
             let stop = std::sync::atomic::AtomicBool::new(false);
             let mut r = std::thread::scope(|sc| {
                 sc.spawn(|| self.mirror(&stop));
@@ -7258,6 +7676,7 @@ impl Runner {
         notes: &mut Vec<String>,
         not_run: &mut Vec<String>,
         sized: &mut Vec<crate::batch_progress::SuitePlan>,
+        reasons: &mut BTreeMap<String, String>,
     ) -> Option<mason_definition::Definition> {
         let tier = self.cfg.batch_suites()?;
         // The re-check after a split (#2262): each tier suite runs its pick over what the parked
@@ -7306,6 +7725,14 @@ impl Runner {
             }
             if let Some(why) = self.forced_reason_over(base) {
                 notes.push(format!("forced whole run: {why}"));
+                for name in local.iter().filter(|s| tier.contains(s)) {
+                    let rule = if why.contains("landings") {
+                        ""
+                    } else {
+                        "max_age, "
+                    };
+                    reasons.insert(name.clone(), format!("whole_every: {rule}{why}"));
+                }
                 *self.forced_why.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
                 self.forced_run
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -7335,6 +7762,7 @@ impl Runner {
                 if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
                     *slot = cr.suite;
                     any = true;
+                    reasons.insert(name.clone(), cr.note.clone());
                     notes.push(cr.note);
                     sized.push(crate::batch_progress::SuitePlan {
                         suite: name.clone(),
@@ -7354,6 +7782,7 @@ impl Runner {
                 .store
                 .target_medians(&self.project().id, &suite.name)
                 .ok();
+            let mut explanation = String::new();
             match crate::suites::narrow_for_batch_paths(
                 def,
                 suite,
@@ -7362,8 +7791,10 @@ impl Runner {
                 &extra,
                 medians.as_ref(),
                 impact.change().and(impact.paths.as_deref()),
+                &mut explanation,
             ) {
                 Ok((s, note, groups)) => {
+                    reasons.insert(name.clone(), explanation);
                     self.picks
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -7389,7 +7820,10 @@ impl Runner {
                     notes.push(why[crate::suites::BATCH_NOT_RUN.len()..].to_string());
                     not_run.push(name.clone());
                 }
-                Err(why) => notes.push(format!("{name}: the batch runs it whole because {why}")),
+                Err(why) => {
+                    notes.push(format!("{name}: the batch runs it whole because {why}"));
+                    reasons.insert(name.clone(), why);
+                }
             }
         }
         any.then_some(out)
@@ -7941,6 +8375,7 @@ impl Runner {
         prefix: &str,
     ) -> crate::suites::OverRun {
         let d = &self.d;
+        self.step(StepId::Fast);
         let mut out = crate::suites::OverRun {
             green: true,
             failed: BTreeSet::new(),
@@ -8128,6 +8563,7 @@ impl Runner {
         if added.is_empty() {
             return out;
         }
+        self.step(StepId::Fast);
         self.lint_files
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -8340,6 +8776,7 @@ impl Runner {
         let Some(tier) = self.cfg.tier("lint") else {
             return out;
         };
+        self.step(StepId::Lint);
         let members = self.members(def);
         for name in &tier.suites {
             let Some(suite) = def.testing.suite(name) else {
@@ -8429,6 +8866,7 @@ impl Runner {
                         lint_files(&o.full, &known);
                     *self.lint_where.lock().unwrap_or_else(|e| e.into_inner()) =
                         lint_places(&o.full);
+                    *self.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = o.full.clone();
                     out.notes.push(format!(
                         "{name}: the batch is not lint clean ({ran_on}){}{}\n{}",
                         if o.timed_out { " (timed out)" } else { "" },
@@ -8583,6 +9021,7 @@ impl Runner {
             &def.testing.impact,
             with_replacements(step.suites.clone(), &impact),
         );
+        self.step(StepId::Build);
         self.build_suites(def, &names, wt, log_dir, prefix, "the batch", true)
     }
 
@@ -8732,6 +9171,7 @@ impl Runner {
                     // A build error names `--> file:line` too: the floor blames by file.
                     *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
                         lint_files(&o.full, &self.union_files());
+                    *self.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = o.full.clone();
                     out.notes.push(format!(
                         "{name}: {what} does not build ({ran_on}, {}){}{}\n{}",
                         took(),
@@ -9228,6 +9668,19 @@ impl Runner {
             return None;
         }
         let v: serde_json::Value = serde_json::from_str(&detail).ok()?;
+        // An infra-only red proved nothing (decision 2595); rows an older daemon kept are
+        // refused too, by the flag or by their notes.
+        if !green
+            && (v["ci_infra"].as_bool().unwrap_or(false)
+                || v["notes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str())
+                    .any(|s| s.contains("infra only")))
+        {
+            return None;
+        }
         let strs = |x: &serde_json::Value| -> Vec<String> {
             x.as_array()
                 .into_iter()
@@ -9284,6 +9737,10 @@ impl Runner {
         // Runs stopped because the batch ahead did not hold proved nothing; nor do runs stopped
         // because a member was forced.
         if self.superseded().is_some() || self.forced() {
+            return;
+        }
+        // A CI red in which every failed job was infrastructure proved nothing either.
+        if !r.green && self.ci_infra_now() {
             return;
         }
         let mut test_report = r.test_report.clone();
@@ -10095,7 +10552,11 @@ impl Runner {
         }
         match ci.verdict(&rec.run, &rec.ref_name, rec.floor, rule) {
             Ok(CiVerdict::State(CiState::Green | CiState::Pending)) => Some(rec),
-            Ok(CiVerdict::State(CiState::Red { summary, .. })) if !cancelled_summary(&summary) => {
+            // A red whose every failed job is infrastructure proved nothing: run CI again.
+            Ok(CiVerdict::State(CiState::Red { summary, jobs, .. }))
+                if !cancelled_summary(&summary)
+                    && (jobs.is_empty() || !jobs.iter().all(|j| j.infra.is_some())) =>
+            {
                 Some(rec)
             }
             _ => None,
@@ -10103,6 +10564,7 @@ impl Runner {
     }
 
     fn ci_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
+        self.step(StepId::Ci);
         let (ci, cfg) = self.ci.clone().ok_or("the project has no [ci] section")?;
         self.real_ci_red
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -10428,6 +10890,9 @@ impl Runner {
                             .collect::<Vec<_>>()
                             .join("; "),
                     );
+                    notes.push(format!(
+                        "CI on {name}: infra only, not kept; the next batch runs it again"
+                    ));
                 }
                 if judges(&cfg) {
                     notes.extend(self.judge_notes(&jobs));
@@ -10553,6 +11018,7 @@ impl Runner {
     /// The pull-request modes: push a branch, open a PR from it, wait for its checks.
     /// Red closes the PR; green keeps it (in `self.pr`) for the merge.
     fn pr_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
+        self.step(StepId::Ci);
         let host = self
             .host
             .clone()
@@ -12974,6 +13440,7 @@ impl Runner {
         if !self.d.landing.postland_enter(self.pid, batch_id, commit) {
             return;
         }
+        self.step(StepId::PostLand);
         while let Some(range) = self.d.landing.postland_take(self.pid) {
             self.post_land_range(&range, def, log_dir);
         }
@@ -13146,6 +13613,7 @@ impl Runner {
         if tier.suites.is_empty() {
             return;
         }
+        self.step(StepId::PostLand);
         let wt = self
             .int_wt()
             .with_file_name(format!("{}-post{}", p.id, self.slot));
@@ -14121,6 +14589,283 @@ fn blame_by_files(
         .collect()
 }
 
+/// One rustc error read from a lint or build output (#2821).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompileError {
+    /// `E0063`, or empty for an error with no code (a clippy lint under `-D warnings`).
+    code: String,
+    message: String,
+    /// `file:line:col` of the first `-->` after the header; empty when none.
+    place: String,
+    /// The backticked names of the message.
+    names: Vec<String>,
+    /// For E0061: the function the call has the wrong arguments for, from its definition note.
+    callee: String,
+}
+
+/// The last `::` segment of a path, without generics, references or `mut`.
+fn short_type(s: &str) -> String {
+    let s = s.trim().trim_start_matches('&').trim_start_matches("mut ");
+    let s = s.split('<').next().unwrap_or(s);
+    s.rsplit("::").next().unwrap_or(s).trim().to_string()
+}
+
+/// Every rustc error of `output` that has a `-->` place.
+fn compile_errors(output: &str) -> Vec<CompileError> {
+    let out = strip_ansi(output);
+    let mut errs: Vec<CompileError> = vec![];
+    let mut cur: Option<CompileError> = None;
+    let mut want_fn = false;
+    for l in out.lines() {
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("error") {
+            if let Some(e) = cur.take() {
+                if !e.place.is_empty() {
+                    errs.push(e);
+                }
+            }
+            let (code, msg) = if let Some(r) = rest.strip_prefix('[') {
+                match r.split_once("]: ") {
+                    Some((c, m)) => (c.to_string(), m.to_string()),
+                    None => continue,
+                }
+            } else if let Some(m) = rest.strip_prefix(": ") {
+                (String::new(), m.to_string())
+            } else {
+                continue;
+            };
+            let names = msg
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_string)
+                .collect();
+            want_fn = code == "E0061";
+            cur = Some(CompileError {
+                code,
+                message: msg,
+                place: String::new(),
+                names,
+                callee: String::new(),
+            });
+            continue;
+        }
+        let Some(e) = cur.as_mut() else { continue };
+        if let Some(p) = t.strip_prefix("--> ") {
+            if e.place.is_empty() {
+                e.place = p.to_string();
+            }
+        } else if want_fn && e.callee.is_empty() {
+            if let Some((_, r)) = t.split_once("fn ") {
+                let n: String = r
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !n.is_empty() && !t.starts_with("error") {
+                    e.callee = n;
+                }
+            }
+        }
+    }
+    if let Some(e) = cur {
+        if !e.place.is_empty() {
+            errs.push(e);
+        }
+    }
+    errs
+}
+
+/// What the errors of a lint output say, as one comparable string: each error's code, message
+/// and place, sorted. Two rounds with the same signature failed the same way.
+fn error_signature(output: &str) -> String {
+    let mut v: Vec<String> = compile_errors(output)
+        .iter()
+        .map(|e| format!("{}|{}|{}", e.code, e.message, e.place))
+        .collect();
+    v.sort();
+    v.dedup();
+    v.join("\n")
+}
+
+/// What a compile error says was changed, to find the task that changed it.
+enum Wanted {
+    /// A field of a struct.
+    Field { owner: String, name: String },
+    /// A method or function, with its type when the message names one.
+    Func { owner: String, name: String },
+    /// A type, function, module or import by name.
+    Item { name: String },
+}
+
+fn wanted_of(e: &CompileError) -> Vec<Wanted> {
+    let n = &e.names;
+    match e.code.as_str() {
+        "E0063" if n.len() >= 2 => {
+            let owner = short_type(&n[n.len() - 1]);
+            n[..n.len() - 1]
+                .iter()
+                .map(|f| Wanted::Field {
+                    owner: owner.clone(),
+                    name: f.clone(),
+                })
+                .collect()
+        }
+        "E0560" if n.len() >= 2 => vec![Wanted::Field {
+            owner: short_type(&n[0]),
+            name: n[1].clone(),
+        }],
+        "E0609" if n.len() >= 2 => vec![Wanted::Field {
+            owner: short_type(&n[1]),
+            name: n[0].clone(),
+        }],
+        "E0599" if !n.is_empty() => vec![Wanted::Func {
+            owner: n.get(1).map(|s| short_type(s)).unwrap_or_default(),
+            name: n[0].clone(),
+        }],
+        "E0061" if !e.callee.is_empty() => vec![Wanted::Func {
+            owner: String::new(),
+            name: e.callee.clone(),
+        }],
+        "E0433" | "E0425" | "E0432" => n
+            .iter()
+            .map(|s| Wanted::Item {
+                name: short_type(s),
+            })
+            .filter(|w| matches!(w, Wanted::Item { name } if !name.is_empty()))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+fn has_word(hay: &str, w: &str) -> bool {
+    if w.is_empty() {
+        return false;
+    }
+    hay.match_indices(w).any(|(i, _)| {
+        let before = hay[..i].chars().next_back();
+        let after = hay[i + w.len()..].chars().next();
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        !before.is_some_and(ident) && !after.is_some_and(ident)
+    })
+}
+
+/// A line without its visibility (`pub`, `pub(crate)`).
+fn no_vis(body: &str) -> &str {
+    let b = body.trim_start();
+    match b.strip_prefix("pub") {
+        Some(r) if r.starts_with(' ') => r.trim_start(),
+        Some(r) if r.starts_with('(') => r.split_once(')').map_or(b, |(_, x)| x.trim_start()),
+        _ => b,
+    }
+}
+
+/// How well a task's diff matches a wanted change: 2 inside the named type's declaration or
+/// impl, 1 by name only, 0 not at all.
+fn diff_matches(diff: &str, w: &Wanted) -> u8 {
+    let mut best = 0u8;
+    let mut decl = String::new();
+    let none = String::new();
+    for l in diff.lines() {
+        if l.starts_with("diff --git") {
+            decl.clear();
+            continue;
+        }
+        if l.starts_with("+++") || l.starts_with("---") {
+            continue;
+        }
+        if let Some(h) = l.strip_prefix("@@") {
+            decl = h.rsplit("@@").next().unwrap_or("").trim().to_string();
+            continue;
+        }
+        let changed = l.starts_with('+') || l.starts_with('-');
+        let body = no_vis(l.get(1..).unwrap_or("")).trim();
+        if ["struct ", "enum ", "union ", "trait ", "impl"]
+            .iter()
+            .any(|k| body.starts_with(k))
+        {
+            decl = body.to_string();
+            if !changed {
+                continue;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        let (hit, owner) = match w {
+            Wanted::Field { owner, name } => (
+                body.strip_prefix(name.as_str())
+                    .is_some_and(|r| r.trim_start().starts_with(':')),
+                owner,
+            ),
+            Wanted::Func { owner, name } => (
+                body.contains(&format!("fn {name}(")) || body.contains(&format!("fn {name}<")),
+                owner,
+            ),
+            Wanted::Item { name } => (
+                [
+                    "struct ", "enum ", "fn ", "mod ", "type ", "trait ", "const ", "static ",
+                    "use ",
+                ]
+                .iter()
+                .any(|k| no_vis(body).starts_with(k) || body.starts_with(k))
+                    && has_word(body, name),
+                &none,
+            ),
+        };
+        if hit {
+            if owner.is_empty() || has_word(&decl, owner) || matches!(w, Wanted::Item { .. }) {
+                return 2;
+            }
+            best = 1;
+        }
+    }
+    best
+}
+
+/// The tasks whose diff made `output`'s compile errors, each with what to tell it (#2821).
+/// `diffs` is each batch task's own diff against the base. An error is blamed on the tasks
+/// whose diff adds, removes or renames the field, method or item it names, in the declaration
+/// of the type it names when a diff shows one; by name alone when none does. An error no
+/// diff explains blames no one, so the caller falls back to the file the error shows in.
+fn blame_by_cause(output: &str, diffs: &[(u64, String)]) -> Vec<(u64, String)> {
+    let mut out: Vec<(u64, String)> = vec![];
+    for e in compile_errors(output) {
+        for w in wanted_of(&e) {
+            let scores: Vec<(u64, u8)> = diffs
+                .iter()
+                .map(|(id, d)| (*id, diff_matches(d, &w)))
+                .collect();
+            let top = scores.iter().map(|s| s.1).max().unwrap_or(0);
+            if top == 0 {
+                continue;
+            }
+            let fix = match &w {
+                Wanted::Field { owner, .. } => format!(
+                    "give the new field a Default and end each `{owner} {{ .. }}` literal with `..Default::default()` (CLAUDE.md \"Shared structs\"); find the literals with `git grep \"{owner} {{\"`"
+                ),
+                _ => "update every caller or use of it, or keep the old form working".to_string(),
+            };
+            let ev = format!(
+                "{}: {} (at {}); your diff changes what it names; {fix}",
+                if e.code.is_empty() { "error" } else { &e.code },
+                e.message,
+                e.place
+            );
+            for (id, _) in scores.iter().filter(|s| s.1 == top) {
+                match out.iter_mut().find(|(i, _)| i == id) {
+                    Some((_, t)) => {
+                        if !t.contains(&ev) && t.matches("; also: ").count() < 2 {
+                            t.push_str(&format!("; also: {ev}"));
+                        }
+                    }
+                    None => out.push((*id, ev.clone())),
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The `file:line` places a lint's output points at: clippy's `--> file:line:col` and
 /// rustfmt's `Diff in file:line`. At most ten, as ` (at a.rs:1, b.rs:2)`; empty when none.
 fn lint_places(output: &str) -> String {
@@ -14848,6 +15593,7 @@ mod tests {
             ready_at: clock.saturating_sub(age_s),
             footprint: Footprint::default(),
             apart_from: Default::default(),
+            predicted_apart: Default::default(),
             lane: Default::default(),
         };
         assert!(matches!(
@@ -15207,5 +15953,123 @@ mod base_red_verdict_tests {
         w("b9-r1-bis20-lint-lint0.remote", "333");
         w("b9-r1-bis1-lint-lint0.remote", "444");
         assert_eq!(run_ids_of(d.path(), "b9-r1-bis2"), vec!["111", "222"]);
+    }
+}
+
+#[cfg(test)]
+mod blame_by_cause_tests {
+    use super::*;
+
+    fn e0063(field: &str, ty: &str, place: &str) -> String {
+        format!(
+            "error[E0063]: missing field `{field}` in initializer of `{ty}`\n    --> {place}\n     |\n13   |     Task {{\n     |     ^^^^ missing `{field}`\n\nerror: could not compile `mason-daemon`\n"
+        )
+    }
+
+    fn adds_field(file: &str, ty: &str, field: &str) -> String {
+        format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -10,3 +10,4 @@ pub struct {ty} {{\n     pub id: u64,\n+    pub {field}: String,\n     pub name: String,\n }}\n"
+        )
+    }
+
+    fn edits(file: &str) -> String {
+        format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1,3 +1,3 @@ fn other() {{\n-    let x = 1;\n+    let x = 2;\n"
+        )
+    }
+
+    #[test]
+    fn blame_by_cause_names_the_task_that_added_the_field_not_the_one_editing_the_file() {
+        let out = e0063(
+            "approved_text",
+            "mason_core::Task",
+            "crates/daemon/src/diagcause.rs:2813:9",
+        );
+        let diffs = vec![
+            (2514, edits("crates/daemon/src/diagcause.rs")),
+            (
+                2413,
+                adds_field("crates/core/src/task.rs", "Task", "approved_text"),
+            ),
+        ];
+        let b = blame_by_cause(&out, &diffs);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, 2413);
+        assert!(b[0].1.contains("E0063"), "{}", b[0].1);
+        assert!(b[0].1.contains("Default::default()"), "{}", b[0].1);
+    }
+
+    #[test]
+    fn blame_by_cause_reaches_a_file_no_task_touched() {
+        let out = e0063(
+            "project",
+            "mason_daemon::remote::BatchOwner",
+            "crates/daemon/tests/it/batch_flex_lease.rs:16:5",
+        );
+        let diffs = vec![
+            (1, edits("README.md")),
+            (
+                2536,
+                adds_field("crates/daemon/src/remote.rs", "BatchOwner", "project"),
+            ),
+        ];
+        let b = blame_by_cause(&out, &diffs);
+        assert_eq!(b.iter().map(|x| x.0).collect::<Vec<_>>(), vec![2536]);
+    }
+
+    #[test]
+    fn blame_by_cause_blames_two_errors_in_one_output_separately() {
+        let out = format!(
+            "{}{}",
+            e0063("approved_text", "Task", "a.rs:1:1"),
+            e0063("project", "BatchOwner", "b.rs:2:2")
+        );
+        let diffs = vec![
+            (2413, adds_field("t.rs", "Task", "approved_text")),
+            (2536, adds_field("r.rs", "BatchOwner", "project")),
+        ];
+        let mut ids: Vec<u64> = blame_by_cause(&out, &diffs).iter().map(|x| x.0).collect();
+        ids.sort();
+        assert_eq!(ids, vec![2413, 2536]);
+    }
+
+    #[test]
+    fn blame_by_cause_prefers_the_named_type_over_the_same_field_name() {
+        let out = e0063("project", "BatchOwner", "b.rs:2:2");
+        let diffs = vec![
+            (7, adds_field("x.rs", "Other", "project")),
+            (8, adds_field("r.rs", "BatchOwner", "project")),
+        ];
+        let b = blame_by_cause(&out, &diffs);
+        assert_eq!(b.iter().map(|x| x.0).collect::<Vec<_>>(), vec![8]);
+    }
+
+    #[test]
+    fn blame_by_cause_is_empty_when_no_diff_matches() {
+        let out = e0063("approved_text", "Task", "a.rs:1:1");
+        let diffs = vec![(1, edits("a.rs"))];
+        assert!(blame_by_cause(&out, &diffs).is_empty());
+        assert!(blame_by_cause("warning: unused\n --> a.rs:1:1\n", &diffs).is_empty());
+    }
+
+    #[test]
+    fn blame_by_cause_reads_missing_methods_and_unresolved_names() {
+        let diff = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@ impl Thing {\n-    pub fn old_name(&self) {}\n+    pub fn new_name(&self) {}\n";
+        let out = "error[E0599]: no method named `old_name` found for struct `Thing` in the current scope\n --> a.rs:3:4\n";
+        assert_eq!(blame_by_cause(out, &[(5, diff.to_string())])[0].0, 5);
+        let diff2 = "diff --git a/m.rs b/m.rs\n--- a/m.rs\n+++ b/m.rs\n@@ -1,1 +1,0 @@\n-pub fn helper() {}\n";
+        let out2 = "error[E0425]: cannot find function `helper` in this scope\n --> a.rs:3:4\n";
+        assert_eq!(blame_by_cause(out2, &[(6, diff2.to_string())])[0].0, 6);
+    }
+
+    #[test]
+    fn blame_by_cause_signature_is_equal_for_the_same_error_and_differs_otherwise() {
+        let a = e0063("x", "T", "a.rs:1:1");
+        assert_eq!(error_signature(&a), error_signature(&a));
+        assert_ne!(
+            error_signature(&a),
+            error_signature(&e0063("x", "T", "a.rs:2:1"))
+        );
+        assert!(error_signature("all fine\n").is_empty());
     }
 }

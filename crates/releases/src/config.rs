@@ -66,6 +66,48 @@ pub struct Train {
     pub fix: FixConfig,
     /// `[train.drafts]`: how many drafts of the train MASON keeps.
     pub drafts: DraftsConfig,
+    /// `[train.schedule]` (task 2525): when the train builds by itself; none when absent.
+    pub schedule: Option<ScheduleConfig>,
+}
+
+/// `[train.schedule]` (task 2525): the repository's default for when a train builds by itself.
+/// A registration `[schedule.x] kind = "release"` for the train replaces it entirely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduleConfig {
+    /// Minutes after midnight, local time.
+    pub at: Option<u32>,
+    /// Build at `at` only when this many days have passed since the newest build (1 to 14).
+    pub every_days: u32,
+    pub when_drained: bool,
+    /// How long the train must stay drained; `None` is the default.
+    pub settle_ms: Option<u64>,
+    /// The least time since the newest build; `None` is the default.
+    pub min_gap_ms: Option<u64>,
+}
+
+impl ScheduleConfig {
+    pub const MAX_EVERY_DAYS: u32 = 14;
+}
+
+/// `10m`, `6h`, `1d`: a duration of at least a minute, in milliseconds.
+fn duration_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (n, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = n.parse().ok()?;
+    let unit = match unit {
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    n.checked_mul(unit).filter(|ms| *ms >= 60_000)
+}
+
+/// `HH:MM` as minutes after midnight.
+fn clock_min(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60 && s.trim().len() <= 5).then_some(h * 60 + m)
 }
 
 /// `[train.drafts]` (task 2524): the cap on a train's drafts; the oldest MASON-made ones past
@@ -344,7 +386,7 @@ pub fn parse_track(s: &str) -> Result<PlayTrack, String> {
 // Parsing
 
 const TOP_KEYS: [&str; 2] = ["schema", "train"];
-const TRAIN_KEYS: [&str; 17] = [
+const TRAIN_KEYS: [&str; 18] = [
     "name",
     "scope",
     "tag",
@@ -362,6 +404,7 @@ const TRAIN_KEYS: [&str; 17] = [
     "notes",
     "fix",
     "drafts",
+    "schedule",
 ];
 
 type Span = Option<Range<usize>>;
@@ -615,6 +658,7 @@ impl<'s> Cx<'s> {
         let destinations = self.destinations(t, f);
         let fix = self.fix(t, f);
         let drafts = self.drafts(t, f);
+        let schedule = self.schedule(t, f);
         Train {
             name,
             scope,
@@ -631,6 +675,7 @@ impl<'s> Cx<'s> {
             destinations,
             fix,
             drafts,
+            schedule,
         }
     }
 
@@ -1075,6 +1120,66 @@ impl<'s> Cx<'s> {
         out
     }
 
+    fn schedule(&mut self, t: &dyn TableLike, f: &str) -> Option<ScheduleConfig> {
+        let (s, span) = self.sub(t, f, "schedule")?;
+        let p = join(f, "schedule");
+        self.unknown_keys(
+            s,
+            &p,
+            &["at", "every_days", "when_drained", "settle", "min_gap"],
+        );
+        let mut out = ScheduleConfig {
+            at: None,
+            every_days: 1,
+            when_drained: false,
+            settle_ms: None,
+            min_gap_ms: None,
+        };
+        if let Some(text) = self.string(s, &p, "at") {
+            match clock_min(&text) {
+                Some(m) => out.at = Some(m),
+                None => self.bad(
+                    Self::val_span(s, "at"),
+                    &join(&p, "at"),
+                    "must be a time of day like \"03:30\" (local time)",
+                ),
+            }
+        }
+        if let Some(item) = s.get("every_days") {
+            match item.as_integer() {
+                Some(n) if (1..=i64::from(ScheduleConfig::MAX_EVERY_DAYS)).contains(&n) => {
+                    out.every_days = n as u32;
+                }
+                _ => self.bad(
+                    item.span(),
+                    &join(&p, "every_days"),
+                    "must be a whole number from 1 to 14",
+                ),
+            }
+        }
+        if let Some(b) = self.boolean(s, &p, "when_drained") {
+            out.when_drained = b;
+        }
+        for key in ["settle", "min_gap"] {
+            let Some(text) = self.string(s, &p, key) else {
+                continue;
+            };
+            match duration_ms(&text) {
+                Some(ms) if key == "settle" => out.settle_ms = Some(ms),
+                Some(ms) => out.min_gap_ms = Some(ms),
+                None => self.bad(
+                    Self::val_span(s, key),
+                    &join(&p, key),
+                    "must be a duration of at least a minute, like \"10m\" or \"6h\"",
+                ),
+            }
+        }
+        if out.at.is_none() && !out.when_drained {
+            self.bad(span, &p, "needs `at = \"03:30\"` or `when_drained = true`");
+        }
+        Some(out)
+    }
+
     fn drafts(&mut self, t: &dyn TableLike, f: &str) -> DraftsConfig {
         let mut out = DraftsConfig::default();
         let Some((s, _)) = self.sub(t, f, "drafts") else {
@@ -1446,6 +1551,41 @@ workflows = [{ file = ".github/workflows/release.yml", required = true }]
         assert_eq!(k("\n[train.drafts]\nkeep = 3\n").unwrap(), 3);
         assert_eq!(k("\n[train.drafts]\nkeep = 50\n").unwrap(), 50);
         assert!(k("\n[train.drafts]\nkeep = 51\n").is_err());
+    }
+
+    #[test]
+    fn a_train_schedule_is_read_and_defaults_to_every_day() {
+        let c = parse(&format!(
+            "{FIX_TRAIN}\n[train.schedule]\nat = \"03:30\"\nevery_days = 3\nwhen_drained = true\nsettle = \"20m\"\nmin_gap = \"1d\"\n"
+        ))
+        .unwrap();
+        let s = c.trains[0].schedule.unwrap();
+        assert_eq!(s.at, Some(3 * 60 + 30));
+        assert_eq!(s.every_days, 3);
+        assert!(s.when_drained);
+        assert_eq!(s.settle_ms, Some(20 * 60_000));
+        assert_eq!(s.min_gap_ms, Some(86_400_000));
+        let c = parse(&format!("{FIX_TRAIN}\n[train.schedule]\nat = \"01:00\"\n")).unwrap();
+        assert_eq!(c.trains[0].schedule.unwrap().every_days, 1);
+        assert_eq!(parse(FIX_TRAIN).unwrap().trains[0].schedule, None);
+    }
+
+    #[test]
+    fn a_bad_train_schedule_is_refused_with_line_and_field() {
+        for (extra, field) in [
+            ("at = \"03:30\"\nevery_days = 0\n", "schedule.every_days"),
+            ("at = \"03:30\"\nevery_days = 15\n", "schedule.every_days"),
+            ("every_days = 2\n", "schedule"),
+            ("at = \"3 o'clock\"\n", "schedule.at"),
+            ("at = \"03:30\"\nevry = 2\n", "schedule.evry"),
+            ("when_drained = true\nsettle = \"5\"\n", "schedule.settle"),
+        ] {
+            let e = parse(&format!("{FIX_TRAIN}\n[train.schedule]\n{extra}")).unwrap_err();
+            assert!(
+                e.iter().any(|p| p.field.contains(field) && p.line > 0),
+                "{extra}: {e:?}"
+            );
+        }
     }
 
     #[test]
