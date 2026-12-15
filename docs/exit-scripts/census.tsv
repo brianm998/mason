@@ -1044,6 +1044,7 @@ s281.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2
 s2816.sh	cargo-manifest	-p mason-core --lib -- access::tests::a_query_does_not_hide_an_owner_route ;; -p mason-daemon --lib -- node_exec::tests ;; -p mason-daemon --test it -- node_results_and_session::	-	n	n	-	-
 s2821.sh	cargo-manifest	-p mason-daemon --test it basecheck_coordinator::	-	n	n	-	-
 s2822.sh	e2e	-	is on ;; "set_size": 2 ;; ended	y	n	-	-
+s2842.sh	e2e	-	^Summary:  ;; Waiting for you to confirm the brief in the chat. ;; Waiting for you to confirm the brief in the chat. ;; createReasonNeedsOwner ;; createReasonNeedsOwner	n	n	-	mentions docs/stages
 s2846.sh	e2e	-	-	n	n	-	-
 s2847.sh	e2e	-	^Summary:  ;; Not verified ;; ^swift = "done"$	n	n	-	mentions docs/stages
 s2848.sh	text-lint	-	owner_action ;; needs-you:open-checklist: ;; ^compose = "done"	n	n	-	-

@@ -17,6 +17,8 @@ private func uint(_ v: Any?) -> UInt64? { (v as? NSNumber)?.uint64Value }
 
 /// The words of the wizard, in one place.
 public enum NewProjectWords {
+    /// Create's reason while the brief waits for the owner's yes (the agent calls `ready_to_create` only after it).
+    public static let confirmBrief = "Waiting for you to confirm the brief in the chat."
     public static let title = "New Project"
     public static let menuItem = "New Project…"
     /// The two top-bar buttons; the File menu says the same.
@@ -442,8 +444,14 @@ public enum NewProjectRules {
             let list = open.map { String($0.n) }.joined(separator: ", ")
             return "Setup step\(open.count == 1 ? "" : "s") \(list) still to pass or skip."
         }
-        if !ready { return "The agent has not confirmed the brief yet." }
+        if !ready { return NewProjectWords.confirmBrief }
         return nil
+    }
+
+    /// True when the reason Create is disabled is something the owner must do (shown in the attention colour).
+    public static func createReasonNeedsOwner(ready: Bool, blocked: Bool, steps: [NewProjectStep], creating: Bool = false, created: Bool = false) -> Bool {
+        if created || creating || blocked { return false }
+        return whyNotCreate(ready: ready, blocked: blocked, steps: steps) != nil
     }
 }
 
@@ -512,6 +520,10 @@ public struct NewProjectState: Equatable, Sendable {
 
     public var createDisabledReason: String? {
         NewProjectRules.whyNotCreate(ready: ready, blocked: blocked, steps: steps.steps, creating: creating, created: created != nil, spec: gateSpec)
+    }
+
+    public var createReasonNeedsOwner: Bool {
+        NewProjectRules.createReasonNeedsOwner(ready: ready, blocked: blocked, steps: steps.steps, creating: creating, created: created != nil)
     }
 
     /// Tasks Approve acts on: the selected ones, or all that are not filed yet.
