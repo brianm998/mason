@@ -1043,6 +1043,7 @@ s2809.sh	cargo+text	-p mason-daemon --lib ci_read::tests ;; -p mason-daemon --li
 s281.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "every tool has a spec and is in a step" -p mason-adapter-api --lib -- every_tool_has_a_spec_and_belongs_to_some_ste ;; run "submit_diagnosis is validated" -p mason-adapter-api --lib -- diagnosis	-	n	n	-	cargo via helper function
 s2821.sh	cargo-manifest	-p mason-daemon --test it basecheck_coordinator::	-	n	n	-	-
 s286.sh	cargo-manifest	-p mason-daemon --lib -- results_file_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2862.sh	cargo-manifest	-p mason-daemon --lib -- --exact covmap::tests::a_run_cut_at_its_limit_keeps_the_shards_that_finished covmap::tests::a_r ;; -p mason-daemon --test it -- --exact covmap_shard_exit::the_job_ends_by_itself_and_leaves_no_child_a_test_moved_to_its_o	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s287.sh	cargo-manifest	-p mason-daemon --lib -- review_diff_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s288.sh	text-lint	-	wait_share: 0.6,	n	n	-	-
 s290.sh	cargo-manifest	-p mason-daemon --lib -- the_project_files_own_settings_are_listed_with_an_off_zero_named	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
