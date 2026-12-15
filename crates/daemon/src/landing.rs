@@ -2161,6 +2161,12 @@ fn note_read(d: &Daemon, pid: ProjectId, unread: Option<&str>, after: Duration) 
 /// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
 /// speculative batches that went red.
 fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
+    // A testing pause (#2812) sets the size; landing.toml's value applies again when it ends.
+    if cfg.mode != config::Mode::PrEach {
+        if let Some(p) = crate::testing_pause::active(d, pid) {
+            return p.batch_size as usize;
+        }
+    }
     let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
     if cfg.mode == config::Mode::PrEach {
         1
@@ -4148,6 +4154,18 @@ impl Runner {
             };
             let mut asm = match asm {
                 Ok(a) => {
+                    if let Some(tp) = crate::testing_pause::active(d, self.pid) {
+                        let n = crate::testing_pause::note(&tp);
+                        let had = d
+                            .store
+                            .batch(batch_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|b| b.note.contains(&n));
+                        if !had {
+                            let _ = d.store.append_batch_note(batch_id, &n);
+                        }
+                    }
                     for n in &a.notes {
                         let _ = d.store.append_batch_note(batch_id, n);
                         if !assemble_note.contains(n.as_str()) {
