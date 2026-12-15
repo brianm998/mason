@@ -19,6 +19,7 @@
 //! is marked interrupted and the session is open again; the planning state stays `planning` and
 //! the owner (or `POST /newproject/{id}/plan/retry` after a failure) carries on.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use crate::newproject_tasks::Starter;
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
@@ -373,7 +374,8 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
         }
     }));
     contract
-        .serve(
+        .serve_session(
+            d,
             &d.cfg
                 .sockets_dir()
                 .join(format!("newproject-plan{id}x{turns}.sock")),
