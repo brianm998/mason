@@ -279,6 +279,7 @@ mod projsettings;
 mod promote_verified;
 mod prompt_fence;
 mod prompt_packs;
+mod proposal_trust;
 mod proposals;
 mod protected_approval;
 mod protocol;
