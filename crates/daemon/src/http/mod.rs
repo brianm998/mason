@@ -41,7 +41,7 @@ pub use resources::LEASE_REFUSED;
 pub use serve::{ensure_single, port_taken_message, serve, serve_until};
 pub use tasks::{
     activity_text, check_after, forget_red_runs, latest_run, log_signature, mark_land_override,
-    parse_state, render_logs, retry_task, LogStamp, RetryAsk,
+    parse_state, render_logs, retry_task, LandOverride, LogStamp, RetryAsk,
 };
 pub(crate) use tasks::{file_request, file_request_guarded, parse_after};
 

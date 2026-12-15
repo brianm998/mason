@@ -60,6 +60,20 @@ class Theme(val dark: Boolean, val scale: Double) {
         "sccache" -> c(T.colorLightCpuSccache, T.colorDarkCpuSccache)
         else -> c(T.colorLightCpuOther, T.colorDarkCpuOther)
     }
+    /** A task state's bar colour on the Timeline page (`state_*` tokens); unknown states are grey. */
+    fun stateColor(state: String): Color = when (state) {
+        "queued" -> c(T.colorLightStateQueued, T.colorDarkStateQueued)
+        "exploring" -> c(T.colorLightStateExploring, T.colorDarkStateExploring)
+        "developing" -> c(T.colorLightStateDeveloping, T.colorDarkStateDeveloping)
+        "testing" -> c(T.colorLightStateTesting, T.colorDarkStateTesting)
+        "review" -> c(T.colorLightStateReview, T.colorDarkStateReview)
+        "landing" -> c(T.colorLightStateLanding, T.colorDarkStateLanding)
+        "needs_attention" -> c(T.colorLightStateNeedsAttention, T.colorDarkStateNeedsAttention)
+        "failed" -> c(T.colorLightStateFailed, T.colorDarkStateFailed)
+        "proposed" -> c(T.colorLightStateProposed, T.colorDarkStateProposed)
+        "deferred" -> c(T.colorLightStateDeferred, T.colorDarkStateDeferred)
+        else -> muted
+    }
     val cpuIdle get() = c(T.colorLightCpuIdle, T.colorDarkCpuIdle)
 
     private fun s(n: Int): Dp = (n * scale).dp

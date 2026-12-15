@@ -890,10 +890,12 @@ fn hold(scope: &str, task: u64, from: u64) {
 
 /// The cause rows (`args.kind = "cause"`) that are pending, with their arguments.
 pub fn pending_causes(d: &Daemon) -> Vec<(DiagnosisRow, Value)> {
-    d.store
-        .diagnoses(None)
-        .unwrap_or_default()
-        .into_iter()
+    causes_in(d.store.diagnoses(None).unwrap_or_default())
+}
+
+/// The pending cause rows among `rows` (every diagnosis, in id order), with their arguments.
+pub fn causes_in(rows: Vec<DiagnosisRow>) -> Vec<(DiagnosisRow, Value)> {
+    rows.into_iter()
         .filter(|r| r.status == "pending" && r.args.contains("\"kind\":\"cause\""))
         .filter_map(|r| {
             let a: Value = serde_json::from_str(&r.args).ok()?;
@@ -930,11 +932,19 @@ pub fn open_card_of(d: &Daemon, t: &Task) -> Option<DiagnosisRow> {
     if !serves(t) {
         return None;
     }
-    pending_causes(d)
-        .into_iter()
+    open_card_in(&pending_causes(d), t)
+}
+
+/// [`open_card_of`] over cause rows already read ([`causes_in`]), for a build of many rows.
+pub fn open_card_in(causes: &[(DiagnosisRow, Value)], t: &Task) -> Option<DiagnosisRow> {
+    if !serves(t) {
+        return None;
+    }
+    causes
+        .iter()
         .rev()
         .find(|(r, _)| tasks_of(r).contains(&t.id.0))
-        .map(|(r, _)| r)
+        .map(|(r, _)| r.clone())
         .filter(|r| crate::diagnose::row_card(r).is_some())
 }
 
@@ -2353,7 +2363,7 @@ pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value, owner: bool) -> Result<S
 pub fn land_now(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String> {
     let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
     let reason = s_of(a, "reason").unwrap_or_else(|| "chosen on a diagnosis card".into());
-    let (debt, in_batch) =
+    let crate::http::LandOverride { debt, in_batch, .. } =
         crate::http::mark_land_override(d, task, "land-now", &who, &reason).map_err(|(_, e)| e)?;
     let failed = d
         .world()

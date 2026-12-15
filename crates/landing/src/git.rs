@@ -736,6 +736,96 @@ pub fn run_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<String, Git
     }
 }
 
+/// The text of each of `paths` at `rev`, from one `git cat-file --batch` instead of one
+/// `git show` each. A path the revision has no file for maps to `None`, as a failed `git show`
+/// gives; the text is the lossy, trimmed one [`run`] gives. A path git did not answer as a blob
+/// (a directory, say) or that cannot be asked for in one line is left out, and so is every
+/// path when the batch itself fails or runs out of time: the caller asks for those one by
+/// one, as it did before.
+pub fn texts_at(
+    cwd: &Path,
+    rev: &str,
+    paths: &[String],
+) -> std::collections::BTreeMap<String, Option<String>> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let mut out = std::collections::BTreeMap::new();
+    let asked: Vec<&String> = paths
+        .iter()
+        .filter(|p| !p.contains(['\n', '\r']) && !rev.contains(['\n', '\r']))
+        .collect();
+    if asked.is_empty() {
+        return out;
+    }
+    count_spawn(std::panic::Location::caller());
+    let mut cmd = command_in(cwd);
+    cmd.args(["cat-file", "--batch"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return out;
+    };
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return out;
+    };
+    let input: String = asked.iter().map(|p| format!("{rev}:{p}\n")).collect();
+    // Written and read on their own threads, so neither pipe can fill while the other waits.
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buf = vec![];
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let got = rx.recv_timeout(default_deadline());
+    if got.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let _ = writer.join();
+    let _ = reader.join();
+    let Ok(buf) = got else {
+        return out;
+    };
+    let mut at = 0;
+    for p in asked {
+        let Some(nl) = buf[at..].iter().position(|b| *b == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&buf[at..at + nl]).to_string();
+        at += nl + 1;
+        // `<oid> blob <size>`, or `<spec> missing`, or `<spec> ambiguous`.
+        if header.ends_with(" missing") {
+            out.insert(p.clone(), None);
+            continue;
+        }
+        if header.ends_with(" ambiguous") {
+            continue;
+        }
+        let mut f = header.rsplit(' ');
+        let (Some(size), Some(kind)) = (f.next(), f.next()) else {
+            break;
+        };
+        let Ok(n) = size.parse::<usize>() else { break };
+        if buf.len() < at + n {
+            break;
+        }
+        // Another kind of object is left out: its bytes follow, and are skipped.
+        if kind == "blob" {
+            let text = String::from_utf8_lossy(&buf[at..at + n]).trim().to_string();
+            out.insert(p.clone(), Some(text));
+        }
+        at += n + 1;
+    }
+    out
+}
+
 pub fn ok(cwd: &Path, args: &[&str]) -> bool {
     run(cwd, args).is_ok()
 }
@@ -1136,6 +1226,60 @@ mod program_tests {
             assert!(p.is_absolute());
             assert_ne!(p, Path::new("/usr/bin/git"));
         }
+    }
+}
+
+#[cfg(test)]
+mod texts_at_tests {
+    use super::*;
+
+    fn sh(cwd: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(cwd)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn a_batch_gives_what_git_show_gives_and_leaves_out_what_is_not_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        sh(r, &["init", "-q"]);
+        std::fs::create_dir_all(r.join("src/dir")).unwrap();
+        std::fs::write(r.join("src/a.rs"), "fn a() {}\n\n").unwrap();
+        std::fs::write(r.join("src/with space.rs"), "  fn b() {}  \n").unwrap();
+        std::fs::write(r.join("src/dir/c.rs"), "").unwrap();
+        std::fs::write(r.join("bin.dat"), [0xffu8, 0xfe, b'x', b'\n']).unwrap();
+        sh(r, &["add", "."]);
+        sh(r, &["commit", "-q", "-m", "one"]);
+        let paths: Vec<String> = [
+            "src/a.rs",
+            "src/with space.rs",
+            "src/gone.rs",
+            "src/dir",
+            "src/dir/c.rs",
+            "bin.dat",
+        ]
+        .map(String::from)
+        .to_vec();
+        let got = texts_at(r, "HEAD", &paths);
+        for p in &paths {
+            let shown = run(r, &["show", &format!("HEAD:{p}")]).ok();
+            match got.get(p) {
+                Some(t) => assert_eq!(*t, shown, "{p}"),
+                None => assert_eq!(p, "src/dir", "only the directory is left out"),
+            }
+        }
+        assert_eq!(got["src/gone.rs"], None);
+        assert_eq!(got["src/a.rs"].as_deref(), Some("fn a() {}"));
+        assert!(texts_at(r, "HEAD", &[]).is_empty());
+        // A revision that is not there answers nothing, so every file is asked for alone.
+        let none = texts_at(r, "nonesuch", &paths);
+        assert!(none.values().all(|t| t.is_none()));
     }
 }
 

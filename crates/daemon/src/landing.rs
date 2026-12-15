@@ -281,6 +281,9 @@ struct State {
     /// Tasks in a running batch that have not been given a verdict yet: what a batch that
     /// panics owes an answer to.
     owed: HashSet<TaskId>,
+    /// The head each task joined the queue with, kept until its verdict (what a force binds to
+    /// once the task is in a running batch and no longer in `waiting`).
+    heads: HashMap<TaskId, String>,
     /// Batches in a row each task was deferred for a conflict with its mates (#2783).
     deferrals: HashMap<TaskId, u32>,
     /// Milliseconds tasks waited with nothing running, per project.
@@ -673,6 +676,17 @@ impl Landing {
         idle(&g)
     }
 
+    /// The head a task waits to land with, in the queue or in a running batch.
+    pub fn head_of(&self, t: TaskId) -> Option<String> {
+        let g = self.lock();
+        g.waiting
+            .values()
+            .flatten()
+            .find(|w| w.task == t)
+            .map(|w| w.head.clone())
+            .or_else(|| g.heads.get(&t).cloned())
+    }
+
     /// Is this task a member of a batch that is running (and owes it a verdict)?
     pub fn in_batch(&self, t: TaskId) -> bool {
         self.lock().owed.contains(&t)
@@ -781,6 +795,53 @@ impl std::fmt::Display for ConfigError {
 /// The text of `.mason/landing.toml` on the base. `Ok("")` only when the base has no such
 /// file (the defaults); a failed git call is an error, never an empty file.
 fn read_config_text(p: &crate::config::ProjectCfg) -> Result<String, String> {
+    // A commit's content never changes, so the text at one base tip is kept by (repo, tip sha):
+    // a recompute with the base where it was starts no git. The tip is read from the ref files;
+    // when they cannot say (`None`), git is asked every time, as before. Only a successful read is
+    // kept, so a failed git call is never remembered as an answer.
+    let tip = crate::file_hold::read_ref(&p.path, &p.base_ref());
+    let Some(tip) = tip else {
+        return read_config_text_uncached(p);
+    };
+    let key = (p.path.clone(), tip, CONFIG_PATH.to_string());
+    if let Some(t) = config_text_cache_get(&key) {
+        return Ok(t);
+    }
+    let text = read_config_text_uncached(p)?;
+    config_text_cache_put(key, text.clone());
+    Ok(text)
+}
+
+/// The path of the landing configuration on the base.
+const CONFIG_PATH: &str = ".mason/landing.toml";
+
+/// Entries kept by [`read_config_text`]: a few projects at their current tips.
+const CONFIG_TEXT_KEPT: usize = 8;
+
+type ConfigKey = (std::path::PathBuf, String, String);
+
+static CONFIG_TEXTS: std::sync::Mutex<Vec<(ConfigKey, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn config_text_cache_get(key: &ConfigKey) -> Option<String> {
+    CONFIG_TEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, t)| t.clone())
+}
+
+fn config_text_cache_put(key: ConfigKey, text: String) {
+    let mut g = CONFIG_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    // Newest last; the oldest goes first. One repo keeps only its newest tip.
+    g.retain(|(k, _)| !(k.0 == key.0 && k.2 == key.2));
+    if g.len() >= CONFIG_TEXT_KEPT {
+        g.remove(0);
+    }
+    g.push((key, text));
+}
+
+fn read_config_text_uncached(p: &crate::config::ProjectCfg) -> Result<String, String> {
     let base = p.base_ref();
     let listed = git::run(&p.path, &["ls-tree", &base, "--", ".mason/landing.toml"])
         .map_err(|e| e.to_string())?;
@@ -977,9 +1038,11 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
         footprint,
     };
+    crate::testing_pause::on_enter(d, pid, c.task);
     {
         let mut g = d.landing.lock();
         g.verdicts.remove(&c.task);
+        g.heads.insert(c.task, head.to_string());
         let q = g.waiting.entry(pid).or_default();
         q.retain(|w| w.task != c.task);
         q.push(wait);
@@ -991,6 +1054,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     loop {
         let mut g = d.landing.lock();
         if let Some(v) = g.verdicts.remove(&c.task) {
+            g.heads.remove(&c.task);
             return Some(v);
         }
         let in_step = !d.is_shutting_down()
@@ -999,6 +1063,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
             if let Some(q) = g.waiting.get_mut(&pid) {
                 q.retain(|w| w.task != c.task);
             }
+            g.heads.remove(&c.task);
             return None;
         }
         let _ = d
@@ -1253,6 +1318,240 @@ pub fn removals_view(dir: &Path) -> String {
     s
 }
 
+/// What a red run showed, as far as a base red is judged by it: the red suites, the failing tests
+/// each named, and, for a suite that names none (lint, a build), the first error line of its output.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RedShape {
+    pub failed: BTreeSet<String>,
+    pub failing: BTreeMap<String, Vec<String>>,
+    pub errors: BTreeMap<String, String>,
+}
+
+impl RedShape {
+    pub(crate) fn of(r: &crate::suites::OverRun) -> RedShape {
+        RedShape {
+            failed: r.failed.clone(),
+            failing: r.failing.clone(),
+            errors: r
+                .failed
+                .iter()
+                .filter_map(|s| suite_error(&r.notes, s).map(|e| (s.clone(), e)))
+                .collect(),
+        }
+    }
+}
+
+/// A run of the failing suites over a subset of the batch; with no member it is the base alone
+/// (the base tip), the evidence of a base red.
+#[derive(Clone, Debug, Default)]
+pub struct BaseRun {
+    /// The members the tree held (none: the base alone).
+    pub subset: Vec<u64>,
+    /// The log prefix of the run (`b1601-r1-bis2`).
+    pub prefix: String,
+    /// The GitHub run ids its checks ran as, read from the `.remote` files beside the logs.
+    pub run_ids: Vec<String>,
+    /// Read from an earlier result kept for the same base, not run now.
+    pub cached: bool,
+    pub green: bool,
+    /// It ran to its end: not cut off at a time limit, and the network held.
+    pub finished: bool,
+    pub red: RedShape,
+}
+
+impl BaseRun {
+    fn of(
+        r: &crate::suites::OverRun,
+        subset: &[u64],
+        prefix: &str,
+        log_dir: &Path,
+        cached: bool,
+    ) -> BaseRun {
+        BaseRun {
+            subset: subset.to_vec(),
+            prefix: prefix.to_string(),
+            run_ids: run_ids_of(log_dir, prefix),
+            cached,
+            green: r.green,
+            finished: r.unfinished.is_empty() && r.timed_out.is_empty() && r.network.is_none(),
+            red: RedShape::of(r),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let how = if self.cached {
+            "an earlier result of "
+        } else {
+            ""
+        };
+        if self.run_ids.is_empty() {
+            format!("{how}run {}", self.prefix)
+        } else {
+            format!(
+                "{how}run {} (GitHub run {})",
+                self.prefix,
+                self.run_ids.join(", ")
+            )
+        }
+    }
+}
+
+/// The GitHub run ids of the checks that ran under `prefix` (`<prefix>-*.remote`, `run_id=`).
+fn run_ids_of(log_dir: &Path, prefix: &str) -> Vec<String> {
+    let start = format!("{prefix}-");
+    let mut ids: Vec<String> = std::fs::read_dir(log_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with(&start) && n.ends_with(".remote")
+        })
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("run_id=").map(|v| v.trim().to_string()))
+        })
+        .filter(|v| !v.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Does this output line state an error (rather than narrate a build)?
+fn looks_like_error(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    l.starts_with("error")
+        || l.contains("error:")
+        || l.contains("error[")
+        || l.starts_with("diff in ")
+        || l.starts_with("fail")
+        || l.starts_with("not ok")
+        || l.contains("panicked at")
+        || l.contains("failed to ")
+}
+
+/// A line with its absolute paths cut to their last two components, so the same error read on a
+/// runner (`/home/runner/work/x/x/crates/a/src/b.rs`) and on this machine is the same line.
+fn normalize_error(line: &str) -> String {
+    line.split_whitespace()
+        .map(|tok| {
+            let core = tok.trim_matches(|c: char| "\"'`,;:()".contains(c));
+            // A member's added lines move the line numbers of the same error on the base
+            // (`main.rs:337` in the batch is `main.rs:341` alone), so `:line[:col]` goes too.
+            let mut core = core;
+            while let Some((head, tail)) = core.rsplit_once(':') {
+                if tail.is_empty() || !tail.chars().all(|c| c.is_ascii_digit()) {
+                    break;
+                }
+                core = head;
+            }
+            if core.starts_with('/') {
+                let parts: Vec<&str> = core.split('/').filter(|p| !p.is_empty()).collect();
+                let keep = parts.len().saturating_sub(2);
+                parts[keep..].join("/")
+            } else if core.contains('/') || core.ends_with(".rs") {
+                core.to_string()
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The first error line of `suite`'s part of a run's notes (`<suite>: <output>`): the first line
+/// that states an error, else the last line of its output, with the lint tier's own header
+/// ("the batch is not lint clean ...") left out. `None` when the notes say nothing of the suite.
+fn suite_error(notes: &[String], suite: &str) -> Option<String> {
+    let pre = format!("{suite}:");
+    let text = notes.iter().find_map(|n| n.strip_prefix(&pre))?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("the batch is not lint clean"))
+        .collect();
+    lines
+        .iter()
+        .find(|l| looks_like_error(l))
+        .or(lines.last())
+        .map(|l| normalize_error(l))
+}
+
+/// Is `other` the batch's red: every red suite of the batch red in it, with all the batch's
+/// failing tests among its own, or for a suite that names none the same first error line. `Ok`
+/// says what matched, `Err` what did not.
+fn matches_batch_red(batch: &RedShape, other: &RedShape) -> Result<String, String> {
+    if batch.failed.is_empty() {
+        return Err("the batch's red names no suite to compare with".to_string());
+    }
+    let mut matched = vec![];
+    for s in &batch.failed {
+        if !other.failed.contains(s) {
+            return Err(format!("{s} is not red there"));
+        }
+        match batch.failing.get(s).filter(|t| !t.is_empty()) {
+            Some(tests) => {
+                let there = other.failing.get(s).map(Vec::as_slice).unwrap_or_default();
+                if let Some(t) = tests.iter().find(|t| !there.contains(t)) {
+                    return Err(format!("`{t}` of {s} fails in the batch but not there"));
+                }
+                matched.push(format!(
+                    "{s}: the same failing test(s) {}",
+                    tests.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            None => match (batch.errors.get(s), other.errors.get(s)) {
+                (Some(a), Some(b)) if a == b => {
+                    matched.push(format!("{s}: the same first error `{a}`"))
+                }
+                (a, b) => {
+                    return Err(format!(
+                        "{s} is red there with a different first error: the batch's is `{}`, that run's `{}`",
+                        a.map_or("none found", String::as_str),
+                        b.map_or("none found", String::as_str)
+                    ))
+                }
+            },
+        }
+    }
+    Ok(matched.join("; "))
+}
+
+/// Is the batch's red the base's own? Only when the latest finished run of the failing suites on
+/// the base alone (a run with no member) is red the way the batch is ([`matches_batch_red`]). A base alone
+/// that is green, or whose run never finished, or that fails another way, proves nothing: the red
+/// is the batch's. `Ok` is the evidence for the note and the freeze reason, `Err` why there is
+/// none.
+pub fn base_proof(batch: &RedShape, runs: &[BaseRun]) -> Result<String, String> {
+    let bases: Vec<&BaseRun> = runs.iter().filter(|r| r.subset.is_empty()).collect();
+    let Some(last) = bases.iter().rev().find(|r| r.finished) else {
+        return Err(if bases.is_empty() {
+            "no run of the failing suites on the base alone was made".to_string()
+        } else {
+            format!(
+                "the run of the failing suites on the base alone did not finish ({})",
+                bases
+                    .iter()
+                    .map(|r| r.label())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        });
+    };
+    let at = last.label();
+    if last.green {
+        return Err(format!(
+            "the failing suites are green on the base alone ({at})"
+        ));
+    }
+    match matches_batch_red(batch, &last.red) {
+        Ok(matched) => Ok(format!("{at}: {matched}")),
+        Err(why) => Err(format!("on the base alone ({at}): {why}")),
+    }
+}
+
 /// Why a split run came out as it did, in a line, for the batch's detail (#1568).
 fn split_why(red: bool, source: &str, notes: Option<&[String]>) -> String {
     let first = notes
@@ -1367,12 +1666,161 @@ enum Prep {
     Run(Box<SplitJob>),
 }
 
+/// How many dropped-line audits run at once across the daemon. Right after a takeover every
+/// waiting landing job audits its branch; unbounded, that was most of masond's busy time.
+const DROPPED_AUDITS_AT_ONCE: usize = 2;
+
+/// A counting semaphore that never holds a lock while a caller waits for a permit.
+struct Gate {
+    max: usize,
+    held: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// A permit of a [`Gate`], given back on drop.
+struct Permit<'a>(&'a Gate);
+
+impl Gate {
+    const fn new(max: usize) -> Gate {
+        Gate {
+            max,
+            held: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// A permit, waiting up to `wait` for one.
+    fn acquire_within(&self, wait: Duration) -> Option<Permit<'_>> {
+        let end = Instant::now() + wait;
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        while *held >= self.max {
+            let left = end.checked_duration_since(Instant::now())?;
+            held = self
+                .freed
+                .wait_timeout(held, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *held += 1;
+        Some(Permit(self))
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.held.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+static DROPPED_AUDITS: Gate = Gate::new(DROPPED_AUDITS_AT_ONCE);
+
+/// What an audit's answer depends on: the resolved tips, the declared removals and the
+/// rules. Bump `AUDIT_RULES` when the audit's logic changes, so older answers are dropped.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AuditKey {
+    repo: PathBuf,
+    head: String,
+    base: String,
+    removes: Vec<(String, String)>,
+}
+
+const AUDIT_RULES: u64 = 1;
+const AUDIT_MEMORY_MAX: usize = 512;
+
+fn audit_memory() -> &'static Mutex<HashMap<AuditKey, Vec<audit::Dropped>>> {
+    static M: std::sync::OnceLock<Mutex<HashMap<AuditKey, Vec<audit::Dropped>>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn audit_file_json(key: &AuditKey, dropped: &[audit::Dropped]) -> serde_json::Value {
+    let pairs = |v: &mut dyn Iterator<Item = (&str, &str)>| {
+        v.map(|(f, l)| serde_json::json!({"file": f, "line": l}))
+            .collect::<Vec<_>>()
+    };
+    serde_json::json!({
+        "rules": AUDIT_RULES,
+        "head": key.head,
+        "base": key.base,
+        "removes": pairs(&mut key.removes.iter().map(|(f, l)| (f.as_str(), l.as_str()))),
+        "dropped": pairs(&mut dropped.iter().map(|d| (d.file.as_str(), d.line.as_str()))),
+    })
+}
+
+/// The persisted answer in `dir`, if it was made for exactly `key`.
+fn read_audit_file(dir: &Path, key: &AuditKey) -> Option<Vec<audit::Dropped>> {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("dropped-audit.json")).ok()?)
+            .ok()?;
+    let list = |k: &str| -> Option<Vec<(String, String)>> {
+        v[k].as_array()?
+            .iter()
+            .map(|r| {
+                Some((
+                    r["file"].as_str()?.to_string(),
+                    r["line"].as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    };
+    let same = v["rules"].as_u64() == Some(AUDIT_RULES)
+        && v["head"].as_str() == Some(key.head.as_str())
+        && v["base"].as_str() == Some(key.base.as_str())
+        && list("removes")? == key.removes;
+    same.then(|| {
+        list("dropped").map(|l| {
+            l.into_iter()
+                .map(|(file, line)| audit::Dropped { file, line })
+                .collect()
+        })
+    })?
+}
+
+fn write_audit_file(dir: &Path, key: &AuditKey, dropped: &[audit::Dropped]) {
+    if !dir.is_dir() {
+        return;
+    }
+    let tmp = dir.join(format!("dropped-audit.json.{}.tmp", std::process::id()));
+    let text = audit_file_json(key, dropped).to_string();
+    if std::fs::write(&tmp, text).is_ok()
+        && std::fs::rename(&tmp, dir.join("dropped-audit.json")).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn resolve_commit(repo: &Path, rev: &str) -> Result<String, git::GitError> {
+    git::run(
+        repo,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )
+}
+
 /// The lines the base landed that each merge of it into the task's branch lost, less what
-/// the task declares under `removes` (decision 0117).
+/// the task declares under `removes` (decision 0117). At most [`DROPPED_AUDITS_AT_ONCE`] run
+/// at once; an answer already known for the same tips and removals is not worked out again.
 fn dropped_in_merges(c: &Ctx, removes: &[Removal]) -> Result<Vec<audit::Dropped>, String> {
     let (repo, base_ref) = (&c.project.path, c.project.base_ref());
+    let dir = c.d.task_dir(c.task);
     crate::jobs::wait_out_environment(c, "auditing the task's merges with the base", || {
-        dropped_in_branch(repo, &base_ref, &c.branch, removes)
+        dropped_audited(repo, &base_ref, &c.branch, removes, Some(&dir), || {
+            // Waiting holds no lock, and ends when the daemon stops or the step is superseded
+            // (the caller's wait then says so).
+            loop {
+                if let Some(p) = DROPPED_AUDITS.acquire_within(Duration::from_millis(500)) {
+                    return Ok(p);
+                }
+                if !crate::jobs::step_open(c) {
+                    return Err(git::GitError {
+                        args: vec!["dropped-line audit".into()],
+                        code: None,
+                        stderr: "waiting for an audit slot".into(),
+                        timed_out: true,
+                    });
+                }
+            }
+        })
     })
 }
 
@@ -1384,6 +1832,65 @@ pub fn dropped_in_branch(
     branch: &str,
     removes: &[Removal],
 ) -> Result<Vec<audit::Dropped>, git::GitError> {
+    dropped_audited(repo, base_ref, branch, removes, None, || Ok(()))
+}
+
+/// The audit's answer is a pure function of the two commits' histories and `removes`, so it
+/// is kept by their resolved ids (never by ref name): in memory, and in `dir` so a takeover
+/// finds it. Only successful answers are kept. `permit` is taken only when the audit must
+/// run, and held for its length.
+fn dropped_audited<P>(
+    repo: &Path,
+    base_ref: &str,
+    branch: &str,
+    removes: &[Removal],
+    dir: Option<&Path>,
+    permit: impl FnOnce() -> Result<P, git::GitError>,
+) -> Result<Vec<audit::Dropped>, git::GitError> {
+    let (head, base) = (
+        resolve_commit(repo, branch)?,
+        resolve_commit(repo, base_ref)?,
+    );
+    let key = AuditKey {
+        repo: repo.to_path_buf(),
+        head,
+        base,
+        removes: removes
+            .iter()
+            .map(|r| (r.file.clone(), r.line.clone()))
+            .collect(),
+    };
+    let known = audit_memory()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+        .or_else(|| dir.and_then(|d| read_audit_file(d, &key)));
+    if let Some(found) = known {
+        return Ok(found);
+    }
+    let _held = permit()?;
+    let found = dropped_in_branch_uncached(repo, &key.base, &key.head, removes)?;
+    {
+        let mut m = audit_memory().lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= AUDIT_MEMORY_MAX {
+            m.clear();
+        }
+        m.insert(key.clone(), found.clone());
+    }
+    if let Some(d) = dir {
+        write_audit_file(d, &key, &found);
+    }
+    Ok(found)
+}
+
+fn dropped_in_branch_uncached(
+    repo: &std::path::Path,
+    base_ref: &str,
+    branch: &str,
+    removes: &[Removal],
+) -> Result<Vec<audit::Dropped>, git::GitError> {
+    let reader = audit::FileReader::new(repo);
     let revs = git::run(
         repo,
         &[
@@ -1416,7 +1923,8 @@ pub fn dropped_in_branch(
                 continue;
             }
             let mb = git::run(repo, &["merge-base", p1, b])?;
-            for d in audit::audit_since(
+            for d in audit::audit_since_with(
+                &reader,
                 repo,
                 &mb,
                 b,
@@ -1549,9 +2057,64 @@ fn check_append_only(c: &Ctx) -> Option<Verdict> {
     }
 }
 
+/// A running or waiting task has a fixed head. Otherwise use only an accepted submission,
+/// never a branch tip that may already contain new development.
+pub(crate) fn submitted_head(d: &Daemon, task: TaskId) -> Option<String> {
+    d.landing
+        .head_of(task)
+        .or_else(|| {
+            let bytes = std::fs::read(d.task_dir(task).join("change.json")).ok()?;
+            let change: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            Some(change["head"].as_str()?.to_owned())
+        })
+        .filter(|h| !h.trim().is_empty())
+}
+
+pub(crate) fn force_status(
+    d: &Daemon,
+    task: TaskId,
+    now: u64,
+) -> Option<(mason_store::ForceMark, &'static str, Option<u64>)> {
+    let mark = d.store.force_mark(task.0).ok()??;
+    let (state, left) = match mark.expires_at {
+        Some(end) if end <= now => ("expired", None),
+        Some(end) if submitted_head(d, task).is_some_and(|h| mark.live_for(&h, now)) => {
+            ("live", Some(end - now))
+        }
+        _ => ("stale", None),
+    };
+    Some((mark, state, left))
+}
+
+pub(crate) fn force_stop(d: &Daemon, task: TaskId) -> bool {
+    d.store.landing_flag(task.0).ok().flatten().as_deref() == Some("force")
+        && submitted_head(d, task).is_some_and(|head| forced_at(d, task, &head))
+}
+
+/// Is the task forced at the head it waits with? A mark that is bound to another head, has
+/// expired or predates the binding does not count (#2391).
+fn forced_at(d: &Daemon, task: TaskId, head: &str) -> bool {
+    d.store.force_for(task.0, head, now_ms()).unwrap_or(false)
+}
+
+/// The landing flag of a waiting task: a `force` mark that does not count is dropped and read
+/// as no flag.
+fn flag_of(d: &Daemon, w: &Wait) -> Option<String> {
+    let flag = d.store.landing_flag(w.task.0).ok().flatten();
+    if flag.as_deref() == Some("force") && !forced_at(d, w.task, &w.head) {
+        let _ = d.store.clear_force(w.task.0, Some((&w.head, now_ms())));
+        return None;
+    }
+    flag
+}
+
 fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
     if matches!(v, Verdict::Landed | Verdict::FixedForward(_)) {
         let _ = crate::proposals::file_follow_up(d, task);
+    }
+    // A task that leaves landing without landing keeps no force mark (#2391).
+    if !matches!(v, Verdict::Landed | Verdict::Held) {
+        let _ = d.store.clear_force(task.0, None);
     }
     {
         let mut g = d.landing.lock();
@@ -1639,6 +2202,7 @@ fn coordinate(
         }
     }
     release_finished_integration(&d, pid);
+    crate::testing_pause::refresh(&d, pid);
     d.crash.panic_point("coordinator");
     let seen = d.landing.lock().gen;
     let (queue_len, wait) = form_and_start(&d, pid, last);
@@ -1989,7 +2553,7 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
     for w in &waiting {
-        let flag = d.store.landing_flag(w.task.0).ok().flatten();
+        let flag = flag_of(d, w);
         let alone = match flag.as_deref() {
             Some("force") => true,
             Some("now" | crate::suites::LAND_NOW_RUNNING) => {
@@ -2345,12 +2909,10 @@ fn form_and_start(
         .freezes()
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
-    let flag = |t: TaskId| d.store.landing_flag(t.0).ok().flatten();
-
     let mut normal: Vec<Candidate> = vec![];
     let mut singles: Vec<(Wait, String)> = vec![];
     for w in &waiting {
-        match flag(w.task).as_deref() {
+        match flag_of(d, w).as_deref() {
             Some("force") => singles.push((w.clone(), "force".to_string())),
             // Land now (also when pressed while the task was in a batch that did not land it)
             // gets a batch of its own without waiting for the window, but not past a freeze.
@@ -2784,6 +3346,7 @@ fn run_batch(
                     whole_pending: Default::default(),
                     whole_cover: Default::default(),
                     interacts: Default::default(),
+                    probe_runs: Default::default(),
                     sub_notes: Default::default(),
                     ci_red_first: Default::default(),
                     redispatched: Mutex::new(None),
@@ -3045,6 +3608,10 @@ struct Runner {
     /// (the interaction of two halves that were each green): each with the tasks it breaks it
     /// with. Read by `settle_pin` for the message the task is sent back with.
     interacts: Mutex<HashMap<u64, Vec<u64>>>,
+    /// The runs the search in hand made, oldest first, each with the members it held: the runs of
+    /// the base alone (no member) are the only evidence a base red may rest on ([`base_proof`]),
+    /// and the single members' runs say which of them the batch's red is on.
+    probe_runs: Mutex<Vec<BaseRun>>,
     /// What each sub-batch of a split ran and decided (probe of the red test(s), finish of what
     /// the red round had not proven, landed early), for the batch's note.
     sub_notes: Mutex<Vec<String>>,
@@ -3199,6 +3766,9 @@ enum Settled {
     Parked(String),
     /// A base red: why nothing lands.
     Base(String),
+    /// The search said "the base's own" but no run of the base alone shows it: the red is the
+    /// batch's, nothing is frozen, and the ladder goes on to its next rung. The reason.
+    Inconclusive(String),
 }
 
 struct Parked {
@@ -3695,10 +4265,17 @@ impl Runner {
                         deferred.push(t.id);
                     }
                 }
-                note = "stopped for an update; its run results are kept for the next batch over the same base and task heads".to_string();
-                self.say(&format!(
-                    "waiting to land again (batch #{batch_id} stopped for an update; its results are kept)"
-                ));
+                if self.forced() {
+                    note = "a member was forced by the owner: the batch stopped and its tasks are queued again; the forced one lands alone".to_string();
+                    self.say(&format!(
+                        "waiting to land again (batch #{batch_id} stopped: a member was forced)"
+                    ));
+                } else {
+                    note = "stopped for an update; its run results are kept for the next batch over the same base and task heads".to_string();
+                    self.say(&format!(
+                        "waiting to land again (batch #{batch_id} stopped for an update; its results are kept)"
+                    ));
+                }
                 break $l Ok(());
             }};
         }
@@ -4111,7 +4688,7 @@ impl Runner {
             );
             // The batches behind may build on this tree from here on; a forced one is never
             // verified, so nothing is built on it.
-            if !force && !self.forced() {
+            if !force {
                 self.link.set_tip(Tip::Verifying(asm.head.clone()));
                 d.landing.wake();
             }
@@ -4171,6 +4748,11 @@ impl Runner {
             red_tests::record(&d.store, batch_id, &vr.test_report, TestRun::Round);
             if d.is_shutting_down() {
                 return;
+            }
+            if self.forced() || self.yielded.load(std::sync::atomic::Ordering::SeqCst) {
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                yield_batch!('outer);
             }
             // The reopened batch's first verification is over: nothing after it reuses a green.
             d.landing.lock().green_reuse.remove(&batch_id);
@@ -4453,6 +5035,11 @@ impl Runner {
                                         self.raise_base(&why, &vr, batch_id, &log_dir);
                                         break 'outer Err(why);
                                     }
+                                    Settled::Inconclusive(why) => {
+                                        self.say(&why);
+                                        fix_notes.push(why);
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -4495,8 +5082,10 @@ impl Runner {
                     // after the rerun: the base is checked for the same before any task is
                     // blamed, and where it is red there too, or cannot be checked, the batch
                     // waits instead of parking innocent tasks.
-                    if matches!(rung, Rung::BlameByImpact | Rung::Bisect)
-                        && !env_checked
+                    if matches!(
+                        rung,
+                        Rung::BlameByAuthor | Rung::BlameByImpact | Rung::Bisect
+                    ) && !env_checked
                         && !floor
                         && active.len() > 1
                         && env_build_red(&vr)
@@ -4555,7 +5144,11 @@ impl Runner {
                     // with no job failing for a reason of the change, and did so again on the
                     // rerun, has verified nothing: no task is blamed and nothing is searched.
                     // The batch is held with an alert, as for a build failure of the machine's.
-                    if matches!(rung, Rung::BlameByImpact | Rung::Bisect) && !floor {
+                    if matches!(
+                        rung,
+                        Rung::BlameByAuthor | Rung::BlameByImpact | Rung::Bisect
+                    ) && !floor
+                    {
                         let infra = self
                             .ci_infra
                             .lock()
@@ -4752,9 +5345,110 @@ impl Runner {
                                     self.raise_base(&why, &vr, batch_id, &log_dir);
                                     break 'outer Err(why);
                                 }
+                                Settled::Inconclusive(why) => {
+                                    self.say(&why);
+                                    fix_notes.push(why);
+                                    continue;
+                                }
                             }
                         }
-                        Rung::BlameByImpact | Rung::Bisect if timeout_only => {}
+                        Rung::BlameByAuthor | Rung::BlameByImpact | Rung::Bisect
+                            if timeout_only => {}
+                        Rung::BlameByAuthor => {
+                            // Every failing test added by one member: no run says more (#2875
+                            // follow-up, decision 2625). Anything less exact falls through.
+                            if floor
+                                || !vr.unfinished.is_empty()
+                                || !vr.timed_out.is_empty()
+                                || vr.failed.is_empty()
+                                || !vr
+                                    .failed
+                                    .iter()
+                                    .all(|s| vr.failing.get(s).is_some_and(|t| !t.is_empty()))
+                            {
+                                continue;
+                            }
+                            let Some(authors) =
+                                self.blame_by_author(&vr, &active, &int_wt, &asm.base_tip)
+                            else {
+                                continue;
+                            };
+                            let blamed: Vec<u64> = authors.keys().copied().collect();
+                            for (task, found) in &authors {
+                                let mut mine = BTreeMap::<String, Vec<String>>::new();
+                                for a in found {
+                                    mine.entry(a.suite.clone())
+                                        .or_default()
+                                        .push(a.test.clone());
+                                }
+                                red_tests::suspects(
+                                    &d.store,
+                                    batch_id,
+                                    &mine,
+                                    mine.keys()
+                                        .map(|suite| {
+                                            (
+                                                suite.clone(),
+                                                vec![mason_protocol::RedTestSuspect {
+                                                    task: *task,
+                                                    reason: format!(
+                                                        "authorship: its diff adds {}",
+                                                        found
+                                                            .iter()
+                                                            .filter(|a| &a.suite == suite)
+                                                            .map(|a| a.file.as_str())
+                                                            .collect::<BTreeSet<_>>()
+                                                            .into_iter()
+                                                            .collect::<Vec<_>>()
+                                                            .join(", ")
+                                                    ),
+                                                }],
+                                            )
+                                        })
+                                        .collect(),
+                                );
+                                red_tests::park_authored(&d.store, batch_id, &mine, *task);
+                            }
+                            self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
+                            let n = parked.len();
+                            for p in &mut parked[n - blamed.len()..] {
+                                let found = &authors[&p.task];
+                                let lines: Vec<String> = found
+                                    .iter()
+                                    .map(|a| {
+                                        let why = vr
+                                            .test_report
+                                            .reds
+                                            .iter()
+                                            .find(|r| r.suite == a.suite && r.name == a.test)
+                                            .map_or(String::new(), |r| {
+                                                format!(": {}", r.first_failure_line)
+                                            });
+                                        format!("{} ({}){why}", a.test, a.file)
+                                    })
+                                    .collect();
+                                p.reason = format!(
+                                    "red in batch #{batch_id}: its own new test(s) fail: {}",
+                                    found
+                                        .iter()
+                                        .map(|a| a.test.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                );
+                                p.feedback = format!(
+                                    "Your change adds test(s) that fail in the batch (#{batch_id}); no other member touches them, so the batch was not split to find you.\n{}\n\n{}",
+                                    lines.join("\n"),
+                                    vr.notes.join("\n")
+                                );
+                            }
+                            note = format!(
+                                "{} blamed by authorship: {} (added by it; no split run was needed)",
+                                blamed.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(", "),
+                                authors.values().flatten().map(|a| a.test.as_str()).collect::<Vec<_>>().join(", ")
+                            );
+                            split_note = note.clone();
+                            continue 'outer;
+                        }
                         Rung::RerunFailed => {
                             let again: Vec<String> = vr.failed.iter().cloned().collect();
                             // A red floor is rerun as the floor, a build, not as the whole
@@ -4763,8 +5457,11 @@ impl Runner {
                             // The red run named its failing tests: rerun just those first,
                             // one at a time, so a red that came from load shows as green. Still
                             // red is a product red, and the ladder goes on to the search. Green
-                            // is confirmed by the whole rerun below: nothing lands on a
-                            // filtered run alone.
+                            // is confirmed by the rerun below: nothing lands on a filtered
+                            // run alone. That rerun is of the test binaries that held the
+                            // failing tests when the first run reached its end and the logs
+                            // name them (#2875, decision 2625), else the whole suite.
+                            let mut alone_green = false;
                             if !floor
                                 && !vr.failed.iter().any(|s| definition_impact.whole(s))
                                 && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing)
@@ -4794,30 +5491,70 @@ impl Runner {
                                 if !r1.green {
                                     continue;
                                 }
+                                alone_green = true;
                             }
                             self.real_ci_red
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
                             self.floor_red
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
-                            let r2 = self.verify_kept(
-                                &def,
-                                &rerun,
-                                &int_wt,
-                                &asm.base_tip,
-                                &log_dir,
-                                &format!("b{batch_id}-r{rounds}x"),
-                                &run_key,
-                                &format!("rerun|{}", rerun.join(",")),
-                            );
+                            let narrow = if alone_green {
+                                self.narrow_rerun(&def, &vr, &log_dir)
+                            } else {
+                                None
+                            };
+                            let r2 = match &narrow {
+                                Some(n) => {
+                                    self.say(&format!(
+                                        "batch #{batch_id}: the failing tests pass alone; rerunning {} test binary(ies) ({}) instead of the whole suite",
+                                        n.binaries,
+                                        n.flags.join("; ")
+                                    ));
+                                    *self.cut_rest.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        n.cut.clone();
+                                    let _cut_guard = CutGuard(&self.cut_rest);
+                                    self.verify_kept(
+                                        &n.def,
+                                        &rerun,
+                                        &int_wt,
+                                        &asm.base_tip,
+                                        &log_dir,
+                                        &format!("b{batch_id}-r{rounds}xb"),
+                                        &run_key,
+                                        &format!(
+                                            "rerun-bin|{}|{}",
+                                            rerun.join(","),
+                                            n.flags.join(";")
+                                        ),
+                                    )
+                                }
+                                None => self.verify_kept(
+                                    &def,
+                                    &rerun,
+                                    &int_wt,
+                                    &asm.base_tip,
+                                    &log_dir,
+                                    &format!("b{batch_id}-r{rounds}x"),
+                                    &run_key,
+                                    &format!("rerun|{}", rerun.join(",")),
+                                ),
+                            };
                             red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
                             if r2.green {
-                                note = format!(
-                                    "{} was red once and green on a rerun",
-                                    again.join(", ")
-                                );
+                                note = match &narrow {
+                                    Some(n) => format!(
+                                        "{} was red once and green on rerun of binaries: rerun of {} binary(ies) ({}); every other test binary of run b{batch_id}-r{rounds} passed on this tree and is credited",
+                                        again.join(", "),
+                                        n.binaries,
+                                        n.flags.join("; ")
+                                    ),
+                                    None => format!(
+                                        "{} was red once and green on a rerun",
+                                        again.join(", ")
+                                    ),
+                                };
                                 // Which jobs were infrastructure, for the batch note.
                                 let judged: Vec<&String> =
                                     vr.notes.iter().filter(|n| n.ends_with(", rerun")).collect();
@@ -4848,7 +5585,8 @@ impl Runner {
                             {
                                 continue;
                             }
-                            // A reopened batch has the same attempt budget as the original.
+                            // A reopened batch has the same budgets as the original: the
+                            // markers of its successful repairs and its failed-attempt file.
                             while fix_attempts < self.cfg.fix_attempts
                                 && log_dir
                                     .join(format!("fix-attempt-{}", fix_attempts + 1))
@@ -4857,6 +5595,24 @@ impl Runner {
                                 fix_attempts += 1;
                             }
                             if fix_attempts >= self.cfg.fix_attempts {
+                                continue;
+                            }
+                            // Failed attempts use their own budget, and none is retried on the
+                            // red it already failed on.
+                            let failed_before = crate::fixagent::failures(&log_dir);
+                            let signature = crate::fixagent::signature(&vr.failed, &vr.failing);
+                            if failed_before.len() >= self.cfg.fix_failures {
+                                fix_notes.push(format!(
+                                    "fix-forward skipped ({} failed attempts, the fix_failures cap)",
+                                    failed_before.len()
+                                ));
+                                continue;
+                            }
+                            if failed_before.iter().any(|(_, s)| *s == signature) {
+                                fix_notes.push(
+                                    "fix-forward skipped (an attempt already failed on this red)"
+                                        .to_string(),
+                                );
                                 continue;
                             }
                             if !floor {
@@ -4871,7 +5627,18 @@ impl Runner {
                                 }
                                 match at_base {
                                     Ok(Some(true)) => {
-                                        let why = format!("batch #{batch_id}: the failing checks are red on the base alone");
+                                        let evidence = base_proof(
+                                            &RedShape::of(&vr),
+                                            &self
+                                                .probe_runs
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()),
+                                        )
+                                        .unwrap_or_else(|_| {
+                                            "the base's own CI run shows the failing jobs red"
+                                                .to_string()
+                                        });
+                                        let why = format!("batch #{batch_id}: the failing checks are red on the base alone; evidence: {evidence}");
                                         self.raise_base(&why, &vr, batch_id, &log_dir);
                                         break 'outer Err(why);
                                     }
@@ -4880,19 +5647,16 @@ impl Runner {
                                     Err(e) => break 'outer Err(e),
                                 }
                             }
-                            while fix_attempts < self.cfg.fix_attempts {
-                                fix_attempts += 1;
-                                let prefix = format!("b{batch_id}-r{rounds}-fix{fix_attempts}");
-                                let marker = log_dir.join(format!("fix-attempt-{fix_attempts}"));
-                                if let Err(e) = std::fs::OpenOptions::new()
-                                    .write(true)
-                                    .create_new(true)
-                                    .open(marker)
-                                {
+                            'attempt: {
+                                // Every attempt has its own number; `fix_attempts` counts the
+                                // successful ones only.
+                                let number = fix_attempts + failed_before.len() + 1;
+                                let prefix = format!("b{batch_id}-r{rounds}-fix{number}");
+                                if let Err(e) = crate::fixagent::begin(&log_dir, &signature) {
                                     self.say(&format!(
                                         "could not reserve fix-forward attempt: {e}"
                                     ));
-                                    break;
+                                    break 'attempt;
                                 }
                                 self.record(
                                     batch_id, "fixing", &landed, &parked, &note, &asm.head, false,
@@ -4905,6 +5669,21 @@ impl Runner {
                                     Ok(head) => ("fixed", head.as_str()),
                                     Err(failure) => failure.result(),
                                 };
+                                crate::fixagent::finish(
+                                    &log_dir,
+                                    &signature,
+                                    repair.as_ref().err().map(|_| outcome),
+                                );
+                                if repair.is_ok() {
+                                    fix_attempts += 1;
+                                    let marker =
+                                        log_dir.join(format!("fix-attempt-{fix_attempts}"));
+                                    if let Err(e) = std::fs::write(marker, &signature) {
+                                        self.say(&format!(
+                                            "could not remember fix-forward attempt: {e}"
+                                        ));
+                                    }
+                                }
                                 crate::fixagent::record(
                                     d,
                                     crate::fixagent::Record {
@@ -4912,7 +5691,7 @@ impl Runner {
                                         batch: batch_id,
                                         project: &p.id,
                                         round: rounds,
-                                        attempt: fix_attempts,
+                                        attempt: number,
                                         outcome,
                                         detail,
                                     },
@@ -4924,12 +5703,25 @@ impl Runner {
                                     .chars()
                                     .take(1000)
                                     .collect();
-                                fix_notes.push(format!("fix-forward {outcome} ({one_line})"));
+                                let budget = if repair.is_ok() {
+                                    format!(
+                                        "counted against fix_attempts, {} of {}",
+                                        fix_attempts, self.cfg.fix_attempts
+                                    )
+                                } else {
+                                    format!(
+                                        "failed: counted against fix_failures, {} of {}, not against fix_attempts",
+                                        failed_before.len() + 1,
+                                        self.cfg.fix_failures
+                                    )
+                                };
+                                fix_notes
+                                    .push(format!("fix-forward {outcome} ({one_line}) [{budget}]"));
                                 if let Ok(head) = repair {
                                     asm.head = head.clone();
                                     round_fix = Some(head);
                                     resolved = true;
-                                    break;
+                                    break 'attempt;
                                 }
                                 if let Err(e) =
                                     crate::fixagent::restore(&int_wt, &int_branch, &asm.head)
@@ -5006,7 +5798,16 @@ impl Runner {
                                     rounds,
                                     None,
                                     &vr.failed.iter().cloned().collect::<Vec<_>>(),
-                                    None,
+                                    // The red run named its failing tests: each subset runs
+                                    // just those, as a bisect does, not the red suites whole.
+                                    (!floor
+                                        && !vr.failed.iter().any(|s| definition_impact.whole(s))
+                                        && crate::suites::can_run_alone(
+                                            &def,
+                                            &vr.failed,
+                                            &vr.failing,
+                                        ))
+                                    .then_some(&vr.failing),
                                     None,
                                     None,
                                     None,
@@ -5180,6 +5981,11 @@ impl Runner {
                                 Settled::Base(why) => {
                                     self.raise_base(&why, &vr, batch_id, &log_dir);
                                     break 'outer Err(why);
+                                }
+                                Settled::Inconclusive(why) => {
+                                    self.say(&why);
+                                    fix_notes.push(why);
+                                    continue;
                                 }
                             }
                         }
@@ -5398,7 +6204,7 @@ impl Runner {
             let owed_moved = std::cell::RefCell::new(BTreeSet::<String>::new());
             let fixed_forward = round_fix.is_some();
             let verify_moved = |moved: &[String]| -> bool {
-                if force || self.forced() {
+                if force {
                     return true;
                 }
                 let outside = self.cfg.mode.uses_candidate_ref();
@@ -5590,6 +6396,12 @@ impl Runner {
                 ok
             };
             crate::batch_progress::set_promote(batch_id, chase_start(crate::daemon::now_ms()));
+            // A late press can arrive after the last suite or while waiting for promotion.
+            if self.forced() || (force && self.forced_members().is_empty()) {
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                yield_batch!('outer);
+            }
             if self.cfg.mode.uses_pr() && !force {
                 let end = self.finish_pr(&batch, &int_wt);
                 match end {
@@ -5823,7 +6635,9 @@ impl Runner {
         } else {
             format!("{final_note}; {}", sub_notes.join("; "))
         };
-        let final_note = if self.kind == "solo" && !landed.is_empty() {
+        let final_note = if force && !landed.is_empty() {
+            format!("force: landed without verification; {final_note}")
+        } else if self.kind == "solo" && !landed.is_empty() {
             format!("{LANDED_ALONE}; {final_note}")
         } else {
             final_note
@@ -6800,12 +7614,38 @@ impl Runner {
         }
     }
 
-    /// Is any member of the batch forced? Read live, as the owner may press Force while the
-    /// batch is already verifying; the batch then lands as a forced one would.
-    fn forced(&self) -> bool {
-        self.member_tasks
+    /// The members that are forced at the head they joined with. Read live, as the owner may
+    /// press Force while the batch is already verifying.
+    fn forced_members(&self) -> Vec<TaskId> {
+        self.waits
             .iter()
-            .any(|t| self.d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
+            .filter(|w| self.member_tasks.contains(&w.task) && forced_at(&self.d, w.task, &w.head))
+            .map(|w| w.task)
+            .collect()
+    }
+
+    /// What a verification gives when a member was forced under it: nothing counts, and the
+    /// batch yields at the next boundary so its members queue again.
+    fn forced_out(&self) -> crate::suites::OverRun {
+        self.yielded
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::suites::OverRun {
+            green: false,
+            failed: BTreeSet::new(),
+            notes: vec![format!(
+                "a member was forced by the owner: this batch stops and queues its tasks again; the forced one lands alone, the rest are verified in a new batch (tasks {:?})",
+                self.forced_members().iter().map(|t| t.0).collect::<Vec<_>>()
+            )],
+            failing: Default::default(),
+            ..Default::default()
+        }
+    }
+
+    /// Is a member forced while this batch is not a `force` one? Force does not spread: the
+    /// batch stops where it is and queues its members again, and the forced one then lands
+    /// alone in a batch of its own (#2391).
+    fn forced(&self) -> bool {
+        self.kind != "force" && !self.forced_members().is_empty()
     }
 
     fn verify(
@@ -6834,8 +7674,11 @@ impl Runner {
             .clear();
         *self.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Force lands past verification, CI included.
-        if self.kind == "force" || self.forced() {
+        if self.kind == "force" {
             return green();
+        }
+        if self.forced() {
+            return self.forced_out();
         }
         // Nothing run on a superseded stack counts: do not wait for slots to run it.
         if self.superseded().is_some() {
@@ -6887,21 +7730,30 @@ impl Runner {
                 ..Default::default()
             };
         }
+        // The lint tier's suites just ran, judged by their exit status. Run again through the
+        // suites' own judge, `lint` (whose pass pattern a clean run never matches) read as
+        // "proved nothing": red on a base that was green (batch #1601, 2026-12-15).
+        let rest: Vec<String> = {
+            let tier = self.cfg.tier("lint").map(|t| t.suites.clone());
+            suites
+                .iter()
+                .filter(|s| !tier.as_ref().is_some_and(|t| t.contains(s)))
+                .cloned()
+                .collect()
+        };
         let mut r = if focused {
             green()
         } else {
-            self.run_local(def, suites, wt, base, log_dir, prefix)
+            self.run_local(def, &rest, wt, base, log_dir, prefix)
         };
         // Land now stopped the tests (kept: the freeze, the merge and the build floor); what it
         // stopped is owed after the merge. What lands must still build.
         let land_now = self.land_now();
         // Forced while it ran: the suites were stopped, and nothing else is run.
         if self.forced() {
-            r.green = true;
-            r.failed.clear();
-            r.notes
-                .push("forced by the owner: landing without verification".into());
-            return r;
+            let mut out = self.forced_out();
+            out.notes.splice(0..0, r.notes);
+            return out;
         }
         if !r.green {
             return r;
@@ -8222,7 +9074,7 @@ impl Runner {
     /// was withdrawn before it ran (#2536), recorded as stopped like a run cut short.
     fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
         let why = if self.forced() {
-            "force by the owner: the batch goes to promotion"
+            "force by the owner: requeue for separate verification"
         } else {
             "land now by the owner: the remaining tests run after the merge"
         };
@@ -8345,7 +9197,8 @@ impl Runner {
     /// An update is waiting to take over: a batch between runs stops at the next boundary
     /// with its results kept (s705).
     fn yield_now(&self) -> bool {
-        if self.d.landing.holds_batch_work(self.pid) {
+        // A forced member also ends the batch here: it queues again and the member lands alone.
+        if self.forced() || self.d.landing.holds_batch_work(self.pid) {
             self.yielded
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             true
@@ -8428,8 +9281,9 @@ impl Runner {
         {
             return;
         }
-        // Runs stopped because the batch ahead did not hold proved nothing.
-        if self.superseded().is_some() {
+        // Runs stopped because the batch ahead did not hold proved nothing; nor do runs stopped
+        // because a member was forced.
+        if self.superseded().is_some() || self.forced() {
             return;
         }
         let mut test_report = r.test_report.clone();
@@ -10156,6 +11010,10 @@ impl Runner {
             "batch #{batch_id}: checking the failing checks on the base before fix-forward"
         ));
         read(&["checkout", "--detach", "--force", &asm.base_tip])?;
+        self.probe_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let reading = self.with_red_evidence(|| {
             let result = if self.lint_only_red(&failed) {
                 self.lint_checks(def, wt, log_dir, &prefix)
@@ -10193,17 +11051,23 @@ impl Runner {
             if !result.unfinished.is_empty() && result.failing.is_empty() {
                 return None;
             }
-            // A different named failure proves nothing about this batch's red.
-            Some(result.failed.iter().any(|suite| {
-                let Some(names) = red.failing.get(suite) else {
-                    return red.failed.contains(suite)
-                        || mapped.as_ref().is_some_and(|m| m.contains(suite));
-                };
-                result
-                    .failing
-                    .get(suite)
-                    .is_some_and(|tests| names.iter().any(|name| tests.contains(name)))
-            }))
+            // Red on the base alone is the batch's red only when it is the same red: the same
+            // failing tests, or for a suite that names none the same first error line (a different
+            // failure proves nothing about this batch's red).
+            let run = BaseRun::of(&result, &[], &prefix, log_dir, false);
+            let same = base_proof(&RedShape::of(red), std::slice::from_ref(&run)).is_ok()
+                || (mapped.is_some()
+                    && run.finished
+                    && result.failed.iter().any(|suite| {
+                        red.failing.get(suite).is_some_and(|names| {
+                            result
+                                .failing
+                                .get(suite)
+                                .is_some_and(|tests| names.iter().any(|name| tests.contains(name)))
+                        })
+                    }));
+            self.note_probe_run(run);
+            Some(same)
         });
         crate::fixagent::restore(wt, batch.int_branch, &asm.head)?;
         Ok(reading)
@@ -10338,6 +11202,14 @@ impl Runner {
             }
             Ok(head)
         })
+    }
+
+    /// Keep a run of the failing suites on the base alone: what a base red is proven by.
+    fn note_probe_run(&self, run: BaseRun) {
+        self.probe_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(run);
     }
 
     /// True when the red is on the lint tier alone: every failed suite is one of its suites
@@ -10540,6 +11412,10 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.probe_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.sub_notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -10711,6 +11587,13 @@ impl Runner {
                     "batch #{batch_id} is red: reusing an earlier run of {} task(s)",
                     subset.len()
                 ));
+                self.note_probe_run(BaseRun::of(
+                    &r,
+                    subset,
+                    &format!("b{batch_id}-r{rounds}-bis{}", *tried),
+                    log_dir,
+                    true,
+                ));
                 if r.green {
                     mark_green(subset, &a);
                 }
@@ -10774,13 +11657,16 @@ impl Runner {
                 Some(r) if r.green || !r.failing.is_empty() => r,
                 _ => match mapped {
                     Some(m) => self.run_local(def, m, &j.wt, &j.a.base_tip, log_dir, &j.prefix),
+                    // Red on lint only (#2039): a subset needs only the lint tier to tell, the
+                    // base alone too. It ran the lint suite once more through the suites' own
+                    // judge, whose pattern a clean lint never matches: a green base read red
+                    // (batch #1601, 2026-12-15).
+                    None if lint_only => self.lint_checks(def, &j.wt, log_dir, &j.prefix),
                     // The base alone (`plan::pin` asks when every task was red alone): a base
                     // has no diff to select suites by, so it runs the ones that were red.
                     None if j.subset.is_empty() => {
                         self.verify(def, failed, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
                     }
-                    // Red on lint only (#2039): a subset needs only the lint tier to tell.
-                    None if lint_only => self.lint_checks(def, &j.wt, log_dir, &j.prefix),
                     None => {
                         let s = probe_set(j);
                         self.verify(def, &s, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
@@ -10818,6 +11704,7 @@ impl Runner {
                 ));
                 let again = match mapped {
                     Some(m) => self.run_local(def, m, &j.wt, &j.a.base_tip, log_dir, &j.prefix),
+                    None if lint_only => self.lint_checks(def, &j.wt, log_dir, &j.prefix),
                     None if j.subset.is_empty() => {
                         self.verify(def, failed, &j.wt, &j.a.base_tip, log_dir, &j.prefix)
                     }
@@ -10852,6 +11739,7 @@ impl Runner {
                 r
             };
             self.keep_run(&j.a.base_tip, &j.run_key, &j.run_filter, &r);
+            self.note_probe_run(BaseRun::of(&r, &j.subset, &j.prefix, log_dir, false));
             // A run that went the whole way green.
             if r.green && mapped.is_none() {
                 mark_green(&j.subset, &j.a);
@@ -11344,6 +12232,104 @@ impl Runner {
             .is_some()
     }
 
+    /// The rerun of only the test binaries that held the failing tests (#2875): for every red
+    /// suite, a cargo suite whose first run reached its end (no time-out, not stopping at its
+    /// first failing binary, so the other binaries ran and passed) and whose logs name the
+    /// binary of each failing test. `None` for anything else: the whole suite reruns.
+    fn narrow_rerun(
+        &self,
+        def: &mason_definition::Definition,
+        vr: &crate::suites::OverRun,
+        log_dir: &Path,
+    ) -> Option<NarrowRerun> {
+        if vr.failed.is_empty()
+            || !vr.unfinished.is_empty()
+            || !vr.timed_out.is_empty()
+            || self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        let project_test = self.legacy_cmd(def).map(|t| t.test);
+        let mut out = def.clone();
+        let mut cut = BTreeMap::new();
+        let (mut binaries, mut flags) = (0, vec![]);
+        for name in &vr.failed {
+            let tests = vr.failing.get(name).filter(|t| !t.is_empty())?;
+            let suite = def.testing.suite(name)?;
+            if crate::suites::stops_at_first_failure(suite, project_test.as_deref()) {
+                return None;
+            }
+            let filled = crate::suites::with_project_test(suite, project_test.as_deref()).ok()?;
+            let (narrow, f) = crate::cargo_targets::binaries_of(&filled, log_dir, tests)?;
+            binaries += f
+                .split_whitespace()
+                .filter(|w| matches!(*w, "--test" | "--bin" | "--lib"))
+                .count();
+            flags.push(format!("{name}: {f}"));
+            let slot = out.testing.suites.iter_mut().find(|x| x.name == *name)?;
+            *slot = narrow.clone();
+            cut.insert(
+                name.clone(),
+                CutRest {
+                    suite: narrow,
+                    rest: vec![],
+                    note: format!(
+                        "{name}: rerun of the binaries that held the failing tests ({f})"
+                    ),
+                },
+            );
+        }
+        Some(NarrowRerun {
+            def: out,
+            cut,
+            binaries,
+            flags,
+        })
+    }
+
+    /// The members that added every failing test of `vr`, each with its tests, read from their
+    /// diffs against `base` and the base's own files (`blame_author`); `None` unless every test
+    /// has exactly one author, or when git could not say.
+    fn blame_by_author(
+        &self,
+        vr: &crate::suites::OverRun,
+        active: &[BatchTask],
+        wt: &Path,
+        base: &str,
+    ) -> Option<BTreeMap<u64, Vec<crate::blame_author::Authored>>> {
+        let mut diffs = vec![];
+        for t in active {
+            let range = format!("{base}...{}", t.head);
+            let text =
+                git::run(wt, &["diff", "-U0", "--no-color", "--no-ext-diff", &range]).ok()?;
+            diffs.push(crate::blame_author::MemberDiff {
+                id: t.id,
+                files: crate::blame_author::parse_diff(&text),
+            });
+        }
+        let unreadable = std::cell::Cell::new(false);
+        let base_defs = |name: &str| -> Vec<String> {
+            let pattern = format!("fn {name}[[:space:]]*[(<]");
+            match git::run(wt, &["grep", "-l", "-E", &pattern, base, "--", "*.rs"]) {
+                Ok(out) => out
+                    .lines()
+                    .filter_map(|l| l.split_once(':').map(|(_, f)| f.to_string()))
+                    .collect(),
+                // "No match" is git grep's exit 1; any other failure is no answer.
+                Err(e) if e.code == Some(1) && !e.timed_out => vec![],
+                Err(_) => {
+                    unreadable.set(true);
+                    vec![]
+                }
+            }
+        };
+        let found = crate::blame_author::attribute(&vr.failing, &diffs, &base_defs);
+        if unreadable.get() {
+            return None;
+        }
+        found
+    }
+
     /// The task a red points at, when the evidence singles one out (see `plan::rank_suspects`):
     /// the failing tests' files (found by their names in the assembled tree, or named in the
     /// failure text), the files the coverage map says they execute, and the words of the failure
@@ -11662,7 +12648,10 @@ impl Runner {
         let owed = std::cell::RefCell::new(BTreeSet::<String>::new());
         let mut reverify = |moved: &[String]| -> bool {
             if self.forced() {
-                return true;
+                // Red: the batch yields, nothing is landed unverified.
+                self.yielded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return false;
             }
             if !outside && !plan::needs_reverify(moved, &union_fp, &impacts) {
                 return true;
@@ -11735,12 +12724,50 @@ impl Runner {
         batch_id: u64,
         vr: &crate::suites::OverRun,
     ) -> Settled {
+        // A base red is written only on a finished run of the failing suites on the base alone
+        // that is red the way the batch is (`base_proof`); otherwise the red is the batch's.
+        let mut not_base = String::new();
         let groups = match found {
             plan::Pin::Base => {
-                return Settled::Base(format!(
-                    "batch #{batch_id} is red in {} and every task in it reproduces the red alone: it is the base's own, nobody is blamed and nothing lands until it is fixed",
-                    vr.failed.iter().cloned().collect::<Vec<_>>().join(", ")
-                ));
+                let proof = base_proof(
+                    &RedShape::of(vr),
+                    &self.probe_runs.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                match proof {
+                    Ok(evidence) => {
+                        return Settled::Base(format!(
+                            "batch #{batch_id} is red in {} and every task in it reproduces the red alone: it is the base's own, nobody is blamed and nothing lands until it is fixed; evidence: {evidence}",
+                            vr.failed.iter().cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                    Err(why) => {
+                        // The members whose own subset was red are the ones the red is on.
+                        let batch = RedShape::of(vr);
+                        let mut singles: Vec<Vec<u64>> = vec![];
+                        for r in self
+                            .probe_runs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                        {
+                            if r.subset.len() == 1
+                                && !r.green
+                                && r.finished
+                                && matches_batch_red(&batch, &r.red).is_ok()
+                                && !singles.contains(&r.subset)
+                            {
+                                singles.push(r.subset.clone());
+                            }
+                        }
+                        not_base = format!("not the base's, nothing frozen: {why}");
+                        if singles.is_empty() {
+                            return Settled::Inconclusive(format!(
+                                "batch #{batch_id}: the search took the red for the base's, but {why}; the red is the batch's: not frozen, the ladder goes on"
+                            ));
+                        }
+                        singles
+                    }
+                }
             }
             plan::Pin::Groups(g) => g,
         };
@@ -11840,8 +12867,13 @@ impl Runner {
                 "batch #{batch_id} was red in {red_in}; the red did not show again on the new base: the rest is verified again"
             ));
         }
+        let guard = if not_base.is_empty() {
+            String::new()
+        } else {
+            format!(" ({not_base})")
+        };
         Settled::Parked(format!(
-            "batch #{batch_id} was red in {red_in}; split to find it: {}; the rest went on",
+            "batch #{batch_id} was red in {red_in}; split to find it: {}; the rest went on{guard}",
             said.join("; ")
         ))
     }
@@ -12768,6 +13800,15 @@ struct CutRest {
     note: String,
 }
 
+/// The rerun of the test binaries that held a red's failing tests ([`Runner::narrow_rerun`]).
+struct NarrowRerun {
+    def: mason_definition::Definition,
+    cut: BTreeMap<String, CutRest>,
+    binaries: usize,
+    /// `suite: -p a --test b`, one per red suite.
+    flags: Vec<String>,
+}
+
 /// Clears [`Runner::cut_rest`] when the rerun is over, however it ends.
 struct CutGuard<'a>(&'a Mutex<BTreeMap<String, CutRest>>);
 
@@ -13269,6 +14310,161 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    use mason_landing::audit::Removal;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn git_in(cwd: &Path, args: &[&str]) {
+        mason_landing::git::run(cwd, args).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn commit_file(cwd: &Path, file: &str, body: &str) {
+        std::fs::write(cwd.join(file), body).unwrap();
+        git_in(cwd, &["add", "-A"]);
+        git_in(cwd, &["commit", "-q", "-m", "edit"]);
+    }
+
+    /// A branch `task` that merged `main` and kept the lines `main` added, or not.
+    fn audit_repo() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = std::fs::canonicalize(d.path()).unwrap();
+        git_in(&p, &["init", "-q", "-b", "main"]);
+        commit_file(&p, "f.txt", "one\ntwo\nthree\n");
+        git_in(&p, &["checkout", "-q", "-b", "task"]);
+        commit_file(&p, "own.txt", "mine\n");
+        git_in(&p, &["checkout", "-q", "main"]);
+        commit_file(&p, "f.txt", "one\ntwo\nlanded_a(1, 2)\nthree\n");
+        git_in(&p, &["checkout", "-q", "task"]);
+        git_in(&p, &["merge", "-q", "--no-ff", "--no-commit", "main"]);
+        std::fs::write(p.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        git_in(&p, &["add", "-A"]);
+        git_in(&p, &["commit", "-q", "-m", "merge the base"]);
+        (d, p)
+    }
+
+    #[test]
+    fn the_dropped_audit_is_remembered_by_resolved_tips_and_recomputed_when_they_move() {
+        let (_d, p) = audit_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let ran = AtomicUsize::new(0);
+        let permit = || {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let first =
+            super::dropped_audited(&p, "main", "task", &[], Some(dir.path()), permit).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].line, "landed_a(1, 2)");
+        // Same tips, reached by another name: answered without running the audit.
+        let again =
+            super::dropped_audited(&p, "main", "HEAD", &[], Some(dir.path()), permit).unwrap();
+        assert_eq!(again, first);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        // The persisted answer is for exactly its key.
+        let head = super::resolve_commit(&p, "task").unwrap();
+        let base = super::resolve_commit(&p, "main").unwrap();
+        let key = super::AuditKey {
+            repo: p.clone(),
+            head: head.clone(),
+            base: base.clone(),
+            removes: vec![],
+        };
+        assert_eq!(
+            super::read_audit_file(dir.path(), &key),
+            Some(first.clone())
+        );
+        let other = super::AuditKey {
+            removes: vec![("f.txt".into(), "x".into())],
+            ..key.clone()
+        };
+        assert_eq!(super::read_audit_file(dir.path(), &other), None);
+        // Declared removals change the key, and the answer.
+        let removes = [Removal {
+            file: "f.txt".into(),
+            line: "landed_a(1, 2)".into(),
+        }];
+        let r = super::dropped_audited(&p, "main", "task", &removes, None, permit).unwrap();
+        assert!(r.is_empty());
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+        // A new head recomputes.
+        commit_file(&p, "more.txt", "x\n");
+        super::dropped_audited(&p, "main", "task", &[], Some(dir.path()), permit).unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 3);
+        // The file now answers for the new head only.
+        let old_head = super::AuditKey {
+            head,
+            ..key.clone()
+        };
+        assert_eq!(super::read_audit_file(dir.path(), &old_head), None);
+        let new_head = super::AuditKey {
+            head: super::resolve_commit(&p, "task").unwrap(),
+            ..key
+        };
+        assert!(super::read_audit_file(dir.path(), &new_head).is_some());
+        // A failed audit is not remembered.
+        let fail = super::dropped_audited(&p, "main", "nosuchbranch", &[], None, permit);
+        assert!(fail.is_err());
+    }
+
+    #[test]
+    fn the_audit_gate_never_lets_more_than_its_bound_run_at_once() {
+        let gate = super::Gate::new(2);
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let permit = loop {
+                        if let Some(p) = gate.acquire_within(Duration::from_millis(10)) {
+                            break p;
+                        }
+                    };
+                    let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(n, Ordering::SeqCst);
+                    for _ in 0..50 {
+                        std::thread::yield_now();
+                    }
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                });
+            }
+        });
+        let most = most.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&most), "{most} at once");
+        // All permits came back.
+        let a = gate.acquire_within(Duration::ZERO);
+        let b = gate.acquire_within(Duration::ZERO);
+        assert!(a.is_some() && b.is_some());
+        assert!(gate.acquire_within(Duration::ZERO).is_none());
+    }
+
+    fn key(repo: &str, tip: &str) -> super::ConfigKey {
+        (repo.into(), tip.into(), super::CONFIG_PATH.into())
+    }
+
+    #[test]
+    fn the_config_text_is_kept_by_repo_and_tip_and_only_a_few_are_kept() {
+        use super::{config_text_cache_get as get, config_text_cache_put as put};
+        put(key("/cfgtest/a", "t1"), "one".into());
+        assert_eq!(get(&key("/cfgtest/a", "t1")).as_deref(), Some("one"));
+        assert_eq!(get(&key("/cfgtest/a", "t2")), None, "another tip is a miss");
+        assert_eq!(
+            get(&key("/cfgtest/b", "t1")),
+            None,
+            "another repo is a miss"
+        );
+        // The base moved: the new tip replaces the old one for that repo.
+        put(key("/cfgtest/a", "t2"), "two".into());
+        assert_eq!(get(&key("/cfgtest/a", "t1")), None);
+        assert_eq!(get(&key("/cfgtest/a", "t2")).as_deref(), Some("two"));
+        // Never more than the cap, however many repos come.
+        for i in 0..(2 * super::CONFIG_TEXT_KEPT) {
+            put(key(&format!("/cfgtest/many{i}"), "t"), "x".into());
+        }
+        let kept = super::CONFIG_TEXTS.lock().unwrap().len();
+        assert!(kept <= super::CONFIG_TEXT_KEPT, "kept {kept}");
+    }
+
     #[test]
     fn a_batch_is_all_immune_only_when_every_task_is() {
         assert!(super::batch_all_immune(&[true, true]));
@@ -13819,5 +15015,197 @@ mod tests {
         let files = covered_files_of(&map, &["draws".to_string()]);
         assert_eq!(files, BTreeSet::from(["src/paint.rs".to_string()]));
         assert!(covered_files_of(&map, &["unknown".to_string()]).is_empty());
+    }
+}
+
+/// Batch #1601 (2026-12-15): a base red written for a lint red that the base alone did not
+/// show. A base red needs a finished, red, matching run of the base alone.
+#[cfg(test)]
+mod base_red_verdict_tests {
+    #[test]
+    fn the_same_error_matches_at_shifted_line_numbers() {
+        assert_eq!(
+            super::normalize_error(
+                "Diff in /home/runner/work/mason/mason/crates/daemon/tests/it/main.rs:337:"
+            ),
+            super::normalize_error("Diff in /Users/x/mason/crates/daemon/tests/it/main.rs:355:"),
+        );
+        assert_ne!(
+            super::normalize_error("Diff in /a/it/main.rs:337:"),
+            super::normalize_error("Diff in /a/it/other.rs:337:"),
+        );
+    }
+
+    use super::*;
+
+    const HTTP: &str = "Error writing files: failed to resolve mod `http`: file for module found at both \"/home/runner/work/mason/mason/crates/daemon/src/http.rs\" and \"/home/runner/work/mason/mason/crates/daemon/src/http/mod.rs\"";
+
+    /// The note the lint tier writes for a red lint, with `output` as the tail of its log.
+    fn lint_note(output: &str) -> Vec<String> {
+        vec![format!(
+            "lint: the batch is not lint clean (on GitHub Actions)\nworkflows parse ok\n{output}"
+        )]
+    }
+
+    fn red_lint(output: &str) -> RedShape {
+        RedShape {
+            failed: BTreeSet::from(["lint".to_string()]),
+            failing: BTreeMap::new(),
+            errors: suite_error(&lint_note(output), "lint")
+                .map(|e| ("lint".to_string(), e))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn run(prefix: &str, red: RedShape, green: bool, finished: bool) -> BaseRun {
+        BaseRun {
+            subset: vec![],
+            prefix: prefix.into(),
+            run_ids: vec!["49607536258".into()],
+            cached: false,
+            green,
+            finished,
+            red,
+        }
+    }
+
+    #[test]
+    fn the_first_error_line_is_the_error_not_the_header_and_paths_are_cut() {
+        let a = suite_error(&lint_note(HTTP), "lint").unwrap();
+        let on_this_mac = HTTP.replace("/home/runner/work/mason/mason", "/Users/x/wt/mason");
+        let b = suite_error(&lint_note(&on_this_mac), "lint").unwrap();
+        assert!(a.starts_with("Error writing files"), "{a}");
+        assert_eq!(a, b);
+        assert!(suite_error(&lint_note(HTTP), "clippy").is_none());
+    }
+
+    #[test]
+    fn a_clean_log_has_no_error_line_so_it_is_the_last_line_of_the_output() {
+        let green = "    Checking tokio-rustls v0.26.4\n    Finished `dev` profile\nthe clients are in parity";
+        assert_eq!(
+            suite_error(&lint_note(green), "lint").as_deref(),
+            Some("the clients are in parity")
+        );
+    }
+
+    #[test]
+    fn a_base_that_is_green_proves_nothing_against_the_batch() {
+        let batch = red_lint(HTTP);
+        let base = run("b1601-r1-bis2", RedShape::default(), true, true);
+        let why = base_proof(&batch, &[base]).unwrap_err();
+        assert!(why.contains("green on the base alone"), "{why}");
+        assert!(why.contains("49607536258"), "{why}");
+    }
+
+    #[test]
+    fn a_base_run_that_never_finished_proves_nothing() {
+        let batch = red_lint(HTTP);
+        let cut = run("b1601-r1-bis2", batch.clone(), false, false);
+        assert!(base_proof(&batch, &[cut])
+            .unwrap_err()
+            .contains("did not finish"));
+        assert!(base_proof(&batch, &[]).unwrap_err().contains("no run"));
+    }
+
+    #[test]
+    fn the_base_red_with_another_error_is_not_the_batchs_red() {
+        let batch = red_lint(HTTP);
+        // What the lint suite's pattern made of a clean run (#1601): red, "proved nothing".
+        let base = run(
+            "b1601-r1-bis2",
+            red_lint("    Checking rcgen v0.12.1\nthe clients are in parity"),
+            false,
+            true,
+        );
+        let why = base_proof(&batch, &[base]).unwrap_err();
+        assert!(why.contains("different first error"), "{why}");
+        // A run that named no error at all cannot be the same red either.
+        let mut blank = red_lint("");
+        blank.errors.clear();
+        let none = run("b1601-r1-bis2", blank, false, true);
+        assert!(base_proof(&batch, &[none]).is_err());
+    }
+
+    #[test]
+    fn the_same_error_on_the_base_alone_is_a_base_red_with_its_evidence() {
+        let batch = red_lint(HTTP);
+        let base = run("b1600-r1-bis2", red_lint(HTTP), false, true);
+        let ev = base_proof(&batch, &[base]).unwrap();
+        assert!(ev.contains("b1600-r1-bis2"), "{ev}");
+        assert!(ev.contains("49607536258"), "{ev}");
+        assert!(ev.contains("Error writing files"), "{ev}");
+    }
+
+    #[test]
+    fn named_tests_must_all_fail_on_the_base_too() {
+        let tests = |s: &str, t: &[&str]| {
+            BTreeMap::from([(s.to_string(), t.iter().map(|x| x.to_string()).collect())])
+        };
+        let shape = |t: &[&str]| RedShape {
+            failed: BTreeSet::from(["unit".to_string()]),
+            failing: tests("unit", t),
+            errors: BTreeMap::new(),
+        };
+        let batch = shape(&["a", "b"]);
+        let same = run("p", shape(&["a", "b", "c"]), false, true);
+        assert!(base_proof(&batch, &[same]).is_ok());
+        let other = run("p", shape(&["a", "c"]), false, true);
+        let why = base_proof(&batch, &[other]).unwrap_err();
+        assert!(why.contains("`b`"), "{why}");
+        // The suite is not even red there.
+        let elsewhere = run(
+            "p",
+            RedShape {
+                failed: BTreeSet::from(["other".to_string()]),
+                ..Default::default()
+            },
+            false,
+            true,
+        );
+        assert!(base_proof(&batch, &[elsewhere]).is_err());
+    }
+
+    #[test]
+    fn a_run_with_members_is_never_the_bases_evidence() {
+        let batch = red_lint(HTTP);
+        let mut with_member = run("b1601-r1-bis1", red_lint(HTTP), false, true);
+        with_member.subset = vec![2420];
+        assert!(base_proof(&batch, &[with_member])
+            .unwrap_err()
+            .contains("no run of the failing suites on the base alone"));
+    }
+
+    #[test]
+    fn only_a_run_with_the_batchs_own_red_reproduces_it() {
+        let batch = red_lint(HTTP);
+        assert!(matches_batch_red(&batch, &red_lint(HTTP)).is_ok());
+        let other = red_lint("error: something else entirely");
+        assert!(matches_batch_red(&batch, &other).is_err());
+        assert!(matches_batch_red(&RedShape::default(), &batch).is_err());
+    }
+
+    #[test]
+    fn the_latest_finished_run_of_the_base_decides() {
+        let batch = red_lint(HTTP);
+        let red = run("early", red_lint(HTTP), false, true);
+        let green = run("late", RedShape::default(), true, true);
+        assert!(base_proof(&batch, &[red.clone(), green]).is_err());
+        // A later run that was cut off does not undo a finished red one.
+        let cut = run("cut", red_lint(HTTP), false, false);
+        assert!(base_proof(&batch, &[red, cut]).is_ok());
+    }
+
+    #[test]
+    fn run_ids_are_read_from_the_remote_files_of_the_prefix_only() {
+        let d = tempfile::tempdir().unwrap();
+        let w = |n: &str, id: &str| {
+            std::fs::write(d.path().join(n), format!("ref=x\nrun_id={id}\nurl=u\n")).unwrap();
+        };
+        w("b9-r1-bis2-lint-lint0.remote", "111");
+        w("b9-r1-bis2-0-u-lint.remote", "222");
+        w("b9-r1-bis20-lint-lint0.remote", "333");
+        w("b9-r1-bis1-lint-lint0.remote", "444");
+        assert_eq!(run_ids_of(d.path(), "b9-r1-bis2"), vec!["111", "222"]);
     }
 }

@@ -431,7 +431,7 @@ async fn land_now_batch(
                 };
                 forget_red_runs(&d2, TaskId(t));
                 d2.store
-                    .set_landing_flag(t, flag, &who, now_ms())
+                    .set_landing_flag(t, flag, &who, now_ms(), None, None)
                     .map_err(store_err)?;
                 flagged.push(t);
             }
