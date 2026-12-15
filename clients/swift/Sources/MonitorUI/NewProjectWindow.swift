@@ -4,6 +4,7 @@
 import AppKit
 import MonitorCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The window scene's id (`Window(id:)` in the app, `openWindow(id:)` everywhere that opens it).
 public let NewProjectWindowID = "new-project"
@@ -32,6 +33,7 @@ struct NewProjectRoot: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     @State private var prompt = ""
+    @State private var mode = NewProjectMode.design
 
     var body: some View {
         Group {
@@ -50,25 +52,88 @@ struct NewProjectRoot: View {
     }
 
     private var start: some View {
+        NewProjectStart(model: model, mode: $mode, prompt: $prompt)
+    }
+}
+
+/// The start screen: first the choice, then (for a design) the large description editor. Its
+/// state is passed in so a test can draw either choice.
+struct NewProjectStart: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    @Binding var mode: NewProjectMode
+    @Binding var prompt: String
+    @State private var loadError: String?
+
+    var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text(NewProjectWords.title).font(theme.title())
-            Text(NewProjectWords.intro).font(theme.body()).foregroundStyle(theme.muted)
-            TextField("What do you want to build? (optional)", text: $prompt, axis: .vertical)
-                .textFieldStyle(.roundedBorder).lineLimit(2...6)
-                .accessibilityIdentifier("new-project-prompt")
+            Text(NewProjectWords.startQuestion).font(theme.body(.semibold))
+            choice(.design, NewProjectWords.designChoice, NewProjectWords.designChoiceNote)
+            choice(.skeleton, NewProjectWords.skeletonChoice, NewProjectWords.skeletonChoiceNote)
+            if mode == .design {
+                ZStack(alignment: .topLeading) {
+                    TextEditor(text: $prompt)
+                        .font(theme.body())
+                        .scrollContentBackground(.hidden)
+                        .padding(theme.spacingSmall)
+                        .frame(minHeight: 240, maxHeight: .infinity)
+                        .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
+                        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(theme.muted.opacity(0.4), lineWidth: 1))
+                        .accessibilityIdentifier("new-project-prompt")
+                    if prompt.isEmpty {
+                        Text(NewProjectWords.descriptionHint).font(theme.body()).foregroundStyle(theme.muted)
+                            .padding(.horizontal, theme.spacingSmall + 5).padding(.vertical, theme.spacingSmall + 8)
+                            .allowsHitTesting(false)
+                    }
+                }
+                HStack {
+                    Button(NewProjectWords.loadFromFile) { load() }.accessibilityIdentifier("new-project-load")
+                    if let e = loadError { Text(e).font(theme.small()).foregroundStyle(theme.attention) }
+                }
+            } else {
+                Spacer(minLength: 0)
+            }
             if let e = model.ownerSessionError {
                 Text(e).font(theme.small()).foregroundStyle(theme.attention)
             }
             HStack {
                 Spacer()
-                Button("Start") { model.startNewProject(prompt: prompt) }
-                    .buttonStyle(.borderedProminent).disabled(!model.canStartNewProject)
+                Button(NewProjectWords.start) { model.startNewProject(prompt: mode == .design ? prompt : "", mode: mode) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.canStartNewProject || !NewProjectRules.canStart(mode: mode, prompt: prompt))
                     .accessibilityIdentifier("new-project-start")
             }
-            Spacer(minLength: 0)
         }
         .padding(theme.spacingLarge)
-        .frame(maxWidth: 640)
+        .frame(maxWidth: mode == .design ? .infinity : 640, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func choice(_ m: NewProjectMode, _ title: String, _ note: String) -> some View {
+        Button { mode = m } label: {
+            HStack(alignment: .top, spacing: theme.spacingSmall) {
+                Image(systemName: mode == m ? "largecircle.fill.circle" : "circle")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(theme.body(.semibold))
+                    Text(note).font(theme.small()).foregroundStyle(theme.muted)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("new-project-mode:\(m.rawValue)")
+    }
+
+    private func load() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.plainText, .text, UTType(filenameExtension: "md") ?? .plainText]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            prompt = try String(contentsOf: url, encoding: .utf8)
+            loadError = nil
+        } catch { loadError = "Could not read \(url.lastPathComponent)." }
     }
 }
 
@@ -111,8 +176,14 @@ struct NewProjectColumn: View {
             BriefSection(model: model, brief: state.brief)
             MachinesSection(model: model, state: state)
             SetupSection(state: state, open: open)
+            if state.isDesign && state.created == nil {
+                SpecificationSection(model: model, state: state)
+            }
             CreateSection(model: model, state: state)
-            if !state.tasks.tasks.isEmpty {
+            if state.showsPlan {
+                PlanSection(model: model, state: state)
+            }
+            if !state.isDesign && !state.tasks.tasks.isEmpty {
                 StarterTasksSection(model: model, state: state, edit: edit)
             }
         }
@@ -225,6 +296,130 @@ struct SetupSection: View {
                     .accessibilityIdentifier("new-project-steps")
                 Text(NewProjectWords.checks(passed: state.steps.passedCount, failed: state.steps.failed))
                     .font(theme.small()).foregroundStyle(state.steps.failed > 0 ? theme.attention : theme.muted)
+            }
+        }
+    }
+}
+
+struct SpecificationSection: View {
+    @Environment(\.theme) var theme
+    @Environment(\.dismissWindow) private var dismissWindow
+    let model: MonitorModel
+    let state: NewProjectState
+    @State private var confirmFallBack = false
+    @State private var confirmCancel = false
+
+    var body: some View {
+        let spec = state.spec ?? NewProjectSpec()
+        SectionBox(title: NewProjectWords.specification) {
+            Text(NewProjectWords.specState(spec.state)).font(theme.body(.semibold))
+                .foregroundStyle(spec.approved ? theme.ok : (spec.state == .blocked ? theme.attention : theme.text))
+                .accessibilityIdentifier("new-project-spec-state")
+            if let why = spec.why, spec.state == .blocked {
+                Text(why).font(theme.small()).foregroundStyle(theme.attention).textSelection(.enabled)
+                    .accessibilityIdentifier("new-project-spec-why")
+            }
+            ForEach(Array(spec.shownProblems.enumerated()), id: \.offset) { _, p in
+                HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
+                    Text("•")
+                    Text(p).font(theme.small()).textSelection(.enabled)
+                }
+                .foregroundStyle(theme.slow)
+            }
+            if spec.state == .proposed, let t = spec.text {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: theme.spacing / 2) {
+                        ForEach(Array(ChatMarkdown.blocks(t).enumerated()), id: \.offset) { _, b in block(b) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(theme.spacing)
+                }
+                .frame(minHeight: 160, maxHeight: 280)
+                .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
+                .accessibilityIdentifier("new-project-spec-text")
+            }
+            HStack {
+                Button(NewProjectWords.approveSpec) { model.approveNewProjectSpec() }
+                    .buttonStyle(.borderedProminent).disabled(!state.canApproveSpec)
+                    .accessibilityIdentifier("new-project-spec-approve")
+                Button(NewProjectWords.fallBack) { confirmFallBack = true }
+                    .disabled(!state.canFallBack).accessibilityIdentifier("new-project-fallback")
+                Button(NewProjectWords.cancelProject) { confirmCancel = true }
+                    .disabled(!state.canCancel).accessibilityIdentifier("new-project-cancel")
+            }
+        }
+        .confirmationDialog(NewProjectWords.fallBackConfirm, isPresented: $confirmFallBack) {
+            Button(NewProjectWords.fallBack) { model.fallBackNewProject() }
+        }
+        .confirmationDialog(NewProjectWords.cancelProjectConfirm, isPresented: $confirmCancel) {
+            Button(NewProjectWords.cancelProject, role: .destructive) {
+                model.cancelNewProject()
+                dismissWindow(id: NewProjectWindowID)
+            }
+        }
+    }
+
+    @ViewBuilder private func block(_ b: ChatBlock) -> some View {
+        switch b {
+        case .heading(let level, let t): md(t, level <= 1 ? theme.title() : theme.body(.semibold))
+        case .paragraph(let t): md(t, theme.body())
+        case .list(let ordered, let items):
+            ForEach(Array(items.enumerated()), id: \.offset) { i, item in
+                HStack(alignment: .firstTextBaseline, spacing: theme.spacing / 2) {
+                    Text(ordered ? "\(i + 1)." : "•").foregroundStyle(theme.muted)
+                    md(item, theme.body())
+                }
+            }
+        case .code(_, let t): Text(t).font(theme.mono()).textSelection(.enabled)
+        }
+    }
+
+    private func md(_ s: String, _ font: Font) -> some View {
+        let a = (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+        return Text(a).font(font).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct PlanSection: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let state: NewProjectState
+
+    var body: some View {
+        let plan = state.plan ?? NewProjectPlan()
+        SectionBox(title: NewProjectWords.plan) {
+            if plan.failed {
+                Text(plan.why ?? "The planning session failed.").font(theme.small()).foregroundStyle(theme.attention)
+                    .textSelection(.enabled).accessibilityIdentifier("new-project-plan-failed")
+                Button(NewProjectWords.retryPlanning) { model.retryNewProjectPlan() }
+                    .disabled(!state.canRetryPlan).accessibilityIdentifier("new-project-plan-retry")
+            } else if plan.tasks.isEmpty {
+                Text(NewProjectWords.planning).font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("new-project-planning")
+            }
+            if plan.session != nil {
+                Button(NewProjectWords.openPlanningChat) { model.openNewProjectPlanChat() }
+                    .buttonStyle(.plain).font(theme.small()).foregroundStyle(theme.link)
+                    .accessibilityIdentifier("new-project-plan-chat")
+            }
+            if let first = plan.firstIteration, first.number == 1 {
+                Text(first.label).font(theme.small(.semibold)).accessibilityIdentifier("new-project-plan-progress")
+            }
+            ForEach(plan.milestones) { m in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(NewProjectWords.milestone(m.number)).font(theme.body(.semibold))
+                    ForEach(m.tasks) { t in
+                        HStack(spacing: theme.spacingSmall) {
+                            LinkedText(model: model, text: "#\(t.id)", font: theme.small(), color: theme.ok)
+                            Text(t.title).font(theme.body()).frame(maxWidth: .infinity, alignment: .leading)
+                            if let st = t.state {
+                                Text(st.replacingOccurrences(of: "_", with: " ")).font(theme.small())
+                                    .foregroundStyle(st == "landed" ? theme.ok : theme.muted)
+                            }
+                        }
+                        .accessibilityIdentifier("new-project-plan-task:\(t.id)")
+                    }
+                }
             }
         }
     }

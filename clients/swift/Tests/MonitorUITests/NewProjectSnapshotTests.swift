@@ -113,4 +113,51 @@ final class NewProjectSnapshotTests: XCTestCase {
         closed.toggleExpanded("a")
         XCTAssertNotEqual(column(s), column(closed))
     }
+
+    // MARK: design mode (offscreen)
+
+    private func design(spec: String, text: String? = nil, plan: String = "null", created: Bool = false) -> NewProjectState {
+        var s = NewProjectState()
+        s.apply(show: NewProjectTests.designShow(spec: spec, plan: plan))
+        if let t = text {
+            let o: [String: Any] = ["state": "proposed", "text": t, "problems": [String]()]
+            s.apply(spec: String(decoding: (try? JSONSerialization.data(withJSONObject: o)) ?? Data(), as: UTF8.self))
+        }
+        if created { s.created = NewProjectCreated(json: "{\"project\":\"trail\",\"dir\":\"/r/trail\"}") }
+        return s
+    }
+
+    func testStartScreenInBothChoices() {
+        let long = "Problem: hikers lose their logs.\n\nApproach: an iOS app with offline sync.\n\nOpen questions: which map provider?\nHow do we share trips?"
+        func start(_ mode: NewProjectMode, _ prompt: String) -> [UInt8]? {
+            draw(NewProjectStart(model: model(NewProjectState()), mode: .constant(mode), prompt: .constant(prompt)), width: 900, height: 700)
+        }
+        let d = start(.design, long)
+        XCTAssertNotNil(d)
+        XCTAssertNotNil(start(.skeleton, ""))
+        XCTAssertNotEqual(d, start(.skeleton, ""))
+        XCTAssertNotEqual(d, start(.design, ""), "the typed prompt changes the picture")
+    }
+
+    func testSpecificationInDraftProposedApprovedAndStuck() {
+        let draft = design(spec: "{\"state\":\"draft\",\"problems\":[\"missing ## Goals\"]}")
+        let proposed = design(spec: "{\"state\":\"proposed\",\"problems\":[]}", text: "# Trail\n\n## Problem\nLogs get lost.\n\n- one\n- two")
+        let approved = design(spec: "{\"state\":\"approved\",\"problems\":[]}")
+        let stuck = design(spec: "{\"state\":\"blocked\",\"problems\":[],\"why\":\"goals contradict\"}")
+        let pics = [draft, proposed, approved, stuck].map { column($0) }
+        for p in pics { XCTAssertNotNil(p) }
+        XCTAssertEqual(Set(pics.map { $0! }).count, 4, "each state draws differently")
+        XCTAssertNotNil(content(proposed))
+    }
+
+    func testPlanSectionFiledAndFailed() {
+        let approved = "{\"state\":\"approved\",\"problems\":[]}"
+        var filed = design(spec: approved, created: true)
+        filed.apply(plan: NewProjectTests.planJSON)
+        let failed = design(spec: approved, plan: "{\"session\":9,\"state\":\"failed\",\"why\":\"it ended\",\"tasks\":[]}", created: true)
+        let planning = design(spec: approved, plan: "{\"session\":9,\"state\":\"planning\",\"tasks\":[]}", created: true)
+        let pics = [filed, failed, planning].map { column($0) }
+        for p in pics { XCTAssertNotNil(p) }
+        XCTAssertEqual(Set(pics.map { $0! }).count, 3)
+    }
 }
