@@ -21,6 +21,7 @@
 //! always, and the daemon pushes nothing and lands nothing by a side road: the finished branch
 //! is handed to the owner with `needs_owner`.
 
+use crate::contract_token::ServeSession;
 use crate::cpu::CpuSource;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::HEALTH_ACTIONS;
@@ -1161,7 +1162,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
             format!("health{sid}b{n}")
         };
         if contract
-            .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+            .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
             .is_err()
         {
             return None;

@@ -24,6 +24,7 @@
 //! Each challenge counts against the project's daily cause budget ([`spent`]); when that is
 //! spent, no challenge runs. Task-level failure cards (`diagnose.rs`) are not challenged.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::{SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
@@ -381,7 +382,7 @@ pub fn run(
     let contract = crate::statetools::read_only_contract(StepKind::Challenge, d);
     let key = format!("challenge-{tag}-{}", now_ms());
     if contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .is_err()
     {
         return Challenge::failed("the contract socket could not be made");

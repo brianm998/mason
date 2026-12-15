@@ -94,6 +94,11 @@ fn forward(
     )
 }
 
+/// The request line: the call, and the session's token the socket requires.
+fn request(tool: &str, args: &Value, token: &str) -> Value {
+    json!({"tool": tool, "args": args, "token": token})
+}
+
 fn forward_with(
     sock: &str,
     tool: &str,
@@ -108,7 +113,11 @@ fn forward_with(
     loop {
         match UnixStream::connect(sock) {
             Ok(mut s) => {
-                let mut req = json!({"tool": tool, "args": args});
+                let mut req = request(
+                    tool,
+                    args,
+                    &std::env::var("MASON_CONTRACT_TOKEN").unwrap_or_default(),
+                );
                 // Calls that found the controller away are reported with the next one that
                 // reaches it, so a takeover's cost can count them (#2088).
                 let (calls, down_ms) = (
@@ -236,6 +245,13 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_forwarded_line_carries_the_token() {
+        let r = super::request("submit_plan", &serde_json::json!({"a": 1}), "r7.abc");
+        assert_eq!(r["token"], "r7.abc");
+        assert_eq!(r["tool"], "submit_plan");
+    }
+
     use super::*;
     use std::cell::Cell;
 

@@ -10,6 +10,7 @@
 //! budget changes nothing: the reviewer's verdict stands.
 
 use crate::config::ProjectCfg;
+use crate::contract_token::ServeSession;
 use crate::daemon::now_ms;
 use crate::jobs::Ctx;
 use mason_adapter_api::contract::{ContractHandle, NoChecks, Validator};
@@ -214,7 +215,7 @@ pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
     );
     let key = format!("t{}r{}val", c.task.0, c.run.0);
     if contract
-        .serve(&c.d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(&c.d, &c.d.cfg.sockets_dir().join(format!("{key}.sock")))
         .is_err()
     {
         return Outcome::Stands;
