@@ -46,13 +46,21 @@ public final class LiveState {
 public final class MonitorModel {
     // From the daemon.
     public var header: HeaderView? { didSet { prunePauseCollapse(); pruneDismissed() } }
-    public var sidebar: SidebarView? { didSet { sidebarRevision &+= 1; linkRevision &+= 1 } }
+    public var sidebar: SidebarView? { didSet { sidebarRevision &+= 1; updateLinkSidebar(sidebar) } }
     /// Bumped on every new sidebar, so derived layouts know when to be rebuilt.
     @ObservationIgnored var sidebarRevision: UInt64 = 0
-    /// Bumped when the sidebar or the open task changes: what `isKnownTask` and `linkify` depend on.
-    @ObservationIgnored var linkRevision: UInt64 = 0
-    @ObservationIgnored private var knownTaskCache: (revision: UInt64, ids: Set<UInt64>)?
-    @ObservationIgnored private var linkCache: (revision: UInt64, segments: [String: [LinkSegment]]) = (0, [:])
+    /// Every link reader observes this snapshot, including on cache hits. Replace it only
+    /// when membership or the ordered CI links change. Check equality even on a hash match.
+    private struct LinkRevision {
+        var knownTaskIds: Set<UInt64> = []
+        var idsHash = Set<UInt64>().hashValue
+        var ciLinks: [CiLink] = []
+    }
+    private var linkRevision = LinkRevision()
+    @ObservationIgnored private var sidebarIds: Set<UInt64> = []
+    @ObservationIgnored private var linkCache: [String: (segments: [LinkSegment], used: UInt64)] = [:]
+    @ObservationIgnored private var linkUse: UInt64 = 0
+    var linkCacheCount: Int { linkCache.count }
     /// How many times `linkify` actually ran `Linkify.segments` (for tests and the exit test).
     @ObservationIgnored public private(set) var linkifyPasses = 0
     /// How many task-id lookups `linkify` made.
@@ -63,7 +71,7 @@ public final class MonitorModel {
     public let cpu = CpuModel()
     /// The disk history, observed apart from the whole model like `cpu`.
     public let disk: DiskModel
-    public var taskDetail: TaskDetailView? { didSet { linkRevision &+= 1 } }
+    public var taskDetail: TaskDetailView? { didSet { updateLinkRevision() } }
     public var landing: LandingView?
     /// The project to reveal on the next visit from the Home preview.
     public var landingFocus: String?
@@ -617,13 +625,16 @@ public final class MonitorModel {
     public var canGoBack: Bool { history.canGoBack }
     public var canGoForward: Bool { history.canGoForward }
 
-    /// Whether `n` is a task this monitor has heard of (in the sidebar, or named by the open
-    /// task's page), so a `#n` in text can be a link to its page.
-    public func isKnownTask(_ n: UInt64) -> Bool {
-        isKnownTaskCalls += 1
-        if let c = knownTaskCache, c.revision == linkRevision { return c.ids.contains(n) }
+    private func updateLinkSidebar(_ view: SidebarView?) {
         var ids = Set<UInt64>()
-        for sec in liveSidebar?.sections ?? [] { for r in sec.rows { ids.insert(r.id) } }
+        for section in view?.sections ?? [] { for row in section.rows { ids.insert(row.id) } }
+        guard ids != sidebarIds else { return }
+        sidebarIds = ids
+        updateLinkRevision()
+    }
+
+    private func updateLinkRevision() {
+        var ids = sidebarIds
         if let d = taskDetail, d.hasRow {
             let r = d.row
             ids.insert(r.id)
@@ -632,20 +643,40 @@ public final class MonitorModel {
             for debt in d.debts { ids.insert(debt.task) }
             if d.hasProposal { ids.insert(d.proposal.filedBy) }
         }
-        knownTaskCache = (linkRevision, ids)
-        return ids.contains(n)
+        let links = taskDetail?.ciLinks ?? []
+        let hash = ids.hashValue
+        guard hash != linkRevision.idsHash || ids != linkRevision.knownTaskIds
+            || links != linkRevision.ciLinks else { return }
+        linkRevision = LinkRevision(knownTaskIds: ids, idsHash: hash, ciLinks: links)
+        // Observation callbacks can synchronously read the old snapshot during willSet.
+        // Clear after assignment so those reads cannot repopulate a stale cache.
+        linkCache.removeAll(keepingCapacity: true)
     }
 
-    /// `text` as plain text, task links and URL links, for the open task's page. The result is
-    /// kept per text until the sidebar or the open task changes.
+    public func isKnownTask(_ n: UInt64) -> Bool {
+        isKnownTaskCalls += 1
+        return linkRevision.knownTaskIds.contains(n)
+    }
+
+    /// Keep up to 512 recently used texts for the current task IDs and CI links.
     public func linkify(_ text: String) -> [LinkSegment] {
-        if linkCache.revision != linkRevision { linkCache = (linkRevision, [:]) }
-        if let hit = linkCache.segments[text] { return hit }
+        let links = linkRevision.ciLinks
+        guard !text.isEmpty else { return [] }
+        linkUse &+= 1
+        if let hit = linkCache[text] {
+            linkCache[text]?.used = linkUse
+            return hit.segments
+        }
+        guard text.contains("#") || text.contains("http") || text.contains("HTTP")
+            || links.contains(where: { !$0.label.isEmpty && Linkify.isWebURL($0.url) && text.contains($0.label) })
+        else { return [.text(text)] }
+
         linkifyPasses += 1
-        let made = Linkify.segments(text, isKnownTask: { [unowned self] in self.isKnownTask($0) },
-                                    ciLinks: taskDetail?.ciLinks ?? [])
-        if linkCache.segments.count > 512 { linkCache.segments.removeAll() }
-        linkCache.segments[text] = made
+        let made = Linkify.segments(text, isKnownTask: { self.isKnownTask($0) }, ciLinks: links)
+        if linkCache.count >= 512, let oldest = linkCache.min(by: { $0.value.used < $1.value.used }) {
+            linkCache.removeValue(forKey: oldest.key)
+        }
+        linkCache[text] = (made, linkUse)
         return made
     }
 
@@ -1747,7 +1778,9 @@ public final class MonitorModel {
         }
     }
     @ObservationIgnored var heldHeader: HeaderView?
-    @ObservationIgnored var heldSidebar: SidebarView?
+    @ObservationIgnored var heldSidebar: SidebarView? {
+        didSet { if let heldSidebar { updateLinkSidebar(heldSidebar) } }
+    }
     /// Newest progress message per task and step, held while hidden.
     @ObservationIgnored private var heldProgress: [UInt64: [String: Mason_V1_StepProgress]] = [:]
     @ObservationIgnored private var heldProgressOrder: [Mason_V1_StepProgress] = []

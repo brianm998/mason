@@ -263,6 +263,9 @@ pub struct LandingConfig {
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
     pub verify: Verify,
+    /// `[plan] predict_jobs` (#2822): the most git processes the background conflict prediction
+    /// runs at once. 0: prediction is off.
+    pub predict_jobs: usize,
     /// Keys this build does not know, skipped by [`parse_lenient`] (a newer MASON's file). Never
     /// set by [`parse`], which refuses them. Each is a sentence for the operator.
     pub ignored: Vec<String>,
@@ -321,6 +324,7 @@ impl Default for LandingConfig {
             llm_blame: false,
             known_red_max: DEFAULT_KNOWN_RED_MAX,
             verify: Verify::Before,
+            predict_jobs: DEFAULT_PREDICT_JOBS,
             ignored: vec![],
         }
     }
@@ -402,6 +406,9 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 /// The default of `known_red_max`.
 pub const DEFAULT_KNOWN_RED_MAX: usize = 20;
 
+/// The default of `[plan] predict_jobs`.
+pub const DEFAULT_PREDICT_JOBS: usize = 4;
+
 pub const TOP: &[&str] = &[
     "mode",
     "base",
@@ -425,6 +432,7 @@ pub const TOP: &[&str] = &[
     "llm_blame",
     "known_red_max",
     "verify",
+    "plan",
 ];
 
 /// Read a `landing.toml`. `Err` lists every problem, each naming its key.
@@ -590,6 +598,24 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                     }
                 }
                 None => p.push("resolve: must be a table".into()),
+            },
+            "plan" => match v.as_table_like() {
+                Some(t) => {
+                    for (pk, pv) in t.iter() {
+                        match pk {
+                            "predict_jobs" => match pv.as_integer() {
+                                Some(n) if (0..=64).contains(&n) => c.predict_jobs = n as usize,
+                                _ => p.push(
+                                    "plan.predict_jobs: must be a whole number from 0 to 64".into(),
+                                ),
+                            },
+                            other => unknown.push(format!(
+                                "plan: unknown key `{other}`; the key is predict_jobs"
+                            )),
+                        }
+                    }
+                }
+                None => p.push("plan: must be a table".into()),
             },
             "tier" => match v.as_array_of_tables() {
                 Some(tables) => {
@@ -1028,6 +1054,14 @@ mod tests {
         assert_eq!(parse("verify = \"after\"\n").unwrap().verify, Verify::After);
         assert!(parse("verify = \"later\"\n").is_err());
         assert!(parse("verify = 1\n").is_err());
+    }
+
+    #[test]
+    fn predict_jobs_defaults_to_four_and_reads_the_plan_table() {
+        assert_eq!(parse("").unwrap().predict_jobs, 4);
+        assert_eq!(parse("[plan]\npredict_jobs = 0\n").unwrap().predict_jobs, 0);
+        assert!(parse("[plan]\npredict_jobs = -1\n").is_err());
+        assert!(parse("[plan]\nother = 1\n").is_err());
     }
 
     #[test]
