@@ -3858,6 +3858,7 @@ fn main() {
                 // The canonical landing step it is in, and for how long (#2657), or how it ended.
                 if let Some(l) = landing_step_line(b) {
                     println!("    {l}");
+                }
                 // What a promoting batch is doing: merging, re-checking after develop moved,
                 // pushing (#2183).
                 if let Some(p) = b["promote"].as_str() {
