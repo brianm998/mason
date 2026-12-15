@@ -122,11 +122,9 @@ impl From<&ProjectCfg> for Repo {
 
 pub(crate) fn show(p: &Repo, path: &str) -> Option<String> {
     let spec = format!("{}:{path}", p.base_ref());
-    if git::ok(&p.path, &["cat-file", "-e", &spec]) {
-        git::run(&p.path, &["show", &spec]).ok()
-    } else {
-        None
-    }
+    // One git run: `show` of a path the base does not have fails, which is the `None` the
+    // `cat-file -e` run before it used to give.
+    git::run(&p.path, &["show", &spec]).ok()
 }
 
 /// The train's configuration at the base commit.
