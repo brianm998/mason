@@ -409,6 +409,16 @@ pub fn run_now(d: &Arc<Daemon>, name: &str) -> Result<String, String> {
 
 /// As [`run_now`]; `force` makes a full-test schedule start whatever the record says.
 pub fn run_now_forced(d: &Arc<Daemon>, name: &str, force: bool) -> Result<String, String> {
+    run_now_as(d, name, mason_core::full_test::MANUAL, force)
+}
+
+/// As [`run_now_forced`] with the trigger a full-test schedule records named.
+pub fn run_now_as(
+    d: &Arc<Daemon>,
+    name: &str,
+    trigger: &str,
+    force: bool,
+) -> Result<String, String> {
     if name == crate::review::ROW {
         return crate::review::file(d, now_ms()).map(|t| format!("review task #{} filed", t.0));
     }
@@ -441,10 +451,7 @@ pub fn run_now_forced(d: &Arc<Daemon>, name: &str, force: bool) -> Result<String
         .triggers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            name.to_string(),
-            (mason_core::full_test::MANUAL.into(), force),
-        );
+        .insert(name.to_string(), (trigger.into(), force));
     let said = run_job(d, name, &job);
     d.intro
         .running

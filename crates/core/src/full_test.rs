@@ -18,6 +18,8 @@ pub const CUT_OFF: &str = "cut off";
 pub const NIGHTLY: &str = "nightly";
 pub const QUIET: &str = "quiet";
 pub const MANUAL: &str = "manual";
+/// The one full test of a project that follows the end of a testing pause (#2813).
+pub const TESTING_PAUSE: &str = "testing-pause";
 /// A landing batch asked, as only a newer full test would let it narrow (s1471).
 pub const BATCH: &str = "batch";
 
