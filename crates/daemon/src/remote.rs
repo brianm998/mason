@@ -2571,6 +2571,16 @@ pub fn execute(
                 let why = if gated { room.no_room(site, now) } else { None };
                 match why {
                     Some(why) => {
+                        // No runner and no room here: wait up to twice the pickup timeout,
+                        // then end as "no result (infrastructure)", not red, no round charged.
+                        if waited >= 2 * site.pickup_timeout.as_millis() as u64 {
+                            retire(site, &mut st, &rec);
+                            return Err(Fail::Environmental(format!(
+                                "no result (infrastructure): no runner picked up {} within {} s and no place has room for it ({why})",
+                                st.ref_name,
+                                waited / 1000
+                            )));
+                        }
                         if !held_back {
                             held_back = true;
                             tracing::info!(

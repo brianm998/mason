@@ -1076,6 +1076,19 @@ fn decide_here_or_off(f: &Facts) -> Place {
             from,
         };
     }
+    // A Windows or Linux suite never runs on this Mac: GitHub, or (with none) a wait that ends
+    // as "no result (infrastructure)" in the caller.
+    if let Some(r) = f.suite_runs_on.as_deref().or(f.project_runs_on.as_deref()) {
+        if let Some(os) = crate::nodes::os_of(r) {
+            if os != crate::nodes::host_os() && f.suite_github && f.setup_failed.is_none() {
+                return Place::GitHub {
+                    runs_on: r.to_string(),
+                    from,
+                    why: format!("the suite runs on {r}, which this machine cannot give"),
+                };
+            }
+        }
+    }
     if f.project_runs_on.is_none() && f.project.is_some() {
         return decide_nodes_only(f, mode, from);
     }
