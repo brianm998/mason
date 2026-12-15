@@ -949,7 +949,7 @@ Each claim has its own line in the "Enforced by" column: the path of the code or
 | | `.mason/` and extensions run only from the base branch, and only after hash approval. | `crates/daemon/src/protect.rs` |
 | Secrets in logs or tickets | Secrets are held as references. | **not yet true**: provider credentials are read from environment files; no check keeps them out of stored text beyond the redactor below |
 | | One shared redactor takes keys, credentials in URLs, key blocks and `name=value` secrets out of journals, logs, CI job logs, owner messages, proposals and progress lines. | `crates/core/src/redact.rs`, `crates/daemon/src/redactfile.rs` |
-| | A live journal is redacted only when it is served, until the archive sweep. | `crates/daemon/src/http.rs`, `crates/daemon/src/redactfile.rs` |
+| | A live journal is redacted only when it is served, until the archive sweep. | `crates/daemon/src/http/tasks.rs`, `crates/daemon/src/redactfile.rs` |
 | | Client tokens never expose provider credentials. | **not yet true**: the contract socket token and route access (P4, P1/P2) are open |
 | A compromised dependency | Lockfiles, `cargo-deny` for advisories and licence compatibility. | `deny.toml`, `.github/workflows/ci.yml` |
 | | Dependency updates reviewed like code. | `.github/workflows/ci.yml` (every update arrives as a PR through the same checks) |
