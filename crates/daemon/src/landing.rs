@@ -4835,8 +4835,10 @@ impl Runner {
                     // after the rerun: the base is checked for the same before any task is
                     // blamed, and where it is red there too, or cannot be checked, the batch
                     // waits instead of parking innocent tasks.
-                    if matches!(rung, Rung::BlameByImpact | Rung::Bisect)
-                        && !env_checked
+                    if matches!(
+                        rung,
+                        Rung::BlameByAuthor | Rung::BlameByImpact | Rung::Bisect
+                    ) && !env_checked
                         && !floor
                         && active.len() > 1
                         && env_build_red(&vr)
@@ -4895,7 +4897,11 @@ impl Runner {
                     // with no job failing for a reason of the change, and did so again on the
                     // rerun, has verified nothing: no task is blamed and nothing is searched.
                     // The batch is held with an alert, as for a build failure of the machine's.
-                    if matches!(rung, Rung::BlameByImpact | Rung::Bisect) && !floor {
+                    if matches!(
+                        rung,
+                        Rung::BlameByAuthor | Rung::BlameByImpact | Rung::Bisect
+                    ) && !floor
+                    {
                         let infra = self
                             .ci_infra
                             .lock()
@@ -5094,7 +5100,103 @@ impl Runner {
                                 }
                             }
                         }
-                        Rung::BlameByImpact | Rung::Bisect if timeout_only => {}
+                        Rung::BlameByAuthor | Rung::BlameByImpact | Rung::Bisect
+                            if timeout_only => {}
+                        Rung::BlameByAuthor => {
+                            // Every failing test added by one member: no run says more (#2875
+                            // follow-up, decision 2625). Anything less exact falls through.
+                            if floor
+                                || !vr.unfinished.is_empty()
+                                || !vr.timed_out.is_empty()
+                                || vr.failed.is_empty()
+                                || !vr
+                                    .failed
+                                    .iter()
+                                    .all(|s| vr.failing.get(s).is_some_and(|t| !t.is_empty()))
+                            {
+                                continue;
+                            }
+                            let Some(authors) =
+                                self.blame_by_author(&vr, &active, &int_wt, &asm.base_tip)
+                            else {
+                                continue;
+                            };
+                            let blamed: Vec<u64> = authors.keys().copied().collect();
+                            for (task, found) in &authors {
+                                let mut mine = BTreeMap::<String, Vec<String>>::new();
+                                for a in found {
+                                    mine.entry(a.suite.clone())
+                                        .or_default()
+                                        .push(a.test.clone());
+                                }
+                                red_tests::suspects(
+                                    &d.store,
+                                    batch_id,
+                                    &mine,
+                                    mine.keys()
+                                        .map(|suite| {
+                                            (
+                                                suite.clone(),
+                                                vec![mason_protocol::RedTestSuspect {
+                                                    task: *task,
+                                                    reason: format!(
+                                                        "authorship: its diff adds {}",
+                                                        found
+                                                            .iter()
+                                                            .filter(|a| &a.suite == suite)
+                                                            .map(|a| a.file.as_str())
+                                                            .collect::<BTreeSet<_>>()
+                                                            .into_iter()
+                                                            .collect::<Vec<_>>()
+                                                            .join(", ")
+                                                    ),
+                                                }],
+                                            )
+                                        })
+                                        .collect(),
+                                );
+                                red_tests::park_authored(&d.store, batch_id, &mine, *task);
+                            }
+                            self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
+                            let n = parked.len();
+                            for p in &mut parked[n - blamed.len()..] {
+                                let found = &authors[&p.task];
+                                let lines: Vec<String> = found
+                                    .iter()
+                                    .map(|a| {
+                                        let why = vr
+                                            .test_report
+                                            .reds
+                                            .iter()
+                                            .find(|r| r.suite == a.suite && r.name == a.test)
+                                            .map_or(String::new(), |r| {
+                                                format!(": {}", r.first_failure_line)
+                                            });
+                                        format!("{} ({}){why}", a.test, a.file)
+                                    })
+                                    .collect();
+                                p.reason = format!(
+                                    "red in batch #{batch_id}: its own new test(s) fail: {}",
+                                    found
+                                        .iter()
+                                        .map(|a| a.test.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                );
+                                p.feedback = format!(
+                                    "Your change adds test(s) that fail in the batch (#{batch_id}); no other member touches them, so the batch was not split to find you.\n{}\n\n{}",
+                                    lines.join("\n"),
+                                    vr.notes.join("\n")
+                                );
+                            }
+                            note = format!(
+                                "{} blamed by authorship: {} (added by it; no split run was needed)",
+                                blamed.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(", "),
+                                authors.values().flatten().map(|a| a.test.as_str()).collect::<Vec<_>>().join(", ")
+                            );
+                            split_note = note.clone();
+                            continue 'outer;
+                        }
                         Rung::RerunFailed => {
                             let again: Vec<String> = vr.failed.iter().cloned().collect();
                             // A red floor is rerun as the floor, a build, not as the whole
@@ -5103,8 +5205,11 @@ impl Runner {
                             // The red run named its failing tests: rerun just those first,
                             // one at a time, so a red that came from load shows as green. Still
                             // red is a product red, and the ladder goes on to the search. Green
-                            // is confirmed by the whole rerun below: nothing lands on a
-                            // filtered run alone.
+                            // is confirmed by the rerun below: nothing lands on a filtered
+                            // run alone. That rerun is of the test binaries that held the
+                            // failing tests when the first run reached its end and the logs
+                            // name them (#2875, decision 2625), else the whole suite.
+                            let mut alone_green = false;
                             if !floor
                                 && !vr.failed.iter().any(|s| definition_impact.whole(s))
                                 && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing)
@@ -5134,30 +5239,70 @@ impl Runner {
                                 if !r1.green {
                                     continue;
                                 }
+                                alone_green = true;
                             }
                             self.real_ci_red
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
                             self.floor_red
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
-                            let r2 = self.verify_kept(
-                                &def,
-                                &rerun,
-                                &int_wt,
-                                &asm.base_tip,
-                                &log_dir,
-                                &format!("b{batch_id}-r{rounds}x"),
-                                &run_key,
-                                &format!("rerun|{}", rerun.join(",")),
-                            );
+                            let narrow = if alone_green {
+                                self.narrow_rerun(&def, &vr, &log_dir)
+                            } else {
+                                None
+                            };
+                            let r2 = match &narrow {
+                                Some(n) => {
+                                    self.say(&format!(
+                                        "batch #{batch_id}: the failing tests pass alone; rerunning {} test binary(ies) ({}) instead of the whole suite",
+                                        n.binaries,
+                                        n.flags.join("; ")
+                                    ));
+                                    *self.cut_rest.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        n.cut.clone();
+                                    let _cut_guard = CutGuard(&self.cut_rest);
+                                    self.verify_kept(
+                                        &n.def,
+                                        &rerun,
+                                        &int_wt,
+                                        &asm.base_tip,
+                                        &log_dir,
+                                        &format!("b{batch_id}-r{rounds}xb"),
+                                        &run_key,
+                                        &format!(
+                                            "rerun-bin|{}|{}",
+                                            rerun.join(","),
+                                            n.flags.join(";")
+                                        ),
+                                    )
+                                }
+                                None => self.verify_kept(
+                                    &def,
+                                    &rerun,
+                                    &int_wt,
+                                    &asm.base_tip,
+                                    &log_dir,
+                                    &format!("b{batch_id}-r{rounds}x"),
+                                    &run_key,
+                                    &format!("rerun|{}", rerun.join(",")),
+                                ),
+                            };
                             red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
                             if r2.green {
-                                note = format!(
-                                    "{} was red once and green on a rerun",
-                                    again.join(", ")
-                                );
+                                note = match &narrow {
+                                    Some(n) => format!(
+                                        "{} was red once and green on rerun of binaries: rerun of {} binary(ies) ({}); every other test binary of run b{batch_id}-r{rounds} passed on this tree and is credited",
+                                        again.join(", "),
+                                        n.binaries,
+                                        n.flags.join("; ")
+                                    ),
+                                    None => format!(
+                                        "{} was red once and green on a rerun",
+                                        again.join(", ")
+                                    ),
+                                };
                                 // Which jobs were infrastructure, for the batch note.
                                 let judged: Vec<&String> =
                                     vr.notes.iter().filter(|n| n.ends_with(", rerun")).collect();
@@ -5431,7 +5576,16 @@ impl Runner {
                                     rounds,
                                     None,
                                     &vr.failed.iter().cloned().collect::<Vec<_>>(),
-                                    None,
+                                    // The red run named its failing tests: each subset runs
+                                    // just those, as a bisect does, not the red suites whole.
+                                    (!floor
+                                        && !vr.failed.iter().any(|s| definition_impact.whole(s))
+                                        && crate::suites::can_run_alone(
+                                            &def,
+                                            &vr.failed,
+                                            &vr.failing,
+                                        ))
+                                    .then_some(&vr.failing),
                                     None,
                                     None,
                                     None,
@@ -11806,6 +11960,104 @@ impl Runner {
             .is_some()
     }
 
+    /// The rerun of only the test binaries that held the failing tests (#2875): for every red
+    /// suite, a cargo suite whose first run reached its end (no time-out, not stopping at its
+    /// first failing binary, so the other binaries ran and passed) and whose logs name the
+    /// binary of each failing test. `None` for anything else: the whole suite reruns.
+    fn narrow_rerun(
+        &self,
+        def: &mason_definition::Definition,
+        vr: &crate::suites::OverRun,
+        log_dir: &Path,
+    ) -> Option<NarrowRerun> {
+        if vr.failed.is_empty()
+            || !vr.unfinished.is_empty()
+            || !vr.timed_out.is_empty()
+            || self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return None;
+        }
+        let project_test = self.legacy_cmd(def).map(|t| t.test);
+        let mut out = def.clone();
+        let mut cut = BTreeMap::new();
+        let (mut binaries, mut flags) = (0, vec![]);
+        for name in &vr.failed {
+            let tests = vr.failing.get(name).filter(|t| !t.is_empty())?;
+            let suite = def.testing.suite(name)?;
+            if crate::suites::stops_at_first_failure(suite, project_test.as_deref()) {
+                return None;
+            }
+            let filled = crate::suites::with_project_test(suite, project_test.as_deref()).ok()?;
+            let (narrow, f) = crate::cargo_targets::binaries_of(&filled, log_dir, tests)?;
+            binaries += f
+                .split_whitespace()
+                .filter(|w| matches!(*w, "--test" | "--bin" | "--lib"))
+                .count();
+            flags.push(format!("{name}: {f}"));
+            let slot = out.testing.suites.iter_mut().find(|x| x.name == *name)?;
+            *slot = narrow.clone();
+            cut.insert(
+                name.clone(),
+                CutRest {
+                    suite: narrow,
+                    rest: vec![],
+                    note: format!(
+                        "{name}: rerun of the binaries that held the failing tests ({f})"
+                    ),
+                },
+            );
+        }
+        Some(NarrowRerun {
+            def: out,
+            cut,
+            binaries,
+            flags,
+        })
+    }
+
+    /// The members that added every failing test of `vr`, each with its tests, read from their
+    /// diffs against `base` and the base's own files (`blame_author`); `None` unless every test
+    /// has exactly one author, or when git could not say.
+    fn blame_by_author(
+        &self,
+        vr: &crate::suites::OverRun,
+        active: &[BatchTask],
+        wt: &Path,
+        base: &str,
+    ) -> Option<BTreeMap<u64, Vec<crate::blame_author::Authored>>> {
+        let mut diffs = vec![];
+        for t in active {
+            let range = format!("{base}...{}", t.head);
+            let text =
+                git::run(wt, &["diff", "-U0", "--no-color", "--no-ext-diff", &range]).ok()?;
+            diffs.push(crate::blame_author::MemberDiff {
+                id: t.id,
+                files: crate::blame_author::parse_diff(&text),
+            });
+        }
+        let unreadable = std::cell::Cell::new(false);
+        let base_defs = |name: &str| -> Vec<String> {
+            let pattern = format!("fn {name}[[:space:]]*[(<]");
+            match git::run(wt, &["grep", "-l", "-E", &pattern, base, "--", "*.rs"]) {
+                Ok(out) => out
+                    .lines()
+                    .filter_map(|l| l.split_once(':').map(|(_, f)| f.to_string()))
+                    .collect(),
+                // "No match" is git grep's exit 1; any other failure is no answer.
+                Err(e) if e.code == Some(1) && !e.timed_out => vec![],
+                Err(_) => {
+                    unreadable.set(true);
+                    vec![]
+                }
+            }
+        };
+        let found = crate::blame_author::attribute(&vr.failing, &diffs, &base_defs);
+        if unreadable.get() {
+            return None;
+        }
+        found
+    }
+
     /// The task a red points at, when the evidence singles one out (see `plan::rank_suspects`):
     /// the failing tests' files (found by their names in the assembled tree, or named in the
     /// failure text), the files the coverage map says they execute, and the words of the failure
@@ -13231,6 +13483,15 @@ struct CutRest {
     rest: Vec<String>,
     /// For the batch note.
     note: String,
+}
+
+/// The rerun of the test binaries that held a red's failing tests ([`Runner::narrow_rerun`]).
+struct NarrowRerun {
+    def: mason_definition::Definition,
+    cut: BTreeMap<String, CutRest>,
+    binaries: usize,
+    /// `suite: -p a --test b`, one per red suite.
+    flags: Vec<String>,
 }
 
 /// Clears [`Runner::cut_rest`] when the rerun is over, however it ends.

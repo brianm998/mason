@@ -44,11 +44,14 @@ pub type Lift = mason_store::NightlyLift;
 /// The longest a lift of the nightly hold may last: switches expire.
 pub const LIFT_MAX_HOURS: u64 = 24;
 
-/// Why this queued task must wait while the nightly full test is red (#2425), or `None`.
+/// Why this queued task must wait while the full test is red (#2425), or `None`.
 /// `rows` are the project's whole-suite records, newest first (every schedule's rows may be
-/// passed; only `nightly` ones count). A task of a project that is not MASON's own, an urgent
-/// task (the fix), and any task while a live lift stands are never held. One cut-off run leaves
-/// the previous verdict standing; two in a row count as red ("unfinished is not green").
+/// passed; those of any trigger, `nightly`, `quiet` or `manual`, count alike). The newest
+/// finished row that was not cut off decides: red holds, green ends the hold, so a green full
+/// test of any trigger clears a red nightly. A task of a project that is not MASON's own, an
+/// urgent task (the fix: the schedule files its red fixes urgent), and any task while a live
+/// lift stands are never held. One cut-off run leaves the previous verdict standing; two in a
+/// row count as red ("unfinished is not green").
 pub fn nightly_hold(
     rows: &[mason_core::full_test::Tested],
     task: &Task,
@@ -62,10 +65,8 @@ pub fn nightly_hold(
     if lift.is_some_and(|l| l.live_at(now)) {
         return None;
     }
-    let mut nightly: Vec<&mason_core::full_test::Tested> = rows
-        .iter()
-        .filter(|r| r.trigger == "nightly" && !r.running())
-        .collect();
+    let mut nightly: Vec<&mason_core::full_test::Tested> =
+        rows.iter().filter(|r| !r.running()).collect();
     nightly.sort_by_key(|r| std::cmp::Reverse(r.started_ms));
     let cut = |r: &&mason_core::full_test::Tested| r.verdict == "cut off";
     let leading = nightly.iter().take_while(|r| cut(r)).count();
@@ -88,7 +89,8 @@ pub fn nightly_hold(
         "red"
     };
     Some(format!(
-        "the nightly full test of {} on {} is {what} ({red} red jobs); only urgent fixes start",
+        "the {} full test of {} on {} is {what} ({red} red jobs); only urgent fixes start",
+        shown.trigger,
         mason_core::full_test::short(&shown.commit),
         date_text(shown.started_ms)
     ))
@@ -1710,13 +1712,42 @@ mod nightly_hold_tests {
         );
     }
     #[test]
-    fn only_nightly_rows_count() {
+    fn a_red_row_of_any_trigger_holds() {
         let mut r = row(NOW - 10, "red");
         r.trigger = "manual".into();
+        let h = nightly_hold(&[r], &task(Priority::Normal), true, None, NOW).unwrap();
+        assert!(h.contains("manual full test"), "{h}");
+    }
+    #[test]
+    fn a_green_non_nightly_row_newer_than_a_red_nightly_clears_it() {
+        let mut g = row(NOW - 10, "green");
+        g.trigger = "manual".into();
+        let rows = [g, row(NOW - 20, "red")];
         assert_eq!(
-            nightly_hold(&[r], &task(Priority::Normal), true, None, NOW),
+            nightly_hold(&rows, &task(Priority::Normal), true, None, NOW),
             None
         );
+    }
+    #[test]
+    fn a_red_non_nightly_row_newer_than_a_green_keeps_holding() {
+        let mut r = row(NOW - 10, "red");
+        r.trigger = "quiet".into();
+        let rows = [r, row(NOW - 20, "green")];
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).is_some());
+    }
+    #[test]
+    fn a_cut_off_non_nightly_row_leaves_the_red_nightly_standing() {
+        let mut c = row(NOW - 10, "cut off");
+        c.trigger = "manual".into();
+        let rows = [c, row(NOW - 20, "red")];
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).is_some());
+    }
+    #[test]
+    fn a_running_row_does_not_decide() {
+        let mut r = row(NOW - 10, "green");
+        r.finished_ms = 0;
+        let rows = [r, row(NOW - 20, "red")];
+        assert!(nightly_hold(&rows, &task(Priority::Normal), true, None, NOW).is_some());
     }
     #[test]
     fn dates_read_right() {
