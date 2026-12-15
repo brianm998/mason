@@ -53,6 +53,7 @@ mod chat_choices;
 mod chat_model;
 mod chat_provider;
 mod check_filters;
+mod check_reuse;
 mod ci_cancel;
 mod ci_fetch;
 mod ci_freeze_dead_fix;

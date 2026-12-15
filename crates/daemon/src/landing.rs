@@ -6241,6 +6241,7 @@ impl Runner {
                             },
                             place: None,
                             global: true,
+                            reuse_delivered: false,
                         };
                     // The base moved: the union is linted again, tests skipped or not (s521).
                     let lint = self.lint_checks(
@@ -8010,6 +8011,7 @@ impl Runner {
                 }),
                 place: Some((None, Box::new(crate::hostedcheck::without_build(suite)))),
                 global: false,
+                reuse_delivered: false,
             };
             match self.landing_check(
                 def,
@@ -8203,6 +8205,7 @@ impl Runner {
                 }),
                 place: None,
                 global: true,
+                reuse_delivered: false,
             };
             match self.landing_check(def, d, &spec, self.test_step_needs(def, false)) {
                 Ok(o) if o.stopped.is_some() => out.notes.push(format!(
@@ -8380,6 +8383,7 @@ impl Runner {
                     _ => None,
                 },
                 global: false,
+                reuse_delivered: false,
             };
             let remote = github && crate::hostedcheck::goes_remote(d, &spec);
             // Work that goes to GitHub holds runner units, not a local slot, while it waits (#818).
@@ -8682,6 +8686,7 @@ impl Runner {
                 // decides; no task owns a batch.
                 place: github.then(|| (None, Box::new(crate::hostedcheck::without_build(suite)))),
                 global: false,
+                reuse_delivered: false,
             };
             let spec = mk(format!("{prefix}-floor-{name}"), !here);
             let ran_on = if !here && crate::hostedcheck::goes_remote(d, &spec) {
@@ -8844,6 +8849,7 @@ impl Runner {
                     id: String::new(),
                     stopped: Some(note),
                     phase: None,
+                    reused: None,
                 });
             }
             if misses > 0 {
@@ -9086,6 +9092,7 @@ impl Runner {
             id: String::new(),
             stopped: Some(why.into()),
             phase: None,
+            reused: None,
         }
     }
 
