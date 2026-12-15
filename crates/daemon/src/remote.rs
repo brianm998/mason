@@ -9176,10 +9176,8 @@ mod tests {
             &Grant::test(),
         );
         match out {
-            Err(Fail::Environmental(why)) => {
-                assert!(why.contains("no result (infrastructure)"), "{why}")
-            }
-            other => panic!("expected an environmental end, got {:?}", other.is_ok()),
+            Err(why) => assert!(why.contains("no result (infrastructure)"), "{why}"),
+            Ok(_) => panic!("expected an environmental end"),
         }
         assert_eq!(refs(&r.bare), "");
     }
