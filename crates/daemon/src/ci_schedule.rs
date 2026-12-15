@@ -327,8 +327,55 @@ fn finish_full_of(
         let _ = d
             .store
             .finish_full_test(id, crate::daemon::now_ms(), verdict, link);
+        if let Some(r) = rows
+            .iter()
+            .find(|r| r.id == id && r.trigger == full::TESTING_PAUSE)
+        {
+            crate::testing_pause::full_finished(d, pid, r, verdict);
+        }
     }
 }
+
+/// Keep what a schedule did on the latest full test of it that a testing pause asked for
+/// (the tickets it filed), for the card that names them (#2813).
+fn note_testing_pause(d: &Daemon, pid: ProjectId, schedule: &str, what: &str) {
+    if what.is_empty() {
+        return;
+    }
+    let rows = d
+        .store
+        .full_tests(&project_name(d, pid), schedule)
+        .unwrap_or_default();
+    if let Some(r) = rows.first().filter(|r| r.trigger == full::TESTING_PAUSE) {
+        let _ = d.store.append_full_test_note(r.id, what);
+    }
+}
+
+/// The full test that follows a testing pause where the project has no full-CI schedule:
+/// every suite of the batch and clients tiers, whole, on the base tip (never on this Mac when it
+/// only coordinates: [`crate::suites::run_whole`] places them).
+pub fn run_testing_pause_suites(d: &Arc<Daemon>, project: &ProjectCfg) -> String {
+    let Some(pid) = d.project_id_by_name(&project.id) else {
+        return "no such project".into();
+    };
+    let repo = Git { d, p: project, pid };
+    let go = Go {
+        schedule: TESTING_PAUSE_SCHEDULE,
+        trigger: full::TESTING_PAUSE,
+        force: true,
+    };
+    suites_as(
+        d,
+        pid,
+        &CiSpec::default(),
+        &repo,
+        crate::daemon::now_ms(),
+        &go,
+    )
+}
+
+/// The record name of a testing pause's full test when the project has no full-CI schedule.
+pub const TESTING_PAUSE_SCHEDULE: &str = "testing-pause";
 
 /// Keep the red jobs of the running full test of a schedule (of `commit` when named).
 fn record_red(d: &Daemon, pid: ProjectId, schedule: &str, commit: &str, red: &[full::RedJob]) {
@@ -582,6 +629,7 @@ pub fn suites_as(
                 _ => filed.push(format!("{} {what} (could not file)", s.name)),
             }
         }
+        note_testing_pause(d, pid, asked.schedule, &filed.join(", "));
         let counts = |st: WholeState| whole.suites.iter().filter(|s| s.state == st).count();
         Ok(format!(
             "ran {} suite(s) on {}: {verdict} ({} green, {} already green, {} flaky, {} excused, {} red){}",
@@ -972,6 +1020,7 @@ pub fn follow(
                     // Before the row ends, so a finished red is never seen without its jobs.
                     record_red(d, pid, name, &r.sha, &red);
                     finish_full_of(d, pid, name, &r.sha, verdict, &r.url, "");
+                    note_testing_pause(d, pid, name, &say);
                     say
                 }
                 Err(e) => {
