@@ -74,7 +74,7 @@ lists the deletions in one table, with the equivalence evidence attached.
 6. `e2e` (512): measure weights, move to the shared library, replace `sleep`, and drop the ones
    that are only a cargo test in disguise (a regex false positive moves to step 2).
 
-## e. Rule change: stop adding one script per stage (proposed text, not applied)
+## e. Rule change: stop adding one script per stage (applied by #2885, step F7)
 
 A stage adds, instead of `scripts/exit/sNNNN.sh`: a cargo test in a new module of
 `crates/daemon/tests/it/` (or the crate's own tests), or a row in `lint.toml`, or a row in
