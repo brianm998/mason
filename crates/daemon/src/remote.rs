@@ -389,6 +389,9 @@ pub struct Site {
     /// the run is cancelled (it did no work) and the caller places it on that node. `room` says
     /// `None` when a node has room. A run a runner has started is never moved.
     pub node_move: Option<NodeMove>,
+    /// How long a run that no runner picked up and that has no room here waits before it ends as
+    /// "no result (infrastructure)". `None`: twice `pickup_timeout`.
+    pub no_place_wait: Option<Duration>,
     /// With `fallback_local`: why this machine cannot run the run at all now, whatever else it
     /// is doing (a hold is active, or a slot it needs has limit 0), or `None` when it can. A run
     /// is never sent here when this says why not: it waits on GitHub instead ([`wait_for_grant`]).
@@ -515,6 +518,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         node_move: None,
         local_room: None,
         local_barred: None,
+        no_place_wait: None,
         resplit: None,
         test_env: r.test_env,
         gh: GitHub::new(http, &r.api, &r.repo, token),
@@ -2573,7 +2577,12 @@ pub fn execute(
                     Some(why) => {
                         // No runner and no room here: wait up to twice the pickup timeout,
                         // then end as "no result (infrastructure)", not red, no round charged.
-                        if waited >= 2 * site.pickup_timeout.as_millis() as u64 {
+                        if waited
+                            >= site
+                                .no_place_wait
+                                .map_or(2 * site.pickup_timeout, |w| w)
+                                .as_millis() as u64
+                        {
                             retire(site, &mut st, &rec);
                             return Err(Fail::Environmental(format!(
                                 "no result (infrastructure): no runner picked up {} within {} s and no place has room for it ({why})",
@@ -7208,6 +7217,7 @@ mod tests {
             local_room: None,
             node_move: None,
             local_barred: None,
+            no_place_wait: None,
             resplit: None,
             test_env: vec![],
             gh: GitHub::new(
@@ -9122,6 +9132,7 @@ mod tests {
         let clk = clock();
         let mut s = site(&r, gh.clone(), clk.clone(), true);
         s.pickup_timeout = Duration::from_secs(60);
+        s.no_place_wait = Some(Duration::from_secs(86_400));
         let (room, asked) = room_after(40);
         s.local_room = Some(room);
         let logs = tempfile::tempdir().unwrap();
@@ -9142,6 +9153,37 @@ mod tests {
         assert_eq!(refs(&r.bare), "");
     }
 
+    /// With no runner and no room, the run ends as "no result (infrastructure)" after the bound
+    /// and gives its ref back.
+    #[test]
+    fn a_held_back_run_with_no_place_ends_as_no_result_after_the_bound() {
+        token();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let r = repo();
+        let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
+        let clk = clock();
+        let mut s = site(&r, gh.clone(), clk.clone(), true);
+        s.pickup_timeout = Duration::from_secs(60);
+        let (room, _asked) = room_after(usize::MAX);
+        s.local_room = Some(room);
+        let logs = tempfile::tempdir().unwrap();
+        let out = run_or_fallback(
+            &s,
+            &spec("x12"),
+            logs.path(),
+            &give_up_after_many_looks(),
+            &Grant::test(),
+        );
+        match out {
+            Err(Fail::Environmental(why)) => {
+                assert!(why.contains("no result (infrastructure)"), "{why}")
+            }
+            other => panic!("expected an environmental end, got {:?}", other.is_ok()),
+        }
+        assert_eq!(refs(&r.bare), "");
+    }
+
     /// No room at the timeout, then a runner takes the job: it runs on GitHub, with no fallback.
     #[test]
     fn a_run_held_back_for_room_that_gets_a_runner_runs_on_github() {
@@ -9154,6 +9196,7 @@ mod tests {
         let clk = clock();
         let mut s = site(&r, gh.clone(), clk.clone(), true);
         s.pickup_timeout = Duration::from_secs(30);
+        s.no_place_wait = Some(Duration::from_secs(86_400));
         let (room, asked) = room_after(usize::MAX);
         s.local_room = Some(room);
         let logs = tempfile::tempdir().unwrap();
@@ -9332,6 +9375,7 @@ mod tests {
             let clk = clock();
             let mut s = site(&r, gh.clone(), clk.clone(), true);
             s.pickup_timeout = Duration::from_secs(30);
+            s.no_place_wait = Some(Duration::from_secs(86_400));
             s.local_room = Some(take(units.clone()));
             let logs = tempfile::tempdir().unwrap();
             let id = format!("two{i}");
@@ -9366,6 +9410,7 @@ mod tests {
             let clk = clock();
             let mut s = site(&r, gh.clone(), clk.clone(), true);
             s.pickup_timeout = Duration::from_secs(5 + i);
+            s.no_place_wait = Some(Duration::from_secs(86_400));
             s.spill_after = Some(Duration::from_secs(1));
             s.local_room = Some(Arc::new(|| {
                 Some("this machine held for heat (CPU held to 32% of its speed)".to_string())
@@ -10816,6 +10861,7 @@ mod tests {
             local_room: None,
             node_move: None,
             local_barred: None,
+            no_place_wait: None,
             resplit: None,
             test_env: vec![],
             gh: GitHub::new(

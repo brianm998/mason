@@ -1080,7 +1080,11 @@ fn decide_here_or_off(f: &Facts) -> Place {
     // as "no result (infrastructure)" in the caller.
     if let Some(r) = f.suite_runs_on.as_deref().or(f.project_runs_on.as_deref()) {
         if let Some(os) = crate::nodes::os_of(r) {
-            if os != crate::nodes::host_os() && f.suite_github && f.setup_failed.is_none() {
+            if os != crate::nodes::Os::Macos
+                && os != crate::nodes::host_os()
+                && f.suite_github
+                && f.setup_failed.is_none()
+            {
                 return Place::GitHub {
                     runs_on: r.to_string(),
                     from,
