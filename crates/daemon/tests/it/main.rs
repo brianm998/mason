@@ -7,7 +7,6 @@
 //! environment variables (`git_blips`, `ssh_keys`) and those in `.mason/serial-tests.txt`.
 
 #[path = "../support/mod.rs"]
-mod base_fix_landing;
 mod support;
 
 mod abandoned_run;
@@ -26,6 +25,7 @@ mod auto_retry_outside_landing;
 mod availability;
 mod backup_prune;
 mod base_check_narrow;
+mod base_fix_landing;
 mod base_probe_placement;
 mod base_red;
 mod base_red_group;
