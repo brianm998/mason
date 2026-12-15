@@ -99,6 +99,18 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let mut out = upgrade_alerts(d);
     out.extend(crate::https_credentials::alerts());
     out.extend(credential_alerts(d));
+    for project in d
+        .pending_ssh
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        out.push((
+            format!("ssh-pending:{project}"),
+            "needs_you".into(),
+            format!("{project}: the remote now uses SSH. Choose a key to verify access."),
+        ));
+    }
     for p in d.store.pauses(now_ms()).unwrap_or_default() {
         if p.mode != "landing" || p.owner != PAUSE_OWNER {
             continue;
@@ -259,15 +271,7 @@ pub fn apply_registrations<'a>(
         Err(e) => tracing::warn!(error = %e, "cannot write the global git config"),
     }
     for p in projects {
-        let problem = credential_problem(p, true);
-        credentials_map(|m| match problem {
-            Some(t) => {
-                m.insert(p.id.clone(), t);
-            }
-            None => {
-                m.remove(&p.id);
-            }
-        });
+        recheck_credentials(p);
     }
 }
 
@@ -310,7 +314,21 @@ pub fn ssh_remote_url(url: &str) -> Option<String> {
     if !(u.starts_with("https://") || u.starts_with("http://")) {
         return None;
     }
-    github_repo(u).map(|r| format!("git@github.com:{r}.git"))
+    let (_, rest) = u.split_once("://")?;
+    let (_, path) = rest.split_once('/')?;
+    if path.contains('@') || u.contains(['?', '#']) {
+        return None;
+    }
+    let repo = github_repo(u)?;
+    if !repo.split('/').all(|part| {
+        !matches!(part, "." | "..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    }) {
+        return None;
+    }
+    Some(format!("git@github.com:{repo}.git"))
 }
 
 /// Switch `project`'s repository remote from its GitHub https URL to the SSH form, then look at
@@ -334,8 +352,12 @@ pub fn use_ssh(d: &Arc<Daemon>, project: &str) -> Result<Value, String> {
     })?;
     git::run(&p.path, &["remote", "set-url", &remote, &new])
         .map_err(|e| e.stderr.trim().to_string())?;
+    d.pending_ssh
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(project.into());
     let cleared = recheck_credentials(p);
-    crate::https_credentials::spawn_refresh(d);
+    crate::https_credentials::refresh_project(d, p);
     crate::attention::sync_alerts(d);
     Ok(json!({"ok": true, "url": new, "cleared": cleared}))
 }
@@ -785,6 +807,10 @@ pub fn choose_in(
     }
     match git::run(repo, &["ls-remote", remote, "HEAD"]) {
         Ok(_) => {
+            d.pending_ssh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(project);
             lift(d, project);
             crate::attention::sync_alerts(d);
             Ok(json!({"ok": true, "unlocked": unlocked, "path": key_path.display().to_string()}))
@@ -827,6 +853,8 @@ mod git_credentials_tests {
         }
         for u in [
             "https://gitlab.com/o/r.git",
+            "https://example.org/@github.com/o/r.git",
+            "https://github.com/../r.git",
             "https://example.org/o/r",
             "git@github.com:o/r.git",
             "ssh://git@github.com/o/r.git",

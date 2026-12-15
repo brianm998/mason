@@ -1140,6 +1140,7 @@ impl<'a> Ctx<'a> {
                     p.id == project
                         && p.remote
                             .as_deref()
+                            .filter(|r| !r.contains([':', '/']))
                             .and_then(|r| crate::ssh_keys::repo_remote_url(&p.path, r))
                             .is_some_and(|u| crate::ssh_keys::ssh_remote_url(&u).is_some())
                 }) {
