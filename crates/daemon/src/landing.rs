@@ -1680,9 +1680,43 @@ fn release_finished_integration(d: &Arc<Daemon>, pid: ProjectId) {
     if finished.is_empty() {
         return;
     }
+    // Almost always every branch is long gone: one `for-each-ref` says so without the repo lock
+    // (and without a `rev-parse` per finished batch under it, on every pass).
+    let finished = existing_branches(&p.path, finished);
+    if finished.is_empty() {
+        return;
+    }
     let lock = d.repo_lock(pid);
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
     delete_branches(&p.path, &finished);
+}
+
+/// Those of `branches` (all under one `mason/int/<project>/` prefix) that exist as local
+/// branches now. A listing that fails keeps them all, so the locked pass looks as before.
+fn existing_branches(repo: &Path, branches: Vec<String>) -> Vec<String> {
+    let Some(prefix) = branches
+        .first()
+        .and_then(|b| b.rsplit_once('/'))
+        .map(|(p, _)| format!("refs/heads/{p}/"))
+    else {
+        return branches;
+    };
+    if branches
+        .iter()
+        .any(|b| !format!("refs/heads/{b}").starts_with(&prefix))
+    {
+        return branches;
+    }
+    match git::run(repo, &["for-each-ref", "--format=%(refname)", &prefix]) {
+        Ok(out) => {
+            let have: std::collections::HashSet<&str> = out.lines().collect();
+            branches
+                .into_iter()
+                .filter(|b| have.contains(format!("refs/heads/{b}").as_str()))
+                .collect()
+        }
+        Err(_) => branches,
+    }
 }
 
 /// Delete each of `branches` that exists, detaching any worktree standing on it first. A git
@@ -13297,6 +13331,37 @@ mod tests {
         let left = list(&repo);
         assert!(!left.contains("b1"), "{left}");
         assert!(left.contains("b2"), "{left}");
+    }
+
+    #[test]
+    fn only_the_finished_batches_branches_that_exist_are_left_for_the_locked_pass() {
+        fn g(dir: &Path, args: &[&str]) {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{args:?}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q", "-b", "main"]);
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let finished = names(&["mason/int/p/b1", "mason/int/p/b2", "mason/int/p/b3"]);
+        assert!(
+            existing_branches(&repo, finished.clone()).is_empty(),
+            "none exist: nothing for the locked pass"
+        );
+        g(&repo, &["branch", "mason/int/p/b2"]);
+        g(&repo, &["branch", "mason/int/p/b9"]);
+        assert_eq!(
+            existing_branches(&repo, finished),
+            names(&["mason/int/p/b2"]),
+            "a changed set of branches is seen; one that is not finished is left out"
+        );
     }
 
     #[test]
