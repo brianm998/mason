@@ -74,6 +74,7 @@ mod coordinator_only;
 mod coordinator_schedules;
 mod covmap_job;
 mod covmap_refresh;
+mod covmap_shard_exit;
 mod crash;
 mod crash_intake;
 mod credentials;

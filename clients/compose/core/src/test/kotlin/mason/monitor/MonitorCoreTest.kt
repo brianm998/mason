@@ -1077,6 +1077,15 @@ class MonitorCoreTest {
         view = ViewUpdate(seq = 1, view = View(home = HomeView(attention = listOf(AttentionItem(task = row(3, "needs_attention"), card = c, approval = a))))),
     )
 
+    @Test fun homeKeepsTheOwnerActionBlock() {
+        val (m, _) = ownerModel(true)
+        val need = OwnerActionNeed(summary = "Ship", done = 1, total = 3, name = "TEAM", kind = "var", how = "Set it")
+        m.apply(ServerMessage(view = ViewUpdate(seq = 1, view = View(home = HomeView(
+            attention = listOf(AttentionItem(task = row(3, "needs_attention"), owner_action = need)),
+        )))))
+        assertEquals(need, m.home!!.attention.single().owner_action)
+    }
+
     @Test fun theOwnerSeesTheButtonsAndANonOwnerSeesTheCardAndNone() {
         for (owner in listOf(true, false)) {
             val (m, _) = ownerModel(owner)
@@ -1505,7 +1514,7 @@ class MonitorCoreTest {
         assertEquals(listOf("sidebar:home", "search"), SIDEBAR_PINNED_IDS)
         val es = m.sidebarEntries()
         assertTrue(es.first() is SidebarEntry.Header)
-        assertEquals(listOf("Landing", "LLM Providers", "Pipeline", "Health", "Settings"), es.filterIsInstance<SidebarEntry.PageLink>().map { it.title })
+        assertEquals(listOf("Landing", "Timeline", "LLM Providers", "Pipeline", "Health", "Settings"), es.filterIsInstance<SidebarEntry.PageLink>().map { it.title })
     }
 
     @Test fun aTileTargetResolvesToASectionInTheScrollingEntries() {

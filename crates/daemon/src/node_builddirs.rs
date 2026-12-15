@@ -126,6 +126,40 @@ pub struct Plan<'a> {
     pub now_ms: u64,
 }
 
+/// The line a job's output carries for one build directory: its `deps` size before the job and
+/// what was done, so a review can see how often a node's build is kept and how often it is
+/// thrown away. `None` for a directory that is not there.
+pub fn report_line(dir: &Path, before: Option<u64>, limit: u64, done: &Prepared) -> Option<String> {
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    let bound = limit / (1024 * 1024);
+    match done {
+        Prepared::Absent => None,
+        Prepared::Pruned(n) => {
+            let size = before.map_or("unknown".to_string(), |b| format!("{:.1} MB", mb(b)));
+            Some(match *n {
+                0 if before.is_some_and(|b| b > limit) => format!(
+                    "build directory {}: deps listing {size} is over the {bound} MB limit but could not be renamed aside; kept",
+                    dir.display()
+                ),
+                0 => format!(
+                    "build directory {}: deps listing {size} (limit {bound} MB): nothing stale to prune; kept",
+                    dir.display()
+                ),
+                n => format!(
+                    "pruned {n} stale object files in {}: deps listing {size} before (limit {bound} MB); kept",
+                    dir.display()
+                ),
+            })
+        }
+        Prepared::RenamedAside { size, aside } => Some(format!(
+            "build directory {}: deps listing {:.1} MB is over the {bound} MB limit; renamed to {} and removed in the background",
+            dir.display(),
+            mb(*size),
+            aside.display()
+        )),
+    }
+}
+
 /// Prepare the slot's `target` and the cache directory its job names, each as the coordinator
 /// prepares its own ([`prepare_dir`]). Returns the notes for the job's output.
 pub fn prepare_job(
@@ -162,20 +196,9 @@ pub fn prepare_job(
     }
     let mut seen = std::collections::BTreeSet::new();
     for dir in dirs.into_iter().filter(|d| seen.insert(d.clone())) {
-        match prepare_dir(&dir, p.now_ms, limit, size, remove) {
-            Prepared::Absent | Prepared::Pruned(0) => {}
-            Prepared::Pruned(n) => notes.push(format!(
-                "pruned {n} stale object files in {}",
-                dir.display()
-            )),
-            Prepared::RenamedAside { size, aside } => notes.push(format!(
-                "build directory {}: deps listing {:.1} MB is over the {} MB limit; renamed to {} and removed in the background",
-                dir.display(),
-                size as f64 / (1024.0 * 1024.0),
-                limit / (1024 * 1024),
-                aside.display()
-            )),
-        }
+        let before = size(&dir);
+        let done = prepare_dir(&dir, p.now_ms, limit, size, remove);
+        notes.extend(report_line(&dir, before, limit, &done));
     }
     notes
 }
@@ -352,8 +375,68 @@ mod tests {
             now_ms: ms,
         };
         let notes = prepare_job(&p, u64::MAX, &deps_size, &mut |_| {});
-        assert!(notes.is_empty());
+        // Reported once, and nothing was removed.
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("nothing stale to prune"), "{notes:?}");
         assert!(deps.join("foo-aaa.0.rcgu.o").exists());
+    }
+
+    /// A full-workspace slot's 2.4 MB `deps` (the size the old 2 MB limit renamed away on 2026-12-15)
+    /// is pruned and kept; the job's output says its size and how many were pruned.
+    #[test]
+    fn a_two_point_four_megabyte_slot_is_pruned_and_reported() {
+        let (_t, home, slot) = env();
+        let now = SystemTime::now();
+        let ms = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let deps = slot.join("target/debug/deps");
+        fs::create_dir_all(&deps).unwrap();
+        touch(&deps.join("foo-aaa.0.rcgu.o"), 5 * H, now);
+        touch(&deps.join("foo-aaa.1.rcgu.o"), 5 * H, now);
+        touch(&deps.join("foo-bbb.0.rcgu.o"), 2 * H, now);
+        let p = Plan {
+            slot: &slot,
+            home: &home,
+            commands: &[],
+            env: &[],
+            cache_in_use: false,
+            now_ms: ms,
+        };
+        let notes = prepare_job(&p, DEPS_LIMIT_BYTES, &|_| Some(2_400_000), &mut |_| {
+            panic!("a 2.4 MB directory is not removed")
+        });
+        assert!(deps.exists());
+        assert!(deps.join("foo-bbb.0.rcgu.o").exists());
+        assert!(!deps.join("foo-aaa.0.rcgu.o").exists());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("pruned 2 stale object files") && notes[0].contains("2.3 MB"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn the_report_line_says_the_size_and_what_was_done() {
+        let d = Path::new("/w/target");
+        let l = DEPS_LIMIT_BYTES;
+        assert_eq!(report_line(d, None, l, &Prepared::Absent), None);
+        let kept = report_line(d, Some(2_400_000), l, &Prepared::Pruned(0)).unwrap();
+        assert!(kept.contains("2.3 MB") && kept.contains("kept"), "{kept}");
+        let pruned = report_line(d, Some(2_400_000), l, &Prepared::Pruned(7)).unwrap();
+        assert!(pruned.starts_with("pruned 7 stale object files in /w/target"));
+        let failed = report_line(d, Some(l + 1), l, &Prepared::Pruned(0)).unwrap();
+        assert!(failed.contains("could not be renamed"), "{failed}");
+        let aside = Prepared::RenamedAside {
+            size: 25 * 1024 * 1024,
+            aside: PathBuf::from("/w/.removing-target-1"),
+        };
+        let renamed = report_line(d, Some(25 * 1024 * 1024), l, &aside).unwrap();
+        assert!(
+            renamed.contains("25.0 MB") && renamed.contains("renamed to /w/.removing-target-1"),
+            "{renamed}"
+        );
     }
 
     #[test]
