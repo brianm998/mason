@@ -72,6 +72,18 @@ pub fn verify_token(secret: &str, token: &str) -> Option<u64> {
     Some(run)
 }
 
+const SESSION_LABEL: &[u8] = b"mason-session";
+
+/// The token of a session that is not a step run (refine, health, chat, release setup and the
+/// rest): `s<id>.` and the hex HMAC-SHA256 of `"mason-session" || id` under the owner secret. A
+/// different domain string from the run token's, so neither is good for the other.
+pub fn make_session_token(secret: &str, id: &str) -> String {
+    let mut d = SESSION_LABEL.to_vec();
+    d.extend_from_slice(id.as_bytes());
+    let tag = hmac::sign(&mac_key(secret), &d);
+    format!("s{id}.{}", hex(tag.as_ref()))
+}
+
 /// The task a run belongs to, while the run is open in the world.
 pub fn live_task(w: &World, run: u64) -> Option<u64> {
     w.step_runs

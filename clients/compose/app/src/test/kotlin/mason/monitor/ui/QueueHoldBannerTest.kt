@@ -14,7 +14,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 
 /**
- * s527: the queue-held banner, the cause badge and the lease rows, from a fixture of the
+ * s527: the queue-held banner, the cause badge and lease naming, from a fixture of the
  * 2026-11-16 stall. Compose's offscreen test rule: nothing appears on the screen.
  */
 @OptIn(ExperimentalTestApi::class)
@@ -36,7 +36,7 @@ class QueueHoldBannerTest {
             queueHoldLines(QueueHold(kind = "gate", summary = "Queue held: syspolicyd at 640% (limit 300%); 8 tasks wait behind it."), 0))
     }
 
-    @Test fun theBannerBadgeAndLeaseRowsRender() = runComposeUiTest {
+    @Test fun theBannerAndBadgeRenderAndOnlyTheBannerNamesTheLease() = runComposeUiTest {
         val model = MonitorModel()
         setContent {
             CompositionLocalProvider(LocalTheme provides Theme(dark = false, scale = 1.0)) {
@@ -50,6 +50,6 @@ class QueueHoldBannerTest {
         onNodeWithTag("home:queue-hold").assertIsDisplayed()
         onNodeWithTag("home:queue-hold:lease").assertIsDisplayed()
         onNodeWithTag("wait:badge").assertIsDisplayed()
-        onNodeWithTag("compile:lease:0").assertIsDisplayed()
+        onNodeWithTag("compile:lease:0").assertDoesNotExist()
     }
 }

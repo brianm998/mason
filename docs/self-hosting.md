@@ -188,6 +188,8 @@ If a new build crashes three times in five minutes, the daemon rolls back (Stage
 
 ## Privacy
 
+**A filing inherits the lowest trust in its ancestry.** A proposal from an agent whose task, or any task above it through who filed it, has outside trust becomes an outside task: always proposed (even with `blocks_task` or a `[proposals]` policy that queues outside work), counted against the outside limits, and shown with source `outside`. The owner approves it to let it run (decision 2600).
+
 Self-proposals stay in the local tracker. Nothing about a self-task, and nothing from another project, is published anywhere by this. Without write access (`[self] access = "fork"`), `mason proposal publish N --preview` shows the redacted text and `--confirm` sends it upstream; client code is never attached (decision 0042).
 
 ## Restarting masond, and config edits
