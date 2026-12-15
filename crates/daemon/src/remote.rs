@@ -90,6 +90,16 @@ pub fn executor_for(
     kind: Kind,
     place: Option<(Option<mason_core::TaskId>, &mason_testing::Suite)>,
 ) -> Executor {
+    executor_observed(d, project, kind, place, |_| {})
+}
+
+pub(crate) fn executor_observed(
+    d: &Daemon,
+    project: &str,
+    kind: Kind,
+    place: Option<(Option<mason_core::TaskId>, &mason_testing::Suite)>,
+    observe: impl FnOnce(&crate::place::Place),
+) -> Executor {
     // A suite with `github = false` is never forced onto GitHub (#1993).
     if forced_for_tests() && place.is_none_or(|(_, s)| s.github) {
         if let Some(r) = remote_cfg(d, project) {
@@ -109,13 +119,9 @@ pub fn executor_for(
         Kind::Check => "check",
     };
     crate::nodes::await_first_poll(d);
-    Executor::of_place(crate::place::place_of(
-        d,
-        project,
-        task.map(|t| t.0),
-        suite,
-        kind,
-    ))
+    let decision = crate::place::place_of(d, project, task.map(|t| t.0), suite, kind);
+    observe(&decision);
+    Executor::of_place(decision)
 }
 
 /// Where a check no task owns and no suite describes (a landing lint or re-test) goes: the global

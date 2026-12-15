@@ -81,7 +81,7 @@ pub fn limit_streak(node: &[Sample]) -> bool {
     node.len() >= LIMIT_STREAK && node[..LIMIT_STREAK].iter().all(|s| s.hit)
 }
 
-fn span(ms: u64) -> String {
+pub(crate) fn span(ms: u64) -> String {
     if ms < 90_000 {
         format!("{} s", ms / 1000)
     } else {
@@ -212,6 +212,19 @@ pub fn samples(d: &Daemon, project: &str, key: &str, host: &str) -> Vec<Sample> 
         .placement_times(project, key, host, since)
         .map(to_samples)
         .unwrap_or_default()
+}
+
+/// Snapshot the same history used for placement before this run enters it.
+pub(crate) fn estimate(
+    d: &Daemon,
+    project: &str,
+    suite: &str,
+    host: &str,
+    name: &str,
+) -> Option<String> {
+    let runs = samples(d, project, suite, host);
+    let ms = median(runs.iter().map(|s| s.ms).collect())?;
+    Some(format!("~{} on {name}, median of {}", span(ms), runs.len()))
 }
 
 /// Record a finished run. A run that hit its limit counts as `limit_ms`. After
