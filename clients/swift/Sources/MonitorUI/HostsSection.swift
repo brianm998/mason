@@ -38,7 +38,21 @@ struct HostsSection: View {
         let cards = Hosts.cards(h)
         let size: TaskCardSize = inner.map { LandingCards.taskCardSize(innerWidth: $0) } ?? .m
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Text(Hosts.title(h)).font(theme.title())
+            HStack(alignment: .firstTextBaseline) {
+                Text(Hosts.title(h)).font(theme.title())
+                Spacer(minLength: theme.spacingSmall)
+                if let n = NodeRow.forHost(h, in: model.nodes) { nodeControls(n) }
+            }
+            if let n = NodeRow.forHost(h, in: model.nodes) {
+                if let w = n.lowerThanRunning {
+                    Text(w).font(theme.small()).foregroundStyle(theme.muted)
+                        .accessibilityIdentifier("nodes:\(n.id):lower-note")
+                }
+                if let saved = model.nodeNotices[n.name] {
+                    Text(saved).font(theme.small()).foregroundStyle(theme.muted)
+                        .accessibilityIdentifier("nodes:\(n.id):saved")
+                }
+            }
             if !h.status.isEmpty {
                 Text(h.status).font(theme.small()).foregroundStyle(theme.muted)
             }
@@ -75,6 +89,38 @@ struct HostsSection: View {
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("hosts:\(h.kind):\(h.name)")
+    }
+
+    /// The card's upper-right corner for a node: jobs running out of the limit, and a menu that
+    /// changes the limit and the CPU and swap ceilings. This Mac and GitHub have none.
+    @ViewBuilder private func nodeControls(_ n: NodeRow) -> some View {
+        HStack(spacing: theme.spacingSmall) {
+            Text(n.jobsOfLimit).font(theme.small()).foregroundStyle(theme.muted)
+                .accessibilityIdentifier("nodes:\(n.id):jobs")
+            Menu {
+                if n.canSetJobs {
+                    Stepper("Takes up to \(n.maxJobs) jobs at once",
+                            onIncrement: { model.stepNodeMaxJobs(n.name, by: 1) },
+                            onDecrement: { model.stepNodeMaxJobs(n.name, by: -1) })
+                        .accessibilityIdentifier("nodes:\(n.id):max-jobs")
+                }
+                if n.canSetCeilings {
+                    Stepper("CPU ceiling for other work: \(n.maxOtherCpuPct)%",
+                            onIncrement: { model.setNodeCeiling(n.name, key: "max_other_cpu_pct", n.maxOtherCpuPct + 5) },
+                            onDecrement: { model.setNodeCeiling(n.name, key: "max_other_cpu_pct", n.maxOtherCpuPct - 5) })
+                        .accessibilityIdentifier("nodes:\(n.id):max-cpu")
+                    Stepper("Swap ceiling: \(n.maxSwapUsedGb) GB",
+                            onIncrement: { model.setNodeCeiling(n.name, key: "max_swap_used_gb", n.maxSwapUsedGb + 1) },
+                            onDecrement: { model.setNodeCeiling(n.name, key: "max_swap_used_gb", n.maxSwapUsedGb - 1) })
+                        .accessibilityIdentifier("nodes:\(n.id):max-swap")
+                }
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+            }
+            .fixedSize()
+            .accessibilityLabel("Limits for \(n.name)")
+            .accessibilityIdentifier("nodes:\(n.id):controls")
+        }
     }
 
     /// One run: what runs, its state and how long, and the GitHub run's link.
