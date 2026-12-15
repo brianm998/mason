@@ -333,7 +333,7 @@ When an agent calls `run_check` for something long, the step host ends the turn 
 
 - A sanitized environment, explicit tool timeouts, and a prompt preamble saying no human is watching and that "stop and wait" messages aren't from a person.
 - Agents never fetch or push. The daemon does all remote git work and keeps the base ref current, because credentials in worktrees caused repeated stuck tasks.
-- Read-only steps get a read-only tool set. Optional OS sandboxing (`sandbox-exec`, `bubblewrap`) limits writes to the worktree.
+- Read-only steps get a read-only tool set. Optional OS sandboxing (`sandbox-exec`, `bubblewrap`) limits writes to the worktree; a read deny list (credential stores, MASON's data and config, other checkouts) is supported by the policy but not yet used by any caller (s2923). Commands the daemon runs for a task start from an allow-listed environment.
 - A resumed session is told what happened and to verify the tree, since a resume that replayed the original prompt produced "already done" dead ends.
 
 ### Models, tokens and outages
@@ -940,7 +940,7 @@ Each claim has its own line in the "Enforced by" column: the path of the code or
 | --- | --- | --- |
 | Prompt injection through issues, comments or logs | Only owner-approved tasks run. | `crates/daemon/src/tracker.rs` (an import starts proposed) |
 | | Outside text is fenced as untrusted. | `crates/daemon/src/prompts.rs` |
-| | Agents have no push credentials. | **not yet true**: the live registrations turn the sandbox on for no project; the loopback credential and route access work (P1/P2) and the sandbox read policy (R9) are open |
+| | Agents have no push credentials. | **not yet true**: enforced today only by `GIT_ALLOW_PROTOCOL=file` and a tool deny-list, which `/usr/bin/git` or any HTTP client walk around. The live registrations turn the sandbox on for no project, and the sandbox has no read boundary in use (the read policy exists in `sandbox.rs` but nothing fills it; the throwaway `HOME` and the default flip wait for the owner's trial, s2923). What is enforced: a check, suite or script the daemon runs starts from an allow-listed environment (`crates/daemon/src/runenv.rs`), without the daemon's `SSH_AUTH_SOCK` or tokens |
 | | Optional OS sandbox. | `crates/adapters/src/sandbox.rs` (optional; off unless a project turns it on) |
 | A malicious PR to the pipeline itself | Fork PRs run CI with no secrets, using `pull_request` rather than `pull_request_target`. | `.github/workflows/ci.yml` |
 | | Hosted runners only, never self-hosted runners for outside PRs. | **not yet true**: `.github/workflows/ci.yml` runs on hosted images, but no check stops a workflow from naming a self-hosted runner |

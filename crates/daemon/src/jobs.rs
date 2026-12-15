@@ -9751,8 +9751,14 @@ fn run_command_on(
                 pty_wrap(c.step.pty, cmd),
             ],
             cwd: Some(c.wt.clone()),
-            env,
-            clear_env: false,
+            // Built from an allow-list: no `SSH_AUTH_SOCK` or token of the daemon's (s2923).
+            env: crate::runenv::from_process(
+                &env,
+                &crate::runenv::needs_of_suites(
+                    c.step.suites.iter().filter_map(|n| c.def.testing.suite(n)),
+                ),
+            ),
+            clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: c.d.cfg.heartbeat,

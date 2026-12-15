@@ -358,6 +358,7 @@ mod run_check_own_exits;
 mod run_ref_sweep;
 mod runner_limit;
 mod s1746_short_grant;
+mod sandbox_read;
 mod schema_rollback;
 mod script_release;
 mod second_stage;

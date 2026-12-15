@@ -2180,8 +2180,15 @@ fn collect_placed(
                 },
             ],
             cwd: Some(spec.cwd.clone()),
-            env: crate::jobs::with_run_budget(env, spec.limit),
-            clear_env: false,
+            // Built from an allow-list: the daemon's own secrets stay out of the command (s2923).
+            env: crate::jobs::with_run_budget(
+                crate::runenv::from_process(
+                    &env,
+                    &crate::runenv::needs_of_suites(spec.place.iter().map(|(_, s)| &**s)),
+                ),
+                spec.limit,
+            ),
+            clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
