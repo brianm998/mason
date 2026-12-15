@@ -189,6 +189,29 @@ fn host_socket_len(data_dir: &Path, id: &str) -> usize {
 
 /// Whether step host sockets fit under `data_dir`: a failure when not even a short id
 /// does, a warning when a long one does not.
+/// Which volume `store.db` is on, and a note when it shares the data directory's external disk.
+fn check_store_volume(data_dir: &Path, config_dir: &Path, out: &mut Vec<Finding>) {
+    let dir = match mason_daemon::config::load_store_dir(config_dir) {
+        Ok(Some(d)) => d,
+        Ok(None) => data_dir.to_path_buf(),
+        Err(e) => {
+            out.push(fail(e));
+            return;
+        }
+    };
+    let db = dir.join("store.db");
+    // Before the first start the database may not exist yet: ask about the directory.
+    let probe = if db.exists() { db.clone() } else { dir.clone() };
+    let vol = mason_daemon::store_move::volume_of(&probe).unwrap_or_else(|| "unknown".into());
+    out.push(ok(format!("store {} is on volume {vol}", db.display())));
+    if vol.starts_with("/Volumes/") {
+        out.push(warn(format!(
+            "the store is on the external volume {vol}: set\n    [store]\n    dir = \"<a folder on the system disk>\"\n  in {}/daemon.toml and restart masond to move it",
+            config_dir.display()
+        )));
+    }
+}
+
 fn check_sockets(data_dir: &Path, out: &mut Vec<Finding>) {
     use mason_step_host::host::MAX_SOCK_PATH as MAX;
     let short = host_socket_len(data_dir, SHORT_HOST_ID);
@@ -1033,6 +1056,7 @@ pub fn run(data_dir: &Path, config_dir: &Path) -> Vec<Finding> {
         )));
     }
     check_sockets(data_dir, &mut out);
+    check_store_volume(data_dir, config_dir, &mut out);
 
     check_path_command(&mut out);
     check_shell(mason_platform::shell::describe(), &mut out);

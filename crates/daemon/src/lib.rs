@@ -236,6 +236,7 @@ pub mod stall;
 pub mod statetools;
 pub mod stepcheck;
 pub mod stopsig;
+pub mod store_move;
 pub mod submit;
 pub mod suites;
 pub mod sweep;
