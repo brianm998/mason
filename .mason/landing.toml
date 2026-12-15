@@ -87,6 +87,10 @@ suites = ["exit-scripts-landing"]
 
 [on_red]
 ladder = ["rerun-failed", "fix", "blame-by-impact", "bisect"]
+# A red batch may take up to 3 successful repairs; a failed attempt does not count against them
+# and is not repeated on the same red, and at most 3 attempts may fail per batch (2026-12-15).
+fix_attempts = 3
+fix_failures = 3
 
 # A red the ladder could not pin goes to a light LLM session before every task is sent back; it may
 # name one task (or an interacting pair). It names none: every task goes back as before (#2100).

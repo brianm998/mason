@@ -287,6 +287,24 @@ pub enum EventKind {
         body: String,
         priority: Priority,
     },
+    /// The owner started a testing pause for a project (#2811): the tasks of its set are
+    /// fast-tracked through landing until it ends. The record itself lives in the store.
+    TestingPauseStarted {
+        project: ProjectId,
+        pause: u64,
+        by: String,
+        scope: String,
+        set: String,
+        expires_at: Timestamp,
+        reason: String,
+        tasks: Vec<TaskId>,
+    },
+    /// A testing pause ended (#2811): `how` is `owner` (ended by hand), `expired`, or `empty`.
+    TestingPauseEnded {
+        project: ProjectId,
+        pause: u64,
+        how: String,
+    },
     /// A build of a train was created. The build number is recorded before anything else
     /// happens, so it is never handed out twice: it must exceed every earlier one of the train.
     ReleaseBuildCreated {

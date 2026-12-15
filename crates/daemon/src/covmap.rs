@@ -20,11 +20,6 @@ use std::sync::OnceLock;
 
 pub use crate::covtext::hash_text;
 
-/// A map older than this is not used (seconds). Each map is made at a commit, with every test
-/// either measured there or carried over from an older map with its functions unchanged, so a
-/// map is as good as its age says (the daemon asks for a new one every day while sources change).
-pub const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
-
 /// The file format this code writes. A file with no `version=` line is the `it`-only format of
 /// before decision 1655 (version 1): it decodes as a map that covers `mason-daemon/it` and
 /// nothing else.
@@ -44,11 +39,16 @@ pub fn file_in(dir: &Path) -> PathBuf {
     dir.join("covmap.kv")
 }
 
-/// The map file's usable contents now: present, readable and not older than [`MAX_AGE_SECS`].
+/// The map file's usable contents now: present and readable, whatever its age. Staleness is
+/// judged per test (function and file hashes), so age adds only a cliff; an old map raises
+/// [`stale_alert`] instead (decision 2618, which amends the 7-day age).
 pub fn load_fresh(now_secs: u64) -> Option<CoverageMap> {
-    let text = std::fs::read_to_string(file_in(DIR.get()?)).ok()?;
-    let m = CoverageMap::decode(&text)?;
-    (now_secs.saturating_sub(m.made_at) <= MAX_AGE_SECS).then_some(m)
+    load_from(DIR.get()?, now_secs)
+}
+
+fn load_from(dir: &Path, _now_secs: u64) -> Option<CoverageMap> {
+    let text = std::fs::read_to_string(file_in(dir)).ok()?;
+    CoverageMap::decode(&text)
 }
 
 /// The id of a test binary: `pkg/lib` (unit tests of the library), `pkg/bin:name` (of a binary),
@@ -1499,7 +1499,9 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         None => BTreeSet::new(),
     };
     let to_run_all: Vec<String> = all.into_iter().filter(|k| !carried.contains(k)).collect();
-    let tests = shard_of(&to_run_all, j.shard);
+    let (tests, unmeasured): (Vec<String>, Vec<String>) = shard_of(&to_run_all, j.shard)
+        .into_iter()
+        .partition(|k| !not_measured(k));
     (j.say)(&format!(
         "shard {}/{}: {} tests to run of {}, {} carried over",
         j.shard.0,
@@ -1536,11 +1538,10 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         // run and loses every result of the shard (2026-12-06: 400 of 419 measured, then nothing,
         // and no map since 2026-12-05). One killed here is left out, so it stays pending and
         // selection always runs it.
-        if crate::exitcov_job::run_limited(&mut c, std::time::Duration::from_secs(TEST_LIMIT_SECS))?
-            .is_none()
-        {
+        let limit = test_limit_secs();
+        if run_test_limited(&mut c, std::time::Duration::from_secs(limit), n)?.is_none() {
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("over {TEST_LIMIT_SECS} s, killed"));
+            return Err(format!("over {limit} s, killed"));
         }
         let reads = if strace {
             std::fs::read_to_string(dir.join("strace.txt"))
@@ -1594,6 +1595,8 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         ));
     }
     assemble(&mut map, &tests, &done, &cur);
+    // Left pending on purpose: selection always runs them.
+    map.pending.extend(unmeasured);
     // Every Rust file the map should know, with its residue as it stands at this commit.
     for f in tracked_list.iter().filter(|f| f.ends_with(".rs")) {
         if let Some(h) = cur.residue(f) {
@@ -1757,6 +1760,124 @@ const BUDGET_SECS: u64 = 85 * 60;
 /// and stays pending, which selection always runs.
 pub const TEST_LIMIT_SECS: u64 = 900;
 
+/// Tests the job does not measure: they stay pending, which selection always runs. The 27 tests
+/// of `exit_runner_budget` each run the whole exit-script runner in a throwaway repository under
+/// `strace -f`, and 3 to 19 of them per run went past the per-test limit (2026-12-10, 12-14), a
+/// quarter hour each. Their cause was not found (decision 2618); until it is, they are left out
+/// rather than measured without `strace`, because empty reads would let a change to a file they
+/// open go unselected.
+fn not_measured(key: &str) -> bool {
+    split_key(key).is_some_and(|(bin, _)| bin == "mason-daemon/exit_runner_budget")
+}
+
+/// The per-test limit now: [`TEST_LIMIT_SECS`], or `MASON_COVMAP_TEST_LIMIT_SECS` (tests).
+fn test_limit_secs() -> u64 {
+    std::env::var("MASON_COVMAP_TEST_LIMIT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(TEST_LIMIT_SECS)
+}
+
+/// The environment variable that marks every process a measured test started (inherited by its
+/// descendants, also by those that moved to a session of their own). Its value is
+/// `<job pid>-<test number>`.
+const TAG_VAR: &str = "MASON_COVMAP_TAG";
+
+/// The group leaders of the tests that are running now, so the job can end them before it exits.
+static LIVE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Pids of processes (Linux: `/proc`) whose environment carries `MASON_COVMAP_TAG` starting with
+/// `prefix`: what a test left running even after it moved a child to a new session and exited.
+fn tagged_pids(prefix: &str) -> Vec<u32> {
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return vec![];
+    };
+    let want = format!("{TAG_VAR}={prefix}");
+    let me = std::process::id();
+    rd.flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+        .filter(|pid| *pid != me)
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|b| {
+                b.split(|c| *c == 0)
+                    .any(|kv| kv.starts_with(want.as_bytes()))
+            })
+        })
+        .collect()
+}
+
+/// End everything a test started: its group, every process found under it (also those in a new
+/// session, noted in `snap` while they had a parent in the tree) and every process tagged with
+/// `prefix`. Children are found with `ps` (`pgrep -P` where it exists is the same walk).
+fn sweep(snap: &mut mason_platform::process::TreeSnapshot, group: u32, prefix: &str) {
+    use mason_platform::process::{signal_group, signal_process, Signal};
+    snap.refresh();
+    let _ = signal_group(group, Signal::Kill);
+    snap.signal(Signal::Kill);
+    for pid in tagged_pids(prefix) {
+        let _ = signal_process(pid, Signal::Kill);
+    }
+}
+
+/// Run one measured test to its end or `limit`. `Some(code)`: it ended; `None`: it was over the
+/// limit and was killed. Either way nothing it started is left running afterwards: the group,
+/// the descendants noted while it ran and anything tagged with its number are killed (a test
+/// that moved a child to a session of its own got away from the group kill alone, and a child
+/// that outlived it held the shard job open until the runner's limit, 2026-12-14).
+fn run_test_limited(
+    cmd: &mut Command,
+    limit: std::time::Duration,
+    n: usize,
+) -> Result<Option<i32>, String> {
+    use mason_platform::process::{signal_group, spawn_group, Signal, TreeSnapshot};
+    let prefix = format!("{}-{n}", std::process::id());
+    cmd.env(TAG_VAR, &prefix);
+    let mut child = spawn_group(cmd).map_err(|e| e.to_string())?;
+    let pid = child.id();
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+    let mut snap = TreeSnapshot::take(pid, &[]);
+    let end = std::time::Instant::now() + limit;
+    let mut last_look = std::time::Instant::now();
+    let r = loop {
+        match child.try_wait() {
+            Err(e) => break Err(e.to_string()),
+            Ok(Some(st)) => break Ok(st.code()),
+            Ok(None) if std::time::Instant::now() >= end => {
+                snap.refresh();
+                let _ = signal_group(pid, Signal::Kill);
+                let _ = child.kill();
+                let _ = child.wait();
+                break Ok(None);
+            }
+            Ok(None) => {
+                if last_look.elapsed() >= std::time::Duration::from_secs(1) {
+                    snap.refresh();
+                    last_look = std::time::Instant::now();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    };
+    sweep(&mut snap, pid, &prefix);
+    LIVE.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| *p != pid);
+    r
+}
+
+/// Kill the group of every test still running and everything tagged by this job (the job is
+/// about to exit).
+fn end_tests() {
+    let live: Vec<u32> = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    for g in live {
+        let _ = mason_platform::process::signal_group(g, mason_platform::process::Signal::Kill);
+    }
+    for pid in tagged_pids(&format!("{}-", std::process::id())) {
+        let _ = mason_platform::process::signal_process(pid, mason_platform::process::Signal::Kill);
+    }
+}
+
 /// `masond covmap-job`: make the map of the checkout in the current directory, or one shard of it
 /// (`MASON_SHARD`, `MASON_SHARDS`), and write it to [`results_name`]. The commit comes from
 /// `MASON_COVMAP_COMMIT` (the runner's checkout is a snapshot commit, not the base tip). Returns
@@ -1804,9 +1925,12 @@ pub fn job_main() -> i32 {
         shard: (shard, shards),
         say: &|l| eprintln!("covmap-job: {l}"),
     });
-    match r {
+    let code = match r {
         Ok(m) => match std::fs::write(cwd.join(results_name(shard)), m.encode()) {
-            Ok(()) => 0,
+            Ok(()) => {
+                eprintln!("covmap-job: shard {shard} wrote {}", results_name(shard));
+                0
+            }
             Err(e) => {
                 eprintln!("covmap-job: cannot write {}: {e}", results_name(shard));
                 1
@@ -1816,7 +1940,11 @@ pub fn job_main() -> i32 {
             eprintln!("covmap-job: {e:?}");
             1
         }
-    }
+    };
+    // The file is written: end the process now, not by returning through whatever a test left
+    // running (a job that outlived its shard held the run to its 2 h limit and lost every shard).
+    end_tests();
+    std::process::exit(code);
 }
 
 /// A map made on GitHub or a node is used only if it is of the commit asked for.
@@ -1869,7 +1997,7 @@ pub fn make_remote(
         Ok(o) => o,
         Err(rm::Fail::Environmental(e)) | Err(rm::Fail::Error(e)) => return Err(e),
     };
-    read_map(out, &site.cwd, want.tip).map(Some)
+    read_map(out, &site.cwd, want.tip, want.shards.max(1)).map(Some)
 }
 
 fn clear_results(cwd: &Path) {
@@ -1931,34 +2059,68 @@ fn log_tail(output: &str, n: usize) -> String {
     format!(": {}", lines[lines.len().saturating_sub(n)..].join(" | "))
 }
 
-/// The map a finished run left in the checkout `cwd`: its shards, put together.
-fn read_map(out: crate::remote::Outcome, cwd: &Path, tip: &str) -> Result<CoverageMap, String> {
+/// The map a finished run left in the checkout `cwd`: its shards, put together. Every shard
+/// file that is there and valid is kept, whatever the run's exit code and whether it was cut at
+/// its limit: a run whose shards measured and whose job then hung still made a map (#2857). A
+/// shard with no usable file is left out (its tests are unknown to the map, so selection runs
+/// them). `Err` only when no file can be read. `asked` is the number of shards the run was
+/// split into, for the log.
+fn read_map(
+    out: crate::remote::Outcome,
+    cwd: &Path,
+    tip: &str,
+    asked: u32,
+) -> Result<CoverageMap, String> {
     let f = match out {
         crate::remote::Outcome::Done(f) => f,
         crate::remote::Outcome::Stopped(_) => return Err("stopped".into()),
     };
-    if f.code != 0 {
-        return Err(format!(
-            "the covmap run exited {}{}",
-            f.code,
-            log_tail(&f.output, 5)
-        ));
-    }
     let files = result_files(cwd);
-    if files.is_empty() {
-        return Err("the covmap run left no covmap-shard-*.kv".to_string());
-    }
     let mut all: Option<CoverageMap> = None;
+    let mut kept = 0u32;
+    let mut first_err: Option<String> = None;
     for p in files {
-        let text =
-            std::fs::read_to_string(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-        let part = accept(&text, tip)?;
-        match all.as_mut() {
-            Some(m) => m.absorb(&part),
-            None => all = Some(part),
+        let part = std::fs::read_to_string(&p)
+            .map_err(|e| format!("cannot read {}: {e}", p.display()))
+            .and_then(|text| accept(&text, tip));
+        match part {
+            Ok(part) => {
+                kept += 1;
+                match all.as_mut() {
+                    Some(m) => m.absorb(&part),
+                    None => all = Some(part),
+                }
+            }
+            Err(e) => {
+                tracing::warn!("coverage map: {} left out: {e}", p.display());
+                first_err.get_or_insert(e);
+            }
         }
     }
-    all.ok_or_else(|| "no shard result".to_string())
+    match all {
+        Some(m) => {
+            if f.code != 0 || kept < asked {
+                tracing::warn!(
+                    "coverage map: kept {kept} of {asked} shards of a run that ended with code {}{}",
+                    f.code,
+                    if f.timed_out { " (cut at its limit)" } else { "" }
+                );
+            }
+            Ok(m)
+        }
+        None => Err(format!(
+            "{} (0 of {asked} shards kept)",
+            match first_err {
+                Some(e) => e,
+                None if f.code != 0 => format!(
+                    "the covmap run exited {} and left no covmap-shard-*.kv{}",
+                    f.code,
+                    log_tail(&f.output, 5)
+                ),
+                None => "the covmap run left no covmap-shard-*.kv".to_string(),
+            }
+        )),
+    }
 }
 
 /// What the daemon remembers about map runs between passes and restarts (#1618): a run that is
@@ -1975,7 +2137,7 @@ pub struct RunState {
 }
 
 /// Failures in a row that raise an alert.
-pub const ALERT_AFTER: u32 = 3;
+pub const ALERT_AFTER: u32 = 2;
 
 impl RunState {
     pub fn encode(&self) -> String {
@@ -2546,7 +2708,7 @@ fn make_away(
         .map_err(|e| match e {
             crate::remote::Fail::Environmental(e) | crate::remote::Fail::Error(e) => e,
         })
-        .and_then(|out| read_map(out, &wt, want.tip).map(Some)),
+        .and_then(|out| read_map(out, &wt, want.tip, 1).map(Some)),
         None => match crate::remote::site_for(d, project, &wt) {
             Some(site) => {
                 let spec_like = crate::remote::spec_for(
@@ -3554,10 +3716,15 @@ mod tests {
             );
             assert_eq!(s.alert("mason", Some(0), 2000), None);
         }
-        s.ended(1002, Err("timed out after 118 minutes".into()));
+        s.ended(
+            1002,
+            Err("timed out after 118 minutes (0 of 9 shards kept)".into()),
+        );
         let t = s.alert("mason", Some(1), 1 + 3 * 86_400).unwrap();
         assert!(
-            t.contains("3 times in a row") && t.contains("timed out after 118"),
+            t.contains("2 times in a row")
+                && t.contains("timed out after 118")
+                && t.contains("0 of 9 shards kept"),
             "{t}"
         );
         assert!(t.contains("72h"), "{t}");
@@ -3698,7 +3865,7 @@ mod tests {
             parts: vec![],
             missing: vec![],
         });
-        let m = read_map(done, d.path(), "abc1234def").unwrap();
+        let m = read_map(done, d.path(), "abc1234def", 2).unwrap();
         assert_eq!(m.test_count(), 3);
         // A shard of another commit is refused.
         let bad = crate::remote::Outcome::Done(crate::remote::Finished {
@@ -3715,10 +3882,110 @@ mod tests {
             parts: vec![],
             missing: vec![],
         });
-        assert!(read_map(bad, d.path(), "other")
+        assert!(read_map(bad, d.path(), "other", 2)
             .unwrap_err()
             .contains("not of"));
         clear_results(d.path());
         assert!(result_files(d.path()).is_empty());
+    }
+    fn finished(code: i32, timed_out: bool) -> crate::remote::Outcome {
+        crate::remote::Outcome::Done(crate::remote::Finished {
+            code,
+            signal: if timed_out { 9 } else { 0 },
+            output: String::new(),
+            timed_out,
+            stop: None,
+            ran_ms: None,
+            phase: None,
+            run_s: None,
+            timeout_min: None,
+            ran_on: String::new(),
+            parts: vec![],
+            missing: vec![],
+        })
+    }
+
+    fn shard_map(test: &str) -> CoverageMap {
+        let mut m = CoverageMap {
+            commit: "abc1234def".into(),
+            made_at: 100,
+            version: FORMAT,
+            ..Default::default()
+        };
+        m.insert_test(
+            "c/it",
+            test,
+            &set(&["crates/c/src/a.rs::run"]),
+            &BTreeSet::new(),
+        );
+        m
+    }
+
+    #[test]
+    fn a_run_cut_at_its_limit_keeps_the_shards_that_finished() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(results_name(1)), shard_map("m::a").encode()).unwrap();
+        std::fs::write(d.path().join(results_name(2)), shard_map("m::b").encode()).unwrap();
+        let m = read_map(finished(-1, true), d.path(), "abc1234def", 9).unwrap();
+        assert_eq!(m.test_count(), 2);
+        // One valid file and one corrupt one: the valid one stays.
+        std::fs::write(d.path().join(results_name(2)), "not a map").unwrap();
+        let m = read_map(finished(-1, true), d.path(), "abc1234def", 9).unwrap();
+        assert_eq!(m.test_count(), 1);
+        // None readable: an error that says so.
+        std::fs::write(d.path().join(results_name(1)), "also not").unwrap();
+        let e = read_map(finished(-1, true), d.path(), "abc1234def", 9).unwrap_err();
+        assert!(e.contains("0 of 9 shards kept"), "{e}");
+        clear_results(d.path());
+        let e = read_map(finished(-1, true), d.path(), "abc1234def", 9).unwrap_err();
+        assert!(e.contains("exited -1") && e.contains("0 of 9"), "{e}");
+    }
+
+    #[test]
+    fn a_run_that_exited_non_zero_keeps_the_shard_files_it_left() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(results_name(1)), shard_map("m::a").encode()).unwrap();
+        let m = read_map(finished(1, false), d.path(), "abc1234def", 1).unwrap();
+        assert_eq!(m.test_count(), 1);
+        let stopped = crate::remote::Outcome::Stopped(crate::remote::StopWhy::Gone);
+        assert_eq!(
+            read_map(stopped, d.path(), "abc1234def", 1).unwrap_err(),
+            "stopped"
+        );
+    }
+
+    #[test]
+    fn two_failures_alert_and_a_partial_map_clears_them() {
+        let mut s = RunState::default();
+        s.ended(10, Err("x (0 of 9 shards kept)".into()));
+        assert_eq!(s.alert("mason", Some(0), 20), None);
+        s.ended(11, Err("y (0 of 9 shards kept)".into()));
+        let t = s.alert("mason", Some(0), 20).unwrap();
+        assert!(t.contains("y (0 of 9 shards kept)"), "{t}");
+        let dir = tempfile::tempdir().unwrap();
+        save_state(dir.path(), &s);
+        note(dir.path(), &Made::Partial);
+        let after = load_state(dir.path());
+        assert_eq!(after.failures, 0);
+        assert_eq!(after.alert("mason", Some(0), 20), None);
+    }
+
+    #[test]
+    fn a_map_of_any_age_loads_and_still_raises_the_stale_alert() {
+        let d = tempfile::tempdir().unwrap();
+        let mut m = shard_map("m::a");
+        m.made_at = 1_000_000;
+        std::fs::write(file_in(d.path()), m.encode()).unwrap();
+        let now = m.made_at + 30 * 24 * 3600;
+        let got = load_from(d.path(), now).unwrap();
+        assert_eq!(got.test_count(), 1);
+        assert!(stale_alert(now - got.made_at, 1328, 300).is_some());
+    }
+
+    #[test]
+    fn the_exit_runner_budget_tests_are_not_measured() {
+        assert!(not_measured("mason-daemon/exit_runner_budget/a_test"));
+        assert!(!not_measured("mason-daemon/it/exit_runner_budget::x"));
+        assert!(!not_measured("mason-daemon/lib/covmap::tests::a"));
     }
 }
