@@ -37,8 +37,8 @@ fn infra_world() -> W {
 fn an_infra_only_red_is_not_kept_and_the_task_is_not_failed() {
     let w = infra_world();
     let a = w.task("one", &[("x/one.txt", "1")]);
-    wait_for("the batch to say the red was not kept", 120, || {
-        notes(&w).iter().any(|n| n.contains("infra only, not kept"))
+    wait_for("the batch to be held", 120, || {
+        notes(&w).iter().any(|n| n.contains("CI could not verify it"))
     });
     assert!(
         notes(&w).iter().all(|n| !n.contains("reused")),
