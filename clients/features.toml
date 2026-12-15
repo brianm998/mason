@@ -1120,11 +1120,10 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.home-hosts]
 description = "Home's Hosts section: one card per host (this Mac, each node, GitHub) in the Landing page's project-card style, with its status line muted and a task card for each task running on it now (grouped by task, oldest run first; the card lists that task's runs there with their state and duration and an 'open on GitHub' link); a small plain card for a run no task owns; 'idle' for a host with none; cards stacked full width at size M on a phone. The task page has a 'Running on' line (#1156)"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
-platform_reason = "Swift monitor first (#1156 scopes the Compose client out); the Compose desktop monitor gets it when the owner asks for it"
 
 [feature.runner-limit]
 description = "Home's Compilation section shows the GitHub runner pools (gha, gha-macos): in use, the limit with minus and plus (kept between 0 and the account ceiling, sent as SetLimit), MASON's share and other workflows', the ceiling and the number waiting; at 0 it says no check goes to GitHub; a refusal shows the daemon's reason"
