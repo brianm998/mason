@@ -7544,6 +7544,61 @@ impl Store {
         })
     }
 
+    /// The cached trial merges of waiting tasks against `base_tip`: `(head_a, head_b, files)`.
+    pub fn conflict_predictions(
+        &self,
+        base_tip: &str,
+    ) -> Result<Vec<(String, String, Vec<String>)>, StoreError> {
+        let base_tip = base_tip.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT head_a, head_b, files FROM conflict_predictions WHERE base_tip = ?1",
+            )?;
+            let rows = st.query_map(params![base_tip], |r| {
+                let files: String = r.get(2)?;
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    files.split_terminator('\0').map(String::from).collect(),
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Save one pass in a single transaction, including clean trials.
+    pub fn put_conflict_predictions(
+        &self,
+        base_tip: &str,
+        entries: Vec<(String, String, Vec<String>)>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let tip = base_tip.to_string();
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT OR REPLACE INTO conflict_predictions (head_a, head_b, base_tip, files, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (a, b, files) in entries {
+                    insert.execute(params![a, b, tip, files.join("\0"), now_ms as i64])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
+    /// Forget predictions older than `before_ms`.
+    pub fn prune_conflict_predictions(&self, before_ms: u64) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM conflict_predictions WHERE at < ?1",
+                params![before_ms as i64],
+            )
+        })
+    }
+
     /// When (ms) a task's landing flag of `kind` was set.
     pub fn landing_flag_at(&self, task: u64, kind: &str) -> Result<Option<u64>, StoreError> {
         let k = kind.to_string();
