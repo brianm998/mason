@@ -212,7 +212,72 @@ fn host_is_running(dir: &Path, info: &HostInfo) -> bool {
         return false;
     }
     let kv = read_kv(&dir.join("host.kv")).unwrap_or_default();
-    kv_matches(&kv, "host_start", info.host_pid) && !is_zombie(info.host_pid)
+    let pid = info.host_pid;
+    let same = match kv.get("host_start") {
+        Some(want) if !want.is_empty() => start_is_cached(pid, want),
+        _ => true,
+    };
+    same && not_zombie_cached(pid)
+}
+
+/// How long "this pid started at this time" is trusted without asking `ps` again. A process
+/// keeps its start time for as long as it lives, and the pid is checked live (`pid_alive`) on
+/// every call, so only a pid reused inside this window by a process that began at the same
+/// second could be taken for the host.
+const START_TRUST: Duration = Duration::from_secs(60);
+
+/// How long "not a zombie" is trusted: the pollers of every host (the heat shed, the CPU
+/// sampler, the restart guard) share one `ps` per host per window instead of one each.
+const ZOMBIE_TRUST: Duration = Duration::from_secs(2);
+
+type Seen<K> = std::sync::Mutex<HashMap<K, std::time::Instant>>;
+static STARTS_SEEN: std::sync::LazyLock<Seen<(u32, String)>> =
+    std::sync::LazyLock::new(Default::default);
+static LIVE_SEEN: std::sync::LazyLock<Seen<u32>> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// How many times this thread asked `ps` (a test's count).
+    static PS_ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn seen_within<K: std::hash::Hash + Eq + Clone>(seen: &Seen<K>, key: &K, ttl: Duration) -> bool {
+    let mut m = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 4096 {
+        m.retain(|_, t| t.elapsed() < ttl);
+    }
+    m.get(key).is_some_and(|t| t.elapsed() < ttl)
+}
+
+fn note_seen<K: std::hash::Hash + Eq>(seen: &Seen<K>, key: K) {
+    seen.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, std::time::Instant::now());
+}
+
+/// `proc_start(pid) == want`, asking `ps` only when the answer was not found true lately.
+fn start_is_cached(pid: u32, want: &str) -> bool {
+    let key = (pid, want.to_string());
+    if seen_within(&STARTS_SEEN, &key, START_TRUST) {
+        return true;
+    }
+    let same = proc_start(pid).as_deref() == Some(want);
+    if same {
+        note_seen(&STARTS_SEEN, key);
+    }
+    same
+}
+
+/// Not a zombie, asking `ps` only when that was not found true lately.
+fn not_zombie_cached(pid: u32) -> bool {
+    if seen_within(&LIVE_SEEN, &pid, ZOMBIE_TRUST) {
+        return true;
+    }
+    let live = !is_zombie(pid);
+    if live {
+        note_seen(&LIVE_SEEN, pid);
+    }
+    live
 }
 
 /// Whether `pid` is a zombie. Always false where `ps` has no such state (Windows).
@@ -306,6 +371,8 @@ pub fn read_journal(dir: &Path, offset: u64, max: usize) -> io::Result<Vec<u8>> 
 
 #[cfg(unix)]
 fn ps_field(pid: u32, field: &str) -> Option<String> {
+    #[cfg(all(test, unix))]
+    PS_ASKED.with(|c| c.set(c.get() + 1));
     let out = std::process::Command::new("ps")
         .args(["-o", &format!("{field}="), "-p", &pid.to_string()])
         .output()
@@ -879,5 +946,60 @@ mod reboot_tests {
         let k = vec![format!("{} x pid=1", BEAT + 500)];
         let a = attribute_with_boots(&k, "", &boots, Some(BEAT), BEAT + 9000, 120_000);
         assert!(a.starts_with("killed by"), "{a}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ps_cache_tests {
+    use super::*;
+
+    fn host(dir: &Path, pid: u32, start: &str) {
+        write_kv(
+            &dir.join("host.kv"),
+            &[
+                ("id", "h1".into()),
+                ("host_pid", pid.to_string()),
+                ("child_pid", pid.to_string()),
+                ("sock", "sock".into()),
+                ("started_ms", "1".into()),
+                ("heartbeat_ms", "1".into()),
+                ("host_start", start.into()),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_running_host_is_not_asked_of_ps_again_and_a_death_or_other_start_is_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = proc_start(pid).unwrap();
+        host(d.path(), pid, &start);
+        PS_ASKED.with(|c| c.set(0));
+        assert_eq!(status_of(d.path()).unwrap().state, HostState::Running);
+        let first = PS_ASKED.with(|c| c.get());
+        assert!(first >= 1);
+        for _ in 0..5 {
+            assert_eq!(status_of(d.path()).unwrap().state, HostState::Running);
+        }
+        assert_eq!(
+            PS_ASKED.with(|c| c.get()),
+            first,
+            "repeat scans ask ps nothing"
+        );
+        // A different recorded start is another process: asked again, and not the host.
+        host(d.path(), pid, "Thu Jan  1 00:00:00 1970");
+        assert_eq!(status_of(d.path()).unwrap().state, HostState::Lost);
+        assert!(PS_ASKED.with(|c| c.get()) > first);
+        // The process dying is seen at once, cache or not.
+        host(d.path(), pid, &start);
+        assert_eq!(status_of(d.path()).unwrap().state, HostState::Running);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(status_of(d.path()).unwrap().state, HostState::Lost);
     }
 }
