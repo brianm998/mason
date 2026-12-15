@@ -2285,6 +2285,92 @@ async fn nightly_lift_off(
     Ok(Json(v))
 }
 
+/// `GET /projects/{name}/testing-pause`: the latest pause, its set and its counts (#2811).
+async fn testing_pause_get(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    let pid = project_of(&d, &name)?;
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::testing_pause::status_json(&d2, pid))
+        .await
+        .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// `{"scope": "landing"|"all", "set": "waiting"|..., "task_ids": [..], "hours": 1..24,
+/// "reason": "..."}`; owner only.
+async fn testing_pause_set(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let text = |k: &str, default: &str| {
+        body.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or(default)
+            .to_string()
+    };
+    let (scope, set, reason) = (
+        text("scope", "landing"),
+        text("set", "waiting"),
+        text("reason", ""),
+    );
+    let hours = body.get("hours").and_then(Value::as_u64).unwrap_or(24);
+    let ids: Vec<u64> = body
+        .get("task_ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            crate::testing_pause::start(
+                &d2,
+                pid,
+                &scope,
+                &set,
+                &ids,
+                hours,
+                &reason,
+                &who,
+                now_ms(),
+            )
+            .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    testing_pause_get(Shared(d), Path(name)).await
+}
+
+async fn testing_pause_off(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let d2 = d.clone();
+    let was = d
+        .pool
+        .run(move || {
+            crate::testing_pause::end(&d2, pid, Some(&who), "owner")
+                .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    let d3 = d.clone();
+    let mut v = d
+        .pool
+        .run(move || crate::testing_pause::status_json(&d3, pid))
+        .await
+        .map_err(pool_err)?;
+    v["was_on"] = json!(was);
+    Ok(Json(v))
+}
+
 /// The owner waives the weakening refusal for the branch's current diff (#1600).
 async fn waive_weakening(
     Shared(d): Shared<Arc<Daemon>>,
@@ -7471,6 +7557,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
             get(nightly_lift_get)
                 .post(nightly_lift_set)
                 .delete(nightly_lift_off),
+        )
+        .route(
+            "/projects/{name}/testing-pause",
+            get(testing_pause_get)
+                .post(testing_pause_set)
+                .delete(testing_pause_off),
         )
         .route(
             "/projects/{name}/standing-approval",

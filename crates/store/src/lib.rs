@@ -550,6 +550,51 @@ impl NightlyLift {
     }
 }
 
+/// The owner's testing pause of one project (#2811): the set of tasks it fast-tracks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestingPause {
+    pub id: u64,
+    pub project: u64,
+    pub started_by: String,
+    pub reason: String,
+    pub started_at: u64,
+    pub expires_at: u64,
+    /// `landing` or `all`.
+    pub scope: String,
+    /// `waiting`, `waiting_and_testing`, `until_empty` or `list`.
+    pub set_kind: String,
+    pub tasks: Vec<u64>,
+    pub ended_at: Option<u64>,
+    pub end_reason: String,
+}
+
+impl TestingPause {
+    /// In force at `now_ms`: not ended and not expired.
+    pub fn live_at(&self, now_ms: u64) -> bool {
+        self.ended_at.is_none() && now_ms < self.expires_at
+    }
+}
+
+fn testing_pause_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TestingPause> {
+    let tasks: String = r.get(8)?;
+    Ok(TestingPause {
+        id: r.get::<_, i64>(0)? as u64,
+        project: r.get::<_, i64>(1)? as u64,
+        started_by: r.get(2)?,
+        reason: r.get(3)?,
+        started_at: r.get::<_, i64>(4)? as u64,
+        expires_at: r.get::<_, i64>(5)? as u64,
+        scope: r.get(6)?,
+        set_kind: r.get(7)?,
+        tasks: tasks.split(',').filter_map(|t| t.parse().ok()).collect(),
+        ended_at: r.get::<_, Option<i64>>(9)?.map(|e| e as u64),
+        end_reason: r.get(10)?,
+    })
+}
+
+const TESTING_PAUSE_COLS: &str = "id, project, started_by, reason, started_at, expires_at, scope, \
+     set_kind, tasks, ended_at, end_reason";
+
 fn standing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingApproval> {
     Ok(StandingApproval {
         project: r.get::<_, i64>(0)? as u64,
@@ -771,6 +816,12 @@ pub const FULL_PROBE_INTERVAL_MS: u64 = 30_000;
 /// The open debts as `(id, task, scope)`.
 pub type OpenDebts = Arc<Vec<(u64, u64, String)>>;
 
+/// Scopes and their source reasons from the same read of the open debts.
+pub struct OpenDebtSnapshot {
+    pub scopes: OpenDebts,
+    pub reasons: std::collections::HashMap<u64, String>,
+}
+
 /// State the writer thread and the callers of `append` share: whether the last write failed
 /// for want of disk, and how often the log was replayed.
 #[derive(Default)]
@@ -786,7 +837,7 @@ struct Shared {
     /// copy of the open set knows whether it is still the open set.
     debt_epoch: AtomicU64,
     /// The open debts as `(id, task, scope)`, with the epoch they were read at.
-    open_debts: Mutex<Option<(u64, OpenDebts)>>,
+    open_debts: Mutex<Option<(u64, Arc<OpenDebtSnapshot>)>>,
     /// How many times the table was read for it (a test's count).
     open_debt_reads: AtomicU64,
 }
@@ -4472,6 +4523,11 @@ impl Store {
     /// is skipped (every waiting check, every tick) share one read instead of each taking the
     /// read connection.
     pub fn open_debt_scopes(&self) -> Result<OpenDebts, StoreError> {
+        Ok(Arc::clone(&self.open_debt_snapshot()?.scopes))
+    }
+
+    /// Include reasons so landing-only pauses can be recognized without another query.
+    pub fn open_debt_snapshot(&self) -> Result<Arc<OpenDebtSnapshot>, StoreError> {
         let epoch = self.shared.debt_epoch.load(Ordering::SeqCst);
         let mut slot = self
             .shared
@@ -4484,12 +4540,15 @@ impl Store {
             }
         }
         self.shared.open_debt_reads.fetch_add(1, Ordering::SeqCst);
-        let rows: OpenDebts = Arc::new(
-            self.debts(None, true)?
-                .into_iter()
-                .map(|d| (d.id, d.task, d.scope))
-                .collect(),
-        );
+        let debts = self.debts(None, true)?;
+        let (scopes, reasons) = debts
+            .into_iter()
+            .map(|d| ((d.id, d.task, d.scope), (d.id, d.reason)))
+            .unzip();
+        let rows = Arc::new(OpenDebtSnapshot {
+            scopes: Arc::new(scopes),
+            reasons,
+        });
         *slot = Some((epoch, Arc::clone(&rows)));
         Ok(rows)
     }
@@ -5796,6 +5855,117 @@ impl Store {
             .optional()
         })?;
         Ok(l.filter(|l| l.live_at(now_ms)))
+    }
+
+    /// Record a testing pause (#2811); returns its id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_testing_pause(
+        &self,
+        project: u64,
+        who: &str,
+        reason: &str,
+        now_ms: u64,
+        expires_at: u64,
+        scope: &str,
+        set_kind: &str,
+        tasks: &[u64],
+    ) -> Result<u64, StoreError> {
+        let (w, r, s, k) = (
+            who.to_string(),
+            reason.to_string(),
+            scope.to_string(),
+            set_kind.to_string(),
+        );
+        let ids = tasks
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO testing_pauses(project, started_by, reason, started_at, expires_at, scope, set_kind, tasks)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![project as i64, w, r, now_ms as i64, expires_at as i64, s, k, ids],
+            )?;
+            Ok(c.last_insert_rowid() as u64)
+        })
+    }
+
+    /// Add a task to a pause's set (once).
+    pub fn testing_pause_add_task(&self, id: u64, task: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            let cur: String = c.query_row(
+                "SELECT tasks FROM testing_pauses WHERE id = ?1",
+                params![id as i64],
+                |r| r.get(0),
+            )?;
+            if cur.split(',').any(|t| t == task.to_string()) {
+                return Ok(());
+            }
+            let next = if cur.is_empty() {
+                task.to_string()
+            } else {
+                format!("{cur},{task}")
+            };
+            c.execute(
+                "UPDATE testing_pauses SET tasks = ?2 WHERE id = ?1",
+                params![id as i64, next],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// End a pause that is still open; true if it was.
+    pub fn end_testing_pause(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
+        let h = how.to_string();
+        self.write(move |c| {
+            Ok(c.execute(
+                "UPDATE testing_pauses SET ended_at = ?2, end_reason = ?3 WHERE id = ?1 AND ended_at IS NULL",
+                params![id as i64, now_ms as i64, h],
+            )? > 0)
+        })
+    }
+
+    /// The project's open testing pause (not ended; it may have expired: see `live_at`).
+    pub fn open_testing_pause(&self, project: u64) -> Result<Option<TestingPause>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {TESTING_PAUSE_COLS} FROM testing_pauses WHERE project = ?1 AND ended_at IS NULL
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                params![project as i64],
+                testing_pause_row,
+            )
+            .optional()
+        })
+    }
+
+    /// The project's most recent testing pause, ended or not.
+    pub fn latest_testing_pause(&self, project: u64) -> Result<Option<TestingPause>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                &format!(
+                    "SELECT {TESTING_PAUSE_COLS} FROM testing_pauses WHERE project = ?1
+                     ORDER BY id DESC LIMIT 1"
+                ),
+                params![project as i64],
+                testing_pause_row,
+            )
+            .optional()
+        })
+    }
+
+    /// One testing pause by id.
+    pub fn testing_pause(&self, id: u64) -> Result<Option<TestingPause>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                &format!("SELECT {TESTING_PAUSE_COLS} FROM testing_pauses WHERE id = ?1"),
+                params![id as i64],
+                testing_pause_row,
+            )
+            .optional()
+        })
     }
 
     pub fn hold(&self, task: u64) -> Result<Option<HoldRow>, StoreError> {

@@ -3153,13 +3153,29 @@ pub fn kept_on_skip(d: &Daemon, task: TaskId, suite: &str) -> bool {
 pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64> {
     // The open debts are one shared copy that is read again only when a debt changes: every
     // waiting check asks this each tick, and most tasks have no open debt at all.
-    let all = d.store.open_debt_scopes().ok()?;
-    let mut mine = all.iter().filter(|x| x.1 == task.0).peekable();
+    let all = d.store.open_debt_snapshot().ok()?;
+    let mut mine = all.scopes.iter().filter(|x| x.1 == task.0).peekable();
     mine.peek()?;
     let kept = kept_on_skip(d, task, suite);
+    // A testing pause of scope `landing` skips the task's tests only while it is in landing;
+    // its own test step still runs (#2811).
+    let in_landing = || {
+        d.world().is_ok_and(|w| {
+            w.tasks
+                .get(&task)
+                .is_some_and(|t| t.state == State::Landing)
+        })
+    };
     mine.find(|x| {
         x.2 == format!("suite:{suite}")
-            || (!kept && (x.2 == ALL_TESTS || x.2 == format!("step:{step}")))
+            || (!kept
+                && ((x.2 == ALL_TESTS
+                    && (!all
+                        .reasons
+                        .get(&x.0)
+                        .is_some_and(|reason| crate::testing_pause::landing_only_reason(reason))
+                        || in_landing()))
+                    || x.2 == format!("step:{step}")))
     })
     .map(|x| x.0)
 }

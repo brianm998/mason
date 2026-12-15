@@ -991,6 +991,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
         footprint,
     };
+    crate::testing_pause::on_enter(d, pid, c.task);
     {
         let mut g = d.landing.lock();
         g.verdicts.remove(&c.task);
@@ -1711,6 +1712,7 @@ fn coordinate(
         }
     }
     release_finished_integration(&d, pid);
+    crate::testing_pause::refresh(&d, pid);
     d.crash.panic_point("coordinator");
     let seen = d.landing.lock().gen;
     let (queue_len, wait) = form_and_start(&d, pid, last);
