@@ -62,3 +62,27 @@ fn rows_parse_by_tab_and_skip_the_header() {
     let t = format!("{HEADER}\na\tb\tc\td\te\tf\tg\th\n");
     assert_eq!(rows(&t), vec![vec!["a", "b", "c", "d", "e", "f", "g", "h"]]);
 }
+
+#[test]
+fn read_at_lists_each_file_once_and_never_a_line_number() {
+    let text = std::fs::read_to_string(root().join("docs/config/census.tsv")).unwrap();
+    for r in rows(&text) {
+        let files: Vec<&str> = r[2].split(", ").collect();
+        let once: BTreeSet<&str> = files.iter().copied().collect();
+        assert_eq!(
+            once.len(),
+            files.len(),
+            "{}: a file is listed twice: {}",
+            r[0],
+            r[2]
+        );
+        for f in files {
+            let tail = f.rsplit(':').next().unwrap_or("");
+            assert!(
+                f.contains('/') && !(f.contains(':') && tail.chars().all(|c| c.is_ascii_digit())),
+                "{}: `read at` must be a file, not path:line: {f}",
+                r[0]
+            );
+        }
+    }
+}
