@@ -68,6 +68,12 @@ pub fn forced_reason(
     cfg: &LandingConfig,
     now: u64,
 ) -> Option<String> {
+    // A testing pause (#2812) suspends the rule; the file's rule applies again when it ends.
+    if d.project_id_by_name(&p.id)
+        .is_some_and(|pid| crate::testing_pause::active(d, pid).is_some())
+    {
+        return None;
+    }
     let rule = cfg.whole_every()?;
     let r = record(d, p);
     // The batch being verified is the next landing: with `landings = 2` the second batch since a
@@ -229,16 +235,48 @@ pub fn tick(d: &Arc<Daemon>) {
         let spawned = std::thread::Builder::new()
             .name(format!("whole-{id}"))
             .spawn(move || {
+                // The claim goes at the end of the run and when it unwinds (#2926).
+                let _claim = ClaimGuard { d: d2.clone(), key };
                 let said = run_idle(&d2, pid);
                 tracing::info!(project = %id, "forced whole run: {said}");
-                d2.intro
-                    .running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
             });
         if spawned.is_err() {
             tracing::warn!("could not start a forced whole run");
+        }
+    }
+}
+
+/// Releases the `{p}:forced-whole` claim when dropped.
+pub struct ClaimGuard {
+    pub d: Arc<Daemon>,
+    pub key: String,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        self.d
+            .intro
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// Finishes a `full_tests` row as cut off when dropped while still armed (the run unwound).
+pub struct RowGuard<'a> {
+    pub d: &'a Daemon,
+    pub id: u64,
+    pub armed: bool,
+}
+
+impl Drop for RowGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .d
+                .store
+                .finish_full_test(self.id, now_ms(), full::CUT_OFF, "");
         }
     }
 }
@@ -270,9 +308,12 @@ pub fn run_idle(d: &Arc<Daemon>, pid: ProjectId) -> String {
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
-        match crate::suites::run_whole_ranked(d, pid, &names, &tip, true, true, &|| {
+        let mut row = RowGuard { d, id, armed: true };
+        let res = crate::suites::run_whole_ranked(d, pid, &names, &tip, true, true, &|| {
             !d.is_shutting_down()
-        }) {
+        });
+        row.armed = false;
+        match res {
             Ok(w) => {
                 let verdict = if w.red() { full::RED } else { full::GREEN };
                 let _ = d.store.finish_full_test(id, now_ms(), verdict, "");

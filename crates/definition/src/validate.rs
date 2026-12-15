@@ -366,6 +366,17 @@ fn validate_testing(def: &Definition, p: &mut Vec<Problem>) {
                 p.push(Problem::new(format!("{base}.{k}"), e));
             }
         }
+        if s.parser == mason_testing::ParserKind::Regex
+            && s.min_tests >= 1
+            && s.pass_regex
+                .as_deref()
+                .is_some_and(mason_testing::parse::matches_blank_line)
+        {
+            p.push(Problem::new(
+                format!("{base}.pass_regex"),
+                "pass_regex matches a blank line; it must match a result line",
+            ));
+        }
     }
     for e in &t.environments {
         for r in e.uses.keys() {

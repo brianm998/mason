@@ -456,11 +456,12 @@ fn the_fifth_cause_diagnosis_of_a_day_is_refused() {
 }
 
 /// The landing world of `ci_stuck.rs`: the batch's CI stays pending with the same jobs.
+pub(crate) const STUCK_TOML: &str = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 1\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+
 fn stuck_world() -> support::lw::W {
     use support::lw::*;
-    let toml = "mode = \"direct-ci\"\nwindow = \"30s\"\nmax_size = 2\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
     world_with(
-        toml,
+        STUCK_TOML,
         &|_| {
             let status = "echo pending; echo 'running: trd (windows-2022)'; echo 'queued: 2'";
             format!(

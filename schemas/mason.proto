@@ -2017,6 +2017,40 @@ message BatchLine {
   repeated CiLink github_links = 22;
   // The pull request's address in a PR-mode batch; empty otherwise.
   string pr_url = 23;
+  // #2657: the canonical landing step the batch is in (absent for a batch recorded before
+  // steps, and once it has ended), and every step it plans or has entered, in order.
+  optional BatchCurrentStep current_step = 24;
+  repeated BatchStep steps = 25;
+}
+
+// The landing step a batch is in now: "step 6 of 9: suites (round 1)".
+message BatchCurrentStep {
+  // The stable id: forming, merging, lint, build, suites, fast, ci, finding_cause,
+  // waiting_ahead, promoting, post_land.
+  string id = 1;
+  string name = 2;
+  // 1-based place among the batch's steps that are not skipped, and how many there are.
+  uint32 index = 3;
+  uint32 total = 4;
+  uint32 round = 5;
+  uint64 entered_ms = 6;
+  // What the step waits on right now ("a node", "CI queued"); empty when nothing.
+  string waiting = 7;
+}
+
+// One landing step of a batch.
+message BatchStep {
+  string id = 1;
+  string name = 2;
+  // pending | current | done | skipped | failed
+  string state = 3;
+  // 0 while pending or skipped; `left_ms` is 0 while the step is open.
+  uint64 entered_ms = 4;
+  uint64 left_ms = 5;
+  uint32 round = 6;
+  // How the entry ended when it did not simply finish: "interrupted" (the daemon restarted),
+  // and for the `ended` step the batch's outcome (landed, parked, failed, yielded, abandoned).
+  string outcome = 7;
 }
 
 // One suite of a landing batch in flight.
@@ -2258,6 +2292,21 @@ message BatchDetail {
   // The batch's live GitHub links, as in BatchLine.
   repeated CiLink github_links = 13;
   repeated RedTest red_tests = 14;
+  // Resolver runs of the batch's assembly, in the order they ended (task 2818).
+  repeated ResolverRunDetail resolver_runs = 15;
+  // #2657: every step entry of the batch, every round's, in the order they were entered.
+  // Field 16, not 15: 15 is the resolver runs' field on develop (the task's own 15 collided).
+  repeated BatchStep steps = 16;
+}
+
+message ResolverRunDetail {
+  uint64 task = 1;
+  repeated string files = 2;
+  // "resolved", "audit-refused", "timed-out", "rules", "check-held", ...
+  string outcome = 3;
+  uint64 ms = 4;
+  // Resolved in parallel from the base alone, then merged in queue order.
+  bool parallel = 5;
 }
 
 message BatchMemberDetail {
@@ -2293,6 +2342,10 @@ message TaskLanding {
   string standing = 15;
   // The same row the sidebar sends for this task, with `body` empty (#2215).
   TaskRow row = 16;
+  // #2657: the canonical landing step: "queued" for a queued task, the batch's current step
+  // (forming, merging, lint, ...) for a member. Empty from an older daemon.
+  string step_id = 17;
+  string step_name = 18;
 }
 
 message ProviderStatus {

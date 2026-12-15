@@ -1122,12 +1122,67 @@ pub fn wanted_needs(d: &Daemon, cfg: &NodesCfg) -> Vec<String> {
     all.into_iter().collect()
 }
 
+/// The operating system a runner kind (`runs_on = "windows-2022"`) stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Windows,
+    Linux,
+    Macos,
+}
+
+/// The OS a `runs_on` names: windows, ubuntu/linux, macos. `None` for a label that says none
+/// (a self-hosted runner, say): it is not matched against anything.
+pub fn os_of(runs_on: &str) -> Option<Os> {
+    let r = runs_on.to_ascii_lowercase();
+    if r.contains("windows") {
+        Some(Os::Windows)
+    } else if r.contains("ubuntu") || r.contains("linux") {
+        Some(Os::Linux)
+    } else if r.contains("macos") {
+        Some(Os::Macos)
+    } else {
+        None
+    }
+}
+
+/// The OS this host runs.
+pub fn host_os() -> Os {
+    match std::env::consts::OS {
+        "windows" => Os::Windows,
+        "linux" => Os::Linux,
+        _ => Os::Macos,
+    }
+}
+
+/// Does a node with this status run the OS `runs_on` names? A node that reports no `os` is an
+/// older one, a Mac (`macOS 15.1`); a suite naming no OS goes anywhere.
+pub fn os_matches(status: &Value, runs_on: Option<&str>) -> bool {
+    let Some(want) = runs_on.and_then(os_of) else {
+        return true;
+    };
+    let has = status["os"]
+        .as_str()
+        .unwrap_or("macOS")
+        .to_ascii_lowercase();
+    let node = if has.contains("windows") {
+        Os::Windows
+    } else if has.contains("linux") || has.contains("ubuntu") {
+        Os::Linux
+    } else {
+        Os::Macos
+    };
+    node == want
+}
+
 /// Does a node with this status have what a run of `suite` needs? The toolchain names the suite
 /// is known by (`remote::toolchains`) must be installed, and so must the Xcode version its
 /// command names and each of its `needs`.
 pub fn covers(status: &Value, suite: Option<&mason_testing::Suite>) -> bool {
     match suite {
-        Some(s) => covers_run(status, &s.name, &s.command, &s.needs),
+        Some(s) => {
+            os_matches(status, s.runs_on.as_deref())
+                && covers_run(status, &s.name, &s.command, &s.needs)
+        }
         None => true,
     }
 }
@@ -1169,6 +1224,21 @@ pub fn covers_run(status: &Value, suite_name: &str, command: &str, needs: &[Stri
             .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(v.as_str()))),
         None => true,
     }
+}
+
+/// The Swift version node `nid` reports, if it does.
+pub fn swift_of(d: &Daemon, nid: &str) -> Option<String> {
+    let (_, views) = d.nodes.snapshot();
+    views
+        .get(nid)?
+        .status
+        .as_ref()?
+        .get("toolchains")?
+        .get("swift")?
+        .as_array()?
+        .first()?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Does node `nid` report an Xcode? A macOS suite moves only to such a node.
@@ -2536,6 +2606,25 @@ mod tests {
             ("nid", "n1"),
             ("arch", "arm64"),
         ])
+    }
+
+    #[test]
+    fn a_windows_suite_is_never_covered_by_a_mac_node_and_a_macos_one_is() {
+        let mac = json!({"os": "macOS 15.1", "toolchains": {"rust": ["1.96.0"]}});
+        let old = json!({"toolchains": {"rust": ["1.96.0"]}});
+        let mut win = mason_testing::Suite::new(
+            "windows-check",
+            "cargo check",
+            mason_testing::ParserKind::Tap,
+        );
+        win.runs_on = Some("windows-2022".into());
+        assert!(!covers(&mac, Some(&win)) && !covers(&old, Some(&win)));
+        win.runs_on = Some("ubuntu-24.04".into());
+        assert!(!covers(&mac, Some(&win)));
+        win.runs_on = Some("macos-15".into());
+        assert!(covers(&mac, Some(&win)) && covers(&old, Some(&win)));
+        assert_eq!(os_of("windows-2022"), Some(Os::Windows));
+        assert_eq!(os_of("self-hosted"), None);
     }
 
     #[test]
