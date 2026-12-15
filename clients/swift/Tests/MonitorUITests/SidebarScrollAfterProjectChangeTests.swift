@@ -105,13 +105,6 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
         lastPasses = 0
         while lastPasses < passCap {
             lastPasses += 1
-            // A pass that left the extent unchanged without realising the last entry first steps
-            // back one viewport, so the lazy stack sees the end come into view.
-            if previous != nil, !SidebarPane.realisedLinks.contains("Settings") {
-                s.contentView.scroll(to: NSPoint(x: 0, y: max(0, maxOffset(s) - s.contentView.bounds.height)))
-                s.reflectScrolledClipView(s.contentView)
-                draw(h)
-            }
             // A jump of many screens at once leaves the lazy stack without realised rows (seen in
             // CI), so each pass moves at most one clip height towards the end.
             let y = min(s.contentView.bounds.origin.y + s.contentView.bounds.height, maxOffset(s))
