@@ -919,7 +919,9 @@ pub fn without_build(suite: &mason_testing::Suite) -> mason_testing::Suite {
 /// A local host for this run already exists: a restarted daemon is collecting a run that
 /// started here, so its slots were taken (and counted from `holds.kv`) when it started.
 fn dir_has_host(d: &Arc<Daemon>, id: &str) -> bool {
-    d.cfg.hosts_dir().join(id).join("host.kv").exists()
+    mason_step_host::registry::find_dir(&d.cfg.hosts_dir(), id)
+        .join("host.kv")
+        .exists()
 }
 
 /// The run spec of a check placed on GitHub. It names the suite the check runs for, so that the
