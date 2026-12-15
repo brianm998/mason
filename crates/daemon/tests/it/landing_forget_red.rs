@@ -162,7 +162,7 @@ fn an_owner_retry_from_land_runs_the_suite_again() {
 }
 
 #[test]
-fn land_now_on_a_task_with_a_cached_red_runs_the_suite_again() {
+fn land_now_on_a_task_with_a_cached_red_does_not_reuse_it_and_skips_the_suite() {
     let (w, t, gate, n) = sent_back_once(NOW_TOML, true);
     let before = finished_batches(&w);
     // The daemon puts it back by itself; the 10 minute window keeps it queued.
@@ -179,6 +179,7 @@ fn land_now_on_a_task_with_a_cached_red_runs_the_suite_again() {
     wait_for("the land-now batch to finish", 180, || {
         finished_batches(&w) > before
     });
-    assert!(reds(gate.path()) > n, "the suite ran again");
+    // Land now on a queued task skips the suites (#2819); the cached red is not reused.
+    assert_eq!(reds(gate.path()), n, "the suite was skipped");
     assert_eq!(reusing_batches(&w), 0);
 }
