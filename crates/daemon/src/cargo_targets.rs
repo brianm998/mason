@@ -86,7 +86,9 @@ fn failed_in(output: &str, found: &mut BTreeMap<String, BTreeSet<String>>) {
             listing = false;
         } else if let Some(hint) = line
             .strip_prefix(RERUN_HINT)
-            .and_then(|r| r.strip_suffix('`'))
+            .and_then(|r| r.split_once('`'))
+            .filter(|(_, after)| after.is_empty() || after.starts_with(' '))
+            .map(|(hint, _)| hint)
         {
             for name in pending.drain(..) {
                 found
@@ -131,10 +133,9 @@ fn with_flags(command: &str, flags: &str) -> Option<String> {
     })
 }
 
-/// `suite` with its `build` and `rerun` narrowed to the targets that `tests` failed in, as
-/// the suite's logs in `log_dir` name them; with the flags used. `None` to run it as it is.
-pub(crate) fn narrowed(suite: &Suite, log_dir: &Path, tests: &[String]) -> Option<(Suite, String)> {
-    let rerun = suite.rerun.as_deref().filter(|r| r.contains(" -- "))?;
+/// The targets of the suite's logs in `log_dir` that `tests` failed in. `None` when any test's
+/// target is unknown or not one this can build, or when no target is named.
+fn targets_of(suite: &Suite, log_dir: &Path, tests: &[String]) -> Option<Targets> {
     let ending = format!("-{}.log", suite.name);
     let mut found = BTreeMap::new();
     for e in std::fs::read_dir(log_dir).ok()?.flatten() {
@@ -152,15 +153,69 @@ pub(crate) fn narrowed(suite: &Suite, log_dir: &Path, tests: &[String]) -> Optio
             }
         }
     }
-    if targets == Targets::default() {
-        return None;
-    }
+    (targets != Targets::default()).then_some(targets)
+}
+
+/// `suite` with its `build` and `rerun` narrowed to the targets that `tests` failed in, as
+/// the suite's logs in `log_dir` name them; with the flags used. `None` to run it as it is.
+pub(crate) fn narrowed(suite: &Suite, log_dir: &Path, tests: &[String]) -> Option<(Suite, String)> {
+    let rerun = suite.rerun.as_deref().filter(|r| r.contains(" -- "))?;
+    let targets = targets_of(suite, log_dir, tests)?;
     let flags = targets.flags();
     let mut s = suite.clone();
     s.rerun = Some(with_flags(rerun, &flags)?);
     if let Some(b) = &suite.build {
         s.build = Some(with_flags(b, &flags)?);
     }
+    Some((s, flags))
+}
+
+/// `command` narrowed to `targets`: the flags go in as for [`with_flags`], and a `--workspace`
+/// goes out when they name packages, which it would otherwise widen to the whole workspace
+/// (decision 2062). `--exclude` needs `--workspace`, so a command with one is left alone.
+fn with_targets(command: &str, targets: &Targets) -> Option<String> {
+    let mut out = with_flags(command, &targets.flags())?;
+    if targets.packages.is_empty() {
+        return Some(out);
+    }
+    let cut = out.find(" -- ").unwrap_or(out.len());
+    let (cargo, rest) = out.split_at(cut);
+    if cargo.split_whitespace().any(|w| w.starts_with("--exclude")) {
+        return None;
+    }
+    let cargo: Vec<&str> = cargo
+        .split(' ')
+        .filter(|w| *w != "--workspace" && *w != "--all")
+        .collect();
+    out = format!("{}{rest}", cargo.join(" "));
+    Some(out)
+}
+
+/// `suite` with its `command` (and `build`) narrowed to the test binaries that `tests` failed in,
+/// as the suite's logs in `log_dir` name them, each binary run with all its tests (#2875); with
+/// the flags used. The `rerun` template is left alone, and the suite runs as one: its shards
+/// are for the whole `command`. Pass the suite with `{project_test}` written in.
+///
+/// `None` for anything this cannot do exactly: a test whose binary the logs do not name, a doc
+/// test, a suite with no plain `cargo test` command, or one that selects targets already.
+pub(crate) fn binaries_of(
+    suite: &Suite,
+    log_dir: &Path,
+    tests: &[String],
+) -> Option<(Suite, String)> {
+    if tests.is_empty() {
+        return None;
+    }
+    let targets = targets_of(suite, log_dir, tests)?;
+    let flags = targets.flags();
+    let mut s = suite.clone();
+    s.command = with_targets(&suite.command, &targets)?;
+    if let Some(b) = &suite.build {
+        s.build = Some(with_targets(b, &targets)?);
+    }
+    s.shards = 0;
+    s.shard_command = None;
+    s.dev_shard_command = None;
     Some((s, flags))
 }
 
@@ -256,5 +311,110 @@ test quiet::unnamed ... FAILED
         assert!(!t.add("-p a --doc"));
         assert!(!t.add("-p a"));
         assert!(!t.add("-p a --test $(x)"));
+    }
+
+    fn plain_suite() -> Suite {
+        let mut s = Suite::new(
+            "cargo-workspace",
+            "RUSTDOC=\"$PWD/r.sh\" cargo test --locked --workspace --config 'a.b=1' -- -Z unstable-options --report-time",
+            ParserKind::Regex,
+        );
+        s.build = Some("cargo test --locked --workspace --no-run".into());
+        s.rerun = Some("cargo test --workspace -- --exact {tests}".into());
+        s.shards = 8;
+        s.shard_command = Some("python3 -I shard.py -- cargo test --workspace".into());
+        s
+    }
+
+    #[test]
+    fn the_binaries_that_held_the_failing_tests_are_all_that_rerun() {
+        let d = logs("b1-r1-0-u-cargo-workspace.log");
+        let (s, flags) =
+            binaries_of(&plain_suite(), d.path(), &names(&["testing::twice"])).unwrap();
+        assert_eq!(flags, "-p mason-daemon --test it");
+        assert_eq!(
+            s.command,
+            "RUSTDOC=\"$PWD/r.sh\" cargo test --locked --config 'a.b=1' -p mason-daemon --test it -- -Z unstable-options --report-time"
+        );
+        assert_eq!(
+            s.build.unwrap(),
+            "cargo test --locked --no-run -p mason-daemon --test it"
+        );
+        // The other binary's hint is left out: its test passed.
+        assert!(!s.command.contains("mason-scheduler"));
+        // The rerun template is the suite's own, and one runner runs it.
+        assert_eq!(s.rerun, plain_suite().rerun);
+        assert_eq!((s.shards, s.shard_command), (0, None));
+    }
+
+    #[test]
+    fn a_hint_with_a_suffix_names_its_binary_too() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("b1-r1-0-u-cargo-workspace.log"),
+            "     Running tests/it/main.rs (x)\ntest a::b ... FAILED <0.1s>\n\nerror: test failed, to rerun pass `-p mason-daemon --test it` (exit status 101)\n",
+        )
+        .unwrap();
+        let (_, flags) = binaries_of(&plain_suite(), d.path(), &names(&["a::b"])).unwrap();
+        assert_eq!(flags, "-p mason-daemon --test it");
+    }
+
+    #[test]
+    fn what_cannot_be_narrowed_exactly_runs_whole() {
+        let d = logs("b1-r1-0-u-cargo-workspace.log");
+        let t = names(&["testing::twice"]);
+        // An unknown test, and one with no hint.
+        for unknown in ["never::ran", "quiet::unnamed"] {
+            assert!(binaries_of(&plain_suite(), d.path(), &names(&[unknown])).is_none());
+        }
+        assert!(binaries_of(&plain_suite(), d.path(), &[]).is_none());
+        // A suite that selects targets already, is chained, or is not cargo.
+        for command in [
+            "cargo test --workspace --lib",
+            "cargo test -p a --test b",
+            "cd x && cargo test --workspace",
+            "sh run.sh",
+        ] {
+            let mut s = plain_suite();
+            s.command = command.into();
+            assert!(binaries_of(&s, d.path(), &t).is_none(), "{command}");
+        }
+        // A build that cannot be narrowed leaves the suite whole too.
+        let mut s = plain_suite();
+        s.build = Some("sh build.sh".into());
+        assert!(binaries_of(&s, d.path(), &t).is_none());
+        // `--exclude` needs the `--workspace` the packages replace.
+        let mut s = plain_suite();
+        s.command = "cargo test --workspace --exclude x".into();
+        assert!(binaries_of(&s, d.path(), &t).is_none());
+        // A doc test hint.
+        let doc = tempfile::tempdir().unwrap();
+        std::fs::write(
+            doc.path().join("b1-r1-0-u-cargo-workspace.log"),
+            "test src/a.rs - a (line 3) ... FAILED\n\nerror: test failed, to rerun pass `-p a --doc`\n",
+        )
+        .unwrap();
+        assert!(binaries_of(
+            &plain_suite(),
+            doc.path(),
+            &names(&["src/a.rs - a (line 3)"])
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_package_less_hint_keeps_the_workspace_flag() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("b1-r1-0-u-cargo-workspace.log"),
+            "test a::b ... FAILED\n\nerror: test failed, to rerun pass `--lib`\n",
+        )
+        .unwrap();
+        let (s, _) = binaries_of(&plain_suite(), d.path(), &names(&["a::b"])).unwrap();
+        assert!(
+            s.command.contains("--workspace") && s.command.contains(" --lib -- "),
+            "{}",
+            s.command
+        );
     }
 }
