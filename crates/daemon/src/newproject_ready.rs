@@ -49,11 +49,11 @@ pub fn how_to_try(startup: &str) -> String {
     let mut lines = vec![];
     let mut inside = false;
     for l in startup.lines() {
-        if l.starts_with("## ") {
+        if let Some(h) = l.strip_prefix("## ") {
             if inside {
                 break;
             }
-            inside = l[3..].trim().eq_ignore_ascii_case("how to try it");
+            inside = h.trim().eq_ignore_ascii_case("how to try it");
             continue;
         }
         if inside {

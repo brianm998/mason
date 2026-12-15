@@ -29,7 +29,7 @@ fn spoken(d: &Daemon) -> usize {
         .count()
 }
 
-fn land(d: &Daemon, id: u64) {
+fn land(d: &std::sync::Arc<Daemon>, id: u64) {
     d.emit(EventKind::ClosedNoChange {
         task: TaskId(id),
         reason: "done".into(),
