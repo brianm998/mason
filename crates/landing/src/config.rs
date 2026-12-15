@@ -567,10 +567,11 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             "sorted_lines" => c.resolve.sorted_lines = g,
                             "append_lines" => c.resolve.append_lines = g,
                             "sorted_rows" => c.resolve.sorted_rows = g,
+                            "generated_lists" => c.resolve.generated_lists = g,
                             "json_union" => c.json_union.extend(g),
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
-                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals"
+                                 sorted_lines, append_lines, sorted_rows, generated_lists, json_union, max_deferrals"
                             )),
                         }
                     }
