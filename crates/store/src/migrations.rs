@@ -1468,6 +1468,13 @@ const STEPS: &[&str] = &[
     // The owner's reason for starting a release build though CI was not green (#2548), kept so a
     // retry can reuse it. Additive.
     "ALTER TABLE releases ADD COLUMN ci_override TEXT NOT NULL DEFAULT '';",
+    "CREATE TABLE batch_red_tests (
+        batch INTEGER NOT NULL,
+        suite TEXT NOT NULL,
+        name TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        PRIMARY KEY (batch, suite, name)
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

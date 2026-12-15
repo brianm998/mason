@@ -3907,6 +3907,21 @@ fn run_suite(
     tree: &Tree,
     on_wait: &mut dyn FnMut(Option<String>),
 ) -> SuiteRun {
+    run_suite_observed(who, c_repo, repo_lock, def, suite, cwd, tree, on_wait, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_suite_observed(
+    who: &Who,
+    c_repo: &Path,
+    repo_lock: &crate::daemon::RepoLock,
+    def: &Definition,
+    suite: &Suite,
+    cwd: &Path,
+    tree: &Tree,
+    on_wait: &mut dyn FnMut(Option<String>),
+    mut report: Option<&mut crate::batch_red_tests::Report>,
+) -> SuiteRun {
     let d = &who.d;
     // The test step writes the project's `test` command into its suites before it calls here;
     // a debt run, a ledger rerun and a landing batch did not, and ran `{project_test}` as a
@@ -4208,6 +4223,9 @@ fn run_suite(
             Stop::No => {}
         }
         let j = judge_ran_with(suite, &ran, cwd, who.plugin_parser(suite).as_deref());
+        if let Some(report) = report.as_deref_mut() {
+            report_passes(report, suite, &j.results);
+        }
         record_test_times(who, &suite.name, &j.results);
         // A first phase's filtered executables say nothing of a target's time (s1462).
         if !who.fail_first {
@@ -4562,6 +4580,7 @@ fn run_suite(
                             .collect::<Vec<(String, String)>>()
                     })
                 };
+                let checked_base = base.is_some();
                 let base = merge_ledger_red(base, &ledger_red, &errors);
                 let class = classify(&Inputs {
                     failing: failures,
@@ -4589,6 +4608,48 @@ fn run_suite(
                         .collect(),
                     _ => vec![],
                 };
+                if let Some(report) = report.as_deref_mut() {
+                    for (name, error) in &errors {
+                        if !crate::exhausted::ran(name) {
+                            continue;
+                        }
+                        let mut test = reported_red(suite, name, &id, &ran, &j.output, error);
+                        if let Some(again) = &rerun {
+                            test.rerun = if again.contains(name) {
+                                "reproduced"
+                            } else {
+                                "passed"
+                            }
+                            .into();
+                        }
+                        let flaky = match &class {
+                            RedClass::Flaky { tests } | RedClass::Product { flaky: tests, .. } => {
+                                tests.contains(name)
+                            }
+                            _ => false,
+                        };
+                        if flaky {
+                            test.outcome = "flaky".into();
+                        } else if known_red.contains(name) {
+                            test.base = "red".into();
+                            test.outcome = "excused".into();
+                        } else if checked_base
+                            && persistent.contains(name)
+                            && !quarantined.contains(name)
+                        {
+                            test.base = if base
+                                .as_ref()
+                                .is_some_and(|b| b.iter().any(|(t, _)| t == name))
+                            {
+                                "red_different"
+                            } else {
+                                "green"
+                            }
+                            .into();
+                        }
+                        report.reds.push(test);
+                    }
+                }
                 let fixes = record_known_red(
                     who,
                     suite,
@@ -4959,6 +5020,62 @@ fn failure_errors(results: &Results, output: &str, tests: &[String]) -> Vec<(Str
         .collect()
 }
 
+fn reported_name(suite: &Suite, name: &str) -> String {
+    if is_exit_runner(suite) && is_script_id(exit_id(name)) {
+        exit_id(name).into()
+    } else {
+        name.into()
+    }
+}
+
+fn reported_red(
+    suite: &Suite,
+    name: &str,
+    id: &str,
+    ran: &Ran,
+    output: &str,
+    error: &str,
+) -> mason_protocol::RedTest {
+    let line = if error.contains("panicked at") {
+        // The classifier joins the panic with its message for comparison. Show the log line.
+        output
+            .lines()
+            .map(str::trim)
+            .find(|line| line.contains("panicked at") && error.starts_with(line))
+            .unwrap_or(error)
+    } else if error.is_empty() {
+        output
+            .lines()
+            .find(|l| {
+                l.contains(name)
+                    && (l.starts_with("not ok ") || l.starts_with("FAIL ") || l.contains("FAILED"))
+            })
+            .unwrap_or("")
+    } else {
+        error
+    };
+    let line: String = line.chars().take(300).collect();
+    crate::batch_red_tests::observed(
+        &suite.name,
+        &reported_name(suite, name),
+        id,
+        ran.ran_on.as_deref(),
+        &line,
+    )
+}
+
+fn report_passes(report: &mut crate::batch_red_tests::Report, suite: &Suite, results: &Results) {
+    let names = results
+        .cases
+        .iter()
+        .filter(|c| !c.credited && c.status == mason_testing::Status::Pass);
+    report
+        .passes
+        .entry(suite.name.clone())
+        .or_default()
+        .extend(names.map(|c| reported_name(suite, &c.name)));
+}
+
 /// The error of one test's captured output (up to the next `----` block): a `panicked at` line
 /// with the message under it, else the first line that reads as an error.
 fn block_error(lines: &[&str]) -> String {
@@ -5091,7 +5208,7 @@ fn rerun_failing(
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
     note_attempt(who, "r", &suite.name, &id, &key);
-    let still = run_tests_alone(who, suite, cwd, failures, &id, false, dev)?;
+    let still = run_tests_alone(who, suite, cwd, failures, &id, false, dev, None)?;
     if is_exit_runner(suite) && exit_rerun_command(suite, failures).is_some() {
         // The rerun's lines may be worded differently (`over 900 s` against `over 412 s`): a
         // script is still red when its id is.
@@ -5131,6 +5248,7 @@ fn rerun_command(suite: &Suite, tests: &[String], serial: bool) -> String {
 
 /// Run `tests` of a suite alone with its `rerun` template (the whole suite when it has none)
 /// under log `id`. What still fails, or `None` when the run could not tell.
+#[allow(clippy::too_many_arguments)]
 fn run_tests_alone(
     who: &Who,
     suite: &Suite,
@@ -5139,6 +5257,7 @@ fn run_tests_alone(
     id: &str,
     serial: bool,
     dev: Option<&Dev>,
+    report: Option<&mut crate::batch_red_tests::Report>,
 ) -> Option<Vec<String>> {
     let cmd = rerun_command(suite, tests, serial);
     let cmd = crate::jobs::pty_wrap(suite.pty, &lifecycle::with_device(&cmd, dev_id(dev)));
@@ -5173,6 +5292,17 @@ fn run_tests_alone(
     if j.results.executed() == 0 {
         // It ran nothing, so it proved nothing: not flaky.
         return None;
+    }
+    if let Some(report) = report {
+        report_passes(report, suite, &j.results);
+        let failed = j.results.failed_names();
+        for (name, error) in failure_errors(&j.results, &j.output, &failed) {
+            if crate::exhausted::ran(&name) {
+                report
+                    .reds
+                    .push(reported_red(suite, &name, id, &ran, &j.output, &error));
+            }
+        }
     }
     Some(j.results.failed_names())
 }
@@ -5248,6 +5378,7 @@ pub fn run_alone(
         timed_out: Default::default(),
         cut_logs: Default::default(),
         passed: Default::default(),
+        test_report: Default::default(),
     };
     let mut ran_before = false;
     for (name, tests) in failing {
@@ -5341,7 +5472,16 @@ pub fn run_alone(
             }
         }
         let id = format!("{id_prefix}-n-{name}");
-        match run_tests_alone(who, &suite, wt, tests, &id, serial, None) {
+        match run_tests_alone(
+            who,
+            &suite,
+            wt,
+            tests,
+            &id,
+            serial,
+            None,
+            Some(&mut out.test_report),
+        ) {
             Some(still) if still.is_empty() => out.notes.push(format!(
                 "{name}: {} failing test(s) green on their own",
                 tests.len()
@@ -11422,6 +11562,7 @@ pub struct OverRun {
     /// For each suite that ran green over the tree (proven or reused): the tests that passed. A
     /// forced whole batch lifts known-red entries by it once the batch has landed (#2388).
     pub passed: std::collections::BTreeMap<String, Vec<String>>,
+    pub(crate) test_report: crate::batch_red_tests::Report,
 }
 
 static LAST_FULL: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
@@ -11524,6 +11665,7 @@ enum End {
     Ran {
         res: SuiteRun,
         full: bool,
+        report: crate::batch_red_tests::Report,
     },
 }
 
@@ -11594,6 +11736,7 @@ pub(crate) fn run_over(
         timed_out: Default::default(),
         cut_logs: Default::default(),
         passed: Default::default(),
+        test_report: Default::default(),
     };
     // The suites of one round that run off this Mac (GitHub or a node) and take nothing of the
     // batch's lease run side by side, each asking for its own runner units at the batch's landing
@@ -11679,7 +11822,18 @@ pub(crate) fn run_over(
             }
             None => None,
         };
-        let mut res = run_suite(&who, &p.path, &lock, def, suite, wt, &tree, &mut |_| {});
+        let mut report = crate::batch_red_tests::Report::default();
+        let mut res = run_suite_observed(
+            &who,
+            &p.path,
+            &lock,
+            def,
+            suite,
+            wt,
+            &tree,
+            &mut |_| {},
+            Some(&mut report),
+        );
         // Whatever the run did not give back as its jobs ended goes now: the next suite takes
         // its own units when it goes to GitHub.
         who.cover.release_units();
@@ -11699,13 +11853,23 @@ pub(crate) fn run_over(
             }
             passes += 1;
             left_to_continue = Some(before);
-            res = run_suite(&who, &p.path, &lock, def, suite, wt, &tree, &mut |_| {});
+            res = run_suite_observed(
+                &who,
+                &p.path,
+                &lock,
+                def,
+                suite,
+                wt,
+                &tree,
+                &mut |_| {},
+                Some(&mut report),
+            );
             who.cover.release_units();
         }
         drop(runners);
         Prepared {
             notes,
-            end: End::Ran { res, full },
+            end: End::Ran { res, full, report },
         }
     };
     // Two suites side by side would both read the batch's runner units as held and run on the
@@ -11753,7 +11917,11 @@ pub(crate) fn run_over(
                 out.notes.push(format!("{name}: stopped"));
                 continue;
             }
-            End::Ran { res, full } => (res, full),
+            End::Ran { res, full, report } => {
+                out.test_report.reds.extend(report.reds);
+                out.test_report.passes.extend(report.passes);
+                (res, full)
+            }
         };
         if full && !matches!(res, SuiteRun::Gone | SuiteRun::Network { .. }) {
             note_full_run(&p.id);
