@@ -2697,8 +2697,9 @@ impl TestChecks {
                     }
                 }
             });
+            let guard = SetOnDrop(&done);
             let out = credit_wait(&self.extra, CHECK_CREDIT_EVERY, wait);
-            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(guard);
             let _ = poll.join();
             out
         })
@@ -5513,6 +5514,16 @@ fn credit_wait<T>(
     credit_wait_with(&|d| extra.add(d), every, wait)
 }
 
+/// Sets a flag when dropped, also on unwind: a scoped ticker watching the flag ends when the
+/// work it ticks for panics, so the panic reaches the job's `catch_unwind` (#2926).
+pub(crate) struct SetOnDrop<'a>(pub(crate) &'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn credit_wait_with<T>(
     add: &(dyn Fn(Duration) + Sync),
     every: Duration,
@@ -5532,8 +5543,9 @@ fn credit_wait_with<T>(
             }
             last
         });
+        let guard = SetOnDrop(&done);
         let out = wait();
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
         let last = ticker.join().unwrap_or_else(|_| Instant::now());
         add(last.elapsed());
         out
@@ -6453,8 +6465,6 @@ fn waiver_of(d: &Arc<Daemon>, task: TaskId) -> Waived {
     })
 }
 
-/// The agent CLI for this project's provider, under the step host and, if the
-/// project asks for one, an OS sandbox.
 /// The adapter the project's routed account runs on; the project's preferred adapter when the
 /// account is not registered.
 pub(crate) fn project_provider(d: &Daemon, project: &crate::config::ProjectCfg) -> Provider {
@@ -6500,6 +6510,8 @@ pub(crate) fn session_agent(c: &Ctx) -> (crate::config::AgentCfg, crate::tiermap
     session_agent_for(&c.d, &c.project)
 }
 
+/// The agent CLI for this project's provider, under the step host and, if the
+/// project asks for one, an OS sandbox.
 pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
     let dir = c.task_dir();
     // A second develop attempt (task 1392) has a proxy and so a remembered port of its own.
@@ -11663,5 +11675,33 @@ mod session_agent_tests {
         let (agent, _) = session_agent_in(acc.iter(), &std::env::temp_dir(), &project("zz"));
         assert_eq!(agent.provider, Provider::Claude);
         assert_eq!(agent.ladder.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_a_credited_wait_ends_its_ticker_and_reaches_the_caller() {
+        let extra = mason_adapter_api::DeadlineExtra::default();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            credit_wait(&extra, Duration::from_millis(10), || -> () {
+                panic!("injected panic in a wait")
+            })
+        }));
+        // Reaching this line is the point: the scope joined its ticker.
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn set_on_drop_sets_its_flag_when_the_body_unwinds() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = SetOnDrop(&flag);
+            panic!("injected panic");
+        }));
+        assert!(r.is_err());
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

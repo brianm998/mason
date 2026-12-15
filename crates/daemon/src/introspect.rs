@@ -183,7 +183,7 @@ impl ProjectCfg {
 /// What the daemon remembers between ticks.
 #[derive(Default)]
 pub struct Runtime {
-    pub(crate) running: Mutex<BTreeSet<String>>,
+    pub running: Mutex<BTreeSet<String>>,
     /// Tasks whose shadow routing comparison was logged (task 2102).
     pub(crate) shadow_seen: Mutex<BTreeSet<u64>>,
     /// The last cycle's summary, for the Health page.
@@ -361,7 +361,7 @@ enum Job {
     Schedule(String, String),
 }
 
-pub(crate) fn claim(d: &Daemon, name: &str) -> bool {
+pub fn claim(d: &Daemon, name: &str) -> bool {
     d.intro
         .running
         .lock()

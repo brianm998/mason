@@ -261,6 +261,7 @@ mod pacing;
 mod pair_backoff;
 mod pair_doorbell;
 mod pair_request;
+mod panic_guards;
 mod panics;
 mod pause_banners;
 mod pause_record;

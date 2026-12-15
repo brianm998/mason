@@ -4022,13 +4022,16 @@ async fn update_start(
     let _ = std::thread::Builder::new()
         .name("update".into())
         .spawn(move || {
-            if let Ok(sha) = crate::update::run(&d2, &req) {
-                if !check {
-                    // Let the answer to `mason update` and any open request leave first.
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    crate::update::drain_and_take_over(&d2, &sha, now);
+            let d3 = d2.clone();
+            crate::update_plan::guard_update(&d3, "update", || {
+                if let Ok(sha) = crate::update::run(&d2, &req) {
+                    if !check {
+                        // Let the answer to `mason update` and any open request leave first.
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        crate::update::drain_and_take_over(&d2, &sha, now);
+                    }
                 }
-            }
+            });
         });
     Ok(Json(json!({"started": true})))
 }
