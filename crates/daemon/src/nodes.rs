@@ -1171,6 +1171,21 @@ pub fn covers_run(status: &Value, suite_name: &str, command: &str, needs: &[Stri
     }
 }
 
+/// The Swift version node `nid` reports, if it does.
+pub fn swift_of(d: &Daemon, nid: &str) -> Option<String> {
+    let (_, views) = d.nodes.snapshot();
+    views
+        .get(nid)?
+        .status
+        .as_ref()?
+        .get("toolchains")?
+        .get("swift")?
+        .as_array()?
+        .first()?
+        .as_str()
+        .map(str::to_string)
+}
+
 /// Does node `nid` report an Xcode? A macOS suite moves only to such a node.
 pub fn has_xcode(d: &Daemon, nid: &str) -> bool {
     let (_, views) = d.nodes.snapshot();

@@ -1053,6 +1053,7 @@ s2836.sh	cargo-manifest	-p mason-daemon --test it -- newproject_ready ;; -p maso
 s2837.sh	e2e	-	exclude each other ;; --- spec:  ;; --- plan ;; design session: spec	y	n	-	-
 s2839.sh	cargo-manifest	-p mason-daemon --test it landing_infra_red_reuse	-	n	n	-	-
 s2840.sh	cargo+text	-p mason-adapter-api --lib step_env_refusals	^# s2840	n	n	-	mentions docs/stages
+s2841.sh	cargo-manifest	-p mason-daemon --lib -- node_build::tests::a_coordinator_that_only_coordinates monitor_inplace::tests::gap_is_named mon	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2842.sh	e2e	-	^Summary:  ;; Waiting for you to confirm the brief in the chat. ;; Waiting for you to confirm the brief in the chat. ;; createReasonNeedsOwner ;; createReasonNeedsOwner	n	n	-	mentions docs/stages
 s2844.sh	cargo+text	-p mason-daemon --lib inherited_trust ;; -p mason-daemon --test it proposal_trust	^Summary:	n	n	-	mentions docs/stages
 s2846.sh	e2e	-	-	n	n	-	-
