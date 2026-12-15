@@ -795,6 +795,53 @@ impl std::fmt::Display for ConfigError {
 /// The text of `.mason/landing.toml` on the base. `Ok("")` only when the base has no such
 /// file (the defaults); a failed git call is an error, never an empty file.
 fn read_config_text(p: &crate::config::ProjectCfg) -> Result<String, String> {
+    // A commit's content never changes, so the text at one base tip is kept by (repo, tip sha):
+    // a recompute with the base where it was starts no git. The tip is read from the ref files;
+    // when they cannot say (`None`), git is asked every time, as before. Only a successful read is
+    // kept, so a failed git call is never remembered as an answer.
+    let tip = crate::file_hold::read_ref(&p.path, &p.base_ref());
+    let Some(tip) = tip else {
+        return read_config_text_uncached(p);
+    };
+    let key = (p.path.clone(), tip, CONFIG_PATH.to_string());
+    if let Some(t) = config_text_cache_get(&key) {
+        return Ok(t);
+    }
+    let text = read_config_text_uncached(p)?;
+    config_text_cache_put(key, text.clone());
+    Ok(text)
+}
+
+/// The path of the landing configuration on the base.
+const CONFIG_PATH: &str = ".mason/landing.toml";
+
+/// Entries kept by [`read_config_text`]: a few projects at their current tips.
+const CONFIG_TEXT_KEPT: usize = 8;
+
+type ConfigKey = (std::path::PathBuf, String, String);
+
+static CONFIG_TEXTS: std::sync::Mutex<Vec<(ConfigKey, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn config_text_cache_get(key: &ConfigKey) -> Option<String> {
+    CONFIG_TEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, t)| t.clone())
+}
+
+fn config_text_cache_put(key: ConfigKey, text: String) {
+    let mut g = CONFIG_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    // Newest last; the oldest goes first. One repo keeps only its newest tip.
+    g.retain(|(k, _)| !(k.0 == key.0 && k.2 == key.2));
+    if g.len() >= CONFIG_TEXT_KEPT {
+        g.remove(0);
+    }
+    g.push((key, text));
+}
+
+fn read_config_text_uncached(p: &crate::config::ProjectCfg) -> Result<String, String> {
     let base = p.base_ref();
     let listed = git::run(&p.path, &["ls-tree", &base, "--", ".mason/landing.toml"])
         .map_err(|e| e.to_string())?;
@@ -13437,6 +13484,33 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    fn key(repo: &str, tip: &str) -> super::ConfigKey {
+        (repo.into(), tip.into(), super::CONFIG_PATH.into())
+    }
+
+    #[test]
+    fn the_config_text_is_kept_by_repo_and_tip_and_only_a_few_are_kept() {
+        use super::{config_text_cache_get as get, config_text_cache_put as put};
+        put(key("/cfgtest/a", "t1"), "one".into());
+        assert_eq!(get(&key("/cfgtest/a", "t1")).as_deref(), Some("one"));
+        assert_eq!(get(&key("/cfgtest/a", "t2")), None, "another tip is a miss");
+        assert_eq!(
+            get(&key("/cfgtest/b", "t1")),
+            None,
+            "another repo is a miss"
+        );
+        // The base moved: the new tip replaces the old one for that repo.
+        put(key("/cfgtest/a", "t2"), "two".into());
+        assert_eq!(get(&key("/cfgtest/a", "t1")), None);
+        assert_eq!(get(&key("/cfgtest/a", "t2")).as_deref(), Some("two"));
+        // Never more than the cap, however many repos come.
+        for i in 0..(2 * super::CONFIG_TEXT_KEPT) {
+            put(key(&format!("/cfgtest/many{i}"), "t"), "x".into());
+        }
+        let kept = super::CONFIG_TEXTS.lock().unwrap().len();
+        assert!(kept <= super::CONFIG_TEXT_KEPT, "kept {kept}");
+    }
+
     #[test]
     fn a_batch_is_all_immune_only_when_every_task_is() {
         assert!(super::batch_all_immune(&[true, true]));
