@@ -748,6 +748,9 @@ pub struct Appended {
 /// known full, one append per interval is let through to find out whether room came back.
 pub const FULL_PROBE_INTERVAL_MS: u64 = 30_000;
 
+/// The open debts as `(id, task, scope)`.
+pub type OpenDebts = Arc<Vec<(u64, u64, String)>>;
+
 /// State the writer thread and the callers of `append` share: whether the last write failed
 /// for want of disk, and how often the log was replayed.
 #[derive(Default)]
@@ -759,6 +762,13 @@ struct Shared {
     replays: AtomicU64,
     /// The probe interval in force; `FULL_PROBE_INTERVAL_MS` unless a test changed it.
     probe_interval: AtomicU64,
+    /// Bumped after every write that adds an open debt or closes one, so a reader holding a
+    /// copy of the open set knows whether it is still the open set.
+    debt_epoch: AtomicU64,
+    /// The open debts as `(id, task, scope)`, with the epoch they were read at.
+    open_debts: Mutex<Option<(u64, OpenDebts)>>,
+    /// How many times the table was read for it (a test's count).
+    open_debt_reads: AtomicU64,
 }
 
 fn is_sqlite_full(e: &StoreError) -> bool {
@@ -4416,13 +4426,51 @@ impl Store {
             reason.to_string(),
             owner.to_string(),
         );
-        self.write(move |c| {
+        let id = self.write(move |c| {
             c.execute(
                 "INSERT INTO debts(at, task, project, scope, reason, owner, deferred, status) VALUES (?1,?2,?3,?4,?5,?6,?7,'open')",
                 params![now_ms as i64, task as i64, p, s, r, o, i64::from(deferred)],
             )?;
             Ok(c.last_insert_rowid() as u64)
-        })
+        })?;
+        self.debts_changed();
+        Ok(id)
+    }
+
+    /// Every open debt as `(id, task, scope)`, oldest first. The table is read again only after
+    /// a debt was added, paid, mooted or waived: the pollers that ask whether a task's testing
+    /// is skipped (every waiting check, every tick) share one read instead of each taking the
+    /// read connection.
+    pub fn open_debt_scopes(&self) -> Result<OpenDebts, StoreError> {
+        let epoch = self.shared.debt_epoch.load(Ordering::SeqCst);
+        let mut slot = self
+            .shared
+            .open_debts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((at, rows)) = slot.as_ref() {
+            if *at == epoch {
+                return Ok(Arc::clone(rows));
+            }
+        }
+        self.shared.open_debt_reads.fetch_add(1, Ordering::SeqCst);
+        let rows: OpenDebts = Arc::new(
+            self.debts(None, true)?
+                .into_iter()
+                .map(|d| (d.id, d.task, d.scope))
+                .collect(),
+        );
+        *slot = Some((epoch, Arc::clone(&rows)));
+        Ok(rows)
+    }
+
+    /// How many times [`Store::open_debt_scopes`] read the table (for tests).
+    pub fn open_debt_reads(&self) -> u64 {
+        self.shared.open_debt_reads.load(Ordering::SeqCst)
+    }
+
+    fn debts_changed(&self) {
+        self.shared.debt_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// `(id, at, task, project, scope, reason, owner, deferred, status)`.
@@ -7160,14 +7208,18 @@ impl Store {
     /// Close an open debt, saying how it was paid.
     pub fn pay_debt(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
         let how = how.to_string();
-        self.write(move |c| {
+        let changed = self.write(move |c| {
             c.execute(
                 "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, attempts = attempts + 1,
                  last_result = 'green' WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, how],
             )
             .map(|n| n > 0)
-        })
+        })?;
+        if changed {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// Close an open debt as moot: what it skipped can no longer matter (its task was canceled
@@ -7175,14 +7227,18 @@ impl Store {
     /// `moot` and `how` says why. Listed as resolved, like a paid one. `false`: it was not open.
     pub fn moot_debt(&self, id: u64, now_ms: u64, how: &str) -> Result<bool, StoreError> {
         let how = how.to_string();
-        self.write(move |c| {
+        let changed = self.write(move |c| {
             c.execute(
                 "UPDATE debts SET status = 'paid', paid_at = ?2, how = ?3, last_result = 'moot'
                  WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, how],
             )
             .map(|n| n > 0)
-        })
+        })?;
+        if changed {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// Write an open debt off: the owner's decision, with the reason. A waived debt is
@@ -7195,14 +7251,18 @@ impl Store {
         reason: &str,
     ) -> Result<bool, StoreError> {
         let (by, reason) = (by.to_string(), reason.to_string());
-        self.write(move |c| {
+        let changed = self.write(move |c| {
             c.execute(
                 "UPDATE debts SET status = 'waived', waived_at = ?2, waived_by = ?3, waive_reason = ?4
                  WHERE id = ?1 AND status = 'open'",
                 params![id as i64, now_ms as i64, by, reason],
             )
             .map(|n| n > 0)
-        })
+        })?;
+        if changed {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// The commit a debt's task landed. Kept once set.

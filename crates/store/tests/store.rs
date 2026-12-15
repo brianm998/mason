@@ -1799,6 +1799,46 @@ fn context_runs_apply_on_the_step_before_and_merge_a_replayed_session() {
 }
 
 #[test]
+fn the_open_debt_scopes_are_read_once_until_a_debt_changes() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let a = s
+        .add_debt(1, "p", "suite:alpha", "why", "me", false, 10)
+        .unwrap();
+    let first = s.open_debt_scopes().unwrap();
+    assert_eq!(*first, vec![(a, 1, "suite:alpha".to_string())]);
+    let reads = s.open_debt_reads();
+    for _ in 0..5 {
+        assert_eq!(*s.open_debt_scopes().unwrap(), *first);
+    }
+    assert_eq!(s.open_debt_reads(), reads, "repeat calls do not read again");
+    let b = s
+        .add_debt(2, "p", "step:test", "why", "me", false, 11)
+        .unwrap();
+    assert_eq!(
+        s.open_debt_scopes().unwrap().len(),
+        2,
+        "an added debt shows"
+    );
+    assert_eq!(s.open_debt_reads(), reads + 1);
+    assert!(s.waive_debt(a, 20, "owner", "retired").unwrap());
+    assert_eq!(
+        *s.open_debt_scopes().unwrap(),
+        vec![(b, 2, "step:test".to_string())]
+    );
+    assert!(s.pay_debt(b, 30, "proof").unwrap());
+    assert!(s.open_debt_scopes().unwrap().is_empty());
+    let n = s.open_debt_reads();
+    assert!(!s.pay_debt(b, 31, "again").unwrap());
+    assert!(s.open_debt_scopes().unwrap().is_empty());
+    assert_eq!(
+        s.open_debt_reads(),
+        n,
+        "a write that changed nothing keeps the copy"
+    );
+}
+
+#[test]
 fn a_waived_debt_is_resolved_and_not_listed_as_open() {
     let (_d, p) = db();
     let s = Store::open(&p).unwrap();
