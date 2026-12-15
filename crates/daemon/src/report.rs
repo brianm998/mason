@@ -553,7 +553,15 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
             .map(|b| (b.phase, b.note))
             .collect(),
     };
-    c.finish(&rows, project)
+    let mut report = c.finish(&rows, project);
+    let (split_batches, split_runs) = d
+        .store
+        .batch_split_counts(project, from, to)
+        .unwrap_or_default();
+    report["batches"]["split"] = json!(split_batches);
+    report["batches"]["split_runs"] = json!(split_runs);
+    report["batches"]["fix_forward"] = crate::fixagent::counts(d, project, from, to);
+    report
 }
 
 #[cfg(test)]

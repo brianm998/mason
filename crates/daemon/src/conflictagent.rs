@@ -49,37 +49,15 @@ impl ConflictAgent for SessionResolver {
             task_text.unwrap_or_default(),
             req.context
         );
-        let eff = crate::tiermap::effective(&d.cfg.config_dir, p.agent().provider, &p.overlay_text);
-        let entry = eff.mapping.entry(
-            mason_definition::tiers::Tier::Light,
-            mason_definition::tiers::Level::default(),
-        );
-        let adapter = crate::jobs::adapter_for(d, p, req.wt);
-        let mut spec = SessionSpec::new(StepKind::Chat, &prompt, req.wt);
-        // Not an owner chat: no owner to offer choices to (task 2263).
-        spec.tools = Some(vec![]);
-        spec.model = entry.model.or_else(|| p.agent().ladder.first().cloned());
-        spec.effort = entry.effort;
-        spec.access = Some(Access::Write);
-        spec.env = p.agent_env.clone();
-        spec.env.retain(|(k, _)| k != "MASON_TASK");
-        spec.tool_timeout = Duration::from_secs(120);
-        spec.deadline = Some(req.deadline);
-        spec.run_key = Some(format!("conflict{}x{}", req.task, crate::daemon::now_ms()));
-        let mut h = match adapter.start(spec) {
-            Ok(h) => h,
-            Err(e) => return End::Failed(format!("the agent could not be started: {e}")),
-        };
-        while let Some(ev) = h.next_event() {
-            if let AgentEvent::Finished(end) = ev {
-                return match end {
-                    AgentOutcome::Accepted | AgentOutcome::NoResult => End::Done,
-                    AgentOutcome::Timeout => End::TimedOut,
-                    other => End::Failed(format!("{other:?}")),
-                };
-            }
-        }
-        End::Failed("the session ended without a result".into())
+        run_session(
+            d,
+            p,
+            req.wt,
+            &prompt,
+            req.deadline,
+            format!("conflict{}x{}", req.task, crate::daemon::now_ms()),
+        )
+        .0
     }
 
     fn record(&self, task: u64, files: &[String], outcome: Outcome) {
@@ -106,6 +84,62 @@ impl ConflictAgent for SessionResolver {
 /// The resolver for a project whose landing file turns it on.
 pub fn for_project(d: &Arc<Daemon>, project: ProjectId, on: bool) -> Option<SessionResolver> {
     on.then(|| SessionResolver::new(d.clone(), project))
+}
+
+/// A bounded landing chat with write access to its worktree and no pipeline tools.
+pub(crate) fn run_session(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    wt: &std::path::Path,
+    prompt: &str,
+    deadline: Duration,
+    key: String,
+) -> (End, Vec<String>) {
+    let eff = crate::tiermap::effective(&d.cfg.config_dir, p.agent().provider, &p.overlay_text);
+    let entry = eff.mapping.entry(
+        mason_definition::tiers::Tier::Light,
+        mason_definition::tiers::Level::default(),
+    );
+    let adapter = crate::jobs::adapter_for(d, p, wt);
+    let mut spec = SessionSpec::new(StepKind::Chat, prompt, wt);
+    // Not an owner chat: no owner to offer choices to (task 2263).
+    spec.tools = Some(vec![]);
+    spec.model = entry.model.or_else(|| p.agent().ladder.first().cloned());
+    spec.effort = entry.effort;
+    spec.access = Some(Access::Write);
+    spec.env = p.agent_env.clone();
+    spec.env.retain(|(k, _)| k != "MASON_TASK");
+    spec.tool_timeout = Duration::from_secs(120);
+    spec.deadline = Some(deadline);
+    spec.run_key = Some(key);
+    let mut h = match adapter.start(spec) {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                End::Failed(format!("the agent could not be started: {e}")),
+                vec![],
+            )
+        }
+    };
+    let mut text = Vec::new();
+    while let Some(ev) = h.next_event() {
+        match ev {
+            AgentEvent::Text(s) => text.push(s),
+            AgentEvent::Finished(end) => {
+                let end = match end {
+                    AgentOutcome::Accepted | AgentOutcome::NoResult => End::Done,
+                    AgentOutcome::Timeout => End::TimedOut,
+                    other => End::Failed(format!("{other:?}")),
+                };
+                return (end, text);
+            }
+            _ => {}
+        }
+    }
+    (
+        End::Failed("the session ended without a result".into()),
+        text,
+    )
 }
 
 /// Where the resolver runs of each batch's assembly are kept, one JSON object per line
