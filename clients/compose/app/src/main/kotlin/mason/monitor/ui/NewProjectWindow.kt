@@ -146,7 +146,7 @@ internal fun NewProjectColumn(
         SetupSection(state, open)
         if (state.isDesign && state.created == null) SpecificationSection(model, state)
         CreateSection(model, state)
-        if (state.showsPlan) PlanSection(model, state)
+        if (state.showsPlan) NewProjectPlanSection(model, state)
         if (!state.isDesign && state.tasks.tasks.isNotEmpty()) StarterTasksSection(model, state, edit)
     }
 }
@@ -330,7 +330,7 @@ private fun InlineMarkdown(model: MonitorModel, s: String, style: androidx.compo
 }
 
 @Composable
-internal fun PlanSection(model: MonitorModel, state: NewProjectState) {
+internal fun NewProjectPlanSection(model: MonitorModel, state: NewProjectState) {
     val theme = LocalTheme.current
     val plan = state.plan ?: NewProjectPlan()
     SectionBox(NewProjectWords.plan) {
