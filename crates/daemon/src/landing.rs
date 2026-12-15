@@ -20,6 +20,7 @@ pub const TIMED_OUT_ONCE: &str = "timed out once";
 /// The second kill of the same batch.
 pub const TIMED_OUT_TWICE: &str = "timed out twice";
 
+use crate::batch_red_tests::{self as red_tests, Run as TestRun};
 use crate::daemon::{now_ms, Daemon};
 use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
@@ -1350,7 +1351,7 @@ struct SplitJob {
 /// What preparing a subset came to: its answer already (`red`, with the notes of an earlier red
 /// run), or a job to run.
 enum Prep {
-    Done(bool, Option<Vec<String>>),
+    Done(bool, Option<Vec<String>>, Option<Box<red_tests::Report>>),
     Run(Box<SplitJob>),
 }
 
@@ -4112,6 +4113,7 @@ impl Runner {
                     ),
                 ),
             };
+            red_tests::record(&d.store, batch_id, &vr.test_report, TestRun::Round);
             if d.is_shutting_down() {
                 return;
             }
@@ -4286,6 +4288,7 @@ impl Runner {
                             &log_dir,
                             &format!("b{batch_id}-r{rounds}-loc"),
                         );
+                        red_tests::record(&d.store, batch_id, &whole.test_report, TestRun::Round);
                         if let Some(e) = self.take_service_error() {
                             break 'outer Err(e);
                         }
@@ -4529,6 +4532,7 @@ impl Runner {
                                 &log_dir,
                                 &format!("b{batch_id}-r{rounds}x"),
                             );
+                            red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
@@ -4692,6 +4696,12 @@ impl Runner {
                                     false,
                                     true,
                                 );
+                                red_tests::record(
+                                    &d.store,
+                                    batch_id,
+                                    &r1.test_report,
+                                    TestRun::Rerun,
+                                );
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
@@ -4713,6 +4723,7 @@ impl Runner {
                                 &run_key,
                                 &format!("rerun|{}", rerun.join(",")),
                             );
+                            red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
@@ -4749,6 +4760,34 @@ impl Runner {
                                 .filter_map(|t| self.fps.get(&t.id).map(|f| (t.id, f)))
                                 .collect();
                             let blamed = plan::blame_by_impact(&vr.failed, &fps);
+                            if !vr.failing.is_empty() {
+                                let candidates = vr
+                                    .failing
+                                    .keys()
+                                    .map(|suite| {
+                                        let suspects = fps
+                                            .iter()
+                                            .filter(|(id, f)| {
+                                                blamed.contains(id) && f.suites.contains(suite)
+                                            })
+                                            .map(|(id, f)| mason_protocol::RedTestSuspect {
+                                                task: *id,
+                                                reason: format!(
+                                                    "changed files impact {suite}: {}",
+                                                    f.files
+                                                        .iter()
+                                                        .take(5)
+                                                        .cloned()
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                ),
+                                            })
+                                            .collect();
+                                        (suite.clone(), suspects)
+                                    })
+                                    .collect();
+                                red_tests::suspects(&d.store, batch_id, &vr.failing, candidates);
+                            }
                             if !blamed.is_empty() && active.len() == 1 {
                                 self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
                                 continue 'outer;
@@ -8105,6 +8144,11 @@ impl Runner {
             timed_out: strs(&v["timed_out"]).into_iter().collect(),
             cut_logs: Default::default(),
             passed: Default::default(),
+            test_report: red_tests::Report {
+                reds: serde_json::from_value(v["test_report"]["reds"].clone()).unwrap_or_default(),
+                passes: serde_json::from_value(v["test_report"]["passes"].clone())
+                    .unwrap_or_default(),
+            },
         };
         self.floor_red.store(
             v["floor"].as_bool().unwrap_or(false),
@@ -8134,7 +8178,15 @@ impl Runner {
         if self.superseded().is_some() {
             return;
         }
+        let mut test_report = r.test_report.clone();
+        if filter.starts_with("split") || filter.starts_with("rerun|") {
+            let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+            test_report.retain_passes(&red_tests::read(&self.d.store, batch));
+        } else {
+            test_report.passes.clear();
+        }
         let detail = serde_json::json!({
+            "test_report": { "reds": test_report.reds, "passes": test_report.passes },
             "failed": r.failed,
             "notes": r.notes,
             "failing": r.failing,
@@ -9655,6 +9707,11 @@ impl Runner {
         batch_id: u64,
         vr: &crate::suites::OverRun,
     ) {
+        if let [task] = active.as_slice() {
+            if blamed.contains(&task.id) {
+                red_tests::park_alone(&self.d.store, batch_id, &vr.failing, task.id);
+            }
+        }
         let jobs = self.ci_jobs_of(vr);
         for id in blamed {
             self.leave_jobs(*id, &jobs);
@@ -10041,7 +10098,7 @@ impl Runner {
             };
             // A base that cannot be checked out keeps the old answer (the base's), not a blame.
             let Ok(a) = a else {
-                return Prep::Done(subset.is_empty(), None);
+                return Prep::Done(subset.is_empty(), None, None);
             };
             // A checkout made for a probe has the definition's worktree setup, as the batch's.
             if !set_up[slot].replace(true) {
@@ -10053,7 +10110,7 @@ impl Runner {
                 // The search stops here; the caller sees it and leaves the batch.
                 self.pin_cut
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                return Prep::Done(false, None);
+                return Prep::Done(false, None, None);
             }
             // The CI could not say (an earlier run of this search gave no answer): the search is
             // over, and the caller leaves the batch with that reason. Nothing more is run.
@@ -10063,7 +10120,7 @@ impl Runner {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_some()
             {
-                return Prep::Done(false, None);
+                return Prep::Done(false, None, None);
             }
             let run_key = mason_store::batch_run_key(
                 &sub.iter()
@@ -10095,7 +10152,11 @@ impl Runner {
                 if r.green {
                     mark_green(subset, &a);
                 }
-                return Prep::Done(!r.green, (!r.green).then(|| r.notes.clone()));
+                return Prep::Done(
+                    !r.green,
+                    (!r.green).then_some(r.notes),
+                    Some(Box::new(r.test_report)),
+                );
             }
             let which = if subset.is_empty() {
                 "the base alone".to_string()
@@ -10263,11 +10324,24 @@ impl Runner {
         let tried = std::cell::Cell::new(0usize);
         // Keep each run of the search for the batch's detail (#1568): a failed write changes
         // nothing about the search.
-        let keep = |subset: &[u64], red: bool, why: String| {
-            let _ =
+        let keep = |subset: &[u64], red: bool, why: String, report: Option<&red_tests::Report>| {
+            if let Ok(index) =
                 self.d
                     .store
-                    .add_batch_split(batch_id, rounds as u64, subset, red, &why, now_ms());
+                    .add_batch_split(batch_id, rounds as u64, subset, red, &why, now_ms())
+            {
+                if let Some(report) = report {
+                    red_tests::record(
+                        &self.d.store,
+                        batch_id,
+                        report,
+                        TestRun::Split {
+                            index,
+                            base: subset.is_empty(),
+                        },
+                    );
+                }
+            }
             // The verdict is kept (here and in `batch_runs`): a restart from now on replays it.
             self.point("batch_split_verdict");
         };
@@ -10309,11 +10383,12 @@ impl Runner {
             let mut out = vec![];
             for ((p, r), sub) in preps.iter().zip(results).zip(sets) {
                 match (p, r) {
-                    (Prep::Done(red, notes), _) => {
+                    (Prep::Done(red, notes, report), _) => {
                         keep(
                             sub,
                             *red,
                             split_why(*red, "an earlier result", notes.as_deref()),
+                            report.as_deref(),
                         );
                         if let Some(n) = notes {
                             note_red(&mut runs.borrow_mut(), sub, n.clone());
@@ -10321,7 +10396,12 @@ impl Runner {
                         out.push(*red);
                     }
                     (Prep::Run(_), Some(r)) => {
-                        keep(sub, !r.green, split_why(!r.green, "run", Some(&r.notes)));
+                        keep(
+                            sub,
+                            !r.green,
+                            split_why(!r.green, "run", Some(&r.notes)),
+                            Some(&r.test_report),
+                        );
                         if !r.green {
                             note_red(&mut runs.borrow_mut(), sub, r.notes.clone());
                             let mut k = sub.clone();
@@ -10535,11 +10615,21 @@ impl Runner {
             }
             if !r.green {
                 note("red in what it still had to run: not landed".into());
-                keep(&k, true, split_why(true, "finish run", Some(&r.notes)));
+                keep(
+                    &k,
+                    true,
+                    split_why(true, "finish run", Some(&r.notes)),
+                    Some(&r.test_report),
+                );
                 note_red(&mut runs.borrow_mut(), &k, r.notes.clone());
                 return F::RedElsewhere;
             }
-            keep(&k, false, format!("green (finish run{proven_note})"));
+            keep(
+                &k,
+                false,
+                format!("green (finish run{proven_note})"),
+                Some(&r.test_report),
+            );
             // The red test(s) again over the tree a moved base was folded into (P4); lint alone
             // is the whole of R for a lint-only split, and the finish ran it.
             let rerun_r = |prefix: &str| -> bool {
@@ -10788,6 +10878,24 @@ impl Runner {
         let ranked = plan::rank_suspects(&ev, &diffs);
         let top = plan::top_suspect(&ranked);
         if let Some(id) = top {
+            if let Some(diff) = diffs.iter().find(|d| d.id == id) {
+                let reason = red_tests::rank_reason(&ev, diff);
+                let candidates = vr
+                    .failing
+                    .keys()
+                    .map(|suite| {
+                        (
+                            suite.clone(),
+                            vec![mason_protocol::RedTestSuspect {
+                                task: id,
+                                reason: reason.clone(),
+                            }],
+                        )
+                    })
+                    .collect();
+                let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+                red_tests::suspects(&self.d.store, batch, &vr.failing, candidates);
+            }
             self.say(&format!(
                 "the failure points at #{id} (score {:.1}); trying it alone first",
                 ranked.first().map_or(0.0, |r| r.1)
@@ -11074,6 +11182,7 @@ impl Runner {
             }
             plan::Pin::Groups(g) => g,
         };
+        let parked_before = parked.len();
         let red_in = vr.failed.iter().cloned().collect::<Vec<_>>().join(", ");
         let mut said = vec![];
         for g in &groups {
@@ -11156,6 +11265,10 @@ impl Runner {
             } else {
                 format!("{names} reproduce it only together")
             });
+        }
+        let just_parked: Vec<_> = parked[parked_before..].iter().map(|p| p.task).collect();
+        if let Ok(Some(b)) = self.d.store.batch(batch_id) {
+            red_tests::park_split(&self.d.store, batch_id, b.round, &groups, &just_parked);
         }
         let all: Vec<u64> = groups.iter().flatten().copied().collect();
         active.retain(|t| !all.contains(&t.id));
