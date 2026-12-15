@@ -652,12 +652,12 @@ fn main() {
         .unwrap_or_else(|| home().join(".config/mason"));
     // Who is acting and why, for the record of interventions. Optional: a
     // required reason adds friction exactly when someone is in a hurry.
-    // (`reject`, `skip`, `land-now`, `force` and `answer` read their own
+    // (`reject`, `skip`, `land-now`, `force`, `answer` and `testing-pause` read their own
     // `--reason` and `--as`; for the rest they are global.)
     let reads_own = a.rest.iter().any(|x| {
         matches!(
             x.as_str(),
-            "reject" | "skip" | "land-now" | "force" | "answer"
+            "reject" | "skip" | "land-now" | "force" | "answer" | "testing-pause"
         )
     });
     if !reads_own {
