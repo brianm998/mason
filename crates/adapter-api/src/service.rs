@@ -560,6 +560,16 @@ pub enum CiVerdict {
     NotVerified(String),
 }
 
+/// A CI verdict that is Pending although every run of the commit on the ref is over: the
+/// last run's conclusion and id, and why the verdict still waits (#2611). Data for a report
+/// only; it is never a verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiHeld {
+    pub conclusion: String,
+    pub run: String,
+    pub why: String,
+}
+
 /// What a CI run says about some named jobs of it (decision 1329).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobVerdict {
@@ -661,7 +671,7 @@ pub trait BuildSystemAdapter: Send + Sync {
     /// Start CI on `git_ref` at `sha`. Returns the run's id.
     fn trigger(&self, git_ref: &str, sha: &str) -> Result<String, ApiError>;
     fn status(&self, run: &str) -> Result<CiState, ApiError>;
-    /// The state, and while it is pending the jobs of each workflow told apart by state.
+    /// The state, and the jobs of each workflow told apart by state (a finished run's too).
     /// Reporting only: the state is what `status` gives. A system that cannot say gives none.
     fn status_detail(&self, run: &str) -> Result<(CiState, Vec<CiRunJobs>), ApiError> {
         Ok((self.status(run)?, vec![]))
@@ -762,6 +772,17 @@ pub trait BuildSystemAdapter: Send + Sync {
         _rule: &CiRule,
     ) -> Result<CiVerdict, ApiError> {
         self.status_own(run, git_ref, floor).map(CiVerdict::State)
+    }
+    /// The verdict, and, when it is Pending although every run is over, why (#2611). The
+    /// default says nothing more than `verdict`.
+    fn verdict_held(
+        &self,
+        run: &str,
+        git_ref: &str,
+        floor: u64,
+        rule: &CiRule,
+    ) -> Result<(CiVerdict, Option<CiHeld>), ApiError> {
+        self.verdict(run, git_ref, floor, rule).map(|v| (v, None))
     }
     /// Job counts per workflow, for display. Systems that cannot say answer empty.
     fn progress(&self, _run: &str) -> Result<CiProgress, ApiError> {
