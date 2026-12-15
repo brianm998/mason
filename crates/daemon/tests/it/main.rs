@@ -113,6 +113,7 @@ mod editor_apply_clean;
 mod escalate;
 mod exit_census;
 mod exit_follow_up;
+mod exit_no_wrappers;
 mod exitcov_carry;
 mod extension_notices;
 mod fail_cause;
