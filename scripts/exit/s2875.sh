@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2875 exit test: a sharded run follows the narrowing (audit item R1). Names after the cargo
 # test's `--` run once across the shards, not on every one, and a name that matches nothing is
 # reported. Counted from output lines, never timed.

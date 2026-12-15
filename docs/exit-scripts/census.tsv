@@ -1058,7 +1058,7 @@ s2870.sh	cargo-manifest	-p mason-daemon --lib -- --exact taskcache::tests::a_two
 s2871.sh	cargo-manifest	-p mason-daemon --lib -- --exact cargo_targets::tests::the_binaries_that_held_the_failing_tests_are_all_that_rerun cargo ;; -p mason-daemon --lib -- --exact blame_author::tests::a_function_is_defined_by_its_whole_name blame_author::tests::a_dif ;; -p mason-landing -- --exact config::tests::blame_by_author_is_a_rung_that_may_come_before_fix	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2872.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_rerun_binaries::a_flaky_binary_is_confirmed_by_its_own_rerun_and_the_batch_ ;; -p mason-daemon --test it -- --exact landing_blame_author::the_member_that_added_the_failing_test_goes_back_with_no_spli	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2873.sh	e2e	-	"set_size": 1 ;; ended	y	n	-	-
-s2875.sh	e2e	words given ;; --lib -- mod_a::t mod_b::u2 nomatch_zzz ;; --lib -- --exact mod_a::t1 mod_a::t ;; --lib ;; --test plain -- some_name	-	n	n	-	marked cargo-only
+s2875.sh	e2e	words given ;; --lib -- mod_a::t mod_b::u2 nomatch_zzz ;; --lib -- --exact mod_a::t1 mod_a::t ;; --lib ;; --test plain -- some_name	-	n	n	-	-
 s288.sh	text-lint	-	wait_share: 0.6,	n	n	-	-
 s2882.sh	cargo-manifest	-p mason-store --lib published_world_tests ;; -p mason-store --test store published_world_includes	-	n	n	-	-
 s2896.sh	cargo+text	-p mason-daemon --test it protocol::a_state_change_reaches_a_local_client_within_250_ms	^Summary:	n	n	-	mentions docs/stages
