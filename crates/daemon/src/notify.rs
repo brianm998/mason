@@ -967,6 +967,7 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
             }
         }
     }
+    crate::testing_pause::speak(d, now);
     announce_landed(d, &settings, now);
     daemon_speech(d, &settings, now);
 }
