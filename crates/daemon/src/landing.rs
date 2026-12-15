@@ -4105,6 +4105,14 @@ impl Runner {
         self.link
             .batch
             .store(batch_id, std::sync::atomic::Ordering::SeqCst);
+        // A testing pause (#2812) is named on the batch: its size and that whole runs wait.
+        if reopen.is_none() {
+            if let Some(tp) = crate::testing_pause::active(d, self.pid) {
+                let _ = d
+                    .store
+                    .append_batch_note(batch_id, &crate::testing_pause::note(&tp));
+            }
+        }
         self.point("batch_formed");
         self.phase(0, "forming");
         let def = d.current_def(self.pid);
@@ -4396,18 +4404,6 @@ impl Runner {
             };
             let mut asm = match asm {
                 Ok(a) => {
-                    if let Some(tp) = crate::testing_pause::active(d, self.pid) {
-                        let n = crate::testing_pause::note(&tp);
-                        let had = d
-                            .store
-                            .batch(batch_id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|b| b.note.contains(&n));
-                        if !had {
-                            let _ = d.store.append_batch_note(batch_id, &n);
-                        }
-                    }
                     for n in &a.notes {
                         let _ = d.store.append_batch_note(batch_id, n);
                         if !assemble_note.contains(n.as_str()) {
