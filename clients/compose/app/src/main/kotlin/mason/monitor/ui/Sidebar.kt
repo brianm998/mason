@@ -72,7 +72,6 @@ fun SidebarPane(model: MonitorModel, width: Dp) {
                     is SidebarEntry.Header -> SectionHeader(model, e.section)
                     is SidebarEntry.Row -> RowView(model, e.row, width)
                     SidebarEntry.Rule -> HorizontalDivider(Modifier.padding(vertical = theme.spacing), color = theme.border)
-                    SidebarEntry.ReleasesHint -> ReleasesHintView()
                     is SidebarEntry.ReleasesRow -> ReleasesRowView(model, e.project, e.train, e.count)
                     is SidebarEntry.PageLink -> NavRow(e.title, "sidebar:${e.title.lowercase().replace(' ', '-')}", model.page == e.page) { model.go(e.page) }
                 }
@@ -239,8 +238,12 @@ private fun RowView(model: MonitorModel, row: TaskRow, panelWidth: Dp) {
 @Composable
 private fun RowAccessory(model: MonitorModel, row: TaskRow, p: SidebarCard.Pieces) {
     val theme = LocalTheme.current
-    if (p.issue == 0L && p.blockers.isEmpty()) return
+    val waiting = model.waitingOnOwner(row.id)
+    if (p.issue == 0L && p.blockers.isEmpty() && waiting == null) return
     Column(Modifier.padding(start = TaskCardLayout.LEFT_PAD.dp, top = 3.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (waiting != null) {
+            Text(OwnerStepsRules.waitingLine(waiting), style = theme.small(color = theme.attention), modifier = Modifier.testTag("row:${row.id}:waiting"))
+        }
         if (p.issue != 0L) {
             val uri = androidx.compose.ui.platform.LocalUriHandler.current
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {

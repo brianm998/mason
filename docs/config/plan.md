@@ -5,6 +5,13 @@ Data: `docs/config/census.tsv`, 510 rows (273 config rows of the pub structs in
 `crates/daemon/src/config.rs`, 237 `MASON_*` names found in .rs, .sh, .py, .yml, .toml files).
 Made by `docs/config/config-census.py` (`python3 -I`; `--check` tells what is missing). The
 script lives under docs/config/, not scripts/, because `scripts/*.py` is PROTECTED.
+Columns: `name kind "read at" "set by" default affects "stated reason" proposal`. `read at` lists
+files only, never `path:line` (production files first, then tests, each file once, joined by
+", "; the reads, or the sets when nothing reads it). A line number moves whenever anything above it
+changes, so a line-bearing census rewrote dozens of rows and conflicted nearly every pair of task
+branches (landing batch #1590 sent back 19 of 32). A row now changes only when a name, its kind,
+its files or its doc text change, and rows stay sorted (config rows in file order, then
+variables by name).
 This task changes no behaviour. Rows whose stated reason says "checked by hand": **80** (the
 script's HAND tables plus the DaemonConfig fields, which have no TOML key). Every other row's
 `affects` and `proposal` is a keyword guess. 154 rows state "none found" as their reason.
@@ -64,3 +71,11 @@ A step must never be able to set these; the daemon sets or strips them:
 - #2642 DESIGN.md Part 1 pointer for T5.
 
 Start them after P2, P4, R9 and R10 settle, since those add and remove variables.
+
+## 5. Delete batch 1 result (#2638)
+
+The owner confirmed **N = 0 and M = 0**: nothing is deleted in batch 1. No row is marked `delete`.
+The 27 config rows whose `set by` is "unknown (no key literal)" and the 59 rows whose `set by` is
+"not set in the tree" are not proven dead: a key can be set by a user's own file, and a variable
+can be set by an operator outside the tree. Each stays `keep` (or its existing proposal) until a
+later task shows no reader. The census is unchanged. See decision 2431.

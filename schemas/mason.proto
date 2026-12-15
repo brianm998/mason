@@ -2206,6 +2206,37 @@ message SplitNode {
   uint64 at_ms = 6;
 }
 
+// Evidence for one named test that failed during landing.
+message RedTest {
+  string suite = 1;
+  string name = 2;
+  string first_failure_line = 3;
+  // File and line when the output identifies them.
+  string location = 4;
+  string first_run = 5;
+  string first_run_url = 6;
+  // "reproduced" | "passed" | "not_rerun"
+  string rerun = 7;
+  // "red" | "green" | "red_different" | "not_run"
+  string base = 8;
+  repeated RedTestSuspect suspects = 9;
+  repeated RedTestSplit reproduced_by = 10;
+  // "parked" | "excused" | "flaky" | "unresolved"
+  string outcome = 11;
+  repeated uint64 parked_tasks = 12;
+}
+
+message RedTestSuspect {
+  uint64 task = 1;
+  string reason = 2;
+}
+
+message RedTestSplit {
+  // Zero-based index into BatchDetail.splits.
+  uint32 split = 1;
+  bool reproduced = 2;
+}
+
 // Everything the daemon knows about one batch.
 message BatchDetail {
   BatchLine batch = 1;
@@ -2226,6 +2257,7 @@ message BatchDetail {
   bool found = 12;
   // The batch's live GitHub links, as in BatchLine.
   repeated CiLink github_links = 13;
+  repeated RedTest red_tests = 14;
 }
 
 message BatchMemberDetail {

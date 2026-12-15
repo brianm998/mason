@@ -733,16 +733,27 @@ impl<'a> Ctx<'a> {
         let model_use = crate::launchview::task_use(self.d, self.w, t);
         let live = self.develop_record(t);
         let active_github = self.active_github(t);
+        let mut activity = self
+            .d
+            .queued_wait_text(self.w, t)
+            .unwrap_or_else(|| crate::http::activity_text(&t.activity));
+        if t.state == State::Landing {
+            if let Some((mark, state, left)) = crate::landing::force_status(self.d, t.id, self.now)
+            {
+                let head = mark.head.as_deref().unwrap_or("unbound");
+                let time = left.map_or(String::new(), |ms| {
+                    format!(", {} min left", ms.div_ceil(60_000))
+                });
+                activity = format!("Force {state} {head}{time} · {activity}");
+            }
+        }
         TaskRow {
             id: t.id.0,
             key: format!("#{}", t.id.0),
             title: t.title.clone(),
             project: self.project_name(t),
             state: state_name(t.state).to_string(),
-            activity: self
-                .d
-                .queued_wait_text(self.w, t)
-                .unwrap_or_else(|| crate::http::activity_text(&t.activity)),
+            activity,
             why_waiting: self.why_waiting(t),
             wait: self
                 .wait_view
@@ -1264,6 +1275,12 @@ impl<'a> Ctx<'a> {
                                 .and_then(|p| self.w.projects.get(&ProjectId(p)))
                                 .map_or("?", |p| p.name.as_str())
                         ),
+                        None if s.kind == crate::newproject_plan::KIND => format!(
+                            "Planning: {}",
+                            s.project
+                                .and_then(|p| self.w.projects.get(&ProjectId(p)))
+                                .map_or("?", |p| p.name.as_str())
+                        ),
                         None => "Pipeline health".to_string(),
                     },
                     working: s.state == "working",
@@ -1688,7 +1705,7 @@ impl<'a> Ctx<'a> {
         i.waits_for_runner = mine.iter().any(|r| r.waiting);
         i.last_output_ms = rec
             .iter()
-            .map(|r| r.updated_at_ms.max(r.output.last_output_ms))
+            .map(|r| r.alive_ms().max(r.output.last_output_ms))
             .chain(mine.iter().filter_map(|r| r.polled_ms))
             .max()
             .unwrap_or(0);
@@ -2708,6 +2725,7 @@ impl<'a> Ctx<'a> {
                 duration_ms: phases.get(i + 1).map_or(end, |n| n.at).saturating_sub(p.at),
             })
             .collect();
+        let red_tests = crate::batch_red_tests::read(&self.d.store, id);
         let rows = self.d.store.batch_splits(id).unwrap_or_default();
         let frozen = self
             .d
@@ -2740,6 +2758,7 @@ impl<'a> Ctx<'a> {
             note: b.note.clone(),
             phases: timings,
             splits: split_tree(&rows),
+            red_tests,
             waiting_on,
             waiting_ms,
             members: line
@@ -3710,6 +3729,7 @@ fn member_standing(phase: &str, task: u64, landed: &[u64], parked: &[u64]) -> St
             "merged" => "integrating",
             "verifying" => "verifying",
             "red" => "verifying, red batch",
+            "fixing" => "fixing forward",
             "promoting" => "pushing",
             "landed" => "landed",
             _ => "forming",
@@ -3860,6 +3880,7 @@ fn batch_phase(phase: &str) -> (u32, &'static str) {
     match phase {
         "merged" => (1, "integrating"),
         "verifying" | "red" => (2, "running suites"),
+        "fixing" => (3, "fixing forward"),
         "promoting" => (3, "pushing"),
         "landed" => (LANDING_PHASES, "landed"),
         _ => (0, "forming"),

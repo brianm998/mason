@@ -517,6 +517,11 @@ struct DecisionCardView: View {
             if !card.why.isEmpty {
                 LinkedText(model: model, text: card.why, color: theme.muted).fixedSize(horizontal: false, vertical: true)
             }
+            if let preface = OwnerStepsRules.cardPreface(card) {
+                Text(preface).font(theme.small()).foregroundStyle(theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("card:\(task):owner-preface")
+            }
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
                 ForEach(Array(card.options.enumerated()), id: \.offset) { i, o in
                     if model.canAct && card.multiSelect {
@@ -540,6 +545,8 @@ struct DecisionCardView: View {
                                 .pill(prominent: o.recommended)
                                 .overlay(RoundedRectangle(cornerRadius: theme.radius)
                                     .stroke(theme.text, lineWidth: selection.index == i ? 2 : 0))
+                                .overlay(RoundedRectangle(cornerRadius: theme.radius)
+                                    .stroke(theme.attention, lineWidth: OwnerStepsRules.ownerActs(o) && selection.index != i ? 1.5 : 0))
                         }
                         .buttonStyle(.plain)
                         .disabled(busy)
@@ -666,6 +673,10 @@ struct DecisionCardView: View {
     private func optionLabel(_ i: Int, _ o: Mason_V1_CardOption) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             optionLine(i, o)
+            if let c = OwnerStepsRules.continuesLine(o, action: nil) {
+                Text(c).font(theme.small()).opacity(0.8)
+                    .accessibilityIdentifier("card:\(task):option:\(i + 1):continues")
+            }
             if let hint = OwnerStepsRules.hint(o) {
                 Text(hint).font(theme.small(.semibold))
                     .padding(.horizontal, 6).padding(.vertical, 1)
@@ -690,6 +701,12 @@ struct DecisionCardView: View {
 
     private func optionLine(_ i: Int, _ o: Mason_V1_CardOption) -> some View {
         HStack {
+            if let b = OwnerStepsRules.youDoThisBadge(o) {
+                Text(b).font(theme.small(.semibold)).foregroundStyle(Color.white)
+                    .padding(.horizontal, 6).padding(.vertical, 1)
+                    .background(Capsule().fill(theme.attention))
+                    .accessibilityIdentifier("card:\(task):option:\(i + 1):you-do-this")
+            }
             Text("\(i + 1).")
             Text(o.label)
             if isPendingRow(i), let l = model.pendingLabel(task: task, action: "answer") {

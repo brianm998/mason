@@ -626,6 +626,7 @@ pub fn show(d: &Daemon, id: u64) -> Result<Value, (u16, String)> {
         "blocked": crate::newproject_assess::blocking_reason(&brief),
         "mode": crate::newproject_spec::mode_of(&brief),
         "spec": crate::newproject_spec::summary(d, id, &brief),
+        "plan": crate::newproject_plan::view(d, id),
         "brief": brief,
         "files": files,
         "ready": ready,
@@ -1134,6 +1135,8 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
             json!({"what": "proof_filed", "task": t}),
         );
     }
+    // A design-mode session hands its approved STARTUP.md to a fresh planning session.
+    crate::newproject_plan::after_create(d, id, who);
     Ok(json!({
         "project": created.id,
         "dir": created.dir.display().to_string(),

@@ -174,6 +174,8 @@ fn name(k: &EventKind) -> &'static str {
         Revived { .. } => "Revived",
         Reopened { .. } => "Reopened",
         TrackerEdited { .. } => "TrackerEdited",
+        TestingPauseStarted { .. } => "TestingPauseStarted",
+        TestingPauseEnded { .. } => "TestingPauseEnded",
         ReleaseBuildCreated { .. } => "ReleaseBuildCreated",
         ReleaseCiOverrideRecorded { .. } => "ReleaseCiOverrideRecorded",
         ReleaseStepStarted { .. } => "ReleaseStepStarted",
@@ -300,6 +302,8 @@ fn task_of(k: &EventKind) -> Option<TaskId> {
     match k {
         ProjectRegistered { .. }
         | ProjectRenamed { .. }
+        | TestingPauseStarted { .. }
+        | TestingPauseEnded { .. }
         | TaskFiled { .. }
         | OwnerActionFiled { .. }
         | IntakeDecided { .. }
@@ -578,6 +582,11 @@ fn apply(w: &mut World, k: &EventKind, fx: &mut Vec<Effect>) -> Result<(), Reduc
             }
             if let Some(p) = w.projects.get_mut(project) {
                 p.name = name.clone();
+            }
+        }
+        E::TestingPauseStarted { project, .. } | E::TestingPauseEnded { project, .. } => {
+            if !w.projects.contains_key(project) {
+                return Err(ReduceError::UnknownProject(*project));
             }
         }
         E::TaskFiled {

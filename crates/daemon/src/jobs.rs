@@ -31,7 +31,7 @@ use mason_definition::layers::{resolve, Resolved, RuntimeOverride};
 use mason_definition::validate::contract_kind;
 use mason_definition::{Definition, Step, StepType};
 use mason_landing::git::{self, CatchUp};
-use mason_step_host::client::{collect_to_file_observed, ClientError};
+use mason_step_host::client::{collect_to_file_until, ClientError};
 use mason_step_host::launcher::{spawn_host, SpawnOptions};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -805,7 +805,7 @@ pub fn run(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
 fn run_inner(d: &Arc<Daemon>, task: TaskId, step: State, run: StepRunId) {
     // A test hook (`MASON_PANIC_AT=job`): the job's thread panics, as a pipeline bug would.
     d.crash.panic_point("job");
-    loop {
+    while !d.is_shutting_down() {
         let c = match ctx(d, task, run) {
             Ok(c) => c,
             Err(why) => {
@@ -849,7 +849,9 @@ fn wait_for_agent(c: &Ctx) -> Result<(), ()> {
                 return Err(());
             }
         }
-        std::thread::sleep(HOLD_POLL);
+        if c.d.wait_for_shutdown(HOLD_POLL) {
+            return Err(());
+        }
         n += 1;
         if n.is_multiple_of(5) && !still_open(c) {
             return Err(());
@@ -968,6 +970,16 @@ fn execute(c: &Ctx, step: State) {
         .is_some_and(|s| s.holds == crate::config::Holds::Owner)
     {
         Some(crate::selfguard::gate(c, &gate_head()))
+    } else if c.project.self_cfg.is_none() && c.project.protect_minimal {
+        let head = gate_head();
+        let edits_definition =
+            crate::suites::changed_paths(&c.project.path, &c.project.base_ref(), &head)
+                .is_some_and(|paths| {
+                    paths
+                        .iter()
+                        .any(|p| p == mason_definition::definition_change::PATH)
+                });
+        edits_definition.then(|| crate::selfguard::gate(c, &head))
     } else {
         None
     };
@@ -999,7 +1011,7 @@ fn execute(c: &Ctx, step: State) {
         && builds_first(c).is_none()
         && !(c.step.kind == StepType::Test
             && !c.step.suites.is_empty()
-            && crate::suites::builds_per_suite(&c.project, &c.def, &c.step, &c.branch))
+            && crate::suites::builds_per_suite(c))
     {
         // A test step with a build queues phase by phase in `command_job`, and one whose
         // suites build or need the whole machine, suite by suite in `suites::run`.
@@ -1213,12 +1225,7 @@ fn wait_while_paused(c: &Ctx) -> Result<(), ()> {
                 return Err(());
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
-        let alive =
-            c.d.world()
-                .map(|w| w.open_run(c.task) == Some(c.run))
-                .unwrap_or(true);
-        if !alive {
+        if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
             return Err(());
         }
     }
@@ -1244,8 +1251,7 @@ fn wait_while_owner_replies(c: &Ctx) -> Result<(), ()> {
                 return Err(());
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
-        if !still_open(c) {
+        if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
             return Err(());
         }
     }
@@ -1259,9 +1265,11 @@ fn wait_while_owner_replies(c: &Ctx) -> Result<(), ()> {
 const HOLD_POLL: Duration = Duration::from_millis(100);
 
 fn still_open(c: &Ctx) -> bool {
-    c.d.world()
-        .map(|w| w.open_run(c.task) == Some(c.run))
-        .unwrap_or(true)
+    !c.d.is_shutting_down()
+        && c.d
+            .world()
+            .map(|w| w.open_run(c.task) == Some(c.run))
+            .unwrap_or(true)
 }
 
 /// Wait while the step's account is held (see `holds`). Says why in the task's
@@ -1333,7 +1341,9 @@ fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
                 if c.d.provider_waits.moving(c.task.0).is_some() {
                     return Err(());
                 }
-                std::thread::sleep(HOLD_POLL);
+                if c.d.wait_for_shutdown(HOLD_POLL) {
+                    return Err(());
+                }
                 n += 1;
                 if n.is_multiple_of(5) {
                     if !still_open(c) {
@@ -1437,7 +1447,7 @@ fn acquire(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::Cancelled> {
     let mut needs = crate::sched::needs_of(&c.step.uses, account);
     if c.step.kind == StepType::Test && !c.step.suites.is_empty() {
         // The step holds what its suites (and their environments) use.
-        let more = crate::suites::needs_for(&c.project, &c.def, &c.step, &c.branch);
+        let more = crate::suites::needs_for(c);
         needs.exclusive |= more.exclusive;
         for (k, v) in more.amounts {
             let have = needs.amounts.entry(k).or_insert(0);
@@ -1563,13 +1573,10 @@ fn acquire_needs_as(
         Some(t) => d.rank_for(&t, &c.def, &c.step.name),
         None => return Err(crate::sched::Cancelled),
     };
-    let (d2, task, run) = (d.clone(), c.task, c.run);
-    let alive = move || {
-        d2.world()
-            .map(|w| w.open_run(task) == Some(run))
-            .unwrap_or(true)
-            && wanted()
-    };
+    let alive = || still_open(c) && wanted();
+    if d.is_shutting_down() {
+        return Err(crate::sched::Cancelled);
+    }
     let mut waited = false;
     let asked = needs.clone();
     let mut on_wait = |why: &str| {
@@ -2071,13 +2078,9 @@ pub(crate) fn wait_out_environment<T>(
                         return Err(format!("{what}: the step was superseded while waiting"));
                     }
                 }
-                std::thread::sleep(delay);
+                let stopping = c.d.wait_for_shutdown(delay);
                 delay = (delay * 2).min(Duration::from_secs(30));
-                let alive =
-                    c.d.world()
-                        .map(|w| w.open_run(c.task) == Some(c.run))
-                        .unwrap_or(true);
-                if !alive {
+                if stopping || !still_open(c) {
                     return Err(format!("{what}: the step was superseded while waiting"));
                 }
             }
@@ -3295,12 +3298,36 @@ impl TestChecks {
         } else {
             crate::suites::worktree_paths(&self.wt, &dev.base_ref)
         };
-        let sels = crate::suites::plan_for(
+        let caps = self
+            .slots
+            .d
+            .project_id_by_name(&self.project)
+            .and_then(|id| self.slots.d.project(id))
+            .map(|project| self.slots.d.caps_for(project));
+        let impact = match &caps {
+            Some(caps) if !gating => crate::definition_selection::Impact::worktree(
+                &self.wt,
+                paths.clone(),
+                &dev.base_ref,
+                caps,
+            ),
+            _ => crate::definition_selection::Impact::paths(paths.clone()),
+        };
+        let sels = crate::suites::plan_impact(
             &def,
             &dev.step,
-            paths.clone(),
+            &impact,
             mason_testing::When::Development,
+            false,
         );
+        let delta_impact = |paths: Vec<String>, from: &str, now: &str| match &caps {
+            Some(caps) => {
+                crate::definition_selection::Impact::between(&self.wt, Some(paths), from, now, caps)
+            }
+            None => crate::definition_selection::Impact::paths(Some(paths)),
+        };
+        let branch_paths = paths;
+        let paths = branch_paths.as_ref().map(|p| impact.coverage_paths(p));
         let added: Option<crate::newtests::Added> = light
             .then(|| crate::newtests::in_worktree(&self.wt, &dev.base_ref).unwrap_or_default());
         // After a red full run, an unscoped check re-runs the failures and the changed crates.
@@ -3471,23 +3498,32 @@ impl TestChecks {
                 };
                 // The suite's last green (#1283): what changed since its tree, and what failed since.
                 let green = greens.get(&name).cloned();
-                let delta: Option<Vec<String>> = match (apply_delta, &green, &now_tree, &paths) {
-                    (true, Some(g), Some(now), Some(branch)) => {
-                        crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch)
-                    }
-                    _ => None,
-                };
+                let delta: Option<Vec<String>> =
+                    match (apply_delta, &green, &now_tree, &branch_paths) {
+                        (true, Some(g), Some(now), Some(branch)) => {
+                            crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch)
+                        }
+                        _ => None,
+                    };
                 let exit_suite = crate::suites::runs_changed_exit_scripts(&suite);
                 // The exit suite of a check has a short list of its own and keeps no green: a green
                 // of a few scripts must not stand for the suite (1709).
+                let whole = sel.whole
+                    && orig_scope.tests.is_empty()
+                    && orig_scope.packages.is_empty()
+                    && kind.is_none()
+                    && !light;
+                if whole {
+                    lines.push(sel.why.clone());
+                }
                 let check_mine: Option<&crate::exitcov::Selection> =
-                    check_exits.as_ref().filter(|_| exit_suite);
+                    check_exits.as_ref().filter(|_| exit_suite && !whole);
                 if check_mine.is_some() {
                     greens.remove(&name);
                 }
                 let from_green = green
                     .clone()
-                    .filter(|_| delta.is_some() && check_mine.is_none());
+                    .filter(|_| !whole && delta.is_some() && check_mine.is_none());
                 if let Some(sel) = check_mine {
                     lines.push(crate::exitcov::check_words(sel));
                     if sel.picked.is_empty() {
@@ -3497,12 +3533,14 @@ impl TestChecks {
                 let mut exit_handled = false;
                 let exit_picked: Option<Vec<String>> =
                     check_mine.map(|s| s.picked.keys().cloned().collect());
-                if let (Some(g), Some(d), Some(_)) = (&from_green, &delta, &paths) {
-                    let selected = crate::suites::plan_for(
+                if let (Some(g), Some(d), Some(now)) = (&from_green, &delta, &now_tree) {
+                    let impact = delta_impact(d.clone(), &g.tree, now);
+                    let selected = crate::suites::plan_impact(
                         &def,
                         &dev.step,
-                        Some(d.clone()),
+                        &impact,
                         mason_testing::When::Development,
+                        false,
                     )
                     .iter()
                     .any(|s| s.suite.name == name && s.selected);
@@ -3634,7 +3672,7 @@ impl TestChecks {
                     exit_handled = true;
                 }
                 // Only this develop-phase check narrows. The test step runs `command` whole.
-                if exit_handled {
+                if exit_handled || whole {
                 } else if let Some(names) = &red {
                     if let (Some(t), Some(dc)) = (suite.rerun.clone(), suite.dev_command.clone()) {
                         let tests_mode = crate::scope::wants_tests(&dc);
@@ -4388,17 +4426,26 @@ impl TestChecks {
         let cargo_carried = || -> bool {
             let name = crate::suites::CARGO_SUITE;
             let (true, Some(g), Some(now), Some(branch)) =
-                (apply_delta, greens.get(name), &now_tree, &paths)
+                (apply_delta, greens.get(name), &now_tree, &branch_paths)
             else {
                 return false;
             };
             let Some(d) = crate::greenreuse::changed_since(&self.wt, &g.tree, now, branch) else {
                 return false;
             };
-            let selected =
-                crate::suites::plan_for(&def, &dev.step, Some(d), mason_testing::When::Development)
-                    .iter()
-                    .any(|s| s.suite.name == name && s.selected);
+            if impact.whole(name) {
+                return false;
+            }
+            let delta = delta_impact(d, &g.tree, now);
+            let selected = crate::suites::plan_impact(
+                &def,
+                &dev.step,
+                &delta,
+                mason_testing::When::Development,
+                false,
+            )
+            .iter()
+            .any(|s| s.suite.name == name && s.selected);
             crate::greenreuse::plan(selected, &g.failed, false) == crate::greenreuse::Plan::Carry
         };
         let split = !light
@@ -5639,12 +5686,14 @@ impl CheckSlots {
             .filter(|_| end_on_skip && !self.light.load(std::sync::atomic::Ordering::SeqCst));
         // A skip of the task's test step ends a check's wait too: the check then says so.
         let wanted = move || {
-            newer.as_ref().is_none_or(|(calls, n)| {
-                calls.latest.load(std::sync::atomic::Ordering::SeqCst) == *n
-            }) && d2
-                .world()
-                .map(|w| w.open_run(task) == Some(run))
-                .unwrap_or(true)
+            !d2.is_shutting_down()
+                && newer.as_ref().is_none_or(|(calls, n)| {
+                    calls.latest.load(std::sync::atomic::Ordering::SeqCst) == *n
+                })
+                && d2
+                    .world()
+                    .map(|w| w.open_run(task) == Some(run))
+                    .unwrap_or(true)
                 && test_step
                     .as_deref()
                     .is_none_or(|s| crate::suites::skip_for(&d2, task, "", s).is_none())
@@ -6781,6 +6830,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Challenge => "challenge",
         StepKind::ReleaseSetup
         | StepKind::NewProject
+        | StepKind::NewProjectPlan
         | StepKind::OwnerActionHelp
         | StepKind::OwnerHelp => "chat",
     };
@@ -6893,6 +6943,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Steps
             | StepKind::ReleaseSetup
             | StepKind::NewProject
+            | StepKind::NewProjectPlan
             | StepKind::OwnerActionHelp
             | StepKind::OwnerHelp
             | StepKind::PipelineReview => String::new(),
@@ -7388,7 +7439,6 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         v => v,
     };
     let contract = ContractHandle::with_validator(kind, checks, validator);
-    crate::ownersteps::attach_hosts_for(&contract, &c.d, Some(c.task));
     if let Some(tools) = &c.step.tools {
         contract.restrict_tools(tools.clone());
     }
@@ -7440,6 +7490,9 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     crate::cifiles::attach(&contract, &c.project, c.task_dir());
     // MASON's own state, for the read-only kinds that have no Bash (task 1495).
     crate::statetools::attach_in(&contract, &c.d, &c.wt);
+    // After `attach_in`, which sets the same steps hook without a task and would replace this one:
+    // a node step naming the task's branch gets the branch pushed.
+    crate::ownersteps::attach_hosts_for(&contract, &c.d, Some(c.task));
     {
         // Kept as the call is accepted, so a round that then fails leaves its notes.
         let (dir, run, step) = (dir.clone(), c.run.0, c.step.name.clone());
@@ -7761,6 +7814,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // Wired before any reattach, so a session found again sees what was already accepted.
     spec.accepted = contract.flag();
     spec.contract = Some(contract.clone());
+    let shutdown = c.d.shutdown.clone();
+    spec.detach = Some(Arc::new(move || shutdown.stopped()));
 
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     let recovered = !c.alt
@@ -7807,10 +7862,16 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             runner.run(spec.clone(), &contract)
         }
     };
+    if c.d.is_shutting_down() {
+        contract.shutdown();
+        return None;
+    }
     let Some(mut report) = settle_all(c, &runner, first, &spec, &contract, &rec, &budget_guard)
     else {
         if c.agent_wait.load(Ordering::SeqCst) {
             keep_note();
+        }
+        if c.agent_wait.load(Ordering::SeqCst) || c.d.is_shutting_down() {
             contract.shutdown();
         }
         return None;
@@ -8382,7 +8443,9 @@ fn settle_all(
                 );
                 c.d.progress_report(c.run, |p, now| p.set_message(&note, now));
                 c.release_lease();
-                std::thread::sleep(wait);
+                if c.d.wait_for_shutdown(wait) {
+                    return None;
+                }
                 api_waited += wait;
                 api_waits += 1;
                 api_lost = true;
@@ -9422,7 +9485,9 @@ fn run_placed(
                     "{what}: {} (waited {waited} s)",
                     e.trim_start_matches(crate::hostedcheck::OUTAGE_PREFIX)
                 ));
-                std::thread::sleep(Duration::from_secs(nap));
+                if c.d.wait_for_shutdown(Duration::from_secs(nap)) {
+                    return Err("the daemon is stopping".into());
+                }
                 waited += nap;
                 nap = (nap * 2).min(300);
             }
@@ -9714,13 +9779,17 @@ fn run_command_on(
             d.progress_report(run, |p, now| p.apply_report(&r, now))
         })
     };
-    let result = collect_to_file_observed(
+    let result = collect_to_file_until(
         &dir,
         &log,
         &c.task_dir().join(format!("{name}.exit")),
         &mut |off, b| c.d.progress_observe(c.run, &stream, off, b),
+        Some(&|| c.d.is_shutting_down()),
     );
     done.store(true, Ordering::SeqCst);
+    if matches!(result, Err(ClientError::Detached)) {
+        return Err("the daemon is stopping".to_string().into());
+    }
     // The writer has closed the log: take the secrets out of it before anything reads it
     // again (the feedback below quotes its tail). Task 2415.
     crate::redactfile::file_or_note(&log);
@@ -9818,8 +9887,7 @@ fn approval_job(c: &Ctx) {
     }
     // What the step waits on, and since when (its start), for the monitor to show.
     c.d.progress_report(c.run, |p, now| p.set_message("waiting for the owner", now));
-    loop {
-        std::thread::sleep(Duration::from_millis(250));
+    while !c.d.wait_for_shutdown(Duration::from_millis(250)) {
         match c.d.world() {
             Ok(w) if w.open_run(c.task) == Some(c.run) => {}
             _ => return, // approved, rejected, cancelled or retried
@@ -9876,9 +9944,17 @@ fn land_job(c: &Ctx) {
         break v;
     };
     match verdict {
-        crate::landing::Verdict::Landed => {
+        crate::landing::Verdict::Landed | crate::landing::Verdict::FixedForward(_) => {
             c.d.crash.point("land_before_event");
-            c.green();
+            if let crate::landing::Verdict::FixedForward(head) = verdict {
+                c.conclude(
+                    Outcome::Green,
+                    format!("batch was fixed forward by commit {head}"),
+                    None,
+                );
+            } else {
+                c.green();
+            }
             c.d.crash.point("land_after_event");
             cleanup(&c.d, c.task, true);
             // The base branch just moved, perhaps including this project's own definition.

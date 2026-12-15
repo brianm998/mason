@@ -277,6 +277,8 @@ mod tests {
         let sel = |name: &str, selected: bool| Sel {
             suite: Suite::new(name, "x", ParserKind::Tap),
             selected,
+            whole: false,
+            candidate: false,
             why: "the impact map does not select it".into(),
         };
         let mut sels = vec![sel("cargo", false), sel("exit", false), sel("lint", true)];

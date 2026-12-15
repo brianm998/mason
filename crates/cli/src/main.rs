@@ -20,6 +20,7 @@
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
+//! mason testing-pause start [--project P] [--scope landing|all] [--set waiting|waiting-and-testing|until-empty|list --tasks N,M] [--hours H] --reason R | status | end
 //! mason pause [--project P] [--mode all|claims|landing] --for 2h | mason resume [--project P] [--mode M] | mason pause list
 //! mason ssh-key list | use <path> [--project P]
 //! mason alerts [--all] | mason metrics [--days N]
@@ -46,6 +47,7 @@
 
 mod adopt;
 mod batch_ci;
+mod batch_red_tests;
 mod check;
 mod client;
 mod definition;
@@ -123,6 +125,10 @@ mason: command-line client for the MASON pipeline
                                       step, is reviewed and lands like any task (--no-review: owner only)
   mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
                                       advance (holds = owner), or stop doing so
+  mason testing-pause start [--project P] [--scope landing|all] [--set waiting|waiting-and-testing|until-empty|list]
+                              [--tasks N,M] [--hours H] --reason R | status | end
+                                      owner only: fast-track a set of the project's tasks through landing
+                                      (an open tests:all debt each) for up to 24 h; `end` stops it now
   mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
                                       owner only: standing approval of protected file changes in the
                                       project for 1h to 168h (or until turned off); never covers a
@@ -647,12 +653,12 @@ fn main() {
         .unwrap_or_else(|| home().join(".config/mason"));
     // Who is acting and why, for the record of interventions. Optional: a
     // required reason adds friction exactly when someone is in a hurry.
-    // (`reject`, `skip`, `land-now`, `force` and `answer` read their own
+    // (`reject`, `skip`, `land-now`, `force`, `answer` and `testing-pause` read their own
     // `--reason` and `--as`; for the rest they are global.)
     let reads_own = a.rest.iter().any(|x| {
         matches!(
             x.as_str(),
-            "reject" | "skip" | "land-now" | "force" | "answer"
+            "reject" | "skip" | "land-now" | "force" | "answer" | "testing-pause"
         )
     });
     if !reads_own {
@@ -1992,6 +1998,66 @@ fn main() {
                 }
                 other => die(&format!("unknown config command {other:?}\n\n{HELP}")),
             }
+        }
+        "testing-pause" => {
+            let sub = a
+                .pos()
+                .unwrap_or_else(|| die("testing-pause start | status | end"));
+            let project = project_of(&mut a);
+            let path = format!("/projects/{project}/testing-pause");
+            let r = match sub.as_str() {
+                "start" => {
+                    let scope = a.opt("--scope").unwrap_or_else(|| "landing".into());
+                    let set = a
+                        .opt("--set")
+                        .unwrap_or_else(|| "waiting".into())
+                        .replace('-', "_");
+                    let tasks: Vec<u64> =
+                        a.opt("--tasks")
+                            .map(|v| {
+                                v.split(',')
+                                    .map(|t| {
+                                        t.trim().trim_start_matches('#').parse().unwrap_or_else(
+                                            |_| die(&format!("{t:?} is not a task id")),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    let hours: u64 = a
+                        .opt("--hours")
+                        .map(|v| {
+                            v.parse()
+                                .unwrap_or_else(|_| die("--hours is a number 1 to 24"))
+                        })
+                        .unwrap_or(24);
+                    let reason = a.opt("--reason").unwrap_or_default();
+                    finish(&a);
+                    act_as_owner();
+                    or_die(d.call(
+                        "POST",
+                        &path,
+                        Some(&json!({"scope": scope, "set": set, "task_ids": tasks,
+                                     "hours": hours, "reason": reason})),
+                    ))
+                }
+                "status" => {
+                    finish(&a);
+                    or_die(d.call("GET", &path, None))
+                }
+                "end" => {
+                    finish(&a);
+                    act_as_owner();
+                    or_die(d.call("DELETE", &path, None))
+                }
+                other => die(&format!(
+                    "unknown testing-pause command {other:?}\n\n{HELP}"
+                )),
+            };
+            if json_out {
+                return println!("{r:#}");
+            }
+            println!("{}", testing_pause_text(&project, &r));
         }
         "approve-protected-always" => {
             // Owner only: allow protected-file changes in a project for a while (#2496).
@@ -3750,6 +3816,9 @@ fn main() {
                 if let Some(w) = b["warning"].as_str().filter(|w| !w.is_empty()) {
                     println!("    warning: {w}");
                 }
+                for line in batch_red_tests::lines(b) {
+                    println!("    {line}");
+                }
                 // Where each of the batch's runs went, with its link when it went to GitHub (#702).
                 let prefix = format!("b{}-", b["id"]);
                 for run in r["runs"].as_array().into_iter().flatten() {
@@ -4348,6 +4417,13 @@ fn main() {
                         );
                     }
                     println!("  activity  {}", t["activity"].as_str().unwrap_or("?"));
+                    if let Some(state) = t["force"]["state"].as_str() {
+                        let head = t["force"]["head"].as_str().unwrap_or("none");
+                        let left = t["force"]["left_ms"].as_u64().map_or(String::new(), |ms| {
+                            format!(", {} min left", ms.div_ceil(60_000))
+                        });
+                        println!("  force     {state}: bound to {head}{left}");
+                    }
                     if let Some(b) = t["badge"]["text"].as_str() {
                         let also = t["badge"]["also"]
                             .as_array()
@@ -5119,7 +5195,8 @@ fn main() {
                     let id = task_id(&mut a);
                     let anyway = a.flag("--anyway");
                     finish(&a);
-                    let s = or_die(d.call("GET", &format!("/tasks/{id}/session"), None));
+                    let s =
+                        or_die(d.call("POST", &format!("/tasks/{id}/session"), Some(&json!({}))));
                     if !s["idle"].as_bool().unwrap_or(true) && !anyway {
                         die("the step is running; a second session would collide with it. Wait for it to be idle, or pass --anyway");
                     }
@@ -5810,6 +5887,14 @@ fn print_report(r: &serde_json::Value) {
             "landing batches: {}  landed {}  red {}  timed out {} (twice {})",
             b["total"], b["landed"], b["red"], b["timed_out"], b["timed_out_twice"]
         );
+        let fix = &b["fix_forward"];
+        if !fix.is_null() {
+            println!(
+                "  split {} ({} probes)  fix-forward {} (fixed {}, refused {}, still red {}, timed out {})",
+                b["split"], b["split_runs"], fix["attempts"], fix["fixed"],
+                fix["refused"], fix["still_red"], fix["timed_out"],
+            );
+        }
         let m = &b["landed_by_mode"];
         if m["alone"].as_u64().is_some_and(|n| n > 0)
             || b["post_land_reds"].as_u64().is_some_and(|n| n > 0)
@@ -6674,6 +6759,33 @@ fn standing_text(project: &str, r: &Value, now: u64) -> String {
         None => format!(
             "{project}: protected-file changes are allowed, set by {by}, until you turn it off (`mason approve-protected-always --off`)"
         ),
+    }
+}
+
+/// One line for a project's testing pause as the daemon reports it (#2811).
+fn testing_pause_text(project: &str, r: &Value) -> String {
+    match r["state"].as_str() {
+        Some("on") => format!(
+            "{project}: testing pause #{} is on (scope {}, set {}, by {}): {} of {} landed, {} left; \
+             ends {}",
+            r["id"],
+            r["scope"].as_str().unwrap_or("?"),
+            r["set"].as_str().unwrap_or("?"),
+            r["by"].as_str().unwrap_or("?"),
+            r["landed"],
+            r["set_size"],
+            r["left"],
+            ago_until(r["expires_at"].as_u64().unwrap_or(0), now_ms())
+        ),
+        Some("ended") => format!(
+            "{project}: testing pause #{} ended ({}): {} of {} landed, {} left",
+            r["id"],
+            r["end_reason"].as_str().unwrap_or("?"),
+            r["landed"],
+            r["set_size"],
+            r["left"]
+        ),
+        _ => format!("{project}: no testing pause"),
     }
 }
 
