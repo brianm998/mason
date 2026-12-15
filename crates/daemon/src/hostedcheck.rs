@@ -479,7 +479,7 @@ pub fn pending(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&d.cfg.hosts_dir().join(&id))
             || matches!(
-                mason_step_host::registry::status_of(&d.cfg.hosts_dir().join(&id)),
+                mason_step_host::registry::status_of(&host_dir_of(&d.cfg.hosts_dir(), &id)),
                 Ok(s) if s.state != mason_step_host::registry::HostState::Lost
             )
             || recorded_off_mac(d, spec, &id)
@@ -688,7 +688,7 @@ pub(crate) fn run_observed(
 /// Is the step host `id` alive with its command still running?
 fn running(d: &Daemon, id: &str) -> bool {
     matches!(
-        mason_step_host::registry::status_of(&d.cfg.hosts_dir().join(id)),
+        mason_step_host::registry::status_of(&host_dir_of(&d.cfg.hosts_dir(), id)),
         Ok(s) if s.state == mason_step_host::registry::HostState::Running
     )
 }
@@ -696,7 +696,15 @@ fn running(d: &Daemon, id: &str) -> bool {
 /// Ask the step host `id` to stop its command (and its children). `false`: it could not be
 /// reached.
 fn stop_host(d: &Daemon, id: &str) -> bool {
-    mason_step_host::client::stop_or_reap(&d.cfg.hosts_dir().join(id), 1000, "daemon")
+    mason_step_host::client::stop_or_reap(&host_dir_of(&d.cfg.hosts_dir(), id), 1000, "daemon")
+}
+
+/// The directory of host `id`: where it is now, `h/<id>` or, once retired, `h/done/<id>`. A
+/// check whose result was never delivered can be collected from either (a retired host has
+/// exited, and its exit record and journal are all collecting reads). The in-flight map keys
+/// stay `h/<id>`: a host in flight is running, so never retired.
+fn host_dir_of(hosts: &Path, id: &str) -> PathBuf {
+    mason_step_host::registry::find_dir(hosts, id)
 }
 
 /// The task and run a develop check's host id names (`t575r3670-check-cargo-workspace2`).
@@ -919,7 +927,7 @@ pub fn without_build(suite: &mason_testing::Suite) -> mason_testing::Suite {
 /// A local host for this run already exists: a restarted daemon is collecting a run that
 /// started here, so its slots were taken (and counted from `holds.kv`) when it started.
 fn dir_has_host(d: &Arc<Daemon>, id: &str) -> bool {
-    d.cfg.hosts_dir().join(id).join("host.kv").exists()
+    host_dir_of(&d.cfg.hosts_dir(), id).join("host.kv").exists()
 }
 
 /// The run spec of a check placed on GitHub. It names the suite the check runs for, so that the
@@ -2118,7 +2126,7 @@ fn collect_placed(
         None
     };
     let hosts = d.cfg.hosts_dir();
-    let dir = hosts.join(id);
+    let dir = host_dir_of(&hosts, id);
     if !dir.join("host.kv").exists() {
         let mut env = spec.env.clone();
         crate::exitcov::provide(&spec.cmd, &spec.cwd, id, &mut env);
@@ -2313,6 +2321,20 @@ mod build_choice_tests {
         assert_eq!(build_choice(Some(&s), "cargo test"), Some("cargo build"));
         assert_eq!(build_choice(None, "x"), None);
         assert_eq!(build_choice(Some(&without_build(&s)), "x"), None);
+    }
+
+    #[test]
+    fn a_retired_host_is_still_the_started_one_and_is_collected_from_done() {
+        let d = tempfile::tempdir().unwrap();
+        let live = d.path().join("redwatch-x-0");
+        let done = d.path().join("done").join("redwatch-x-0");
+        std::fs::create_dir_all(&done).unwrap();
+        std::fs::write(done.join("host.kv"), "id=redwatch-x-0\n").unwrap();
+        assert_eq!(host_dir_of(d.path(), "redwatch-x-0"), done);
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("host.kv"), "id=redwatch-x-0\n").unwrap();
+        assert_eq!(host_dir_of(d.path(), "redwatch-x-0"), live);
+        assert_eq!(host_dir_of(d.path(), "new-1"), d.path().join("new-1"));
     }
 
     fn check(place: Option<&str>) -> CheckSpec {

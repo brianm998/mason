@@ -29,3 +29,7 @@ Not measured in this change: it needs a real sccache and a full workspace build,
 ## Not verified
 
 No real huge directory was used; tests use a fake size source. The `U` state and 5% CPU rule come from the incident text, not a live process table. Protected `suites.rs` and `suites/base_red.rs` changed only to call the prepare step, no verdict logic.
+
+## Amendment 2026-12-15: the hard bound is 8 MB, and a directory under it is pruned
+
+The 2 MB bound renamed a full-workspace landing build aside on most landing runs (11 logged from 2026-11-26, 2.2 to 5.5 MB), so each of those compiled the workspace from scratch. A directory entry costs 32 bytes per file; a landing slot's live `deps` measured 0.3 to 3.4 MB (9.6k to 106k entries), 12 to 30% of it stale, so pruning cannot bring it under 2 MB. `DEPS_LIMIT_BYTES` is now 8 MB (about 250k entries): at or under it the directory is listed and pruned, over it (stalled compiles were 12.9 to 24.9 MB) it is still renamed without being listed. Point 2 above reads 8 MB; the rest is unchanged. The measurements are in the doc comment of `DEPS_LIMIT_BYTES`; exit test s2870.

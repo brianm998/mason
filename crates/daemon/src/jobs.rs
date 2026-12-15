@@ -1264,6 +1264,11 @@ fn wait_while_owner_replies(c: &Ctx) -> Result<(), ()> {
 /// How often a task waiting on a held account looks again.
 const HOLD_POLL: Duration = Duration::from_millis(100);
 
+/// Whether the step is still the task's open run and the daemon is running.
+pub(crate) fn step_open(c: &Ctx) -> bool {
+    still_open(c)
+}
+
 fn still_open(c: &Ctx) -> bool {
     !c.d.is_shutting_down()
         && c.d
