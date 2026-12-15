@@ -4496,7 +4496,8 @@ impl Runner {
                             // The same error at the same place after a blame: that blame was wrong.
                             // Its tasks return to the batch, and the cause (or a bisection) decides.
                             let mut disproved: Vec<u64> = vec![];
-                            if !sig.is_empty() && sig == provisional_sig && !provisional.is_empty() {
+                            if !sig.is_empty() && sig == provisional_sig && !provisional.is_empty()
+                            {
                                 for t in provisional.drain(..) {
                                     parked.retain(|p| p.task != t.id);
                                     disproved.push(t.id);
@@ -4529,7 +4530,9 @@ impl Runner {
                                 })
                                 .collect();
                             let by_cause = blame_by_cause(&text, &diffs);
-                            let (blamed, evidence): (Vec<u64>, Vec<String>) = if !by_cause.is_empty() {
+                            let (blamed, evidence): (Vec<u64>, Vec<String>) = if !by_cause
+                                .is_empty()
+                            {
                                 by_cause.into_iter().unzip()
                             } else if disproved.is_empty() {
                                 let open: Vec<BatchTask> = active
@@ -4548,7 +4551,8 @@ impl Runner {
                             if !blamed.is_empty() {
                                 self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
                                 let n = parked.len();
-                                for (p, ev) in parked[n - blamed.len()..].iter_mut().zip(&evidence) {
+                                for (p, ev) in parked[n - blamed.len()..].iter_mut().zip(&evidence)
+                                {
                                     p.reason.push_str(&format!("; evidence: {ev}"));
                                     p.feedback.push_str(&format!("\n\nWhy you: {ev}"));
                                 }
