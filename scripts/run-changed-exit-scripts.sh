@@ -56,12 +56,12 @@ SECONDS=0
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$(git rev-parse --show-toplevel)"
 # The run_check's CPU reading is the machine's; a script that drives the gate sets its own file.
-cpu=$(mktemp); echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
+cpu=$(mktemp); echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$cpu.cfg"; export MASON_TEST_CONFIG="$cpu.cfg"
 # A changed repetition script (s80, s99, s169, ...) proves a test stable by repeating it; once is
 # enough to prove the edit still runs, and the full count would outlast the step (s668).
 export MASON_EXIT_REPEAT=${MASON_EXIT_REPEAT:-1}
 log=$(mktemp)
-trap 'rm -f "$cpu" "$log"' EXIT
+trap 'rm -f "$cpu" "$cpu.cfg" "$log"' EXIT
 fail=0; n=0
 # run_limited SCRIPT SECONDS LOG: runs the script with its output in LOG; 124, with killed=1, when it was
 # killed for time (a script may itself exit 124).

@@ -333,34 +333,32 @@ impl Daemon {
         }
 
         let rcfg = crate::sched::load_resource_cfg(&cfg.config_dir)?;
-        // `MASON_CPU_FILE` names a file holding the percentage: how tests and the
+        // the test config key `cpu_file` names a file holding the percentage: how tests and the
         // exit scripts drive the compile gate without load.
-        let cpu: Arc<dyn crate::cpu::CpuSource> =
-            match (&cfg.cpu, std::env::var_os("MASON_CPU_FILE")) {
-                (Some(c), _) => c.clone(),
-                (None, Some(f)) => Arc::new(crate::cpu::FileCpu(f.into())),
-                // The demo shows the same thing every run: the conformance check compares two
-                // demo daemons' views, and the machine's own reading differed between them.
-                (None, None) if demo => crate::cpu::FakeCpu::new(20),
-                (None, None) => crate::cpu::Sampler::start(),
-            };
+        let cpu: Arc<dyn crate::cpu::CpuSource> = match (&cfg.cpu, crate::testcfg::path("cpu_file"))
+        {
+            (Some(c), _) => c.clone(),
+            (None, Some(f)) => Arc::new(crate::cpu::FileCpu(f.into())),
+            // The demo shows the same thing every run: the conformance check compares two
+            // demo daemons' views, and the machine's own reading differed between them.
+            (None, None) if demo => crate::cpu::FakeCpu::new(20),
+            (None, None) => crate::cpu::Sampler::start(),
+        };
         let accounts = if demo {
             crate::demo::accounts()
         } else {
             crate::providers::load(&cfg.config_dir)?
         };
         crate::providers::check_llm_conflict(&accounts, &rcfg.llm)?;
-        // `MASON_DISK_FILE` names a file holding the free gigabytes: how tests and the exit
+        // the test config key `disk_file` names a file holding the free gigabytes: how tests and the exit
         // scripts drive the disk floor without touching the real disk.
         let disk: Arc<dyn crate::disk::DiskSource> =
-            match (&cfg.disk, std::env::var_os("MASON_DISK_FILE")) {
+            match (&cfg.disk, crate::testcfg::path("disk_file")) {
                 (Some(s), _) => s.clone(),
                 (None, Some(f)) => Arc::new(crate::disk::FileDisk(f.into())),
                 (None, None) => Arc::new(crate::disk::Statvfs),
             };
-        let disk_every = std::env::var("MASON_DISK_EVERY_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        let disk_every = crate::testcfg::num::<u64>("disk_every_ms")
             .map_or(cfg.disk_every, Duration::from_millis);
         let broker = crate::sched::Broker::new(
             cfg.data_dir.join("locks"),
@@ -391,7 +389,7 @@ impl Daemon {
         let sample_disk = cfg.disk.is_none();
         // A daemon whose CPU reading is injected is a test's: like the sampler, the
         // disk probe would add one set of threads per daemon, to no use.
-        let measures_machine = cfg.cpu.is_none() && std::env::var_os("MASON_CPU_FILE").is_none();
+        let measures_machine = cfg.cpu.is_none() && crate::testcfg::path("cpu_file").is_none();
         // Started even when the gate is off, so the owner can turn it on while masond runs.
         if measures_machine {
             broker.set_stall(
@@ -564,14 +562,14 @@ impl Daemon {
             crate::health::on_start(&d);
             // A daemon whose CPU reading is injected is a test's: it would add a
             // thread running `ps` every few seconds, to no use.
-            if d.cfg.cpu.is_none() && std::env::var_os("MASON_CPU_FILE").is_none()
+            if d.cfg.cpu.is_none() && crate::testcfg::path("cpu_file").is_none()
                 || std::env::var_os("MASON_PS_FILE").is_some()
             {
                 crate::cputasks::spawn(&d);
             }
             // The disk history reads the real disk, or the file a script names; a daemon
             // whose disk or CPU is injected in process is a test's and records by hand.
-            if sample_disk && (measures_machine || std::env::var_os("MASON_DISK_FILE").is_some()) {
+            if sample_disk && (measures_machine || crate::testcfg::path("disk_file").is_some()) {
                 crate::diskhistory::spawn(&d, history_disk);
             }
             crate::usage::spawn_probe(&d);

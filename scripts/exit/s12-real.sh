@@ -15,7 +15,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 (cd clients/swift && swift build 2>&1 | tail -1)
 tool=clients/swift/.build/debug/monitor-tool
 bin=target/debug

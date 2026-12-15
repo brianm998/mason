@@ -14,7 +14,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 root=$PWD
-cargo build -q -p mason-daemon --bin masond
+cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond
 masond=$PWD/target/debug/masond
 tmp=$(mktemp -d /tmp/mason-s1773.XXXXXX)
 trap 'rm -rf "$tmp" "$tmp.files"' EXIT

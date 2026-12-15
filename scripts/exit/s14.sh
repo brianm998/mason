@@ -14,7 +14,7 @@
 #     integration branch's idempotence, and the monitors' Landing page.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 
 t() {  # PACKAGE TEST-FILE TEST-NAME
   # CI runs `cargo test --workspace` first, which runs every one of these tests;

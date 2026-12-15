@@ -13,7 +13,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 cargo build -q -p mason-store --example gen_log
 bin=target/debug
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }

@@ -66,8 +66,8 @@ if [ -n "${MASON_EXIT_PLAN:-}" ]; then plan; exit 0; fi
 # A script's daemon must not act on what else this machine is doing, and a real
 # CPU reading would also replace the compile counts the scripts set up. A script
 # that drives the gate itself sets its own file.
-cpu=$(mktemp); echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
-trap 'rm -f "$cpu"' EXIT
+cpu=$(mktemp); echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$cpu.cfg"; export MASON_TEST_CONFIG="$cpu.cfg"
+trap 'rm -f "$cpu" "$cpu.cfg"' EXIT
 
 # Ends whatever is left of a script's process group: TERM, a short grace period, then KILL.
 # A leftover child (a daemon, a `sleep`) would otherwise hold the output pipe into `tee` and

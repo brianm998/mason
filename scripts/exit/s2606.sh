@@ -10,7 +10,7 @@ root=$(mktemp -d /tmp/mason-s2606.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 grep -q '^Summary: ' docs/stages/s2606.md
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { echo "FAILED: $*" >&2; tail -20 "$root/masond.log" >&2; exit 1; }

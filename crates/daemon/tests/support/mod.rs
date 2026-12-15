@@ -1260,10 +1260,21 @@ impl Scratch {
         // Tests never read the machine's real load, and never run a sampler per daemon.
         let cpu = self.root.path().join("cpu-for-masond");
         let _ = std::fs::write(&cpu, "0\n");
-        cmd.env("MASON_CPU_FILE", &cpu);
         let disk = self.root.path().join("disk-for-masond");
         let _ = std::fs::write(&disk, "1000\n");
-        cmd.env("MASON_DISK_FILE", &disk);
+        // The daemon's gate readings come from the test config, a file the `test-config` build
+        // reads. A test overrides a key with an `env` entry named `TEST_CONFIG:<key>`.
+        let mut lines = format!("cpu_file={}\ndisk_file={}\n", cpu.display(), disk.display());
+        for (k, v) in env {
+            if let Some(key) = k.strip_prefix("TEST_CONFIG:") {
+                lines.push_str(&format!("{key}={v}\n"));
+            }
+        }
+        static CONFIGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = CONFIGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let config_file = self.root.path().join(format!("test-config-for-masond-{n}"));
+        let _ = std::fs::write(&config_file, lines);
+        cmd.env("MASON_TEST_CONFIG", &config_file);
         // See [`STEP_ENV`].
         for k in STEP_ENV {
             cmd.env_remove(k);

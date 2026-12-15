@@ -25,7 +25,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 cargo build -q -p mason-store --example plant
 bin=target/debug
 plant="$PWD/$bin/examples/plant"

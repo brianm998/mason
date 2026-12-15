@@ -146,10 +146,10 @@ mod signature_tests {
 }
 
 /// The CPU percentage and where it came from: the configured source, else the
-/// `MASON_CPU_FILE` test file, else the load average.
+/// test config `cpu_file`, else the load average.
 fn load_reading(
     cpu: Option<&dyn CpuSource>,
-    cpu_file: Option<std::ffi::OsString>,
+    cpu_file: Option<std::path::PathBuf>,
 ) -> (Option<u32>, Option<&'static str>) {
     match (cpu, cpu_file) {
         (Some(c), _) => {
@@ -502,7 +502,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         .as_ref()
         .is_some_and(|c| c.source() == "assumed-busy");
     (x.load_pct, x.load_source) =
-        load_reading(d.cfg.cpu.as_deref(), std::env::var_os("MASON_CPU_FILE"));
+        load_reading(d.cfg.cpu.as_deref(), crate::testcfg::path("cpu_file"));
     x.load_assumed = x.load_assumed || x.load_source == Some("assumed-busy");
     x.mem_free_mb = crate::sched::measure_free_memory_mb();
     x.stall_ms = disk_probe_ms(d);
