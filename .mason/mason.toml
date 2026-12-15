@@ -365,7 +365,9 @@ level = "landing"
 command = "cargo check --workspace --all-targets"
 timeout = "40m"
 parser = "regex"
-pass_regex = '^$'
+# A clean check prints one `Finished` line and nothing blank: '^$' matched nothing, so every
+# green Windows compile was judged vacuous (red). Named by the capture so the case keeps one name.
+pass_regex = '^\s*(Finished) '
 fail_regex = '^error'
 min_tests = 1
 # No binding names this level, so only the landing tier runs it, as with `lint`.
