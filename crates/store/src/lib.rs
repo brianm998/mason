@@ -392,7 +392,7 @@ pub struct BatchRow {
     pub project: String,
     pub at: u64,
     pub finished_at: Option<u64>,
-    /// `forming`, `merged`, `verifying`, `red`, `promoting`, `landed`, `parked`, `failed`.
+    /// `forming`, `merged`, `verifying`, `red`, `fixing`, `promoting`, `landed`, `parked`, `failed`.
     pub phase: String,
     /// Task ids, comma separated, in landing order.
     pub tasks: String,
@@ -4850,6 +4850,25 @@ impl Store {
                  VALUES (?1, ?2, (SELECT COUNT(*) FROM batch_splits WHERE batch = ?1), ?3, ?4, ?5, ?6) RETURNING seq",
                 params![batch as i64, round as i64, t, i64::from(red), why, now_ms as i64],
                 |r| r.get(0),
+            )
+        })
+    }
+
+    /// Batches split and probes recorded for the report's batch window.
+    pub fn batch_split_counts(
+        &self,
+        project: Option<&str>,
+        from: u64,
+        to: u64,
+    ) -> Result<(u64, u64), StoreError> {
+        let project = project.map(str::to_owned);
+        self.read(move |c| {
+            c.query_row(
+                "SELECT COUNT(DISTINCT b.id), COUNT(*)
+             FROM batch_splits s JOIN batches b ON b.id = s.batch
+             WHERE b.at >= ?1 AND b.at < ?2 AND (?3 IS NULL OR b.project = ?3)",
+                params![from as i64, to as i64, project],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
             )
         })
     }
