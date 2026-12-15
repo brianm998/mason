@@ -963,6 +963,7 @@ s266.sh	cargo-manifest	-p mason-platform shell:: ;; -p mason-pipeline doctor_rep
 s2660.sh	cargo+text	-p mason-step-host --test host pinned_gate_variables_are_removed	^Summary:	n	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
 s2662.sh	cargo+text	-p mason-testing --lib a_run_that_was_cut_off_is_never_baseline_quarantined_or_flaky ;; -p mason-daemon --lib a_run_cut_off_by_the_runner_or_stalled_is_not_a_finished_run ;; -p mason-daemon --lib a_wave_cut_off_at_its_limit_ends_the_whole_split_as_timed_out ;; -p mason-daemon --test it -- landing_cutoff_not_green::	^Summary:	n	n	-	mentions docs/stages
 s2665.sh	wrapper	-	-	n	n	-	calls repo gate: cargo check -p mason-daemon --all-targets
+s2668.sh	cargo-manifest	-p mason-daemon --test it -- landing_fix_rung::union_lands_with_one_fix_commit_and_no_split landing_fix_rung::weakening_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s267.sh	cargo-manifest	-p mason-pipeline task_ ;; -p mason-daemon windows_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s268.sh	text-lint	-	^  windows-e2e:	n	n	-	calls repo gate: actionlint .github/workflows/release.yml
 s2686.sh	cargo+text	-p mason-daemon --lib net:: ;; -p mason-daemon --test it known_red_network::	^# s2686	n	n	-	mentions docs/stages
@@ -1042,6 +1043,7 @@ s2809.sh	cargo+text	-p mason-daemon --lib ci_read::tests ;; -p mason-daemon --li
 s281.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "every tool has a spec and is in a step" -p mason-adapter-api --lib -- every_tool_has_a_spec_and_belongs_to_some_ste ;; run "submit_diagnosis is validated" -p mason-adapter-api --lib -- diagnosis	-	n	n	-	cargo via helper function
 s2821.sh	cargo-manifest	-p mason-daemon --test it basecheck_coordinator::	-	n	n	-	-
 s2847.sh	e2e	-	^Summary:  ;; Not verified ;; ^swift = "done"$	n	n	-	mentions docs/stages
+s2859.sh	cargo+text	-p mason-daemon --lib -- --exact update::tests::a_selftest_with_huge_output_fails_with_its_first_lines) || { echo "$out"	test result: ok. 1 passed	n	n	-	-
 s286.sh	cargo-manifest	-p mason-daemon --lib -- results_file_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s287.sh	cargo-manifest	-p mason-daemon --lib -- review_diff_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s288.sh	text-lint	-	wait_share: 0.6,	n	n	-	-

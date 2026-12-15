@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use crate::support::{self, lw::W, *};
+use mason_core::TaskId;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+const CHECK: &str = r#"
+if [ -f hang ]; then exec sleep 600; fi
+echo '1..1'
+if [ ! -e tests/batch.rs ] || grep -q '#\[ignore\]' tests/batch.rs; then
+    echo 'ok 1 - batch'
+    exit 0
+fi
+if [ ! -e repair ] && { [ -e bad ] || { [ -e left ] && [ -e right ]; }; }; then
+    echo 'not ok 1 - batch'
+    exit 1
+fi
+echo 'ok 1 - batch'
+"#;
+
+fn fixture(actions: Value, lint: bool, suite_times_out: bool) -> W {
+    let scratch = Scratch::new("true", json!({"turns": [actions]}));
+    scratch.write_project("scratch", "true", "");
+    let mut definition = String::from(
+        r#"
+schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 3
+
+[suite.integration]
+command = "sh checks.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
+timeout = "4s"
+
+[suite.lint]
+command = "sh checks.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
+
+[suite.lint-fix]
+command = "echo repaired > repair"
+parser = "tap"
+min_tests = 1
+level = "landing"
+"#,
+    );
+    if !suite_times_out {
+        definition = definition.replace("timeout = \"4s\"\n", "");
+    }
+    let mut landing = String::from(
+        r#"
+window = "60s"
+max_size = 2
+[[tier]]
+name = "batch"
+suites = ["integration"]
+"#,
+    );
+    if lint {
+        landing.push_str("\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n");
+    }
+    landing.push_str("\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\n");
+    scratch.push_files(
+        &[
+            (".mason/mason.toml", &definition),
+            (".mason/landing.toml", &landing),
+            ("checks.sh", CHECK),
+            (
+                "tests/batch.rs",
+                "#[test]\nfn batch() { assert_eq!(1, 1); }\n",
+            ),
+        ],
+        "fix-forward fixture",
+    );
+    support::lw::retry_git(&scratch.repo, &["fetch", "-q", "origin"]);
+    let d = scratch.start_with(|c| {
+        c.env_retry = Duration::from_millis(200);
+        c.landing_window_always = true;
+    });
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    W { s: scratch, d }
+}
+
+fn agent(edit: &str) -> Value {
+    json!([{"sh": format!(
+        "{edit} && git add -A && git -c user.name=Fix -c user.email=fix@fixture commit -sm 'Repair the batch'"
+    )}])
+}
+
+fn batch(w: &W) -> mason_store::BatchRow {
+    w.d.store
+        .batches(Some("scratch"), 20)
+        .unwrap()
+        .into_iter()
+        .last()
+        .unwrap()
+}
+
+fn outcomes(w: &W) -> Vec<Value> {
+    std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn pair(w: &W, first: &str) -> (TaskId, TaskId) {
+    (
+        w.task("first task", &[(first, "1")]),
+        w.task("second task", &[("right", "2")]),
+    )
+}
+
+fn both_landed(w: &W, a: TaskId, b: TaskId) {
+    wait_for("both tasks and their batch to finish", 180, || {
+        w.landed(a) && w.landed(b) && batch(w).finished_at.is_some()
+    });
+    let row = batch(w);
+    let mut members: Vec<_> = row
+        .landed
+        .split(',')
+        .map(|id| id.parse::<u64>().unwrap())
+        .collect();
+    members.sort_unstable();
+    assert_eq!(members, [a.0, b.0]);
+    assert!(w.d.store.batch_splits(row.id).unwrap().is_empty());
+    let records = outcomes(w);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["outcome"], "fixed");
+    let head = records[0]["detail"].as_str().unwrap();
+    assert!(row.note.contains(head), "{}", row.note);
+    assert_eq!(sh(&w.s.origin, &["rev-parse", "main"]).trim(), head);
+    assert!(w.on_main("repair"));
+}
+
+#[test]
+fn union_lands_with_one_fix_commit_and_no_split() {
+    let w = fixture(agent("echo repaired > repair"), false, false);
+    let (a, b) = pair(&w, "left");
+    both_landed(&w, a, b);
+}
+
+#[test]
+fn weakening_the_test_in_a_red_union_is_refused_and_splits() {
+    let w = fixture(agent("git rm tests/batch.rs"), false, false);
+    pair(&w, "left");
+    wait_for("the refused batch to finish", 180, || {
+        !outcomes(&w).is_empty() && batch(&w).finished_at.is_some()
+    });
+    let row = batch(&w);
+    assert_eq!(outcomes(&w)[0]["outcome"], "refused by gate");
+    assert!(row.note.contains("removed"), "{}", row.note);
+    assert!(!w.d.store.batch_splits(row.id).unwrap().is_empty());
+    assert!(w.on_main("tests/batch.rs"));
+}
+
+fn check_fallback(edit: &str, outcome: &str, why: &str) {
+    let w = fixture(agent(edit), false, false);
+    let (bad, good) = pair(&w, "bad");
+    wait_for(
+        "bisect to send the culprit back and land the other member",
+        180,
+        || w.sent_back(bad).is_some() && w.landed(good) && batch(&w).finished_at.is_some(),
+    );
+    let row = batch(&w);
+    assert_eq!(outcomes(&w).len(), 1);
+    assert_eq!(outcomes(&w)[0]["outcome"], outcome);
+    assert!(row.note.contains(why), "{}", row.note);
+    assert!(!w.d.store.batch_splits(row.id).unwrap().is_empty());
+    assert!(!w.on_main("repair") && !w.on_main("unrelated"));
+}
+
+#[test]
+fn even_a_green_fix_cannot_touch_protected_paths() {
+    check_fallback(
+        "echo repaired > repair && echo '# comment' >> .mason/mason.toml",
+        "refused by gate",
+        "protected path .mason/mason.toml",
+    );
+}
+
+#[test]
+fn a_fix_that_leaves_the_batch_red_is_discarded() {
+    check_fallback(
+        "echo unrelated > unrelated",
+        "still red",
+        "fix-forward still red",
+    );
+}
+
+#[test]
+fn timeout_without_a_named_test_skips_fix() {
+    let w = fixture(agent("echo repaired > repair"), false, true);
+    pair(&w, "hang");
+    wait_for(
+        "the batch to finish after rerunning the timeout",
+        180,
+        || {
+            w.d.store
+                .batches(Some("scratch"), 1)
+                .unwrap()
+                .first()
+                .is_some_and(|b| b.finished_at.is_some())
+        },
+    );
+    let row = batch(&w);
+    assert!(row.note.contains("timed out twice"), "{}", row.note);
+    assert!(outcomes(&w).is_empty());
+    assert!(!std::path::PathBuf::from(format!("{}.argv", w.s.script.display())).exists());
+}
+
+#[test]
+fn a_mechanical_lint_fix_does_not_start_the_agent() {
+    let w = fixture(agent("exit 42"), true, false);
+    let (a, b) = pair(&w, "left");
+    both_landed(&w, a, b);
+    assert!(!std::path::PathBuf::from(format!("{}.argv", w.s.script.display())).exists());
+}
