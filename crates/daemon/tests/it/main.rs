@@ -407,6 +407,7 @@ mod tracker;
 mod tracker_pin;
 mod triage;
 mod triage_settles;
+mod trust_review;
 mod unused_keys;
 mod update;
 mod update_finished_build;

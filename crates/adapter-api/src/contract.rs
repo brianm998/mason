@@ -39,6 +39,10 @@ pub enum StepKind {
     /// step of the graph. It ends with `submit_triage`; the daemon's guard decides what an
     /// answer may be.
     Triage,
+    /// A read-only session on the strongest model that judges a change to a protected file
+    /// before the owner is asked (#2939). Not a step of the graph. It ends with
+    /// `submit_trust_review`.
+    TrustReview,
     /// A read-only session that scores a plan against the develop budget before develop starts
     /// (task 1382). Not a step of the graph. It ends with `submit_critique`.
     Critique,
@@ -124,8 +128,9 @@ pub const CHOICE_QUESTION_MAX: usize = 1000;
 pub const CHOICE_DETAIL_MAX: usize = 300;
 pub const SUGGESTION_MAX: usize = 500;
 
-pub const ALL_TOOLS: [&str; 40] = [
+pub const ALL_TOOLS: [&str; 41] = [
     "submit_blame",
+    "submit_trust_review",
     "submit_challenge",
     "submit_brief",
     "submit_critique",
@@ -178,6 +183,7 @@ impl StepKind {
             StepKind::Chat => "chat",
             StepKind::Health => "health",
             StepKind::Triage => "triage",
+            StepKind::TrustReview => "trust_review",
             StepKind::Critique => "critique",
             StepKind::Steps => "steps",
             StepKind::PipelineReview => "pipeline_review",
@@ -202,6 +208,7 @@ impl StepKind {
             StepKind::Chat,
             StepKind::Health,
             StepKind::Triage,
+            StepKind::TrustReview,
             StepKind::Critique,
             StepKind::Steps,
             StepKind::PipelineReview,
@@ -274,6 +281,7 @@ impl StepKind {
                 "batch_state",
                 "node_state",
             ],
+            StepKind::TrustReview => &["submit_trust_review", "report_progress"],
             StepKind::Critique => &["submit_critique", "report_progress"],
             StepKind::Steps => &["revise_steps", "offer_choices", "suggest_reply"],
             StepKind::PipelineReview => &["file_review_tickets", "offer_choices", "suggest_reply"],
@@ -334,6 +342,7 @@ impl StepKind {
             StepKind::Chat => &[],
             StepKind::Health => &["submit_health"],
             StepKind::Triage => &["submit_triage"],
+            StepKind::TrustReview => &["submit_trust_review"],
             StepKind::Critique => &["submit_critique"],
             StepKind::Steps => &[],
             StepKind::PipelineReview => &[],
@@ -778,6 +787,24 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "description": "split: 2 or more parts, in the order they must land"}
             }),
             &["estimated_minutes", "verdict"],
+        ),
+        "submit_trust_review" => s(
+            "End your review of a change to MASON's protected files with one verdict. 'approve': \
+             the change does what the task says, weakens no gate, test, audit, trust rule or \
+             protection beyond what the task's stated purpose needs, every removed test is \
+             replaced or its code removed, and it widens nothing an agent may do without review. \
+             'object': it loosens security, approvals, the weakening scan or this reviewer, or \
+             silently disables a check, or does not do what the task says. 'unsure': you cannot \
+             tell; say so rather than guess. Give a plain-words `summary` of what the change does, \
+             each `concerns` entry as one line, and a `recommendation` for the owner. You may not \
+             change files.",
+            json!({
+                "verdict": {"type": "string", "enum": ["approve", "object", "unsure"]},
+                "summary": {"type": "string", "description": "What the change does, in plain words; up to 2000 characters"},
+                "concerns": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "What you object to or are unsure of, one line each; required for object and unsure"},
+                "recommendation": {"type": "string", "description": "What the owner should do, and why; up to 1000 characters"}
+            }),
+            &["verdict", "summary", "recommendation"],
         ),
         "submit_blame" => s(
             "End your reading of a red landing batch with one answer. verdict 'same' or \
@@ -2574,6 +2601,24 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
                 _ => p.push(format!(
                     "evidence: required, 1 to {CHALLENGE_EVIDENCE_MAX} lines, one per check you made"
                 )),
+            }
+        }
+        "submit_trust_review" => {
+            text(a, "summary", 2000, &mut p);
+            text(a, "recommendation", 1000, &mut p);
+            let n = a.get("concerns").and_then(Value::as_array).map_or(0, |c| {
+                c.iter()
+                    .filter(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    .count()
+            });
+            match a.get("verdict").and_then(Value::as_str) {
+                Some("approve") => {}
+                Some("object" | "unsure") => {
+                    if n == 0 {
+                        p.push("concerns: an objection or doubt names at least one".into());
+                    }
+                }
+                _ => p.push("verdict: required, approve, object or unsure".into()),
             }
         }
         "submit_blame" => {
@@ -4415,6 +4460,7 @@ mod tests {
                     StepKind::Chat,
                     StepKind::Health,
                     StepKind::Triage,
+                    StepKind::TrustReview,
                     StepKind::Critique,
                     StepKind::Steps,
                     StepKind::OwnerActionHelp,

@@ -258,6 +258,7 @@ pub mod tracker;
 pub mod triage;
 pub mod triageguard;
 pub mod tried;
+pub mod trustreview;
 pub mod update;
 pub mod update_plan;
 pub mod usage;

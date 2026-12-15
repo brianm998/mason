@@ -2428,6 +2428,22 @@ pub struct SelfCfg {
     pub cooldown_h: u64,
     /// What a change to a protected file, or one that weakens a check, does at landing.
     pub holds: Holds,
+    /// Who judges a protected change first under `holds = "owner"` (#2939).
+    pub review: ReviewBy,
+    /// `[self] review_model`: an explicit model for the trust reviewer, instead of the `strong`
+    /// tier's.
+    pub review_model: Option<String>,
+}
+
+/// `[self] review`: who looks at a protected change before the owner is asked (#2939).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewBy {
+    /// A strong reviewing model judges it; the owner is asked only when it objects, is unsure
+    /// or cannot run. The default of a `[self]` project.
+    #[default]
+    Agent,
+    /// The owner is asked first, as before.
+    Owner,
 }
 
 /// `[self] holds`: who judges a change to MASON's own rules.
@@ -2484,6 +2500,20 @@ fn parse_self(id: &str, doc: &DocumentMut) -> Result<Option<SelfCfg>, String> {
                 ))
             }
         },
+        review: match t.get("review").and_then(|v| v.as_str()) {
+            None | Some("agent") => ReviewBy::Agent,
+            Some("owner") => ReviewBy::Owner,
+            Some(other) => {
+                return Err(format!(
+                    "{id}: `[self] review` must be \"agent\" or \"owner\", not {other:?}"
+                ))
+            }
+        },
+        review_model: t
+            .get("review_model")
+            .and_then(|v| v.as_str())
+            .filter(|m| !m.trim().is_empty())
+            .map(String::from),
     }))
 }
 
@@ -3968,6 +3998,17 @@ mod tests {
         assert_eq!(holds("holds = \"owner\"\n"), Holds::Owner);
         assert_eq!(holds("holds = \"review\"\n"), Holds::Review);
         assert_eq!(Holds::default(), Holds::Owner);
+    }
+
+    #[test]
+    fn a_self_section_reviews_by_agent_unless_it_says_owner() {
+        let base = "path = \"/r\"\nbase = \"develop\"\ntest = \"t\"\n[self]\n";
+        let rev = |extra: &str| {
+            parse_project("m", &format!("{base}{extra}")).map(|p| p.self_cfg.unwrap().review)
+        };
+        assert_eq!(rev(""), Ok(ReviewBy::Agent));
+        assert_eq!(rev("review = \"owner\"\n"), Ok(ReviewBy::Owner));
+        assert!(rev("review = \"x\"\n").is_err());
     }
 
     #[test]

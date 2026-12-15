@@ -15,7 +15,7 @@ const GATE: &str = "crates/testing/src/verdict.rs";
 
 fn world_in(mode: &str) -> W {
     let extra = if mode == "owner" {
-        "[self]\nholds = \"owner\"\n"
+        "[self]\nholds = \"owner\"\nreview = \"owner\"\n"
     } else {
         "[self]\nholds = \"review\"\n"
     };

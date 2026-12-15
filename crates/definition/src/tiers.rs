@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Tiers and levels: what a pipeline says (`deep`, `light`; `low`, `medium`,
+//! Tiers and levels: what a pipeline says (`deep`, `light`, `strong`; `low`, `medium`,
 //! `high`) and, kept apart in each provider's config, the real model and real
 //! effort that means for that provider. Everything here is pure: the daemon
 //! reads the provider files and passes the parsed [`Mapping`] in.
@@ -12,16 +12,19 @@ use std::collections::BTreeMap;
 pub enum Tier {
     Deep,
     Light,
+    /// The strongest model the account offers: the trust reviewer's tier (#2939).
+    Strong,
 }
 
 impl Tier {
-    pub const ALL: [Tier; 2] = [Tier::Deep, Tier::Light];
+    pub const ALL: [Tier; 3] = [Tier::Deep, Tier::Light, Tier::Strong];
 
     /// `fast` is another name for `light`.
     pub fn parse(s: &str) -> Option<Tier> {
         match s {
             "deep" => Some(Tier::Deep),
             "light" | "fast" => Some(Tier::Light),
+            "strong" => Some(Tier::Strong),
             _ => None,
         }
     }
@@ -30,6 +33,7 @@ impl Tier {
         match self {
             Tier::Deep => "deep",
             Tier::Light => "light",
+            Tier::Strong => "strong",
         }
     }
 }
@@ -123,6 +127,9 @@ impl Mapping {
                 ((Light, Low), Entry::of(Some("haiku"), None)),
                 ((Light, Medium), Entry::of(Some("haiku"), None)),
                 ((Light, High), Entry::of(Some("sonnet"), Some("low"))),
+                ((Strong, Low), Entry::of(Some("opus"), None)),
+                ((Strong, Medium), Entry::of(Some("opus"), None)),
+                ((Strong, High), Entry::of(Some("opus"), None)),
             ],
             "codex" => vec![
                 ((Deep, Low), Entry::of(None, Some("low"))),
@@ -131,6 +138,9 @@ impl Mapping {
                 ((Light, Low), Entry::of(None, Some("low"))),
                 ((Light, Medium), Entry::of(None, Some("low"))),
                 ((Light, High), Entry::of(None, Some("medium"))),
+                ((Strong, Low), Entry::of(None, Some("high"))),
+                ((Strong, Medium), Entry::of(None, Some("high"))),
+                ((Strong, High), Entry::of(None, Some("high"))),
             ],
             _ => vec![],
         };
@@ -184,7 +194,9 @@ pub fn parse_table(
             continue;
         }
         let Some(tier) = Tier::parse(tname).filter(|_| tname != "fast") else {
-            bad.push(format!("`{tname}` is not a tier; tiers are deep, light"));
+            bad.push(format!(
+                "`{tname}` is not a tier; tiers are deep, light, strong"
+            ));
             continue;
         };
         let Some(lt) = tv.as_table_like() else {
@@ -476,6 +488,18 @@ mod tests {
         assert_eq!(Tier::parse("huge"), None);
         assert_eq!(Level::default(), Level::Medium);
         assert_eq!(Level::parse("max"), None);
+    }
+
+    #[test]
+    fn strong_is_opus_on_claude_and_high_effort_on_codex() {
+        assert_eq!(Tier::parse("strong"), Some(Tier::Strong));
+        let c = Mapping::builtin("claude");
+        let x = Mapping::builtin("codex");
+        for l in Level::ALL {
+            assert_eq!(c.entry(Tier::Strong, l).model.as_deref(), Some("opus"));
+            let e = x.entry(Tier::Strong, l);
+            assert_eq!((e.model, e.effort.as_deref()), (None, Some("high")));
+        }
     }
 
     #[test]

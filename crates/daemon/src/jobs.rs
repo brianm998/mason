@@ -6827,6 +6827,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Chat => "chat",
         StepKind::Health => "health",
         StepKind::Triage => "triage",
+        StepKind::TrustReview => "triage",
         StepKind::Critique => "critique",
         StepKind::Steps | StepKind::PipelineReview => "chat",
         StepKind::Refine => "refine",
@@ -6940,6 +6941,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Chat
             | StepKind::Health
             | StepKind::Triage
+            | StepKind::TrustReview
             | StepKind::Critique
             | StepKind::Refine
             | StepKind::Judge

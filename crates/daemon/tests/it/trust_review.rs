@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! #2939: a strong reviewing model judges a protected change before the owner is asked. The
+//! reviewer's reply is scripted ([`trustreview::script`]); state is polled, never timed.
+
+use crate::support;
+use mason_core::*;
+use mason_daemon::trustreview;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use support::lw::*;
+use support::*;
+
+const GATE: &str = "crates/testing/src/verdict.rs";
+const WEAK: &str = "#[test]\nfn t() {\n    std::thread::sleep(std::time::Duration::from_millis(200));\n    assert!(done());\n}\n";
+
+static SCRIPT: Mutex<()> = Mutex::new(());
+
+/// `trustreview::script` is one process-wide slot and the tests run in parallel threads: each
+/// scripted test holds this for its whole body, and the script ends with it.
+struct Scripted {
+    _g: MutexGuard<'static, ()>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Drop for Scripted {
+    fn drop(&mut self) {
+        trustreview::script(None);
+    }
+}
+
+fn scripted(f: impl Fn(usize) -> Option<Value> + Send + Sync + 'static) -> Scripted {
+    let g = SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let n = asked.clone();
+    trustreview::script(Some(Box::new(move |_| f(n.fetch_add(1, Ordering::SeqCst)))));
+    Scripted { _g: g, asked }
+}
+
+impl Scripted {
+    fn count(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+fn say(verdict: &str) -> Option<Value> {
+    Some(json!({
+        "verdict": verdict,
+        "summary": "it edits the verdict file",
+        "concerns": if verdict == "approve" { json!([]) } else { json!(["it loosens the verdict"]) },
+        "recommendation": if verdict == "approve" { "approve" } else { "reject it" },
+    }))
+}
+
+fn world(extra: &'static str) -> W {
+    world_with(
+        "mode = \"direct\"\nwindow = \"0s\"\n",
+        &move |_| format!("[self]\nholds = \"owner\"\n{extra}"),
+        &[
+            (GATE, "// the verdict\n"),
+            ("crates/daemon/src/selfguard.rs", "// guard\n"),
+        ],
+    )
+}
+
+fn hold(w: &W, t: TaskId) -> Option<mason_store::HoldRow> {
+    w.d.store.hold(t.0).unwrap()
+}
+
+fn card(w: &W, t: TaskId) -> Option<String> {
+    let key = format!("self-hold:{}", t.0);
+    w.d.landing()
+        .attention()
+        .into_iter()
+        .find(|a| a.0 == key)
+        .map(|a| a.2)
+}
+
+/// The owner is asked: an unapproved hold and the card.
+fn asked_owner(w: &W, t: TaskId) -> String {
+    wait_for("the owner card", 60, || card(w, t).is_some());
+    assert!(hold(w, t).unwrap().approved_by.is_none());
+    assert!(!w.landed(t));
+    card(w, t).unwrap()
+}
+
+// ---- (a) -------------------------------------------------------------------------------
+
+#[test]
+fn an_approved_protected_change_goes_through_with_no_owner_hold() {
+    let s = scripted(|_| say("approve"));
+    let w = world("");
+    let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
+    wait_for("it to land", 120, || w.landed(t));
+    let h = hold(&w, t).unwrap();
+    assert!(
+        h.approved_by
+            .as_deref()
+            .is_some_and(|b| b.starts_with("reviewer:")),
+        "{:?}",
+        h.approved_by
+    );
+    assert_eq!(h.approved_by.as_deref(), Some("reviewer:opus"));
+    assert!(
+        h.reasons.contains("it edits the verdict file"),
+        "{}",
+        h.reasons
+    );
+    assert!(card(&w, t).is_none(), "the owner was asked");
+    assert_eq!(s.count(), 1);
+}
+
+// ---- (b) -------------------------------------------------------------------------------
+
+#[test]
+fn an_objection_raises_the_owner_card_with_the_reviewers_words() {
+    let _s = scripted(|_| say("object"));
+    let w = world("");
+    let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
+    let text = asked_owner(&w, t);
+    for want in [
+        "objects",
+        "it edits the verdict file",
+        "it loosens the verdict",
+        "reject it",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
+// ---- (c) -------------------------------------------------------------------------------
+
+#[test]
+fn unsure_asks_the_owner() {
+    let _s = scripted(|_| say("unsure"));
+    let w = world("");
+    let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
+    let text = asked_owner(&w, t);
+    assert!(
+        text.contains("is unsure") && text.contains("reject it"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_reviewer_that_fails_asks_the_owner_and_says_so() {
+    let _s = scripted(|_| None);
+    let w = world("");
+    let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
+    let text = asked_owner(&w, t);
+    assert!(text.contains("the reviewer could not run"), "{text}");
+}
+
+// ---- (d) -------------------------------------------------------------------------------
+
+#[test]
+fn a_weakening_finding_the_reviewer_approves_is_waived() {
+    let _s = scripted(|_| say("approve"));
+    let w = world("");
+    let t = w.task(
+        "edit a verdict",
+        &[(GATE, "// a change\n"), ("crates/x/tests/t.rs", WEAK)],
+    );
+    wait_for("it to land", 120, || w.landed(t));
+    let h = hold(&w, t).unwrap();
+    assert!(h
+        .approved_by
+        .as_deref()
+        .is_some_and(|b| b.starts_with("reviewer:")));
+    let p = w.d.project(task_of(&w.d, t).project).unwrap();
+    let head = mason_landing::git::rev_parse(&p.path, &p.branch(t.0)).unwrap();
+    let (found, _) =
+        mason_daemon::selfguard::submission_scan(&p.path, &p.base_ref(), &p.base, &head).unwrap();
+    assert!(!found.is_empty());
+    assert!(mason_daemon::selfguard::waiver_covers_findings(
+        &w.d, t, &found
+    ));
+    // A later commit with no new finding: the same findings, moved, stay covered.
+    let moved: Vec<_> = found
+        .iter()
+        .cloned()
+        .map(|mut f| {
+            f.line = f.line.map(|l| l + 40);
+            f
+        })
+        .collect();
+    assert!(mason_daemon::selfguard::waiver_covers_findings(
+        &w.d, t, &moved
+    ));
+    let mut more = found.clone();
+    let mut extra = found[0].clone();
+    extra.file = "crates/x/tests/other.rs".into();
+    more.push(extra);
+    assert!(!mason_daemon::selfguard::waiver_covers_findings(
+        &w.d, t, &more
+    ));
+}
+
+// ---- (f) -------------------------------------------------------------------------------
+
+#[test]
+fn a_change_to_the_reviewers_own_files_always_asks_the_owner() {
+    let s = scripted(|_| say("approve"));
+    let w = world("");
+    let t = w.task(
+        "edit the guard",
+        &[("crates/daemon/src/selfguard.rs", "// weaker guard\n")],
+    );
+    let text = asked_owner(&w, t);
+    assert!(
+        text.contains("only you decide") && text.contains("selfguard.rs"),
+        "{text}"
+    );
+    assert_eq!(s.count(), 1, "the reviewer still gave its opinion");
+}
+
+// ---- (g) -------------------------------------------------------------------------------
+
+#[test]
+fn review_owner_keeps_the_owner_first() {
+    let s = scripted(|_| say("approve"));
+    let w = world("review = \"owner\"\n");
+    let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
+    let text = asked_owner(&w, t);
+    assert!(!text.contains("reviewer"), "{text}");
+    assert_eq!(s.count(), 0, "no reviewer was asked");
+}
+
+// ---- (h) -------------------------------------------------------------------------------
+
+#[test]
+fn the_strong_tier_is_opus_on_claude_and_high_effort_on_codex() {
+    use mason_definition::tiers::{Level, Mapping, Tier};
+    let (c, x) = (Mapping::builtin("claude"), Mapping::builtin("codex"));
+    for l in Level::ALL {
+        assert_eq!(c.entry(Tier::Strong, l).model.as_deref(), Some("opus"));
+        let e = x.entry(Tier::Strong, l);
+        assert_eq!((e.model, e.effort.as_deref()), (None, Some("high")));
+    }
+}
+
+// ---- (e) -------------------------------------------------------------------------------
+
+struct Fx {
+    w: W,
+    dir: tempfile::TempDir,
+}
+
+impl Fx {
+    fn file(&self, n: &str) -> PathBuf {
+        self.dir.path().join(n)
+    }
+}
+
+fn fixture() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().display().to_string();
+    let cmd = format!("touch {p}/started; while [ ! -f {p}/go ]; do sleep 0.1; done");
+    let w = world_full(
+        "mode = \"direct\"\nwindow = \"0s\"\n",
+        &|_| "[self]\nholds = \"owner\"\n".to_string(),
+        &[(GATE, "// the verdict\n"), ("docs/notes.md", "notes\n")],
+        &cmd,
+        true,
+    );
+    Fx { w, dir }
+}
+
+#[test]
+fn a_rebase_with_the_same_protected_hash_is_not_reviewed_again() {
+    let s = scripted(|_| say("approve"));
+    let fx = fixture();
+    let w = &fx.w;
+    let t = task_at_test(w, &[(GATE, "// a change\n")]);
+    wait_for("the tests to start", 120, || fx.file("started").exists());
+    assert_eq!(s.count(), 1);
+    assert!(hold(w, t)
+        .unwrap()
+        .approved_by
+        .as_deref()
+        .is_some_and(|b| b.starts_with("reviewer:")));
+    // A commit on a file that is not protected: the same `p:` hash.
+    let br = format!("mason/scratch/t{}", t.0);
+    move_branch(w, t, &br, &|d| write(d, &[("docs/notes.md", "other\n")]));
+    std::fs::write(fx.file("go"), "").unwrap();
+    wait_for("it to land", 180, || w.landed(t));
+    assert_eq!(s.count(), 1, "no second review");
+}
+
+#[test]
+fn a_new_protected_hunk_voids_the_approval_and_reviews_again() {
+    let s = scripted(|_| say("approve"));
+    let fx = fixture();
+    let w = &fx.w;
+    let t = task_at_test(w, &[(GATE, "// a change\n")]);
+    wait_for("the tests to start", 120, || fx.file("started").exists());
+    assert_eq!(s.count(), 1);
+    let br = format!("mason/scratch/t{}", t.0);
+    move_branch(w, t, &br, &|d| {
+        write(d, &[(GATE, "// a different change\n")])
+    });
+    std::fs::write(fx.file("go"), "").unwrap();
+    wait_for("it to land", 180, || w.landed(t));
+    assert_eq!(s.count(), 2, "one review for each hunk");
+}
+
+fn commit_all(dir: &Path, msg: &str) {
+    sh(dir, &["add", "-A"]);
+    sh(
+        dir,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            msg,
+        ],
+    );
+}
+
+fn write(dir: &Path, files: &[(&str, &str)]) {
+    for (p, body) in files {
+        let f = dir.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, body).unwrap();
+    }
+}
+
+/// A task that starts at its test step with a branch carrying `files`.
+fn task_at_test(w: &W, files: &[(&str, &str)]) -> TaskId {
+    let t = file_task_as(&w.d, "edit a verdict", "x", true, TrustSource::Owner, false);
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    let br = format!("mason/scratch/t{}", t.0);
+    let tmp = w.s.root.path().join(format!("mk{}", t.0));
+    retry_git(&w.s.repo, &["fetch", "-q", "origin"]);
+    add_worktree(&w.s.repo, &br, &tmp);
+    write(&tmp, files);
+    commit_all(&tmp, "the change");
+    retry_git(
+        &w.s.repo,
+        &["worktree", "remove", "--force", tmp.to_str().unwrap()],
+    );
+    let def = w.d.current_def(pid);
+    w.d.emit(EventKind::Admitted {
+        task: t,
+        entry: Some(Entry {
+            def: def.hash.clone(),
+            step: "test".into(),
+            state: State::Testing,
+            route: Route::Flag,
+        }),
+    })
+    .unwrap();
+    t
+}
+
+/// Move the task's branch with `edit` applied on top of `onto` (a ref), without checking it out.
+fn move_branch(w: &W, t: TaskId, onto: &str, edit: &dyn Fn(&Path)) {
+    let br = format!("mason/scratch/t{}", t.0);
+    let tmp = w.s.root.path().join(format!("mv{}", t.0));
+    retry_git(
+        &w.s.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            tmp.to_str().unwrap(),
+            onto,
+        ],
+    );
+    edit(&tmp);
+    if tmp.join(".git").exists() {
+        sh(&tmp, &["add", "-A"]);
+        let dirty = !sh(&tmp, &["status", "--porcelain"]).trim().is_empty();
+        if dirty {
+            commit_all(&tmp, "another commit");
+        }
+    }
+    let sha = sh(&tmp, &["rev-parse", "HEAD"]);
+    retry_git(
+        &w.s.repo,
+        &["worktree", "remove", "--force", tmp.to_str().unwrap()],
+    );
+    retry_git(
+        &w.s.repo,
+        &["update-ref", &format!("refs/heads/{br}"), sha.trim()],
+    );
+}
