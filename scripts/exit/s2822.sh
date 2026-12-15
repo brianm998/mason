@@ -19,6 +19,7 @@ trap cleanup EXIT
 cargo build -q --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
+export MASON_AS="$owner"
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 jq_state() { sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
 fail() {
