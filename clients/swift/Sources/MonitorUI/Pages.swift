@@ -522,8 +522,7 @@ struct TaskDetailPage: View {
                         LinkedText(model: model, text: OwnerAction.summaryText(r.whyWaiting, detail: d)).accessibilityIdentifier("detail:why-waiting")
                     }
                     if SettingsPayload.isInFlightHold(r.whyWaiting) {
-                        Button("Change the in-flight cap in Settings") { model.go(.settings) }
-                            .buttonStyle(.link).font(theme.small())
+                        TaskLink(title: "Change the in-flight cap in Settings", font: theme.small()) { model.go(.settings) }
                             .accessibilityIdentifier("detail:in-flight-settings")
                     }
                     if r.hasWait {
