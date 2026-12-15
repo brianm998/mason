@@ -855,7 +855,10 @@ fn run_hosted_resuming(
         // `fallback = "local"` (or no node with room) sent it here. Its step holds runner pool units, not this
         // machine's slots (#761), so it takes what the definition's test step `uses` before it
         // starts, under the same limits and CPU and thermal holds as a local test step.
-        if !d.cfg.hosts_dir().join(id).join("host.kv").exists() {
+        if !mason_step_host::registry::find_dir(&d.cfg.hosts_dir(), id)
+            .join("host.kv")
+            .exists()
+        {
             let uses = test_step_uses(d, project);
             let task = place.and_then(|(t, _)| t);
             let label = format!(
@@ -880,7 +883,10 @@ fn run_hosted_resuming(
         // Placed here, though the batch's lease holds nothing for this suite (it was bound for
         // GitHub when the batch took its slots, or the run is a baseline or a build that never
         // goes there): it takes its slots as the batch before it starts (s943).
-        if !d.cfg.hosts_dir().join(id).join("host.kv").exists() {
+        if !mason_step_host::registry::find_dir(&d.cfg.hosts_dir(), id)
+            .join("host.kv")
+            .exists()
+        {
             fallback = crate::remote::batch_lease(
                 d,
                 project,

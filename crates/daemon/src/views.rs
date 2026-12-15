@@ -1752,11 +1752,20 @@ impl<'a> Ctx<'a> {
     /// What one task's agent waits for, for the task page (`mason task show`): the same facts
     /// the home page's agent list shows ([`Self::agent_state`]). `None` unless it waits.
     pub fn agent_wait_of(&self, t: &Task) -> Option<crate::agentwait::Wait> {
+        self.agent_wait_with(t, &crate::running::runs(self.d, self.w))
+    }
+
+    /// [`Self::agent_wait_of`] given the in-flight runs ([`crate::running::runs`]), for a
+    /// caller that has them already.
+    pub fn agent_wait_with(
+        &self,
+        t: &Task,
+        runs: &[crate::running::Run],
+    ) -> Option<crate::agentwait::Wait> {
         let holders = self.d.broker.llm_holders();
         let holds =
             crate::remote::running_holds(&crate::remote::holds_dir(&self.d.cfg.hosts_dir()));
-        let runs = crate::running::runs(self.d, self.w);
-        self.agent_state(t, &holders, &holds, &runs)
+        self.agent_state(t, &holders, &holds, runs)
             .filter(|w| w.state != "working")
     }
 
@@ -1925,8 +1934,12 @@ impl<'a> Ctx<'a> {
 
     /// The runs of task `id` that are in flight, wherever they are (#1155).
     pub fn running_on(&self, id: u64) -> Vec<HostRun> {
-        crate::running::runs(self.d, self.w)
-            .iter()
+        self.running_on_in(id, &crate::running::runs(self.d, self.w))
+    }
+
+    /// [`Self::running_on`] given the in-flight runs ([`crate::running::runs`]).
+    pub fn running_on_in(&self, id: u64, runs: &[crate::running::Run]) -> Vec<HostRun> {
+        runs.iter()
             .filter(|r| r.task == Some(id))
             .map(|r| self.host_run(r))
             .collect()
