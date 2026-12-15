@@ -27,9 +27,11 @@ fn head_of(w: &W, t: TaskId) -> String {
     mason_landing::git::rev_parse(&w.s.repo, &format!("mason/scratch/t{}", t.0)).unwrap()
 }
 
+/// Every `landing:force` debt written for the task, open or already paid: the debt payer may
+/// settle one before the test looks, so its status is not part of what is checked.
 fn landing_force_debts(w: &W, t: TaskId) -> usize {
     w.d.store
-        .debts(Some(t.0), true)
+        .debts(Some(t.0), false)
         .unwrap()
         .into_iter()
         .filter(|x| x.scope == "landing:force")
