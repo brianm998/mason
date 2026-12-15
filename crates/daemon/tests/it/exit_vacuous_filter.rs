@@ -117,40 +117,40 @@ impl Fixture {
 
 #[test]
 fn a_cargo_test_line_that_runs_no_test_fails_in_both_runners() {
-    let f = fixture(&[("s1", "cargo test -q -p x zero")]);
+    let f = fixture(&[("s101", "cargo test -q -p x zero")]);
     let (out, err) = f.run_all();
-    assert!(err.contains("FAILED: scripts/exit/s1.sh"), "{out}\n{err}");
+    assert!(err.contains("FAILED: scripts/exit/s101.sh"), "{out}\n{err}");
     assert!(
-        err.contains("cause s1:") && err.contains("MASON-VACUOUS"),
+        err.contains("cause s101:") && err.contains("MASON-VACUOUS"),
         "{err}"
     );
     let out = f.run_changed();
-    assert!(out.contains("FAIL s1"), "{out}");
+    assert!(out.contains("FAIL s101"), "{out}");
     assert!(out.contains("MASON-VACUOUS"), "{out}");
 }
 
 #[test]
 fn a_cargo_test_line_that_runs_tests_passes_in_both_runners() {
-    let f = fixture(&[("s1", "cargo test -q -p x two")]);
+    let f = fixture(&[("s101", "cargo test -q -p x two")]);
     let (out, err) = f.run_all();
     assert!(!err.contains("FAILED"), "{out}\n{err}");
     let out = f.run_changed();
-    assert!(out.contains("PASS s1") && !out.contains("FAIL"), "{out}");
+    assert!(out.contains("PASS s101") && !out.contains("FAIL"), "{out}");
 }
 
 #[test]
 fn the_check_is_per_line_not_per_script() {
-    let f = fixture(&[("s1", "cargo test -q -p x two\ncargo test -q -p x zero")]);
+    let f = fixture(&[("s101", "cargo test -q -p x two\ncargo test -q -p x zero")]);
     let (out, err) = f.run_all();
-    assert!(err.contains("FAILED: scripts/exit/s1.sh"), "{out}\n{err}");
+    assert!(err.contains("FAILED: scripts/exit/s101.sh"), "{out}\n{err}");
     let out = f.run_changed();
-    assert!(out.contains("FAIL s1"), "{out}");
+    assert!(out.contains("FAIL s101"), "{out}");
 }
 
 #[test]
 fn other_cargo_calls_pass_through_and_a_failing_test_keeps_its_status() {
     let f = fixture(&[(
-        "s1",
+        "s101",
         "cargo build -p x\ncargo test --no-run -p x\ncargo test -p x --lib -- --list\n\
          rc=0; cargo test -p x bad || rc=$?\necho \"rc=$rc\" >> \"$PWD/rc.log\"",
     )]);
@@ -161,5 +161,5 @@ fn other_cargo_calls_pass_through_and_a_failing_test_keeps_its_status() {
         "rc=101\n"
     );
     let out = f.run_changed();
-    assert!(out.contains("PASS s1"), "{out}");
+    assert!(out.contains("PASS s101"), "{out}");
 }
