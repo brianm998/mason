@@ -1236,6 +1236,8 @@ struct HealthPage: View {
     /// Where the UI-thread numbers come from; tests inject fixed ones.
     var lateness: @MainActor () -> LatenessWindow = { MainThreadWatchdog.shared.recent() }
 
+    var lastStall: @MainActor () -> MainThreadStall? = { MainThreadWatchdog.shared.lastStall() }
+
     /// The same for stalls taken while the app was in the background.
     var backgroundLateness: @MainActor () -> LatenessWindow = { MainThreadWatchdog.shared.recentBackground() }
 
@@ -1276,6 +1278,9 @@ struct HealthPage: View {
                 TimelineView(.periodic(from: .now, by: 2)) { _ in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(Self.uiThreadLine(lateness())).font(theme.body())
+                        if let stall = lastStall() {
+                            StallReportRow(stall: stall, compact: compact)
+                        }
                         Text(Self.backgroundLine(backgroundLateness())).font(theme.small())
                     }
                 }
