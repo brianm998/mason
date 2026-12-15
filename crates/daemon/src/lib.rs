@@ -49,6 +49,7 @@ pub mod conflictagent;
 pub mod conn_limits;
 pub mod contentscan;
 pub mod context;
+pub mod contract_token;
 pub mod covmap;
 pub mod covtext;
 pub mod cpu;

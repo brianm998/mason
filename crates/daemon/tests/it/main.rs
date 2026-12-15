@@ -70,6 +70,7 @@ mod client_light_checks;
 mod clock_and_announce;
 mod command_schedule;
 mod config_census;
+mod contract_token;
 mod coordinator_only;
 mod coordinator_schedules;
 mod covmap_job;

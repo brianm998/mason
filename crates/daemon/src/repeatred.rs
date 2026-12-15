@@ -24,6 +24,7 @@
 //! [`crate::diagnose::MAX_PER_TASK`]. A session that gives no note changes nothing. The owner is
 //! told only when the note says the check itself is at fault.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
 use mason_adapter_api::StepKind;
@@ -433,7 +434,7 @@ fn session(
     crate::statetools::attach(&contract, d);
     let key = format!("t{}r{}rep{}", task.0, run.0, rows.len());
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .ok()?;
     spec.env = c.project.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
