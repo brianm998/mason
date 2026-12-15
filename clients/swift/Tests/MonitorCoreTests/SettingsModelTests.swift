@@ -21,6 +21,23 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(SettingsSnapshot(json: "not json"), SettingsSnapshot())
     }
 
+    func testTheInFlightCapParsesWhetherSetUnsetOrAbsent() {
+        let set = SettingsSnapshot(json: ##"{"project":"web","in_flight":{"cap":30,"taking_slots":21,"held":4}}"##)
+        XCTAssertEqual(set.inFlight, SettingsSnapshot.InFlight(cap: 30, takingSlots: 21, held: 4))
+        XCTAssertEqual(set.inFlight?.line, "21 in flight now (not counting tasks landing or waiting for you); 4 held by the cap")
+        let none = SettingsSnapshot(json: ##"{"project":"web","in_flight":{"cap":null,"taking_slots":2,"held":0}}"##)
+        XCTAssertNotNil(none.inFlight)
+        XCTAssertNil(none.inFlight?.cap)
+        XCTAssertNil(SettingsSnapshot(json: ##"{"project":"web"}"##).inFlight)
+    }
+
+    func testTheInFlightCapPayloadsAndTheHeldActivity() {
+        XCTAssertEqual(SettingsPayload.inFlightCap(30), ##"{"set":{"max_in_flight":30}}"##)
+        XCTAssertEqual(SettingsPayload.inFlightCap(nil), ##"{"set":{"max_in_flight":null}}"##)
+        XCTAssertTrue(SettingsPayload.isInFlightHold("Held: at the in-flight cap (20)"))
+        XCTAssertFalse(SettingsPayload.isInFlightHold("waiting for a session"))
+    }
+
     func testTheNotificationRoutesParse() {
         let n = NotifySettings(json: ##"{"error":null,"routing":[{"condition":"failed","rules":[{"channel":"monitor","after_s":0},{"channel":"sound","after_s":0}]},{"condition":"paused","rules":[{"channel":"monitor","after_s":0}]}],"channels":["monitor","sound","email"],"quiet":{"sound":"22:00-07:00"},"reminder_after_s":1800,"reminder_repeat_s":7200,"configured":{"email":false,"webhook":true}}"##)
         XCTAssertEqual(n.routes.count, 2)

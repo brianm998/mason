@@ -5472,6 +5472,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_socket_is_private_to_its_user() {
         use std::os::unix::fs::PermissionsExt;
