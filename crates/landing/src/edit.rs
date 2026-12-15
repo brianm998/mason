@@ -159,7 +159,10 @@ fn change(op: &Op, text: &str) -> Result<String, String> {
         Op::SetLadder { rungs } => {
             for r in rungs {
                 if Rung::from_name(r).is_none() {
-                    return Err(format!("unknown rung `{r}`; the rungs are rerun-failed, blame-by-impact, bisect, ask"));
+                    return Err(format!(
+                        "unknown rung `{r}`; the rungs are {}",
+                        Rung::ALL.map(Rung::name).join(", ")
+                    ));
                 }
             }
             let mut a = Array::new();
@@ -224,7 +227,7 @@ pub fn form(text: &str) -> serde_json::Value {
         "resolver": cfg.resolver,
         "tiers": cfg.tiers.iter().map(|t| serde_json::json!({"name": t.name, "suites": t.suites, "ci": t.ci, "on_red": t.on_red})).collect::<Vec<_>>(),
         "ladder": cfg.ladder.iter().map(|r| r.name()).collect::<Vec<_>>(),
-        "rungs": ["rerun-failed", "blame-by-impact", "bisect", "ask"],
+        "rungs": Rung::ALL.map(Rung::name),
         "problems": errors,
     })
 }
