@@ -65,6 +65,10 @@ private struct HomeLandingProject: View {
             .touchTarget()
             .accessibilityIdentifier("home:landing-project:\(project.name)")
 
+            ForEach(Array(project.githubHeaders.enumerated()), id: \.offset) { _, g in
+                GithubHeaderLink(first: g.first, rest: g.rest)
+            }
+
             ForEach(project.tasks, id: \.task) { item in
                 TaskCard(content: LandingCards.taskContent(item), size: compact ? .m : .s,
                          width: width, model: model, open: { model.go(.task($0)) })

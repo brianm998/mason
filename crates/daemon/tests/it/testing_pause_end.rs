@@ -95,7 +95,7 @@ fn expiry_ends_the_pause_with_its_own_reason_and_starts_the_full_test() {
     let w = world(WORLD, &[("checks.sh", CHECKS)]);
     // Expired before it began: its window closed at millisecond 2.
     w.d.store
-        .start_testing_pause(pid(&w).0, &owner(&w), "r", 1, 2, "landing", "list", &[])
+        .start_testing_pause(pid(&w).0, &owner(&w), "r", 1, 2, "landing", "list", &[], 32)
         .unwrap();
     testing_pause::refresh(&w.d, pid(&w));
     let status = testing_pause::status_json(&w.d, pid(&w));
