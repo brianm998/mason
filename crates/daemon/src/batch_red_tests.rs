@@ -199,6 +199,11 @@ pub(crate) fn park_alone(store: &Store, batch: u64, failing: &NamedTests, task: 
     });
 }
 
+/// The named tests are parked on `task`, the member that added them (blame by authorship).
+pub(crate) fn park_authored(store: &Store, batch: u64, failing: &NamedTests, task: u64) {
+    park_alone(store, batch, failing, task);
+}
+
 pub(crate) fn park_split(
     store: &Store,
     batch: u64,
