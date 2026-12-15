@@ -249,6 +249,7 @@ pub mod taskcache;
 pub mod taskedit;
 pub mod telemetry;
 pub mod testing_pause;
+pub mod testing_pause_suggest;
 pub mod thermal;
 pub mod tiermap;
 pub mod timeline_view;

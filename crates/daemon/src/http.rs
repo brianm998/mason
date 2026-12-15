@@ -2347,6 +2347,32 @@ async fn testing_pause_set(
     testing_pause_get(Shared(d), Path(name)).await
 }
 
+/// `{"answer": "pause"|"later"|"episode"}`: the owner answers the testing-pause suggestion (#2817).
+async fn testing_pause_suggestion(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let choice = body
+        .get("answer")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let d2 = d.clone();
+    let msg = d
+        .pool
+        .run(move || {
+            crate::testing_pause_suggest::answer(&d2, pid, &choice, &who, now_ms())
+                .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"ok": true, "message": msg})))
+}
+
 async fn testing_pause_off(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
@@ -7593,6 +7619,10 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
             get(testing_pause_get)
                 .post(testing_pause_set)
                 .delete(testing_pause_off),
+        )
+        .route(
+            "/projects/{name}/testing-pause/suggestion",
+            post(testing_pause_suggestion),
         )
         .route(
             "/projects/{name}/standing-approval",
