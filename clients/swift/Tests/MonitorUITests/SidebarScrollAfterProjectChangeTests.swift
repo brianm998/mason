@@ -105,6 +105,13 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
         lastPasses = 0
         while lastPasses < passCap {
             lastPasses += 1
+            // A pass that left the extent unchanged without realising the last entry first steps
+            // back one viewport, so the lazy stack sees the end come into view.
+            if previous != nil, !SidebarPane.realisedLinks.contains("Settings") {
+                s.contentView.scroll(to: NSPoint(x: 0, y: max(0, maxOffset(s) - s.contentView.bounds.height)))
+                s.reflectScrolledClipView(s.contentView)
+                draw(h)
+            }
             s.contentView.scroll(to: NSPoint(x: 0, y: maxOffset(s)))
             s.reflectScrolledClipView(s.contentView)
             draw(h)
@@ -112,7 +119,7 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
             if SidebarPane.realisedLinks.contains("Settings"), let p = previous, p == extent { return }
             previous = extent
         }
-        XCTFail("the extent did not settle in \(passCap) passes; last document height \(extent.0), max offset \(extent.1)")
+        XCTFail("the extent did not settle in \(passCap) passes; last document height \(extent.0), max offset \(extent.1), links \(SidebarPane.realisedLinks.sorted())")
     }
 
     private func model() -> MonitorModel {
