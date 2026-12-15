@@ -1680,7 +1680,10 @@ mod tests {
             &l(),
         );
         assert!(!keys(&held).iter().any(|k| k.starts_with("stuck:task:9")));
-        let n = held.iter().find(|f| f.category == "wait").expect("wait note");
+        let n = held
+            .iter()
+            .find(|f| f.category == "wait")
+            .expect("wait note");
         assert_eq!(n.severity, Severity::Note);
         assert!(
             n.summary.contains("your approval of d11ad6d2da"),
