@@ -327,6 +327,7 @@ fun TaskGraphPage(model: MonitorModel) {
     Column(Modifier.fillMaxSize().padding(theme.spacingLarge), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Row(Modifier.fillMaxWidth().testTag("graph:title-row"), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text("Task graph", style = theme.title(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Link("Timeline", modifier = Modifier.padding(horizontal = 8.dp).testTag("graph:timeline")) { model.go(Page.Timeline) }
             GraphControls(model)
         }
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(down), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {

@@ -100,6 +100,41 @@ pub fn task_hosts(cfg: &DaemonConfig, task: u64) -> Vec<HostStatus> {
     out
 }
 
+/// How long a finished host stays in `h/` before it moves to `h/done/`, and how long it then
+/// stays there.
+const RETIRE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+const DONE_KEEP: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
+/// The retention pass runs at most this often.
+const RETIRE_EVERY_MS: u64 = 3_600_000;
+static LAST_RETIRE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Move hosts that finished more than a day ago to `h/done/` and delete those there for more
+/// than 14 days, so `Registry::scan` reads only recent hosts. At most hourly. Hosts of step
+/// runs (`t<task>r<run>-...`) are left to [`pass`], which archives them by task. Readers of a
+/// finished host by id use `registry::find_dir`.
+pub fn retire_pass(cfg: &DaemonConfig, now: u64) -> mason_step_host::registry::Retired {
+    use std::sync::atomic::Ordering::SeqCst;
+    let last = LAST_RETIRE_MS.load(SeqCst);
+    if last != 0 && now.saturating_sub(last) < RETIRE_EVERY_MS {
+        return Default::default();
+    }
+    LAST_RETIRE_MS.store(now, SeqCst);
+    let r = Registry::new(cfg.hosts_dir()).retire_finished(
+        std::time::SystemTime::now(),
+        RETIRE_AFTER,
+        DONE_KEEP,
+        |id| crate::sweep::parse_host_id(id).is_some(),
+    );
+    if !r.moved.is_empty() || !r.deleted.is_empty() {
+        tracing::info!(
+            moved = r.moved.len(),
+            deleted = r.deleted.len(),
+            "host directories: retired finished hosts to done/"
+        );
+    }
+    r
+}
+
 /// One pass at time `now` (ms since the epoch).
 pub fn pass(cfg: &DaemonConfig, w: &World, now: u64) -> Report {
     let mut rep = Report::default();
@@ -114,6 +149,7 @@ pub fn pass(cfg: &DaemonConfig, w: &World, now: u64) -> Report {
         );
     }
     end_sessions(cfg, w, now, grace, &mut rep);
+    retire_pass(cfg, now);
     rep
 }
 

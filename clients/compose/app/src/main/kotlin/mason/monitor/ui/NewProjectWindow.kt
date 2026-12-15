@@ -205,7 +205,7 @@ internal fun CreateSection(model: MonitorModel, state: NewProjectState) {
             Pill(NewProjectWords.create, prominent = true, enabled = state.canCreate, modifier = Modifier.testTag("new-project-create")) {
                 model.createNewProject()
             }
-            state.createDisabledReason?.let { Text(it, style = theme.small(), modifier = Modifier.testTag("new-project-why-not")) }
+            state.createDisabledReason?.let { Text(it, style = theme.small(color = if (state.createReasonNeedsOwner) theme.attention else theme.muted), modifier = Modifier.testTag("new-project-why-not")) }
         }
         state.progress.forEach { Text(it, style = theme.small()) }
         state.error?.let {
