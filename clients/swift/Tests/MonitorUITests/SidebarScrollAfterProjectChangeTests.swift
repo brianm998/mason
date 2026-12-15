@@ -77,7 +77,7 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
     }
 
     private func draw(_ h: NSView) {
-        RunLoop.main.run(mode: .default, before: Date())
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         h.layoutSubtreeIfNeeded()
         if let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) { h.cacheDisplay(in: h.bounds, to: rep) }
     }
