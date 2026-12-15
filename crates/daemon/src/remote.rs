@@ -2017,9 +2017,9 @@ const CANCEL_ARTIFACT_WAIT_MS: u64 = 180_000;
 
 /// The output a cancelled run uploaded, or nothing when no artifact comes within
 /// [`CANCEL_ARTIFACT_WAIT_MS`] (or the run is unknown).
-fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> Vec<u8> {
+fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> (Vec<u8>, Files) {
     let Some(id) = st.run_id else {
-        return vec![];
+        return (vec![], vec![]);
     };
     let deadline = site.clock.now_ms().saturating_add(CANCEL_ARTIFACT_WAIT_MS);
     let names: Vec<(u32, String)> = if st.shards.is_empty() {
@@ -2035,6 +2035,7 @@ fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> Vec<u8> {
             matches!(site.gh.run_changed(id, None), Ok(Some((r, _))) if r.status == "completed");
         if done {
             let mut out = vec![];
+            let mut results: Files = vec![];
             for (k, name) in &names {
                 let _ = std::fs::remove_dir_all(scratch);
                 if std::fs::create_dir_all(scratch).is_err() {
@@ -2044,6 +2045,15 @@ fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> Vec<u8> {
                 if !matches!(site.gh.download_artifact(id, name, &zip), Ok(true)) {
                     continue;
                 }
+                // The result files of a shard that finished before the cut (#2857).
+                let into = scratch.join(format!("cut-files-{k}"));
+                let _ = Command::new(unzip_program())
+                    .args(["-q", "-o"])
+                    .arg(&zip)
+                    .args(["results/*", "-d"])
+                    .arg(&into)
+                    .output();
+                results.extend(regular_files(&into.join("results")));
                 // Only `output.log`: a cut-off run may have no `result.json`.
                 if let Ok(o) = Command::new(unzip_program())
                     .args(["-p"])
@@ -2067,12 +2077,12 @@ fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> Vec<u8> {
                     }
                 }
             }
-            if !out.is_empty() {
-                return out;
+            if !out.is_empty() || !results.is_empty() {
+                return (out, results);
             }
         }
         if site.clock.now_ms() >= deadline {
-            return vec![];
+            return (vec![], vec![]);
         }
         site.clock.sleep(5_000);
     }
@@ -2209,6 +2219,25 @@ fn cut_output(into: &Path) -> Vec<u8> {
     std::fs::read(into.join("output.log")).unwrap_or_default()
 }
 
+/// Files as (path relative to the worktree, bytes).
+type Files = Vec<(PathBuf, Vec<u8>)>;
+
+/// The result files of a cut-off artifact read into `into` (what a shard wrote before the cut).
+fn cut_results(into: &Path) -> Files {
+    regular_files(&into.join("results"))
+}
+
+/// Put result files where a local run would have left them.
+fn write_results(cwd: &Path, files: &Files) {
+    for (rel, bytes) in files {
+        let p = cwd.join(rel);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, bytes);
+    }
+}
+
 /// A run that was stopped at the limit (MASON's, or the workflow step's): recorded as timed out
 /// with the output kept and a closing line naming the tests that never finished, so the
 /// failing-names and still-running logic see it as it sees a cut-off run. `kept` is the output
@@ -2219,8 +2248,11 @@ fn record_cut(
     log: &Path,
     rec: &Path,
     kept: &[u8],
+    results: &Files,
     note: &str,
 ) -> Outcome {
+    // What the shards that finished before the cut uploaded stays, for the caller to use (#2857).
+    write_results(&site.cwd, results);
     st.timed_out = true;
     st.code = -1;
     st.signal = 9;
@@ -2490,14 +2522,19 @@ pub fn execute(
                 cancel(site, &st);
                 // The output so far (the workflow uploads it even for a cut-off run), then the
                 // cut-off line naming the tests that never finished.
-                let kept = output_after_cancel(site, &st, &scratch);
+                let (kept, found) = output_after_cancel(site, &st, &scratch);
+                let found = if spec.results_file.is_some() {
+                    found
+                } else {
+                    vec![]
+                };
                 let _ = std::fs::remove_dir_all(&scratch);
                 let note = format!(
                     "(the run was cancelled after its limit of {} s on the runner)",
                     spec.limit.as_secs()
                 );
                 st.timeout_min = Some(step_timeout_min(spec.limit));
-                return Ok(record_cut(site, &mut st, &log, &rec, &kept, &note));
+                return Ok(record_cut(site, &mut st, &log, &rec, &kept, &found, &note));
             }
         } else if github_budget::wait_s().is_some() {
             // GitHub's quota is used up until its reset: whether a runner has the run cannot be
@@ -2625,14 +2662,19 @@ pub fn execute(
                 let _ = std::fs::remove_dir_all(&scratch);
                 return Err(Fail::Environmental(why));
             }
-            Ok(Step::Cut(kept)) => {
+            Ok(Step::Cut(kept, found)) => {
+                let found = if spec.results_file.is_some() {
+                    found
+                } else {
+                    vec![]
+                };
                 let _ = std::fs::remove_dir_all(&scratch);
                 let note = format!(
                     "(the run was cancelled after its limit of {} s on the runner: GitHub stopped the run step at {} min)",
                     spec.limit.as_secs(),
                     step_timeout_min(spec.limit)
                 );
-                return Ok(record_cut(site, &mut st, &log, &rec, &kept, &note));
+                return Ok(record_cut(site, &mut st, &log, &rec, &kept, &found, &note));
             }
             Ok(Step::Parts(got, missing)) => {
                 let _ = std::fs::remove_dir_all(&scratch);
@@ -2874,7 +2916,7 @@ enum Step {
     Parts(Vec<Artifact>, Vec<u32>),
     Fail(String),
     /// The run ended at the workflow step's limit with no `result.json`: its output so far.
-    Cut(Vec<u8>),
+    Cut(Vec<u8>, Files),
 }
 
 /// One look at the run: find it, see whether a runner has it, and when it is over take its
@@ -3020,6 +3062,7 @@ fn poll(
     if !st.shards.is_empty() {
         let (mut got, mut absent) = (vec![], vec![]);
         let mut cut: Vec<(u32, Vec<u8>)> = vec![];
+        let mut cut_files: Files = vec![];
         for k in st.shards.clone() {
             let zip = scratch.join(format!("artifact-{k}.zip"));
             match download(site, st, rec, run.id, &artifact_name(true, k), &zip, now)? {
@@ -3043,7 +3086,10 @@ fn poll(
                     a.shard = k;
                     got.push(a);
                 }
-                Err(e) if e == NO_RESULT_JSON => cut.push((k, cut_output(&into))),
+                Err(e) if e == NO_RESULT_JSON => {
+                    cut_files.extend(cut_results(&into));
+                    cut.push((k, cut_output(&into)))
+                }
                 Err(e) => return Ok(Step::Fail(format!("run {}: shard {k}: {e}", run.url))),
             }
         }
@@ -3054,6 +3100,7 @@ fn poll(
                 // rerun leaves out what they and the cut ones finished (decision 2463).
                 let mut out = vec![];
                 for a in &got {
+                    cut_files.extend(a.results.clone());
                     out.extend(crate::cutrerun::shard_heading(a.shard, true).into_bytes());
                     out.extend(a.output.clone());
                 }
@@ -3061,7 +3108,7 @@ fn poll(
                     out.extend(crate::cutrerun::shard_heading(k, false).into_bytes());
                     out.extend(o);
                 }
-                return Ok(Step::Cut(out));
+                return Ok(Step::Cut(out, cut_files));
             }
             // A runner that was lost or shut down part way (not at the step limit) left output
             // and no result: that shard is a missing one, run again by itself (decision 2463).
@@ -3112,7 +3159,7 @@ fn poll(
             // a timeout, not a run without a result.
             let jobs = fresh_jobs(site, run.id)?;
             if hit_step_limit(&jobs, st.picked_ms, now, limit) {
-                Ok(Step::Cut(cut_output(&into)))
+                Ok(Step::Cut(cut_output(&into), cut_results(&into)))
             } else {
                 Ok(Step::Fail(format!("run {}: {e}", run.url)))
             }
@@ -8692,6 +8739,54 @@ mod tests {
         );
         assert!(!f.output.contains("never finished: holds_one, holds_two"));
         assert_eq!(gh.cancels.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_run_cancelled_at_its_limit_writes_the_result_files_its_artifact_holds() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), HUNG_OUT, 0, Some(("covmap-shard-1.kv", "one")));
+        let gh = FakeGh::new(&r, &zip, Mode::Hung);
+        let s = site(&r, gh.clone(), clock(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let mut sp = spec("x9r");
+        sp.results_file = Some("covmap-shard-*.kv".into());
+        let Outcome::Done(f) = execute(&s, &sp, logs.path(), &|| None, &Grant::test()).unwrap()
+        else {
+            panic!("not done");
+        };
+        assert!(f.timed_out);
+        assert_eq!(
+            std::fs::read_to_string(r.wt.join("covmap-shard-1.kv")).unwrap(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn a_cut_run_writes_the_finished_shards_result_files_into_the_checkout() {
+        let d = tempfile::tempdir().unwrap();
+        let files: Files = vec![
+            (PathBuf::from("covmap-shard-2.kv"), b"two".to_vec()),
+            (PathBuf::from("covmap-shard-5.kv"), b"five".to_vec()),
+        ];
+        write_results(d.path(), &files);
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("covmap-shard-2.kv")).unwrap(),
+            "two"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("covmap-shard-5.kv")).unwrap(),
+            "five"
+        );
+        // What an artifact of a cut shard holds is read from its `results` directory.
+        let into = d.path().join("files-3");
+        std::fs::create_dir_all(into.join("results")).unwrap();
+        std::fs::write(into.join("results/covmap-shard-3.kv"), "three").unwrap();
+        assert_eq!(
+            cut_results(&into),
+            vec![(PathBuf::from("covmap-shard-3.kv"), b"three".to_vec())]
+        );
     }
 
     #[test]
