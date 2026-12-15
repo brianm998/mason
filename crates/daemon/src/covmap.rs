@@ -2143,8 +2143,51 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
 /// How many of the older map's tests no longer hold at `tip` (their functions or files changed):
 /// what a new run would measure again. `None` without a map of this format: all of them.
 fn stale_estimate(repo: &Path, old: Option<&CoverageMap>, tip: &str) -> Option<usize> {
-    use mason_landing::git;
     let old = old.filter(|m| !m.legacy())?;
+    let key = (
+        repo.to_path_buf(),
+        old.commit.clone(),
+        old.made_at,
+        tip.to_string(),
+    );
+    stale_memo(&STALE_MEMO, key, || stale_from_git(repo, old, tip))
+}
+
+type StaleKey = (PathBuf, String, u64, String);
+type StaleMemo = std::sync::Mutex<Vec<(StaleKey, Option<usize>)>>;
+
+/// The last few answers of [`stale_estimate`]. It reads every file the map's tests depend on
+/// from the tip (a `git show` each), and its inputs are two commits and the map made on one of
+/// them, so the same question gets the same answer until the tip or the map moves.
+static STALE_MEMO: StaleMemo = std::sync::Mutex::new(Vec::new());
+
+fn stale_memo(
+    memo: &StaleMemo,
+    key: StaleKey,
+    compute: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    if let Some((_, n)) = memo
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
+        return *n;
+    }
+    let n = compute();
+    // A failed read is not kept: git may answer next time.
+    if n.is_some() {
+        let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= 8 {
+            m.remove(0);
+        }
+        m.push((key, n));
+    }
+    n
+}
+
+fn stale_from_git(repo: &Path, old: &CoverageMap, tip: &str) -> Option<usize> {
+    use mason_landing::git;
     let changed: BTreeSet<String> = git::run(repo, &["diff", "--name-only", &old.commit, tip])
         .ok()?
         .lines()
@@ -2376,6 +2419,49 @@ pub const AMBIENT_MIN_TESTS: usize = 10;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stale_estimate_is_worked_out_once_per_map_and_tip() {
+        let memo: StaleMemo = std::sync::Mutex::new(Vec::new());
+        let key = |tip: &str| {
+            (
+                PathBuf::from("/r"),
+                "old".to_string(),
+                7u64,
+                tip.to_string(),
+            )
+        };
+        let runs = std::cell::Cell::new(0);
+        let ask = |k: StaleKey, n: Option<usize>| {
+            stale_memo(&memo, k, || {
+                runs.set(runs.get() + 1);
+                n
+            })
+        };
+        assert_eq!(ask(key("t1"), Some(3)), Some(3));
+        assert_eq!(
+            ask(key("t1"), Some(9)),
+            Some(3),
+            "same inputs: the first answer"
+        );
+        assert_eq!(runs.get(), 1);
+        assert_eq!(
+            ask(key("t2"), Some(9)),
+            Some(9),
+            "a moved tip is asked again"
+        );
+        assert_eq!(runs.get(), 2);
+        assert_eq!(ask(key("t3"), None), None);
+        assert_eq!(
+            ask(key("t3"), Some(1)),
+            Some(1),
+            "a failed read is not kept"
+        );
+        assert_eq!(runs.get(), 4);
+        let mut other_map = key("t1");
+        other_map.2 = 8;
+        assert_eq!(ask(other_map, Some(5)), Some(5), "a new map is asked again");
+    }
+
     use super::*;
     use crate::covtext::{fn_hashes, residue_hash};
 
