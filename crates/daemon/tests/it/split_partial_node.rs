@@ -97,9 +97,7 @@ fn an_environmental_node_failure_with_nothing_finished_is_still_the_checks() {
         &p,
         "node n1",
         &|_s: &[u32]| Err(Fail::Environmental("node gone".into())),
-        &|_o: &Open, _stop: &(dyn Fn() -> bool + Sync)| {
-            Ok(Outcome::Done(finished(&[3, 4], &[])))
-        },
+        &|_o: &Open, _stop: &(dyn Fn() -> bool + Sync)| Ok(Outcome::Done(finished(&[3, 4], &[]))),
         None,
     );
     assert!(matches!(r, Err(Fail::Environmental(_))));
