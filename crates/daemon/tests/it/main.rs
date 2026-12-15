@@ -370,6 +370,7 @@ mod selftest_output;
 mod serving;
 mod session_sources;
 mod settings;
+mod settings_in_flight;
 mod sidebar_bulk;
 mod single;
 mod skills;
