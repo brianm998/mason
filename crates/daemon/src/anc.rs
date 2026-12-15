@@ -11,7 +11,8 @@
 //! to `git merge-base --is-ancestor` as before.
 
 use mason_landing::git;
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +20,39 @@ type Key = [u8; 20];
 
 /// How many tips keep their ancestor set (about a megabyte each in a repository of tens of
 /// thousands of commits).
-const KEEP: usize = 24;
+const KEEP: usize = 48;
+
+/// Answers kept for ever (ancestry never changes), per (repo, ancestor, tip). Cleared whole
+/// when full: a sweep refills what it needs.
+const MEMO_MAX: usize = 200_000;
+
+/// Most earlier tips tried as the base of a new tip's set before listing its whole history.
+const BASE_TRIES: usize = 6;
+
+type MemoKey = (PathBuf, Key, Key);
+
+/// Answers that cannot change: `true` always; `false` only when the ancestor commit exists
+/// (a commit git lacks today may arrive later).
+static MEMO: Mutex<Option<HashMap<MemoKey, bool>>> = Mutex::new(None);
+
+/// Commits known to exist, per repo, so a `false` answer about them can be kept.
+static EXISTS: Mutex<Option<HashSet<(PathBuf, Key)>>> = Mutex::new(None);
+
+// Git processes started here (read by tests); per thread, so tests running side by side do
+// not count each other's git.
+thread_local! {
+    static GIT_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn git_run(repo: &Path, args: &[&str]) -> Result<String, git::GitError> {
+    GIT_CALLS.with(|c| c.set(c.get() + 1));
+    git::run(repo, args)
+}
+
+fn git_is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
+    GIT_CALLS.with(|c| c.set(c.get() + 1));
+    git::is_ancestor(repo, a, b)
+}
 
 struct Entry {
     repo: PathBuf,
@@ -46,19 +79,65 @@ fn key(s: &str) -> Option<Key> {
 
 /// Whether `a` is an ancestor of `b` (or the same commit), as `git merge-base --is-ancestor`.
 pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
-    let (Some(ka), Some(_)) = (key(a), key(b)) else {
-        return git::is_ancestor(repo, a, b);
+    let (Some(ka), Some(kb)) = (key(a), key(b)) else {
+        return git_is_ancestor(repo, a, b);
     };
-    match ancestors(repo, b) {
-        Some(set) => set.contains(&ka),
-        None => git::is_ancestor(repo, a, b),
+    let mk = (repo.to_path_buf(), ka, kb);
+    if let Some(v) = MEMO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&mk))
+    {
+        return *v;
     }
+    let Some(set) = ancestors(repo, b) else {
+        return git_is_ancestor(repo, a, b);
+    };
+    let ans = set.contains(&ka);
+    if ans || commit_exists(repo, a, ka) {
+        let mut m = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        let m = m.get_or_insert_with(HashMap::new);
+        if m.len() >= MEMO_MAX {
+            m.clear();
+        }
+        m.insert(mk, ans);
+    }
+    ans
+}
+
+/// Whether `a` is a commit this repository has (kept once known).
+fn commit_exists(repo: &Path, a: &str, ka: Key) -> bool {
+    let id = (repo.to_path_buf(), ka);
+    if EXISTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.contains(&id))
+    {
+        return true;
+    }
+    let held = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|e| e.repo == repo && e.set.contains(&ka));
+    if !held && git_run(repo, &["cat-file", "-e", &format!("{a}^{{commit}}")]).is_err() {
+        return false;
+    }
+    let mut ex = EXISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let ex = ex.get_or_insert_with(HashSet::new);
+    if ex.len() >= MEMO_MAX {
+        ex.clear();
+    }
+    ex.insert(id);
+    true
 }
 
 /// Every ancestor of `tip` and `tip` itself, kept; `None` when git cannot list them.
 fn ancestors(repo: &Path, tip: &str) -> Option<Arc<HashSet<Key>>> {
     let tip = tip.to_ascii_lowercase();
-    let newest = {
+    let cands: Vec<(String, Arc<HashSet<Key>>)> = {
         let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = c.iter().position(|e| e.repo == repo && e.tip == tip) {
             let e = c.remove(i);
@@ -66,22 +145,43 @@ fn ancestors(repo: &Path, tip: &str) -> Option<Arc<HashSet<Key>>> {
             c.push(e);
             return Some(set);
         }
-        c.iter()
-            .rev()
-            .find(|e| e.repo == repo)
+        let kt = key(&tip)?;
+        let mut v: Vec<_> = c
+            .iter()
+            .filter(|e| e.repo == repo)
             .map(|e| (e.tip.clone(), e.set.clone()))
+            .collect();
+        // A cached set holding `tip` bounds its history: a base must lie inside it.
+        let above: Option<Arc<HashSet<Key>>> = v
+            .iter()
+            .filter(|(_, s)| s.contains(&kt))
+            .map(|(_, s)| s.clone())
+            .min_by_key(|s| s.len());
+        if let Some(above) = above {
+            v.retain(|(t, _)| key(t).is_some_and(|k| above.contains(&k) && k != kt));
+        }
+        // Largest history first: the fewest commits left to list.
+        v.sort_by_key(|(_, s)| std::cmp::Reverse(s.len()));
+        v
     };
-    // The newest earlier tip this one descends from (the base only moves forward): list just
-    // what is new. Otherwise list the whole history.
-    let set = match newest {
-        Some((old, old_set)) if git::is_ancestor(repo, &old, &tip) => {
-            let out = git::run(repo, &["rev-list", &tip, &format!("^{old}")]).ok()?;
+    // The nearest earlier tip this one descends from: list just what is new. Otherwise list
+    // the whole history.
+    let mut base = None;
+    for (old, old_set) in cands.into_iter().take(BASE_TRIES) {
+        if git_is_ancestor(repo, &old, &tip) {
+            base = Some((old, old_set));
+            break;
+        }
+    }
+    let set = match base {
+        Some((old, old_set)) => {
+            let out = git_run(repo, &["rev-list", &tip, &format!("^{old}")]).ok()?;
             let mut set = (*old_set).clone();
             add_lines(&mut set, &out)?;
             set
         }
-        _ => {
-            let out = git::run(repo, &["rev-list", &tip]).ok()?;
+        None => {
+            let out = git_run(repo, &["rev-list", &tip]).ok()?;
             let mut set = HashSet::new();
             add_lines(&mut set, &out)?;
             set
@@ -106,6 +206,11 @@ fn add_lines(set: &mut HashSet<Key>, out: &str) -> Option<()> {
         set.insert(key(l)?);
     }
     Some(())
+}
+
+#[cfg(test)]
+fn git_calls() -> usize {
+    GIT_CALLS.with(Cell::get)
 }
 
 #[cfg(test)]
@@ -188,5 +293,91 @@ mod tests {
         let e = commit(t.path(), "e");
         assert!(is_ancestor(t.path(), &a, &e));
         assert!(!is_ancestor(t.path(), &b, &e));
+    }
+
+    #[test]
+    fn memo_matches_git_and_repeats_without_git() {
+        let t = repo();
+        let a = commit(t.path(), "a");
+        let b = commit(t.path(), "b");
+        g(t.path(), &["checkout", "-q", "-b", "side", &a]);
+        let s = commit(t.path(), "s");
+        g(t.path(), &["checkout", "-q", "main"]);
+        g(t.path(), &["merge", "-q", "--no-ff", "-m", "m", "side"]);
+        let m = g(t.path(), &["rev-parse", "HEAD"]);
+        let c = commit(t.path(), "c");
+        let none = "0".repeat(40);
+        let all = [&a, &b, &s, &m, &c, &none];
+        let first: Vec<bool> = all
+            .iter()
+            .flat_map(|x| all.iter().map(move |y| (x, y)))
+            .map(|(x, y)| is_ancestor(t.path(), x, y))
+            .collect();
+        for ((x, y), got) in all
+            .iter()
+            .flat_map(|x| all.iter().map(move |y| (x, y)))
+            .zip(&first)
+        {
+            assert_eq!(*got, git::is_ancestor(t.path(), x, y), "{x} {y}");
+        }
+        // Merge side branch: s is under m and c, not under b.
+        assert!(is_ancestor(t.path(), &s, &m) && is_ancestor(t.path(), &s, &c));
+        assert!(!is_ancestor(t.path(), &s, &b));
+        let before = git_calls();
+        let again: Vec<bool> = all
+            .iter()
+            .flat_map(|x| all.iter().map(move |y| (x, y)))
+            .filter(|(x, y)| **x != &none && **y != &none)
+            .map(|(x, y)| is_ancestor(t.path(), x, y))
+            .collect();
+        assert_eq!(again.len(), 25);
+        assert_eq!(git_calls(), before, "repeat sweep started git");
+    }
+
+    #[test]
+    fn many_tips_are_answered_from_nearer_cached_tips() {
+        let t = repo();
+        let mut tips = vec![commit(t.path(), "c0")];
+        for i in 1..10 {
+            tips.push(commit(t.path(), &format!("c{i}")));
+        }
+        // Newest first: every later tip is older than the cached ones, then a sweep repeats.
+        for tip in tips.iter().rev() {
+            for a in &tips {
+                let want = git::is_ancestor(t.path(), a, tip);
+                assert_eq!(is_ancestor(t.path(), a, tip), want);
+            }
+        }
+        let before = git_calls();
+        for tip in &tips {
+            for a in &tips {
+                is_ancestor(t.path(), a, tip);
+            }
+        }
+        assert_eq!(git_calls(), before);
+    }
+
+    #[test]
+    fn a_tip_off_the_newest_reuses_a_nearer_cached_one() {
+        let t = repo();
+        let a = commit(t.path(), "a");
+        let b = commit(t.path(), "b");
+        assert!(is_ancestor(t.path(), &a, &b));
+        g(t.path(), &["checkout", "-q", "-b", "other", &a]);
+        let x = commit(t.path(), "x");
+        // The newest cached tip is `x`'s sibling line: cache `x` last.
+        assert!(is_ancestor(t.path(), &a, &x));
+        assert!(!is_ancestor(t.path(), &b, &x));
+        // `y` descends from `b` (older cached), not from the newest cached tip `x`.
+        g(t.path(), &["checkout", "-q", "main"]);
+        let y = commit(t.path(), "y");
+        let before = git_calls();
+        assert!(is_ancestor(t.path(), &b, &y));
+        assert!(!is_ancestor(t.path(), &x, &y));
+        // Only the new commit was listed, not the whole history: no bare `rev-list y`.
+        let set = ancestors(t.path(), &y).unwrap();
+        assert_eq!(set.len(), 3);
+        assert!(git_calls() > before);
+        assert!(set.contains(&key(&a).unwrap()) && set.contains(&key(&b).unwrap()));
     }
 }
