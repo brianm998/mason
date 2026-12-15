@@ -935,6 +935,7 @@ fn main() {
 
     let d: Daemon = or_die(client::find(&data_dir));
     if cmd == "new" {
+        act_as_owner();
         exit(new::run_real(std::mem::take(&mut a.rest), &d));
     }
     if cmd == "narrowing" {

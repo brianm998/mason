@@ -147,7 +147,7 @@ MASON will not:
 ## `mason new`
 
 ```
-mason new [--root DIR] [--model M] [--account A]
+mason new [--design | --skeleton] [--prompt-file PATH] [--root DIR] [--model M] [--account A]
 mason new --list
 mason new --resume ID
 ```
@@ -166,8 +166,29 @@ when they change. Anything you type is a message to the agent. Commands:
 | `/create` | Create the repository and register the project. |
 | `/tasks` | The proposed starter tasks. |
 | `/approve [keys]` | File the starter tasks (all, or e.g. `1,3`). |
+| `/spec` | Design mode: the spec's state, its problems, and the `STARTUP.md` text when proposed. |
+| `/approve-spec` | Design mode: approve the proposed spec. |
+| `/fallback` | Design mode: give up the spec and make a skeleton (asks to confirm). |
+| `/cancel` | End the session and discard the draft (asks to confirm; leaves the chat). |
+| `/plan` | The planning state, the filed tasks by milestone with their states, and why it failed. |
+| `/retry-plan` | Start the planning session again after it failed. |
 | `/stop` | Stop the agent's turn in flight. |
 | `/quit` | Leave. The session stays open: `mason new --resume <id>`. |
+
+**Choosing the mode.** `--design` and `--skeleton` pick it. With neither, on a terminal, it asks
+"Design it now and start building, or just create a skeleton? [D/s]" (Enter means design); without
+a terminal it is a skeleton.
+
+**The description (design).** One line cannot hold a design, so: `--prompt-file PATH` reads it from
+a file (`-` is standard input; the flag implies `--design`). Otherwise `$VISUAL` or `$EDITOR` opens
+a temporary file with a short header of `#~` lines (what to write: the problem, the approach, the
+open questions); those lines are removed when you save, and an empty result starts nothing. With no
+editor set, it says so and reads lines until one holding only `.`. The text is sent with
+`mode: "design"` as the first message.
+
+In design mode the `spec`, `spec_blocked`, `plan_filed` and `plan_failed` notices are printed in
+words as they arrive (for example "spec proposed ...: /spec to read it, /approve-spec to approve
+it"). `--resume ID` works for design sessions and prints the spec and plan state first.
 
 `--list` shows the open New Project sessions. `--root` names the root the project goes in.
 `--model` and `--account` override the defaults below.
