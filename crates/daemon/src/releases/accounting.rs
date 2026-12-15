@@ -17,16 +17,16 @@
 //! Owner-action tasks (#1694) have no source in this repository yet: `owner_action_tasks`
 //! returns none.
 
-use super::Missing;
 use super::version::config_of;
-use crate::Daemon;
+use super::Missing;
 use crate::config::ProjectCfg;
+use crate::Daemon;
 use mason_core::*;
 use mason_engine::World;
 use mason_landing::git;
 use mason_releases::accounting::{self as acct, Account, Commit, Group, Placement, Pred, Waiter};
-use mason_releases::{Facts, Record, plan};
-use serde_json::{Value, json};
+use mason_releases::{plan, Facts, Record};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -330,6 +330,8 @@ struct GitCache {
     ranges: BTreeMap<RangeKey, (String, Arc<Vec<Commit>>)>,
     /// (repository, resolved range) -> the first task id of each first-parent subject.
     members: BTreeMap<(std::path::PathBuf, String), Arc<Vec<u64>>>,
+    /// (repository, base commit, branch commit) -> the files `base...branch` changes.
+    diffs: BTreeMap<(std::path::PathBuf, String, String), Arc<Vec<String>>>,
 }
 
 /// More than this many entries and the cache starts over (old tags leave stale entries).
@@ -340,7 +342,10 @@ static GIT_CACHE: Mutex<Option<GitCache>> = Mutex::new(None);
 fn with_cache<R>(f: impl FnOnce(&mut GitCache) -> R) -> R {
     let mut g = GIT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let c = g.get_or_insert_with(Default::default);
-    if c.ranges.len() > GIT_CACHE_MAX || c.members.len() > GIT_CACHE_MAX {
+    if c.ranges.len() > GIT_CACHE_MAX
+        || c.members.len() > GIT_CACHE_MAX
+        || c.diffs.len() > GIT_CACHE_MAX
+    {
         *c = GitCache::default();
     }
     f(c)
@@ -560,14 +565,36 @@ fn placement(d: &Daemon, p: &ProjectCfg, t: &Task) -> Placement {
     if !has_branch {
         return Placement::default();
     }
-    let range = format!("{}...{}", p.base_ref(), p.branch(t.id.0));
-    let branch_files = git::run(&p.path, &["diff", "--name-only", &range])
-        .map(|o| o.lines().map(String::from).collect())
-        .unwrap_or_default();
+    let branch_files = branch_files(p, &p.base_ref(), &p.branch(t.id.0));
     Placement {
         files: vec![],
         branch_files,
     }
+}
+
+/// The files `base...branch` changes, kept by the two resolved commits (one `rev-parse`);
+/// empty when the diff cannot be read.
+pub(super) fn branch_files(p: &ProjectCfg, base: &str, branch: &str) -> Vec<String> {
+    let shas = git::run(&p.path, &["rev-parse", base, branch])
+        .ok()
+        .map(|o| o.lines().map(String::from).collect::<Vec<_>>())
+        .filter(|v| v.len() == 2);
+    let key = shas.map(|v| (p.path.clone(), v[0].clone(), v[1].clone()));
+    if let Some(k) = &key {
+        if let Some(v) = with_cache(|c| c.diffs.get(k).cloned()) {
+            return (*v).clone();
+        }
+    }
+    count_log_run(p);
+    let range = format!("{base}...{branch}");
+    let Ok(out) = git::run(&p.path, &["diff", "--name-only", &range]) else {
+        return vec![];
+    };
+    let files: Arc<Vec<String>> = Arc::new(out.lines().map(String::from).collect());
+    if let Some(k) = key {
+        with_cache(|c| c.diffs.insert(k, files.clone()));
+    }
+    (*files).clone()
 }
 
 /// The group a task waits in, if it waits on a person. First match wins.
@@ -804,5 +831,28 @@ mod tests {
         assert_eq!(runs(&p), before);
         assert_eq!(*a, vec![2, 1]);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_repeat_pass_does_not_rerun_the_branch_diff_until_a_tip_moves() {
+        let (_t, p) = repo();
+        sh(&p.path, &["checkout", "-q", "-b", "work"]);
+        land(&p.path, 7);
+        sh(&p.path, &["checkout", "-q", "main"]);
+        let first = branch_files(&p, "main", "work");
+        assert_eq!(first, vec!["f7.txt".to_string()]);
+        let before = runs(&p);
+        for _ in 0..4 {
+            assert_eq!(branch_files(&p, "main", "work"), first);
+        }
+        assert_eq!(runs(&p), before);
+        // The branch moves: read again.
+        sh(&p.path, &["checkout", "-q", "work"]);
+        land(&p.path, 8);
+        sh(&p.path, &["checkout", "-q", "main"]);
+        assert_eq!(branch_files(&p, "main", "work"), ["f7.txt", "f8.txt"]);
+        assert_eq!(runs(&p), before + 1);
+        // A branch that does not exist: no files, no panic.
+        assert!(branch_files(&p, "main", "nope").is_empty());
     }
 }
