@@ -54,18 +54,27 @@ fn a_pause_sets_the_batch_size_and_suspends_whole_every_until_it_ends() {
     let t: Vec<TaskId> = (0..2)
         .map(|i| w.task(&format!("t{i}"), &[(&format!("x/{i}.txt"), "1")]))
         .collect();
-    wait_for("a batch of two", 120, || {
+    let formed = || {
         w.d.store
             .batches(Some("scratch"), 10)
             .unwrap()
-            .iter()
-            .any(|b| b.tasks.split(',').count() == 2 && b.note.contains("testing paused"))
-    });
-    let b = w.d.store.batches(Some("scratch"), 10).unwrap();
-    assert!(
-        b[0].note.contains("batches of 2, whole runs paused"),
-        "{b:?}"
+            .into_iter()
+            .find(|b| b.tasks.split(',').count() == 2 && b.note.contains("testing paused"))
+    };
+    wait_for_reporting(
+        "a batch of two",
+        120,
+        || formed().is_some(),
+        || {
+            format!(
+                "{:?} queued {:?}",
+                w.d.store.batches(Some("scratch"), 10),
+                w.d.landing().queued(pid(&w))
+            )
+        },
     );
+    let b = formed().unwrap();
+    assert!(b.note.contains("batches of 2, whole runs paused"), "{b:?}");
     let _ = t;
 
     // Ending it brings the file's rule back.
