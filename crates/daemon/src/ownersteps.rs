@@ -232,6 +232,28 @@ pub fn gh_without_repo(steps: &[OwnerStep]) -> Vec<String> {
         .collect()
 }
 
+/// Steps that cannot run on this Mac as written (see [`card::step_env_gaps`]); the project's
+/// checkout is the task's project path.
+pub fn env_problems(
+    d: &Daemon,
+    task: Option<TaskId>,
+    steps: &[OwnerStep],
+    at: &str,
+) -> Vec<String> {
+    let checkout = task.and_then(|t| {
+        let w = d.world().ok()?;
+        let p = d.project(w.tasks.get(&t)?.project)?;
+        Some(p.path.display().to_string())
+    });
+    let exists = |p: &str| std::path::Path::new(p).is_dir();
+    let env = card::StepEnv {
+        coordinator_only: crate::place::coordinator_only(d),
+        checkout: checkout.as_deref(),
+        dir_exists: &exists,
+    };
+    card::step_env_gaps(steps, &env, at)
+}
+
 /// Have `contract` check each `owner_steps` host against the registered nodes.
 pub fn attach_hosts(contract: &mason_adapter_api::ContractHandle, d: &Arc<Daemon>) {
     attach_hosts_for(contract, d, None)
@@ -247,6 +269,9 @@ pub fn attach_hosts_for(
     contract.set_steps_hook(Arc::new(move |steps| {
         // A `gh` command that names no repository only works inside the project's checkout.
         let mut problems = gh_without_repo(steps);
+        if let Some(d) = weak.upgrade() {
+            problems.extend(env_problems(&d, task, steps, "steps"));
+        }
         if let Some(task) = task {
             problems.extend(
                 weak.upgrade()
@@ -544,6 +569,9 @@ pub fn revise(d: &Arc<Daemon>, session: u64, args: &Value) -> Result<String, Str
     let nodes = node_names(d);
     problems.extend(card::unknown_hosts(&steps, &nodes, "steps"));
     problems.extend(card::node_step_gaps(&steps, &nodes, "steps"));
+    if problems.is_empty() {
+        problems.extend(env_problems(d, Some(task), &steps, "steps"));
+    }
     if problems.is_empty() {
         problems.extend(ensure_branch(d, task, &steps));
     }

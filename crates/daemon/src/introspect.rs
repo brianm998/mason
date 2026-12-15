@@ -183,7 +183,7 @@ impl ProjectCfg {
 /// What the daemon remembers between ticks.
 #[derive(Default)]
 pub struct Runtime {
-    pub(crate) running: Mutex<BTreeSet<String>>,
+    pub running: Mutex<BTreeSet<String>>,
     /// Tasks whose shadow routing comparison was logged (task 2102).
     pub(crate) shadow_seen: Mutex<BTreeSet<u64>>,
     /// The last cycle's summary, for the Health page.
@@ -361,7 +361,7 @@ enum Job {
     Schedule(String, String),
 }
 
-pub(crate) fn claim(d: &Daemon, name: &str) -> bool {
+pub fn claim(d: &Daemon, name: &str) -> bool {
     d.intro
         .running
         .lock()
@@ -409,6 +409,16 @@ pub fn run_now(d: &Arc<Daemon>, name: &str) -> Result<String, String> {
 
 /// As [`run_now`]; `force` makes a full-test schedule start whatever the record says.
 pub fn run_now_forced(d: &Arc<Daemon>, name: &str, force: bool) -> Result<String, String> {
+    run_now_as(d, name, mason_core::full_test::MANUAL, force)
+}
+
+/// As [`run_now_forced`] with the trigger a full-test schedule records named.
+pub fn run_now_as(
+    d: &Arc<Daemon>,
+    name: &str,
+    trigger: &str,
+    force: bool,
+) -> Result<String, String> {
     if name == crate::review::ROW {
         return crate::review::file(d, now_ms()).map(|t| format!("review task #{} filed", t.0));
     }
@@ -441,10 +451,7 @@ pub fn run_now_forced(d: &Arc<Daemon>, name: &str, force: bool) -> Result<String
         .triggers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            name.to_string(),
-            (mason_core::full_test::MANUAL.into(), force),
-        );
+        .insert(name.to_string(), (trigger.into(), force));
     let said = run_job(d, name, &job);
     d.intro
         .running
@@ -1267,7 +1274,7 @@ pub fn review_body(d: &Daemon, since: u64, now: u64, max_proposals: u32) -> Stri
          For MASON's own project write `body` in the format of CLAUDE.md \"Filing tasks\": one paragraph on the problem; \
          **Cause** with file:line on `origin/develop` (read it with `git show origin/develop:<path>`, not from the worktree); \
          **Change**; **Coordinate**; **Trust** (paths in `PROTECTED`, `crates/daemon/src/protect.rs`); **Tests** (no timing assertions); \
-         **Exit test**; then the \"How to work in this repository\" footer, copied from an existing task (`mason task show 54`). \
+         **Exit test** (the cargo tests that prove it, named; a script only for what a cargo test cannot do); then the \"How to work in this repository\" footer, copied from `.mason/task-footer.md`. \
          For another project use that project's own task format, with no footer. The owner approves each one before anything runs. \
          At most {max_proposals} findings are filed per review, in the order you write them: put the most important first.\n\n\
          ## The result\n\

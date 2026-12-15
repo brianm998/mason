@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 
 pub use codec::{
@@ -840,6 +840,80 @@ struct Shared {
     open_debts: Mutex<Option<(u64, Arc<OpenDebtSnapshot>)>>,
     /// How many times the table was read for it (a test's count).
     open_debt_reads: AtomicU64,
+    /// The world as of the last commit, published by the writer after each one. `world()`
+    /// reads it and never queues behind the writer.
+    published: RwLock<Option<Arc<World>>>,
+}
+
+impl Shared {
+    fn publish(&self, w: &Arc<World>) {
+        *self.published.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(w));
+    }
+}
+
+/// How many read connections the store keeps.
+const READERS: usize = 3;
+
+/// A small pool of read-only connections, so reads wait only when all of them are busy.
+struct ReaderPool {
+    free: Mutex<Vec<Connection>>,
+    cv: std::sync::Condvar,
+}
+
+struct ReaderGuard<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl std::ops::Deref for ReaderGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("connection held")
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            self.pool
+                .free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(c);
+            self.pool.cv.notify_one();
+        }
+    }
+}
+
+impl ReaderPool {
+    fn open(path: &Path, n: usize) -> Result<ReaderPool, StoreError> {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            let c = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            c.pragma_update(None, "busy_timeout", 5000)?;
+            v.push(c);
+        }
+        Ok(ReaderPool {
+            free: Mutex::new(v),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn get(&self) -> ReaderGuard<'_> {
+        let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(c) = g.pop() {
+                return ReaderGuard {
+                    pool: self,
+                    conn: Some(c),
+                };
+            }
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 fn is_sqlite_full(e: &StoreError) -> bool {
@@ -852,7 +926,6 @@ fn is_sqlite_full(e: &StoreError) -> bool {
 
 enum Cmd {
     Append(Event, u64, Sender<Result<Appended, StoreError>>),
-    World(Sender<Arc<World>>),
     Rebuild(Sender<Result<Arc<World>, StoreError>>),
     Bug(u64, String, String, Sender<Result<(), StoreError>>),
     /// Run a write on the writer thread, so there is still only one writer.
@@ -864,7 +937,7 @@ pub struct Store {
     tx: Sender<Cmd>,
     /// Events the start-up reduced to build the world (the tail after a snapshot, or all).
     replayed: u64,
-    reader: Mutex<Connection>,
+    reader: ReaderPool,
     writer: Option<JoinHandle<()>>,
     path: PathBuf,
     shared: Arc<Shared>,
@@ -1360,14 +1433,12 @@ fn writer_run(
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Shutdown => break,
-            Cmd::World(reply) => {
-                let _ = reply.send(Arc::clone(&world));
-            }
             Cmd::Rebuild(reply) => {
                 shared.replays.fetch_add(1, Ordering::SeqCst);
                 let r = rebuild(&mut conn);
                 if let Ok(w) = &r {
                     world = Arc::clone(w);
+                    shared.publish(&world);
                 }
                 let _ = reply.send(r);
             }
@@ -1384,6 +1455,10 @@ fn writer_run(
             }
             Cmd::Append(ev, now_ms, reply) => {
                 let r = append_one(&mut conn, &mut world, &mut kinds, &ev);
+                // Published before the reply, so a caller whose append returned reads it.
+                if r.is_ok() {
+                    shared.publish(&world);
+                }
                 // After the commit, outside the append's transaction: a snapshot is a cache,
                 // so nothing it does can fail or undo the append.
                 if let Ok(a) = &r {
@@ -1534,11 +1609,8 @@ impl Store {
             }
         };
         let newest = snapshot_if_due(&conn, &world, last, newest, every);
-        let reader = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        reader.pragma_update(None, "busy_timeout", 5000)?;
+        let reader = ReaderPool::open(&path, READERS)?;
+        shared.publish(&world);
         let (tx, rx) = channel();
         let writer = std::thread::Builder::new()
             .name("mason-store-writer".into())
@@ -1550,7 +1622,7 @@ impl Store {
         Ok(Store {
             tx,
             replayed,
-            reader: Mutex::new(reader),
+            reader,
             writer: Some(writer),
             path,
             shared,
@@ -1639,13 +1711,13 @@ impl Store {
     /// Events with `seq > after`, oldest first. A client resumes from the
     /// last sequence number it saw.
     pub fn read_since(&self, after: u64, limit: usize) -> Result<Vec<StoredEvent>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         read_events(&conn, after, limit)
     }
 
     /// The `WaitStarted` and `WaitEnded` events at or after `at_ms`, oldest first.
     pub fn wait_events_since(&self, at_ms: u64) -> Result<Vec<Event>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         let mut st = conn.prepare(
             "SELECT at, kind, payload FROM events
              WHERE kind IN ('wait_started', 'wait_ended') AND at >= ?1 ORDER BY seq",
@@ -1670,7 +1742,7 @@ impl Store {
 
     /// The release outcome and visibility events at or after `at_ms`, oldest first.
     pub fn release_events_since(&self, at_ms: u64) -> Result<Vec<Event>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         let mut st = conn.prepare(
             "SELECT at, kind, payload FROM events
              WHERE kind IN ('release_outcome_recorded', 'release_visibility_changed')
@@ -1695,17 +1767,25 @@ impl Store {
     }
 
     pub fn last_seq(&self) -> Result<u64, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         last_seq(&conn)
     }
 
     /// The current in-memory world, as the writer sees it.
     pub fn world(&self) -> Result<Arc<World>, StoreError> {
-        let (rtx, rrx) = channel();
-        self.tx
-            .send(Cmd::World(rtx))
-            .map_err(|_| StoreError::WriterGone)?;
-        rrx.recv().map_err(|_| StoreError::WriterGone)
+        self.shared
+            .published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(StoreError::WriterGone)
+    }
+
+    /// Hold `n` read connections at once and run `f` (tests).
+    #[cfg(test)]
+    fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        let g = self.reader.get();
+        f(&g)
     }
 
     /// Rebuild every projection from the log.
@@ -1760,7 +1840,7 @@ impl Store {
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         f(&conn).map_err(StoreError::from)
     }
 
@@ -8034,7 +8114,7 @@ impl Store {
 
     /// Bugs filed so far: `(at_ms, kind, detail)`, oldest first.
     pub fn bugs(&self) -> Result<Vec<(u64, String, String)>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         let mut st = conn.prepare("SELECT at, kind, detail FROM bugs ORDER BY id")?;
         let rows = st.query_map([], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?))
@@ -8045,7 +8125,7 @@ impl Store {
 
     /// Bugs filed at or after `since_ms`: `(at_ms, kind, detail)`, oldest first.
     pub fn bugs_since(&self, since_ms: u64) -> Result<Vec<(u64, String, String)>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         let mut st =
             conn.prepare("SELECT at, kind, detail FROM bugs WHERE at >= ?1 ORDER BY id")?;
         let rows = st.query_map(params![since_ms as i64], |r| {
@@ -8057,7 +8137,7 @@ impl Store {
 
     /// The projection tables as sorted text lines, for tests and diagnostics.
     pub fn projection_dump(&self) -> Result<Vec<String>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         dump_db(&conn)
     }
 
@@ -8384,5 +8464,64 @@ mod diff_tests {
         let d = dump_diff(&want, &all, 5);
         assert!(d.contains("1000 differing"), "{d}");
         assert!(d.len() < 2000, "{}", d.len());
+    }
+}
+
+#[cfg(test)]
+mod published_world_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn open() -> (tempfile::TempDir, Store) {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path().join("store.db")).unwrap();
+        (d, s)
+    }
+
+    #[test]
+    fn world_returns_while_the_writer_is_blocked() {
+        let (_d, s) = open();
+        let held = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (h, r) = (Arc::clone(&held), Arc::clone(&release));
+        // Run on the writer thread from another thread: the write call waits for its result.
+        let s = Arc::new(s);
+        let s2 = Arc::clone(&s);
+        let t = std::thread::spawn(move || {
+            s2.write(move |_| {
+                h.wait();
+                r.wait();
+                Ok(())
+            })
+            .unwrap();
+        });
+        held.wait();
+        // The writer is inside the injected write: world() must not queue behind it.
+        let w = s.world().unwrap();
+        let _ = w.tasks.len();
+        release.wait();
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn two_readers_hold_a_connection_at_once() {
+        let (_d, s) = open();
+        let s = Arc::new(s);
+        let both = Arc::new(Barrier::new(2));
+        let ts: Vec<_> = (0..2)
+            .map(|_| {
+                let (s, b) = (Arc::clone(&s), Arc::clone(&both));
+                std::thread::spawn(move || {
+                    s.with_reader(|c| {
+                        // Reached only when both threads are inside a read at once.
+                        b.wait();
+                        last_seq(c).unwrap();
+                    })
+                })
+            })
+            .collect();
+        for t in ts {
+            t.join().unwrap();
+        }
     }
 }
