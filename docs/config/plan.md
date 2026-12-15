@@ -5,6 +5,13 @@ Data: `docs/config/census.tsv`, 510 rows (273 config rows of the pub structs in
 `crates/daemon/src/config.rs`, 237 `MASON_*` names found in .rs, .sh, .py, .yml, .toml files).
 Made by `docs/config/config-census.py` (`python3 -I`; `--check` tells what is missing). The
 script lives under docs/config/, not scripts/, because `scripts/*.py` is PROTECTED.
+Columns: `name kind "read at" "set by" default affects "stated reason" proposal`. `read at` lists
+files only, never `path:line` (production files first, then tests, each file once, joined by
+", "; the reads, or the sets when nothing reads it). A line number moves whenever anything above it
+changes, so a line-bearing census rewrote dozens of rows and conflicted nearly every pair of task
+branches (landing batch #1590 sent back 19 of 32). A row now changes only when a name, its kind,
+its files or its doc text change, and rows stay sorted (config rows in file order, then
+variables by name).
 This task changes no behaviour. Rows whose stated reason says "checked by hand": **80** (the
 script's HAND tables plus the DaemonConfig fields, which have no TOML key). Every other row's
 `affects` and `proposal` is a keyword guess. 154 rows state "none found" as their reason.
