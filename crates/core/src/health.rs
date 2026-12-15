@@ -176,6 +176,12 @@ pub struct TaskFact {
     /// The step is parked on a provider its owner paused: the full wait text
     /// (`waiting for <account>: paused by …`). Nothing is stuck; the owner lifts the pause.
     pub provider_pause: Option<String>,
+    /// A test step parked for the owner's approval of a gated diff: `<short sha> before its
+    /// tests: <why>`. It cannot progress until the owner acts, so it is no stuck:task.
+    pub hold_on: Option<String>,
+    /// The step waits for a slot that can never be granted (`can never start here: ...`): an
+    /// operator config change ends it, so it is no stuck:task.
+    pub never_starts: Option<String>,
 }
 
 /// The account of a wait text that names a provider pause (`waiting for <account>: paused by …`).
@@ -583,6 +589,36 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             ));
             continue;
         }
+        if let Some(text) = &t.hold_on {
+            out.push(f(
+                format!("wait-owner:{}", t.id),
+                "wait",
+                Severity::Note,
+                format!(
+                    "#{} is {} and waits on your approval of {text}; nothing runs until it is approved",
+                    t.id, t.state
+                ),
+                vec![format!(
+                    "no progress for {} min, not counted as silent or stuck",
+                    mins(t.silent_ms)
+                )],
+            ));
+        }
+        if let Some(text) = &t.never_starts {
+            out.push(f(
+                format!("wait-never:{}", t.id),
+                "wait",
+                Severity::Note,
+                format!(
+                    "#{} is {} and waits on a slot that {text}; a config change ends it",
+                    t.id, t.state
+                ),
+                vec![format!(
+                    "no progress for {} min, not counted as stuck",
+                    mins(t.silent_ms)
+                )],
+            ));
+        }
         if let Some((what, ms)) = &t.waiting {
             if *ms > l.wait_ms {
                 // The work ahead of this task, and the whole queue (for the aged-wait note).
@@ -775,6 +811,8 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 && !t.grant_wait
                 && !frozen
                 && !t.queued_to_land
+                && t.hold_on.is_none()
+                && t.never_starts.is_none()
             {
                 let (usual, why) = match t.typical_hi_ms {
                     Some(hi) => (
@@ -1278,6 +1316,8 @@ mod tests {
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
+            hold_on: None,
+            never_starts: None,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
             tasks: vec![t],
@@ -1337,6 +1377,8 @@ mod tests {
                 suites_running: false,
                 ci_progress_ms: 0,
                 provider_pause: None,
+                hold_on: None,
+                never_starts: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1455,6 +1497,8 @@ mod tests {
                 suites_running: false,
                 ci_progress_ms: 0,
                 provider_pause: None,
+                hold_on: None,
+                never_starts: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1511,6 +1555,8 @@ mod tests {
                 suites_running: false,
                 ci_progress_ms: 0,
                 provider_pause: None,
+                hold_on: None,
+                never_starts: None,
             }],
             load_pct: Some(40),
             ..Default::default()
@@ -1539,6 +1585,8 @@ mod tests {
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
+            hold_on: None,
+            never_starts: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1608,6 +1656,45 @@ mod tests {
         assert!(host(false, false));
         // One granted, silent run plus one waiting request: still reported.
         assert!(host(true, false));
+    }
+
+    #[test]
+    fn a_step_waiting_for_owner_approval_or_a_zero_slot_is_a_wait_note_not_stuck() {
+        let mk = |hold_on: Option<&str>, never: Option<&str>| Facts {
+            tasks: vec![TaskFact {
+                id: 9,
+                state: "testing".into(),
+                is_step: true,
+                in_state_ms: 10 * H,
+                silent_ms: 10 * H,
+                hold_on: hold_on.map(String::from),
+                never_starts: never.map(String::from),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let none = judge(&mk(None, None), &l());
+        assert!(keys(&none).contains(&"stuck:task:9".to_string()));
+        let held = judge(
+            &mk(Some("d11ad6d2da before its tests: touches .mason"), None),
+            &l(),
+        );
+        assert!(!keys(&held).iter().any(|k| k.starts_with("stuck:task:9")));
+        let n = held.iter().find(|f| f.category == "wait").expect("wait note");
+        assert_eq!(n.severity, Severity::Note);
+        assert!(
+            n.summary.contains("your approval of d11ad6d2da"),
+            "{}",
+            n.summary
+        );
+        let never = judge(
+            &mk(None, Some("can never start here: test-suite limit is 0")),
+            &l(),
+        );
+        assert!(!keys(&never).iter().any(|k| k.starts_with("stuck:task:9")));
+        assert!(never
+            .iter()
+            .any(|f| f.category == "wait" && f.summary.contains("can never start here")));
     }
 
     #[test]
@@ -1749,6 +1836,8 @@ mod tests {
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
+            hold_on: None,
+            never_starts: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1792,6 +1881,8 @@ mod tests {
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
+            hold_on: None,
+            never_starts: None,
         };
         let x = |t: &TaskFact| Facts {
             tasks: vec![t.clone()],
@@ -2069,6 +2160,8 @@ mod tests {
             suites_running: false,
             ci_progress_ms: 0,
             provider_pause: None,
+            hold_on: None,
+            never_starts: None,
         }
     }
 
