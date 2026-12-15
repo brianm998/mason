@@ -94,6 +94,9 @@ impl AntigravityAdapter {
         }
         if let Some(s) = spec.contract.as_ref().and_then(|c| c.sock()) {
             env.insert("MASON_CONTRACT_SOCK".into(), json!(s.display().to_string()));
+            if let Some(t) = spec.contract.as_ref().and_then(|c| c.token()) {
+                env.insert("MASON_CONTRACT_TOKEN".into(), json!(t));
+            }
         }
         let text = json!({"mcpServers": {"mason": {
             "command": self.mcp_bin.display().to_string(),
@@ -158,7 +161,15 @@ impl AntigravityAdapter {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(AdapterError::Spawn)?;
         }
-        std::fs::write(&path, text).map_err(AdapterError::Spawn)?;
+        // The config holds the session's contract token: the owner alone reads it.
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        mason_platform::fs::owner_only(&mut o);
+        {
+            use std::io::Write;
+            let mut f = o.open(&path).map_err(AdapterError::Spawn)?;
+            f.write_all(text.as_bytes()).map_err(AdapterError::Spawn)?;
+        }
         let cmd = crate::sandbox::apply(cmd, self.sandbox.as_ref())?;
         launch_process(self.host.as_ref(), cmd, &spec, Dialect::Antigravity)
     }

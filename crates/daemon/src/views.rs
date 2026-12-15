@@ -7,6 +7,7 @@
 
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card;
+use mason_core::landing_step::{self, place, steps_view, StepId};
 use mason_core::owner_action::OWNER_ACTION_WAIT;
 use mason_core::*;
 use mason_engine::World;
@@ -2333,13 +2334,15 @@ impl<'a> Ctx<'a> {
                 c.mode = m.clone();
             }
         }
+        // A batch in its post-land tier has a finished row but still holds its slot: live.
+        let open_step: Vec<u64> = self.d.store.batches_with_open_step().unwrap_or_default();
         let live: std::collections::BTreeSet<u64> = self
             .d
             .store
             .batches(None, 200)
             .unwrap_or_default()
             .iter()
-            .filter(|b| b.finished_at.is_none())
+            .filter(|b| b.finished_at.is_none() || open_step.contains(&b.id))
             .map(|b| b.id)
             .collect();
         let mut histories = std::collections::HashMap::new();
@@ -2445,6 +2448,29 @@ impl<'a> Ctx<'a> {
         } else {
             vec![]
         };
+        let entries =
+            crate::landing::step_entries(&self.d.store.batch_steps(b.id).unwrap_or_default());
+        let views = steps_view(&entries);
+        let waiting = if self
+            .d
+            .store
+            .freezes()
+            .unwrap_or_default()
+            .iter()
+            .any(|f| f.project == b.project)
+        {
+            "the freeze on landing".to_string()
+        } else {
+            self.d
+                .landing
+                .ci
+                .get(b.id)
+                .map(|c| crate::batch_ci::to_proto(&c))
+                .filter(|c| matches!(c.state.as_str(), "queued" | "running"))
+                .map(|c| format!("CI {}", c.state))
+                .unwrap_or_default()
+        };
+        let current_step = current_step(&entries, &views, waiting);
         let line = BatchLine {
             id: b.id,
             project: b.project.clone(),
@@ -2469,6 +2495,8 @@ impl<'a> Ctx<'a> {
             last_progress_ms: info.last_progress_ms,
             github_links,
             pr_url,
+            current_step,
+            steps: step_lines(&views, &entries),
         };
         if open {
             crate::github_links::check_batch(&base, &line);
@@ -2527,7 +2555,10 @@ impl<'a> Ctx<'a> {
                 in_flight,
             )
         });
-        describe_batch(b, h, live.as_ref(), frozen, &held, self.now)
+        let forming = (b.phase == "forming" && b.finished_at.is_none())
+            .then(|| self.d.landing().forming_of(b.id))
+            .flatten();
+        describe_batch_with(b, h, live.as_ref(), frozen, &held, self.now, forming)
     }
 
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
@@ -2553,6 +2584,10 @@ impl<'a> Ctx<'a> {
             let mut seen = std::collections::BTreeSet::new();
             for b in &live {
                 let (index, phase) = batch_phase(&b.phase);
+                let entries = crate::landing::step_entries(
+                    &self.d.store.batch_steps(b.id).unwrap_or_default(),
+                );
+                let step = landing_step::current(&entries).map_or(StepId::Forming, |e| e.step);
                 let ci = self
                     .d
                     .landing
@@ -2575,6 +2610,8 @@ impl<'a> Ctx<'a> {
                         batch: b.id,
                         phase: phase.into(),
                         phase_index: index,
+                        step_id: step.id().into(),
+                        step_name: step.name().into(),
                         phase_total: LANDING_PHASES,
                         phase_ms: self.now.saturating_sub(b.at),
                         standing: held_standing(
@@ -2606,6 +2643,8 @@ impl<'a> Ctx<'a> {
                     title: t.title.clone(),
                     project: p.id.clone(),
                     status: "queued".into(),
+                    step_id: StepId::Queued.id().into(),
+                    step_name: StepId::Queued.name().into(),
                     allowed_actions: vec!["land_now".into()],
                     position,
                     why: with_update_hold(
@@ -2871,7 +2910,14 @@ impl<'a> Ctx<'a> {
         let Ok(Some(b)) = self.d.store.batch(id) else {
             return BatchDetail::default();
         };
-        let live: std::collections::BTreeSet<u64> = if b.finished_at.is_none() {
+        let live: std::collections::BTreeSet<u64> = if b.finished_at.is_none()
+            || self
+                .d
+                .store
+                .batches_with_open_step()
+                .unwrap_or_default()
+                .contains(&b.id)
+        {
             [b.id].into()
         } else {
             Default::default()
@@ -2915,7 +2961,18 @@ impl<'a> Ctx<'a> {
         } else {
             (line.state_text.clone(), line.phase_ms)
         };
+        let resolver_runs = crate::conflictagent::batch_runs(&self.d.cfg.data_dir, id)
+            .into_iter()
+            .map(|r| ResolverRunDetail {
+                task: r.task,
+                files: r.files,
+                outcome: r.outcome,
+                ms: r.ms,
+                parallel: r.parallel,
+            })
+            .collect();
         BatchDetail {
+            resolver_runs,
             started_ms: b.at,
             finished_ms: b.finished_at.unwrap_or(0),
             base_tip: b.base_tip.clone(),
@@ -2943,6 +3000,9 @@ impl<'a> Ctx<'a> {
             github_links: line.github_links.clone(),
             batch: Some(line),
             found: true,
+            steps: detail_steps(&crate::landing::step_entries(
+                &self.d.store.batch_steps(id).unwrap_or_default(),
+            )),
         }
     }
 
@@ -3740,6 +3800,7 @@ fn entered_phase(b: &mason_store::BatchRow, h: &PhaseHistory) -> u64 {
 
 /// [`BatchInfo`] of a batch from its row, its project's phase history and what its runs say.
 /// Pure but for the clock text of a stuck reason.
+#[cfg(test)]
 fn describe_batch(
     b: &mason_store::BatchRow,
     h: &PhaseHistory,
@@ -3748,6 +3809,21 @@ fn describe_batch(
     held: &[mason_store::HeldBackRow],
     now: u64,
 ) -> BatchInfo {
+    describe_batch_with(b, h, live, frozen, held, now, None)
+}
+
+/// [`describe_batch`] with how far a forming batch's assembly has got: its words, and when it
+/// last merged or resolved something. A forming batch is stuck when nothing has happened for
+/// the limit, not when the phase as a whole is long (task 2818).
+fn describe_batch_with(
+    b: &mason_store::BatchRow,
+    h: &PhaseHistory,
+    live: Option<&crate::batch_progress::Live>,
+    frozen: bool,
+    held: &[mason_store::HeldBackRow],
+    now: u64,
+    forming: Option<(String, u64)>,
+) -> BatchInfo {
     let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
     let phase_ms = now.saturating_sub(entered_phase(b, h));
     let typical_ms = (!has_run_to_watch(&b.phase))
@@ -3755,7 +3831,11 @@ fn describe_batch(
         .flatten();
     let (landed, parked) = (ids(&b.landed), ids(&b.parked));
     let all = ids(&b.tasks);
-    let state = batch_state(&BatchFacts {
+    // With progress to go by, the time that counts is the time since it last moved.
+    let quiet_ms = forming
+        .as_ref()
+        .map_or(phase_ms, |(_, at)| now.saturating_sub(*at));
+    let mut state = batch_state(&BatchFacts {
         phase: &b.phase,
         note: &b.note,
         round: b.round,
@@ -3765,12 +3845,16 @@ fn describe_batch(
             .count(),
         landed: &landed,
         parked: &parked,
-        phase_ms,
+        phase_ms: quiet_ms,
         typical_ms,
         frozen,
         run: live,
         now,
     });
+    if let Some((words, _)) = &forming {
+        state.text = format!("{}: {words}", state.text);
+        state.phase_words = state.text.clone();
+    }
     let members = all
         .iter()
         .map(|t| BatchMember {
@@ -3897,6 +3981,8 @@ fn member_standing(phase: &str, task: u64, landed: &[u64], parked: &[u64]) -> St
             "fixing" => "fixing forward",
             "promoting" => "pushing",
             "landed" => "landed",
+            "yielded" => "yielded",
+            "abandoned" => "abandoned",
             _ => "forming",
         }
         .into()
@@ -3965,10 +4051,18 @@ fn batch_state(f: &BatchFacts) -> BatchState {
     if let Some(run) = f.run.filter(|_| has_run_to_watch(f.phase)) {
         warns.extend(run.warnings.iter().cloned());
     }
-    if f.frozen && !matches!(f.phase, "landed" | "parked" | "failed" | "abandoned") {
+    if f.frozen
+        && !matches!(
+            f.phase,
+            "landed" | "parked" | "failed" | "abandoned" | "yielded"
+        )
+    {
         stuck.push("the project is frozen".into());
     }
-    let live = !matches!(f.phase, "landed" | "parked" | "failed" | "abandoned");
+    let live = !matches!(
+        f.phase,
+        "landed" | "parked" | "failed" | "abandoned" | "yielded"
+    );
     match f.run.filter(|_| has_run_to_watch(f.phase)) {
         Some(run) => {
             let quiet = f.now.saturating_sub(run.last_progress_ms);
@@ -4037,6 +4131,88 @@ fn batch_state(f: &BatchFacts) -> BatchState {
     }
 }
 
+/// The landing step the batch is in now, with its place among the batch's steps (#2657).
+fn current_step(
+    entries: &[landing_step::Entry],
+    views: &[landing_step::StepView],
+    waiting: String,
+) -> Option<BatchCurrentStep> {
+    let cur = landing_step::current(entries)?;
+    let (index, total) = place(views, cur.step)?;
+    Some(BatchCurrentStep {
+        id: cur.step.id().into(),
+        name: cur.step.name().into(),
+        index,
+        total,
+        round: cur.round as u32,
+        entered_ms: cur.entered_ms,
+        waiting,
+    })
+}
+
+/// A batch's current step and its steps, from its store rows (#2657): what `GET /landing`
+/// and `mason landing` print.
+pub(crate) fn step_report(
+    entries: &[landing_step::Entry],
+) -> (Option<BatchCurrentStep>, Vec<BatchStep>) {
+    let views = steps_view(entries);
+    (
+        current_step(entries, &views, String::new()),
+        step_lines(&views, entries),
+    )
+}
+
+/// The batch's steps as the protocol carries them: one per planned or entered step.
+fn step_lines(views: &[landing_step::StepView], entries: &[landing_step::Entry]) -> Vec<BatchStep> {
+    views
+        .iter()
+        .map(|v| BatchStep {
+            id: v.step.id().into(),
+            name: v.step.name().into(),
+            state: v.state.word().into(),
+            entered_ms: v.entered_ms,
+            left_ms: v.left_ms,
+            round: v.round as u32,
+            outcome: entries
+                .iter()
+                .rfind(|e| e.step == v.step && e.outcome != landing_step::SKIPPED)
+                .filter(|e| e.left_ms.is_some())
+                .map(|e| e.outcome.clone())
+                .filter(|o| o != "done" && o != "failed")
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Every step entry of a batch, every round's, as the batch page lists them.
+fn detail_steps(entries: &[landing_step::Entry]) -> Vec<BatchStep> {
+    entries
+        .iter()
+        .map(|e| BatchStep {
+            id: e.step.id().into(),
+            name: e.step.name().into(),
+            state: if e.outcome == landing_step::SKIPPED {
+                "skipped"
+            } else if e.left_ms.is_none() {
+                "current"
+            } else if e.outcome == "failed" || e.outcome == landing_step::INTERRUPTED {
+                "failed"
+            } else {
+                "done"
+            }
+            .into(),
+            entered_ms: e.entered_ms,
+            left_ms: e.left_ms.unwrap_or(0),
+            round: e.round as u32,
+            outcome: if matches!(e.outcome.as_str(), "done" | "failed" | "") {
+                String::new()
+            } else {
+                e.outcome.clone()
+            },
+        })
+        .collect()
+}
+
 /// Phases a batch goes through while landing: forming, integrating, running suites, landing.
 const LANDING_PHASES: u32 = 4;
 
@@ -4048,6 +4224,9 @@ fn batch_phase(phase: &str) -> (u32, &'static str) {
         "fixing" => (3, "fixing forward"),
         "promoting" => (3, "pushing"),
         "landed" => (LANDING_PHASES, "landed"),
+        // Stopped for an update, or left by a daemon that restarted: neither is forming.
+        "yielded" => (0, "yielded"),
+        "abandoned" => (0, "abandoned"),
         _ => (0, "forming"),
     }
 }
@@ -4562,6 +4741,55 @@ mod batch_state_tests {
             phase: phase.into(),
             at,
         }
+    }
+
+    /// A forming batch whose assembly keeps moving is not stuck whatever its phase has taken;
+    /// one that has not moved for the limit is (task 2818).
+    #[test]
+    fn a_forming_batch_is_stuck_only_when_its_assembly_stops_moving() {
+        let b = mason_store::BatchRow {
+            id: 1559,
+            project: "mason".into(),
+            at: 0,
+            finished_at: None,
+            phase: "forming".into(),
+            tasks: "1,2,3,4".into(),
+            ..Default::default()
+        };
+        let h = PhaseHistory {
+            rows: vec![row(1559, "forming", 0)],
+            finished: Default::default(),
+        };
+        let words = "resolving conflicts: 2 of 3, now #3 (a.rs); merged 2 of 4".to_string();
+        let now = 35 * MIN;
+        // Nothing reported, 35 minutes in the phase (no history: 30): the old judgement.
+        let old = describe_batch_with(&b, &h, None, false, &[], now, None);
+        assert_eq!(old.state.severity, "stuck");
+        // The last resolution ended a minute ago.
+        let moving = describe_batch_with(
+            &b,
+            &h,
+            None,
+            false,
+            &[],
+            now,
+            Some((words.clone(), now - MIN)),
+        );
+        assert_eq!(moving.state.severity, "ok", "{}", moving.state.reason);
+        assert!(
+            moving.state.text.contains("resolving conflicts: 2 of 3"),
+            "{}",
+            moving.state.text
+        );
+        // A resolver that never returns: nothing for 31 minutes.
+        let quiet =
+            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)));
+        assert_eq!(quiet.state.severity, "stuck");
+        assert!(
+            quiet.state.reason.contains("no progress for 31 min"),
+            "{}",
+            quiet.state.reason
+        );
     }
 
     #[test]

@@ -59,6 +59,12 @@ impl BuildOnNodes {
         }
     }
 
+    /// [`BuildOnNodes::asks`] for the monitor: a coordinator that only coordinates treats the build
+    /// as held, so the monitor is built with the toolchain its suite was proved on (#2836).
+    pub fn asks_monitor(self, would_wait: bool, coordinator_only: bool) -> bool {
+        self.asks(would_wait || coordinator_only)
+    }
+
     /// Is a node asked, given whether the local lease would wait? Pure.
     pub fn asks(self, would_wait: bool) -> bool {
         match self {
@@ -611,18 +617,33 @@ pub fn monitor_on_node(
     sha: &str,
     would_wait: &dyn Fn() -> bool,
 ) -> Option<(String, PathBuf)> {
-    if !cfg.build_on_nodes.asks(would_wait()) {
+    let only = crate::place::coordinator_only(d);
+    if !cfg.build_on_nodes.asks_monitor(would_wait(), only) {
+        note(
+            d,
+            if cfg.build_on_nodes == BuildOnNodes::Never {
+                "building the monitor here: build_on_nodes = never".to_string()
+            } else {
+                "building the monitor here: a compile slot is free here".to_string()
+            },
+        );
         return None;
     }
     let arch = host_arch();
     let io = d.nodes.io();
-    let (nid, name) = io.pick_builder(
+    let Some((nid, name)) = io.pick_builder(
         d,
         &Need {
             monitor: true,
             ..Default::default()
         },
-    )?;
+    ) else {
+        note(
+            d,
+            "building the monitor here: no node offers monitor builds".to_string(),
+        );
+        return None;
+    };
     let job = monitor_job(sha, arch);
     note(
         d,
@@ -851,6 +872,16 @@ mod tests {
         assert!(BuildOnNodes::Always.asks(false));
         assert!(BuildOnNodes::WhenHeld.asks(true));
         assert!(!BuildOnNodes::WhenHeld.asks(false));
+    }
+
+    #[test]
+    fn a_coordinator_that_only_coordinates_asks_a_node_for_the_monitor() {
+        // A free local slot (would_wait = false) still asks, unless the setting says never.
+        assert!(BuildOnNodes::WhenHeld.asks_monitor(false, true));
+        assert!(BuildOnNodes::Always.asks_monitor(false, true));
+        assert!(!BuildOnNodes::Never.asks_monitor(true, true));
+        assert!(!BuildOnNodes::WhenHeld.asks_monitor(false, false));
+        assert!(BuildOnNodes::WhenHeld.asks_monitor(true, false));
     }
 
     #[test]

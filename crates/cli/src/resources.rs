@@ -222,6 +222,10 @@ fn release_lease(d: &Daemon, id: u64, body: &Value) -> Option<String> {
     let said = d
         .call("POST", &format!("/leases/{id}/release"), Some(body))
         .ok();
+    if said.as_ref().is_some_and(|v| v["stale_epoch"] == true) {
+        // The daemon restarted while this command ran: its lease went with the old daemon.
+        eprintln!("mason: the daemon restarted while this ran; its lease was already released");
+    }
     let stopped = said
         .as_ref()
         .and_then(|v| v["stopped"].as_str())
