@@ -11146,8 +11146,16 @@ fn drain_pay_queue(q: &PayQueue, stop: &dyn Fn() -> bool, mut pay_one: impl FnMu
         let Some(id) = q.take() else {
             break;
         };
+        // Finished however `pay_one` ends, a panic included: a debt left out would hold every
+        // later one back for good.
+        struct Finish<'a>(&'a PayQueue, u64);
+        impl Drop for Finish<'_> {
+            fn drop(&mut self) {
+                self.0.finish(self.1);
+            }
+        }
+        let _finish = Finish(q, id);
         pay_one(id);
-        q.finish(id);
         n += 1;
     }
     n
@@ -14836,6 +14844,18 @@ mod pay_queue_tests {
         q.finish(7);
         assert!(q.enqueue(7), "paid or given up: it may be queued again");
         assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn a_payment_that_panics_does_not_hold_the_queue() {
+        let q = PayQueue::default();
+        q.enqueue(1);
+        q.enqueue(2);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drain_pay_queue(&q, &|| false, |_| panic!("payment failed"));
+        }));
+        assert!(r.is_err());
+        assert_eq!(q.take(), Some(2), "the panicked debt was let go");
     }
 
     #[test]
