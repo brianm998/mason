@@ -7,6 +7,7 @@
 //! or repeats a secret's value. Its one tool, `revise_item`, corrects an item's instructions
 //! (an `OwnerActionItemRevised` event), so the task view shows the fix at once.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use crate::owneraction::Row;
 use crate::usersession::session_json;
@@ -350,7 +351,10 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
         }
     }));
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("oahelp{id}x{turns}.sock")))
+        .serve_session(
+            d,
+            &d.cfg.sockets_dir().join(format!("oahelp{id}x{turns}.sock")),
+        )
         .ok()?;
     Some(contract)
 }

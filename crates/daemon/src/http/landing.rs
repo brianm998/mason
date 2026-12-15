@@ -132,11 +132,34 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     } else {
                         crate::views::split_tree(&d2.store.batch_splits(b.id).unwrap_or_default())
                     };
+                    // The canonical landing step the batch is in, and every step it plans or
+                    // has entered (#2657).
+                    let entries = crate::landing::step_entries(
+                        &d2.store.batch_steps(b.id).unwrap_or_default(),
+                    );
+                    let (cur, steps) = crate::views::step_report(&entries);
+                    let step_line = mason_core::landing_step::line(&entries);
+                    let step = cur.map(|c| json!({
+                        "id": c.id, "name": c.name, "index": c.index, "total": c.total,
+                        "round": c.round, "entered_ms": c.entered_ms,
+                    }));
+                    let ended = entries
+                        .iter()
+                        .find(|e| e.step == mason_core::landing_step::StepId::Ended)
+                        .map(|e| e.outcome.clone());
+                    let steps: Vec<Value> = steps
+                        .iter()
+                        .map(|x| json!({
+                            "id": x.id, "name": x.name, "state": x.state, "round": x.round,
+                            "entered_ms": x.entered_ms, "left_ms": x.left_ms, "outcome": x.outcome,
+                        }))
+                        .collect();
                     json!({
                         "land_now_at": land_now_at,
                         // Every live GitHub piece of the batch, each with a link (#2663).
                         "github_links": links,
                         "ci": ci,
+                        "step": step, "step_line": step_line, "steps": steps, "ended": ended,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,
@@ -424,11 +447,8 @@ async fn land_now_batch(
                 if task.state != State::Landing {
                     continue;
                 }
-                let flag = if d2.landing.in_batch(TaskId(t)) {
-                    crate::suites::LAND_NOW_RUNNING
-                } else {
-                    "now"
-                };
+                // Queued members too: their batch of one skips the suites (#2819).
+                let flag = crate::suites::LAND_NOW_RUNNING;
                 forget_red_runs(&d2, TaskId(t));
                 d2.store
                     .set_landing_flag(t, flag, &who, now_ms(), None, None)

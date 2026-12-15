@@ -242,25 +242,39 @@ private fun LandingPage(model: MonitorModel) {
     }
 }
 
-/** The read-only Releases page (#1691): no Release now and no gear on a phone. */
+/** What the phone Releases page draws: the configured trains as cards, then the projects with no train (read-only, no buttons). */
+class PhoneReleases(val cards: List<Releases.Card>, val notSetUp: List<Releases.Card>, val problems: List<String>)
+
+fun phoneReleases(model: MonitorModel): PhoneReleases? {
+    val views = Releases.projectViews(model.releases, model.project)
+    if (views.isEmpty()) return null
+    return PhoneReleases(Releases.cards(views), Releases.unconfigured(views), views.map { it.problem }.filter { it.isNotEmpty() })
+}
+
+/** The read-only Releases page (#1691, #2591): every project's cards, then a Not set up list; no Release now, gear or Set up button on a phone. */
 @Composable
 private fun ReleasesPage(model: MonitorModel) {
-    val r = model.releases
-    if (model.project.isEmpty()) { Text("Pick a project to see its releases", Modifier.padding(16.dp)); return }
-    if (r == null) { Text("Loading…", Modifier.padding(16.dp)); return }
-    if (r.problem.isNotEmpty()) Text(r.problem, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
-    for (t in Releases.trains(r)) {
-        Heading(Releases.label(r.project, t, Releases.trains(r).size))
-        if (t.setup != SetupState.SETUP_CONFIGURED) {
-            Text(Releases.gear(t.setup).label, Modifier.padding(horizontal = 16.dp))
-            continue
+    val pr = phoneReleases(model)
+    if (pr == null) { Text("Loading…", Modifier.padding(16.dp)); return }
+    for (p in pr.problems) Text(p, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
+    for (c in pr.cards) {
+        val t = c.train
+        val n = pr.cards.count { it.project == c.project }
+        Column(Modifier.testTag(Releases.cardId(c.project))) {
+            Heading(Releases.label(c.project, t, n))
+            Releases.buildingLine(t)?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
+            Text(Releases.publicText(t), Modifier.padding(horizontal = 16.dp))
+            t.counts?.let { k0 -> for (k in Releases.countKinds(k0)) Text("${k.n} ${k.title}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodyMedium) }
+            Releases.draftsText(t)?.let { Text("$it: publish on GitHub", Modifier.padding(horizontal = 16.dp)) }
+            Releases.nextText(t).takeIf { it.isNotEmpty() }?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
+            if (t.triggers.isNotEmpty()) Text("Triggers: ${t.triggers.joinToString(", ")}", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
         }
-        Releases.buildingLine(t)?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
-        Text(Releases.publicText(t), Modifier.padding(horizontal = 16.dp))
-        t.counts?.let { c -> for (k in Releases.countKinds(c)) Text("${k.n} ${k.title}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodyMedium) }
-        Releases.draftsText(t)?.let { Text("$it: publish on GitHub", Modifier.padding(horizontal = 16.dp)) }
-        Releases.nextText(t).takeIf { it.isNotEmpty() }?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
-        if (t.triggers.isNotEmpty()) Text("Triggers: ${t.triggers.joinToString(", ")}", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+    }
+    if (pr.notSetUp.isNotEmpty()) {
+        Column(Modifier.testTag(Releases.UNCONFIGURED_CARD_ID)) {
+            Heading(Releases.UNCONFIGURED_TITLE)
+            for (e in pr.notSetUp) Text("${e.project}  ${Releases.statusText(e.train.setup)}", Modifier.padding(horizontal = 16.dp, vertical = 2.dp))
+        }
     }
 }
 
