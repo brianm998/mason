@@ -279,7 +279,7 @@ MASON_APP_STORE	env-read	scripts/exit/s2759.sh:18	scripts	unset	path	none found	
 MASON_AS	env-read	crates/cli/src/client.rs:140	tests only + the daemon for a child	unset	trust	CLI identity sent with a request, beside the `x-mason-as` header review section A says must stop being authority; read in crates/cli; checked by hand	merge into the principal of P2's plan
 MASON_ASKPASS	env-read	crates/daemon/src/ssh_keys.rs:610	not set in the tree	unset	path	none found	keep
 MASON_ATTEMPT	env-read	crates/step-host/src/host.rs:85	the daemon for a child	unset	path	none found	keep
-MASON_BAD	env-read	crates/daemon/src/node_run.rs:2349	not set in the tree	unset	path	none found	keep
+MASON_BAD	env-read	crates/daemon/src/node_run.rs:2363	not set in the tree	unset	path	none found	keep
 MASON_BANNED_WORDS	env-read	crates/daemon/src/contentscan.rs:13	not set in the tree	unset	path	Secrets and owner-banned words in what a change adds.  The same shape as `markers`, and called beside it: the submit validator, `run_check` and the landing job. Only the lines a change *adds* count.  *Secrets* are a short built-in list of shapes that are rarely anything else. A line that really is not one ends with a `mason:allow-secret` comment; landing records each such line in the batch's log.  *Banned words* come from files the owner keeps outside every repository, read at each scan:	keep
 MASON_BASE	env-read	crates/daemon/src/exitcov.rs:1227	tests only + the daemon for a child	unset	path	none found	keep
 MASON_BASE_SHA	env-read	crates/daemon/tests/it/command_schedule.rs:71	scripts + the daemon for a child	unset	path	SPDX-License-Identifier: GPL-3.0-or-later Recurring project commands (`kind = "command"`, decision 1380). Add these to a project's overlay, `<config dir>/projects/<project>.toml`, and run `mason project reload --project <P>`.  MASON runs `command` with `sh -c` in a clean checkout of the base branch's tip, as work below	keep
@@ -375,16 +375,16 @@ MASON_MINISIGN_PUBKEY	env-read	crates/daemon/src/release.rs:259	CI + tests only	
 MASON_MONITOR_NO_URL_CLAIM	env-set	scripts/exit/s12.sh:74	tests only	unset	path	none found	keep
 MASON_MONITOR_OUT	env-read	crates/daemon/src/update.rs:2229	the daemon for a child	unset	path	The default build, run in a clean copy of the source, with the commit in	keep
 MASON_MONITOR_SWIFT	env-read	crates/daemon/src/monitor_inplace.rs:349	not set in the tree	unset	path	none found	keep
-MASON_N	env-read	crates/daemon/src/node_run.rs:2350	not set in the tree	unset	path	none found	keep
+MASON_N	env-read	crates/daemon/src/node_run.rs:2364	not set in the tree	unset	path	none found	keep
 MASON_NARROW_BY_ITEM	env-read	crates/daemon/src/affected.rs:882	tests only	unset	test hook	Does selection judge a change outside the functions item by item (decision 2292)? Off unless	make test-only
 MASON_NARROW_PROBE_COVERED	env-read	crates/daemon/src/scope.rs:852	tests only	unset	test hook	none found	make test-only
 MASON_NARROW_PROBE_NAMED	env-read	crates/daemon/src/scope.rs:851	not set in the tree	unset	path	none found	keep
 MASON_NARROW_PROBE_PATHS	env-read	crates/daemon/src/scope.rs:840	tests only	unset	test hook	The entry point `scripts/exit/s665.sh` drives: with `MASON_NARROW_PROBE_ROOT` set it	make test-only
 MASON_NARROW_PROBE_ROOT	env-read	crates/daemon/src/scope.rs:839	tests only	unset	test hook	none found	make test-only
 MASON_NIGHTLY	env-read	crates/daemon/tests/support/mod.rs:1508	tests only	unset	path	Whether a run visits every crash boundary: `MASON_CRASH_ALL=1`, a nightly run	keep
-MASON_NODE	env-read	crates/daemon/src/node_run.rs:2604	tests only + the daemon for a child	unset	path	The suite's first comparison finds the base green locally. Change placement while that comparison is still running, so the last-round check has to wait for a node.	keep
+MASON_NODE	env-read	crates/daemon/src/node_run.rs:2618	tests only + the daemon for a child	unset	path	The suite's first comparison finds the base green locally. Change placement while that comparison is still running, so the last-round check has to wait for a node.	keep
 MASON_NODE_ALLOW_UNSIGNED	env-read	crates/daemon/src/node_serve.rs:1802	tests only	unset	test hook	none found	make test-only
-MASON_NODE_CLI	env-read	crates/daemon/src/node_run.rs:1546	tests only	unset	path	names the CLI a node run uses, "for tests" (node_run.rs doc comment); checked by hand	make test-only
+MASON_NODE_CLI	env-read	crates/daemon/src/node_run.rs:1560	tests only	unset	path	names the CLI a node run uses, "for tests" (node_run.rs doc comment); checked by hand	make test-only
 MASON_NODE_POLL_MS	env-read	crates/daemon/src/node_exec.rs:1007	tests only	unset	test hook	none found	make test-only
 MASON_NODE_SECURITY_BIN	env-read	crates/daemon/src/node_doctor.rs:732	tests only	unset	test hook	a test's own `security` program for the node signing-keychain check (node_doctor.rs doc comment); checked by hand	make test-only
 MASON_NODE_SESSION	env-read	crates/daemon/src/node_doctor.rs:761	tests only	unset	test hook	fakes the launchd session kind (daemon or Aqua) in the node signing check; set by the s2596 exit test only; checked by hand	make test-only
@@ -392,7 +392,7 @@ MASON_NODE_SHARD_ROOM_TRIES	env-read	crates/daemon/src/node_split.rs:482	not set
 MASON_NODE_SIGNING	env-read	crates/daemon/src/node_doctor.rs:717	not set in the tree	unset	path	none found	keep
 MASON_NODE_SIGNING_FILE	env-read	crates/daemon/src/node_doctor.rs:717	tests only	unset	test hook	A file is read each time, so a test can change it while the node runs.	make test-only
 MASON_NODE_SIGNING_PASS_FILE	env-read	crates/daemon/src/node_doctor.rs:748	tests only	unset	path	overrides where the node reads the signing-keychain password; read in production code, a step that sets it redirects the unlock; checked by hand	make test-only
-MASON_NODE_SPILL_TOKEN	env-read	crates/daemon/tests/nodes.rs:3477	not set in the tree	unset	path	none found	keep
+MASON_NODE_SPILL_TOKEN	env-read	crates/daemon/tests/nodes.rs:3479	not set in the tree	unset	path	none found	keep
 MASON_NODE_TOOLCHAINS	env-read	crates/daemon/src/node_serve.rs:713	tests only	unset	test hook	A test says what its node has, whatever the machine it runs on has.	make test-only
 MASON_NO_GUI	env-read	scripts/exit/s12.sh:71	CI + tests only	unset	path	none found	keep
 MASON_NO_MDNS	env-read	crates/daemon/src/lan.rs:239	tests only + the daemon for a child	unset	path	A daemon that a job's tests start stays off the owner's network: no Bonjour advertisement and no browsing (`lan::mdns_off`).	keep
@@ -457,11 +457,11 @@ MASON_SIGN_IDENTITY	env-read	crates/daemon/src/update.rs:2240	not set in the tre
 MASON_SKIP_COMPOSE	env-read	crates/daemon/src/basecheck.rs:378	CI + tests only + the daemon for a child	unset	path	What a fix task's exit script must do when the failing suite is the Swift or the Compose	keep
 MASON_SKIP_SWIFT	env-read	crates/daemon/src/basecheck.rs:378	CI + owner config + tests only + the daemon for a child	unset	path	The monitors have jobs of their own (below); these are the Rust jobs.	keep
 MASON_SLOTS_CHILD_DIR	env-read	crates/daemon/tests/world_slots.rs:17	tests only	unset	path	none found	keep
-MASON_SNAPSHOT_EVERY	env-read	crates/store/src/lib.rs:963	tests only	unset	test hook	none found	make test-only
+MASON_SNAPSHOT_EVERY	env-read	crates/store/src/lib.rs:973	tests only	unset	test hook	none found	make test-only
 MASON_SSH_ADD	env-read	crates/daemon/src/ssh_keys.rs:629	tests only	unset	test hook	Add `key` to the agent and the Keychain. `ssh-add` asks for the passphrase through `askpass` (a dialog on this Mac); the passphrase is never seen here. `ssh_add` is `/usr/bin/ssh-add`	make test-only
 MASON_STEP	env-read	crates/step-host/src/host.rs:84	tests only + the daemon for a child	unset	path	What MASON puts in the environment of a step, and what its exit-scripts runner reads. When MASON runs this suite as a task's test step these are in the test process's environment. A test daemon is not part of that step: its hosts inherit what it has, so a	keep
 MASON_STEP_KIND	env-read	crates/adapters/src/antigravity.rs:661	tests only + the daemon for a child	unset	path	A scripted stand-in for the `claude` CLI. It reads a prompt on stdin, plays one turn of the script named by `FAKE_CLAUDE_SCRIPT`, and prints `stream-json` lines in the real CLI's format. Tool calls go to the contract socket in `MASON_CONTRACT_SOCK`, exactly where the MCP bridge would send them.  The script is `{"turns": [[action, ...], ...]}` or, to give each kind of step its own, `{"steps": {"explore": [[...]], "develop": [[...]]}}` (the kind	keep
-MASON_STORE_PAGE_CAP	env-read	crates/store/src/lib.rs:1476	not set in the tree	unset	path	Cap the database at `pages_over_now` pages beyond its present size on the writer's connection, so the next growing write fails with SQLITE_FULL exactly as a full disk	keep
+MASON_STORE_PAGE_CAP	env-read	crates/store/src/lib.rs:1486	not set in the tree	unset	path	Cap the database at `pages_over_now` pages beyond its present size on the writer's connection, so the next growing write fails with SQLITE_FULL exactly as a full disk	keep
 MASON_SURELY_UNSET_VARIABLE	env-read	crates/daemon/src/taskcache.rs:918	not set in the tree	unset	path	none found	keep
 MASON_T1259_UNSET	env-read	crates/daemon/tests/it/tracker.rs:1210	not set in the tree	unset	path	none found	keep
 MASON_T1608_TOKEN	env-read	crates/daemon/tests/it/base_probe_placement.rs:114	tests only	unset	path	none found	keep
@@ -484,13 +484,13 @@ MASON_T943_TOKEN	env-read	crates/daemon/tests/it/batch_remote_hold.rs:76	tests o
 MASON_TAKEOVER_FROM	env-read	crates/platform/src/process.rs:384	not set in the tree	unset	path	The environment variable that tells a successor which pid it replaces: it does not bind its port until that process is gone.	keep
 MASON_TASK	env-read	crates/cli/src/client.rs:88	tests only + the daemon for a child	unset	trust	set by the daemon for an agent; shims (xcodebuild, caffeinate) key on it; a step that unsets it escapes the shims; checked by hand	keep
 MASON_TASK_CACHE	env-read	crates/cli/src/guard.rs:45	tests only + the daemon for a child	unset	path	The variables of the agent's shell the guard will expand in an `rm` target.	keep
-MASON_TASK_X	env-read	crates/daemon/src/node_run.rs:2646	not set in the tree	unset	path	none found	keep
+MASON_TASK_X	env-read	crates/daemon/src/node_run.rs:2660	not set in the tree	unset	path	none found	keep
 MASON_TEST	env-read	crates/daemon/src/notify.rs:1568	not set in the tree	unset	test hook	none found	keep
 MASON_TESTS_ALREADY_RAN	env-read	crates/daemon/src/exitcov_job.rs:306	CI + tests only	unset	gate	set by the daemon for a child so a step does not run the tests twice; a step that sets it skips tests; checked by hand	keep
 MASON_TEST_DAEMON_SAMPLES	env-read	crates/daemon/tests/support/mod.rs:757	tests only	unset	test hook	none found	keep
 MASON_TEST_EXE_LIMIT_S	env-read	scripts/test-shard.py:239	tests only	unset	test hook	SPDX-License-Identifier: GPL-3.0-or-later s843 exit test (#880): remote exit-scripts and cargo-workspace runs stay inside their limit. (a) the shards of run-changed-exit-scripts.sh cover each selected script once; (b) a script over MASON_EXIT_SCRIPT_LIMIT_S is killed, reported FAIL, and the later script still runs;	keep
 MASON_TEST_FORCE_REMOTE	env-read	crates/daemon/src/remote.rs:85	tests only	unset	test hook	Where this run goes: [`crate::place::decide`] for a suite (`place` names the suite and, for a task's own run, the task). A run no task owns (a landing batch or its bisect halves, a base run, a debt) has `None` for the task and follows the global switch and the suite's own rules: a batch spans tasks, so no one task's choice can decide it (#702). Without a suite it stays	make test-only
-MASON_TEST_HOLD_BEFORE_FINISH	env-read	crates/daemon/src/landing.rs:3417	tests only	unset	test hook	landing batch waits before its final row while the named file exists (landing.rs doc comment, #2597); unset in production; checked by hand	make test-only
+MASON_TEST_HOLD_BEFORE_FINISH	env-read	crates/daemon/src/landing.rs:3482	tests only	unset	test hook	landing batch waits before its final row while the named file exists (landing.rs doc comment, #2597); unset in production; checked by hand	make test-only
 MASON_TEST_JOBS	env-read	scripts/test-parallel.py:9	owner config	unset	test hook	The workspace's tests: cargo's own lines, one test each (doc tests included). The commands run the executables one after another. scripts/test-parallel.py (s248) can run them side by side: point `command` and `dev_command` at `python3 -I scripts/test-parallel.py -- {project_test}` (and	keep
 MASON_TEST_LOG	env-read	crates/daemon/tests/it/update.rs:136	not set in the tree	unset	test hook	What became of every host under the data directory: state, pids and whether they are alive, the exit record, heartbeat age, journal tail, and the tail of	keep
 MASON_TEST_MARK	env-read	crates/daemon/tests/exit_runner_budget.rs:207	tests only	unset	test hook	A test step has MASON_TASK_CACHE but not MASON_EXIT_CACHE: its verdict counts only what it ran, so nothing is recorded or read.	keep
@@ -499,13 +499,13 @@ MASON_TEST_MINUTE_OF_DAY	env-read	crates/daemon/src/notify.rs:691	not set in the
 MASON_TEST_MIN_WAIT_S	env-read	crates/daemon/src/config.rs:4581	tests only + the daemon for a child	unset	test hook	minimum wait of a test step; checked by hand	make test-only
 MASON_TEST_MODE	env-read	crates/adapter-api/src/netguard.rs:6	tests only	unset	test hook	Test mode: adapters refuse any non-loopback address (Part 23). A test suite once filed real tickets in a live tracker; this makes that impossible.	make test-only
 MASON_TEST_NO_TOKEN	env-read	crates/daemon/tests/it/crash_intake.rs:102	not set in the tree	unset	test hook	none found	keep
-MASON_TEST_REMOTE_TOKEN	env-read	crates/daemon/src/remote.rs:6809	the daemon for a child	unset	test hook	none found	keep
+MASON_TEST_REMOTE_TOKEN	env-read	crates/daemon/src/remote.rs:6864	the daemon for a child	unset	test hook	none found	keep
 MASON_TEST_SECRET_2393	env-read	crates/landing/tests/batch.rs:887	tests only	unset	test hook	none found	keep
 MASON_TEST_STDERR	env-read	crates/daemon/tests/support/mod.rs:1246	tests only	unset	test hook	The test asks for this daemon's log in a file of its own.	keep
 MASON_TEST_SWAP_USED_MB	env-read	crates/daemon/src/node_mem.rs:110	tests only	unset	test hook	The node here is in-process and would judge the host's own swap and memory pressure, and refuse the job on a busy Mac. Pin both readings (1 = normal pressure).	make test-only
 MASON_TEST_TOKEN_2	env-read	crates/daemon/src/contentscan.rs:573	not set in the tree	unset	test hook	none found	keep
 MASON_TEST_VAR	env-read	crates/step-host/tests/host.rs:512	tests only	unset	test hook	none found	keep
-MASON_TEST_WORLDS	env-read	crates/daemon/src/node_run.rs:1689	CI + the daemon for a child	unset	test hook	A runner runs this one job, so its scratch-world slots are shared with nothing: allow as many worlds as cores (one per libtest thread). The default, cores/4, is 2 on a 4-vCPU runner and queued the other tests for a slot.	keep
+MASON_TEST_WORLDS	env-read	crates/daemon/src/node_run.rs:1703	CI + the daemon for a child	unset	test hook	A runner runs this one job, so its scratch-world slots are shared with nothing: allow as many worlds as cores (one per libtest thread). The default, cores/4, is 2 on a 4-vCPU runner and queued the other tests for a slot.	keep
 MASON_TEST_WORLD_MAX_S	env-read	crates/daemon/tests/support/mod.rs:90	not set in the tree	unset	test hook	The margin a test waits for a world slot beyond the longest a holder may hold one	keep
 MASON_TEST_WRITER_PANIC	env-read	crates/store/tests/store.rs:1145	tests only	unset	test hook	none found	keep
 MASON_TITLE	env-read	crates/daemon/tests/support/mod.rs:778	the daemon for a child	unset	path	Run from inside a MASON task, `mason run` would register as that task, not as an interactive run: the holder is then "held by task N", not "held by interactive".	keep
