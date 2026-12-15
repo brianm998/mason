@@ -583,26 +583,27 @@ pub fn kept_on_skip(d: &Daemon, task: TaskId, suite: &str) -> bool {
 /// An open debt that skips this suite or its whole step (or all of the task's testing). A
 /// suite with `keep_on_skip` is skipped only by a debt that names it.
 pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64> {
+    // The open debts are one shared copy that is read again only when a debt changes: every
+    // waiting check asks this each tick, and most tasks have no open debt at all.
+    let all = d.store.open_debt_scopes().ok()?;
+    let mut mine = all.iter().filter(|x| x.1 == task.0).peekable();
+    mine.peek()?;
     let kept = kept_on_skip(d, task, suite);
-    d.store
-        .debts(Some(task.0), true)
-        .ok()?
-        .into_iter()
-        .find(|x| {
-            x.scope == format!("suite:{suite}")
-                || (!kept && (x.scope == ALL_TESTS || x.scope == format!("step:{step}")))
-        })
-        .map(|x| x.id)
+    mine.find(|x| {
+        x.2 == format!("suite:{suite}")
+            || (!kept && (x.2 == ALL_TESTS || x.2 == format!("step:{step}")))
+    })
+    .map(|x| x.0)
 }
 
 /// The open debt that makes the task immune to testing, if it has one.
 pub(crate) fn immune(d: &Daemon, task: TaskId) -> Option<u64> {
     d.store
-        .debts(Some(task.0), true)
+        .open_debt_scopes()
         .ok()?
-        .into_iter()
-        .find(|x| x.scope == ALL_TESTS)
-        .map(|x| x.id)
+        .iter()
+        .find(|x| x.1 == task.0 && x.2 == ALL_TESTS)
+        .map(|x| x.0)
 }
 
 enum SuiteRun {
