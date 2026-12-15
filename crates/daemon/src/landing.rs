@@ -20,12 +20,14 @@ pub const TIMED_OUT_ONCE: &str = "timed out once";
 /// The second kill of the same batch.
 pub const TIMED_OUT_TWICE: &str = "timed out twice";
 
+use crate::batch_red_tests::{self as red_tests, Run as TestRun};
 use crate::daemon::{now_ms, Daemon};
+use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapter_api::service::{
-    BuildSystemAdapter, CheckCounts, Checks, CiJobCounts, CiRunJobs, CiState, CiVerdict,
+    BuildSystemAdapter, CheckCounts, Checks, CiHeld, CiJobCounts, CiRunJobs, CiState, CiVerdict,
     GitHostAdapter, Observed, PollEvent, Poller, PrState, Review,
 };
 use mason_core::progress::{Change, Figure};
@@ -38,7 +40,7 @@ use mason_landing::plan::{self, Candidate, Footprint, Formation};
 use mason_testing::Selection;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How a task's landing ended, as its landing job sees it.
@@ -46,6 +48,8 @@ use std::time::{Duration, Instant};
 pub enum Verdict {
     /// In the base (or was already).
     Landed,
+    /// In the base with a verified fix-forward commit.
+    FixedForward(String),
     /// Back to development, with the reason and what to tell the agent.
     SentBack { reason: String, feedback: String },
     /// Back to development because the change conflicts with the base or with the
@@ -119,6 +123,14 @@ fn held_back_note(rows: &[mason_store::HeldBackRow]) -> Option<String> {
         parts.push(format!("sent back for a conflict: {e}"));
     }
     (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// The progress line of a task deferred out of a batch that ended without it.
+pub(crate) fn deferred_message(batch: u64, why: &str, place: Option<usize>) -> String {
+    let place = place.map_or(String::new(), |k| {
+        format!(", place {k} in the landing queue")
+    });
+    format!("deferred from batch #{batch} ({why}): waiting for the next batch{place}")
 }
 
 #[derive(Clone, Debug)]
@@ -429,6 +441,15 @@ impl Landing {
             return None;
         }
         Some(std::mem::take(&mut q.pending))
+    }
+
+    /// A task's place in its project's landing queue, counting from 1 (#2611).
+    pub fn queue_place(&self, task: TaskId) -> Option<usize> {
+        self.lock()
+            .waiting
+            .values()
+            .find_map(|q| q.iter().position(|w| w.task == task))
+            .map(|i| i + 1)
     }
 
     pub fn wake(&self) {
@@ -858,6 +879,61 @@ pub fn read_config(d: &Daemon, pid: ProjectId) -> Result<LandingConfig, ConfigEr
 
 // ---- the landing job's side ------------------------------------------------------
 
+fn with_replacements(mut names: Vec<String>, impact: &Impact) -> Vec<String> {
+    if let Some(change) = impact.change() {
+        for name in change.replacements.keys() {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// The footprint of the exact commit admitted to landing.
+pub fn task_footprint(
+    d: &Daemon,
+    project: &crate::config::ProjectCfg,
+    task: TaskId,
+    head: &str,
+) -> Footprint {
+    let (paths, mut impact) = Impact::task(d, project, head);
+    impact.require_approval(|change| {
+        change.reasons.is_empty() || definition_selection::approved_head(d, task.0, head)
+    });
+    let def = d
+        .project_id_by_name(&project.id)
+        .map(|pid| d.current_def(pid));
+    let suites = def
+        .as_ref()
+        .map(|def| {
+            let names = def.testing.suites.iter().map(|s| s.name.clone()).collect();
+            impact.names(&def.testing.impact, with_replacements(names, &impact))
+        })
+        .unwrap_or_default();
+    let files = paths.unwrap_or_default();
+    // The landing lane of the commit (#2736), as `lane_of_paths` decides it.
+    let lane = match &def {
+        Some(def) => {
+            let base =
+                mason_landing::git::run(&project.path, &["merge-base", &project.base_ref(), head])
+                    .ok()
+                    .map(|b| b.trim().to_string());
+            let wt = project.path.clone();
+            lane_of_paths(&files, &def.testing.impact, &def_suites(def), |p| {
+                crate::scope::only_new_own_files_since(&wt, base.as_deref(), &[p.to_string()])
+            })
+        }
+        None => plan::Lane::Rust,
+    };
+    Footprint {
+        files: files.into_iter().collect(),
+        suites: suites.into_iter().collect(),
+        tests: test_names(&project.path, &project.base_ref(), head),
+        lane,
+    }
+}
+
 /// Join the project's queue and wait for the verdict. `None`: the task left the
 /// step (cancelled, retried) while waiting.
 pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
@@ -886,26 +962,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     if let Some(v) = check_append_only(c) {
         return Some(v);
     }
-    let paths = crate::suites::changed_paths(&c.project.path, &c.project.base_ref(), &c.branch)
-        .unwrap_or_default();
-    let def = d.current_def(pid);
-    let all: Vec<String> = def.testing.suites.iter().map(|s| s.name.clone()).collect();
-    let suites: BTreeSet<String> = match def.testing.impact.select(&paths, &all) {
-        Selection::All => all.into_iter().collect(),
-        Selection::Some(v) => v.into_iter().collect(),
-    };
-    let lane = {
-        let base = mason_landing::git::run(
-            &c.project.path,
-            &["merge-base", &c.project.base_ref(), &c.branch],
-        )
-        .ok()
-        .map(|b| b.trim().to_string());
-        let wt = c.project.path.clone();
-        lane_of_paths(&paths, &def.testing.impact, &def_suites(&def), |p| {
-            crate::scope::only_new_own_files_since(&wt, base.as_deref(), &[p.to_string()])
-        })
-    };
+    let footprint = task_footprint(d, &c.project, c.task, head);
     let priority = d
         .world()
         .ok()
@@ -918,12 +975,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         head: head.to_string(),
         rank: rank_of(priority, c.task),
         ready_at: landing_clock(d).saturating_sub(first_submit_age_s(d, c)),
-        footprint: Footprint {
-            files: paths.into_iter().collect(),
-            suites,
-            tests: test_names(&c.project.path, &c.project.base_ref(), &c.branch),
-            lane,
-        },
+        footprint,
     };
     {
         let mut g = d.landing.lock();
@@ -941,22 +993,19 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
         if let Some(v) = g.verdicts.remove(&c.task) {
             return Some(v);
         }
-        let (g2, _) = d
-            .landing
-            .cv
-            .wait_timeout(g, Duration::from_millis(400))
-            .unwrap_or_else(|e| e.into_inner());
-        g = g2;
-        if let Some(v) = g.verdicts.remove(&c.task) {
-            return Some(v);
-        }
-        let in_step = matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run));
+        let in_step = !d.is_shutting_down()
+            && matches!(d.world(), Ok(w) if w.open_run(c.task) == Some(c.run));
         if !in_step {
             if let Some(q) = g.waiting.get_mut(&pid) {
                 q.retain(|w| w.task != c.task);
             }
             return None;
         }
+        let _ = d
+            .landing
+            .cv
+            .wait_timeout(g, Duration::from_millis(400))
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1314,7 +1363,7 @@ struct SplitJob {
 /// What preparing a subset came to: its answer already (`red`, with the notes of an earlier red
 /// run), or a job to run.
 enum Prep {
-    Done(bool, Option<Vec<String>>),
+    Done(bool, Option<Vec<String>>, Option<Box<red_tests::Report>>),
     Run(Box<SplitJob>),
 }
 
@@ -1501,7 +1550,7 @@ fn check_append_only(c: &Ctx) -> Option<Verdict> {
 }
 
 fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
-    if matches!(v, Verdict::Landed) {
+    if matches!(v, Verdict::Landed | Verdict::FixedForward(_)) {
         let _ = crate::proposals::file_follow_up(d, task);
     }
     {
@@ -1564,7 +1613,12 @@ fn spawn_coordinator(d: &Arc<Daemon>, pid: ProjectId) {
 }
 
 /// One pass of the coordinator. `false` when the daemon is gone.
-fn coordinate(weak: &Weak<Daemon>, pid: ProjectId, first: &mut bool, last: &mut Instant) -> bool {
+fn coordinate(
+    weak: &crate::bg::LoopOwner,
+    pid: ProjectId,
+    first: &mut bool,
+    last: &mut Instant,
+) -> bool {
     let Some(d) = weak.upgrade() else {
         return false;
     };
@@ -1594,15 +1648,19 @@ fn coordinate(weak: &Weak<Daemon>, pid: ProjectId, first: &mut bool, last: &mut 
         wait.unwrap_or(Duration::from_secs(1))
             .clamp(Duration::from_millis(50), Duration::from_secs(5))
     };
-    let g = d.landing.lock();
-    if g.gen == seen {
-        let _ = d
-            .landing
+    let landing = d.landing.clone();
+    let shutdown = d.shutdown.clone();
+    // The final outside Arc may be dropped here. Drop it before taking the
+    // landing lock, which Daemon::drop also takes to wake this wait.
+    drop(d);
+    let g = landing.lock();
+    if g.gen == seen && !shutdown.stopped() {
+        let _ = landing
             .cv
             .wait_timeout(g, timeout)
             .unwrap_or_else(|e| e.into_inner());
     }
-    true
+    !shutdown.stopped()
 }
 
 /// A finished batch's integration branch is disposable, but the one-shot cleanup after the
@@ -1622,9 +1680,43 @@ fn release_finished_integration(d: &Arc<Daemon>, pid: ProjectId) {
     if finished.is_empty() {
         return;
     }
+    // Almost always every branch is long gone: one `for-each-ref` says so without the repo lock
+    // (and without a `rev-parse` per finished batch under it, on every pass).
+    let finished = existing_branches(&p.path, finished);
+    if finished.is_empty() {
+        return;
+    }
     let lock = d.repo_lock(pid);
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
     delete_branches(&p.path, &finished);
+}
+
+/// Those of `branches` (all under one `mason/int/<project>/` prefix) that exist as local
+/// branches now. A listing that fails keeps them all, so the locked pass looks as before.
+fn existing_branches(repo: &Path, branches: Vec<String>) -> Vec<String> {
+    let Some(prefix) = branches
+        .first()
+        .and_then(|b| b.rsplit_once('/'))
+        .map(|(p, _)| format!("refs/heads/{p}/"))
+    else {
+        return branches;
+    };
+    if branches
+        .iter()
+        .any(|b| !format!("refs/heads/{b}").starts_with(&prefix))
+    {
+        return branches;
+    }
+    match git::run(repo, &["for-each-ref", "--format=%(refname)", &prefix]) {
+        Ok(out) => {
+            let have: std::collections::HashSet<&str> = out.lines().collect();
+            branches
+                .into_iter()
+                .filter(|b| have.contains(format!("refs/heads/{b}").as_str()))
+                .collect()
+        }
+        Err(_) => branches,
+    }
 }
 
 /// Delete each of `branches` that exists, detaching any worktree standing on it first. A git
@@ -2607,9 +2699,12 @@ fn start(
                 }
             }
         });
-    if spawned.is_err() {
-        if let Some(r) = d.landing.lock().running.get_mut(&pid) {
-            r.retain(|x| x.slot != slot);
+    match spawned {
+        Ok(thread) => d.shutdown.track(thread),
+        Err(_) => {
+            if let Some(r) = d.landing.lock().running.get_mut(&pid) {
+                r.retain(|x| x.slot != slot);
+            }
         }
     }
 }
@@ -2671,6 +2766,7 @@ fn run_batch(
                     fps,
                     member_runs,
                     early_runs: Default::default(),
+                    deferred_runs: Default::default(),
                     waits: members.clone(),
                     member_tasks,
                     runs: Default::default(),
@@ -2902,6 +2998,9 @@ struct Runner {
     member_runs: Vec<StepRunId>,
     /// The runs of members that landed while the rest of the batch went on (#1396).
     early_runs: Mutex<Vec<StepRunId>>,
+    /// The runs of members the batch deferred to the next one: the batch no longer reports on
+    /// them, so its messages do not replace what they say about waiting (#2611).
+    deferred_runs: Mutex<Vec<StepRunId>>,
     /// The members as they waited in the queue: a task deferred to the next batch is
     /// put back as it was, so it keeps its place.
     waits: Vec<Wait>,
@@ -3137,12 +3236,13 @@ impl Runner {
     /// name of the one it is in. (Suite counts and check counts are sub-counts.)
     fn phase(&self, done: u64, name: &str) {
         let msg = format!("batch: {name}");
-        for run in &self.member_runs {
+        for run in &self.live_runs() {
             self.d.progress_report(*run, |p, now| {
                 let before = (p.done, p.total, p.unit.clone());
                 p.unit = "phases".into();
                 p.done = Figure::counted(done);
-                p.total = Figure::reported(PHASES);
+                p.total =
+                    Figure::reported(PHASES + u64::from(self.cfg.ladder.contains(&Rung::Fix)));
                 let mut c = if before == (p.done, p.total, p.unit.clone()) {
                     Change::None
                 } else {
@@ -3161,7 +3261,7 @@ impl Runner {
 
     /// What the batch is waiting on, as each member's message.
     fn say(&self, msg: &str) {
-        for run in &self.member_runs {
+        for run in &self.live_runs() {
             self.d
                 .progress_report(*run, |p, now| p.set_message(msg, now));
         }
@@ -3170,7 +3270,7 @@ impl Runner {
     /// The host's checks, finished out of listed, as a sub-count of each member.
     fn checks(&self, c: &CheckCounts) {
         let msg = c.running.as_ref().map(|r| format!("check running: {r}"));
-        for run in &self.member_runs {
+        for run in &self.live_runs() {
             self.d.progress_sub(*run, "checks", msg.clone(), |s| {
                 s.unit = "checks".into();
                 s.done = Figure::reported(c.done);
@@ -3192,7 +3292,7 @@ impl Runner {
         let mut sum = CiJobCounts::default();
         for w in detail {
             sum.merge(&w.jobs);
-            for run in &self.member_runs {
+            for run in &self.live_runs() {
                 self.d.progress_sub(*run, &w.workflow, None, |s| {
                     s.unit = "jobs".into();
                     s.done = Figure::reported(w.jobs.succeeded + w.jobs.failed);
@@ -3208,10 +3308,20 @@ impl Runner {
 
     /// A poll got an answer and the work is still going: restart the quiet clock.
     fn alive(&self, poll_s: u64) {
-        for run in &self.member_runs {
+        for run in &self.live_runs() {
             self.d
                 .progress_report(*run, |p, now| p.heartbeat(now, poll_s.saturating_mul(1000)));
         }
+    }
+
+    /// The member runs the batch still reports on: those not deferred out of it.
+    fn live_runs(&self) -> Vec<StepRunId> {
+        let gone = self.deferred_runs.lock().unwrap_or_else(|e| e.into_inner());
+        self.member_runs
+            .iter()
+            .filter(|r| !gone.contains(r))
+            .copied()
+            .collect()
     }
 
     /// The run that shows the batch's suites (the first member's); the others are mirrored.
@@ -3292,7 +3402,7 @@ impl Runner {
                     }))
                 }
                 Tip::Assembling if !l.failed() => {
-                    if self.d.landing.holds_batch_work(self.pid) {
+                    if self.d.is_shutting_down() || self.d.landing.holds_batch_work(self.pid) {
                         break None;
                     }
                     if beat.elapsed() >= Duration::from_secs(5) {
@@ -3318,7 +3428,7 @@ impl Runner {
         ));
         let mut beat = Instant::now();
         loop {
-            if s.lost().is_some() {
+            if self.d.is_shutting_down() || s.lost().is_some() {
                 return false;
             }
             if s.landed() {
@@ -3356,8 +3466,15 @@ impl Runner {
         match phase {
             "merged" => self.phase(1, "integrating"),
             "verifying" => self.phase(2, "running suites"),
-            "promoting" => self.phase(3, "pushing"),
-            "landed" => self.phase(PHASES, "landed"),
+            "fixing" => self.phase(3, "fixing forward"),
+            "promoting" => self.phase(
+                3 + u64::from(self.cfg.ladder.contains(&Rung::Fix)),
+                "pushing",
+            ),
+            "landed" => self.phase(
+                PHASES + u64::from(self.cfg.ladder.contains(&Rung::Fix)),
+                "landed",
+            ),
             _ => {}
         }
         let note = match &*self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -3377,7 +3494,9 @@ impl Runner {
     fn gate_before_finish(&self) {
         if let Ok(f) = std::env::var("MASON_TEST_HOLD_BEFORE_FINISH") {
             while std::path::Path::new(&f).exists() {
-                std::thread::sleep(Duration::from_millis(20));
+                if self.d.wait_for_shutdown(Duration::from_millis(20)) {
+                    return;
+                }
             }
         }
     }
@@ -3528,6 +3647,8 @@ impl Runner {
             .as_ref()
             .map(|o| o.held_back.clone())
             .unwrap_or_default();
+        // Why a task was deferred, for its progress line once the batch ends (#2611).
+        let mut deferred_why: HashMap<u64, String> = HashMap::new();
         // Set when the base kept moving under the batch: contention, not a fault of the change.
         let mut base_busy: Option<String> = None;
         let mut keep_now: Vec<u64> = vec![];
@@ -3545,6 +3666,9 @@ impl Runner {
         let mut went_red = false;
         let mut note = String::new();
         let mut split_note = String::new();
+        let mut fix_notes = Vec::new();
+        let mut landed_fix = None;
+        let mut fix_attempts = 0;
         // What a resolver edited outside its conflict (task 2393) stays in the closing note.
         let mut outside_note = String::new();
         // What the round that split a red batch leaves for the next one (#2262).
@@ -3579,6 +3703,9 @@ impl Runner {
             }};
         }
         let outcome: Result<(), String> = 'outer: loop {
+            if d.is_shutting_down() {
+                return;
+            }
             for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
@@ -3684,7 +3811,7 @@ impl Runner {
                     batch.assemble_on(stack.as_ref().map(|s| s.sha.as_str()), &active, &point)
                 }
             };
-            let asm = match asm {
+            let mut asm = match asm {
                 Ok(a) => {
                     for n in &a.notes {
                         let _ = d.store.append_batch_note(batch_id, n);
@@ -3707,7 +3834,9 @@ impl Runner {
                     if crate::net::is_network(&e.to_string()) {
                         d.net.note(now_ms(), 0);
                     }
-                    std::thread::sleep(fetch_wait);
+                    if d.wait_for_shutdown(fetch_wait) {
+                        return;
+                    }
                     fetch_wait = (fetch_wait * 2).min(Duration::from_secs(30));
                     continue 'outer;
                 }
@@ -3794,6 +3923,7 @@ impl Runner {
                     deferred.push(df.id);
                 }
                 note_held_back(&mut held_back, df.id, "deferred", &df.files, &df.with);
+                deferred_why.insert(df.id, format!("conflicts with {mates} in {}", df.files));
                 if let Some(w) = self.waits.iter().find(|w| w.task.0 == df.id) {
                     self.d.progress_report(w.run, |p, now| {
                         p.set_message(
@@ -3912,6 +4042,18 @@ impl Runner {
             } else {
                 self.suites_for(&def, &batch, &asm)
             };
+            let definition_impact = self.definition_impact(
+                &int_wt,
+                definition_selection::paths_between(&int_wt, &asm.base_tip, &asm.head),
+                &asm.base_tip,
+                &asm.head,
+            );
+            if let Some(why) = definition_impact.note() {
+                let mut notes = self.sub_notes.lock().unwrap_or_else(|e| e.into_inner());
+                if !notes.contains(&why) {
+                    notes.push(why);
+                }
+            }
             self.record(
                 batch_id,
                 "verifying",
@@ -4026,6 +4168,10 @@ impl Runner {
                     ),
                 ),
             };
+            red_tests::record(&d.store, batch_id, &vr.test_report, TestRun::Round);
+            if d.is_shutting_down() {
+                return;
+            }
             // The reopened batch's first verification is over: nothing after it reuses a green.
             d.landing.lock().green_reuse.remove(&batch_id);
             if !force {
@@ -4078,6 +4224,7 @@ impl Runner {
             if let Some(e) = self.take_service_error() {
                 break Err(e);
             }
+            let mut round_fix = None;
             if !vr.green {
                 self.link
                     .failed
@@ -4168,92 +4315,6 @@ impl Runner {
                         Err(e) => break 'outer Err(e),
                     }
                 }
-                // s213: a red confined to CI jobs that map to local suites is searched for
-                // locally. CI still has the last word: the next round verifies the remaining
-                // union through it once.
-                if !self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
-                    if let Some(mapped) = self.local_suites(&def, &vr.failed) {
-                        let jobs: Vec<String> = vr.failed.iter().cloned().collect();
-                        let jobs_list = jobs.join(", ");
-                        let suites_list = mapped.join(", ");
-                        let base = self.project().base.clone();
-                        // The base's own CI first: a red it has is not this batch's to find.
-                        if let Ok((gh, _)) =
-                            crate::ci_watch::source(self.project(), "the landing CI comparison")
-                        {
-                            let held = crate::ci_watch::base_red_jobs(&gh, &base, &jobs);
-                            if !held.is_empty() {
-                                break 'outer Err(format!(
-                                    "{} red on {base} too: nobody is blamed and the batch is held, not bisected",
-                                    held.join(", ")
-                                ));
-                            }
-                        }
-                        let whole = self.run_local(
-                            &def,
-                            &mapped,
-                            &int_wt,
-                            &asm.base_tip,
-                            &log_dir,
-                            &format!("b{batch_id}-r{rounds}-loc"),
-                        );
-                        if let Some(e) = self.take_service_error() {
-                            break 'outer Err(e);
-                        }
-                        if whole.green {
-                            let why = format!(
-                                "batch #{batch_id}: CI red in {jobs_list}, but {suites_list} is green here: environment difference; nobody is blamed and the batch waits for the owner"
-                            );
-                            self.d.landing.raise(
-                                self.pid,
-                                "redbase",
-                                "landing",
-                                &format!("{}: {why}", self.project().id),
-                            );
-                            self.d.poke();
-                            break 'outer Err(why);
-                        }
-                        if active.len() == 1 {
-                            let id = active[0].id;
-                            self.park(&mut parked, &mut active, &[id], batch_id, &vr);
-                            continue 'outer;
-                        }
-                        let (found, runs) = self.pin_red(
-                            &def,
-                            &batch,
-                            &lock,
-                            &active,
-                            &int_wt,
-                            &log_dir,
-                            batch_id,
-                            rounds,
-                            Some(&mapped),
-                            &mapped,
-                            None,
-                            None,
-                            None,
-                            None,
-                        );
-                        if let Some(e) = self.take_service_error() {
-                            break 'outer Err(e);
-                        }
-                        if self.take_pin_cut() {
-                            yield_batch!('outer);
-                        }
-                        match self.settle_pin(found, &runs, &mut parked, &mut active, batch_id, &vr)
-                        {
-                            Settled::Parked(n) => {
-                                split_note = n.clone();
-                                note = n;
-                                continue 'outer;
-                            }
-                            Settled::Base(why) => {
-                                self.raise_base(&why, &vr, batch_id, &log_dir);
-                                break 'outer Err(why);
-                            }
-                        }
-                    }
-                }
                 // A run killed at its time limit, with no failing test named, is not a red to
                 // search (s702): load can slow it past any limit and a subset would only finish
                 // sooner. It is rerun once whole, and held when it times out again.
@@ -4282,35 +4343,152 @@ impl Runner {
                     self.d.poke();
                     break 'outer Err(why);
                 }
-                // A lint red (or a red only in the fmt/SPDX gate tests) names its files:
-                // the tasks whose diff touches one are sent back, the rest stay (s691).
-                if let Some(files) = self.lint_blame_files(
-                    &def,
-                    &vr,
-                    &int_wt,
-                    &log_dir,
-                    &format!("b{batch_id}-r{rounds}-lintblame"),
-                    floor,
-                ) {
-                    let blamed = blame_by_files(&files, &active, &self.fps);
-                    if !blamed.is_empty() {
-                        self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
-                        let n = parked.len();
-                        for p in &mut parked[n - blamed.len()..] {
-                            p.reason
-                                .push_str(&format!("; evidence: lint file {}", files.join(", ")));
-                        }
-                        continue 'outer;
-                    }
-                }
                 if self.yield_now() {
                     yield_batch!('outer);
                 }
                 let mut env_checked = false;
-                for rung in &self.cfg.ladder {
-                    // A red the CI judged a real failure is not rerun, blamed or bisected
-                    // by guesswork: the tasks hear of it now.
-                    if self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+                let mut ladder: Vec<Option<Rung>> =
+                    self.cfg.ladder.iter().copied().map(Some).collect();
+                // Keep the cheap CI and lint blame paths, but give an opted-in repair priority.
+                let shortcut = ladder
+                    .iter()
+                    .position(|r| *r == Some(Rung::Fix))
+                    .map_or(0, |i| i + 1);
+                ladder.insert(shortcut, None);
+                for step in ladder {
+                    let Some(rung) = step else {
+                        // s213: a red confined to CI jobs that map to local suites is searched for
+                        // locally. CI still has the last word: the next round verifies the remaining
+                        // union through it once.
+                        if !self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+                            if let Some(mapped) = self.local_suites(&def, &vr.failed) {
+                                let jobs: Vec<String> = vr.failed.iter().cloned().collect();
+                                let jobs_list = jobs.join(", ");
+                                let suites_list = mapped.join(", ");
+                                let base = self.project().base.clone();
+                                // The base's own CI first: a red it has is not this batch's to find.
+                                if let Ok((gh, _)) = crate::ci_watch::source(
+                                    self.project(),
+                                    "the landing CI comparison",
+                                ) {
+                                    let held = crate::ci_watch::base_red_jobs(&gh, &base, &jobs);
+                                    if !held.is_empty() {
+                                        break 'outer Err(format!(
+                                    "{} red on {base} too: nobody is blamed and the batch is held, not bisected",
+                                    held.join(", ")
+                                ));
+                                    }
+                                }
+                                let whole = self.run_local(
+                                    &def,
+                                    &mapped,
+                                    &int_wt,
+                                    &asm.base_tip,
+                                    &log_dir,
+                                    &format!("b{batch_id}-r{rounds}-loc"),
+                                );
+                                red_tests::record(
+                                    &d.store,
+                                    batch_id,
+                                    &whole.test_report,
+                                    TestRun::Round,
+                                );
+                                if let Some(e) = self.take_service_error() {
+                                    break 'outer Err(e);
+                                }
+                                if whole.green {
+                                    let why = format!(
+                                "batch #{batch_id}: CI red in {jobs_list}, but {suites_list} is green here: environment difference; nobody is blamed and the batch waits for the owner"
+                            );
+                                    self.d.landing.raise(
+                                        self.pid,
+                                        "redbase",
+                                        "landing",
+                                        &format!("{}: {why}", self.project().id),
+                                    );
+                                    self.d.poke();
+                                    break 'outer Err(why);
+                                }
+                                if active.len() == 1 {
+                                    let id = active[0].id;
+                                    self.park(&mut parked, &mut active, &[id], batch_id, &vr);
+                                    continue 'outer;
+                                }
+                                let (found, runs) = self.pin_red(
+                                    &def,
+                                    &batch,
+                                    &lock,
+                                    &active,
+                                    &int_wt,
+                                    &log_dir,
+                                    batch_id,
+                                    rounds,
+                                    Some(&mapped),
+                                    &mapped,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                );
+                                if let Some(e) = self.take_service_error() {
+                                    break 'outer Err(e);
+                                }
+                                if self.take_pin_cut() {
+                                    yield_batch!('outer);
+                                }
+                                match self.settle_pin(
+                                    found,
+                                    &runs,
+                                    &mut parked,
+                                    &mut active,
+                                    batch_id,
+                                    &vr,
+                                ) {
+                                    Settled::Parked(n) => {
+                                        split_note = n.clone();
+                                        note = n;
+                                        continue 'outer;
+                                    }
+                                    Settled::Base(why) => {
+                                        self.raise_base(&why, &vr, batch_id, &log_dir);
+                                        break 'outer Err(why);
+                                    }
+                                }
+                            }
+                        }
+                        // A lint red (or a red only in the fmt/SPDX gate tests) names its files:
+                        // the tasks whose diff touches one are sent back, the rest stay (s691).
+                        if let Some(files) = self.lint_blame_files(
+                            &def,
+                            &vr,
+                            &int_wt,
+                            &log_dir,
+                            &format!("b{batch_id}-r{rounds}-lintblame"),
+                            floor,
+                        ) {
+                            let blamed = blame_by_files(&files, &active, &self.fps);
+                            if !blamed.is_empty() {
+                                self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
+                                let n = parked.len();
+                                for p in &mut parked[n - blamed.len()..] {
+                                    p.reason.push_str(&format!(
+                                        "; evidence: lint file {}",
+                                        files.join(", ")
+                                    ));
+                                }
+                                continue 'outer;
+                            }
+                        }
+                        continue;
+                    };
+                    // A diagnosed product CI failure can be repaired, but the existing
+                    // fallback ladder still stops before rerunning, blaming or bisecting it.
+                    if self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+                        && rung != Rung::Fix
+                    {
+                        if rung == Rung::RerunFailed && self.cfg.ladder.contains(&Rung::Fix) {
+                            continue;
+                        }
                         break;
                     }
                     // A build failure that names no test and looks like the machine's, still red
@@ -4440,6 +4618,7 @@ impl Runner {
                                 &log_dir,
                                 &format!("b{batch_id}-r{rounds}x"),
                             );
+                            red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
@@ -4586,7 +4765,9 @@ impl Runner {
                             // red is a product red, and the ladder goes on to the search. Green
                             // is confirmed by the whole rerun below: nothing lands on a
                             // filtered run alone.
-                            if !floor && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing)
+                            if !floor
+                                && !vr.failed.iter().any(|s| definition_impact.whole(s))
+                                && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing)
                             {
                                 let n: usize = vr.failing.values().map(Vec::len).sum();
                                 self.say(&format!(
@@ -4600,6 +4781,12 @@ impl Runner {
                                     &format!("b{batch_id}-r{rounds}xn"),
                                     false,
                                     true,
+                                );
+                                red_tests::record(
+                                    &d.store,
+                                    batch_id,
+                                    &r1.test_report,
+                                    TestRun::Rerun,
                                 );
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
@@ -4622,6 +4809,7 @@ impl Runner {
                                 &run_key,
                                 &format!("rerun|{}", rerun.join(",")),
                             );
+                            red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
@@ -4652,12 +4840,147 @@ impl Runner {
                                 vr.notes.extend(r2.notes.clone());
                             }
                         }
+                        Rung::Fix => {
+                            if timeout_only
+                                || self.ci_infra_now()
+                                || self.forced()
+                                || self.land_now()
+                            {
+                                continue;
+                            }
+                            // A reopened batch has the same attempt budget as the original.
+                            while fix_attempts < self.cfg.fix_attempts
+                                && log_dir
+                                    .join(format!("fix-attempt-{}", fix_attempts + 1))
+                                    .exists()
+                            {
+                                fix_attempts += 1;
+                            }
+                            if fix_attempts >= self.cfg.fix_attempts {
+                                continue;
+                            }
+                            if !floor {
+                                let at_base = self.fix_base_reading(
+                                    &def, &vr, &batch, &asm, &log_dir, batch_id, rounds,
+                                );
+                                if let Some(e) = self.take_service_error() {
+                                    break 'outer Err(e);
+                                }
+                                if self.yield_now() {
+                                    yield_batch!('outer);
+                                }
+                                match at_base {
+                                    Ok(Some(true)) => {
+                                        let why = format!("batch #{batch_id}: the failing checks are red on the base alone");
+                                        self.raise_base(&why, &vr, batch_id, &log_dir);
+                                        break 'outer Err(why);
+                                    }
+                                    Ok(Some(false)) => {}
+                                    Ok(None) => continue,
+                                    Err(e) => break 'outer Err(e),
+                                }
+                            }
+                            while fix_attempts < self.cfg.fix_attempts {
+                                fix_attempts += 1;
+                                let prefix = format!("b{batch_id}-r{rounds}-fix{fix_attempts}");
+                                let marker = log_dir.join(format!("fix-attempt-{fix_attempts}"));
+                                if let Err(e) = std::fs::OpenOptions::new()
+                                    .write(true)
+                                    .create_new(true)
+                                    .open(marker)
+                                {
+                                    self.say(&format!(
+                                        "could not reserve fix-forward attempt: {e}"
+                                    ));
+                                    break;
+                                }
+                                self.record(
+                                    batch_id, "fixing", &landed, &parked, &note, &asm.head, false,
+                                );
+                                let repair = self.fix_round(
+                                    &def, &batch, &asm, &active, &suites, &vr, &log_dir, &prefix,
+                                    batch_id,
+                                );
+                                let (outcome, detail) = match &repair {
+                                    Ok(head) => ("fixed", head.as_str()),
+                                    Err(failure) => failure.result(),
+                                };
+                                crate::fixagent::record(
+                                    d,
+                                    crate::fixagent::Record {
+                                        at_ms: now_ms(),
+                                        batch: batch_id,
+                                        project: &p.id,
+                                        round: rounds,
+                                        attempt: fix_attempts,
+                                        outcome,
+                                        detail,
+                                    },
+                                );
+                                let one_line: String = detail
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                                    .chars()
+                                    .take(1000)
+                                    .collect();
+                                fix_notes.push(format!("fix-forward {outcome} ({one_line})"));
+                                if let Ok(head) = repair {
+                                    asm.head = head.clone();
+                                    round_fix = Some(head);
+                                    resolved = true;
+                                    break;
+                                }
+                                if let Err(e) =
+                                    crate::fixagent::restore(&int_wt, &int_branch, &asm.head)
+                                {
+                                    break 'outer Err(e);
+                                }
+                                // Failure of the verification service is handled by the original
+                                // ladder using the original red and its own service results.
+                                let _ = self.take_service_error();
+                                if self.yield_now() {
+                                    yield_batch!('outer);
+                                }
+                            }
+                            if resolved {
+                                break;
+                            }
+                        }
                         Rung::BlameByImpact => {
                             let fps: Vec<(u64, &Footprint)> = active
                                 .iter()
                                 .filter_map(|t| self.fps.get(&t.id).map(|f| (t.id, f)))
                                 .collect();
                             let blamed = plan::blame_by_impact(&vr.failed, &fps);
+                            if !vr.failing.is_empty() {
+                                let candidates = vr
+                                    .failing
+                                    .keys()
+                                    .map(|suite| {
+                                        let suspects = fps
+                                            .iter()
+                                            .filter(|(id, f)| {
+                                                blamed.contains(id) && f.suites.contains(suite)
+                                            })
+                                            .map(|(id, f)| mason_protocol::RedTestSuspect {
+                                                task: *id,
+                                                reason: format!(
+                                                    "changed files impact {suite}: {}",
+                                                    f.files
+                                                        .iter()
+                                                        .take(5)
+                                                        .cloned()
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                ),
+                                            })
+                                            .collect();
+                                        (suite.clone(), suspects)
+                                    })
+                                    .collect();
+                                red_tests::suspects(&d.store, batch_id, &vr.failing, candidates);
+                            }
                             if !blamed.is_empty() && active.len() == 1 {
                                 self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
                                 continue 'outer;
@@ -4730,6 +5053,7 @@ impl Runner {
                             // The failing tests the red run named, when every red suite
                             // has some and a `rerun` template: the search runs just those.
                             let alone = (!floor
+                                && !vr.failed.iter().any(|s| definition_impact.whole(s))
                                 && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing))
                             .then_some(&vr.failing);
                             // A half that passed its split and landed while the search
@@ -5059,15 +5383,20 @@ impl Runner {
                 ..Default::default()
             };
             let impacts = |path: &str| -> Vec<String> {
-                match def.testing.impact.select(&[path.to_string()], &suites) {
-                    Selection::All => suites.clone(),
-                    Selection::Some(v) => v,
-                }
+                let paths = Some(vec![path.to_string()]);
+                let impact = if path == mason_definition::definition_change::PATH {
+                    let head = git::rev_parse(&p.path, &batch.base_ref()).unwrap_or_default();
+                    Impact::between(&p.path, paths, &asm.base_tip, &head, &d.caps_for(&p))
+                } else {
+                    Impact::paths(paths)
+                };
+                impact.names(&def.testing.impact, suites.clone())
             };
             let legacy = self.legacy_cmd(&def);
             let wt_for_cmd = int_wt.clone();
             // The suites a moved base made this landing skip (P4).
             let owed_moved = std::cell::RefCell::new(BTreeSet::<String>::new());
+            let fixed_forward = round_fix.is_some();
             let verify_moved = |moved: &[String]| -> bool {
                 if force || self.forced() {
                     return true;
@@ -5215,6 +5544,12 @@ impl Runner {
                     };
                 }
                 // A moved base means CI runs again on the new tip, whatever moved.
+                if fixed_forward {
+                    let prefix = format!("b{batch_id}-r{rounds}-fix-fold");
+                    return self
+                        .verify(&def, &suites, &wt_for_cmd, &asm.base_tip, &log_dir, &prefix)
+                        .green;
+                }
                 if !outside && !plan::needs_reverify(moved, &union_fp, &impacts) {
                     return true;
                 }
@@ -5261,6 +5596,7 @@ impl Runner {
                     Err(e) => break Err(e),
                     Ok(PrEnd::Merged(c)) => {
                         commit = c;
+                        landed_fix = round_fix.take();
                         *self.pr.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         for t in &active {
                             landed.push(t.id);
@@ -5343,6 +5679,7 @@ impl Runner {
                     // The batches stacked on exactly this commit may now count their results.
                     self.link.set_tip(Tip::Done(Some(c.clone())));
                     commit = c;
+                    landed_fix = round_fix.take();
                     let tip = onto.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if !tip.is_empty() {
                         // After an early landing (#1396) this is the batch's second push:
@@ -5365,6 +5702,10 @@ impl Runner {
                 }
             }
         };
+
+        if d.is_shutting_down() && outcome.is_err() {
+            return;
+        }
 
         // Neither is a network that is not there (#1185): the batch's tasks wait in the queue,
         // what it ran is kept, and no batch starts until a fetch of the base works.
@@ -5439,6 +5780,15 @@ impl Runner {
         let final_note = match &outcome {
             Err(w) => w.clone(),
             Ok(()) => note.clone(),
+        };
+        let final_note = if fix_notes.is_empty() {
+            final_note
+        } else {
+            [final_note, fix_notes.join("; ")]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ")
         };
         let reused = self.reused.load(std::sync::atomic::Ordering::SeqCst);
         let final_note = if reused > 0 {
@@ -5527,7 +5877,13 @@ impl Runner {
                     }
                     if landed.contains(id) {
                         let _ = d.store.clear_landing_flag(*id);
-                        deliver(d, TaskId(*id), Verdict::Landed);
+                        deliver(
+                            d,
+                            TaskId(*id),
+                            landed_fix.as_ref().map_or(Verdict::Landed, |head| {
+                                Verdict::FixedForward(head.clone())
+                            }),
+                        );
                     } else if let Some(pk) = parked.iter().find(|x| x.task == *id) {
                         deliver(d, TaskId(*id), pk.verdict());
                     }
@@ -5541,7 +5897,13 @@ impl Runner {
                     if let Some(pk) = parked.iter().find(|x| x.task == *id) {
                         deliver(d, TaskId(*id), pk.verdict());
                     } else if landed.contains(id) {
-                        deliver(d, TaskId(*id), Verdict::Landed);
+                        deliver(
+                            d,
+                            TaskId(*id),
+                            landed_fix.as_ref().map_or(Verdict::Landed, |head| {
+                                Verdict::FixedForward(head.clone())
+                            }),
+                        );
                     } else if refused {
                         deliver(d, TaskId(*id), Verdict::Held);
                     } else {
@@ -5565,6 +5927,23 @@ impl Runner {
                 }
             }
             d.landing.wake();
+            // A deferred task is waiting in the landing queue, not landing: its line says so,
+            // with its place, and the batch stops reporting on it (#2611).
+            for id in &deferred {
+                let Some(w) = self.waits.iter().find(|w| w.task.0 == *id) else {
+                    continue;
+                };
+                self.deferred_runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(w.run);
+                let why = deferred_why
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| "the batch ended before it landed".to_string());
+                let msg = deferred_message(batch_id, &why, d.landing.queue_place(TaskId(*id)));
+                d.progress_report(w.run, |p, now| p.set_message(&msg, now));
+            }
         }
         // Every member has its verdict: now the batch reads finished (#2597).
         self.gate_before_finish();
@@ -5579,6 +5958,8 @@ impl Runner {
         );
         // What landed early is on the base however the rest of the batch ended (#1396).
         if (was_ok || !early_ids.is_empty()) && !commit.is_empty() {
+            // One call: a landing may leave the coverage map stale; it asks for a refresh then.
+            crate::covmap::after_landing(&self.d, self.pid);
             if self.kind == "solo" && !landed.is_empty() {
                 // The slot is given back first: the next landing must not wait for a run that
                 // takes as long as a batch's suites.
@@ -5600,6 +5981,41 @@ impl Runner {
         }
     }
 
+    fn definition_impact(
+        &self,
+        repo: &Path,
+        paths: Option<Vec<String>>,
+        base: &str,
+        head: &str,
+    ) -> Impact {
+        if !definition_selection::has_definition(paths.as_deref()) {
+            return Impact::paths(paths);
+        }
+        let project = self.project();
+        let caps = self.d.caps_for(project);
+        let mut impact = Impact::between(repo, paths, base, head, &caps);
+        impact.require_approval(|change| {
+            change.reasons.is_empty()
+                || definition_selection::approved_assembly(
+                    &self.d,
+                    project,
+                    &self.member_tasks,
+                    head,
+                    &caps,
+                    change,
+                )
+        });
+        impact
+    }
+
+    fn worktree_impact(&self, wt: &Path, base: &str, paths: Option<Vec<String>>) -> Impact {
+        if !definition_selection::has_definition(paths.as_deref()) {
+            return Impact::paths(paths);
+        }
+        let head = git::rev_parse(wt, "HEAD").unwrap_or_default();
+        self.definition_impact(wt, paths, base, &head)
+    }
+
     /// The suites to run over this assembly's union diff: the batch tier's and the clients
     /// tier's (#2234), selected by what changed, then the `exit` tier's (decision 2161) unless the
     /// union is docs only. A clients suite the union does not pick is not
@@ -5616,17 +6032,22 @@ impl Runner {
                 tier.push(s.clone());
             }
         }
-        let paths = batch.union_diff(a);
-        let mut picked = if tier.is_empty() {
-            vec![]
-        } else {
-            match def.testing.impact.select(&paths, &tier) {
-                Selection::All => tier,
-                Selection::Some(v) => v,
+        let paths = definition_selection::paths_between(batch.int_wt, &a.base_tip, &a.head);
+        let impact = self.definition_impact(batch.int_wt, paths.clone(), &a.base_tip, &a.head);
+        if let Some(change) = impact.change() {
+            for name in change.suites.keys() {
+                if !tier.contains(name)
+                    && (def.testing.suite(name).is_some() || change.replacements.contains_key(name))
+                {
+                    tier.push(name.clone());
+                }
             }
-        };
-        let exit: Vec<String> = self.cfg.exit_suites().unwrap_or_default().to_vec();
-        crate::suites::add_exit_tier(&mut picked, &exit, &paths, |n| {
+        }
+        let mut picked = impact.names(&def.testing.impact, tier);
+        let exit = self.cfg.exit_suites().unwrap_or_default();
+        let exit_paths =
+            paths.unwrap_or_else(|| vec![mason_definition::definition_change::PATH.to_owned()]);
+        crate::suites::add_exit_tier(&mut picked, exit, &exit_paths, |n| {
             def.testing.suite(n).is_some()
         });
         picked
@@ -5718,6 +6139,20 @@ impl Runner {
         log_dir: &Path,
         prefix: &str,
     ) -> crate::suites::OverRun {
+        self.run_local_with_base_excuses(def, suites, wt, base, log_dir, prefix, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_local_with_base_excuses(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+        base_excuses: bool,
+    ) -> crate::suites::OverRun {
         let green = || crate::suites::OverRun {
             green: true,
             failed: BTreeSet::new(),
@@ -5725,6 +6160,10 @@ impl Runner {
             failing: Default::default(),
             ..Default::default()
         };
+        let paths = definition_selection::paths_between(wt, base, "HEAD");
+        let impact = self.worktree_impact(wt, base, paths.clone());
+        let scoped = impact.view(def);
+        let def = scoped.as_ref().unwrap_or(def);
         // Names that are not suites (CI job names) have nothing to run locally.
         let local: Vec<String> = suites
             .iter()
@@ -5736,25 +6175,35 @@ impl Runner {
             .collect();
         let (local, stopped) = self.without_stopped(def, local);
         let mut notes = stopped;
+        notes.extend(impact.note());
         // The batch tier's narrowed selection, when `narrow = true` and the full test stands behind it.
         let mut sized: Vec<crate::batch_progress::SuitePlan> = vec![];
         let mut not_run = vec![];
         self.forced_run
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let narrowed =
-            self.narrowed_def(def, &local, wt, base, &mut notes, &mut not_run, &mut sized);
+        let narrowed = self.narrowed_def(
+            def,
+            &local,
+            wt,
+            base,
+            &impact,
+            &mut notes,
+            &mut not_run,
+            &mut sized,
+        );
         let forced = self.forced_run.load(std::sync::atomic::Ordering::SeqCst);
         let narrowed_exit = self.narrow_exit_tier(
             narrowed.as_ref().unwrap_or(def),
             &local,
             wt,
             base,
+            &impact,
             &mut notes,
             &mut not_run,
         );
         let narrowed = narrowed_exit.or(narrowed);
         let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
-        let reuse = narrowed.is_none();
+        let reuse = base_excuses && narrowed.is_none();
         let def = narrowed.as_ref().unwrap_or(def);
         if local.is_empty() {
             let mut g = green();
@@ -5808,12 +6257,13 @@ impl Runner {
                     log_dir,
                     &format!("{prefix}-{n}"),
                     self.sink(),
-                    true,
+                    base_excuses,
                     &self.members(def),
                     reuse,
                     // What the batch's lease holds: a suite it holds slots for that falls back
                     // from GitHub runs under it (s911); any other takes its own (s943).
                     &cover,
+                    Some(&impact),
                 );
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 r
@@ -5850,17 +6300,22 @@ impl Runner {
     /// round, never the coverage map. A suite with no script is left out (`not_run`) with a
     /// note. `None` when no exit suite is in `local` or the diff cannot be read (they then run as
     /// before). A bisect or split step reaches this with its own part's tree.
+    #[allow(clippy::too_many_arguments)]
     fn narrow_exit_tier(
         &self,
         def: &mason_definition::Definition,
         local: &[String],
         wt: &Path,
         base: &str,
+        impact: &Impact,
         notes: &mut Vec<String>,
         not_run: &mut Vec<String>,
     ) -> Option<mason_definition::Definition> {
         let exit = self.cfg.exit_suites()?;
-        let names: Vec<&String> = local.iter().filter(|s| exit.contains(s)).collect();
+        let names: Vec<&String> = local
+            .iter()
+            .filter(|s| exit.contains(s) && !impact.whole(s))
+            .collect();
         if names.is_empty() {
             return None;
         }
@@ -5985,6 +6440,7 @@ impl Runner {
         local: &[String],
         wt: &Path,
         base: &str,
+        impact: &Impact,
         notes: &mut Vec<String>,
         not_run: &mut Vec<String>,
         sized: &mut Vec<crate::batch_progress::SuitePlan>,
@@ -6001,7 +6457,10 @@ impl Runner {
         if let Some(delta) = delta {
             let mut out = def.clone();
             let mut any = false;
-            for name in local.iter().filter(|s| tier.contains(s)) {
+            for name in local
+                .iter()
+                .filter(|s| tier.contains(s) && !impact.whole(s))
+            {
                 match delta.get(name) {
                     Some(Some(s)) => {
                         if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name)
@@ -6044,7 +6503,10 @@ impl Runner {
         let extra: Vec<String> = vec![];
         let mut out = def.clone();
         let mut any = false;
-        for name in local.iter().filter(|s| tier.contains(s)) {
+        for name in local
+            .iter()
+            .filter(|s| tier.contains(s) && !impact.whole(s))
+        {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
             };
@@ -6078,13 +6540,14 @@ impl Runner {
                 .store
                 .target_medians(&self.project().id, &suite.name)
                 .ok();
-            match crate::suites::narrow_for_batch_plus(
+            match crate::suites::narrow_for_batch_paths(
                 def,
                 suite,
                 wt,
                 base,
                 &extra,
                 medians.as_ref(),
+                impact.change().and(impact.paths.as_deref()),
             ) {
                 Ok((s, note, groups)) => {
                     self.picks
@@ -6553,13 +7016,15 @@ impl Runner {
         let mut owed: BTreeSet<String> = BTreeSet::new();
         // The fast tier: each selected suite that declares a fast command.
         if self.fast_tier.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Ok(t) = git::run(wt, &["diff", "--name-only", &format!("{base}..HEAD")]) {
-                let paths: Vec<String> = t.lines().map(String::from).collect();
+            if let Ok(paths) = definition_selection::diff_paths(wt, &[base, "HEAD"]) {
                 if !paths.is_empty() {
-                    let names = match def.testing.impact.select(&paths, &step.suites) {
-                        Selection::All => step.suites.clone(),
-                        Selection::Some(v) => v,
-                    };
+                    let impact = self.worktree_impact(wt, base, Some(paths));
+                    let view = impact.view(def);
+                    let def = view.as_ref().unwrap_or(def);
+                    let names = impact.names(
+                        &def.testing.impact,
+                        with_replacements(step.suites.clone(), &impact),
+                    );
                     owed.extend(names.into_iter().filter(|n| {
                         def.testing
                             .suite(n)
@@ -6631,17 +7096,16 @@ impl Runner {
             failing: Default::default(),
             ..Default::default()
         };
-        let paths: Vec<String> =
-            match git::run(wt, &["diff", "--name-only", &format!("{base}..HEAD")]) {
-                Ok(t) => t.lines().map(String::from).collect(),
-                Err(e) => {
-                    let why = format!("the fast tier could not read the batch's diff: {e}");
-                    self.fail_service(why.clone());
-                    out.green = false;
-                    out.notes.push(why);
-                    return out;
-                }
-            };
+        let paths: Vec<String> = match definition_selection::diff_paths(wt, &[base, "HEAD"]) {
+            Ok(paths) => paths,
+            Err(e) => {
+                let why = format!("the fast tier could not read the batch's diff: {e}");
+                self.fail_service(why.clone());
+                out.green = false;
+                out.notes.push(why);
+                return out;
+            }
+        };
         let Some(step) = def
             .steps
             .iter()
@@ -6652,10 +7116,13 @@ impl Runner {
         if paths.is_empty() {
             return out;
         }
-        let names = match def.testing.impact.select(&paths, &step.suites) {
-            Selection::All => step.suites.clone(),
-            Selection::Some(v) => v,
-        };
+        let impact = self.worktree_impact(wt, base, Some(paths));
+        let view = impact.view(def);
+        let def = view.as_ref().unwrap_or(def);
+        let names = impact.names(
+            &def.testing.impact,
+            with_replacements(step.suites.clone(), &impact),
+        );
         let members = self.members(def);
         for name in &names {
             let Some(suite) = def.testing.suite(name) else {
@@ -7233,21 +7700,20 @@ impl Runner {
             failing: Default::default(),
             ..Default::default()
         };
-        let paths: Vec<String> =
-            match git::run(wt, &["diff", "--name-only", &format!("{base}..HEAD")]) {
-                Ok(t) => t.lines().map(String::from).collect(),
-                Err(e) => {
-                    let why = format!("the build floor could not read the batch's diff: {e}");
-                    self.fail_service(why.clone());
-                    return crate::suites::OverRun {
-                        green: false,
-                        failed: BTreeSet::new(),
-                        notes: vec![why],
-                        failing: Default::default(),
-                        ..Default::default()
-                    };
-                }
-            };
+        let paths: Vec<String> = match definition_selection::diff_paths(wt, &[base, "HEAD"]) {
+            Ok(paths) => paths,
+            Err(e) => {
+                let why = format!("the build floor could not read the batch's diff: {e}");
+                self.fail_service(why.clone());
+                return crate::suites::OverRun {
+                    green: false,
+                    failed: BTreeSet::new(),
+                    notes: vec![why],
+                    failing: Default::default(),
+                    ..Default::default()
+                };
+            }
+        };
         let Some(step) = def
             .steps
             .iter()
@@ -7258,10 +7724,13 @@ impl Runner {
         if paths.is_empty() {
             return green();
         }
-        let names = match def.testing.impact.select(&paths, &step.suites) {
-            Selection::All => step.suites.clone(),
-            Selection::Some(v) => v,
-        };
+        let impact = self.worktree_impact(wt, base, Some(paths));
+        let view = impact.view(def);
+        let def = view.as_ref().unwrap_or(def);
+        let names = impact.names(
+            &def.testing.impact,
+            with_replacements(step.suites.clone(), &impact),
+        );
         self.build_suites(def, &names, wt, log_dir, prefix, "the batch", true)
     }
 
@@ -7655,7 +8124,7 @@ impl Runner {
             Ok(None) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let alive = || owner.alive(d);
+        let alive = || !d.is_shutting_down() && owner.alive(d);
         let label = format!(
             "batch #{}",
             self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
@@ -7929,6 +8398,11 @@ impl Runner {
             timed_out: strs(&v["timed_out"]).into_iter().collect(),
             cut_logs: Default::default(),
             passed: Default::default(),
+            test_report: red_tests::Report {
+                reds: serde_json::from_value(v["test_report"]["reds"].clone()).unwrap_or_default(),
+                passes: serde_json::from_value(v["test_report"]["passes"].clone())
+                    .unwrap_or_default(),
+            },
         };
         self.floor_red.store(
             v["floor"].as_bool().unwrap_or(false),
@@ -7958,7 +8432,15 @@ impl Runner {
         if self.superseded().is_some() {
             return;
         }
+        let mut test_report = r.test_report.clone();
+        if filter.starts_with("split") || filter.starts_with("rerun|") {
+            let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+            test_report.retain_passes(&red_tests::read(&self.d.store, batch));
+        } else {
+            test_report.passes.clear();
+        }
         let detail = serde_json::json!({
+            "test_report": { "reds": test_report.reds, "passes": test_report.passes },
             "failed": r.failed,
             "notes": r.notes,
             "failing": r.failing,
@@ -7997,8 +8479,12 @@ impl Runner {
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
         // The mark holds for every suite and tier of that first verification; `run` clears it
         // when the verification is over (#2616).
+        let unchanged_definition = definition_selection::unchanged_definition(wt, base, "HEAD");
         let again = self.d.landing.lock().green_reuse.contains(&batch);
-        if let Some(r) = self.cached_run(base, key, filter, again) {
+        if let Some(r) = unchanged_definition
+            .then(|| self.cached_run(base, key, filter, again))
+            .flatten()
+        {
             let text = format!(
                 "reusing the {} result of an earlier run over the same tree",
                 if r.green { "green" } else { "red" }
@@ -8134,6 +8620,13 @@ impl Runner {
                 "the remaining tasks are not the ones the red round tested, at the same heads"
                     .into(),
             );
+        }
+        let paths = definition_selection::paths_between(wt, &asm.base_tip, &asm.head);
+        if self
+            .definition_impact(wt, paths, &asm.base_tip, &asm.head)
+            .changed_definition()
+        {
+            return Err("the batch changes the definition".into());
         }
         let Some(tier) = self.cfg.batch_suites() else {
             return Err("the project has no batch tier".into());
@@ -8292,6 +8785,9 @@ impl Runner {
         let key = self.alert_key("service");
         let pushed = retry_outage(
             || {
+                if self.d.is_shutting_down() {
+                    return Err("the daemon is stopping".into());
+                }
                 git::run(
                     wt,
                     &[
@@ -8461,7 +8957,7 @@ impl Runner {
 
     /// Sleep, but not through a daemon that is gone.
     fn nap(&self, secs: u64) {
-        crate::bg::sleep(Duration::from_secs(secs.max(1)));
+        self.d.wait_for_shutdown(Duration::from_secs(secs.max(1)));
     }
 
     /// Ask until a service answers with something final. A transient failure backs
@@ -8478,6 +8974,9 @@ impl Runner {
         let mut poller = Poller::new(poll_s);
         let key = self.alert_key("service");
         loop {
+            if self.d.is_shutting_down() {
+                return Err("the daemon is stopping".into());
+            }
             if started.elapsed().as_secs() > timeout_s {
                 return Err(format!("{what}: still not finished after {timeout_s} s"));
             }
@@ -8550,6 +9049,7 @@ impl Runner {
         after_s: u64,
         at: (&str, &str, &str),
         detail: &[CiRunJobs],
+        finished: bool,
     ) -> bool {
         use mason_core::ci_stuck::{
             never_started, no_runner, span, stuck_for, waiting_for_runner, Look,
@@ -8568,8 +9068,9 @@ impl Runner {
             sum.failed,
             names.join("|")
         );
-        // No job detail at all: the run is pending, so something is unfinished.
-        let unfinished = sum.total == 0 || sum.queued + sum.running > 0;
+        // No job detail at all: the run is pending, so something is unfinished. Runs that are
+        // over while the verdict waits (`finished`) are a wait that went wrong all the same.
+        let unfinished = finished || sum.total == 0 || sum.queued + sum.running > 0;
         // Only the stretch of the last signature matters: keep its first and latest look.
         if looks.last().is_some_and(|l| l.signature != signature) {
             looks.clear();
@@ -8616,7 +9117,7 @@ impl Runner {
                 return false;
             }
         }
-        let starved = no_runner(&workflows) || empty || waiting;
+        let starved = no_runner(&workflows) || empty || waiting || finished;
         let again = self
             .redispatched
             .lock()
@@ -8627,7 +9128,9 @@ impl Runner {
             return true;
         }
         let (branch, run, url) = at;
-        let jobs = if sum.total == 0 {
+        let jobs = if finished {
+            "every run of it is finished but the verdict still waits".to_string()
+        } else if sum.total == 0 {
             "the CI gave no job detail".to_string()
         } else {
             let mut parts = vec![];
@@ -8674,6 +9177,45 @@ impl Runner {
         self.d.landing.raise(self.pid, key, "landing", &text);
         self.d.poke();
         false
+    }
+
+    /// One poll's verdict, for the "CI finished but the verdict still waits" alert (#2611): the
+    /// second Pending poll in a row with every run over raises it under its own key
+    /// (`ci-held`, apart from `ci-stuck` and `ci-stuck-outside`) and logs it once; any other
+    /// poll clears it. Reporting only: the verdict is not read or changed here.
+    #[allow(clippy::too_many_arguments)]
+    fn note_held(
+        &self,
+        key: &str,
+        polls: &std::cell::Cell<u32>,
+        logged: &std::cell::Cell<bool>,
+        batch: u64,
+        git_ref: &str,
+        verdict: &CiVerdict,
+        held: Option<CiHeld>,
+    ) {
+        let Some(h) = held.filter(|_| matches!(verdict, CiVerdict::State(CiState::Pending))) else {
+            polls.set(0);
+            logged.set(false);
+            self.d.landing.clear(self.pid, key);
+            return;
+        };
+        polls.set(polls.get().saturating_add(1));
+        if polls.get() < 2 {
+            return;
+        }
+        let text = format!(
+            "{}: batch {batch}: CI on {git_ref} finished ({}, run {}) but the verdict still waits: {}",
+            self.project().id,
+            h.conclusion,
+            h.run,
+            h.why
+        );
+        if !logged.replace(true) {
+            tracing::warn!("{text}");
+        }
+        self.d.landing.raise(self.pid, key, "landing", &text);
+        self.d.poke();
     }
 
     /// `direct-ci` and `local-only-ci`: push `mason/ci/<project>-b<batch>-<n>`, run CI
@@ -8779,6 +9321,11 @@ impl Runner {
         let skipped = std::cell::Cell::new(false);
         let looks = std::cell::RefCell::new(Vec::<mason_core::ci_stuck::Look>::new());
         let stuck_key = self.alert_key("ci-stuck");
+        // Polls in a row that found every run over and the verdict still Pending (#2611).
+        let held_key = self.alert_key("ci-held");
+        let held_polls = std::cell::Cell::new(0u32);
+        let held_logged = std::cell::Cell::new(false);
+        let finished_note = std::cell::Cell::new(false);
         // Why the last stall asked for a re-dispatch when it was no job at all (s1610).
         let no_jobs = std::cell::RefCell::new(None::<&str>);
         // The commit until the trigger names the run.
@@ -8806,8 +9353,16 @@ impl Runner {
                     skipped.set(true);
                     return Ok(Some(CiState::Green));
                 }
+                let verdict = match &focus {
+                    None => {
+                        let (v, h) = ci.verdict_held(&run, &name, floor, &rule)?;
+                        self.note_held(&held_key, &held_polls, &held_logged, batch, &name, &v, h);
+                        Some(v)
+                    }
+                    Some(_) => None,
+                };
                 let (state, detail) = match &focus {
-                    None => match ci.verdict(&run, &name, floor, &rule)? {
+                    None => match verdict.expect("read above") {
                         CiVerdict::State(CiState::Pending) => {
                             // The jobs by state are for the display and the stall watch only.
                             let detail = ci.status_detail(&run).map(|d| d.1).unwrap_or_default();
@@ -8853,13 +9408,17 @@ impl Runner {
                             cfg.stuck_after_s,
                             (&name, &run, &url),
                             &detail,
+                            held_polls.get() > 0,
                         );
                         if again {
+                            finished_note.set(held_polls.get() > 0);
                             let jobs: Vec<(u64, u64)> = detail
                                 .iter()
                                 .map(|w| (w.jobs.total, w.jobs.queued))
                                 .collect();
-                            *no_jobs.borrow_mut() = if !mason_core::ci_stuck::never_started(&jobs) {
+                            *no_jobs.borrow_mut() = if held_polls.get() > 0 {
+                                Some("the runs on it are finished but its verdict still waits")
+                            } else if !mason_core::ci_stuck::never_started(&jobs) {
                                 None
                             } else if detail.is_empty() {
                                 Some("no workflow run exists for it, so GitHub dropped the trigger")
@@ -8895,6 +9454,11 @@ impl Runner {
                 Ok((_, id)) => {
                     self.drop_candidate(&name, ref_id);
                     let note = match no_jobs.borrow_mut().take() {
+                        Some(why) if finished_note.get() => format!(
+                            "CI on {name} finished ({why}) and the verdict waited for {}: {}, re-dispatched once as {next}",
+                            mason_core::ci_stuck::span(cfg.stuck_after_s),
+                            runs_cancelled(cancelled)
+                        ),
                         Some(why) => format!(
                             "CI on {name} showed no job for {} ({why}): {}, re-dispatched once as {next} for want of a job",
                             mason_core::ci_stuck::span(cfg.stuck_after_s),
@@ -8919,10 +9483,14 @@ impl Runner {
                 Err(e) => break Err(e),
             }
             looks.borrow_mut().clear();
+            held_polls.set(0);
+            held_logged.set(false);
+            self.d.landing.clear(self.pid, &held_key);
             self.d.landing.ci.start(batch, &name, now_ms());
         };
         // The alert never outlives the run: finished, red, yielded, timed out or failed.
         self.d.landing.clear(self.pid, &stuck_key);
+        self.d.landing.clear(self.pid, &held_key);
         self.d
             .landing
             .clear(self.pid, &self.alert_key("ci-stuck-outside"));
@@ -9462,6 +10030,11 @@ impl Runner {
         batch_id: u64,
         vr: &crate::suites::OverRun,
     ) {
+        if let [task] = active.as_slice() {
+            if blamed.contains(&task.id) {
+                red_tests::park_alone(&self.d.store, batch_id, &vr.failing, task.id);
+            }
+        }
         let jobs = self.ci_jobs_of(vr);
         for id in blamed {
             self.leave_jobs(*id, &jobs);
@@ -9526,6 +10099,245 @@ impl Runner {
         } else {
             format!("{feedback}\n\n{note}")
         }
+    }
+
+    /// Preserve the evidence used by the existing fallback ladder while checking another tree.
+    fn with_red_evidence<T>(&self, run: impl FnOnce() -> T) -> T {
+        macro_rules! preserve {
+            ($($field:ident),+ $(,)?) => {{
+                $(let $field = self.$field.lock().unwrap_or_else(|e| e.into_inner()).clone();)+
+                let floor = self.floor_red.load(std::sync::atomic::Ordering::SeqCst);
+                let real_ci = self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst);
+                let result = run();
+                $( *self.$field.lock().unwrap_or_else(|e| e.into_inner()) = $field; )+
+                self.floor_red.store(floor, std::sync::atomic::Ordering::SeqCst);
+                self.real_ci_red.store(real_ci, std::sync::atomic::Ordering::SeqCst);
+                result
+            }};
+        }
+        preserve!(ci_red_jobs, ci_red_pages, ci_infra, lint_files, lint_where)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fix_base_reading(
+        &self,
+        def: &mason_definition::Definition,
+        red: &crate::suites::OverRun,
+        batch: &Batch,
+        asm: &Assembled,
+        log_dir: &Path,
+        batch_id: u64,
+        round: usize,
+    ) -> Result<Option<bool>, String> {
+        let wt = batch.int_wt;
+        let read = |args: &[&str]| git::run(wt, args).map_err(|e| e.to_string());
+        // Do not cover up a verification command that changed the tree it tested.
+        if read(&["rev-parse", "HEAD"])?.trim() != asm.head
+            || !read(&["status", "--porcelain"])?.is_empty()
+        {
+            return Ok(None);
+        }
+        let failed: Vec<String> = red.failed.iter().cloned().collect();
+        let prefix = format!("b{batch_id}-r{round}-fix-base");
+        let mapped = self.local_suites(def, &red.failed);
+        let ci_jobs = self.ci_jobs_of(red);
+        if self.cfg.mode.uses_pr() && !ci_jobs.is_empty() {
+            // A PR with the base as its head would be empty. Read the base's own CI instead.
+            return Ok(
+                crate::ci_watch::source(self.project(), "the fix-forward base check")
+                    .ok()
+                    .map(|(gh, _)| {
+                        !crate::ci_watch::base_red_jobs(&gh, &self.project().base, &ci_jobs)
+                            .is_empty()
+                    }),
+            );
+        }
+        self.say(&format!(
+            "batch #{batch_id}: checking the failing checks on the base before fix-forward"
+        ));
+        read(&["checkout", "--detach", "--force", &asm.base_tip])?;
+        let reading = self.with_red_evidence(|| {
+            let result = if self.lint_only_red(&failed) {
+                self.lint_checks(def, wt, log_dir, &prefix)
+            } else if let Some(mapped) = &mapped {
+                self.run_local_with_base_excuses(
+                    def,
+                    mapped,
+                    wt,
+                    &asm.base_tip,
+                    log_dir,
+                    &prefix,
+                    false,
+                )
+            } else if !ci_jobs.is_empty() {
+                self.verify(def, &[], wt, &asm.base_tip, log_dir, &prefix)
+            } else if crate::suites::can_run_alone(def, &red.failed, &red.failing) {
+                self.run_alone(def, &red.failing, wt, log_dir, &prefix, true, true)
+            } else {
+                self.run_local_with_base_excuses(
+                    def,
+                    &failed,
+                    wt,
+                    &asm.base_tip,
+                    log_dir,
+                    &prefix,
+                    false,
+                )
+            };
+            if self.ci_infra_now() && !ci_jobs.is_empty() && mapped.is_none() {
+                return None;
+            }
+            if result.green {
+                return Some(false);
+            }
+            if !result.unfinished.is_empty() && result.failing.is_empty() {
+                return None;
+            }
+            // A different named failure proves nothing about this batch's red.
+            Some(result.failed.iter().any(|suite| {
+                let Some(names) = red.failing.get(suite) else {
+                    return red.failed.contains(suite)
+                        || mapped.as_ref().is_some_and(|m| m.contains(suite));
+                };
+                result
+                    .failing
+                    .get(suite)
+                    .is_some_and(|tests| names.iter().any(|name| tests.contains(name)))
+            }))
+        });
+        crate::fixagent::restore(wt, batch.int_branch, &asm.head)?;
+        Ok(reading)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fix_round(
+        &self,
+        def: &mason_definition::Definition,
+        batch: &Batch,
+        asm: &Assembled,
+        active: &[BatchTask],
+        suites: &[String],
+        red: &crate::suites::OverRun,
+        log_dir: &Path,
+        prefix: &str,
+        batch_id: u64,
+    ) -> Result<String, crate::fixagent::Failure> {
+        use crate::fixagent::{gate, mechanical, remaining, restore, session, Failure};
+        let wt = batch.int_wt;
+        let member_heads: Vec<&str> = active.iter().map(|task| task.head.as_str()).collect();
+        let check = || -> Result<String, Failure> {
+            let head = gate(
+                self.project(),
+                wt,
+                batch.int_branch,
+                &asm.base_tip,
+                &member_heads,
+                &asm.head,
+                self.cfg.fix_max_lines,
+            )?;
+            if let Some((path, why)) =
+                append_only_violation(wt, &self.cfg.append_only, &asm.base_tip, &head)
+                    .map_err(|e| Failure::Refused(e.to_string()))?
+            {
+                return Err(Failure::Refused(format!("append-only path {path}: {why}")));
+            }
+            Ok(head)
+        };
+        let timeout = self.cfg.fix_timeout;
+        // The floor's base probe leaves HEAD detached. Attach it to this batch's own branch.
+        let before = git::rev_parse(wt, "HEAD").map_err(|e| Failure::Refused(e.to_string()))?;
+        let clean = git::run(wt, &["status", "--porcelain"])
+            .map_err(|e| Failure::Refused(e.to_string()))?;
+        if before != asm.head || !clean.is_empty() {
+            return Err(Failure::Refused(
+                "the worktree changed during the red checks".into(),
+            ));
+        }
+        restore(wt, batch.int_branch, &asm.head).map_err(Failure::Refused)?;
+        let failed: Vec<String> = red.failed.iter().cloned().collect();
+        let commands: Vec<&str> = if self.lint_only_red(&failed) {
+            failed
+                .iter()
+                .filter_map(|n| {
+                    def.testing
+                        .suite(&format!("{n}-fix"))
+                        .map(|s| s.command.as_str())
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let repair_lease = if commands.is_empty() {
+            None
+        } else {
+            self.hold(
+                def,
+                crate::sched::needs_of(&crate::jobs::build_uses(), None),
+                true,
+            )
+            .map_err(Failure::Unrepaired)?
+        };
+        let began = Instant::now();
+        self.with_red_evidence(|| {
+            let mut mechanical_notes = String::new();
+            let mechanically_edited = mechanical(wt, &commands, began, timeout)?;
+            drop(repair_lease);
+            if mechanically_edited {
+                remaining(began, timeout)?;
+                let head = check()?;
+                // An ordinary round stops at lint if the mechanical edit was insufficient.
+                let result = self.verify(def, suites, wt, &asm.base_tip, log_dir, &format!("{prefix}-mechanical"));
+                if result.green && !self.forced() && !self.land_now() {
+                    return check().and_then(|checked| {
+                        if checked == head { Ok(head) }
+                        else { Err(Failure::Refused("verification changed the fix commit".into())) }
+                    });
+                }
+                if !result.failed.iter().any(|n| failed.contains(n))
+                    || !self.lint_only_red(&result.failed.iter().cloned().collect::<Vec<_>>())
+                    || self.take_service_error().is_some()
+                {
+                    return Err(Failure::Unrepaired(mason_landing::judge::tail(&result.notes.join("\n"), 12)));
+                }
+                mechanical_notes = mason_landing::judge::tail(&result.notes.join("\n"), 30);
+            }
+            if !commands.is_empty() {
+                restore(wt, batch.int_branch, &asm.head).map_err(Failure::Refused)?;
+            }
+            let diff = git::run(wt, &["diff", "--no-ext-diff", "--no-textconv", &asm.base_tip, &asm.head])
+                .map_err(|e| Failure::Unrepaired(e.to_string()))?;
+            let world = self.d.world().map_err(|e| Failure::Unrepaired(e.to_string()))?;
+            let tasks = active.iter().filter_map(|t| world.tasks.get(&TaskId(t.id)))
+                .map(|t| format!("#{} {}\n{}", t.id.0, t.title, t.body)).collect::<Vec<_>>().join("\n\n");
+            let failing = red.failing.iter().map(|(s, tests)| format!("{s}: {}", tests.join(", ")))
+                .collect::<Vec<_>>().join("\n");
+            let repo = crate::cifiles::site(self.project()).ok().map(|s| s.gh.repo().to_string());
+            let pages = self.ci_red_pages.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let links = red_links(repo.as_deref(), &pages);
+            let lint = self.lint_where.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let notes = mason_landing::judge::tail(&red.notes.join("\n"), 80);
+            let context = format!(
+                "Base: {}\nFailing suites: {}\n{failing}\nCI:{links}\nLint places:{lint}\n\n{notes}\n{mechanical_notes}\n\nTask descriptions\n{tasks}\n\nCombined diff\n{diff}",
+                asm.base_tip, failed.join(", "),
+            );
+            let lease = self.hold(
+                def, crate::sched::needs_of(&Default::default(), Some(&self.project().account)), true,
+            ).map_err(Failure::Unrepaired)?;
+            session(&self.d, self.project(), wt, batch_id, &context, remaining(began, timeout)?)?;
+            drop(lease);
+            remaining(began, timeout)?;
+            let head = check()?;
+            self.say(&format!("batch #{batch_id}: verifying fix-forward commit {head}"));
+            let result = self.verify(def, suites, wt, &asm.base_tip, log_dir, prefix);
+            let verified = check()?;
+            if verified != head {
+                return Err(Failure::Refused("verification changed the fix commit".into()));
+            }
+            if !result.green || self.forced() || self.land_now() {
+                return Err(Failure::Unrepaired(mason_landing::judge::tail(&result.notes.join("\n"), 12)));
+            }
+            Ok(head)
+        })
     }
 
     /// True when the red is on the lint tier alone: every failed suite is one of its suites
@@ -9848,7 +10660,7 @@ impl Runner {
             };
             // A base that cannot be checked out keeps the old answer (the base's), not a blame.
             let Ok(a) = a else {
-                return Prep::Done(subset.is_empty(), None);
+                return Prep::Done(subset.is_empty(), None, None);
             };
             // A checkout made for a probe has the definition's worktree setup, as the batch's.
             if !set_up[slot].replace(true) {
@@ -9860,7 +10672,7 @@ impl Runner {
                 // The search stops here; the caller sees it and leaves the batch.
                 self.pin_cut
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                return Prep::Done(false, None);
+                return Prep::Done(false, None, None);
             }
             // The CI could not say (an earlier run of this search gave no answer): the search is
             // over, and the caller leaves the batch with that reason. Nothing more is run.
@@ -9870,7 +10682,7 @@ impl Runner {
                 .unwrap_or_else(|e| e.into_inner())
                 .is_some()
             {
-                return Prep::Done(false, None);
+                return Prep::Done(false, None, None);
             }
             let run_key = mason_store::batch_run_key(
                 &sub.iter()
@@ -9889,7 +10701,12 @@ impl Runner {
             // replays the search over the kept verdicts and must name the run still out (its
             // step host, its node job) the way the dead one did (#2089).
             *tried += 1;
-            if let Some(r) = self.cached_run(&a.base_tip, &run_key, &run_filter, true) {
+            let unchanged_definition =
+                definition_selection::unchanged_definition(wt, &a.base_tip, &a.head);
+            if let Some(r) = unchanged_definition
+                .then(|| self.cached_run(&a.base_tip, &run_key, &run_filter, true))
+                .flatten()
+            {
                 self.say(&format!(
                     "batch #{batch_id} is red: reusing an earlier run of {} task(s)",
                     subset.len()
@@ -9897,7 +10714,11 @@ impl Runner {
                 if r.green {
                     mark_green(subset, &a);
                 }
-                return Prep::Done(!r.green, (!r.green).then(|| r.notes.clone()));
+                return Prep::Done(
+                    !r.green,
+                    (!r.green).then_some(r.notes),
+                    Some(Box::new(r.test_report)),
+                );
             }
             let which = if subset.is_empty() {
                 "the base alone".to_string()
@@ -10065,11 +10886,24 @@ impl Runner {
         let tried = std::cell::Cell::new(0usize);
         // Keep each run of the search for the batch's detail (#1568): a failed write changes
         // nothing about the search.
-        let keep = |subset: &[u64], red: bool, why: String| {
-            let _ =
+        let keep = |subset: &[u64], red: bool, why: String, report: Option<&red_tests::Report>| {
+            if let Ok(index) =
                 self.d
                     .store
-                    .add_batch_split(batch_id, rounds as u64, subset, red, &why, now_ms());
+                    .add_batch_split(batch_id, rounds as u64, subset, red, &why, now_ms())
+            {
+                if let Some(report) = report {
+                    red_tests::record(
+                        &self.d.store,
+                        batch_id,
+                        report,
+                        TestRun::Split {
+                            index,
+                            base: subset.is_empty(),
+                        },
+                    );
+                }
+            }
             // The verdict is kept (here and in `batch_runs`): a restart from now on replays it.
             self.point("batch_split_verdict");
         };
@@ -10111,11 +10945,12 @@ impl Runner {
             let mut out = vec![];
             for ((p, r), sub) in preps.iter().zip(results).zip(sets) {
                 match (p, r) {
-                    (Prep::Done(red, notes), _) => {
+                    (Prep::Done(red, notes, report), _) => {
                         keep(
                             sub,
                             *red,
                             split_why(*red, "an earlier result", notes.as_deref()),
+                            report.as_deref(),
                         );
                         if let Some(n) = notes {
                             note_red(&mut runs.borrow_mut(), sub, n.clone());
@@ -10123,7 +10958,12 @@ impl Runner {
                         out.push(*red);
                     }
                     (Prep::Run(_), Some(r)) => {
-                        keep(sub, !r.green, split_why(!r.green, "run", Some(&r.notes)));
+                        keep(
+                            sub,
+                            !r.green,
+                            split_why(!r.green, "run", Some(&r.notes)),
+                            Some(&r.test_report),
+                        );
                         if !r.green {
                             note_red(&mut runs.borrow_mut(), sub, r.notes.clone());
                             let mut k = sub.clone();
@@ -10302,7 +11142,12 @@ impl Runner {
                     remaining.join(","),
                     self.narrow_tag()
                 );
-                match self.cached_run(&a.base_tip, &run_key, &filter, false) {
+                let unchanged_definition =
+                    definition_selection::unchanged_definition(int_wt, &a.base_tip, &a.head);
+                match unchanged_definition
+                    .then(|| self.cached_run(&a.base_tip, &run_key, &filter, false))
+                    .flatten()
+                {
                     Some(r) => r,
                     None => {
                         // The finish judges the whole of what is left, CI included: the focus
@@ -10332,11 +11177,21 @@ impl Runner {
             }
             if !r.green {
                 note("red in what it still had to run: not landed".into());
-                keep(&k, true, split_why(true, "finish run", Some(&r.notes)));
+                keep(
+                    &k,
+                    true,
+                    split_why(true, "finish run", Some(&r.notes)),
+                    Some(&r.test_report),
+                );
                 note_red(&mut runs.borrow_mut(), &k, r.notes.clone());
                 return F::RedElsewhere;
             }
-            keep(&k, false, format!("green (finish run{proven_note})"));
+            keep(
+                &k,
+                false,
+                format!("green (finish run{proven_note})"),
+                Some(&r.test_report),
+            );
             // The red test(s) again over the tree a moved base was folded into (P4); lint alone
             // is the whole of R for a lint-only split, and the finish ran it.
             let rerun_r = |prefix: &str| -> bool {
@@ -10585,6 +11440,24 @@ impl Runner {
         let ranked = plan::rank_suspects(&ev, &diffs);
         let top = plan::top_suspect(&ranked);
         if let Some(id) = top {
+            if let Some(diff) = diffs.iter().find(|d| d.id == id) {
+                let reason = red_tests::rank_reason(&ev, diff);
+                let candidates = vr
+                    .failing
+                    .keys()
+                    .map(|suite| {
+                        (
+                            suite.clone(),
+                            vec![mason_protocol::RedTestSuspect {
+                                task: id,
+                                reason: reason.clone(),
+                            }],
+                        )
+                    })
+                    .collect();
+                let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+                red_tests::suspects(&self.d.store, batch, &vr.failing, candidates);
+            }
             self.say(&format!(
                 "the failure points at #{id} (score {:.1}); trying it alone first",
                 ranked.first().map_or(0.0, |r| r.1)
@@ -10767,10 +11640,21 @@ impl Runner {
             ..Default::default()
         };
         let impacts = |path: &str| -> Vec<String> {
-            match def.testing.impact.select(&[path.to_string()], &suites) {
-                Selection::All => suites.clone(),
-                Selection::Some(v) => v,
-            }
+            let paths = Some(vec![path.to_string()]);
+            let impact = if path == mason_definition::definition_change::PATH {
+                let head =
+                    git::rev_parse(&self.project().path, &batch.base_ref()).unwrap_or_default();
+                Impact::between(
+                    &self.project().path,
+                    paths,
+                    &a.base_tip,
+                    &head,
+                    &self.d.caps_for(self.project()),
+                )
+            } else {
+                Impact::paths(paths)
+            };
+            impact.names(&def.testing.impact, suites.clone())
         };
         let int_wt = batch.int_wt.to_path_buf();
         // The base moved since the half was verified: the same rule as at promotion, and the
@@ -10860,6 +11744,7 @@ impl Runner {
             }
             plan::Pin::Groups(g) => g,
         };
+        let parked_before = parked.len();
         let red_in = vr.failed.iter().cloned().collect::<Vec<_>>().join(", ");
         let mut said = vec![];
         for g in &groups {
@@ -10942,6 +11827,10 @@ impl Runner {
             } else {
                 format!("{names} reproduce it only together")
             });
+        }
+        let just_parked: Vec<_> = parked[parked_before..].iter().map(|p| p.task).collect();
+        if let Ok(Some(b)) = self.d.store.batch(batch_id) {
+            red_tests::park_split(&self.d.store, batch_id, b.round, &groups, &just_parked);
         }
         let all: Vec<u64> = groups.iter().flatten().copied().collect();
         active.retain(|t| !all.contains(&t.id));
@@ -11033,6 +11922,7 @@ impl Runner {
             &crate::suites::Members::default(),
             false,
             &cover,
+            None,
         );
         cleanup();
         Some(r)
@@ -11271,6 +12161,7 @@ impl Runner {
             &crate::suites::Members::default(),
             false,
             &cover,
+            None,
         );
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -11477,6 +12368,7 @@ fn run_for_revert(
             &crate::suites::Members::default(),
             false,
             &cover,
+            None,
         );
         drop(lease);
         match (&r.network, r.unfinished.keys().next()) {
@@ -12832,6 +13724,37 @@ mod tests {
         let left = list(&repo);
         assert!(!left.contains("b1"), "{left}");
         assert!(left.contains("b2"), "{left}");
+    }
+
+    #[test]
+    fn only_the_finished_batches_branches_that_exist_are_left_for_the_locked_pass() {
+        fn g(dir: &Path, args: &[&str]) {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{args:?}");
+        }
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        g(&repo, &["init", "-q", "-b", "main"]);
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let finished = names(&["mason/int/p/b1", "mason/int/p/b2", "mason/int/p/b3"]);
+        assert!(
+            existing_branches(&repo, finished.clone()).is_empty(),
+            "none exist: nothing for the locked pass"
+        );
+        g(&repo, &["branch", "mason/int/p/b2"]);
+        g(&repo, &["branch", "mason/int/p/b9"]);
+        assert_eq!(
+            existing_branches(&repo, finished),
+            names(&["mason/int/p/b2"]),
+            "a changed set of branches is seen; one that is not finished is left out"
+        );
     }
 
     #[test]

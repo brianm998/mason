@@ -4,6 +4,7 @@
 //! A scratch world for end-to-end tests: a bare "origin", a clone, a project
 //! file pointing at the scripted stand-in for `claude`, and a daemon config.
 
+pub mod listener;
 pub mod lw;
 pub mod release_fake;
 #[cfg(unix)]
@@ -61,6 +62,7 @@ pub struct Scratch {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub script: PathBuf,
+    daemons: std::sync::Mutex<Vec<std::sync::Weak<Daemon>>>,
     /// Held for as long as this scratch world lives (declared last, so released last).
     _slot: Option<Slot>,
     /// The root's `owner.lock`, held while this world lives.
@@ -176,6 +178,10 @@ impl Drop for Scratch {
     /// Step hosts outlive their daemon by design, so a test's temp dir going away
     /// would leave them (and their agents) running for ever. Runs on a panic too.
     fn drop(&mut self) {
+        let daemons = self.daemons.get_mut().unwrap_or_else(|e| e.into_inner());
+        for daemon in daemons.iter().filter_map(std::sync::Weak::upgrade) {
+            daemon.shut_down();
+        }
         kill_hosts(&self.data_dir);
     }
 }
@@ -589,6 +595,7 @@ impl Scratch {
             config_dir,
             data_dir: r.join("d"),
             script: script_path,
+            daemons: Default::default(),
             _slot: slot,
             _owner: owner,
         };
@@ -671,6 +678,9 @@ impl Scratch {
         let mut c = self.config();
         f(&mut c);
         let d = Daemon::start(c).expect("daemon starts");
+        let weak = Arc::downgrade(&d);
+        self.daemons.lock().unwrap().push(weak.clone());
+        sample_live_daemons(weak);
         // Admission waits for the first definitions pass; a test that files work and looks at
         // admission right away would otherwise be looking at that wait.
         let end = Instant::now() + Duration::from_secs(60);
@@ -712,6 +722,50 @@ impl Scratch {
             .map(String::from)
             .collect()
     }
+}
+
+/// Lifetime guard for an in-process daemon fixture with its own temporary directory.
+pub struct DaemonDir {
+    daemon: std::sync::Weak<Daemon>,
+    dir: tempfile::TempDir,
+}
+
+impl DaemonDir {
+    pub fn new(daemon: &Arc<Daemon>, dir: tempfile::TempDir) -> Self {
+        let daemon = Arc::downgrade(daemon);
+        sample_live_daemons(daemon.clone());
+        Self { daemon, dir }
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for DaemonDir {
+    fn drop(&mut self) {
+        if let Some(daemon) = self.daemon.upgrade() {
+            daemon.shut_down();
+        }
+    }
+}
+
+/// The number of live tracked daemons can only increase when another daemon starts.
+fn sample_live_daemons(daemon: std::sync::Weak<Daemon>) {
+    use std::io::Write;
+    static LIVE: std::sync::Mutex<Vec<std::sync::Weak<Daemon>>> = std::sync::Mutex::new(Vec::new());
+    let Some(path) = std::env::var_os("MASON_TEST_DAEMON_SAMPLES") else {
+        return;
+    };
+    let mut live = LIVE.lock().unwrap();
+    live.retain(|d| d.strong_count() != 0);
+    live.push(daemon);
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(log, "{}", live.len()).unwrap();
 }
 
 /// What MASON puts in the environment of a step, and what its exit-scripts runner reads.

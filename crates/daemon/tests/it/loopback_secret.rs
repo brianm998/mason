@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! #2371: the loopback port needs the owner secret, a loopback `Host` and no browser `Origin`,
-//! checked over real TCP against a daemon served by `serve_until` on port 0.
+//! checked over real TCP against a daemon served by `serve` on port 0.
 
 use crate::support::*;
 use mason_daemon::config::DaemonConfig;
@@ -16,7 +16,7 @@ struct Served {
     d: Arc<Daemon>,
     port: u16,
     secret: String,
-    _dir: tempfile::TempDir,
+    _dir: DaemonDir,
 }
 
 fn served() -> Served {
@@ -30,6 +30,7 @@ fn served() -> Served {
     cfg.port = 0;
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
     let d = Daemon::start(cfg).unwrap();
+    let dir = DaemonDir::new(&d, dir);
     let d2 = d.clone();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -37,7 +38,7 @@ fn served() -> Served {
             .enable_all()
             .build()
             .unwrap();
-        let _ = rt.block_on(mason_daemon::http::serve_until(d2, std::future::pending()));
+        let _ = rt.block_on(mason_daemon::http::serve(d2));
     });
     let info = d.cfg.info_path();
     let mut port = 0;

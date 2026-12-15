@@ -20,7 +20,6 @@ use ring::signature::{
 };
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::*;
@@ -28,14 +27,11 @@ use support::*;
 /// What the fake APNs saw: the request line and headers, and the body.
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-fn fake_apns(status: u16, reply: &'static str) -> (String, Seen) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
+fn fake_apns(status: u16, reply: &'static str) -> (String, Seen, listener::Listener) {
     let seen: Seen = Arc::default();
     let g = seen.clone();
-    std::thread::spawn(move || {
-        for s in l.incoming() {
-            let Ok(mut s) = s else { continue };
+    let (addr, server) = listener::Listener::start(move |connections| {
+        for mut s in connections {
             let mut buf = vec![];
             let mut chunk = [0u8; 4096];
             loop {
@@ -69,7 +65,7 @@ fn fake_apns(status: u16, reply: &'static str) -> (String, Seen) {
             );
         }
     });
-    (url, seen)
+    (format!("http://{addr}"), seen, server)
 }
 
 fn start(s: &Scratch) -> Arc<Daemon> {
@@ -125,7 +121,7 @@ fn register(d: &Daemon, name: &str, role: &str, token: &str, env: &str) -> u64 {
 
 #[test]
 fn a_push_reaches_owner_devices_with_a_jwt_that_verifies_and_skips_viewers() {
-    let (url, seen) = fake_apns(200, "");
+    let (url, seen, _server) = fake_apns(200, "");
     let s = Scratch::new("true", json!({"steps": {}}));
     let d = start(&s);
     let (key, public) = write_key(&s, 0o600);
@@ -178,7 +174,7 @@ fn a_push_reaches_owner_devices_with_a_jwt_that_verifies_and_skips_viewers() {
 
 #[test]
 fn viewers_get_the_push_when_the_owner_asks_for_it() {
-    let (url, seen) = fake_apns(200, "");
+    let (url, seen, _server) = fake_apns(200, "");
     let s = Scratch::new("true", json!({"steps": {}}));
     let d = start(&s);
     let (key, _) = write_key(&s, 0o600);
@@ -198,7 +194,7 @@ fn viewers_get_the_push_when_the_owner_asks_for_it() {
 
 #[test]
 fn a_410_clears_that_devices_token_and_only_that_one() {
-    let (url, seen) = fake_apns(410, r#"{"reason":"Unregistered"}"#);
+    let (url, seen, _server) = fake_apns(410, r#"{"reason":"Unregistered"}"#);
     let s = Scratch::new("true", json!({"steps": {}}));
     let d = start(&s);
     let (key, _) = write_key(&s, 0o600);
@@ -218,7 +214,7 @@ fn a_410_clears_that_devices_token_and_only_that_one() {
 
 #[test]
 fn a_key_file_others_can_read_is_refused_and_nothing_is_sent() {
-    let (url, seen) = fake_apns(200, "");
+    let (url, seen, _server) = fake_apns(200, "");
     let s = Scratch::new("true", json!({"steps": {}}));
     let d = start(&s);
     let (key, _) = write_key(&s, 0o644);
@@ -253,7 +249,7 @@ fn apns_counts_as_reaching_you_only_with_a_key_and_a_registered_device() {
 
 #[test]
 fn the_test_command_sends_to_every_eligible_device() {
-    let (url, seen) = fake_apns(200, "");
+    let (url, seen, _server) = fake_apns(200, "");
     let s = Scratch::new("true", json!({"steps": {}}));
     let d = start(&s);
     let (key, _) = write_key(&s, 0o600);

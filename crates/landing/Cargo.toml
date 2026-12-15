@@ -15,7 +15,7 @@ mason-workspace-hack = { path = "../workspace-hack" }
 toml_edit = "0.25.18"
 serde_json = "1.0.154"
 mason-platform = { path = "../platform" }
+tempfile = "3.27.0"
 
 [dev-dependencies]
-tempfile = "3.27.0"
 proptest = "1"

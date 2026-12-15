@@ -485,6 +485,10 @@ fn room_tries() -> u32 {
         .unwrap_or(900)
 }
 
+/// How long after one of this run's jobs ended on the node a job that finds no room keeps
+/// waiting: the node frees a slot only after it has cleaned up the job's leftovers.
+const SLOT_RELEASE_GRACE: Duration = Duration::from_secs(30);
+
 /// Run `jobs` on node `nid`, `width` at a time, and give the merged result. A job that finds the
 /// node full waits for room while one of this run's own jobs is out (and a node with no room for
 /// the first is [`Fail::Environmental`], as for an unsplit run, so the caller takes the next
@@ -515,6 +519,9 @@ pub fn execute_split(
     let order = &order;
     let next = AtomicUsize::new(0);
     let out_now = AtomicUsize::new(0);
+    // When a job of this run last ended on the node (its slot may still be being freed).
+    let last_end: Mutex<Option<Instant>> = Mutex::new(None);
+    let last_end = &last_end;
     let abort = AtomicBool::new(false);
     // Set once any job of this run has been placed. The other workers begin only then, so a node
     // with no room for the first job gives the run back, and a later job that finds the node full
@@ -599,10 +606,20 @@ pub fn execute_split(
                         );
                         if started.get() {
                             out_now.fetch_sub(1, Ordering::SeqCst);
+                            *last_end.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(Instant::now());
                         }
                         // Room: another job of this run is out, so one will end and free a slot.
                         let room = matches!(&r, Err(Fail::Environmental(w)) if w.starts_with("no node had room"));
-                        if room && out_now.load(Ordering::SeqCst) > 0 && waited < tries {
+                        // Or a job of this run ended a moment ago and its slot is still being freed.
+                        let freeing = last_end
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some_and(|t| t.elapsed() < SLOT_RELEASE_GRACE);
+                        if room
+                            && (out_now.load(Ordering::SeqCst) > 0 || freeing)
+                            && waited < tries
+                        {
                             waited += 1;
                             if let Some(w) = stop_all() {
                                 break Ok(Outcome::Stopped(w));

@@ -156,6 +156,17 @@ ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
 
+[feature.owner-work-badge]
+description = "A decision-card option whose who is owner or both shows a red filled YOU DO THIS badge before its number and a red outline while not selected; a card with one shows the line \"Options marked YOU DO THIS are work you do yourself. Picking one opens instructions and a chat for help; MASON waits until you press Done.\" above its options; picking one (click, Return or number key) always opens the Instructions dialog and never sends an answer, with a Get help chat from the start and a Done that sends the plain answer when the option has no steps; while the dialog was opened and not sent the task's sidebar row and the Needs-you list say \"waiting on you: <label>\" in red with Open instructions"
+platform_reason = "The phone and iPad apps have no agent sessions, and the Compose monitor has not drawn the badge yet"
+swift = "done"
+compose = "todo"
+ios = "difference"
+ios_ipad = "ipad.agent-sessions"
+ios_iphone = "phone.agent-sessions"
+android = "todo"
+android_reason = "The Android monitor shares the Compose card"
+
 [feature.decision-card-refusals]
 description = "A decision card never swallows a click: a refused answer shows its reason under the options and above the evidence, the pressed option's row shows Sending answer... while the other options and send controls are disabled, a second command for a task with one pending says Still waiting for <label> on this task, and a command with no result after 30 s becomes an error and frees the control"
 platform_reason = "Only the Android monitor is left: its phone card still draws no refusal"
@@ -362,6 +373,15 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 description = "An owner-action task's items as cards: header with number, name, kind, status chip and a Done button (Undo when the daemon allows it); a done card is muted and collapses to its header, and opens again on a click; typed blocks (text with inline-code chips that copy, command, edit, content) with every command, file edit and content in a bordered monospace box with a copy icon; 'How to tell it worked'; 'All done: closes in N s' during the close grace; the Task section shows the filer's summary, not the tick commands"
 swift = "done"
 compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.owner-action-needs-you]
+description = "Needs you shows an owner-action task's open steps under its link line: 'Steps only you can do: N of M done', the next item (name, kind, one-line how) and an Open checklist button that goes to the task page"
+platform_reason = "Compose gets it in its own task (the daemon block is already sent)"
+swift = "done"
+compose = "todo"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"

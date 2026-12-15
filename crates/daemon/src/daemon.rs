@@ -172,8 +172,8 @@ pub struct Daemon {
     /// `--demo`: plays a scripted scenario; runs no work.
     pub demo: bool,
     pub(crate) demo_pos: Mutex<usize>,
-    pub(crate) landing: crate::landing::Landing,
-    pub(crate) tracker: crate::tracker::Hub,
+    pub(crate) landing: Arc<crate::landing::Landing>,
+    pub(crate) tracker: Arc<crate::tracker::Hub>,
     pub update_status: Mutex<crate::update::Status>,
     /// The tasks a current health `stuck` finding names, with its summary: kept by the health
     /// loop so the task graph (#2091) colours them without judging again.
@@ -197,8 +197,10 @@ pub struct Daemon {
     pub(crate) idle_run: AtomicBool,
     /// New greens were recorded: the debt-settle loop looks at the open debts (s2700).
     pub(crate) debt_settle_wake: AtomicBool,
+    /// Debts a landing asked to have paid, paid one at a time by the `debt-pay` loop.
+    pub(crate) debt_pay_queue: crate::suites::PayQueue,
     /// The daemon is stopping: waits that would never be serviced end.
-    shutdown: AtomicBool,
+    pub(crate) shutdown: Arc<crate::bg::Shutdown>,
     /// One fetch into the source mirror at a time.
     pub update_fetch: Mutex<()>,
     /// The cancellers of the owner-session turns in flight, by session id (s364).
@@ -248,6 +250,12 @@ pub const NEWER_SCHEMA: &str = "newer database schema: ";
 
 /// The exit status of a daemon that refused a database from a newer build (EX_CONFIG).
 pub const INCOMPATIBLE_EXIT: i32 = 78;
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.shut_down();
+    }
+}
 
 impl Daemon {
     /// Open the store, register the configured projects, resume whatever was
@@ -408,11 +416,12 @@ impl Daemon {
             .map(|(k, v)| (k, &*Box::leak(Box::new(v))))
             .collect();
         crate::ssh_keys::apply_registrations(&cfg.data_dir, registry.values().copied());
+        let shutdown = Arc::new(crate::bg::Shutdown::default());
         let d = Arc::new(Daemon {
             store,
             registry: std::sync::RwLock::new(registry),
-            pool: Pool::new("blocking", 4, 64),
-            view_pool: Pool::new("views", 4, 64),
+            pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
+            view_pool: Pool::with_workers("views", 4, 64, |t| shutdown.track(t)),
             crash: Crash::from_env(),
             started: Instant::now(),
             started_ms: now_ms(),
@@ -505,7 +514,8 @@ impl Daemon {
             paying: Mutex::new(()),
             idle_run: AtomicBool::new(false),
             debt_settle_wake: AtomicBool::new(false),
-            shutdown: AtomicBool::new(false),
+            debt_pay_queue: Default::default(),
+            shutdown,
             update_check: Default::default(),
             update_held: Default::default(),
             update_plan: Default::default(),
@@ -579,6 +589,7 @@ impl Daemon {
             crate::closer::spawn(&d);
             crate::suites::spawn_debts(&d);
             crate::suites::spawn_debt_settle(&d);
+            crate::suites::spawn_debt_pay(&d);
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
@@ -593,13 +604,27 @@ impl Daemon {
         Ok(d)
     }
 
-    /// Tell waits that nobody will service (a debt payment waiting for a lease) to give up.
+    /// Stop admitting work and wake daemon-owned waits.
     pub fn shut_down(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown.stop();
+        self.landing.wake();
+        self.tracker.wake();
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutdown.load(Ordering::SeqCst)
+        self.shutdown.stopped()
+    }
+
+    /// Wait until the delay ends or the daemon stops. Returns true on shutdown.
+    pub(crate) fn wait_for_shutdown(&self, dur: Duration) -> bool {
+        self.shutdown.wait(dur)
+    }
+
+    /// Observe named daemon threads without holding an Arc to the daemon.
+    #[doc(hidden)]
+    pub fn thread_probe(&self) -> impl Fn() -> Vec<String> + use<> {
+        let shutdown = self.shutdown.clone();
+        move || shutdown.thread_names()
     }
 
     /// Something other than an event changed what a client would see (a pause,
@@ -1095,6 +1120,9 @@ impl Daemon {
         let failing = self.failing_task(&kind);
         let appended = {
             let _g = self.emit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_shutting_down() {
+                return false;
+            }
             match self.store.world() {
                 Ok(w) if w.open_run(task) == Some(run) => {}
                 _ => return false,
@@ -1136,9 +1164,12 @@ impl Daemon {
                     // went, since a job still running could race the first removal.
                     let d = self.clone();
                     let task = *task;
-                    let _ = std::thread::Builder::new()
+                    if let Ok(thread) = std::thread::Builder::new()
                         .name(format!("delete-branch-t{}", task.0))
-                        .spawn(move || d.delete_branch_after_job(task));
+                        .spawn(move || d.delete_branch_after_job(task))
+                    {
+                        self.shutdown.track(thread);
+                    }
                 }
                 // Leases and the scheduler arrive in Stage 8; the rest need no work.
                 _ => {}
@@ -1153,7 +1184,9 @@ impl Daemon {
         crate::jobs::cleanup(self, task, true);
         let end = Instant::now() + Duration::from_secs(60);
         while self.has_job_for_task(task) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(100));
+            if self.wait_for_shutdown(Duration::from_millis(100)) {
+                return;
+            }
         }
         for attempt in 0..5 {
             crate::jobs::cleanup(self, task, true);
@@ -1165,7 +1198,9 @@ impl Daemon {
                 attempt,
                 "the branch is still there; retrying"
             );
-            std::thread::sleep(Duration::from_secs(1 << attempt));
+            if self.wait_for_shutdown(Duration::from_secs(1 << attempt)) {
+                return;
+            }
         }
     }
 
@@ -1183,7 +1218,7 @@ impl Daemon {
     pub fn start_job(self: &Arc<Self>, task: TaskId, step: State, run: StepRunId) {
         {
             let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            if jobs.contains_key(&run) {
+            if self.is_shutting_down() || jobs.contains_key(&run) {
                 return;
             }
             jobs.insert(run, task);
@@ -1219,7 +1254,9 @@ impl Daemon {
                     .remove(&run);
                 d.admit();
             });
-        if spawned.is_err() {
+        if let Ok(thread) = spawned {
+            self.shutdown.track(thread);
+        } else {
             self.jobs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1280,7 +1317,7 @@ impl Daemon {
     /// Start queued tasks while an LLM session is free for them, best rank
     /// first across every project (Part 7).
     pub fn admit(self: &Arc<Self>) {
-        if self.demo {
+        if self.demo || self.is_shutting_down() {
             return;
         }
         if self.admission_held() {
@@ -1295,7 +1332,8 @@ impl Daemon {
         self.crash.panic_point("admit");
         loop {
             self.admit_again.store(false, Ordering::SeqCst);
-            while let Ok(w) = self.store.world() {
+            while !self.is_shutting_down() {
+                let Ok(w) = self.store.world() else { break };
                 let Some((id, account)) = self.admission(&w) else {
                     break;
                 };
