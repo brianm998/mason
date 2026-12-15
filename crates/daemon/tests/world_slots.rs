@@ -392,7 +392,9 @@ fn the_hung_line_has_a_stable_format() {
 }
 
 /// A holder that exceeds the hold limit has its recorded child killed; one under it is left
-/// alone. The limit is a parameter, so the test needs no real minutes.
+/// alone. The limit is a parameter, so the test needs no real minutes. It kills quietly: a
+/// `mason-world-hung` line printed here would read as a hung test of the suite run
+/// (`the_hung_line_reaches_the_log` checks the line from a child process instead).
 #[test]
 fn a_hung_holder_has_its_recorded_child_killed_and_a_young_one_does_not() {
     use std::time::Duration;
@@ -407,13 +409,13 @@ fn a_hung_holder_has_its_recorded_child_killed_and_a_young_one_does_not() {
             let mut child = support::GroupChild::spawn(&mut cmd).unwrap();
             slots::note_child(child.id());
             // Under the limit: left alone.
-            let young = slots::kill_hung(Duration::from_secs(24 * 3600));
+            let young = slots::kill_hung_quietly(Duration::from_secs(24 * 3600)).len();
             let alive = child.try_wait().unwrap().is_none();
             // Past a tiny limit: killed, and only once.
             std::thread::sleep(Duration::from_millis(20));
-            let first = slots::kill_hung(Duration::from_millis(1));
+            let first = slots::kill_hung_quietly(Duration::from_millis(1)).len();
             let status = child.wait().unwrap();
-            let second = slots::kill_hung(Duration::from_millis(1));
+            let second = slots::kill_hung_quietly(Duration::from_millis(1)).len();
             drop(held);
             let _ = tx.send((young, alive, first, !status.success(), second));
         })
