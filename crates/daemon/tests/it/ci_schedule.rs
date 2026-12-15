@@ -844,7 +844,8 @@ fn failures_on_a_commit_develop_has_left_are_superseded_and_a_new_run_is_dispatc
         "{:?}",
         f.calls()
     );
-    assert!(tasks(&d).is_empty());
+    // Not rerun, but the red job gets its task (this test once asserted none was filed).
+    assert_eq!(tasks(&d).len(), 1, "{say}");
     let said = dispatch_as(
         &d,
         pid,
@@ -1117,7 +1118,8 @@ fn a_red_run_superseded_by_a_moved_tip_is_a_finished_red_full_test_with_its_jobs
     );
     assert!(said.contains("superseded"), "{said}");
     assert!(f.calls().iter().all(|c| !c.starts_with("rerun")));
-    assert!(tasks(&d).is_empty());
+    // One task for each red group (this test once asserted none was filed).
+    assert_eq!(tasks(&d).len(), 2, "{said}");
     let rows = d.store.full_tests("scratch", "nightly").unwrap();
     assert_eq!(rows[0].verdict, "red");
     assert!(rows[0].finished_ms > 0);
@@ -1168,4 +1170,124 @@ fn finishing_the_older_run_leaves_a_newer_open_row_open() {
     assert!(n.verdict.is_empty());
     let o = rows.iter().find(|x| x.commit == "tipsha").unwrap();
     assert_eq!(o.verdict, "red");
+}
+
+/// Follow the run once at a moved tip.
+fn follow_moved(d: &Arc<Daemon>, pid: ProjectId, f: &Fake, r: &mut ScheduleRow) -> String {
+    follow(
+        d,
+        pid,
+        &spec(6),
+        "nightly",
+        f,
+        &repo_at("newsha", None),
+        r,
+        1_000,
+    )
+}
+
+#[test]
+fn a_superseded_run_whose_jobs_were_all_cut_off_is_cut_off_not_red() {
+    let (_s, d, pid) = start();
+    open_row_of(&d, "tipsha", 1);
+    let f = Fake::default();
+    let cut = [
+        ("alpha/linux", "cancelled"),
+        ("beta/linux", "timed_out"),
+        ("gamma/linux", "skipped"),
+    ];
+    finished(&f, 7, &cut, &cut);
+    let mut r = row();
+    r.follow = following(7, 500);
+    let said = follow_moved(&d, pid, &f, &mut r);
+    assert!(said.contains("none failed"), "{said}");
+    assert!(f.calls().iter().all(|c| !c.starts_with("rerun")));
+    assert!(tasks(&d).is_empty());
+    let rows = d.store.full_tests("scratch", "nightly").unwrap();
+    assert_eq!(rows[0].verdict, "cut off");
+    assert!(rows[0].finished_ms > 0);
+    assert!(
+        rows[0].red.is_empty() || rows[0].red == "[]",
+        "{}",
+        rows[0].red
+    );
+}
+
+#[test]
+fn cut_off_jobs_are_not_red_jobs_beside_a_real_failure() {
+    let (_s, d, pid) = start();
+    open_row_of(&d, "tipsha", 1);
+    let f = Fake::default();
+    let first = [
+        ("alpha/linux", "failure"),
+        ("beta/linux", "cancelled"),
+        ("gamma/linux", "timed_out"),
+    ];
+    finished(&f, 7, &first, &first);
+    let mut r = row();
+    r.follow = following(7, 500);
+    follow_moved(&d, pid, &f, &mut r);
+    let rows = d.store.full_tests("scratch", "nightly").unwrap();
+    assert_eq!(rows[0].verdict, "red");
+    assert!(rows[0].red.contains("alpha/linux"), "{}", rows[0].red);
+    assert!(!rows[0].red.contains("beta/linux"), "{}", rows[0].red);
+    assert!(!rows[0].red.contains("gamma/linux"), "{}", rows[0].red);
+    let ts = tasks(&d);
+    assert_eq!(ts.len(), 1);
+    assert!(ts[0].title.contains("alpha"), "{}", ts[0].title);
+    assert_eq!(ts[0].priority, Priority::Normal);
+}
+
+#[test]
+fn a_superseded_red_already_named_by_an_open_task_is_not_filed_again() {
+    let (_s, d, pid) = start();
+    open_row_of(&d, "tipsha", 1);
+    let f = Fake::default();
+    let red = [("alpha/linux", "failure")];
+    finished(&f, 7, &red, &red);
+    let mut r = row();
+    r.follow = following(7, 500);
+    follow_moved(&d, pid, &f, &mut r);
+    assert_eq!(tasks(&d).len(), 1);
+    r.follow = following(7, 500);
+    let said = follow_moved(&d, pid, &f, &mut r);
+    assert_eq!(tasks(&d).len(), 1, "{said}");
+    assert!(said.contains("already named"), "{said}");
+}
+
+#[test]
+fn the_red_fix_of_a_self_project_is_urgent_and_a_flake_is_not() {
+    let s = Scratch::new("true", happy_script());
+    s.write_project("scratch", "true", "[self]\nholds = \"owner\"\n");
+    let d = s.start_with(|c| c.max_concurrent = 0);
+    let pid = d.project_id_by_name("scratch").unwrap();
+    open_row_of(&d, "tipsha", 1);
+    let f = Fake::default();
+    // Superseded: red, filed urgent.
+    let red = [("alpha/linux", "failure")];
+    finished(&f, 7, &red, &red);
+    let mut r = row();
+    r.follow = following(7, 500);
+    follow_moved(&d, pid, &f, &mut r);
+    let ts = tasks(&d);
+    assert_eq!(ts.len(), 1);
+    assert_eq!(ts[0].priority, Priority::Urgent);
+    // Rerun path: one red twice (urgent), one flaky (low).
+    finished(
+        &f,
+        8,
+        &[("beta/linux", "failure"), ("gamma/linux", "failure")],
+        &[("beta/linux", "failure"), ("gamma/linux", "success")],
+    );
+    let mut r2 = row();
+    r2.follow = following(8, 500);
+    follow_all(&d, pid, &spec(6), &f, &mut r2);
+    let by = |k: &str| {
+        tasks(&d)
+            .into_iter()
+            .find(|t| t.title.contains(k))
+            .unwrap_or_else(|| panic!("no task for {k}"))
+    };
+    assert_eq!(by("beta").priority, Priority::Urgent);
+    assert_eq!(by("gamma").priority, Priority::Low);
 }
