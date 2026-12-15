@@ -7994,7 +7994,8 @@ fn probe_key(tests: &[String]) -> String {
 }
 
 /// The columns of a `debts` row, in the order [`debt_row`] reads them.
-const DEBT_COLS: &str = "id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
+const DEBT_COLS: &str =
+    "id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
                  attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0),
                  red_tests, red_streak, stuck_at";
 

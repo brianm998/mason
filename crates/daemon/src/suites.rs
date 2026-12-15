@@ -11168,18 +11168,14 @@ pub fn spawn_debt_pay(d: &Arc<Daemon>) {
         let Some(d) = weak.upgrade() else {
             return false;
         };
-        drain_pay_queue(
-            &d.debt_pay_queue,
-            &|| d.is_shutting_down(),
-            |id| {
-                match pay(&d, id) {
-                    Ok(m) => tracing::info!(debt = id, "{m}"),
-                    Err(e) => tracing::warn!(debt = id, "deferred run: {e}"),
-                }
-                // What the payment recorded may close this and other debts.
-                request_settle(&d);
-            },
-        );
+        drain_pay_queue(&d.debt_pay_queue, &|| d.is_shutting_down(), |id| {
+            match pay(&d, id) {
+                Ok(m) => tracing::info!(debt = id, "{m}"),
+                Err(e) => tracing::warn!(debt = id, "deferred run: {e}"),
+            }
+            // What the payment recorded may close this and other debts.
+            request_settle(&d);
+        });
         true
     });
 }
@@ -14920,7 +14916,11 @@ mod pay_queue_tests {
         assert_eq!(most.load(Ordering::SeqCst), 1);
         let mut got = paid.lock().unwrap().clone();
         got.sort_unstable();
-        assert_eq!(got, (0..40).collect::<Vec<u64>>(), "each debt paid exactly once");
+        assert_eq!(
+            got,
+            (0..40).collect::<Vec<u64>>(),
+            "each debt paid exactly once"
+        );
     }
 
     #[test]

@@ -1969,7 +1969,10 @@ fn one_debt_is_read_by_id_whatever_its_status() {
     let row = s.debt(closed).unwrap().unwrap();
     assert_eq!((row.id, row.status.as_str()), (closed, "paid"));
     assert_eq!(
-        s.debts(None, false).unwrap().iter().find(|r| r.id == closed),
+        s.debts(None, false)
+            .unwrap()
+            .iter()
+            .find(|r| r.id == closed),
         Some(&row),
         "the same row `debts` returns"
     );
