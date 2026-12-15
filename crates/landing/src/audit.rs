@@ -15,8 +15,12 @@
 
 use crate::git::GitError;
 use crate::proc;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::mpsc;
 
 /// A line needs this many tokens to be matched by token window rather than exactly.
 pub const MIN_TOKENS: usize = 3;
@@ -278,6 +282,177 @@ fn file_at(repo: &Path, rev: &str, file: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+/// What the watchdog of a [`CatFile`] is told around each request.
+enum Beat {
+    Start,
+    Done,
+}
+
+/// One long-lived `git cat-file --batch`: a request is `<rev>:<path>`, the reply
+/// `<sha> <type> <size>\n<content>\n` or `<spec> missing\n`. A request that takes longer
+/// than the git deadline gets the process group killed by a watchdog thread, which makes the
+/// blocked read fail.
+struct CatFile {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    out: BufReader<ChildStdout>,
+    beat: Option<mpsc::Sender<Beat>>,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What one request came to.
+enum Reply {
+    Blob(Vec<u8>),
+    Missing,
+    /// Not a blob (a tree, a submodule): the caller asks `git show` as before.
+    Other,
+}
+
+impl CatFile {
+    fn start(repo: &Path) -> std::io::Result<CatFile> {
+        let mut cmd = crate::git::command_in(repo);
+        cmd.args(["cat-file", "--batch"])
+            .current_dir(repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = mason_platform::process::spawn_group(&mut cmd)?;
+        let stdin = child.stdin.take();
+        let out = BufReader::new(child.stdout.take().expect("piped"));
+        let pid = child.id();
+        let limit = crate::git::default_deadline();
+        let (tx, rx) = mpsc::channel::<Beat>();
+        let watchdog = std::thread::Builder::new()
+            .name("cat-file-watchdog".into())
+            .spawn(move || {
+                // Idle until a request starts; then it has `limit` to finish.
+                while let Ok(Beat::Start) = rx.recv() {
+                    match rx.recv_timeout(limit) {
+                        Ok(_) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let _ = mason_platform::process::signal_group(
+                                pid,
+                                mason_platform::process::Signal::Kill,
+                            );
+                            return;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })?;
+        Ok(CatFile {
+            child,
+            stdin,
+            out,
+            beat: Some(tx),
+            watchdog: Some(watchdog),
+        })
+    }
+
+    fn request(&mut self, spec: &str) -> std::io::Result<Reply> {
+        if let Some(t) = &self.beat {
+            let _ = t.send(Beat::Start);
+        }
+        let r = self.exchange(spec);
+        if let Some(t) = &self.beat {
+            let _ = t.send(Beat::Done);
+        }
+        r
+    }
+
+    fn exchange(&mut self, spec: &str) -> std::io::Result<Reply> {
+        let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
+        let stdin = self.stdin.as_mut().ok_or_else(|| bad("closed"))?;
+        stdin.write_all(spec.as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        let mut head = String::new();
+        if self.out.read_line(&mut head)? == 0 {
+            return Err(bad("git cat-file ended"));
+        }
+        let head = head.trim_end_matches('\n');
+        if head.ends_with(" missing") || head.ends_with(" ambiguous") {
+            return Ok(Reply::Missing);
+        }
+        let mut f = head.rsplitn(3, ' ');
+        let (size, kind) = (f.next(), f.next());
+        let size: usize = size
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| bad("unreadable header"))?;
+        let mut body = vec![0u8; size + 1];
+        self.out.read_exact(&mut body)?;
+        if kind != Some("blob") {
+            return Ok(Reply::Other);
+        }
+        body.pop();
+        Ok(Reply::Blob(body))
+    }
+}
+
+impl Drop for CatFile {
+    fn drop(&mut self) {
+        self.stdin = None;
+        self.beat = None;
+        if let Some(h) = self.watchdog.take() {
+            let _ = h.join();
+        }
+        // Not reaped yet, so the group id is still ours to signal.
+        let _ = mason_platform::process::signal_group(
+            self.child.id(),
+            mason_platform::process::Signal::Kill,
+        );
+        let _ = self.child.wait();
+    }
+}
+
+/// Reads files at revisions of one repository through a single `git cat-file --batch`,
+/// started on the first read: an audit used to spawn one `git show` per file. Anything the
+/// batch cannot answer (it failed or timed out, a path with a newline, a non-blob) is
+/// asked of `git show`, so the answers are those of [`file_at`].
+pub struct FileReader {
+    repo: PathBuf,
+    cat: RefCell<Option<CatFile>>,
+    broken: std::cell::Cell<bool>,
+}
+
+impl FileReader {
+    pub fn new(repo: &Path) -> FileReader {
+        FileReader {
+            repo: repo.to_path_buf(),
+            cat: RefCell::new(None),
+            broken: std::cell::Cell::new(false),
+        }
+    }
+
+    /// `file` at `rev`: `None` when it is not there (or cannot be read), as `git show` says.
+    pub fn read(&self, rev: &str, file: &str) -> Option<String> {
+        let spec = format!("{rev}:{file}");
+        if self.broken.get() || spec.contains('\n') {
+            return file_at(&self.repo, rev, file);
+        }
+        let mut slot = self.cat.borrow_mut();
+        if slot.is_none() {
+            match CatFile::start(&self.repo) {
+                Ok(c) => *slot = Some(c),
+                Err(_) => {
+                    self.broken.set(true);
+                    return file_at(&self.repo, rev, file);
+                }
+            }
+        }
+        match slot.as_mut().expect("started").request(&spec) {
+            Ok(Reply::Blob(b)) => Some(String::from_utf8_lossy(&b).into_owned()),
+            Ok(Reply::Missing) => None,
+            Ok(Reply::Other) => file_at(&self.repo, rev, file),
+            Err(_) => {
+                *slot = None;
+                self.broken.set(true);
+                file_at(&self.repo, rev, file)
+            }
+        }
+    }
+}
+
 /// Audit a resolved merge: what the base (`base`) added since `merge_base` against
 /// what `result` holds. `task` is the task's side of the merge: lines its diff from
 /// `merge_base` removed are its own business. `later_base` is the base's current tip:
@@ -302,6 +477,33 @@ pub fn audit(
 /// the restore lacks it: the base took it, not the task.
 #[allow(clippy::too_many_arguments)]
 pub fn audit_since(
+    repo: &Path,
+    merge_base: &str,
+    base: &str,
+    task: &str,
+    later_base: Option<&str>,
+    last_merged: Option<&str>,
+    result: &str,
+    deliberate: &[Removal],
+) -> Result<Vec<Dropped>, GitError> {
+    audit_since_with(
+        &FileReader::new(repo),
+        repo,
+        merge_base,
+        base,
+        task,
+        later_base,
+        last_merged,
+        result,
+        deliberate,
+    )
+}
+
+/// [`audit_since`] reading files through `reader`, so many audits of one repository share
+/// one `git cat-file` process.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_since_with(
+    reader: &FileReader,
     repo: &Path,
     merge_base: &str,
     base: &str,
@@ -337,7 +539,7 @@ pub fn audit_since(
         &added,
         &removed,
         deliberate,
-        &|f| file_at(repo, result, f),
+        &|f| reader.read(result, f),
         &moved_to,
     ))
 }
@@ -528,6 +730,86 @@ pub fn feedback_with(d: &[Dropped], replaced: &[Replaced]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_repo() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = std::fs::canonicalize(d.path()).unwrap();
+        crate::git::run(&p, &["init", "-q", "-b", "main"]).unwrap();
+        (d, p)
+    }
+
+    fn commit_files(p: &Path, files: &[(&str, &[u8])]) {
+        for (n, b) in files {
+            std::fs::write(p.join(n), b).unwrap();
+        }
+        crate::git::run(p, &["add", "-A"]).unwrap();
+        crate::git::run(p, &["commit", "-q", "-m", "c"]).unwrap();
+    }
+
+    #[test]
+    fn the_batch_reader_answers_like_git_show() {
+        let (_d, p) = temp_repo();
+        commit_files(
+            &p,
+            &[
+                ("a.txt", b"one\ntwo\n"),
+                ("nonl.txt", b"no newline at end"),
+                ("bin.dat", &[0u8, 159, 146, 150, 10, 255, 0]),
+                ("empty.txt", b""),
+            ],
+        );
+        let r = FileReader::new(&p);
+        for f in ["a.txt", "nonl.txt", "bin.dat", "empty.txt", "gone.txt"] {
+            assert_eq!(r.read("HEAD", f), file_at(&p, "HEAD", f), "{f}");
+        }
+        assert_eq!(r.read("HEAD", "a.txt").as_deref(), Some("one\ntwo\n"));
+        assert_eq!(
+            r.read("HEAD", "nonl.txt").as_deref(),
+            Some("no newline at end")
+        );
+        assert_eq!(r.read("HEAD", "empty.txt").as_deref(), Some(""));
+        assert_eq!(r.read("HEAD", "gone.txt"), None);
+        assert_eq!(r.read("nosuchrev", "a.txt"), None);
+        // The one process served all of them, and still answers after misses.
+        assert!(r.cat.borrow().is_some() && !r.broken.get());
+        assert_eq!(r.read("HEAD", "a.txt").as_deref(), Some("one\ntwo\n"));
+    }
+
+    #[test]
+    fn the_batch_reader_falls_back_for_trees_and_follows_revisions() {
+        let (_d, p) = temp_repo();
+        std::fs::create_dir(p.join("dir")).unwrap();
+        commit_files(&p, &[("dir/x.txt", b"v1\n")]);
+        let first = crate::git::run(&p, &["rev-parse", "HEAD"]).unwrap();
+        commit_files(&p, &[("dir/x.txt", b"v2\n")]);
+        let r = FileReader::new(&p);
+        assert_eq!(r.read(&first, "dir/x.txt").as_deref(), Some("v1\n"));
+        assert_eq!(r.read("HEAD", "dir/x.txt").as_deref(), Some("v2\n"));
+        assert_eq!(r.read("HEAD", "dir"), file_at(&p, "HEAD", "dir"));
+        assert_eq!(r.read("HEAD", "a\nb"), None);
+    }
+
+    #[test]
+    fn audit_since_with_a_shared_reader_matches_audit_since() {
+        let (_d, p) = temp_repo();
+        commit_files(&p, &[("f.rs", b"fn run() {\n    setup();\n}\n")]);
+        let mb = crate::git::run(&p, &["rev-parse", "HEAD"]).unwrap();
+        commit_files(
+            &p,
+            &[("f.rs", b"fn run() {\n    setup();\n    added_line(1);\n}\n")],
+        );
+        let b = crate::git::run(&p, &["rev-parse", "HEAD"]).unwrap();
+        crate::git::run(&p, &["checkout", "-q", "-b", "task", &mb]).unwrap();
+        commit_files(&p, &[("f.rs", b"fn run() {\n    own();\n}\n")]);
+        let t = crate::git::run(&p, &["rev-parse", "HEAD"]).unwrap();
+        let plain = audit_since(&p, &mb, &b, &t, None, None, &t, &[]).unwrap();
+        let shared = FileReader::new(&p);
+        for _ in 0..2 {
+            let with = audit_since_with(&shared, &p, &mb, &b, &t, None, None, &t, &[]).unwrap();
+            assert_eq!(with, plain);
+        }
+        assert_eq!(plain.len(), 1);
+    }
 
     #[test]
     fn a_replaced_dropped_line_yields_a_removes_block_that_parses() {

@@ -1385,12 +1385,161 @@ enum Prep {
     Run(Box<SplitJob>),
 }
 
+/// How many dropped-line audits run at once across the daemon. Right after a takeover every
+/// waiting landing job audits its branch; unbounded, that was most of masond's busy time.
+const DROPPED_AUDITS_AT_ONCE: usize = 2;
+
+/// A counting semaphore that never holds a lock while a caller waits for a permit.
+struct Gate {
+    max: usize,
+    held: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// A permit of a [`Gate`], given back on drop.
+struct Permit<'a>(&'a Gate);
+
+impl Gate {
+    const fn new(max: usize) -> Gate {
+        Gate {
+            max,
+            held: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// A permit, waiting up to `wait` for one.
+    fn acquire_within(&self, wait: Duration) -> Option<Permit<'_>> {
+        let end = Instant::now() + wait;
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        while *held >= self.max {
+            let left = end.checked_duration_since(Instant::now())?;
+            held = self
+                .freed
+                .wait_timeout(held, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *held += 1;
+        Some(Permit(self))
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.held.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+static DROPPED_AUDITS: Gate = Gate::new(DROPPED_AUDITS_AT_ONCE);
+
+/// What an audit's answer depends on: the resolved tips, the declared removals and the
+/// rules. Bump `AUDIT_RULES` when the audit's logic changes, so older answers are dropped.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AuditKey {
+    repo: PathBuf,
+    head: String,
+    base: String,
+    removes: Vec<(String, String)>,
+}
+
+const AUDIT_RULES: u64 = 1;
+const AUDIT_MEMORY_MAX: usize = 512;
+
+fn audit_memory() -> &'static Mutex<HashMap<AuditKey, Vec<audit::Dropped>>> {
+    static M: std::sync::OnceLock<Mutex<HashMap<AuditKey, Vec<audit::Dropped>>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn audit_file_json(key: &AuditKey, dropped: &[audit::Dropped]) -> serde_json::Value {
+    let pairs = |v: &mut dyn Iterator<Item = (&str, &str)>| {
+        v.map(|(f, l)| serde_json::json!({"file": f, "line": l}))
+            .collect::<Vec<_>>()
+    };
+    serde_json::json!({
+        "rules": AUDIT_RULES,
+        "head": key.head,
+        "base": key.base,
+        "removes": pairs(&mut key.removes.iter().map(|(f, l)| (f.as_str(), l.as_str()))),
+        "dropped": pairs(&mut dropped.iter().map(|d| (d.file.as_str(), d.line.as_str()))),
+    })
+}
+
+/// The persisted answer in `dir`, if it was made for exactly `key`.
+fn read_audit_file(dir: &Path, key: &AuditKey) -> Option<Vec<audit::Dropped>> {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("dropped-audit.json")).ok()?)
+            .ok()?;
+    let list = |k: &str| -> Option<Vec<(String, String)>> {
+        v[k].as_array()?
+            .iter()
+            .map(|r| {
+                Some((
+                    r["file"].as_str()?.to_string(),
+                    r["line"].as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    };
+    let same = v["rules"].as_u64() == Some(AUDIT_RULES)
+        && v["head"].as_str() == Some(key.head.as_str())
+        && v["base"].as_str() == Some(key.base.as_str())
+        && list("removes")? == key.removes;
+    same.then(|| {
+        list("dropped").map(|l| {
+            l.into_iter()
+                .map(|(file, line)| audit::Dropped { file, line })
+                .collect()
+        })
+    })?
+}
+
+fn write_audit_file(dir: &Path, key: &AuditKey, dropped: &[audit::Dropped]) {
+    if !dir.is_dir() {
+        return;
+    }
+    let tmp = dir.join(format!("dropped-audit.json.{}.tmp", std::process::id()));
+    let text = audit_file_json(key, dropped).to_string();
+    if std::fs::write(&tmp, text).is_ok()
+        && std::fs::rename(&tmp, dir.join("dropped-audit.json")).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn resolve_commit(repo: &Path, rev: &str) -> Result<String, git::GitError> {
+    git::run(
+        repo,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )
+}
+
 /// The lines the base landed that each merge of it into the task's branch lost, less what
-/// the task declares under `removes` (decision 0117).
+/// the task declares under `removes` (decision 0117). At most [`DROPPED_AUDITS_AT_ONCE`] run
+/// at once; an answer already known for the same tips and removals is not worked out again.
 fn dropped_in_merges(c: &Ctx, removes: &[Removal]) -> Result<Vec<audit::Dropped>, String> {
     let (repo, base_ref) = (&c.project.path, c.project.base_ref());
+    let dir = c.d.task_dir(c.task);
     crate::jobs::wait_out_environment(c, "auditing the task's merges with the base", || {
-        dropped_in_branch(repo, &base_ref, &c.branch, removes)
+        dropped_audited(repo, &base_ref, &c.branch, removes, Some(&dir), || {
+            // Waiting holds no lock, and ends when the daemon stops or the step is superseded
+            // (the caller's wait then says so).
+            loop {
+                if let Some(p) = DROPPED_AUDITS.acquire_within(Duration::from_millis(500)) {
+                    return Ok(p);
+                }
+                if !crate::jobs::step_open(c) {
+                    return Err(git::GitError {
+                        args: vec!["dropped-line audit".into()],
+                        code: None,
+                        stderr: "waiting for an audit slot".into(),
+                        timed_out: true,
+                    });
+                }
+            }
+        })
     })
 }
 
@@ -1402,6 +1551,65 @@ pub fn dropped_in_branch(
     branch: &str,
     removes: &[Removal],
 ) -> Result<Vec<audit::Dropped>, git::GitError> {
+    dropped_audited(repo, base_ref, branch, removes, None, || Ok(()))
+}
+
+/// The audit's answer is a pure function of the two commits' histories and `removes`, so it
+/// is kept by their resolved ids (never by ref name): in memory, and in `dir` so a takeover
+/// finds it. Only successful answers are kept. `permit` is taken only when the audit must
+/// run, and held for its length.
+fn dropped_audited<P>(
+    repo: &Path,
+    base_ref: &str,
+    branch: &str,
+    removes: &[Removal],
+    dir: Option<&Path>,
+    permit: impl FnOnce() -> Result<P, git::GitError>,
+) -> Result<Vec<audit::Dropped>, git::GitError> {
+    let (head, base) = (
+        resolve_commit(repo, branch)?,
+        resolve_commit(repo, base_ref)?,
+    );
+    let key = AuditKey {
+        repo: repo.to_path_buf(),
+        head,
+        base,
+        removes: removes
+            .iter()
+            .map(|r| (r.file.clone(), r.line.clone()))
+            .collect(),
+    };
+    let known = audit_memory()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+        .or_else(|| dir.and_then(|d| read_audit_file(d, &key)));
+    if let Some(found) = known {
+        return Ok(found);
+    }
+    let _held = permit()?;
+    let found = dropped_in_branch_uncached(repo, &key.base, &key.head, removes)?;
+    {
+        let mut m = audit_memory().lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= AUDIT_MEMORY_MAX {
+            m.clear();
+        }
+        m.insert(key.clone(), found.clone());
+    }
+    if let Some(d) = dir {
+        write_audit_file(d, &key, &found);
+    }
+    Ok(found)
+}
+
+fn dropped_in_branch_uncached(
+    repo: &std::path::Path,
+    base_ref: &str,
+    branch: &str,
+    removes: &[Removal],
+) -> Result<Vec<audit::Dropped>, git::GitError> {
+    let reader = audit::FileReader::new(repo);
     let revs = git::run(
         repo,
         &[
@@ -1434,7 +1642,8 @@ pub fn dropped_in_branch(
                 continue;
             }
             let mb = git::run(repo, &["merge-base", p1, b])?;
-            for d in audit::audit_since(
+            for d in audit::audit_since_with(
+                &reader,
                 repo,
                 &mb,
                 b,
@@ -13437,6 +13646,134 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    use mason_landing::audit::Removal;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn git_in(cwd: &Path, args: &[&str]) {
+        mason_landing::git::run(cwd, args).unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    fn commit_file(cwd: &Path, file: &str, body: &str) {
+        std::fs::write(cwd.join(file), body).unwrap();
+        git_in(cwd, &["add", "-A"]);
+        git_in(cwd, &["commit", "-q", "-m", "edit"]);
+    }
+
+    /// A branch `task` that merged `main` and kept the lines `main` added, or not.
+    fn audit_repo() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = std::fs::canonicalize(d.path()).unwrap();
+        git_in(&p, &["init", "-q", "-b", "main"]);
+        commit_file(&p, "f.txt", "one\ntwo\nthree\n");
+        git_in(&p, &["checkout", "-q", "-b", "task"]);
+        commit_file(&p, "own.txt", "mine\n");
+        git_in(&p, &["checkout", "-q", "main"]);
+        commit_file(&p, "f.txt", "one\ntwo\nlanded_a(1, 2)\nthree\n");
+        git_in(&p, &["checkout", "-q", "task"]);
+        git_in(&p, &["merge", "-q", "--no-ff", "--no-commit", "main"]);
+        std::fs::write(p.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        git_in(&p, &["add", "-A"]);
+        git_in(&p, &["commit", "-q", "-m", "merge the base"]);
+        (d, p)
+    }
+
+    #[test]
+    fn the_dropped_audit_is_remembered_by_resolved_tips_and_recomputed_when_they_move() {
+        let (_d, p) = audit_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let ran = AtomicUsize::new(0);
+        let permit = || {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let first =
+            super::dropped_audited(&p, "main", "task", &[], Some(dir.path()), permit).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].line, "landed_a(1, 2)");
+        // Same tips, reached by another name: answered without running the audit.
+        let again =
+            super::dropped_audited(&p, "main", "HEAD", &[], Some(dir.path()), permit).unwrap();
+        assert_eq!(again, first);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        // The persisted answer is for exactly its key.
+        let head = super::resolve_commit(&p, "task").unwrap();
+        let base = super::resolve_commit(&p, "main").unwrap();
+        let key = super::AuditKey {
+            repo: p.clone(),
+            head: head.clone(),
+            base: base.clone(),
+            removes: vec![],
+        };
+        assert_eq!(
+            super::read_audit_file(dir.path(), &key),
+            Some(first.clone())
+        );
+        let other = super::AuditKey {
+            removes: vec![("f.txt".into(), "x".into())],
+            ..key.clone()
+        };
+        assert_eq!(super::read_audit_file(dir.path(), &other), None);
+        // Declared removals change the key, and the answer.
+        let removes = [Removal {
+            file: "f.txt".into(),
+            line: "landed_a(1, 2)".into(),
+        }];
+        let r = super::dropped_audited(&p, "main", "task", &removes, None, permit).unwrap();
+        assert!(r.is_empty());
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
+        // A new head recomputes.
+        commit_file(&p, "more.txt", "x\n");
+        super::dropped_audited(&p, "main", "task", &[], Some(dir.path()), permit).unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), 3);
+        // The file now answers for the new head only.
+        let old_head = super::AuditKey {
+            head,
+            ..key.clone()
+        };
+        assert_eq!(super::read_audit_file(dir.path(), &old_head), None);
+        let new_head = super::AuditKey {
+            head: super::resolve_commit(&p, "task").unwrap(),
+            ..key
+        };
+        assert!(super::read_audit_file(dir.path(), &new_head).is_some());
+        // A failed audit is not remembered.
+        let fail = super::dropped_audited(&p, "main", "nosuchbranch", &[], None, permit);
+        assert!(fail.is_err());
+    }
+
+    #[test]
+    fn the_audit_gate_never_lets_more_than_its_bound_run_at_once() {
+        let gate = super::Gate::new(2);
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let permit = loop {
+                        if let Some(p) = gate.acquire_within(Duration::from_millis(10)) {
+                            break p;
+                        }
+                    };
+                    let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(n, Ordering::SeqCst);
+                    for _ in 0..50 {
+                        std::thread::yield_now();
+                    }
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                });
+            }
+        });
+        let most = most.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&most), "{most} at once");
+        // All permits came back.
+        let a = gate.acquire_within(Duration::ZERO);
+        let b = gate.acquire_within(Duration::ZERO);
+        assert!(a.is_some() && b.is_some());
+        assert!(gate.acquire_within(Duration::ZERO).is_none());
+    }
+
     #[test]
     fn a_batch_is_all_immune_only_when_every_task_is() {
         assert!(super::batch_all_immune(&[true, true]));
