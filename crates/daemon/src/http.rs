@@ -98,6 +98,12 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         "explore_returns": t.explore_returns,
     });
     v["can_set_priority"] = json!(t.state.priority_changeable());
+    if let Some((m, state, left)) = crate::landing::force_status(d, t.id, now_ms()) {
+        v["force"] = json!({
+            "state": state, "head": m.head, "at": m.at, "owner": m.owner,
+            "expires_at": m.expires_at, "left_ms": left,
+        });
+    }
     if detail {
         // Every state the task entered, with how long it stayed (the last: until now).
         let now = w.now.0;
@@ -260,8 +266,10 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
         let now = crate::daemon::now_ms();
+        // Every host is read once for both uses below.
+        let runs = crate::running::runs(d, w);
         v["running_on"] = json!(crate::views::Ctx::new(d, w)
-            .running_on(t.id.0)
+            .running_on_in(t.id.0, &runs)
             .iter()
             .map(|r| crate::running::run_json(r, now))
             .collect::<Vec<_>>());
@@ -280,7 +288,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             v["waiting_for_provider"] = j;
         }
         // What its agent waits for (#1524): the lines the home page's agent list is made from.
-        if let Some(a) = crate::views::Ctx::new(d, w).agent_wait_of(t) {
+        if let Some(a) = crate::views::Ctx::new(d, w).agent_wait_with(t, &runs) {
             v["agent_wait"] = json!({
                 "state": a.state, "summary": a.summary, "detail": a.detail,
                 "queue": a.queue, "queue_place": a.queue_place,
@@ -2275,6 +2283,92 @@ async fn nightly_lift_off(
         .await
         .map_err(pool_err)??;
     let mut v = nightly_lift_json(&d, pid, now_ms());
+    v["was_on"] = json!(was);
+    Ok(Json(v))
+}
+
+/// `GET /projects/{name}/testing-pause`: the latest pause, its set and its counts (#2811).
+async fn testing_pause_get(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    let pid = project_of(&d, &name)?;
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::testing_pause::status_json(&d2, pid))
+        .await
+        .map_err(pool_err)?;
+    Ok(Json(v))
+}
+
+/// `{"scope": "landing"|"all", "set": "waiting"|..., "task_ids": [..], "hours": 1..24,
+/// "reason": "..."}`; owner only.
+async fn testing_pause_set(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let text = |k: &str, default: &str| {
+        body.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or(default)
+            .to_string()
+    };
+    let (scope, set, reason) = (
+        text("scope", "landing"),
+        text("set", "waiting"),
+        text("reason", ""),
+    );
+    let hours = body.get("hours").and_then(Value::as_u64).unwrap_or(24);
+    let ids: Vec<u64> = body
+        .get("task_ids")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let d2 = d.clone();
+    d.pool
+        .run(move || {
+            crate::testing_pause::start(
+                &d2,
+                pid,
+                &scope,
+                &set,
+                &ids,
+                hours,
+                &reason,
+                &who,
+                now_ms(),
+            )
+            .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    testing_pause_get(Shared(d), Path(name)).await
+}
+
+async fn testing_pause_off(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = who_of(&headers);
+    let d2 = d.clone();
+    let was = d
+        .pool
+        .run(move || {
+            crate::testing_pause::end(&d2, pid, Some(&who), "owner")
+                .map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    let d3 = d.clone();
+    let mut v = d
+        .pool
+        .run(move || crate::testing_pause::status_json(&d3, pid))
+        .await
+        .map_err(pool_err)?;
     v["was_on"] = json!(was);
     Ok(Json(v))
 }
@@ -4722,6 +4816,12 @@ async fn answer_task(
     }
 }
 
+pub struct LandOverride {
+    pub debt: Option<u64>,
+    pub in_batch: bool,
+    binding: Option<(String, u64)>,
+}
+
 /// The marking Land now and force make: the landing flag and, outside a running batch, the debt.
 /// Returns the debt and whether the task is in a running batch. The owner's HTTP call and a
 /// diagnosis card's `land_now` both come here.
@@ -4731,7 +4831,7 @@ pub fn mark_land_override(
     kind: &str,
     who: &str,
     reason: &str,
-) -> Result<(Option<u64>, bool), (StatusCode, String)> {
+) -> Result<LandOverride, (StatusCode, String)> {
     let store = |e: StoreError| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let w = d.world().map_err(store)?;
     let t = w
@@ -4751,10 +4851,37 @@ pub fn mark_land_override(
     if kind == "land-now" && !matches!(t.state, State::Landed | State::Canceled) {
         forget_red_runs(d, TaskId(id));
     }
-    // A mark is for a task that has yet to land.
-    if !matches!(t.state, State::Landed | State::Canceled) {
+    // Force is bound to the head the owner saw and ends after `force_ttl` (#2391): a task with
+    // no submitted head has nothing to bind to.
+    let mut reason = reason.to_string();
+    let binding = if flag == "force" {
+        if matches!(t.state, State::Landed | State::Canceled) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("task #{id} is already finished"),
+            ));
+        }
+        let Some(head) = crate::landing::submitted_head(d, t.id) else {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("task #{id} has no submitted head to force: nothing was marked"),
+            ));
+        };
+        let at = now_ms();
+        let end = (u128::from(at) + d.cfg.force_ttl.as_millis()).min(i64::MAX as u128) as u64;
         d.store
-            .set_landing_flag(id, flag, who, now_ms())
+            .set_force_flag(id, who, &head, at, end)
+            .map_err(store)?;
+        reason = format!("{reason} [force bound to {head}, until {end} ms]");
+        Some((head, end))
+    } else {
+        None
+    };
+    let reason = reason.as_str();
+    // A mark is for a task that has yet to land.
+    if binding.is_none() && !matches!(t.state, State::Landed | State::Canceled) {
+        d.store
+            .set_landing_flag(id, flag, who, now_ms(), None, None)
             .map_err(store)?;
     }
     // What a running batch skips is recorded, suite by suite, when it lands; no
@@ -4778,7 +4905,11 @@ pub fn mark_land_override(
     };
     d.landing.wake();
     d.poke();
-    Ok((debt, in_batch))
+    Ok(LandOverride {
+        debt,
+        in_batch,
+        binding,
+    })
 }
 
 /// Land now (its own batch, without waiting for the window) and force (no
@@ -4789,7 +4920,7 @@ async fn land_override(
     headers: axum::http::HeaderMap,
     Path((id, kind)): Path<(u64, String)>,
     body: Option<Json<Value>>,
-) -> Res {
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
     let kind = match kind.as_str() {
         "land-now" | "force" => kind,
         _ => return Err(fail(StatusCode::NOT_FOUND, "not found")),
@@ -4812,10 +4943,11 @@ async fn land_override(
         })
         .await
         .map_err(pool_err)??;
-    let (debt, in_batch) = debt;
-    // A running batch reads `force` while it verifies (it stops, and lands); Land now stops
-    // the testing it still has to do, keeps the freeze and the build floor, and defers the
-    // stopped tests as debts to run after the merge.
+    let LandOverride {
+        debt,
+        in_batch,
+        binding,
+    } = debt;
     let (applied, note) = match (in_batch, kind.as_str()) {
         (true, "land-now") => (
             true,
@@ -4823,18 +4955,26 @@ async fn land_override(
         ),
         (true, _) => (
             true,
-            "marked; the running landing batch stops verifying and lands it, and the debt stays open",
+            "marked; the running landing batch puts it back in the queue to land alone, without verification, at the marked head; the other members are verified as usual, and the debt stays open",
         ),
         _ => (
             true,
             "marked; the landing engine acts on it when the task is in the landing step, and the debt stays open",
         ),
     };
-    Ok(Json(json!({
-        "debt": debt,
-        "applied": applied,
-        "note": note,
-    })))
+    // Use the actual write, even if landing has already consumed the mark.
+    let mut response = Json(json!({
+        "debt": debt, "applied": applied, "note": note,
+        "head": binding.as_ref().map(|(head, _)| head),
+        "expires_at": binding.as_ref().map(|(_, end)| end),
+    }))
+    .into_response();
+    if let Some((head, end)) = binding {
+        response
+            .extensions_mut()
+            .insert(Changed(format!("force bound to {head}, until {end} ms")));
+    }
+    Ok(response)
 }
 
 /// Land now for a whole batch: flags every member of the running batch.
@@ -4877,7 +5017,7 @@ async fn land_now_batch(
                 };
                 forget_red_runs(&d2, TaskId(t));
                 d2.store
-                    .set_landing_flag(t, flag, &who, now_ms())
+                    .set_landing_flag(t, flag, &who, now_ms(), None, None)
                     .map_err(store_err)?;
                 flagged.push(t);
             }
@@ -4896,18 +5036,24 @@ async fn land_now_batch(
     Ok(Json(json!({"applied": true, "tasks": members})))
 }
 
-async fn open_session(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+/// `POST /tasks/{id}/session`: what `mason task open` needs, and it changes things: the worktree
+/// is added again if it was removed (s1145) and an `open_session` intervention is recorded under
+/// the caller's derived identity.
+async fn open_session(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+) -> Res {
+    let who = who_of(&headers);
     let d2 = d.clone();
     let v = d
         .pool
         .run(move || {
-            // `mason task open` runs in the worktree, which may have been removed (s1145).
             if let Err(e) = crate::worktrees::restore(&d2, TaskId(id)) {
                 tracing::warn!(task = id, "the worktree could not be added again: {e}");
             }
             let v = crate::attention::session_for(&d2, TaskId(id));
             if v.is_ok() {
-                let who = d2.cfg.owner_names.first().cloned().unwrap_or_default();
                 crate::attention::intervene(&d2, "open_session", Some(TaskId(id)), &who, "", "");
             }
             v
@@ -4915,6 +5061,28 @@ async fn open_session(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Re
         .await
         .map_err(pool_err)?
         .map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(v))
+}
+
+/// `GET /tasks/{id}/session`, kept for older monitors: a pure read. It restores nothing and
+/// records nothing; with the worktree gone it answers 409.
+async fn session_read(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::attention::session_for(&d2, TaskId(id)))
+        .await
+        .map_err(pool_err)?
+        .map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    let gone = v["worktree"]
+        .as_str()
+        .is_some_and(|w| !std::path::Path::new(w).join(".git").exists());
+    if gone {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "the worktree is gone; open it with POST".to_string(),
+        ));
+    }
     Ok(Json(v))
 }
 
@@ -7422,6 +7590,12 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
                 .delete(nightly_lift_off),
         )
         .route(
+            "/projects/{name}/testing-pause",
+            get(testing_pause_get)
+                .post(testing_pause_set)
+                .delete(testing_pause_off),
+        )
+        .route(
             "/projects/{name}/standing-approval",
             get(standing_approval_get)
                 .post(standing_approval_set)
@@ -7484,7 +7658,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/triage/{id}/review", post(triage_review))
         .route("/tasks/{id}/skip", post(skip_task))
         .route("/tasks/{id}/answer", post(answer_task))
-        .route("/tasks/{id}/session", get(open_session))
+        .route("/tasks/{id}/session", get(session_read).post(open_session))
         .route("/tasks/{id}/owner-session", post(owner_session_open))
         .route(
             "/cards/{task}/{option}/steps-session",

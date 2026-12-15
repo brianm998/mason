@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Census of config keys and environment variables (#2424). Stdlib only; run with `python3 -I`.
 
+The `read at` column lists files, never lines (production files first, then tests, each once,
+joined by ", "); a row changes only when a name, its kind, its files or its text change.
+
   python3 -I docs/config/config-census.py [--root DIR] [--out FILE]   write docs/config/census.tsv
   python3 -I docs/config/config-census.py --check [--root DIR]         exit 1 if a name has no row
   python3 -I docs/config/config-census.py --self-test
@@ -103,7 +106,7 @@ def config_rows(text):
             if m:
                 default = m.group(1)
         out.append({
-            "name": name, "kind": "config", "read at": "%s:%d" % (CONFIG_RS, ln),
+            "name": name, "kind": "config", "read at": CONFIG_RS,
             "set by": "owner config" if literal else (
                 "daemon flag, test or typed default" if struct == "DaemonConfig" else "unknown (no key literal)"),
             "default": default, "affects": guess_affects(field),
@@ -176,7 +179,9 @@ def env_rows(files):
         reads = [x for x in s if x[2] == "read"]
         sets = [x for x in s if x[2] == "set"]
         kind = "env-read" if reads else "env-set"
-        pick = sorted(reads or sets, key=lambda x: (is_test_path(x[0]), x[0], x[1]))[0]
+        # Files only, no line numbers: a line number moves whenever anything above it changes, which
+        # rewrote dozens of rows and conflicted nearly every pair of branches. Production files first.
+        files_at = sorted({x[0] for x in (reads or sets)}, key=lambda f: (is_test_path(f), f))
         by = sorted({set_class(x[0]) for x in sets}) or ["not set in the tree"]
         src_read = any(x[0].startswith("crates/") and not is_test_path(x[0]) for x in reads)
         doc = next((x[3] for x in sorted(s, key=lambda x: (x[0], x[1])) if x[3]), "")
@@ -188,7 +193,7 @@ def env_rows(files):
             proposal = "make test-only"
             affects = "test hook"
         rows.append({
-            "name": name, "kind": kind, "read at": "%s:%d" % (pick[0], pick[1]),
+            "name": name, "kind": kind, "read at": ", ".join(files_at),
             "set by": " + ".join(by), "default": "unset", "affects": affects,
             "stated reason": doc or "none found", "proposal": proposal,
         })
@@ -302,16 +307,19 @@ def self_test():
     assert [r["name"] for r in rows] == ["AaaCfg.count", "AaaCfg.label", "BbbCfg.enabled"], rows
     assert rows[0]["stated reason"] == "How many." and rows[1]["stated reason"] == "none found"
     assert rows[0]["set by"] == "owner config" and rows[1]["set by"].startswith("unknown"), rows
-    assert rows[2]["read at"] == CONFIG_RS + ":15"
+    assert rows[2]["read at"] == CONFIG_RS
     er = env_rows([("crates/x/src/lib.rs", FIXTURE_SRC),
                    ("scripts/a.sh", "export " + PREFIX + "Y=1\n"),
                    ("crates/x/tests/t.rs", 'cmd.env("' + PREFIX + 'Z", "1");\n' + 'std::env::var("' + PREFIX + 'Z")\n')])
     by = {r["name"]: r for r in er}
     x = by[PREFIX + "X"]
-    assert x["kind"] == "env-read" and x["read at"] == "crates/x/src/lib.rs:1" and x["set by"] == "not set in the tree"
+    assert x["kind"] == "env-read" and x["read at"] == "crates/x/src/lib.rs" and x["set by"] == "not set in the tree"
     y = by[PREFIX + "Y"]
     assert y["kind"] == "env-set" and y["set by"] == "scripts"
     z = by[PREFIX + "Z"]
+    assert z["read at"] == "crates/x/tests/t.rs", z
+    two = env_rows([("crates/x/src/a.rs", FIXTURE_SRC + FIXTURE_SRC), ("crates/x/src/b.rs", FIXTURE_SRC)])[0]
+    assert two["read at"] == "crates/x/src/a.rs, crates/x/src/b.rs", two  # each file once, no lines
     assert z["set by"] == "tests only" and z["proposal"] == "keep"  # read only by a test: not a production hook
     z2 = env_rows([("crates/x/src/lib.rs", FIXTURE_SRC), ("crates/x/tests/t.rs", 'c.env("' + PREFIX + 'X", "1");\n')])[0]
     assert z2["proposal"] == "make test-only" and z2["affects"] == "test hook", z2

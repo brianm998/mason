@@ -1625,31 +1625,24 @@ const STALE_SWEEP_EVERY_MS: u64 = 30 * 60 * 1000;
 /// The refs the run records under `roots` name as still in use: pushed, not collected, not
 /// deleted. Records sit next to a run's log, in a task's directory or a landing directory.
 pub fn live_run_refs(roots: &[PathBuf]) -> std::collections::HashSet<String> {
-    fn walk(dir: &Path, depth: u32, out: &mut std::collections::HashSet<String>) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                if depth > 0 {
-                    walk(&p, depth - 1, out);
-                }
-            } else if p.extension().is_some_and(|x| x == "remote") {
-                if let Some(st) = State::load(&p) {
-                    if !st.ref_deleted && !st.collected {
-                        out.insert(st.ref_name);
-                    }
-                }
-            }
-        }
-    }
-    let mut out = std::collections::HashSet::new();
-    for r in roots {
-        walk(r, 3, &mut out);
-    }
-    out
+    live_refs_of(&load_records(roots))
+}
+
+/// The refs of the loaded records that are still in use (pushed, not collected, not deleted).
+fn live_refs_of(records: &[(PathBuf, State)]) -> std::collections::HashSet<String> {
+    records
+        .iter()
+        .filter(|(_, st)| !st.ref_deleted && !st.collected)
+        .map(|(_, st)| st.ref_name.clone())
+        .collect()
+}
+
+/// Every record under `roots`, loaded once.
+fn load_records(roots: &[PathBuf]) -> Vec<(PathBuf, State)> {
+    run_records(roots)
+        .into_iter()
+        .filter_map(|p| State::load(&p).map(|st| (p, st)))
+        .collect()
 }
 
 /// What the run records say about each run ref, for the sweep: the refs of runs still out
@@ -1657,7 +1650,7 @@ pub fn live_run_refs(roots: &[PathBuf]) -> std::collections::HashSet<String> {
 /// until its record says it was collected, released, completed or its ref deleted; a run whose
 /// cancel is pending stays out, since the reaper still has to cancel it. Any running record of
 /// a ref makes the ref live.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct RunRefRecords {
     pub live: std::collections::HashSet<String>,
     pub finished: std::collections::HashMap<String, u64>,
@@ -1830,11 +1823,27 @@ pub fn sweep_stale_refs(d: &Arc<Daemon>) {
 }
 
 fn sweep_stale_refs_now(d: &Daemon, now: u64) {
-    let mut roots = vec![d.cfg.landing_dir(), d.cfg.data_dir.join("checks")];
-    if let Ok(rd) = std::fs::read_dir(d.cfg.data_dir.join("t")) {
-        roots.extend(rd.flatten().map(|e| e.path()));
+    // Narrowed to the recent tasks except once an hour: a ref is deleted when no record names it
+    // live, so the view must stay complete; the last full walk's records are merged in.
+    static WALK: std::sync::LazyLock<Mutex<Backstop<RunRefRecords>>> =
+        std::sync::LazyLock::new(|| Mutex::new(Backstop::new(RunRefRecords::default())));
+    let full = WALK.lock().unwrap_or_else(|e| e.into_inner()).full_due(now);
+    let roots = record_roots(
+        d,
+        now,
+        full,
+        vec![d.cfg.landing_dir(), d.cfg.data_dir.join("checks")],
+    );
+    let mut records = run_ref_records(&roots);
+    {
+        let mut w = WALK.lock().unwrap_or_else(|e| e.into_inner());
+        if full {
+            w.cached = records.clone();
+            w.full_done(now);
+        } else {
+            records = merge_run_ref_records(records, &w.cached);
+        }
     }
-    let records = run_ref_records(&roots);
     let projects: Vec<String> = d
         .projects()
         .values()
@@ -2014,9 +2023,9 @@ const CANCEL_ARTIFACT_WAIT_MS: u64 = 180_000;
 
 /// The output a cancelled run uploaded, or nothing when no artifact comes within
 /// [`CANCEL_ARTIFACT_WAIT_MS`] (or the run is unknown).
-fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> Vec<u8> {
+fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> (Vec<u8>, Files) {
     let Some(id) = st.run_id else {
-        return vec![];
+        return (vec![], vec![]);
     };
     let deadline = site.clock.now_ms().saturating_add(CANCEL_ARTIFACT_WAIT_MS);
     let names: Vec<(u32, String)> = if st.shards.is_empty() {
@@ -2032,6 +2041,7 @@ fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> Vec<u8> {
             matches!(site.gh.run_changed(id, None), Ok(Some((r, _))) if r.status == "completed");
         if done {
             let mut out = vec![];
+            let mut results: Files = vec![];
             for (k, name) in &names {
                 let _ = std::fs::remove_dir_all(scratch);
                 if std::fs::create_dir_all(scratch).is_err() {
@@ -2041,6 +2051,15 @@ fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> Vec<u8> {
                 if !matches!(site.gh.download_artifact(id, name, &zip), Ok(true)) {
                     continue;
                 }
+                // The result files of a shard that finished before the cut (#2857).
+                let into = scratch.join(format!("cut-files-{k}"));
+                let _ = Command::new(unzip_program())
+                    .args(["-q", "-o"])
+                    .arg(&zip)
+                    .args(["results/*", "-d"])
+                    .arg(&into)
+                    .output();
+                results.extend(regular_files(&into.join("results")));
                 // Only `output.log`: a cut-off run may have no `result.json`.
                 if let Ok(o) = Command::new(unzip_program())
                     .args(["-p"])
@@ -2064,12 +2083,12 @@ fn output_after_cancel(site: &Site, st: &State, scratch: &Path) -> Vec<u8> {
                     }
                 }
             }
-            if !out.is_empty() {
-                return out;
+            if !out.is_empty() || !results.is_empty() {
+                return (out, results);
             }
         }
         if site.clock.now_ms() >= deadline {
-            return vec![];
+            return (vec![], vec![]);
         }
         site.clock.sleep(5_000);
     }
@@ -2206,6 +2225,25 @@ fn cut_output(into: &Path) -> Vec<u8> {
     std::fs::read(into.join("output.log")).unwrap_or_default()
 }
 
+/// Files as (path relative to the worktree, bytes).
+type Files = Vec<(PathBuf, Vec<u8>)>;
+
+/// The result files of a cut-off artifact read into `into` (what a shard wrote before the cut).
+fn cut_results(into: &Path) -> Files {
+    regular_files(&into.join("results"))
+}
+
+/// Put result files where a local run would have left them.
+fn write_results(cwd: &Path, files: &Files) {
+    for (rel, bytes) in files {
+        let p = cwd.join(rel);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, bytes);
+    }
+}
+
 /// A run that was stopped at the limit (MASON's, or the workflow step's): recorded as timed out
 /// with the output kept and a closing line naming the tests that never finished, so the
 /// failing-names and still-running logic see it as it sees a cut-off run. `kept` is the output
@@ -2216,8 +2254,11 @@ fn record_cut(
     log: &Path,
     rec: &Path,
     kept: &[u8],
+    results: &Files,
     note: &str,
 ) -> Outcome {
+    // What the shards that finished before the cut uploaded stays, for the caller to use (#2857).
+    write_results(&site.cwd, results);
     st.timed_out = true;
     st.code = -1;
     st.signal = 9;
@@ -2487,14 +2528,19 @@ pub fn execute(
                 cancel(site, &st);
                 // The output so far (the workflow uploads it even for a cut-off run), then the
                 // cut-off line naming the tests that never finished.
-                let kept = output_after_cancel(site, &st, &scratch);
+                let (kept, found) = output_after_cancel(site, &st, &scratch);
+                let found = if spec.results_file.is_some() {
+                    found
+                } else {
+                    vec![]
+                };
                 let _ = std::fs::remove_dir_all(&scratch);
                 let note = format!(
                     "(the run was cancelled after its limit of {} s on the runner)",
                     spec.limit.as_secs()
                 );
                 st.timeout_min = Some(step_timeout_min(spec.limit));
-                return Ok(record_cut(site, &mut st, &log, &rec, &kept, &note));
+                return Ok(record_cut(site, &mut st, &log, &rec, &kept, &found, &note));
             }
         } else if github_budget::wait_s().is_some() {
             // GitHub's quota is used up until its reset: whether a runner has the run cannot be
@@ -2622,14 +2668,19 @@ pub fn execute(
                 let _ = std::fs::remove_dir_all(&scratch);
                 return Err(Fail::Environmental(why));
             }
-            Ok(Step::Cut(kept)) => {
+            Ok(Step::Cut(kept, found)) => {
+                let found = if spec.results_file.is_some() {
+                    found
+                } else {
+                    vec![]
+                };
                 let _ = std::fs::remove_dir_all(&scratch);
                 let note = format!(
                     "(the run was cancelled after its limit of {} s on the runner: GitHub stopped the run step at {} min)",
                     spec.limit.as_secs(),
                     step_timeout_min(spec.limit)
                 );
-                return Ok(record_cut(site, &mut st, &log, &rec, &kept, &note));
+                return Ok(record_cut(site, &mut st, &log, &rec, &kept, &found, &note));
             }
             Ok(Step::Parts(got, missing)) => {
                 let _ = std::fs::remove_dir_all(&scratch);
@@ -2871,7 +2922,7 @@ enum Step {
     Parts(Vec<Artifact>, Vec<u32>),
     Fail(String),
     /// The run ended at the workflow step's limit with no `result.json`: its output so far.
-    Cut(Vec<u8>),
+    Cut(Vec<u8>, Files),
 }
 
 /// One look at the run: find it, see whether a runner has it, and when it is over take its
@@ -3017,6 +3068,7 @@ fn poll(
     if !st.shards.is_empty() {
         let (mut got, mut absent) = (vec![], vec![]);
         let mut cut: Vec<(u32, Vec<u8>)> = vec![];
+        let mut cut_files: Files = vec![];
         for k in st.shards.clone() {
             let zip = scratch.join(format!("artifact-{k}.zip"));
             match download(site, st, rec, run.id, &artifact_name(true, k), &zip, now)? {
@@ -3040,7 +3092,10 @@ fn poll(
                     a.shard = k;
                     got.push(a);
                 }
-                Err(e) if e == NO_RESULT_JSON => cut.push((k, cut_output(&into))),
+                Err(e) if e == NO_RESULT_JSON => {
+                    cut_files.extend(cut_results(&into));
+                    cut.push((k, cut_output(&into)))
+                }
                 Err(e) => return Ok(Step::Fail(format!("run {}: shard {k}: {e}", run.url))),
             }
         }
@@ -3051,6 +3106,7 @@ fn poll(
                 // rerun leaves out what they and the cut ones finished (decision 2463).
                 let mut out = vec![];
                 for a in &got {
+                    cut_files.extend(a.results.clone());
                     out.extend(crate::cutrerun::shard_heading(a.shard, true).into_bytes());
                     out.extend(a.output.clone());
                 }
@@ -3058,7 +3114,7 @@ fn poll(
                     out.extend(crate::cutrerun::shard_heading(k, false).into_bytes());
                     out.extend(o);
                 }
-                return Ok(Step::Cut(out));
+                return Ok(Step::Cut(out, cut_files));
             }
             // A runner that was lost or shut down part way (not at the step limit) left output
             // and no result: that shard is a missing one, run again by itself (decision 2463).
@@ -3109,7 +3165,7 @@ fn poll(
             // a timeout, not a run without a result.
             let jobs = fresh_jobs(site, run.id)?;
             if hit_step_limit(&jobs, st.picked_ms, now, limit) {
-                Ok(Step::Cut(cut_output(&into)))
+                Ok(Step::Cut(cut_output(&into), cut_results(&into)))
             } else {
                 Ok(Step::Fail(format!("run {}: {e}", run.url)))
             }
@@ -4065,11 +4121,7 @@ impl BatchOwner {
             project: self.project.clone(),
             ..Default::default()
         };
-        m.land_now(d).is_some()
-            || self
-                .tasks
-                .iter()
-                .any(|t| d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
+        m.land_now(d).is_some() || m.forced(d).is_some()
     }
 
     /// Is anything still waiting for this batch's request?
@@ -5339,6 +5391,168 @@ fn run_records(roots: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
+/// A task closed for longer than this is "old": the periodic walks skip its directory except on
+/// the backstop pass.
+pub const OLD_TASK_AGE_MS: u64 = 48 * 3600 * 1000;
+/// The full walk of every task directory runs at most this often (and once after start).
+pub const FULL_WALK_EVERY_MS: u64 = 3600 * 1000;
+
+/// What the World says of a task, for [`recent_task_roots`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskAge {
+    Open,
+    /// Closed (landed or canceled) at this time, in ms.
+    ClosedAt(u64),
+}
+
+/// The directories under `tasks_dir` worth walking on an ordinary pass: tasks open in the World,
+/// tasks closed less than [`OLD_TASK_AGE_MS`] ago, and any directory the World does not know
+/// (judged by its mtime, or kept when that cannot be read, or when its name is no task id).
+/// A directory left out holds no record anyone needs soon, but a record that is not found here is
+/// unknown, not gone: callers must never free or delete anything because of its absence.
+pub fn recent_task_roots(
+    tasks_dir: &Path,
+    age_of: &dyn Fn(u64) -> Option<TaskAge>,
+    now_ms: u64,
+) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(tasks_dir) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for e in rd.flatten() {
+        let p = e.path();
+        let keep = match e.file_name().to_str().and_then(|n| n.parse::<u64>().ok()) {
+            None => true,
+            Some(id) => match age_of(id) {
+                Some(TaskAge::Open) => true,
+                Some(TaskAge::ClosedAt(at)) if now_ms.saturating_sub(at) < OLD_TASK_AGE_MS => true,
+                // Closed long ago, or unknown to the World: debt and ledger payments and base
+                // checks still write new records into a landed task's dir, so judge it by its
+                // files.
+                _ => touched_recently(&p, now_ms),
+            },
+        };
+        if keep {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Was `dir`, or any directory directly under it, changed less than [`OLD_TASK_AGE_MS`] ago?
+/// Creating, renaming or removing a file updates its parent's mtime, and a record is always
+/// written by `write_kv` (a temp file renamed over it), so a new or rewritten record makes the
+/// directory holding it fresh. Records sit in the task dir or one subdir below it (`ledger/`,
+/// `suites-*`; the live data has none deeper), so those are the dirs read. A dir that cannot be
+/// read is kept.
+fn touched_recently(dir: &Path, now_ms: u64) -> bool {
+    let fresh = |m: &std::fs::Metadata| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_none_or(|t| now_ms.saturating_sub(t.as_millis() as u64) < OLD_TASK_AGE_MS)
+    };
+    let Ok(m) = std::fs::metadata(dir) else {
+        return true;
+    };
+    if fresh(&m) {
+        return true;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    rd.flatten()
+        .any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.metadata().is_ok_and(|m| fresh(&m)))
+}
+
+/// When the last full walk ran, and what a caller keeps from it.
+pub struct Backstop<T> {
+    last_full_ms: u64,
+    pub cached: T,
+}
+
+impl<T> Backstop<T> {
+    pub const fn new(cached: T) -> Self {
+        Backstop {
+            last_full_ms: 0,
+            cached,
+        }
+    }
+
+    /// Is the full walk due: never run yet (the first pass after start), or an hour old.
+    pub fn full_due(&self, now_ms: u64) -> bool {
+        self.last_full_ms == 0 || now_ms.saturating_sub(self.last_full_ms) >= FULL_WALK_EVERY_MS
+    }
+
+    pub fn full_done(&mut self, now_ms: u64) {
+        self.last_full_ms = now_ms.max(1);
+    }
+}
+
+/// The roots one periodic pass walks: `extra` always, then every task directory when `full`,
+/// else only the recent ones. Without a World, every directory.
+fn record_roots(d: &Daemon, now_ms: u64, full: bool, extra: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut roots = extra;
+    let tasks = d.cfg.data_dir.join("t");
+    let world = if full { None } else { d.world().ok() };
+    match world {
+        Some(w) => roots.extend(recent_task_roots(
+            &tasks,
+            &|id| {
+                w.tasks.get(&mason_core::TaskId(id)).map(|t| {
+                    if t.state.is_terminal() {
+                        TaskAge::ClosedAt(t.state_entered_at.0)
+                    } else {
+                        TaskAge::Open
+                    }
+                })
+            },
+            now_ms,
+        )),
+        None => {
+            if let Ok(rd) = std::fs::read_dir(&tasks) {
+                roots.extend(rd.flatten().map(|e| e.path()));
+            }
+        }
+    }
+    roots
+}
+
+/// The refs the reaper treats as recorded: this pass's live refs, plus (on a narrowed pass) the
+/// live refs of the last full walk, so a live run of an old task's directory is never taken for
+/// an unrecorded one. A full pass replaces the cache. The cache can only be too generous (a run
+/// that ended since stays "recorded" until the next full walk), which delays a cancel, never
+/// causes one.
+fn recorded_refs(
+    records: &[(PathBuf, State)],
+    full: bool,
+    now_ms: u64,
+    walk: &mut Backstop<std::collections::HashSet<String>>,
+) -> std::collections::HashSet<String> {
+    let mut recorded = live_refs_of(records);
+    if full {
+        walk.cached = recorded.clone();
+        walk.full_done(now_ms);
+    } else {
+        recorded.extend(walk.cached.iter().cloned());
+    }
+    recorded
+}
+
+/// The run-ref records of a narrowed pass and of the last full walk, as one view: a ref live in
+/// either is live; a finished time is the later of the two.
+fn merge_run_ref_records(fresh: RunRefRecords, cached: &RunRefRecords) -> RunRefRecords {
+    let mut out = fresh;
+    out.live.extend(cached.live.iter().cloned());
+    for (r, t) in &cached.finished {
+        let e = out.finished.entry(r.clone()).or_insert(0);
+        *e = (*e).max(*t);
+    }
+    let live = out.live.clone();
+    out.finished.retain(|r, _| !live.contains(r));
+    out
+}
+
 /// Settle the runs stopped before GitHub listed them, then cancel untracked ones
 /// ([`reap_unrecorded`]). Off the caller's thread, one pass at a time, at most every
 /// [`REAP_EVERY_S`] (stretched by the budget as background work), and not while the quota is
@@ -5360,23 +5574,34 @@ pub fn reap_untracked(d: &Arc<Daemon>) {
     let d = d.clone();
     std::thread::spawn(move || {
         let _caller = github_budget::as_caller("remote-hold");
-        let mut roots = vec![d.cfg.landing_dir()];
-        if let Ok(rd) = std::fs::read_dir(d.cfg.data_dir.join("t")) {
-            roots.extend(rd.flatten().map(|e| e.path()));
-        }
-        let records = run_records(&roots);
-        for rec in &records {
-            let Some(st) = State::load(rec) else { continue };
+        // An ordinary pass walks the recent tasks only; once an hour (and on the first pass) the
+        // walk is full. `recorded` must be complete or the backstop would cancel live runs of
+        // old tasks, so it is this pass's records plus the live refs of the last full walk.
+        static WALK: std::sync::LazyLock<Mutex<Backstop<std::collections::HashSet<String>>>> =
+            std::sync::LazyLock::new(|| Mutex::new(Backstop::new(Default::default())));
+        let full = WALK.lock().unwrap_or_else(|e| e.into_inner()).full_due(now);
+        let roots = record_roots(&d, now, full, vec![d.cfg.landing_dir()]);
+        let mut records = load_records(&roots);
+        for (rec, st) in records.iter_mut() {
             if !st.cancel_pending {
                 continue;
             }
-            if let Some(site) = site_of_state(&d, &st) {
+            if let Some(site) = site_of_state(&d, st) {
                 if let Some(line) = settle_pending(&site, rec, now) {
                     tracing::info!("{line}");
+                    // Settling changed the record; the set below must see what it left.
+                    if let Some(fresh) = State::load(rec) {
+                        *st = fresh;
+                    }
                 }
             }
         }
-        let mut recorded = live_run_refs(&roots);
+        let mut recorded = recorded_refs(
+            &records,
+            full,
+            now,
+            &mut WALK.lock().unwrap_or_else(|e| e.into_inner()),
+        );
         for h in running_holds(&holds_dir(&d.cfg.hosts_dir())) {
             if let Some(st) = State::load(&h.record) {
                 recorded.insert(st.ref_name);
@@ -5657,9 +5882,15 @@ fn reconcile_out_runs(d: &Arc<Daemon>) {
         return;
     }
     LAST.store(now, std::sync::atomic::Ordering::SeqCst);
-    let mut roots = vec![];
-    if let Ok(rd) = std::fs::read_dir(d.cfg.data_dir.join("t")) {
-        roots.extend(rd.flatten().map(|e| e.path()));
+    // Counting a run is the only effect, and a record not found is unknown: the recent tasks
+    // are walked, and every task once an hour (and at start).
+    static WALK: Mutex<Backstop<()>> = Mutex::new(Backstop::new(()));
+    let full = WALK.lock().unwrap_or_else(|e| e.into_inner()).full_due(now);
+    let roots = record_roots(d, now, full, vec![]);
+    if full {
+        WALK.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .full_done(now);
     }
     reconcile_out_runs_in(&d.broker, &roots);
 }
@@ -6311,6 +6542,118 @@ mod tests {
         let live = live_run_refs(&[d.path().to_path_buf()]);
         assert!(live.contains("mason/run/p/a"));
         assert!(!live.contains("mason/run/p/b"));
+    }
+
+    #[test]
+    fn recent_task_roots_keep_open_and_recent_and_drop_old_closed() {
+        let t = tempfile::tempdir().unwrap();
+        for n in ["1", "2", "3", "4", "notes"] {
+            std::fs::create_dir(t.path().join(n)).unwrap();
+        }
+        let now = now_ms();
+        // Task 3 is closed long ago and quiet: age its dir, as the days since would have.
+        std::fs::File::open(t.path().join("3"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(10 * 24 * 3600))
+            .unwrap();
+        let age = |id: u64| match id {
+            1 => Some(TaskAge::Open),
+            2 => Some(TaskAge::ClosedAt(now - OLD_TASK_AGE_MS / 2)),
+            3 => Some(TaskAge::ClosedAt(now - 2 * OLD_TASK_AGE_MS)),
+            _ => None,
+        };
+        let mut names: Vec<String> = recent_task_roots(t.path(), &age, now)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        // 4 is unknown to the World and its mtime is the real "now", far after the fake clock's
+        // epoch-relative age, so it counts as recent; "notes" is no task id and is kept.
+        assert_eq!(names, vec!["1", "2", "4", "notes"]);
+    }
+
+    #[test]
+    fn recent_task_roots_judge_unknown_dirs_by_mtime() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("9")).unwrap();
+        let none = |_: u64| None;
+        let real_now = now_ms();
+        assert_eq!(recent_task_roots(t.path(), &none, real_now).len(), 1);
+        let later = real_now + 3 * OLD_TASK_AGE_MS;
+        assert!(recent_task_roots(t.path(), &none, later).is_empty());
+    }
+
+    #[test]
+    fn recent_task_roots_keep_a_closed_task_whose_subdir_has_a_fresh_record() {
+        let t = tempfile::tempdir().unwrap();
+        for n in ["5", "6"] {
+            std::fs::create_dir_all(t.path().join(n).join("ledger")).unwrap();
+        }
+        // Both closed long ago. Age every dir by ten days, then give 6's ledger/ a new record.
+        let real_now = now_ms();
+        let closed = |_: u64| Some(TaskAge::ClosedAt(0));
+        let old = std::time::SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
+        for d in ["5", "5/ledger", "6/ledger", "6"] {
+            std::fs::File::open(t.path().join(d))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(recent_task_roots(t.path(), &closed, real_now).is_empty());
+        let rec = record_path(&t.path().join("6").join("ledger"), "u1");
+        State {
+            ref_name: "mason/run/p/u1".into(),
+            sha: "abc".into(),
+            ..State::default()
+        }
+        .save(&rec);
+        let roots = recent_task_roots(t.path(), &closed, real_now);
+        assert_eq!(roots, vec![t.path().join("6")]);
+        assert!(live_run_refs(&roots).contains("mason/run/p/u1"));
+    }
+
+    #[test]
+    fn full_walk_is_due_at_start_and_an_hour_after_the_last() {
+        let mut b = Backstop::new(());
+        assert!(b.full_due(5));
+        b.full_done(1_000);
+        assert!(!b.full_due(1_000 + FULL_WALK_EVERY_MS - 1));
+        assert!(b.full_due(1_000 + FULL_WALK_EVERY_MS));
+        b.full_done(1_000 + FULL_WALK_EVERY_MS);
+        assert!(!b.full_due(1_000 + FULL_WALK_EVERY_MS + 1));
+    }
+
+    #[test]
+    fn reaper_recorded_set_keeps_a_live_record_of_an_old_task() {
+        let old = tempfile::tempdir().unwrap();
+        let recent = tempfile::tempdir().unwrap();
+        let mk = |dir: &Path, id: &str, name: &str| {
+            State {
+                ref_name: name.into(),
+                sha: "abc".into(),
+                ..State::default()
+            }
+            .save(&record_path(dir, id));
+        };
+        mk(old.path(), "o", "mason/run/p/old");
+        mk(recent.path(), "r", "mason/run/p/recent");
+        let mut walk = Backstop::new(std::collections::HashSet::new());
+        // The full pass sees both and remembers them.
+        let full = load_records(&[old.path().to_path_buf(), recent.path().to_path_buf()]);
+        let rec = recorded_refs(&full, true, 1_000, &mut walk);
+        assert!(rec.contains("mason/run/p/old") && rec.contains("mason/run/p/recent"));
+        // A narrowed pass walks only the recent dir; the old task's live ref is still recorded.
+        let narrow = load_records(&[recent.path().to_path_buf()]);
+        let rec = recorded_refs(&narrow, false, 2_000, &mut walk);
+        assert!(rec.contains("mason/run/p/old"), "{rec:?}");
+        assert!(rec.contains("mason/run/p/recent"));
+        assert!(!walk.full_due(2_000));
+        // The sweep's view merges the same way.
+        let fresh = run_ref_records(&[recent.path().to_path_buf()]);
+        let cached = run_ref_records(&[old.path().to_path_buf()]);
+        let merged = merge_run_ref_records(fresh, &cached);
+        assert!(merged.live.contains("mason/run/p/old"));
+        assert!(merged.live.contains("mason/run/p/recent"));
     }
 
     use super::*;
@@ -8402,6 +8745,54 @@ mod tests {
         );
         assert!(!f.output.contains("never finished: holds_one, holds_two"));
         assert_eq!(gh.cancels.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_run_cancelled_at_its_limit_writes_the_result_files_its_artifact_holds() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), HUNG_OUT, 0, Some(("covmap-shard-1.kv", "one")));
+        let gh = FakeGh::new(&r, &zip, Mode::Hung);
+        let s = site(&r, gh.clone(), clock(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let mut sp = spec("x9r");
+        sp.results_file = Some("covmap-shard-*.kv".into());
+        let Outcome::Done(f) = execute(&s, &sp, logs.path(), &|| None, &Grant::test()).unwrap()
+        else {
+            panic!("not done");
+        };
+        assert!(f.timed_out);
+        assert_eq!(
+            std::fs::read_to_string(r.wt.join("covmap-shard-1.kv")).unwrap(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn a_cut_run_writes_the_finished_shards_result_files_into_the_checkout() {
+        let d = tempfile::tempdir().unwrap();
+        let files: Files = vec![
+            (PathBuf::from("covmap-shard-2.kv"), b"two".to_vec()),
+            (PathBuf::from("covmap-shard-5.kv"), b"five".to_vec()),
+        ];
+        write_results(d.path(), &files);
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("covmap-shard-2.kv")).unwrap(),
+            "two"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("covmap-shard-5.kv")).unwrap(),
+            "five"
+        );
+        // What an artifact of a cut shard holds is read from its `results` directory.
+        let into = d.path().join("files-3");
+        std::fs::create_dir_all(into.join("results")).unwrap();
+        std::fs::write(into.join("results/covmap-shard-3.kv"), "three").unwrap();
+        assert_eq!(
+            cut_results(&into),
+            vec![(PathBuf::from("covmap-shard-3.kv"), b"three".to_vec())]
+        );
     }
 
     #[test]

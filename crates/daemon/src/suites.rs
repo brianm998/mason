@@ -879,7 +879,10 @@ fn run_hosted_resuming(
         // `fallback = "local"` (or no node with room) sent it here. Its step holds runner pool units, not this
         // machine's slots (#761), so it takes what the definition's test step `uses` before it
         // starts, under the same limits and CPU and thermal holds as a local test step.
-        if !d.cfg.hosts_dir().join(id).join("host.kv").exists() {
+        if !mason_step_host::registry::find_dir(&d.cfg.hosts_dir(), id)
+            .join("host.kv")
+            .exists()
+        {
             let uses = test_step_uses(d, project);
             let task = place.and_then(|(t, _)| t);
             let label = format!(
@@ -904,7 +907,10 @@ fn run_hosted_resuming(
         // Placed here, though the batch's lease holds nothing for this suite (it was bound for
         // GitHub when the batch took its slots, or the run is a baseline or a build that never
         // goes there): it takes its slots as the batch before it starts (s943).
-        if !d.cfg.hosts_dir().join(id).join("host.kv").exists() {
+        if !mason_step_host::registry::find_dir(&d.cfg.hosts_dir(), id)
+            .join("host.kv")
+            .exists()
+        {
             fallback = crate::remote::batch_lease(
                 d,
                 project,
@@ -2477,18 +2483,17 @@ impl Members {
             .insert(scope.to_string());
     }
 
-    /// Why the batch is to be landed without verification, if it is: a member is forced. Also
-    /// why its runs are worth nothing any more (`superseded`): both stop every run of it.
+    /// Stop verification when the assembly is superseded or a member must land separately.
     pub fn forced(&self, d: &Daemon) -> Option<String> {
         if let Some(why) = self.superseded.as_ref().and_then(|f| f()) {
             return Some(why);
         }
         self.tasks
             .iter()
-            .find(|t| d.store.landing_flag(t.0).ok().flatten().as_deref() == Some("force"))
+            .find(|t| crate::landing::force_stop(d, **t))
             .map(|t| {
                 format!(
-                    "forced by the owner (task #{}): landing without verification",
+                    "forced by the owner (task #{}): requeue to land separately",
                     t.0
                 )
             })
@@ -3178,13 +3183,29 @@ pub fn kept_on_skip(d: &Daemon, task: TaskId, suite: &str) -> bool {
 pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64> {
     // The open debts are one shared copy that is read again only when a debt changes: every
     // waiting check asks this each tick, and most tasks have no open debt at all.
-    let all = d.store.open_debt_scopes().ok()?;
-    let mut mine = all.iter().filter(|x| x.1 == task.0).peekable();
+    let all = d.store.open_debt_snapshot().ok()?;
+    let mut mine = all.scopes.iter().filter(|x| x.1 == task.0).peekable();
     mine.peek()?;
     let kept = kept_on_skip(d, task, suite);
+    // A testing pause of scope `landing` skips the task's tests only while it is in landing;
+    // its own test step still runs (#2811).
+    let in_landing = || {
+        d.world().is_ok_and(|w| {
+            w.tasks
+                .get(&task)
+                .is_some_and(|t| t.state == State::Landing)
+        })
+    };
     mine.find(|x| {
         x.2 == format!("suite:{suite}")
-            || (!kept && (x.2 == ALL_TESTS || x.2 == format!("step:{step}")))
+            || (!kept
+                && ((x.2 == ALL_TESTS
+                    && (!all
+                        .reasons
+                        .get(&x.0)
+                        .is_some_and(|reason| crate::testing_pause::landing_only_reason(reason))
+                        || in_landing()))
+                    || x.2 == format!("step:{step}")))
     })
     .map(|x| x.0)
 }

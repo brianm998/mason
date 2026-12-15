@@ -4,7 +4,7 @@
 # daemons on loopback (a coordinator with a project `scratch` and a node whose HOME is a scratch
 # directory, one job slot). Task 0 makes the slot; then the slot's target/debug/deps is planted with
 # three stale `.rcgu.o` sets of one crate and the cache directory the job's command names with
-# more than 2 MB of `deps` listing. Task 1 runs a job with `--target-dir
+# more than 8 MB of `deps` listing (the hard bound, amended 2026-12-15). Task 1 runs a job with `--target-dir
 # "$HOME/.cache/mason-target/$(basename "$PWD")"`. Then:
 #  1. only the newest object set remains in the slot, and the .rlib is untouched;
 #  2. the cache directory was renamed aside and is gone after the background removal;
@@ -165,12 +165,12 @@ for h, age in (("aaa", 5), ("bbb", 4), ("ccc", 3)):
 open(os.path.join(deps, "libfoo-aaa.rlib"), "w").close()
 big = os.path.join(cache, "debug/deps")
 os.makedirs(big, exist_ok=True)
-for n in range(120000):
+for n in range(300000):
     os.close(os.open(os.path.join(big, f"crate{n:06d}-0123456789abcdef.rcgu.o"), os.O_CREAT | os.O_WRONLY))
 print(os.stat(big).st_size)
 PY
 size=$(python3 -I -c 'import os,sys; print(os.stat(sys.argv[1]).st_size)' "$cache/debug/deps")
-[ "$size" -gt 2097152 ] || fail "the planted cache deps is only $size bytes on this file system; plant more entries"
+[ "$size" -gt 8388608 ] || fail "the planted cache deps is only $size bytes on this file system; plant more entries"
 
 echo "== task 1 runs a job that names the cache directory"
 m task add "Second" --project scratch --body "y" >/dev/null

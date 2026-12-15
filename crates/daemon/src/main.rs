@@ -247,6 +247,14 @@ fn main() {
             std::process::exit(1);
         }
     }
+    match mason_daemon::config::load_force_ttl_h(&cfg.config_dir) {
+        Ok(Some(n)) => cfg.force_ttl = std::time::Duration::from_secs(n.saturating_mul(3600)),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    }
     match mason_daemon::config::load_idle_end_h(&cfg.config_dir) {
         Ok(Some(n)) => cfg.idle_end_h = n,
         Ok(None) => {}

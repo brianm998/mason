@@ -20,8 +20,29 @@ data class OwnerStepProgress(
 )
 
 object OwnerStepsRules {
-    /** An option with steps opens the dialog instead of answering. */
-    fun opensDialog(o: CardOption): Boolean = o.steps.isNotEmpty()
+    /** The owner does the work of this option: `who` is "owner" or "both". An empty `who` (an older daemon) is not owner work. */
+    fun ownerActs(o: CardOption): Boolean = o.who == "owner" || o.who == "both"
+
+    /** An option the owner acts on, or with steps, opens the dialog instead of answering. */
+    fun opensDialog(o: CardOption): Boolean = ownerActs(o) || o.steps.isNotEmpty()
+
+    /** The badge in front of an owner option's number; null for an option MASON carries out. */
+    fun youDoThisBadge(o: CardOption): String? = if (ownerActs(o)) "YOU DO THIS" else null
+
+    /** The line above the options of a card with at least one owner option; null otherwise. */
+    fun cardPreface(card: DecisionCard): String? =
+        if (card.options.any(::ownerActs))
+            "Options marked YOU DO THIS are work you do yourself. Picking one opens instructions and a chat for help; MASON waits until you press Done."
+        else null
+
+    /** The quieter line under a "both" option; null unless `who` is "both" and the card gave an action. */
+    fun continuesLine(o: CardOption, action: String?): String? {
+        val a = action?.trim().orEmpty()
+        return if (o.who == "both" && a.isNotEmpty()) "then MASON continues: $a" else null
+    }
+
+    /** "waiting on you: <label>" for the sidebar row and the Needs-you list. */
+    fun waitingLine(label: String): String = "waiting on you: $label"
 
     /** The machines an option's steps are on, in order, each once. */
     fun hosts(o: CardOption): List<String> = o.steps.map { it.host }.distinct()
@@ -96,7 +117,10 @@ data class InstructionsState(
     val allSettled: Boolean get() = progress.isNotEmpty() && progress.all { it.status != StepStatus.PENDING }
 
     /** "Send" is enabled when every step is settled or the answer box has text. */
-    val canSend: Boolean get() = allSettled || draft.isNotBlank()
+    val canSend: Boolean get() = allSettled || draft.isNotBlank() || progress.isEmpty()
+
+    /** The answer carries `steps_run` only when there were steps to run. */
+    val sendsSteps: Boolean get() = steps.isNotEmpty()
 
     val remaining: Int get() = progress.count { it.status == StepStatus.PENDING }
 
