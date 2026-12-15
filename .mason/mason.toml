@@ -50,7 +50,7 @@ count = 2
 type = "test"
 category = "testing"
 uses = { compile = 1, test-suite = 1 }
-suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census"]
+suites = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "ios-unit", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census"]
 max_rounds = 3
 on_red = "develop"
 next = "land"
@@ -188,6 +188,31 @@ parser = "junit"
 results_file = "clients/compose/build/mason-test-results-core.xml"
 min_tests = 1
 level = "check"
+uses = { test-suite = 1 }
+
+# The Android module's unit tests (#2865), as .github/workflows/android.yml runs them: before this no MASON
+# suite built the module. Needs the Android SDK (ANDROID_HOME), so it runs on GitHub's ubuntu runner; the
+# per-class JUnit XML files are joined as compose-clients joins them and Gradle's exit status is kept.
+[suite.android-unit]
+ci_jobs = ["monitor-android"]
+command = '''cd clients/compose && gradle --no-daemon -Pmason.android=true :android:cleanTestDebugUnitTest :android:testDebugUnitTest --console=plain; rc=$?; mkdir -p build; { echo '<testsuites>'; for f in android/build/test-results/testDebugUnitTest/TEST-*.xml; do [ -f "$f" ] && sed '1{/^<?xml/d;}' "$f"; done; echo '</testsuites>'; } > build/mason-test-results-android.xml; exit $rc'''
+parser = "junit"
+results_file = "clients/compose/build/mason-test-results-android.xml"
+min_tests = 1
+level = "unit"
+runs_on = "ubuntu-latest"
+uses = { test-suite = 1 }
+
+# The iOS app's unit bundle (#2865): `make ios-test` is a host-less XCTest bundle on a simulator (no UI test,
+# nothing on a screen) and refuses to run unless CI is set, because the coordinator's Xcode test certificate
+# hangs it; so it runs on GitHub's macOS runner only.
+[suite.ios-unit]
+ci_jobs = ["monitor-ios"]
+command = "cd clients/swift && make ios-test"
+parser = "xctest"
+min_tests = 1
+level = "unit"
+runs_on = "macos-latest"
 uses = { test-suite = 1 }
 
 [suite.swift-clients]
@@ -405,9 +430,14 @@ when = ["development", "test_step"]
 "scripts/exit/**" = ["cargo-workspace", "exit-scripts", "guards", "exit-guards", "exit-census"]
 "clients/swift/**" = ["swift-clients", "guards", "swift-build", "swift-unit"]
 "clients/compose/**" = ["compose-clients", "guards", "compose-build", "compose-unit"]
-"clients/features.toml" = ["client-conformance","swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
+"clients/features.toml" = ["client-conformance"]
+"clients/compose/android/**" = ["android-unit"]
+"clients/compose/core/**" = ["android-unit"]
+"clients/compose/*.kts" = ["android-unit"]
+"clients/swift/ios/**" = ["ios-unit"]
+"clients/swift/Sources/**" = ["ios-unit"]
 "clients/tokens.toml" = ["client-conformance", "cargo-workspace","swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
-"schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
+"schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "swift-build", "swift-unit", "compose-build", "compose-unit"]
 "docs/**" = ["cargo-workspace"]
 "**/*.md" = ["cargo-workspace"]
 # Paths that used to run every suite whole (s685, decision 0678). Each choice follows what reads the

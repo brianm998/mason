@@ -1063,6 +1063,7 @@ s2882.sh	cargo-manifest	-p mason-store --lib published_world_tests ;; -p mason-s
 s2896.sh	cargo+text	-p mason-daemon --test it protocol::a_state_change_reaches_a_local_client_within_250_ms	^Summary:	n	n	-	mentions docs/stages
 s290.sh	cargo-manifest	-p mason-daemon --lib -- the_project_files_own_settings_are_listed_with_an_off_zero_named	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2901.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_base_red_verdict::a_member_red_with_the_base_alone_green_blames_the_member_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2919.sh	cargo-manifest	-p mason-conformance --test ci_gates -- --exact features_toml_selects_only_client_conformance ;; -p mason-conformance --test ci_gates -- --exact the_client_unit_suites_are_selected_by_their_paths	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s292.sh	cargo-manifest	-p mason-daemon --test it plugin_adapters:: ;; -p mason-daemon --lib -- host_ci_and_tracker_can_be_a_plugin ;; -p mason-plugins --test adapters ;; -p mason-testing --test plugin_results	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s293.sh	cargo-manifest	-p mason-definition --test validate what_cannot_run_yet	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s294.sh	cargo-manifest	-p mason-daemon --test it prompt_packs:: ;; -p mason-daemon --lib pack_candidates ;; -p mason-definition prompt ;; -p mason-pipeline missing_prompt	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
