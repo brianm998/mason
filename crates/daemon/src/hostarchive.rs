@@ -126,10 +126,10 @@ pub fn retire_pass(cfg: &DaemonConfig, now: u64) -> mason_step_host::registry::R
         |id| crate::sweep::parse_host_id(id).is_some(),
     );
     if !r.moved.is_empty() || !r.deleted.is_empty() {
-        eprintln!(
-            "host directories: retired {}, deleted {} from done/",
-            r.moved.len(),
-            r.deleted.len()
+        tracing::info!(
+            moved = r.moved.len(),
+            deleted = r.deleted.len(),
+            "host directories: retired finished hosts to done/"
         );
     }
     r
