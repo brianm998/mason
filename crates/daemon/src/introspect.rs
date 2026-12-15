@@ -260,7 +260,7 @@ pub fn tick(d: &Arc<Daemon>) {
     crate::review::tick(d, now);
     crate::whole_every::tick(d);
     for p in d.projects().values() {
-        for spec in p.schedules() {
+        for spec in crate::release_schedule::all_specs(p) {
             let name = crate::schedule::row_name(&p.id, &spec.name);
             let row = ensure_row(d, &name, &p.id, &spec.kind, spec.every_ms, now);
             let is_due = if spec.kind == "ci" || spec.kind == "suites" {
@@ -380,7 +380,7 @@ fn run_job(d: &Arc<Daemon>, name: &str, job: &Job) -> String {
                 .project_id_by_name(p)
                 .and_then(|pid| d.project(pid))
                 .and_then(|pc| {
-                    pc.schedules()
+                    crate::release_schedule::all_specs(pc)
                         .into_iter()
                         .find(|x| &x.name == s)
                         .map(|x| (pc.clone(), x))
@@ -439,7 +439,11 @@ pub fn run_now_as(
         let known = d
             .project_id_by_name(p)
             .and_then(|pid| d.project(pid))
-            .is_some_and(|pc| pc.schedules().iter().any(|x| &x.name == s));
+            .is_some_and(|pc| {
+                crate::release_schedule::all_specs(pc)
+                    .iter()
+                    .any(|x| &x.name == s)
+            });
         if !known {
             return Err(format!("no schedule {name:?}; see `mason schedule list`"));
         }

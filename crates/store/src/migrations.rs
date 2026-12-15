@@ -1505,6 +1505,19 @@ const STEPS: &[&str] = &[
         at INTEGER NOT NULL,
         PRIMARY KEY (head_a, head_b, base_tip)
      );",
+    // The canonical landing steps a batch passes through, one row per entry (#2657). `left_at`
+    // and `outcome` stay NULL while the step is open. Additive; `batch_phases` is unchanged.
+    "CREATE TABLE batch_steps (
+         batch      INTEGER NOT NULL,
+         step       TEXT NOT NULL,
+         round      INTEGER NOT NULL DEFAULT 0,
+         entered_at INTEGER NOT NULL,
+         left_at    INTEGER,
+         outcome    TEXT NOT NULL DEFAULT ''
+     );
+     CREATE INDEX batch_steps_batch ON batch_steps(batch);",
+    // (#2812) The batch size landing forms at while the pause is on (default 32). Additive.
+    "ALTER TABLE testing_pauses ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 32;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

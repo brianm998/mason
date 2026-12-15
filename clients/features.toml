@@ -463,6 +463,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.github-links]
+description = "Every live GitHub run of a landing batch or a task has a clickable link: suites, CI (also while queued), PRs, and the runners page while a run waits for a runner unit; task cards carry a GitHub chip"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose task follows this Swift one (stage 2835)"
+android_reason = "Not in the Android phone app yet: it has no landing batch or task card screens for it"
+
 [feature.landing-batch-size]
 description = "Every batch shows its size at the top, '12 tasks' ('1 task' for one): the card header, the batch page and the Batches lines count the tasks the batch formed with, not the ones still in flight"
 swift = "done"
@@ -1106,6 +1115,15 @@ android = "done"
 description = "Settings has a Where runs go section after Issue tracker: the global placement mode and the selected project's, each a choice of local, remote, favor-local and favor-remote that saves through POST /remote. It shows why the project runs where it does (set for this project, follows the global mode, or always runs here because the project file has no [remote_runs]; such a project can still be given a mode, and then shows as nodes only with no GitHub setup, #1150), the runner it uses, any problem, who changed the global mode and when, and a line on what the four modes mean (#891)"
 swift = "done"
 compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
+
+[feature.settings-in-flight-cap]
+description = "Settings has a Work in progress section after Where runs go: a stepper for the project's in-flight cap (max_in_flight, 1 to 200) and a No cap switch, saved through POST /projects/{name}/settings, and a line with the tasks taking a slot now (not those landing or waiting for the owner) and the queued tasks the cap holds, from the settings answer's in_flight object. A queued task held by the cap links from its task page to this section (#2839)"
+swift = "done"
+compose = "todo"
+platform_reason = "Compose follows in its own task: the Swift monitor gets the section first"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"

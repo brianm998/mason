@@ -2321,6 +2321,10 @@ async fn testing_pause_set(
         text("reason", ""),
     );
     let hours = body.get("hours").and_then(Value::as_u64).unwrap_or(24);
+    let batch_size = body
+        .get("batch_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::testing_pause::DEFAULT_BATCH);
     let ids: Vec<u64> = body
         .get("task_ids")
         .and_then(Value::as_array)
@@ -2329,7 +2333,7 @@ async fn testing_pause_set(
     let d2 = d.clone();
     d.pool
         .run(move || {
-            crate::testing_pause::start(
+            crate::testing_pause::start_sized(
                 &d2,
                 pid,
                 &scope,
@@ -2339,6 +2343,7 @@ async fn testing_pause_set(
                 &reason,
                 &who,
                 now_ms(),
+                batch_size,
             )
             .map_err(|(c, m)| fail(code(c), m))
         })
@@ -3843,11 +3848,34 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     } else {
                         crate::views::split_tree(&d2.store.batch_splits(b.id).unwrap_or_default())
                     };
+                    // The canonical landing step the batch is in, and every step it plans or
+                    // has entered (#2657).
+                    let entries = crate::landing::step_entries(
+                        &d2.store.batch_steps(b.id).unwrap_or_default(),
+                    );
+                    let (cur, steps) = crate::views::step_report(&entries);
+                    let step_line = mason_core::landing_step::line(&entries);
+                    let step = cur.map(|c| json!({
+                        "id": c.id, "name": c.name, "index": c.index, "total": c.total,
+                        "round": c.round, "entered_ms": c.entered_ms,
+                    }));
+                    let ended = entries
+                        .iter()
+                        .find(|e| e.step == mason_core::landing_step::StepId::Ended)
+                        .map(|e| e.outcome.clone());
+                    let steps: Vec<Value> = steps
+                        .iter()
+                        .map(|x| json!({
+                            "id": x.id, "name": x.name, "state": x.state, "round": x.round,
+                            "entered_ms": x.entered_ms, "left_ms": x.left_ms, "outcome": x.outcome,
+                        }))
+                        .collect();
                     json!({
                         "land_now_at": land_now_at,
                         // Every live GitHub piece of the batch, each with a link (#2663).
                         "github_links": links,
                         "ci": ci,
+                        "step": step, "step_line": step_line, "steps": steps, "ended": ended,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,

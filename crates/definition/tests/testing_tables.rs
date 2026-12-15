@@ -924,3 +924,36 @@ fn selects_change_parses_and_rejects_other_values() {
     ));
     assert!(p.iter().any(|x| x.contains("must be")), "{p:?}");
 }
+
+// s2894: a regex suite's pass_regex must match a result line, not a blank one.
+#[test]
+fn a_pass_regex_that_matches_a_blank_line_is_refused() {
+    for rx in ["^$", r"^\s*$"] {
+        let text = format!(
+            "{BASE}\n[suite.rx]\ncommand = \"x\"\nparser = \"regex\"\npass_regex = '{rx}'\nmin_tests = 1\nlevel = \"x\"\n"
+        );
+        assert!(
+            problems(&text)
+                .iter()
+                .any(|m| m.contains("pass_regex matches a blank line; it must match a result line")),
+            "{rx}"
+        );
+    }
+    let text = format!(
+        "{BASE}\n[suite.rx]\ncommand = \"x\"\nparser = \"regex\"\npass_regex = '^\\s*(Finished) '\nmin_tests = 1\nlevel = \"x\"\n"
+    );
+    assert!(!problems(&text).iter().any(|m| m.contains("blank line")));
+}
+
+#[test]
+fn lints_pass_regex_judges_a_clean_run_green() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.mason/mason.toml"
+    ))
+    .unwrap();
+    let d = parse(&text).unwrap();
+    let suite = d.testing.suites.iter().find(|s| s.name == "lint").unwrap();
+    let r = mason_testing::parse::parse(ParserKind::Regex, "lint clean\n", suite).unwrap();
+    assert!(mason_testing::judge(&r, suite.min_tests, Some(0)).is_green());
+}

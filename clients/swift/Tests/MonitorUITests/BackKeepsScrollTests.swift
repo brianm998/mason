@@ -21,6 +21,22 @@ final class BackKeepsScrollTests: XCTestCase {
         super.tearDown()
     }
 
+    func testOffsetChangesDoNotUpdateStoredHeight() {
+        var stored: CGFloat = 0
+        var writes = 0
+        for offset: CGFloat in [0, 1, 25, 70, 30, 0] {
+            let metrics = ScrollMetrics(offset: offset, height: 500.2)
+            if let height = metrics.heightChange(from: stored) {
+                stored = height
+                writes += 1
+            }
+        }
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(stored, 500)
+        XCTAssertNil(ScrollMetrics(height: 499.8).heightChange(from: stored))
+        XCTAssertEqual(ScrollMetrics(height: 500.6).heightChange(from: stored), 501)
+    }
+
     private func model() -> MonitorModel {
         let m = MonitorModel()
         m.connected = true

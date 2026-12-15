@@ -7,6 +7,8 @@ public struct LandingPreview {
     public struct Project {
         public let name: String
         public let batchSummaries: [String]
+        /// Per running batch with a GitHub piece: the one compact link and the rest for a menu.
+        public let githubHeaders: [(first: GithubLink, rest: [GithubLink])]
         public let queuedCount: Int
         public let attentionLines: [String]
         public let tasks: [Mason_V1_TaskLanding]
@@ -20,6 +22,7 @@ public struct LandingPreview {
                 + LandingCards.holdLines(card).map { "Held: \($0)" }
 
             let batches = card.batches.filter(\.running)
+            githubHeaders = batches.compactMap(GithubLinks.header)
             let taskLists = batches.map { $0.members.isEmpty ? $0.tasks : $0.members.map(\.task) }
             batchSummaries = zip(batches, taskLists).map { batch, ids in
                 let phase = batch.phaseWords.isEmpty

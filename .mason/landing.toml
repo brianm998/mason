@@ -119,6 +119,4 @@ sorted_rows  = ["docs/exit-scripts/census.tsv"]
 # Resolver sessions of independent conflicts (disjoint files) run this many at once while a batch
 # forms (task 2818); each resolution is merged in queue order and redone in series if it no
 # longer applies.
-# Off until masond runs #2818's code: an older daemon reads every [resolve] key as a list of
-# paths, refuses the whole file, and forms no batch (2026-12-15).
-# parallel     = 4
+parallel     = 4
