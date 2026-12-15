@@ -2,7 +2,11 @@
 package mason.monitor.ui
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertDoesNotExist
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -91,5 +95,112 @@ class NewProjectSnapshotTest {
         onNodeWithTag("new-project-task:1:body").assertTextContains("b1")
         onNodeWithTag("new-project-task:2:select").performClick()
         onNodeWithTag("new-project-approve-selected").assertIsEnabled()
+    }
+
+    private val longPrompt = "Build a hiking log.\n\nIt should work offline and sync later.\n\nOpen question: which maps?"
+
+    private fun design(specJson: String) = interview.applyShow(
+        """{"session":{"id":7},"ready":true,"mode":"design","brief":{"name":"Trail"},"spec":$specJson}""",
+    ).let { if (it.spec?.text == null) it.applySpec(specJson) else it }
+
+    @Test fun designStartShowsTheLargeEditorAndKeepsStartOffWhileEmpty() = runComposeUiTest {
+        val m = model(interview)
+        var prompt by mutableStateOf("")
+        setContent {
+            CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) {
+                NewProjectStartView(m, NewProjectMode.DESIGN, {}, prompt, { prompt = it })
+            }
+        }
+        onNodeWithText("How do you want to start?").assertIsDisplayed()
+        onNodeWithText(NewProjectWords.descriptionHint).assertIsDisplayed()
+        onNodeWithTag("new-project-load").assertIsDisplayed()
+        onNodeWithTag("new-project-start").assertIsNotEnabled()
+        prompt = longPrompt
+        waitForIdle()
+        onNodeWithTag("new-project-start").assertIsEnabled()
+    }
+
+    @Test fun skeletonStartHasNoDescriptionField() = runComposeUiTest {
+        val m = model(interview)
+        setContent {
+            CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) {
+                NewProjectStartView(m, NewProjectMode.SKELETON, {}, longPrompt, {})
+            }
+        }
+        onNodeWithTag("new-project-prompt").assertDoesNotExist()
+        onNodeWithTag("new-project-load").assertDoesNotExist()
+        onNodeWithTag("new-project-start").assertIsEnabled()
+    }
+
+    @Test fun specificationShowsEachOfTheFourStates() = runComposeUiTest {
+        fun draw(json: String) {
+            val s = design(json)
+            val m = model(s)
+            setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { NewProjectColumn(m, s) } }
+        }
+        draw("""{"state":"draft","problems":["no milestones"]}""")
+        onNodeWithTag("new-project-spec-state").assertTextContains("Draft")
+        onNodeWithText("no milestones").assertIsDisplayed()
+        onNodeWithTag("new-project-spec-approve").assertIsNotEnabled()
+        onNodeWithTag("new-project-why-not").assertTextContains("Approve the specification first")
+        onNodeWithTag("new-project-fallback").assertIsEnabled()
+        onNodeWithTag("new-project-cancel").assertIsEnabled()
+        onNodeWithTag("new-project-section:Starter tasks").assertDoesNotExist()
+    }
+
+    @Test fun aProposedSpecShowsItsTextAndApproveIsEnabled() = runComposeUiTest {
+        val s = design("""{"state":"proposed","text":"# Trail\n\nA hiking log."}""")
+        val m = model(s)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { NewProjectColumn(m, s) } }
+        onNodeWithTag("new-project-spec-state").assertTextContains("Ready for your review")
+        onNodeWithTag("new-project-spec-text").assertIsDisplayed()
+        onNodeWithTag("new-project-spec-approve").assertIsEnabled()
+        onNodeWithTag("new-project-fallback").performClick()
+        onNodeWithTag("new-project-fallback-confirm").assertIsDisplayed()
+    }
+
+    @Test fun anApprovedSpecEnablesCreateAndAStuckOneShowsItsReason() = runComposeUiTest {
+        val s = design("""{"state":"approved"}""")
+        val m = model(s)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { NewProjectColumn(m, s) } }
+        onNodeWithTag("new-project-spec-state").assertTextContains("Approved")
+        onNodeWithTag("new-project-create").assertIsEnabled()
+    }
+
+    @Test fun aStuckSpecShowsTheAgentsReason() = runComposeUiTest {
+        val s = design("""{"state":"blocked","why":"needs a decision on maps"}""")
+        val m = model(s)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { NewProjectColumn(m, s) } }
+        onNodeWithTag("new-project-spec-state").assertTextContains("Stuck")
+        onNodeWithTag("new-project-spec-why").assertTextContains("needs a decision on maps")
+    }
+
+    private fun planned(planJson: String) = design("""{"state":"approved"}""")
+        .copy(created = NewProjectCreated("trail", "/r/trail")).applyPlan(planJson)
+
+    @Test fun theFiledPlanShowsMilestonesAndProgress() = runComposeUiTest {
+        val s = planned("""{"session":9,"state":"filed","tasks":[{"id":10,"title":"Skeleton","milestone":1,"state":"landed"},{"id":11,"title":"Map","milestone":1,"state":"developing"},{"id":12,"title":"Sync","milestone":2}]}""")
+        val m = model(s)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { NewProjectColumn(m, s) } }
+        onNodeWithTag("new-project-plan-progress").assertTextContains("Milestone 1: 1 of 2 landed")
+        onNodeWithTag("new-project-plan-task:12").assertIsDisplayed()
+        onNodeWithTag("new-project-plan-chat").assertIsDisplayed()
+        onNodeWithTag("new-project-section:Specification").assertDoesNotExist()
+        onNodeWithTag("new-project-section:Starter tasks").assertDoesNotExist()
+    }
+
+    @Test fun aFailedPlanShowsItsReasonAndRetry() = runComposeUiTest {
+        val s = planned("""{"session":9,"state":"failed","why":"the planner stopped"}""")
+        val m = model(s)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { NewProjectColumn(m, s) } }
+        onNodeWithTag("new-project-plan-failed").assertTextContains("the planner stopped")
+        onNodeWithTag("new-project-plan-retry").assertIsEnabled()
+    }
+
+    @Test fun aPlanStillRunningSaysSo() = runComposeUiTest {
+        val s = planned("""{"state":"planning"}""")
+        val m = model(s)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { NewProjectColumn(m, s) } }
+        onNodeWithTag("new-project-planning").assertTextContains("Planning from STARTUP.md…")
     }
 }

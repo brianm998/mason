@@ -40,6 +40,41 @@ object NewProjectWords {
     const val intro = "Tell the agent what you want to build. It asks what it needs, checks that your machines can build it, and creates the repository when you press Create."
     const val secretNote = "Never type a secret here: a token step says which file to create, and the check confirms it."
 
+    // The start choice (design or skeleton), the Specification and Plan sections: the Swift client's words.
+    const val startQuestion = "How do you want to start?"
+    const val designChoice = "Design it now and start building"
+    const val designChoiceNote = "A design chat writes a detailed STARTUP.md with you. Once you approve it, MASON creates the project and files the work."
+    const val skeletonChoice = "Just create a skeleton"
+    const val skeletonChoiceNote = "The setup interview, then Create. File tasks into the project later."
+    const val descriptionHint = "Describe the problem, how you want to solve it, and any open questions"
+    const val loadFromFile = "Load from file…"
+    const val start = "Start"
+    const val specification = "Specification"
+    const val approveSpec = "Approve spec"
+    const val fallBack = "Fall back to skeleton"
+    const val fallBackConfirm = "Keep the brief and finish as a skeleton? STARTUP.md stays as a draft file."
+    const val cancelProject = "Cancel project"
+    const val cancelProjectConfirm = "Cancel this project? The session ends and the window closes. Nothing has been created."
+    const val approveSpecFirst = "Approve the specification first"
+    const val specNoProblems = "No problems found yet."
+    const val plan = "Plan"
+    const val planning = "Planning from STARTUP.md…"
+    const val openPlanningChat = "Open the planning chat"
+    const val retryPlanning = "Retry planning"
+    const val planNoTasks = "No tasks filed yet."
+
+    fun specState(s: NewProjectSpec.State): String = when (s) {
+        NewProjectSpec.State.DRAFT -> "Draft"
+        NewProjectSpec.State.PROPOSED -> "Ready for your review"
+        NewProjectSpec.State.APPROVED -> "Approved"
+        NewProjectSpec.State.BLOCKED -> "Stuck"
+    }
+
+    fun milestone(n: Long): String = "Milestone $n"
+
+    /** "Milestone 1: 2 of 5 landed". */
+    fun milestoneLanded(n: Long, landed: Int, of: Int): String = "Milestone $n: $landed of $of landed"
+
     fun steps(n: Int): String = "$n step${if (n == 1) "" else "s"} for you"
 
     /** The Setup label: the open steps, or that all are done. */
@@ -235,6 +270,85 @@ data class NewProjectTasks(
     }
 }
 
+// ---- design mode ----
+
+/** How a session starts: a design chat that writes STARTUP.md, or just a skeleton. */
+enum class NewProjectMode(val wire: String) {
+    DESIGN("design"), SKELETON("skeleton");
+
+    companion object { fun from(s: String?): NewProjectMode = entries.firstOrNull { it.wire == s } ?: SKELETON }
+}
+
+/** The design-mode specification (STARTUP.md) as `GET /newproject/{id}/spec` says it. */
+data class NewProjectSpec(
+    val state: State = State.DRAFT,
+    val text: String? = null,
+    val problems: List<String> = emptyList(),
+    /** The agent's reason when it called `spec_blocked`. */
+    val why: String? = null,
+) {
+    enum class State(val wire: String) {
+        DRAFT("draft"), PROPOSED("proposed"), APPROVED("approved"), BLOCKED("blocked");
+
+        companion object { fun from(s: String?): State = entries.firstOrNull { it.wire == s } ?: DRAFT }
+    }
+
+    val approved: Boolean get() = state == State.APPROVED
+
+    /** Approve is offered only for a proposed spec. */
+    val canApprove: Boolean get() = state == State.PROPOSED
+
+    /** The checker's problems are shown while the spec is a draft. */
+    val shownProblems: List<String> get() = if (state == State.DRAFT) problems else emptyList()
+
+    companion object {
+        fun from(o: Map<*, *>): NewProjectSpec = NewProjectSpec(
+            State.from(o["state"] as? String), o["text"] as? String, strings(o["problems"]),
+            (o["why"] as? String)?.takeIf { it.isNotEmpty() },
+        )
+
+        fun parse(json: String): NewProjectSpec? = obj(json)?.let { from(it) }
+    }
+}
+
+/** One task the planning session filed. */
+data class PlanTaskRow(val id: Long, val title: String, val milestone: Long = 1, /** `landed`, `developing`, ...; null until the daemon says. */ val state: String? = null)
+
+data class PlanMilestone(val number: Long, val tasks: List<PlanTaskRow>) {
+    val landed: Int get() = tasks.count { it.state == "landed" }
+    val label: String get() = NewProjectWords.milestoneLanded(number, landed, tasks.size)
+}
+
+/** The planning session's plan: `planning`, `filed` or `failed`. */
+data class NewProjectPlan(
+    val session: Long? = null,
+    val state: String = "planning",
+    val why: String? = null,
+    val tasks: List<PlanTaskRow> = emptyList(),
+) {
+    val failed: Boolean get() = state == "failed"
+    val planning: Boolean get() = state == "planning"
+
+    /** The tasks grouped by milestone, in milestone order, each group in the order they were filed. */
+    val milestones: List<PlanMilestone>
+        get() = tasks.groupBy { it.milestone }.toSortedMap().map { (n, t) -> PlanMilestone(n, t) }
+
+    /** The first iteration: Milestone 1's count, once there are tasks. */
+    val firstIteration: PlanMilestone? get() = milestones.firstOrNull()
+
+    companion object {
+        fun from(o: Map<*, *>): NewProjectPlan = NewProjectPlan(
+            long(o["session"]), o["state"] as? String ?: "planning", (o["why"] as? String)?.takeIf { it.isNotEmpty() },
+            objects(o["tasks"]).mapNotNull { t ->
+                val id = long(t["id"]) ?: return@mapNotNull null
+                PlanTaskRow(id, t["title"] as? String ?: "", long(t["milestone"]) ?: 1L, t["state"] as? String)
+            },
+        )
+
+        fun parse(json: String): NewProjectPlan? = obj(json)?.let { from(it) }
+    }
+}
+
 // ---- Create ----
 
 /** What Create answered. */
@@ -259,13 +373,18 @@ object NewProjectRules {
      * Create is allowed once the agent called `ready_to_create`, the assessment does not block, and
      * every step with a check has passed or been skipped. Not while it runs or after it is done.
      */
-    fun canCreate(ready: Boolean, blocked: Boolean, steps: List<NewProjectStep>, creating: Boolean = false, created: Boolean = false): Boolean =
-        whyNotCreate(ready, blocked, steps, creating, created) == null
+    fun canCreate(ready: Boolean, blocked: Boolean, steps: List<NewProjectStep>, creating: Boolean = false, created: Boolean = false, spec: NewProjectSpec? = null): Boolean =
+        whyNotCreate(ready, blocked, steps, creating, created, spec) == null
+
+    /** Start is allowed for a skeleton, and for a design only once it has a description. */
+    fun canStart(mode: NewProjectMode, prompt: String): Boolean = mode == NewProjectMode.SKELETON || prompt.isNotBlank()
 
     /** Why Create is disabled, in words; null when it is enabled. */
-    fun whyNotCreate(ready: Boolean, blocked: Boolean, steps: List<NewProjectStep>, creating: Boolean = false, created: Boolean = false): String? {
+    /** [spec] is the design-mode specification; null in skeleton mode. */
+    fun whyNotCreate(ready: Boolean, blocked: Boolean, steps: List<NewProjectStep>, creating: Boolean = false, created: Boolean = false, spec: NewProjectSpec? = null): String? {
         if (created) return "The project is created."
         if (creating) return "Creating…"
+        if (spec != null && !spec.approved) return NewProjectWords.approveSpecFirst
         if (blocked) return "No machine can test this project yet."
         val open = steps.filter { it.hasCheck && !it.passed }
         if (open.isNotEmpty()) {
@@ -285,7 +404,9 @@ object NewProjectRules {
 // ---- the window's state ----
 
 /** What a notice row asks the model to fetch again. */
-data class NewProjectRefresh(val steps: Boolean = false, val tasks: Boolean = false)
+data class NewProjectRefresh(
+    val steps: Boolean = false, val tasks: Boolean = false, val show: Boolean = false, val spec: Boolean = false, val plan: Boolean = false,
+)
 
 data class NewProjectState(
     val session: Long? = null,
@@ -310,14 +431,35 @@ data class NewProjectState(
     val expandedTasks: Set<String> = emptySet(),
     val approved: List<Long> = emptyList(),
     val approving: Boolean = false,
+    /** What the owner chose at the start; the daemon's `mode` replaces it. */
+    val mode: NewProjectMode = NewProjectMode.SKELETON,
+    /** The specification, in design mode only. */
+    val spec: NewProjectSpec? = null,
+    val plan: NewProjectPlan? = null,
+    val specApproving: Boolean = false,
+    val planRetrying: Boolean = false,
 ) {
+    val isDesign: Boolean get() = mode == NewProjectMode.DESIGN
+
+    /** The spec Create waits for: only in design mode. */
+    private val gateSpec: NewProjectSpec? get() = if (isDesign) (spec ?: NewProjectSpec()) else null
+
+    /** Fall back and Cancel are offered in design mode until Create. */
+    val canFallBack: Boolean get() = session != null && isDesign && created == null && !creating
+    val canCancel: Boolean get() = canFallBack
+    val canApproveSpec: Boolean get() = session != null && isDesign && spec?.canApprove == true && !specApproving && created == null
+
+    /** The Plan section shows after Create in design mode. */
+    val showsPlan: Boolean get() = isDesign && created != null
+    val canRetryPlan: Boolean get() = plan?.failed == true && !planRetrying
+
     val blocked: Boolean get() = blockedReason != null || assessment?.blocking == true
 
     val canCreate: Boolean
-        get() = session != null && NewProjectRules.canCreate(ready, blocked, steps.steps, creating, created != null)
+        get() = session != null && NewProjectRules.canCreate(ready, blocked, steps.steps, creating, created != null, gateSpec)
 
     val createReasonNeedsOwner: Boolean get() = NewProjectRules.createReasonNeedsOwner(ready, blocked, steps.steps, creating, created != null)
-    val createDisabledReason: String? get() = NewProjectRules.whyNotCreate(ready, blocked, steps.steps, creating, created != null)
+    val createDisabledReason: String? get() = NewProjectRules.whyNotCreate(ready, blocked, steps.steps, creating, created != null, gateSpec)
 
     /** Approve acts on the selected tasks, or all that are not filed yet. */
     val canApprove: Boolean get() = created != null && !approving && tasks.tasks.any { it.filed == null }
@@ -326,14 +468,36 @@ data class NewProjectState(
     fun applyShow(json: String): NewProjectState {
         val o = obj(json) ?: return this
         val id = long((o["session"] as? Map<*, *>)?.get("id"))
+        val newMode = NewProjectMode.from(o["mode"] as? String)
+        // The summary has no spec text: keep the text already fetched while the state agrees.
+        val newSpec = if (newMode == NewProjectMode.DESIGN) {
+            (o["spec"] as? Map<*, *>)?.let { sp ->
+                val n = NewProjectSpec.from(sp)
+                if (spec != null && spec.state == n.state) n.copy(text = spec.text) else n
+            } ?: spec
+        } else null
+        val newPlan = (o["plan"] as? Map<*, *>)?.let { p ->
+            val n = NewProjectPlan.from(p)
+            val old = plan
+            if (old != null && old.tasks.map { it.id } == n.tasks.map { it.id }) {
+                n.copy(tasks = n.tasks.mapIndexed { i, t -> t.copy(state = old.tasks[i].state) })
+            } else n
+        }
         return copy(
             session = id ?: session,
             brief = NewProjectBrief.from(o["brief"] as? Map<*, *>),
             ready = o["ready"] as? Boolean ?: false,
             assessment = (o["assessment"] as? Map<*, *>)?.let(NewProjectAssessment::from),
             blockedReason = o["blocked"] as? String,
+            mode = newMode, spec = newSpec, plan = newPlan,
         )
     }
+
+    /** `GET /newproject/{id}/spec`. */
+    fun applySpec(json: String): NewProjectState = copy(specApproving = false, spec = NewProjectSpec.parse(json) ?: spec)
+
+    /** `GET /projects/{name}/plan`: the same plan with each task's state. */
+    fun applyPlan(json: String): NewProjectState = copy(planRetrying = false, plan = NewProjectPlan.parse(json) ?: plan)
 
     fun applySteps(new: NewProjectSteps): NewProjectState =
         copy(steps = new, stepsRevised = stepsRevised || (steps.version > 0 && new.version > steps.version))
@@ -348,6 +512,9 @@ data class NewProjectState(
         var s = this
         var steps = false
         var tasks = false
+        var show = false
+        var spec = false
+        var plan = false
         for (m in rows) {
             if (m.kind != "notice") continue
             val meta = m.meta
@@ -364,12 +531,19 @@ data class NewProjectState(
                 )
                 "steps", "step_check_failed" -> steps = true
                 "tasks", "tasks_approved" -> tasks = true
-                "creating_repo", "repo_created", "repo_reused", "repo_local", "registered", "proof_filed", "progress" ->
+                "spec", "spec_blocked", "spec_approved" -> { show = true; spec = true }
+                "fallback" -> { s = s.copy(mode = NewProjectMode.SKELETON, spec = null); show = true }
+                "plan_started", "plan_filed", "plan_failed" -> { show = true; plan = true }
+                "registered" -> {
+                    if (s.isDesign) { show = true; plan = true }
+                    if (m.text.isNotEmpty()) s = s.copy(progress = s.progress + m.text)
+                }
+                "creating_repo", "repo_created", "repo_reused", "repo_local", "proof_filed", "progress" ->
                     if (m.text.isNotEmpty()) s = s.copy(progress = s.progress + m.text)
                 "create_failed" -> s = s.copy(creating = false, error = meta["error"] as? String ?: m.text)
             }
         }
-        return s to NewProjectRefresh(steps, tasks)
+        return s to NewProjectRefresh(steps, tasks, show, spec, plan)
     }
 
     fun applyCreated(json: String): NewProjectState {
@@ -411,13 +585,68 @@ fun MonitorModel.openNewProjectWindow() {
 fun MonitorModel.closeNewProjectWindow() { newProjectWindow = false }
 
 /** Start a session (the agent's first message is [prompt], or the daemon's default). */
-fun MonitorModel.startNewProject(prompt: String = "") {
+fun MonitorModel.startNewProject(prompt: String = "", mode: NewProjectMode = NewProjectMode.SKELETON) {
     if (!canStartNewProject) return
     val cur = newProject
     if (cur?.session != null || cur?.starting == true) return
-    newProject = NewProjectState(starting = true)
+    if (!NewProjectRules.canStart(mode, prompt)) return
+    newProject = NewProjectState(starting = true, mode = mode)
     val p = prompt.trim()
-    raw("POST", "/newproject", id = "np-open", json = if (p.isEmpty()) "{}" else JSONObject().put("prompt", p).toString())
+    val o = JSONObject()
+    if (p.isNotEmpty()) o.put("prompt", p)
+    raw("POST", "/newproject", id = "np-open", json = o.put("mode", mode.wire).toString())
+}
+
+/** Approve the proposed STARTUP.md. */
+fun MonitorModel.approveNewProjectSpec() {
+    val s = newProject ?: return
+    val id = s.session ?: return
+    if (!s.canApproveSpec) return
+    newProject = s.copy(specApproving = true)
+    raw("POST", "/newproject/$id/spec/approve", id = "np-spec-approve", json = "{}")
+}
+
+/** Keep the brief and finish as a skeleton. */
+fun MonitorModel.fallBackNewProject() {
+    val s = newProject ?: return
+    val id = s.session ?: return
+    if (!s.canFallBack) return
+    raw("POST", "/newproject/$id/fallback", id = "np-fallback", json = "{}")
+}
+
+/** End the session and forget the window's state (the window closes with it). */
+fun MonitorModel.cancelNewProject() {
+    val s = newProject ?: return
+    val id = s.session ?: return
+    if (!s.canCancel) return
+    raw("POST", "/sessions/$id/end", id = "np-cancel", json = "{}")
+    dismissNewProject()
+}
+
+fun MonitorModel.retryNewProjectPlan() {
+    val s = newProject ?: return
+    val id = s.session ?: return
+    if (!s.canRetryPlan) return
+    newProject = s.copy(planRetrying = true)
+    raw("POST", "/newproject/$id/plan/retry", id = "np-plan-retry", json = "{}")
+}
+
+/** Show the planning session's chat in the window's chat pane. */
+fun MonitorModel.openNewProjectPlanChat() {
+    val id = newProject?.plan?.session ?: return
+    openOwnerSession(id)
+}
+
+internal fun MonitorModel.fetchNewProjectSpec() {
+    val s = newProject ?: return
+    val id = s.session ?: return
+    if (s.isDesign) raw("GET", "/newproject/$id/spec", id = "np-spec")
+}
+
+internal fun MonitorModel.fetchNewProjectPlan() {
+    val s = newProject ?: return
+    val p = s.created?.project ?: return
+    if (s.isDesign) raw("GET", "/projects/$p/plan", id = "np-plan")
 }
 
 /** Show a New Project session that is already open (the Active sessions panel's entry). */
@@ -518,6 +747,9 @@ internal fun MonitorModel.applyNewProjectNotices(rows: List<ChatMessage>) {
     val id = next.session ?: return
     if (r.steps) raw("GET", "/newproject/$id/steps", id = "np-steps")
     if (r.tasks) raw("GET", "/newproject/$id/tasks", id = "np-tasks")
+    if (r.show) raw("GET", "/newproject/$id", id = "np-show")
+    if (r.spec) fetchNewProjectSpec()
+    if (r.plan) fetchNewProjectPlan()
 }
 
 /** The daemon's `error` text (and a partial answer's words) when the call was refused. */
@@ -541,11 +773,22 @@ internal fun MonitorModel.newProjectResult(r: mason.v1.CommandResult) {
                 ownerSessionError = if (r.ok) "The daemon's answer had no session." else r.error
             }
         }
-        r.id == "np-show" -> if (r.ok) newProject = s.applyShow(r.json) else fail(r.error)
+        r.id == "np-show" -> if (r.ok) {
+            newProject = s.applyShow(r.json)
+            if (newProject?.isDesign == true) { fetchNewProjectSpec(); fetchNewProjectPlan() }
+        } else fail(r.error)
+        r.id == "np-spec" -> if (r.ok) newProject = s.applySpec(r.json)
+        r.id == "np-plan" -> if (r.ok) newProject = s.applyPlan(r.json)
+        r.id == "np-spec-approve" -> if (r.ok) { newProject = s.copy(error = null); fetchNewProjectSpec() }
+            else newProject = s.copy(specApproving = false, error = newProjectError(r.json, r.error))
+        r.id == "np-fallback" -> if (r.ok) { newProject = s.copy(mode = NewProjectMode.SKELETON, spec = null, error = null); refreshNewProject() }
+            else fail(newProjectError(r.json, r.error))
+        r.id == "np-plan-retry" -> if (r.ok) { newProject = s.copy(planRetrying = false, error = null); refreshNewProject() }
+            else newProject = s.copy(planRetrying = false, error = newProjectError(r.json, r.error))
         r.id == "np-steps" -> if (r.ok) NewProjectSteps.parse(r.json)?.let { newProject = s.applySteps(it) }
         r.id == "np-tasks" -> if (r.ok) NewProjectTasks.parse(r.json)?.let { newProject = s.applyTasks(it) }
         r.id == "np-assess" -> if (!r.ok) newProject = s.copy(assessing = false, error = r.error)
-        r.id == "np-create" -> if (r.ok) { newProject = s.applyCreated(r.json); refreshNewProject() }
+        r.id == "np-create" -> if (r.ok) { newProject = s.applyCreated(r.json); refreshNewProject(); fetchNewProjectPlan() }
             else newProject = s.copy(creating = false, error = newProjectError(r.json, r.error))
         r.id == "np-approve" -> if (r.ok) {
             newProject = s.applyApproved(r.json)

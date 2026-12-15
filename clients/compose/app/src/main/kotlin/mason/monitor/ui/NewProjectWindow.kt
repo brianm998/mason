@@ -49,23 +49,73 @@ fun NewProjectWindow(model: MonitorModel) {
 
 @Composable
 private fun NewProjectStart(model: MonitorModel) {
-    val theme = LocalTheme.current
+    var mode by remember { mutableStateOf(NewProjectMode.DESIGN) }
     var prompt by remember { mutableStateOf("") }
-    Column(Modifier.widthIn(max = 640.dp).padding(theme.spacingLarge), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+    NewProjectStartView(model, mode, { mode = it }, prompt, { prompt = it })
+}
+
+/** The start screen: the choice, then (for a design) the large description editor. State is passed in so a test can draw either choice. */
+@Composable
+internal fun NewProjectStartView(
+    model: MonitorModel, mode: NewProjectMode, setMode: (NewProjectMode) -> Unit, prompt: String, setPrompt: (String) -> Unit,
+) {
+    val theme = LocalTheme.current
+    var loadError by remember { mutableStateOf<String?>(null) }
+    Column(
+        Modifier.fillMaxSize().padding(theme.spacingLarge).let { if (mode == NewProjectMode.DESIGN) it else it.widthIn(max = 640.dp) },
+        verticalArrangement = Arrangement.spacedBy(theme.spacing),
+    ) {
         Text(NewProjectWords.title, style = theme.title())
-        Text(NewProjectWords.intro, style = theme.body(color = theme.muted))
-        OutlinedTextField(
-            prompt, { prompt = it }, minLines = 2, maxLines = 6,
-            placeholder = { Text("What do you want to build? (optional)") },
-            modifier = Modifier.fillMaxWidth().testTag("new-project-prompt"),
-        )
+        Text(NewProjectWords.startQuestion, style = theme.body(FontWeight.SemiBold))
+        StartChoice(mode == NewProjectMode.DESIGN, NewProjectWords.designChoice, NewProjectWords.designChoiceNote, "new-project-mode:design") { setMode(NewProjectMode.DESIGN) }
+        StartChoice(mode == NewProjectMode.SKELETON, NewProjectWords.skeletonChoice, NewProjectWords.skeletonChoiceNote, "new-project-mode:skeleton") { setMode(NewProjectMode.SKELETON) }
+        if (mode == NewProjectMode.DESIGN) {
+            // At least 12 lines tall (a line is about 24 dp with padding), and takes the rest of the window.
+            OutlinedTextField(
+                prompt, setPrompt,
+                placeholder = { Text(NewProjectWords.descriptionHint) },
+                modifier = Modifier.fillMaxWidth().weight(1f).heightIn(min = 12 * 24.dp).testTag("new-project-prompt"),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                Pill(NewProjectWords.loadFromFile, modifier = Modifier.testTag("new-project-load")) {
+                    loadTextFile()?.let { r -> r.onSuccess { setPrompt(it); loadError = null }.onFailure { loadError = "Could not read the file." } }
+                }
+                loadError?.let { Text(it, style = theme.small(color = theme.attention)) }
+            }
+        } else Spacer(Modifier.weight(1f))
         model.ownerSessionError?.let { Text(it, style = theme.small(color = theme.attention)) }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            Pill("Start", prominent = true, enabled = model.canStartNewProject, modifier = Modifier.testTag("new-project-start")) {
-                model.startNewProject(prompt)
-            }
+            Pill(
+                NewProjectWords.start, prominent = true,
+                enabled = model.canStartNewProject && NewProjectRules.canStart(mode, prompt),
+                modifier = Modifier.testTag("new-project-start"),
+            ) { model.startNewProject(if (mode == NewProjectMode.DESIGN) prompt else "", mode) }
         }
     }
+}
+
+@Composable
+private fun StartChoice(selected: Boolean, title: String, note: String, tag: String, onClick: () -> Unit) {
+    val theme = LocalTheme.current
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).testTag(tag),
+        horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.Top,
+    ) {
+        Text(if (selected) "◉" else "○", style = theme.body())
+        Column {
+            Text(title, style = theme.body(FontWeight.SemiBold))
+            Text(note, style = theme.small(color = theme.muted))
+        }
+    }
+}
+
+/** A text or Markdown file picker (JFileChooser); null when cancelled. Runs on the UI thread, from a click. */
+private fun loadTextFile(): Result<String>? {
+    val c = javax.swing.JFileChooser().apply {
+        fileFilter = javax.swing.filechooser.FileNameExtensionFilter("Text or Markdown", "txt", "md", "markdown")
+    }
+    if (c.showOpenDialog(null) != javax.swing.JFileChooser.APPROVE_OPTION) return null
+    return runCatching { c.selectedFile.readText() }
 }
 
 /** The wizard drawn from a state value, so a test can draw any state. */
@@ -94,8 +144,10 @@ internal fun NewProjectColumn(
         BriefSection(model, state.brief)
         MachinesSection(model, state)
         SetupSection(state, open)
+        if (state.isDesign && state.created == null) SpecificationSection(model, state)
         CreateSection(model, state)
-        if (state.tasks.tasks.isNotEmpty()) StarterTasksSection(model, state, edit)
+        if (state.showsPlan) PlanSection(model, state)
+        if (!state.isDesign && state.tasks.tasks.isNotEmpty()) StarterTasksSection(model, state, edit)
     }
 }
 
@@ -185,6 +237,131 @@ internal fun SetupSection(state: NewProjectState, open: () -> Unit) {
                 NewProjectWords.checks(state.steps.passedCount, state.steps.failed),
                 style = theme.small(color = if (state.steps.failed > 0) theme.attention else theme.muted),
             )
+        }
+    }
+}
+
+@Composable
+internal fun SpecificationSection(model: MonitorModel, state: NewProjectState) {
+    val theme = LocalTheme.current
+    val spec = state.spec ?: NewProjectSpec()
+    var confirmFallBack by remember { mutableStateOf(false) }
+    var confirmCancel by remember { mutableStateOf(false) }
+    SectionBox(NewProjectWords.specification) {
+        Text(
+            NewProjectWords.specState(spec.state),
+            style = theme.body(
+                FontWeight.SemiBold,
+                when { spec.approved -> theme.ok; spec.state == NewProjectSpec.State.BLOCKED -> theme.attention; else -> theme.text },
+            ),
+            modifier = Modifier.testTag("new-project-spec-state"),
+        )
+        val why = spec.why
+        if (why != null && spec.state == NewProjectSpec.State.BLOCKED) {
+            SelectionContainer { Text(why, style = theme.small(color = theme.attention), modifier = Modifier.testTag("new-project-spec-why")) }
+        }
+        spec.shownProblems.forEach { p ->
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                Text("•", style = theme.small(color = theme.slow))
+                SelectionContainer { Text(p, style = theme.small(color = theme.slow)) }
+            }
+        }
+        val text = spec.text
+        if (spec.state == NewProjectSpec.State.PROPOSED && text != null) {
+            Column(
+                Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 280.dp).background(theme.surface, RoundedCornerShape(theme.radius))
+                    .verticalScroll(rememberScrollState()).padding(theme.spacing).testTag("new-project-spec-text"),
+                verticalArrangement = Arrangement.spacedBy(theme.spacingSmall),
+            ) { MarkdownBlocks(model, text) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+            Pill(NewProjectWords.approveSpec, prominent = true, enabled = state.canApproveSpec, modifier = Modifier.testTag("new-project-spec-approve")) {
+                model.approveNewProjectSpec()
+            }
+            Pill(NewProjectWords.fallBack, enabled = state.canFallBack, modifier = Modifier.testTag("new-project-fallback")) { confirmFallBack = true }
+            Pill(NewProjectWords.cancelProject, enabled = state.canCancel, modifier = Modifier.testTag("new-project-cancel")) { confirmCancel = true }
+        }
+    }
+    if (confirmFallBack) ConfirmDialog(NewProjectWords.fallBackConfirm, NewProjectWords.fallBack, "new-project-fallback-confirm", { confirmFallBack = false }) {
+        model.fallBackNewProject()
+    }
+    if (confirmCancel) ConfirmDialog(NewProjectWords.cancelProjectConfirm, NewProjectWords.cancelProject, "new-project-cancel-confirm", { confirmCancel = false }) {
+        model.cancelNewProject()
+    }
+}
+
+@Composable
+private fun ConfirmDialog(message: String, action: String, tag: String, close: () -> Unit, run: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = close,
+        modifier = Modifier.testTag(tag),
+        text = { Text(message) },
+        confirmButton = { TextButton(onClick = { close(); run() }, modifier = Modifier.testTag("$tag:yes")) { Text(action) } },
+        dismissButton = { TextButton(onClick = close) { Text("Keep going") } },
+    )
+}
+
+/** Markdown blocks (headings, paragraphs, lists, code) as the chat draws them. */
+@Composable
+private fun MarkdownBlocks(model: MonitorModel, text: String) {
+    val theme = LocalTheme.current
+    ChatMarkdown.blocks(text).forEach { b ->
+        when (b) {
+            is ChatBlock.Heading -> InlineMarkdown(model, b.text, if (b.level <= 1) theme.title() else theme.body(FontWeight.SemiBold))
+            is ChatBlock.Paragraph -> InlineMarkdown(model, b.text, theme.body())
+            is ChatBlock.ListBlock -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                b.items.forEachIndexed { i, item ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                        Text(if (b.ordered) "${i + 1}." else "•", style = theme.body(color = theme.muted))
+                        InlineMarkdown(model, item, theme.body())
+                    }
+                }
+            }
+            is ChatBlock.Code -> SelectionContainer { Text(b.text, style = theme.mono()) }
+        }
+    }
+}
+
+@Composable
+private fun InlineMarkdown(model: MonitorModel, s: String, style: androidx.compose.ui.text.TextStyle) {
+    val theme = LocalTheme.current
+    val base = remember(s, theme.dark) { inlineMarkdown(s, theme.surface) }
+    LinkedText(model, s, style, Modifier, selectable = true, base = base)
+}
+
+@Composable
+internal fun PlanSection(model: MonitorModel, state: NewProjectState) {
+    val theme = LocalTheme.current
+    val plan = state.plan ?: NewProjectPlan()
+    SectionBox(NewProjectWords.plan) {
+        if (plan.failed) {
+            SelectionContainer {
+                Text(plan.why ?: "The planning session failed.", style = theme.small(color = theme.attention), modifier = Modifier.testTag("new-project-plan-failed"))
+            }
+            Pill(NewProjectWords.retryPlanning, enabled = state.canRetryPlan, modifier = Modifier.testTag("new-project-plan-retry")) { model.retryNewProjectPlan() }
+        } else if (plan.tasks.isEmpty()) {
+            Text(NewProjectWords.planning, style = theme.small(color = theme.muted), modifier = Modifier.testTag("new-project-planning"))
+        }
+        if (plan.session != null) {
+            Text(
+                NewProjectWords.openPlanningChat, style = theme.small(color = theme.link),
+                modifier = Modifier.clickable { model.openNewProjectPlanChat() }.testTag("new-project-plan-chat"),
+            )
+        }
+        plan.firstIteration?.takeIf { it.number == 1L }?.let {
+            Text(it.label, style = theme.small(FontWeight.SemiBold), modifier = Modifier.testTag("new-project-plan-progress"))
+        }
+        plan.milestones.forEach { m ->
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(NewProjectWords.milestone(m.number), style = theme.body(FontWeight.SemiBold))
+                m.tasks.forEach { t ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("new-project-plan-task:${t.id}")) {
+                        LinkedText(model, "#${t.id}", theme.small(color = theme.ok))
+                        Text(t.title, style = theme.body(), modifier = Modifier.weight(1f))
+                        t.state?.let { st -> Text(st.replace('_', ' '), style = theme.small(color = if (st == "landed") theme.ok else theme.muted)) }
+                    }
+                }
+            }
         }
     }
 }
