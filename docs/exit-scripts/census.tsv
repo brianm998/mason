@@ -1045,6 +1045,7 @@ s2814.sh	text-lint	-	set_epoch ;; lease_close_external ;; stale_epoch	n	n	-	ment
 s2816.sh	cargo-manifest	-p mason-core --lib -- access::tests::a_query_does_not_hide_an_owner_route ;; -p mason-daemon --lib -- node_exec::tests ;; -p mason-daemon --test it -- node_results_and_session::	-	n	n	-	-
 s2821.sh	cargo-manifest	-p mason-daemon --test it basecheck_coordinator::	-	n	n	-	-
 s2822.sh	e2e	-	is on ;; "set_size": 2 ;; ended	y	n	-	-
+s2836.sh	cargo-manifest	-p mason-daemon --test it -- newproject_ready ;; -p mason-daemon --lib newproject_ready ;; -p mason-core project_ready	-	n	n	-	-
 s2842.sh	e2e	-	^Summary:  ;; Waiting for you to confirm the brief in the chat. ;; Waiting for you to confirm the brief in the chat. ;; createReasonNeedsOwner ;; createReasonNeedsOwner	n	n	-	mentions docs/stages
 s2844.sh	cargo+text	-p mason-daemon --lib inherited_trust ;; -p mason-daemon --test it proposal_trust	^Summary:	n	n	-	mentions docs/stages
 s2846.sh	e2e	-	-	n	n	-	-

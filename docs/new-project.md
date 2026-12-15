@@ -96,6 +96,28 @@ turn interrupted, as for every owner session; write to the session to carry on, 
 (`state` is `planning`, `filed` or `failed`), and `GET /projects/{name}/plan` the same by project
 with each task's current state.
 
+## Milestone ready to test
+
+Each landed task is announced on its own, which does not say when there is something to try. For
+a project with a stored plan, MASON watches the lowest milestone not yet announced. When every
+task of it is landed, or canceled by you with at least one landed, it raises one alert of kind
+`project_ready`, key `project_ready:<project>:<milestone>`: "<project>: Milestone N is done and
+ready for you to test", the `How to try it` section of `STARTUP.md` on the base branch (the first
+eight lines, with a pointer to the file) and the number of tasks landed. A milestone with a task
+that failed or is held raises nothing; the failure alerts cover it, and later milestones wait for
+it. The raise is recorded in the plan (`_plan.announced`), so a restart does not repeat it, and
+the next milestone gets its own alert when it completes.
+
+The alert stays in the alert list until you acknowledge it and is spoken once, with no reminder
+rounds. By default it goes to the monitor, sound, speech, push after 10 minutes, email after 60 and
+the phone. Route or silence it in `notify.toml` like any kind:
+
+```toml
+[routing.project_ready]
+monitor = "0"
+speech = "0"          # leave out push, email and apns to drop them
+```
+
 ## Fully local, or on a host
 
 - **Fully local** needs nothing: a repository in the chosen root on this Mac, no remote, no token.

@@ -129,7 +129,7 @@ pub fn validate(tasks: &[PlanTask]) -> Result<(), Vec<String>> {
 
 // ---- state in the brief --------------------------------------------------------------------
 
-fn set_plan(d: &Daemon, design: u64, f: impl FnOnce(&mut Value)) -> Result<(), String> {
+pub(crate) fn set_plan(d: &Daemon, design: u64, f: impl FnOnce(&mut Value)) -> Result<(), String> {
     let (mut brief, files, ready) = crate::newproject::stored(d, design);
     if !brief["_plan"].is_object() {
         brief["_plan"] = json!({});
