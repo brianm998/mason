@@ -2429,6 +2429,12 @@ fn note_read(d: &Daemon, pid: ProjectId, unread: Option<&str>, after: Duration) 
 /// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
 /// speculative batches that went red.
 fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
+    // A testing pause (#2812) sets the size; landing.toml's value applies again when it ends.
+    if cfg.mode != config::Mode::PrEach {
+        if let Some(p) = crate::testing_pause::active(d, pid) {
+            return p.batch_size as usize;
+        }
+    }
     let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
     if cfg.mode == config::Mode::PrEach {
         1
@@ -4298,6 +4304,14 @@ impl Runner {
         self.link
             .batch
             .store(batch_id, std::sync::atomic::Ordering::SeqCst);
+        // A testing pause (#2812) is named on the batch: its size and that whole runs wait.
+        if reopen.is_none() {
+            if let Some(tp) = crate::testing_pause::active(d, self.pid) {
+                let _ = d
+                    .store
+                    .append_batch_note(batch_id, &crate::testing_pause::note(&tp));
+            }
+        }
         self.point("batch_formed");
         // A reopened batch: the step the old daemon left open ended with it, and the step is
         // entered again (#2657). A new batch starts in `forming`.

@@ -591,6 +591,8 @@ pub struct TestingPause {
     pub tasks: Vec<u64>,
     pub ended_at: Option<u64>,
     pub end_reason: String,
+    /// The batch size landing forms at while the pause is on (#2812).
+    pub batch_size: u64,
 }
 
 impl TestingPause {
@@ -614,11 +616,12 @@ fn testing_pause_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TestingPause> {
         tasks: tasks.split(',').filter_map(|t| t.parse().ok()).collect(),
         ended_at: r.get::<_, Option<i64>>(9)?.map(|e| e as u64),
         end_reason: r.get(10)?,
+        batch_size: r.get::<_, i64>(11)?.max(1) as u64,
     })
 }
 
 const TESTING_PAUSE_COLS: &str = "id, project, started_by, reason, started_at, expires_at, scope, \
-     set_kind, tasks, ended_at, end_reason";
+     set_kind, tasks, ended_at, end_reason, batch_size";
 
 fn standing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingApproval> {
     Ok(StandingApproval {
@@ -6123,6 +6126,7 @@ impl Store {
         scope: &str,
         set_kind: &str,
         tasks: &[u64],
+        batch_size: u64,
     ) -> Result<u64, StoreError> {
         let (w, r, s, k) = (
             who.to_string(),
@@ -6137,9 +6141,9 @@ impl Store {
             .join(",");
         self.write(move |c| {
             c.execute(
-                "INSERT INTO testing_pauses(project, started_by, reason, started_at, expires_at, scope, set_kind, tasks)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![project as i64, w, r, now_ms as i64, expires_at as i64, s, k, ids],
+                "INSERT INTO testing_pauses(project, started_by, reason, started_at, expires_at, scope, set_kind, tasks, batch_size)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![project as i64, w, r, now_ms as i64, expires_at as i64, s, k, ids, batch_size as i64],
             )?;
             Ok(c.last_insert_rowid() as u64)
         })
