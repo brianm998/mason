@@ -4440,8 +4440,8 @@ mod batch_state_tests {
             finished: Default::default(),
         };
         let words = "resolving conflicts: 2 of 3, now #3 (a.rs); merged 2 of 4".to_string();
-        let now = 18 * MIN;
-        // Nothing reported, 18 minutes in the phase: the old judgement.
+        let now = 35 * MIN;
+        // Nothing reported, 35 minutes in the phase (no history: 30): the old judgement.
         let old = describe_batch_with(&b, &h, None, false, &[], now, None);
         assert_eq!(old.state.severity, "stuck");
         // The last resolution ended a minute ago.
@@ -4460,12 +4460,12 @@ mod batch_state_tests {
             "{}",
             moving.state.text
         );
-        // A resolver that never returns: nothing for 11 minutes.
+        // A resolver that never returns: nothing for 31 minutes.
         let quiet =
-            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 11 * MIN)));
+            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)));
         assert_eq!(quiet.state.severity, "stuck");
         assert!(
-            quiet.state.reason.contains("no progress for 11 min"),
+            quiet.state.reason.contains("no progress for 31 min"),
             "{}",
             quiet.state.reason
         );
