@@ -226,11 +226,11 @@ struct TimelineBody: View {
     }
 
     private func chart(_ layout: TimelineGeometry.Layout, titles: [UInt64: String], viewport: CGFloat) -> some View {
-        let width = max(100, viewport - 2 * (compact ? theme.spacing : theme.spacingLarge)) * zoom
+        let padding = compact ? theme.spacing : theme.spacingLarge
+        let width = max(100, viewport - 2 * padding) * CGFloat(zoom)
         let rowH = (compact ? TimelineRules.rowHeightPhone : TimelineRules.rowHeight) * CGFloat(theme.scale)
         // Track the padded right edge in steps. Overscan covers the distance
         // between updates, including the one-point minimum bar width.
-        let padding = compact ? theme.spacing : theme.spacingLarge
         let right = width + padding - min(trailingDistance, max(0, width + 2 * padding - viewport))
         let margin = 2 * Self.stridePoints
         let window = (right - viewport - margin)...(right + margin)
