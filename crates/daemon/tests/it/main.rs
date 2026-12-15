@@ -202,6 +202,7 @@ mod lease_pid;
 mod lease_refusal;
 mod ledger_rerun_durable;
 mod limits;
+mod lint_blame_by_cause;
 mod live_tokens;
 mod llm_policy;
 mod llm_routing;

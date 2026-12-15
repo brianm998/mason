@@ -3358,6 +3358,7 @@ fn run_batch(
                     pin_cut: std::sync::atomic::AtomicBool::new(false),
                     lint_files: Mutex::new(vec![]),
                     lint_where: Mutex::new(String::new()),
+                    lint_text: Mutex::new(String::new()),
                     host,
                     pr: Mutex::new(None),
                     merged_ref: Mutex::new(None),
@@ -3640,6 +3641,8 @@ struct Runner {
     /// The `file:line` places of the last red lint, as ` (at a.rs:1)`: a task parked for a
     /// lint red is told where to look.
     lint_where: Mutex<String>,
+    /// The whole output of the last red lint or build, for blaming a compile error by its cause.
+    lint_text: Mutex<String>,
     host: Option<Arc<dyn GitHostAdapter>>,
     /// The pull request the batch is about to merge (pr modes).
     pr: Mutex<Option<OpenPr>>,
@@ -4206,6 +4209,12 @@ impl Runner {
             })
             .collect();
         let mut parked: Vec<Parked> = vec![];
+        // Tasks parked by a lint blame not yet proved by the next round, and the error
+        // signature that blame answered (#2821).
+        let mut provisional: Vec<BatchTask> = vec![];
+        let mut provisional_sig = String::new();
+        // Tasks a blame was disproved for: no later lint blame by file names them again.
+        let mut cleared: HashSet<u64> = HashSet::new();
         // The head each task had when the union was last sent to verification.
         let mut tested: HashMap<u64, String>;
         // Tasks that conflict only with batch-mates: they stay in landing and wait for
@@ -4283,7 +4292,13 @@ impl Runner {
             if d.is_shutting_down() {
                 return;
             }
-            for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
+            // A task blamed for a compile error waits a round: if the same error comes back it
+            // was not the cause and returns to the batch (#2821).
+            for pk in parked
+                .iter()
+                .filter(|x| !provisional.iter().any(|t| t.id == x.task))
+                .filter(|x| delivered.insert(x.task))
+            {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
             rounds += 1;
@@ -4521,7 +4536,11 @@ impl Runner {
                     conflict: false,
                 });
             }
-            for pk in parked.iter().filter(|x| delivered.insert(x.task)) {
+            for pk in parked
+                .iter()
+                .filter(|x| !provisional.iter().any(|t| t.id == x.task))
+                .filter(|x| delivered.insert(x.task))
+            {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
             for h in &asm.held {
@@ -5045,6 +5064,8 @@ impl Runner {
                         }
                         // A lint red (or a red only in the fmt/SPDX gate tests) names its files:
                         // the tasks whose diff touches one are sent back, the rest stay (s691).
+                        // The compile errors among them are blamed on the task whose diff changed
+                        // what they name, not on the file they show in (#2821).
                         if let Some(files) = self.lint_blame_files(
                             &def,
                             &vr,
@@ -5053,16 +5074,90 @@ impl Runner {
                             &format!("b{batch_id}-r{rounds}-lintblame"),
                             floor,
                         ) {
-                            let blamed = blame_by_files(&files, &active, &self.fps);
+                            let text = self
+                                .lint_text
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let sig = error_signature(&text);
+                            // The same error at the same place after a blame: that blame was wrong.
+                            // Its tasks return to the batch, and the cause (or a bisection) decides.
+                            let mut disproved: Vec<u64> = vec![];
+                            if !sig.is_empty() && sig == provisional_sig && !provisional.is_empty()
+                            {
+                                for t in provisional.drain(..) {
+                                    parked.retain(|p| p.task != t.id);
+                                    disproved.push(t.id);
+                                    cleared.insert(t.id);
+                                    active.push(t);
+                                }
+                                active.sort_by_key(|t| ids.iter().position(|i| *i == t.id));
+                                self.say(&format!(
+                                    "batch #{batch_id}: the same error came back after task(s) {} were blamed; they return to the batch",
+                                    disproved.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ")
+                                ));
+                            } else {
+                                provisional.clear();
+                            }
+                            let diffs: Vec<(u64, String)> = active
+                                .iter()
+                                .filter(|t| !disproved.contains(&t.id))
+                                .map(|t| {
+                                    let d = mason_landing::git::run(
+                                        &self.project().path,
+                                        &[
+                                            "diff",
+                                            "-U3",
+                                            "--no-color",
+                                            &format!("{}...{}", asm.base_tip, t.head),
+                                        ],
+                                    )
+                                    .unwrap_or_default();
+                                    (t.id, d)
+                                })
+                                .collect();
+                            let by_cause = blame_by_cause(&text, &diffs);
+                            let (blamed, evidence): (Vec<u64>, Vec<String>) = if !by_cause
+                                .is_empty()
+                            {
+                                by_cause.into_iter().unzip()
+                            } else if disproved.is_empty() {
+                                let open: Vec<BatchTask> = active
+                                    .iter()
+                                    .filter(|t| !cleared.contains(&t.id))
+                                    .cloned()
+                                    .collect();
+                                let b = blame_by_files(&files, &open, &self.fps);
+                                let e = vec![format!("lint file {}", files.join(", ")); b.len()];
+                                (b, e)
+                            } else {
+                                // Nothing explains the error but the blame that was wrong: run the
+                                // restored batch again, and search it as any red.
+                                continue 'outer;
+                            };
                             if !blamed.is_empty() {
                                 self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
                                 let n = parked.len();
-                                for p in &mut parked[n - blamed.len()..] {
-                                    p.reason.push_str(&format!(
-                                        "; evidence: lint file {}",
-                                        files.join(", ")
-                                    ));
+                                for (p, ev) in parked[n - blamed.len()..].iter_mut().zip(&evidence)
+                                {
+                                    p.reason.push_str(&format!("; evidence: {ev}"));
+                                    p.feedback.push_str(&format!("\n\nWhy you: {ev}"));
                                 }
+                                provisional = parked[n - blamed.len()..]
+                                    .iter()
+                                    .filter_map(|p| tasks.iter().find(|(t, _)| t.0 == p.task))
+                                    .map(|(t, b)| BatchTask {
+                                        id: t.0,
+                                        branch: b.clone(),
+                                        head: self
+                                            .waits
+                                            .iter()
+                                            .find(|w| w.task == *t)
+                                            .map_or_else(|| b.clone(), |w| w.head.clone()),
+                                        removes: removals_in(&d.task_dir(*t)),
+                                    })
+                                    .collect();
+                                provisional_sig = sig;
                                 continue 'outer;
                             }
                         }
@@ -8429,6 +8524,7 @@ impl Runner {
                         lint_files(&o.full, &known);
                     *self.lint_where.lock().unwrap_or_else(|e| e.into_inner()) =
                         lint_places(&o.full);
+                    *self.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = o.full.clone();
                     out.notes.push(format!(
                         "{name}: the batch is not lint clean ({ran_on}){}{}\n{}",
                         if o.timed_out { " (timed out)" } else { "" },
@@ -8732,6 +8828,7 @@ impl Runner {
                     // A build error names `--> file:line` too: the floor blames by file.
                     *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
                         lint_files(&o.full, &self.union_files());
+                    *self.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = o.full.clone();
                     out.notes.push(format!(
                         "{name}: {what} does not build ({ran_on}, {}){}{}\n{}",
                         took(),
@@ -14121,6 +14218,283 @@ fn blame_by_files(
         .collect()
 }
 
+/// One rustc error read from a lint or build output (#2821).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompileError {
+    /// `E0063`, or empty for an error with no code (a clippy lint under `-D warnings`).
+    code: String,
+    message: String,
+    /// `file:line:col` of the first `-->` after the header; empty when none.
+    place: String,
+    /// The backticked names of the message.
+    names: Vec<String>,
+    /// For E0061: the function the call has the wrong arguments for, from its definition note.
+    callee: String,
+}
+
+/// The last `::` segment of a path, without generics, references or `mut`.
+fn short_type(s: &str) -> String {
+    let s = s.trim().trim_start_matches('&').trim_start_matches("mut ");
+    let s = s.split('<').next().unwrap_or(s);
+    s.rsplit("::").next().unwrap_or(s).trim().to_string()
+}
+
+/// Every rustc error of `output` that has a `-->` place.
+fn compile_errors(output: &str) -> Vec<CompileError> {
+    let out = strip_ansi(output);
+    let mut errs: Vec<CompileError> = vec![];
+    let mut cur: Option<CompileError> = None;
+    let mut want_fn = false;
+    for l in out.lines() {
+        let t = l.trim();
+        if let Some(rest) = t.strip_prefix("error") {
+            if let Some(e) = cur.take() {
+                if !e.place.is_empty() {
+                    errs.push(e);
+                }
+            }
+            let (code, msg) = if let Some(r) = rest.strip_prefix('[') {
+                match r.split_once("]: ") {
+                    Some((c, m)) => (c.to_string(), m.to_string()),
+                    None => continue,
+                }
+            } else if let Some(m) = rest.strip_prefix(": ") {
+                (String::new(), m.to_string())
+            } else {
+                continue;
+            };
+            let names = msg
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_string)
+                .collect();
+            want_fn = code == "E0061";
+            cur = Some(CompileError {
+                code,
+                message: msg,
+                place: String::new(),
+                names,
+                callee: String::new(),
+            });
+            continue;
+        }
+        let Some(e) = cur.as_mut() else { continue };
+        if let Some(p) = t.strip_prefix("--> ") {
+            if e.place.is_empty() {
+                e.place = p.to_string();
+            }
+        } else if want_fn && e.callee.is_empty() {
+            if let Some((_, r)) = t.split_once("fn ") {
+                let n: String = r
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !n.is_empty() && !t.starts_with("error") {
+                    e.callee = n;
+                }
+            }
+        }
+    }
+    if let Some(e) = cur {
+        if !e.place.is_empty() {
+            errs.push(e);
+        }
+    }
+    errs
+}
+
+/// What the errors of a lint output say, as one comparable string: each error's code, message
+/// and place, sorted. Two rounds with the same signature failed the same way.
+fn error_signature(output: &str) -> String {
+    let mut v: Vec<String> = compile_errors(output)
+        .iter()
+        .map(|e| format!("{}|{}|{}", e.code, e.message, e.place))
+        .collect();
+    v.sort();
+    v.dedup();
+    v.join("\n")
+}
+
+/// What a compile error says was changed, to find the task that changed it.
+enum Wanted {
+    /// A field of a struct.
+    Field { owner: String, name: String },
+    /// A method or function, with its type when the message names one.
+    Func { owner: String, name: String },
+    /// A type, function, module or import by name.
+    Item { name: String },
+}
+
+fn wanted_of(e: &CompileError) -> Vec<Wanted> {
+    let n = &e.names;
+    match e.code.as_str() {
+        "E0063" if n.len() >= 2 => {
+            let owner = short_type(&n[n.len() - 1]);
+            n[..n.len() - 1]
+                .iter()
+                .map(|f| Wanted::Field {
+                    owner: owner.clone(),
+                    name: f.clone(),
+                })
+                .collect()
+        }
+        "E0560" if n.len() >= 2 => vec![Wanted::Field {
+            owner: short_type(&n[0]),
+            name: n[1].clone(),
+        }],
+        "E0609" if n.len() >= 2 => vec![Wanted::Field {
+            owner: short_type(&n[1]),
+            name: n[0].clone(),
+        }],
+        "E0599" if !n.is_empty() => vec![Wanted::Func {
+            owner: n.get(1).map(|s| short_type(s)).unwrap_or_default(),
+            name: n[0].clone(),
+        }],
+        "E0061" if !e.callee.is_empty() => vec![Wanted::Func {
+            owner: String::new(),
+            name: e.callee.clone(),
+        }],
+        "E0433" | "E0425" | "E0432" => n
+            .iter()
+            .map(|s| Wanted::Item {
+                name: short_type(s),
+            })
+            .filter(|w| matches!(w, Wanted::Item { name } if !name.is_empty()))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+fn has_word(hay: &str, w: &str) -> bool {
+    if w.is_empty() {
+        return false;
+    }
+    hay.match_indices(w).any(|(i, _)| {
+        let before = hay[..i].chars().next_back();
+        let after = hay[i + w.len()..].chars().next();
+        let ident = |c: char| c.is_alphanumeric() || c == '_';
+        !before.is_some_and(ident) && !after.is_some_and(ident)
+    })
+}
+
+/// A line without its visibility (`pub`, `pub(crate)`).
+fn no_vis(body: &str) -> &str {
+    let b = body.trim_start();
+    match b.strip_prefix("pub") {
+        Some(r) if r.starts_with(' ') => r.trim_start(),
+        Some(r) if r.starts_with('(') => r.split_once(')').map_or(b, |(_, x)| x.trim_start()),
+        _ => b,
+    }
+}
+
+/// How well a task's diff matches a wanted change: 2 inside the named type's declaration or
+/// impl, 1 by name only, 0 not at all.
+fn diff_matches(diff: &str, w: &Wanted) -> u8 {
+    let mut best = 0u8;
+    let mut decl = String::new();
+    let none = String::new();
+    for l in diff.lines() {
+        if l.starts_with("diff --git") {
+            decl.clear();
+            continue;
+        }
+        if l.starts_with("+++") || l.starts_with("---") {
+            continue;
+        }
+        if let Some(h) = l.strip_prefix("@@") {
+            decl = h.rsplit("@@").next().unwrap_or("").trim().to_string();
+            continue;
+        }
+        let changed = l.starts_with('+') || l.starts_with('-');
+        let body = no_vis(l.get(1..).unwrap_or("")).trim();
+        if ["struct ", "enum ", "union ", "trait ", "impl"]
+            .iter()
+            .any(|k| body.starts_with(k))
+        {
+            decl = body.to_string();
+            if !changed {
+                continue;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        let (hit, owner) = match w {
+            Wanted::Field { owner, name } => (
+                body.strip_prefix(name.as_str())
+                    .is_some_and(|r| r.trim_start().starts_with(':')),
+                owner,
+            ),
+            Wanted::Func { owner, name } => (
+                body.contains(&format!("fn {name}(")) || body.contains(&format!("fn {name}<")),
+                owner,
+            ),
+            Wanted::Item { name } => (
+                [
+                    "struct ", "enum ", "fn ", "mod ", "type ", "trait ", "const ", "static ",
+                    "use ",
+                ]
+                .iter()
+                .any(|k| no_vis(body).starts_with(k) || body.starts_with(k))
+                    && has_word(body, name),
+                &none,
+            ),
+        };
+        if hit {
+            if owner.is_empty() || has_word(&decl, owner) || matches!(w, Wanted::Item { .. }) {
+                return 2;
+            }
+            best = 1;
+        }
+    }
+    best
+}
+
+/// The tasks whose diff made `output`'s compile errors, each with what to tell it (#2821).
+/// `diffs` is each batch task's own diff against the base. An error is blamed on the tasks
+/// whose diff adds, removes or renames the field, method or item it names, in the declaration
+/// of the type it names when a diff shows one; by name alone when none does. An error no
+/// diff explains blames no one, so the caller falls back to the file the error shows in.
+fn blame_by_cause(output: &str, diffs: &[(u64, String)]) -> Vec<(u64, String)> {
+    let mut out: Vec<(u64, String)> = vec![];
+    for e in compile_errors(output) {
+        for w in wanted_of(&e) {
+            let scores: Vec<(u64, u8)> = diffs
+                .iter()
+                .map(|(id, d)| (*id, diff_matches(d, &w)))
+                .collect();
+            let top = scores.iter().map(|s| s.1).max().unwrap_or(0);
+            if top == 0 {
+                continue;
+            }
+            let fix = match &w {
+                Wanted::Field { owner, .. } => format!(
+                    "give the new field a Default and end each `{owner} {{ .. }}` literal with `..Default::default()` (CLAUDE.md \"Shared structs\"); find the literals with `git grep \"{owner} {{\"`"
+                ),
+                _ => "update every caller or use of it, or keep the old form working".to_string(),
+            };
+            let ev = format!(
+                "{}: {} (at {}); your diff changes what it names; {fix}",
+                if e.code.is_empty() { "error" } else { &e.code },
+                e.message,
+                e.place
+            );
+            for (id, _) in scores.iter().filter(|s| s.1 == top) {
+                match out.iter_mut().find(|(i, _)| i == id) {
+                    Some((_, t)) => {
+                        if !t.contains(&ev) && t.matches("; also: ").count() < 2 {
+                            t.push_str(&format!("; also: {ev}"));
+                        }
+                    }
+                    None => out.push((*id, ev.clone())),
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The `file:line` places a lint's output points at: clippy's `--> file:line:col` and
 /// rustfmt's `Diff in file:line`. At most ten, as ` (at a.rs:1, b.rs:2)`; empty when none.
 fn lint_places(output: &str) -> String {
@@ -15207,5 +15581,123 @@ mod base_red_verdict_tests {
         w("b9-r1-bis20-lint-lint0.remote", "333");
         w("b9-r1-bis1-lint-lint0.remote", "444");
         assert_eq!(run_ids_of(d.path(), "b9-r1-bis2"), vec!["111", "222"]);
+    }
+}
+
+#[cfg(test)]
+mod blame_by_cause_tests {
+    use super::*;
+
+    fn e0063(field: &str, ty: &str, place: &str) -> String {
+        format!(
+            "error[E0063]: missing field `{field}` in initializer of `{ty}`\n    --> {place}\n     |\n13   |     Task {{\n     |     ^^^^ missing `{field}`\n\nerror: could not compile `mason-daemon`\n"
+        )
+    }
+
+    fn adds_field(file: &str, ty: &str, field: &str) -> String {
+        format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -10,3 +10,4 @@ pub struct {ty} {{\n     pub id: u64,\n+    pub {field}: String,\n     pub name: String,\n }}\n"
+        )
+    }
+
+    fn edits(file: &str) -> String {
+        format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1,3 +1,3 @@ fn other() {{\n-    let x = 1;\n+    let x = 2;\n"
+        )
+    }
+
+    #[test]
+    fn blame_by_cause_names_the_task_that_added_the_field_not_the_one_editing_the_file() {
+        let out = e0063(
+            "approved_text",
+            "mason_core::Task",
+            "crates/daemon/src/diagcause.rs:2813:9",
+        );
+        let diffs = vec![
+            (2514, edits("crates/daemon/src/diagcause.rs")),
+            (
+                2413,
+                adds_field("crates/core/src/task.rs", "Task", "approved_text"),
+            ),
+        ];
+        let b = blame_by_cause(&out, &diffs);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].0, 2413);
+        assert!(b[0].1.contains("E0063"), "{}", b[0].1);
+        assert!(b[0].1.contains("Default::default()"), "{}", b[0].1);
+    }
+
+    #[test]
+    fn blame_by_cause_reaches_a_file_no_task_touched() {
+        let out = e0063(
+            "project",
+            "mason_daemon::remote::BatchOwner",
+            "crates/daemon/tests/it/batch_flex_lease.rs:16:5",
+        );
+        let diffs = vec![
+            (1, edits("README.md")),
+            (
+                2536,
+                adds_field("crates/daemon/src/remote.rs", "BatchOwner", "project"),
+            ),
+        ];
+        let b = blame_by_cause(&out, &diffs);
+        assert_eq!(b.iter().map(|x| x.0).collect::<Vec<_>>(), vec![2536]);
+    }
+
+    #[test]
+    fn blame_by_cause_blames_two_errors_in_one_output_separately() {
+        let out = format!(
+            "{}{}",
+            e0063("approved_text", "Task", "a.rs:1:1"),
+            e0063("project", "BatchOwner", "b.rs:2:2")
+        );
+        let diffs = vec![
+            (2413, adds_field("t.rs", "Task", "approved_text")),
+            (2536, adds_field("r.rs", "BatchOwner", "project")),
+        ];
+        let mut ids: Vec<u64> = blame_by_cause(&out, &diffs).iter().map(|x| x.0).collect();
+        ids.sort();
+        assert_eq!(ids, vec![2413, 2536]);
+    }
+
+    #[test]
+    fn blame_by_cause_prefers_the_named_type_over_the_same_field_name() {
+        let out = e0063("project", "BatchOwner", "b.rs:2:2");
+        let diffs = vec![
+            (7, adds_field("x.rs", "Other", "project")),
+            (8, adds_field("r.rs", "BatchOwner", "project")),
+        ];
+        let b = blame_by_cause(&out, &diffs);
+        assert_eq!(b.iter().map(|x| x.0).collect::<Vec<_>>(), vec![8]);
+    }
+
+    #[test]
+    fn blame_by_cause_is_empty_when_no_diff_matches() {
+        let out = e0063("approved_text", "Task", "a.rs:1:1");
+        let diffs = vec![(1, edits("a.rs"))];
+        assert!(blame_by_cause(&out, &diffs).is_empty());
+        assert!(blame_by_cause("warning: unused\n --> a.rs:1:1\n", &diffs).is_empty());
+    }
+
+    #[test]
+    fn blame_by_cause_reads_missing_methods_and_unresolved_names() {
+        let diff = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@ impl Thing {\n-    pub fn old_name(&self) {}\n+    pub fn new_name(&self) {}\n";
+        let out = "error[E0599]: no method named `old_name` found for struct `Thing` in the current scope\n --> a.rs:3:4\n";
+        assert_eq!(blame_by_cause(out, &[(5, diff.to_string())])[0].0, 5);
+        let diff2 = "diff --git a/m.rs b/m.rs\n--- a/m.rs\n+++ b/m.rs\n@@ -1,1 +1,0 @@\n-pub fn helper() {}\n";
+        let out2 = "error[E0425]: cannot find function `helper` in this scope\n --> a.rs:3:4\n";
+        assert_eq!(blame_by_cause(out2, &[(6, diff2.to_string())])[0].0, 6);
+    }
+
+    #[test]
+    fn blame_by_cause_signature_is_equal_for_the_same_error_and_differs_otherwise() {
+        let a = e0063("x", "T", "a.rs:1:1");
+        assert_eq!(error_signature(&a), error_signature(&a));
+        assert_ne!(
+            error_signature(&a),
+            error_signature(&e0063("x", "T", "a.rs:2:1"))
+        );
+        assert!(error_signature("all fine\n").is_empty());
     }
 }
