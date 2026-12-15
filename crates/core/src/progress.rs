@@ -201,8 +201,12 @@ pub struct Progress {
     pub message: String,
     pub output: Output,
     pub started_ms: u64,
-    /// The last time anything in the record moved.
+    /// The last time the data in the record changed (a figure, a message, output). A
+    /// heartbeat does not move it (#2611).
     pub updated_at_ms: u64,
+    /// The last poll that got an answer while the work went on (see [`Progress::heartbeat`]);
+    /// it keeps the quiet clock, and never stands for fresh data. Not stored.
+    pub checked_at_ms: u64,
     pub subs: Vec<SubProgress>,
     /// The agent's todo list, if it keeps one.
     pub todo: Vec<TodoItem>,
@@ -487,12 +491,25 @@ impl Progress {
     /// every `every_ms` is not called silent before three polls have gone unanswered.
     pub fn heartbeat(&mut self, at_ms: u64, every_ms: u64) -> Change {
         let stale = self.stale_after_ms.max(every_ms.saturating_mul(3));
-        if at_ms <= self.updated_at_ms && stale == self.stale_after_ms {
+        if at_ms <= self.alive_ms() && stale == self.stale_after_ms {
             return Change::None;
         }
         self.stale_after_ms = stale;
-        self.updated_at_ms = self.updated_at_ms.max(at_ms);
+        self.checked_at_ms = self.checked_at_ms.max(at_ms);
         Change::Output
+    }
+
+    /// The last time the step was known alive: its data changed or a poll answered.
+    pub fn alive_ms(&self) -> u64 {
+        self.updated_at_ms.max(self.checked_at_ms)
+    }
+
+    /// `(updated_at_ms, stale_after_ms)` as shown: "updated" counts from the last change of
+    /// the data, and the quiet limit is widened by the time since, so a step that is polled
+    /// and answering is not called quiet while its figures have not moved (#2611).
+    pub fn shown_times(&self) -> (u64, u64) {
+        let gap = self.alive_ms().saturating_sub(self.updated_at_ms);
+        (self.updated_at_ms, self.stale_after_ms.saturating_add(gap))
     }
 
     pub fn set_message(&mut self, message: &str, at_ms: u64) -> Change {
@@ -1243,14 +1260,32 @@ mod heartbeat_tests {
         for _ in 0..20 {
             now += 30_000;
             p.heartbeat(now, 30_000);
-            assert!(!is_stale(now + 1000, p.updated_at_ms, p.stale_after_ms));
+            assert!(!is_stale(now + 1000, p.alive_ms(), p.stale_after_ms));
+            // ... and nor is it shown quiet by a client counting from the shown time.
+            let (shown, after) = p.shown_times();
+            assert!(!is_stale(now + 1000, shown, after));
         }
         // The host stops answering: the step goes stale as before.
         assert!(is_stale(
             now + p.stale_after_ms + 1,
-            p.updated_at_ms,
+            p.alive_ms(),
             p.stale_after_ms
         ));
+    }
+
+    #[test]
+    fn a_heartbeat_does_not_stand_for_fresh_data() {
+        let mut p = Progress::new(1, "land", 1000);
+        p.updated_at_ms = 5000;
+        p.heartbeat(60_000, 30_000);
+        p.heartbeat(90_000, 30_000);
+        // "updated" still counts from the last change of the data.
+        assert_eq!(p.shown_times().0, 5000);
+        assert_eq!(p.updated_at_ms, 5000);
+        assert_eq!(p.alive_ms(), 90_000);
+        // A real change moves it.
+        p.set_message("jobs changed", 100_000);
+        assert_eq!(p.shown_times().0, 100_000);
     }
 
     #[test]
