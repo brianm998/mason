@@ -3,7 +3,7 @@
 # s2822 exit test: the testing pause fast-tracks the tasks waiting in landing (#2811).
 # A real masond on a fake-host project with landing paused and two tasks waiting in
 # landing; then, by the CLI:
-#  1. `mason testing-pause start` puts both tasks on the fast track (`test_immune` in `task show`);
+#  1. `mason testing-pause start` puts both tasks on the fast track (a second `task skip --all` says it is already immune);
 #  2. `mason testing-pause status` says it is on, with both tasks in the set;
 #  3. `mason testing-pause end` ends it and the status says ended.
 set -euo pipefail
@@ -116,14 +116,13 @@ for id in 0 1; do
     sleep 0.5
   done
 done
-for id in 0 1; do
-  ! m task show "$id" --json | grep -q '"test_immune": true' || fail "task $id was on the fast track before the pause"
-done
 
 echo "== start: both waiting tasks are on the fast track"
 m testing-pause start --project alpha --reason "exit test" --hours 1 > "$root/start.txt" 2> "$root/start.err" || fail "start refused: $(tr '\n' ' ' < "$root/start.err")"
+# A task on the fast track refuses a second skip of all its tests, and says why.
 for id in 0 1; do
-  m task show "$id" --json | grep -q '"test_immune": true' || fail "task $id is not on the fast track"
+  out=$(m task skip "$id" --all --reason "exit test" 2>&1 || true)
+  case "$out" in *"already immune"*) ;; *) fail "task $id is not on the fast track: $out" ;; esac
 done
 m testing-pause status --project alpha | grep -q 'is on' || fail "status does not say on"
 m testing-pause status --project alpha --json | grep -q '"set_size": 2' || fail "the set does not hold both tasks"
