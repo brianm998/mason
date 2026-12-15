@@ -9254,6 +9254,19 @@ impl Runner {
             return None;
         }
         let v: serde_json::Value = serde_json::from_str(&detail).ok()?;
+        // An infra-only red proved nothing (decision 2595); rows an older daemon kept are
+        // refused too, by the flag or by their notes.
+        if !green
+            && (v["ci_infra"].as_bool().unwrap_or(false)
+                || v["notes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.as_str())
+                    .any(|s| s.contains("infra only")))
+        {
+            return None;
+        }
         let strs = |x: &serde_json::Value| -> Vec<String> {
             x.as_array()
                 .into_iter()
@@ -9310,6 +9323,10 @@ impl Runner {
         // Runs stopped because the batch ahead did not hold proved nothing; nor do runs stopped
         // because a member was forced.
         if self.superseded().is_some() || self.forced() {
+            return;
+        }
+        // A CI red in which every failed job was infrastructure proved nothing either.
+        if !r.green && self.ci_infra_now() {
             return;
         }
         let mut test_report = r.test_report.clone();
@@ -10121,7 +10138,11 @@ impl Runner {
         }
         match ci.verdict(&rec.run, &rec.ref_name, rec.floor, rule) {
             Ok(CiVerdict::State(CiState::Green | CiState::Pending)) => Some(rec),
-            Ok(CiVerdict::State(CiState::Red { summary, .. })) if !cancelled_summary(&summary) => {
+            // A red whose every failed job is infrastructure proved nothing: run CI again.
+            Ok(CiVerdict::State(CiState::Red { summary, jobs, .. }))
+                if !cancelled_summary(&summary)
+                    && (jobs.is_empty() || !jobs.iter().all(|j| j.infra.is_some())) =>
+            {
                 Some(rec)
             }
             _ => None,
@@ -10454,6 +10475,9 @@ impl Runner {
                             .collect::<Vec<_>>()
                             .join("; "),
                     );
+                    notes.push(format!(
+                        "CI on {name}: infra only, not kept; the next batch runs it again"
+                    ));
                 }
                 if judges(&cfg) {
                     notes.extend(self.judge_notes(&jobs));
