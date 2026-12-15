@@ -4429,39 +4429,25 @@ impl Store {
     #[allow(clippy::type_complexity)]
     pub fn debts(&self, task: Option<u64>, open_only: bool) -> Result<Vec<DebtRow>, StoreError> {
         self.read(move |c| {
-            let mut st = c.prepare(
-                "SELECT id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
-                 attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0),
-                 red_tests, red_streak, stuck_at FROM debts
-                 WHERE (?1 IS NULL OR task = ?1) AND (?2 = 0 OR status = 'open') ORDER BY id",
+            let mut st = c.prepare(&format!(
+                "SELECT {DEBT_COLS} FROM debts
+                 WHERE (?1 IS NULL OR task = ?1) AND (?2 = 0 OR status = 'open') ORDER BY id"
+            ))?;
+            let rows = st.query_map(
+                params![task.map(|t| t as i64), i64::from(open_only)],
+                debt_row,
             )?;
-            let rows =
-                st.query_map(params![task.map(|t| t as i64), i64::from(open_only)], |r| {
-                    Ok(DebtRow {
-                        id: r.get::<_, i64>(0)? as u64,
-                        at: r.get::<_, i64>(1)? as u64,
-                        task: r.get::<_, i64>(2)? as u64,
-                        project: r.get(3)?,
-                        scope: r.get(4)?,
-                        reason: r.get(5)?,
-                        owner: r.get(6)?,
-                        deferred: r.get::<_, i64>(7)? != 0,
-                        status: r.get(8)?,
-                        how: r.get(9)?,
-                        landed: r.get(10)?,
-                        tried_at: r.get::<_, i64>(11)? as u64,
-                        attempts: r.get::<_, i64>(12)? as u64,
-                        last_result: r.get(13)?,
-                        waived_at: r.get::<_, i64>(14)? as u64,
-                        waived_by: r.get(15)?,
-                        waive_reason: r.get(16)?,
-                        paid_at: r.get::<_, i64>(17)? as u64,
-                        red_tests: r.get(18)?,
-                        red_streak: r.get::<_, i64>(19)? as u64,
-                        stuck_at: r.get::<_, i64>(20)? as u64,
-                    })
-                })?;
             rows.collect()
+        })
+    }
+
+    /// One debt by id, whatever its status; `None` when there is no such debt. A single-row
+    /// read for callers that poll one debt (a waiting payment), instead of loading every row.
+    pub fn debt(&self, id: u64) -> Result<Option<DebtRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(&format!("SELECT {DEBT_COLS} FROM debts WHERE id = ?1"))?;
+            let mut rows = st.query_map(params![id as i64], debt_row)?;
+            rows.next().transpose()
         })
     }
 
@@ -8005,6 +7991,37 @@ fn probe_key(tests: &[String]) -> String {
     v.sort();
     v.dedup();
     v.join("\n")
+}
+
+/// The columns of a `debts` row, in the order [`debt_row`] reads them.
+const DEBT_COLS: &str = "id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
+                 attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0),
+                 red_tests, red_streak, stuck_at";
+
+fn debt_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DebtRow> {
+    Ok(DebtRow {
+        id: r.get::<_, i64>(0)? as u64,
+        at: r.get::<_, i64>(1)? as u64,
+        task: r.get::<_, i64>(2)? as u64,
+        project: r.get(3)?,
+        scope: r.get(4)?,
+        reason: r.get(5)?,
+        owner: r.get(6)?,
+        deferred: r.get::<_, i64>(7)? != 0,
+        status: r.get(8)?,
+        how: r.get(9)?,
+        landed: r.get(10)?,
+        tried_at: r.get::<_, i64>(11)? as u64,
+        attempts: r.get::<_, i64>(12)? as u64,
+        last_result: r.get(13)?,
+        waived_at: r.get::<_, i64>(14)? as u64,
+        waived_by: r.get(15)?,
+        waive_reason: r.get(16)?,
+        paid_at: r.get::<_, i64>(17)? as u64,
+        red_tests: r.get(18)?,
+        red_streak: r.get::<_, i64>(19)? as u64,
+        stuck_at: r.get::<_, i64>(20)? as u64,
+    })
 }
 
 #[cfg(test)]

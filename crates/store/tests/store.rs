@@ -1952,3 +1952,26 @@ fn persistent_reds_since_for_lists_only_the_given_tasks_and_caps_after_the_filte
         .is_empty());
     assert!(store.persistent_reds_since_for(0, &[]).unwrap().is_empty());
 }
+
+#[test]
+fn one_debt_is_read_by_id_whatever_its_status() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let open = s
+        .add_debt(1, "web", "suite:slow", "late", "me", false, 100)
+        .unwrap();
+    let closed = s
+        .add_debt(2, "web", "suite:slow", "late", "me", false, 200)
+        .unwrap();
+    s.pay_debt(closed, 300, "green").unwrap();
+    let row = s.debt(open).unwrap().unwrap();
+    assert_eq!((row.id, row.status.as_str(), row.task), (open, "open", 1));
+    let row = s.debt(closed).unwrap().unwrap();
+    assert_eq!((row.id, row.status.as_str()), (closed, "paid"));
+    assert_eq!(
+        s.debts(None, false).unwrap().iter().find(|r| r.id == closed),
+        Some(&row),
+        "the same row `debts` returns"
+    );
+    assert!(s.debt(closed + 100).unwrap().is_none());
+}
