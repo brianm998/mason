@@ -957,7 +957,7 @@ s265.sh	cargo-manifest	-p mason-platform -- wait_until replacing_a_missing_progr
 s2650.sh	cargo-manifest	-p mason-daemon --test it batch_reopen_ci:: ;; -p mason-store --test batch_reopen_records ;; -p mason-daemon --lib landing::tests::the_batch_note_lists	-	n	n	-	-
 s2651.sh	e2e	-	fun describeRaw ;; NamedPill(model, "provider" ;; feature.control-pending ;; compose = "done"	n	n	-	-
 s2654.sh	cargo+text	-p mason-conformance --test windows_check	^\[suite.windows-check\] ;; ^runs_on = "windows-2022" ;; "windows-check" ;; ^Summary:	n	n	-	mentions docs/stages
-s2656.sh	e2e	-	-	n	n	-	-
+s2656.sh	dead	-	-	n	n	-	-
 s266.sh	cargo-manifest	-p mason-platform shell:: ;; -p mason-pipeline doctor_reports_the_shell	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2660.sh	cargo+text	-p mason-step-host --test host pinned_gate_variables_are_removed	^Summary:	n	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
 s2662.sh	cargo+text	-p mason-testing --lib a_run_that_was_cut_off_is_never_baseline_quarantined_or_flaky ;; -p mason-daemon --lib a_run_cut_off_by_the_runner_or_stalled_is_not_a_finished_run ;; -p mason-daemon --lib a_wave_cut_off_at_its_limit_ends_the_whole_split_as_timed_out ;; -p mason-daemon --test it -- landing_cutoff_not_green::	^Summary:	n	n	-	mentions docs/stages
@@ -1040,6 +1040,7 @@ s2808.sh	cargo-manifest	-p mason-daemon --test nodes a_sharded_suite_on_a_node_r
 s2809.sh	cargo+text	-p mason-daemon --lib ci_read::tests ;; -p mason-daemon --lib ownersteps::tests ;; -p mason-daemon --test it release_ci_rerun::exit_ -- --test-threads 1	^Summary:  ;; Not verified	n	n	-	mentions docs/stages
 s281.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "every tool has a spec and is in a step" -p mason-adapter-api --lib -- every_tool_has_a_spec_and_belongs_to_some_ste ;; run "submit_diagnosis is validated" -p mason-adapter-api --lib -- diagnosis	-	n	n	-	cargo via helper function
 s2821.sh	cargo-manifest	-p mason-daemon --test it basecheck_coordinator::	-	n	n	-	-
+s2848.sh	text-lint	-	owner_action ;; needs-you:open-checklist: ;; ^compose = "done"	n	n	-	-
 s286.sh	cargo-manifest	-p mason-daemon --lib -- results_file_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s287.sh	cargo-manifest	-p mason-daemon --lib -- review_diff_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s288.sh	text-lint	-	wait_share: 0.6,	n	n	-	-

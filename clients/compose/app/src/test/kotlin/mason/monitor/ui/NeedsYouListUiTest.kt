@@ -9,6 +9,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
@@ -44,5 +45,19 @@ class NeedsYouListUiTest {
         onNodeWithTag("approval:2").assertIsDisplayed()
         assertTrue(m.sectionRows("needs_attention").isEmpty())
         assertEquals(0, onAllNodesWithTag("cards:needs_attention:bigger").fetchSemanticsNodes().size)
+    }
+
+    @Test fun ownerActionTaskShowsItsOpenStepsAndChecklistButton() = runComposeUiTest {
+        val m = model()
+        m.home = HomeView(attention = listOf(
+            AttentionItem(task = row(1), owner_action = OwnerActionNeed(summary = "Ship", done = 2, total = 5, name = "TEAM", kind = "var", how = "Set it")),
+            AttentionItem(task = row(2)),
+        ))
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { Box(Modifier.width(700.dp)) { SectionPage(m, "needs_attention") } } }
+        onNodeWithTag("needs-you:progress:1").assertTextEquals("Steps only you can do: 2 of 5 done")
+        onNodeWithTag("needs-you:next:1").assertTextEquals("Next: TEAM (var): Set it")
+        onNodeWithTag("needs-you:open-checklist:1").assertIsDisplayed()
+        assertEquals(0, onAllNodesWithTag("needs-you:open-checklist:2").fetchSemanticsNodes().size)
+        assertEquals(0, onAllNodesWithTag("needs-you:progress:2").fetchSemanticsNodes().size)
     }
 }
