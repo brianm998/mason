@@ -278,7 +278,10 @@ fn repo_reads(src: &str, text: &str) -> Vec<String> {
         {
             (dir, &line[i..])
         } else if let Some(i) = line.find("CARGO_MANIFEST_DIR") {
-            (krate.as_str(), &line[i + "CARGO_MANIFEST_DIR".len()..])
+            (
+                krate.as_str(),
+                line[i + "CARGO_MANIFEST_DIR".len()..].trim_start_matches('"'),
+            )
         } else {
             continue;
         };
