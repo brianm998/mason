@@ -40,6 +40,7 @@ fun MonitorModel.sidebarEntries(): List<SidebarEntry> = buildList {
     add(SidebarEntry.Rule)
     Releases.sidebarRows(releases, project).forEach { add(SidebarEntry.ReleasesRow(it.project, it.train, it.count)) }
     add(SidebarEntry.PageLink("Landing", Page.Landing))
+    add(SidebarEntry.PageLink("Timeline", Page.Timeline))
     add(SidebarEntry.PageLink("LLM Providers", Page.Usage))
     add(SidebarEntry.PageLink("Pipeline", Page.Pipeline))
     add(SidebarEntry.PageLink("Health", Page.Health))
