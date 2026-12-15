@@ -1049,6 +1049,8 @@ s2859.sh	cargo+text	-p mason-daemon --lib -- --exact update::tests::a_selftest_w
 s286.sh	cargo-manifest	-p mason-daemon --lib -- results_file_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2869.sh	cargo-manifest	-p mason-daemon --test it -- landing_fix_budget	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s287.sh	cargo-manifest	-p mason-daemon --lib -- review_diff_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2871.sh	cargo-manifest	-p mason-daemon --lib -- --exact cargo_targets::tests::the_binaries_that_held_the_failing_tests_are_all_that_rerun cargo ;; -p mason-daemon --lib -- --exact blame_author::tests::a_function_is_defined_by_its_whole_name blame_author::tests::a_dif ;; -p mason-landing -- --exact config::tests::blame_by_author_is_a_rung_that_may_come_before_fix	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2872.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_rerun_binaries::a_flaky_binary_is_confirmed_by_its_own_rerun_and_the_batch_ ;; -p mason-daemon --test it -- --exact landing_blame_author::the_member_that_added_the_failing_test_goes_back_with_no_spli	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s288.sh	text-lint	-	wait_share: 0.6,	n	n	-	-
 s290.sh	cargo-manifest	-p mason-daemon --lib -- the_project_files_own_settings_are_listed_with_an_off_zero_named	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s292.sh	cargo-manifest	-p mason-daemon --test it plugin_adapters:: ;; -p mason-daemon --lib -- host_ci_and_tracker_can_be_a_plugin ;; -p mason-plugins --test adapters ;; -p mason-testing --test plugin_results	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
