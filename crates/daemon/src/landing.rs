@@ -30,6 +30,7 @@ use mason_adapter_api::service::{
     BuildSystemAdapter, CheckCounts, Checks, CiHeld, CiJobCounts, CiRunJobs, CiState, CiVerdict,
     GitHostAdapter, Observed, PollEvent, Poller, PrState, Review,
 };
+use mason_core::landing_step::{place, steps_view, StepId};
 use mason_core::progress::{Change, Figure};
 use mason_core::*;
 use mason_landing::audit::{self, Removal};
@@ -62,8 +63,29 @@ pub enum Verdict {
     Held,
 }
 
-/// The batch's phases: forming, integrating, running suites, landing.
-const PHASES: u64 = 4;
+/// The store's step rows as the pure module reads them.
+pub(crate) fn step_entries(
+    rows: &[mason_store::BatchStepRow],
+) -> Vec<mason_core::landing_step::Entry> {
+    rows.iter()
+        .filter_map(|r| {
+            Some(mason_core::landing_step::Entry {
+                step: StepId::from_id(&r.step)?,
+                round: r.round,
+                entered_ms: r.entered_at,
+                left_ms: r.left_at,
+                outcome: r.outcome.clone(),
+            })
+        })
+        .collect()
+}
+
+/// What a batch's runner knows of its steps between store reads.
+#[derive(Default)]
+struct StepTrack {
+    /// The step the batch is in, with the round it was entered in.
+    current: Option<(StepId, u64)>,
+}
 
 /// Whether every task of a batch is immune to testing (`flags`, one per task, true when the task
 /// has a `tests:all` debt). An empty batch is not.
@@ -2438,6 +2460,12 @@ fn note_read(d: &Daemon, pid: ProjectId, unread: Option<&str>, after: Duration) 
 /// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
 /// speculative batches that went red.
 fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
+    // A testing pause (#2812) sets the size; landing.toml's value applies again when it ends.
+    if cfg.mode != config::Mode::PrEach {
+        if let Some(p) = crate::testing_pause::active(d, pid) {
+            return p.batch_size as usize;
+        }
+    }
     let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
     if cfg.mode == config::Mode::PrEach {
         1
@@ -3432,6 +3460,8 @@ fn run_batch(
                     member_tasks,
                     runs: Default::default(),
                     batch_id: Default::default(),
+                    steps: Default::default(),
+                    step_round: Default::default(),
                     ci,
                     real_ci_red: std::sync::atomic::AtomicBool::new(false),
                     ci_red_jobs: Default::default(),
@@ -3672,6 +3702,10 @@ struct Runner {
     /// Makes each suite run's host id its own: a host id names one run.
     runs: std::sync::atomic::AtomicU64,
     batch_id: std::sync::atomic::AtomicU64,
+    /// The landing step the batch is in (#2657): reporting only.
+    steps: Mutex<StepTrack>,
+    /// The verification round the batch is in, as its steps are recorded.
+    step_round: std::sync::atomic::AtomicU64,
     ci: Option<crate::services::Ci>,
     /// Set by the last CI or PR verdict when a red job was judged a real failure (the
     /// judge is on): the red ladder then sends the batch back without a rerun.
@@ -3904,23 +3938,22 @@ impl Runner {
             .join(format!("{}-b{}", self.project().id, self.slot))
     }
 
-    /// The batch's phases, for each member's landing run: `done` of [`PHASES`] with the
-    /// name of the one it is in. (Suite counts and check counts are sub-counts.)
-    fn phase(&self, done: u64, name: &str) {
-        let msg = format!("batch: {name}");
+    /// Show each member's landing record where the batch is: `done` of the batch's steps
+    /// (the planned ones that are not skipped) and a message naming the step. The unit stays
+    /// `phases`: it marks a landing record. Deferred members (#2611) are not written to.
+    fn members_progress(&self, done: u64, total: u64, msg: &str) {
         for run in &self.live_runs() {
             self.d.progress_report(*run, |p, now| {
                 let before = (p.done, p.total, p.unit.clone());
                 p.unit = "phases".into();
                 p.done = Figure::counted(done);
-                p.total =
-                    Figure::reported(PHASES + u64::from(self.cfg.ladder.contains(&Rung::Fix)));
+                p.total = Figure::reported(total);
                 let mut c = if before == (p.done, p.total, p.unit.clone()) {
                     Change::None
                 } else {
                     Change::Urgent
                 };
-                if p.set_message(&msg, now) == Change::Urgent {
+                if p.set_message(msg, now) == Change::Urgent {
                     c = Change::Urgent;
                 }
                 if c != Change::None {
@@ -3929,6 +3962,104 @@ impl Runner {
                 c
             });
         }
+    }
+
+    /// The batch's recorded step entries, oldest first.
+    fn step_rows(&self, batch: u64) -> Vec<mason_core::landing_step::Entry> {
+        step_entries(&self.d.store.batch_steps(batch).unwrap_or_default())
+    }
+
+    /// Enter a landing step (reporting only: no decision reads it). Ends the step the batch was
+    /// in, records the new one and tells the members. The checks a verification round runs do
+    /// not move a batch that is finding the cause of a red, waiting for the batch ahead,
+    /// promoting or past landing: the red ladder's reruns and the re-check after the base moved
+    /// call the same functions.
+    fn step(&self, id: StepId) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if batch == 0 {
+            return;
+        }
+        let round = self.step_round.load(std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut g = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+            if g.current == Some((id, round)) {
+                return;
+            }
+            if id.is_check()
+                && matches!(
+                    g.current.map(|c| c.0),
+                    Some(
+                        StepId::FindingCause
+                            | StepId::WaitingAhead
+                            | StepId::Promoting
+                            | StepId::PostLand
+                    )
+                )
+            {
+                return;
+            }
+            let now = now_ms();
+            let outcome = if id == StepId::FindingCause {
+                "failed"
+            } else {
+                "done"
+            };
+            let _ = self.d.store.end_batch_step(batch, outcome, now);
+            let _ = self.d.store.add_batch_step(batch, id.id(), round, now);
+            g.current = Some((id, round));
+        }
+        self.step_progress(batch, id);
+        self.d.poke();
+    }
+
+    fn step_progress(&self, batch: u64, id: StepId) {
+        let views = steps_view(&self.step_rows(batch));
+        if let Some((i, n)) = place(&views, id) {
+            self.members_progress(
+                u64::from(i) - 1,
+                u64::from(n),
+                &format!("batch: step {i} of {n}, {}", id.name()),
+            );
+        }
+    }
+
+    /// The batch has landed: every member's record is complete.
+    fn steps_landed(&self) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let n = place(&steps_view(&self.step_rows(batch)), StepId::Promoting)
+            .map_or(1, |(_, n)| u64::from(n));
+        self.members_progress(n, n, "batch: landed");
+    }
+
+    /// Record which of a verification's optional steps apply, once `suites_for` has decided
+    /// what runs: the others are reported as skipped, not pending.
+    fn plan_steps(&self, suites: &[String]) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if batch == 0 {
+            return;
+        }
+        let ci = self.cfg.mode.uses_candidate_ref() || self.cfg.mode.uses_pr();
+        let mut skipped: Vec<&str> = vec![];
+        if self.cfg.tier("lint").is_none() {
+            skipped.push(StepId::Lint.id());
+        }
+        if ci || self.cfg.batch_suites().is_some() {
+            skipped.push(StepId::Build.id());
+        }
+        if suites.is_empty() {
+            skipped.push(StepId::Suites.id());
+        }
+        if !self.fast_tier.load(std::sync::atomic::Ordering::SeqCst) {
+            skipped.push(StepId::Fast.id());
+        }
+        if !ci {
+            skipped.push(StepId::Ci.id());
+        }
+        let round = self.step_round.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = self
+            .d
+            .store
+            .set_batch_plan(batch, round, &skipped, now_ms());
     }
 
     /// What the batch is waiting on, as each member's message.
@@ -4136,17 +4267,11 @@ impl Runner {
             .collect::<Vec<_>>()
             .join(",");
         match phase {
-            "merged" => self.phase(1, "integrating"),
-            "verifying" => self.phase(2, "running suites"),
-            "fixing" => self.phase(3, "fixing forward"),
-            "promoting" => self.phase(
-                3 + u64::from(self.cfg.ladder.contains(&Rung::Fix)),
-                "pushing",
-            ),
-            "landed" => self.phase(
-                PHASES + u64::from(self.cfg.ladder.contains(&Rung::Fix)),
-                "landed",
-            ),
+            // The steps record the other phases as they are entered (#2657).
+            "promoting" => self.step(StepId::Promoting),
+            "landed" => self.steps_landed(),
+            // The fix-forward rung is inside the finding-cause step: its message stays.
+            "fixing" => self.say("batch: fixing forward"),
             _ => {}
         }
         let note = match &*self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -4174,6 +4299,34 @@ impl Runner {
     }
 
     fn run(&self, tasks: Vec<(TaskId, String)>) {
+        self.run_inner(tasks);
+        // The runner is done, post-land tier included: the batch ends (#2657).
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if batch == 0 {
+            return;
+        }
+        let phase = self
+            .d
+            .store
+            .batch(batch)
+            .ok()
+            .flatten()
+            .map(|b| b.phase)
+            .unwrap_or_default();
+        if mason_core::landing_step::ENDINGS.contains(&phase.as_str()) {
+            let now = now_ms();
+            let _ = self.d.store.end_batch_step(batch, "done", now);
+            let round = self.step_round.load(std::sync::atomic::Ordering::SeqCst);
+            let _ = self
+                .d
+                .store
+                .add_batch_step(batch, StepId::Ended.id(), round, now);
+            let _ = self.d.store.end_batch_step(batch, &phase, now);
+            self.d.poke();
+        }
+    }
+
+    fn run_inner(&self, tasks: Vec<(TaskId, String)>) {
         let d = &self.d;
         let p = self.project().clone();
         let ids: Vec<u64> = tasks.iter().map(|t| t.0 .0).collect();
@@ -4201,8 +4354,33 @@ impl Runner {
         self.link
             .batch
             .store(batch_id, std::sync::atomic::Ordering::SeqCst);
+        // A testing pause (#2812) is named on the batch: its size and that whole runs wait.
+        if reopen.is_none() {
+            if let Some(tp) = crate::testing_pause::active(d, self.pid) {
+                let _ = d
+                    .store
+                    .append_batch_note(batch_id, &crate::testing_pause::note(&tp));
+            }
+        }
         self.point("batch_formed");
-        self.phase(0, "forming");
+        // A reopened batch: the step the old daemon left open ended with it, and the step is
+        // entered again (#2657). A new batch starts in `forming`.
+        match reopen.as_ref() {
+            Some(o) => {
+                self.step_round
+                    .store(o.round.max(1), std::sync::atomic::Ordering::SeqCst);
+                let left = d
+                    .store
+                    .end_batch_step(batch_id, mason_core::landing_step::INTERRUPTED, now_ms())
+                    .ok()
+                    .flatten();
+                match left.and_then(|(s, _)| StepId::from_id(&s)) {
+                    Some(prev) if prev != StepId::Ended => self.step(prev),
+                    _ => self.step(StepId::Forming),
+                }
+            }
+            None => self.step(StepId::Forming),
+        }
         let def = d.current_def(self.pid);
         let remote = if self.cfg.mode.local_only() {
             None
@@ -4409,6 +4587,8 @@ impl Runner {
             }
             rounds += 1;
             let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
+            self.step_round
+                .store(rounds as u64, std::sync::atomic::Ordering::SeqCst);
             self.stopped
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4474,6 +4654,7 @@ impl Runner {
             self.link.set_tip(Tip::Assembling);
             self.set_stack(None);
             let stack = self.stack_target();
+            self.step(StepId::Merging);
             // A reopened batch finds the tree it verified where it left it; a different one, or
             // none, means what is running is not for this tree: it starts over in a new round.
             let mut resumed = false;
@@ -4500,6 +4681,8 @@ impl Runner {
                         rounds += 1;
                         limit += 1;
                         let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
+                        self.step_round
+                            .store(rounds as u64, std::sync::atomic::Ordering::SeqCst);
                         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
                         batch.assemble_on(None, &active, &point)
                     }
@@ -4541,6 +4724,9 @@ impl Runner {
                         fetch_wait.as_secs()
                     );
                     rounds -= 1;
+                    self.step_round
+                        .store(rounds as u64, std::sync::atomic::Ordering::SeqCst);
+                    self.step(StepId::Forming);
                     if crate::net::is_network(&e.to_string()) {
                         d.net.note(now_ms(), 0);
                     }
@@ -4768,6 +4954,7 @@ impl Runner {
                     notes.push(why);
                 }
             }
+            self.plan_steps(&suites);
             self.record(
                 batch_id,
                 "verifying",
@@ -4912,6 +5099,7 @@ impl Runner {
                         .failed
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
+                self.step(StepId::WaitingAhead);
                 if !self.wait_for_ahead(s) {
                     // Thrown away, whatever it said: rebuild on the last good tree. That is
                     // not one of the batch's own rounds.
@@ -4980,6 +5168,7 @@ impl Runner {
                 };
             }
             if !vr.green {
+                self.step(StepId::FindingCause);
                 self.point("batch_red");
                 self.record(
                     batch_id,
@@ -7219,6 +7408,9 @@ impl Runner {
             .cloned()
             .collect();
         let (local, stopped) = self.without_stopped(def, local);
+        if !local.is_empty() {
+            self.step(StepId::Suites);
+        }
         let mut notes = stopped;
         notes.extend(impact.note());
         // The batch tier's narrowed selection, when `narrow = true` and the full test stands behind it.
@@ -8172,6 +8364,7 @@ impl Runner {
         prefix: &str,
     ) -> crate::suites::OverRun {
         let d = &self.d;
+        self.step(StepId::Fast);
         let mut out = crate::suites::OverRun {
             green: true,
             failed: BTreeSet::new(),
@@ -8359,6 +8552,7 @@ impl Runner {
         if added.is_empty() {
             return out;
         }
+        self.step(StepId::Fast);
         self.lint_files
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -8571,6 +8765,7 @@ impl Runner {
         let Some(tier) = self.cfg.tier("lint") else {
             return out;
         };
+        self.step(StepId::Lint);
         let members = self.members(def);
         for name in &tier.suites {
             let Some(suite) = def.testing.suite(name) else {
@@ -8815,6 +9010,7 @@ impl Runner {
             &def.testing.impact,
             with_replacements(step.suites.clone(), &impact),
         );
+        self.step(StepId::Build);
         self.build_suites(def, &names, wt, log_dir, prefix, "the batch", true)
     }
 
@@ -10357,6 +10553,7 @@ impl Runner {
     }
 
     fn ci_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
+        self.step(StepId::Ci);
         let (ci, cfg) = self.ci.clone().ok_or("the project has no [ci] section")?;
         self.real_ci_red
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -10810,6 +11007,7 @@ impl Runner {
     /// The pull-request modes: push a branch, open a PR from it, wait for its checks.
     /// Red closes the PR; green keeps it (in `self.pr`) for the merge.
     fn pr_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
+        self.step(StepId::Ci);
         let host = self
             .host
             .clone()
@@ -13270,6 +13468,7 @@ impl Runner {
         if !self.d.landing.postland_enter(self.pid, batch_id, commit) {
             return;
         }
+        self.step(StepId::PostLand);
         while let Some(range) = self.d.landing.postland_take(self.pid) {
             self.post_land_range(&range, def, log_dir);
         }
@@ -13442,6 +13641,7 @@ impl Runner {
         if tier.suites.is_empty() {
             return;
         }
+        self.step(StepId::PostLand);
         let wt = self
             .int_wt()
             .with_file_name(format!("{}-post{}", p.id, self.slot));

@@ -10,8 +10,8 @@
 use crate::config::ProjectCfg;
 use crate::daemon::Daemon;
 use crate::releases::commands::{landed_since_cached, start, train_name, StartReq};
-use crate::schedule::{row_name, Spec};
-use mason_core::release_auto::{decide, Facts, Newest, Verdict};
+use crate::schedule::{row_name, ReleaseSpec, Spec};
+use mason_core::release_auto::{decide, Facts, Newest, Settings, Source, Verdict};
 use mason_core::*;
 use mason_store::ScheduleRow;
 use std::sync::Arc;
@@ -28,6 +28,59 @@ fn failed(r: &BuildRecord) -> bool {
                 | ReleaseOutcome::Unconfirmed
         )
     ) && r.visibility != ReleaseVisibility::Discarded
+}
+
+/// The project's recurring jobs with the release schedules its repository declares (task
+/// 2525): a train with a `[train.schedule]` and no registration `kind = "release"` table of its
+/// own gets one, named `release-<train>`. A registration table for the train replaces the
+/// repository's entirely, `enabled = false` included.
+pub fn all_specs(p: &ProjectCfg) -> Vec<Spec> {
+    let mut specs = p.schedules();
+    let Ok(cfg) = crate::releases::version::config_of(p) else {
+        return specs;
+    };
+    let single = cfg.trains.len() == 1;
+    for t in &cfg.trains {
+        let Some(sc) = t.schedule else { continue };
+        let covered = specs.iter().any(|s| {
+            s.release.as_ref().is_some_and(|r| match &r.train {
+                Some(n) => n == &t.name,
+                None => single,
+            })
+        });
+        if covered {
+            continue;
+        }
+        let d = Settings::default();
+        specs.push(Spec {
+            name: format!("release-{}", t.name),
+            kind: "release".into(),
+            every_ms: 24 * 3_600_000,
+            title: String::new(),
+            body: String::new(),
+            command: None,
+            parser: "tap".into(),
+            results_file: None,
+            timeout: std::time::Duration::from_secs(1800),
+            ci: None,
+            deps: None,
+            cmd: None,
+            release: Some(ReleaseSpec {
+                train: Some(t.name.clone()),
+                settings: Settings {
+                    enabled: true,
+                    source: Source::Repository,
+                    every_days: sc.every_days,
+                    nightly_at: sc.at,
+                    when_drained: sc.when_drained,
+                    settle_ms: sc.settle_ms.unwrap_or(d.settle_ms),
+                    min_gap_ms: sc.min_gap_ms.unwrap_or(d.min_gap_ms),
+                },
+            }),
+            runs_here: false,
+        });
+    }
+    specs
 }
 
 /// The facts of one train at `now` (`tz_min`: the local offset). Read from the records in the
@@ -92,6 +145,9 @@ pub(crate) fn facts(
         drained_since,
         busy_task,
         newest,
+        has_ready: builds
+            .iter()
+            .any(|r| r.outcome == Some(ReleaseOutcome::Ready)),
         building: builds.iter().any(|r| !r.finished()),
         landed,
     })
