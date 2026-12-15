@@ -51,10 +51,11 @@ fn conflicted_paths(out: &[u8]) -> Vec<String> {
 
 fn handled(r: &Resolvers, json_union: &[String], path: &str) -> bool {
     [
-        &r.migrations,
+        r.migrations.as_slice(),
         &r.sorted_lines,
         &r.append_lines,
-        &json_union.to_vec(),
+        &r.sorted_rows,
+        json_union,
     ]
     .iter()
     .any(|g| g.iter().any(|p| glob_match(p, path)))
@@ -209,6 +210,18 @@ pub fn run_pairs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_tables_use_the_configured_resolver() {
+        let r = Resolvers {
+            sorted_rows: vec!["docs/*.tsv".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            unresolvable(&r, &[], &["docs/census.tsv".into(), "code".into()]),
+            ["code"]
+        );
+    }
 
     #[test]
     fn paths_are_read_up_to_the_empty_entry() {

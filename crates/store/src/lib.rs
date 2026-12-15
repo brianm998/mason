@@ -7196,35 +7196,33 @@ impl Store {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
-                    files.lines().map(String::from).collect(),
+                    files.split_terminator('\0').map(String::from).collect(),
                 ))
             })?;
             rows.collect()
         })
     }
 
-    /// Remember a trial merge (replacing an older answer for the same key).
-    pub fn put_conflict_prediction(
+    /// Save one pass in a single transaction, including clean trials.
+    pub fn put_conflict_predictions(
         &self,
-        head_a: &str,
-        head_b: &str,
         base_tip: &str,
-        files: &[String],
+        entries: Vec<(String, String, Vec<String>)>,
         now_ms: u64,
     ) -> Result<(), StoreError> {
-        let (a, b, t, f) = (
-            head_a.to_string(),
-            head_b.to_string(),
-            base_tip.to_string(),
-            files.join("\n"),
-        );
+        let tip = base_tip.to_string();
         self.write(move |c| {
-            c.execute(
-                "INSERT OR REPLACE INTO conflict_predictions (head_a, head_b, base_tip, files, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![a, b, t, f, now_ms as i64],
-            )
-            .map(|_| ())
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT OR REPLACE INTO conflict_predictions (head_a, head_b, base_tip, files, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (a, b, files) in entries {
+                    insert.execute(params![a, b, tip, files.join("\0"), now_ms as i64])?;
+                }
+            }
+            tx.commit()
         })
     }
 

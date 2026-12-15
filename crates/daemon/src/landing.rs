@@ -1634,6 +1634,9 @@ fn coordinate(
             let _ = d
                 .store
                 .prune_batch_runs(now_ms().saturating_sub(2 * 24 * 3600 * 1000));
+            let _ = d
+                .store
+                .prune_conflict_predictions(now_ms().saturating_sub(7 * 24 * 3600 * 1000));
             sweep_integration(&d, pid);
             remove_refs(&d, pid, None, None, &[]);
         }
@@ -2315,8 +2318,7 @@ fn form_and_start(
         }
     };
     // Trial merges of the waiting tasks run in the background; forming uses what is cached (#2822).
-    let heads: Vec<(u64, String)> = waiting.iter().map(|w| (w.task.0, w.head.clone())).collect();
-    crate::conflictpredict::refresh(d, pid, &cfg, &heads);
+    crate::conflictpredict::refresh(d, pid, &cfg, &queued);
     // Batches of the dead daemon that can be reopened start again as they were, before anything
     // new is formed: their tasks may not go into another batch meanwhile.
     let mut hold_for_offer = false;

@@ -17,7 +17,8 @@ use std::sync::Arc;
 /// What is known of one project's waiting tasks.
 #[derive(Default)]
 pub struct Predict {
-    cache: Cache,
+    waiting: Vec<(u64, String)>,
+    complete: bool,
     /// The base tip the cache holds answers for.
     tip: String,
     /// A background pass is running.
@@ -52,19 +53,22 @@ impl Predict {
     }
 
     /// Rebuild the task-level answers from the cache for `waiting` (task, head).
-    fn rebuild(&mut self, waiting: &[(u64, String)]) {
+    fn rebuild(&mut self, cache: &Cache, cfg: &LandingConfig) {
+        let waiting = &self.waiting;
         self.pairs.clear();
         self.base.clear();
         for (i, (ta, ha)) in waiting.iter().enumerate() {
-            if let Some(f) = self.cache.get(ha, AGAINST_BASE, &self.tip) {
+            if let Some(f) = cache.get(ha, AGAINST_BASE, &self.tip) {
+                let f = predict::unresolvable(&cfg.resolve, &cfg.json_union, f);
                 if !f.is_empty() {
-                    self.base.insert(*ta, f.clone());
+                    self.base.insert(*ta, f);
                 }
             }
             for (tb, hb) in &waiting[i + 1..] {
-                if let Some(f) = self.cache.get(ha, hb, &self.tip) {
+                if let Some(f) = cache.get(ha, hb, &self.tip) {
+                    let f = predict::unresolvable(&cfg.resolve, &cfg.json_union, f);
                     if !f.is_empty() {
-                        self.pairs.push((*ta, *tb, f.clone()));
+                        self.pairs.push((*ta, *tb, f));
                     }
                 }
             }
@@ -85,111 +89,109 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, waiting: &[
     let Ok(tip) = git::rev_parse(&repo, &base_ref) else {
         return;
     };
-    let heads: Vec<String> = waiting.iter().map(|(_, h)| h.clone()).collect();
-    let stored = d.store.conflict_predictions(&tip).unwrap_or_default();
-    let old_tip = crate::landing::with_predict(d, pid, |st| {
-        let old = (st.tip != tip).then(|| std::mem::replace(&mut st.tip, tip.clone()));
-        if old.is_some() {
-            // What an earlier run stored for this tip.
-            for (a, b, f) in stored {
-                st.cache.put(&a, &b, &tip, f);
-            }
-        }
-        old.filter(|o| !o.is_empty())
-    });
-    if let Some(old) = old_tip {
-        carry(d, pid, &repo, &old, &tip, waiting);
-    }
     let start = crate::landing::with_predict(d, pid, |st| {
-        let live: BTreeSet<String> = heads.iter().cloned().collect();
-        st.cache.retain_live(&tip, &live);
-        st.rebuild(waiting);
-        if st.running || predict::missing(&st.cache, &heads, &tip).is_empty() {
-            return false;
+        if st.tip != tip || st.waiting != waiting {
+            // Keep known answers while another task joins. A replacement head
+            // must never inherit the old head's conflicts.
+            let unchanged: BTreeSet<_> = st
+                .waiting
+                .iter()
+                .filter(|w| st.tip == tip && waiting.contains(w))
+                .map(|w| w.0)
+                .collect();
+            st.pairs
+                .retain(|(a, b, _)| unchanged.contains(a) && unchanged.contains(b));
+            st.base.retain(|t, _| unchanged.contains(t));
+            st.waiting = waiting.to_vec();
+            st.complete = false;
+        }
+        if st.running || st.complete {
+            return None;
         }
         st.running = true;
-        true
+        Some(std::mem::replace(&mut st.tip, tip.clone()))
     });
-    if !start {
-        return;
-    }
-    let (d2, cfg2, waiting2) = (d.clone(), cfg.clone(), waiting.to_vec());
+    let Some(old) = start else { return };
+    let (worker, cfg, waiting) = (d.clone(), cfg.clone(), waiting.to_vec());
     let spawned = std::thread::Builder::new()
         .name("conflict-predict".into())
-        .spawn(move || pass(&d2, pid, &repo, &tip, &cfg2, &waiting2));
+        .spawn(move || {
+            let cache = pass(&worker, &repo, &old, &tip, &cfg, &waiting);
+            crate::landing::with_predict(&worker, pid, |st| {
+                st.running = false;
+                if st.tip == tip {
+                    st.rebuild(&cache, &cfg);
+                    let n = waiting.iter().map(|w| &w.1).collect::<BTreeSet<_>>().len();
+                    st.complete = st.waiting == waiting && cache.len() == n * (n + 1) / 2;
+                }
+            });
+        });
     if spawned.is_err() {
         crate::landing::with_predict(d, pid, |st| st.running = false);
     }
 }
 
-/// Entries under the old tip that the base change cannot have altered become entries under the
-/// new one.
-fn carry(
-    d: &Arc<Daemon>,
-    pid: ProjectId,
+/// All store access, change detection and trial merges happen on the worker.
+fn pass(
+    d: &Daemon,
     repo: &std::path::Path,
     old: &str,
-    new: &str,
-    waiting: &[(u64, String)],
-) {
-    let touched: BTreeSet<String> = git::run(repo, &["diff", "--name-only", old, new])
-        .map(|o| o.lines().map(String::from).collect())
-        .unwrap_or_else(|_| {
-            // Unknown change: nothing carries.
-            BTreeSet::from(["*".to_string()])
-        });
-    let mut own: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (_, h) in waiting {
-        let f = if touched.contains("*") {
-            touched.clone()
-        } else {
-            git::run(repo, &["diff", "--name-only", &format!("{old}...{h}")])
-                .map(|o| o.lines().map(String::from).collect())
-                .unwrap_or_else(|_| BTreeSet::from(["*".to_string()]))
-        };
-        own.insert(h.clone(), f);
-    }
-    let files_of =
-        |h: &str| -> BTreeSet<String> { own.get(h).cloned().unwrap_or_else(|| touched.clone()) };
-    let mut old_cache = crate::landing::with_predict(d, pid, |st| std::mem::take(&mut st.cache));
-    old_cache.carry(old, new, &touched, &files_of);
-    for ((a, b, _), f) in old_cache.entries() {
-        let _ = d.store.put_conflict_prediction(a, b, new, f, now_ms());
-    }
-    crate::landing::with_predict(d, pid, |st| st.cache = old_cache);
-}
-
-/// One background pass: try every pair the cache lacks, `predict_jobs` at a time.
-fn pass(
-    d: &Arc<Daemon>,
-    pid: ProjectId,
-    repo: &std::path::Path,
     tip: &str,
     cfg: &LandingConfig,
     waiting: &[(u64, String)],
-) {
-    let heads: Vec<String> = waiting.iter().map(|(_, h)| h.clone()).collect();
-    let todo =
-        { crate::landing::with_predict(d, pid, |st| predict::missing(&st.cache, &heads, tip)) };
-    let done = predict::run_pairs(
-        repo,
-        tip,
-        &todo,
-        &cfg.resolve,
-        &cfg.json_union,
-        cfg.predict_jobs,
-    );
-    for (a, b, f) in &done {
-        let _ = d.store.put_conflict_prediction(a, b, tip, f, now_ms());
-    }
-    crate::landing::with_predict(d, pid, |st| {
-        st.running = false;
-        // The base may have moved while this ran: those answers are stale.
-        if st.tip == tip {
-            for (a, b, f) in done {
-                st.cache.put(&a, &b, tip, f);
-            }
-            st.rebuild(waiting);
+) -> Cache {
+    let live: BTreeSet<String> = waiting.iter().map(|(_, h)| h.clone()).collect();
+    let mut cache = Cache::default();
+    let mut additions = vec![];
+    if !old.is_empty() && old != tip {
+        for (a, b, f) in d.store.conflict_predictions(old).unwrap_or_default() {
+            cache.put(&a, &b, old, f);
         }
-    });
+        cache.retain_live(old, &live);
+        carry(&mut cache, repo, old, tip, &live);
+        // Discard the old keys BEFORE storing anything under the new tip.
+        cache.retain_live(tip, &live);
+        additions.extend(
+            cache
+                .entries()
+                .map(|((a, b, _), f)| (a.clone(), b.clone(), f.clone())),
+        );
+    }
+    for (a, b, f) in d.store.conflict_predictions(tip).unwrap_or_default() {
+        cache.put(&a, &b, tip, f);
+    }
+    cache.retain_live(tip, &live);
+    let heads: Vec<_> = live.into_iter().collect();
+    let todo = predict::missing(&cache, &heads, tip);
+    // Persist raw paths so a change to [resolve] also applies to carried pairs.
+    let done = predict::run_pairs(repo, tip, &todo, &Default::default(), &[], cfg.predict_jobs);
+    for (a, b, f) in &done {
+        cache.put(a, b, tip, f.clone());
+    }
+    additions.extend(done);
+    if !additions.is_empty() {
+        let _ = d.store.put_conflict_predictions(tip, additions, now_ms());
+    }
+    cache
+}
+
+fn carry(cache: &mut Cache, repo: &std::path::Path, old: &str, new: &str, live: &BTreeSet<String>) {
+    let paths = |range: &str| {
+        git::run(repo, &["diff", "--no-renames", "--name-only", "-z", range]).map(|o| {
+            o.split_terminator('\0')
+                .map(String::from)
+                .collect::<BTreeSet<_>>()
+        })
+    };
+    let Ok(touched) = paths(&format!("{old}..{new}")) else {
+        return;
+    };
+    let mut own = BTreeMap::new();
+    for h in live {
+        let Ok(files) = paths(&format!("{old}...{h}")) else {
+            return;
+        };
+        own.insert(h.as_str(), files);
+    }
+    cache.carry(old, new, &touched, &|h| own[h].clone());
 }
