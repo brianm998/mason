@@ -602,7 +602,7 @@ pub fn suites_as(
         let mut filed = vec![];
         for s in &whole.suites {
             let (what, priority) = match s.state {
-                WholeState::Red => ("red", Priority::Normal),
+                WholeState::Red => ("red", red_priority(d, pid)),
                 WholeState::Flaky => ("flaky", Priority::Low),
                 _ => continue,
             };
@@ -866,6 +866,23 @@ fn is_green(c: &str) -> bool {
     matches!(c, "success" | "neutral" | "skipped")
 }
 
+/// A job GitHub stopped or never ran (a cancel, the job time limit, a skip): the run did not
+/// finish it, so it is not a red job. A run whose only non-green jobs are these is cut off.
+fn is_cut(c: &str) -> bool {
+    matches!(c, "cancelled" | "timed_out" | "skipped")
+}
+
+/// The priority of a task filed for a red the schedule found. MASON's own project files them
+/// urgent, so the nightly hold (which stops everything else while the full test is red) admits
+/// the fix; the hold is the one reader of this, and tasks of other projects keep `Normal`.
+fn red_priority(d: &Daemon, pid: ProjectId) -> Priority {
+    if d.project(pid).is_some_and(crate::selfguard::is_self) {
+        Priority::Urgent
+    } else {
+        Priority::Normal
+    }
+}
+
 /// Move the followed run one step. Nothing here waits: the next tick looks again.
 #[allow(clippy::too_many_arguments)]
 pub fn follow(
@@ -940,10 +957,17 @@ pub fn follow(
                     row.follow = encode(&f);
                     return say;
                 }
-                Ok(Checked::Superseded(say, red)) => {
-                    // Not rerun and nothing filed, but the run did find these jobs red at
-                    // its own commit: that is a finished red full test (#1719).
+                Ok(Checked::Superseded {
+                    say,
+                    red,
+                    jobs,
+                    grouped,
+                }) => {
+                    // Not rerun, but the run did find these jobs red at its own commit: that
+                    // is a finished red full test (#1719), and its reds get their tasks (named
+                    // jobs are skipped like on every other path) so the hold has a fix to wait on.
                     record_red(d, pid, name, &r.sha, &red);
+                    let parts = file_groups(d, pid, ci, name, r, &jobs, &grouped, &branch, false);
                     finish_full_of(
                         d,
                         pid,
@@ -952,6 +976,19 @@ pub fn follow(
                         full::RED,
                         &r.url,
                         "first attempt red; develop had moved on, so not rerun",
+                    );
+                    format!("{say}; {}", parts.join("; "))
+                }
+                Ok(Checked::Cut(say)) => {
+                    // Only cancelled or timed-out jobs: nothing failed, so nothing is red.
+                    finish_full_of(
+                        d,
+                        pid,
+                        name,
+                        &r.sha,
+                        full::CUT_OFF,
+                        "",
+                        "jobs cancelled or timed out; none failed",
                     );
                     say
                 }
@@ -1025,28 +1062,54 @@ fn check(
     }
     if outdated {
         // Develop has moved on: a rerun would spend runners on code that may be fixed. The
-        // schedule dispatches on the current head at its next chance.
-        let red_jobs = red
+        // schedule dispatches on the current head at its next chance. Jobs GitHub cut off
+        // (cancelled, time limit) did not fail, so only the others are red.
+        let (cut, real): (Vec<&ActionsJob>, Vec<&ActionsJob>) = red
             .iter()
-            .map(|j| {
-                let log = host.log_long(j.id).unwrap_or_default();
-                full::RedJob {
-                    workflow: workflow.to_string(),
-                    job: j.name.clone(),
-                    group: group_by.split(&j.name).1,
-                    signatures: full::red_signatures(&log),
-                    ticket: None,
-                }
-            })
-            .collect();
-        return Ok(Checked::Superseded(
-            format!(
-                "run {}: {} job(s) failed, but develop has moved past its commit; superseded, recorded red, not rerun, nothing filed",
+            .partition(|j| j.conclusion.as_deref().is_some_and(is_cut));
+        if real.is_empty() {
+            return Ok(Checked::Cut(format!(
+                "run {}: {} job(s) cancelled or timed out, none failed; cut off, not rerun, nothing filed",
                 f.run_id,
-                red.len()
+                cut.len()
+            )));
+        }
+        let mut red_jobs = vec![];
+        let mut judged = vec![];
+        for j in &real {
+            let log = host.log_long(j.id).unwrap_or_default();
+            red_jobs.push(full::RedJob {
+                workflow: workflow.to_string(),
+                job: j.name.clone(),
+                group: group_by.split(&j.name).1,
+                signatures: full::red_signatures(&log),
+                ticket: None,
+            });
+            let tail = host.log_tail(j.id).unwrap_or_default();
+            judged.push(rules::Judged {
+                job: j.name.clone(),
+                outcome: rules::Outcome::Red,
+                first_log: tail.clone(),
+                second_log: tail,
+            });
+        }
+        let mut grouped = rules::group(&judged, group_by);
+        grouped.infra = cut.len();
+        return Ok(Checked::Superseded {
+            say: format!(
+                "run {}: {} job(s) failed{}, but develop has moved past its commit; superseded, recorded red, not rerun",
+                f.run_id,
+                real.len(),
+                if cut.is_empty() {
+                    String::new()
+                } else {
+                    format!(" and {} were cancelled or timed out", cut.len())
+                }
             ),
-            red_jobs,
-        ));
+            red: red_jobs,
+            jobs,
+            grouped,
+        });
     }
     f.failures = red
         .iter()
@@ -1078,8 +1141,16 @@ fn check(
 enum Checked {
     Green,
     Rerunning(String),
-    /// Red at an old commit: what to say, and the red jobs.
-    Superseded(String, Vec<full::RedJob>),
+    /// Red at an old commit, not rerun: what to say, the red jobs, and the jobs and groups to
+    /// file tasks for.
+    Superseded {
+        say: String,
+        red: Vec<full::RedJob>,
+        jobs: Vec<ActionsJob>,
+        grouped: rules::Grouped,
+    },
+    /// Nothing failed: every non-green job was cancelled or timed out.
+    Cut(String),
 }
 
 fn fence(s: &str) -> String {
@@ -1102,8 +1173,9 @@ fn tails(legs: &[rules::Leg], second: bool) -> String {
         .join("\n\n")
 }
 
-fn title_of(workflow: &str, g: &Group, base: &str) -> String {
+fn title_of(workflow: &str, g: &Group, base: &str, rerun: bool) -> String {
     let what = match g.kind {
+        Kind::Red if !rerun => "red",
         Kind::Red => "red twice",
         Kind::Flaky => "flaky",
     };
@@ -1124,13 +1196,25 @@ fn title_of(workflow: &str, g: &Group, base: &str) -> String {
     }
 }
 
-fn body_of(name: &str, workflow: &str, g: &Group, run: &WorkflowRun, base: &str) -> String {
+fn body_of(
+    name: &str,
+    workflow: &str,
+    g: &Group,
+    run: &WorkflowRun,
+    base: &str,
+    rerun: bool,
+) -> String {
     let keys: Vec<String> = g
         .legs
         .iter()
         .map(|l| format!("- `{}`", mason_core::ci_watch::key(workflow, &l.job)))
         .collect();
     let (what, tail_of, which) = match g.kind {
+        Kind::Red if !rerun => (
+            "failed on its first attempt; develop had moved past the run's commit, so it was not rerun. Check that the failure is still there on the current head before fixing it",
+            tails(&g.legs, false),
+            "the failed first attempt",
+        ),
         Kind::Red => (
             "failed on the first attempt and again when its failed jobs were rerun once, so it is not a one-off",
             tails(&g.legs, true),
@@ -1215,6 +1299,38 @@ fn classify_and_file(
             }
         })
         .collect();
+    let mut parts = file_groups(d, pid, ci, name, run, &jobs, &grouped, base, true);
+    if grouped.infra + grouped.unfinished > 0 {
+        parts.push(format!(
+            "{} job(s) cancelled, infrastructure or unfinished, not filed",
+            grouped.infra + grouped.unfinished
+        ));
+    }
+    let verdict = if grouped.groups.iter().any(|g| g.kind == Kind::Red) {
+        full::RED
+    } else if grouped.groups.is_empty() && grouped.infra + grouped.unfinished > 0 {
+        full::CUT_OFF
+    } else {
+        full::GREEN
+    };
+    Ok((parts.join("; "), verdict, red_jobs))
+}
+
+/// File the tasks for the red and flaky groups of a run (the ones no open task names yet, up to
+/// the cap) and say what happened, one part per line of the schedule's status.
+#[allow(clippy::too_many_arguments)]
+fn file_groups(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    ci: &CiSpec,
+    name: &str,
+    run: &WorkflowRun,
+    jobs: &[ActionsJob],
+    grouped: &rules::Grouped,
+    base: &str,
+    rerun: bool,
+) -> Vec<String> {
+    let workflow = run.workflow.as_str();
     let keys_of = |g: &Group| -> Vec<String> {
         let mut k: Vec<String> = g
             .legs
@@ -1234,14 +1350,17 @@ fn classify_and_file(
     let mut failed = vec![];
     for g in &sel.file {
         let priority = match g.kind {
-            Kind::Red => Priority::Normal,
+            Kind::Red => red_priority(d, pid),
             Kind::Flaky => Priority::Low,
         };
         match emit_task(
             d,
             pid,
-            title_of(workflow, g, base),
-            format!("{}\n\n{range}", body_of(name, workflow, g, run, base)),
+            title_of(workflow, g, base, rerun),
+            format!(
+                "{}\n\n{range}",
+                body_of(name, workflow, g, run, base, rerun)
+            ),
             priority,
             false,
         ) {
@@ -1273,7 +1392,7 @@ fn classify_and_file(
     }
     let mut parts = vec![format!(
         "run {}: {}",
-        f.run_id,
+        run.id,
         if filed.is_empty() {
             "nothing filed".to_string()
         } else {
@@ -1304,20 +1423,7 @@ fn classify_and_file(
     if !failed.is_empty() {
         parts.push(format!("could not file: {}", failed.join(", ")));
     }
-    if grouped.infra + grouped.unfinished > 0 {
-        parts.push(format!(
-            "{} job(s) cancelled, infrastructure or unfinished, not filed",
-            grouped.infra + grouped.unfinished
-        ));
-    }
-    let verdict = if grouped.groups.iter().any(|g| g.kind == Kind::Red) {
-        full::RED
-    } else if grouped.groups.is_empty() && grouped.infra + grouped.unfinished > 0 {
-        full::CUT_OFF
-    } else {
-        full::GREEN
-    };
-    Ok((parts.join("; "), verdict, red_jobs))
+    parts
 }
 
 /// For a red ticket: the commits since the last green full test and the tasks landed in them
