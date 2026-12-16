@@ -438,6 +438,9 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
                 r.wait?.let { WaitBadge(it.cause) }
                 LinkedText(model, OwnerAction.summaryText(r.why_waiting, d), theme.body(), Modifier.testTag("detail:why-waiting"))
             }
+            if (SettingsPayload.isInFlightHold(r.why_waiting)) {
+                Link("Change the in-flight cap in Settings", theme.small(), Modifier.testTag("detail:in-flight-settings")) { model.go(Page.Settings) }
+            }
         }
         r.wait?.let { w ->
             QueueWait.chain(w, r.key).forEachIndexed { i, line ->
@@ -1069,6 +1072,7 @@ fun SettingsPage(model: MonitorModel) {
                 if (r == null) Text("Loading where runs go.", style = theme.body(color = theme.muted))
                 else RemotePlacementBody(r, s.project, { model.changeGlobalMode(it) }, { model.changeProjectMode(it) })
             }
+            Section("Work in progress") { InFlightBody(model, s.inFlight) }
         }
         Section("Approvals") {
             LaunchedEffect(model) { model.refreshStandingApprovals() }
@@ -1200,6 +1204,29 @@ private fun SettingStepper(label: String, value: Int, min: Int, max: Int, tag: S
         androidx.compose.material3.TextButton(onClick = { set((value - step).coerceAtLeast(min)) }, modifier = Modifier.testTag("$tag:less")) { Text("-") }
         androidx.compose.material3.TextButton(onClick = { set((value + step).coerceAtMost(max)) }, modifier = Modifier.testTag("$tag:more")) { Text("+") }
     }
+}
+
+/** Work in progress (#2839): the project's in-flight cap and what it counts. */
+@Composable
+private fun InFlightBody(model: MonitorModel, f: SettingsSnapshot.InFlight?) {
+    val theme = LocalTheme.current
+    if (f == null) {
+        Text("This daemon does not report the in-flight cap.", style = theme.body(color = theme.muted))
+        return
+    }
+    val n = f.cap ?: 20
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+        androidx.compose.material3.Switch(
+            checked = f.cap == null,
+            onCheckedChange = { none -> model.changeProjectSetting(SettingsPayload.inFlightCap(if (none) null else (if (f.takingSlots > 0) f.takingSlots else 20).coerceIn(1, 200))) },
+            modifier = Modifier.testTag("settings:in-flight:none"),
+        )
+        Text("No cap", style = theme.body())
+    }
+    if (f.cap != null) {
+        SettingStepper("At most $n tasks in flight", n, 1, 200, "settings:in-flight:cap") { model.changeProjectSetting(SettingsPayload.inFlightCap(it)) }
+    }
+    Text(f.line, style = theme.body(color = theme.muted), modifier = Modifier.testTag("settings:in-flight:line"))
 }
 
 @Composable
