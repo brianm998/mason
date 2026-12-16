@@ -387,7 +387,21 @@ message ServerMessage {
     StepProgress step_progress = 8;
     // The owner chat session the client subscribed to changed (additive, task 1620).
     SessionUpdate session_update = 9;
+    // masond is about to restart on purpose (additive; older clients skip it).
+    Restarting restarting = 10;
   }
+}
+
+// Sent to every monitor just before a planned restart (a self-update takeover, a
+// restart or a stop), so it can count down instead of reporting a lost daemon.
+message Restarting {
+  // "update", "restart" or "stop".
+  string reason = 1;
+  // The new build's hash for an update; may be empty.
+  string to = 2;
+  // Epoch ms by when the new daemon is expected to serve.
+  int64 expected_back_ms = 3;
+  int64 planned_downtime_ms = 4;
 }
 
 enum ResumeKind {

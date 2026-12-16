@@ -802,6 +802,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.planned-restart-countdown]
+description = "When masond restarts on purpose (an update takeover, a restart or a stop) it tells every monitor first; the monitor shows 'masond restarting (update to <hash>) — back in ~N s' with a live countdown, tries once when the daemon is due back, and raises 'daemon down' (and speaks it) only after the due time plus half the downtime (at least 15 s) has passed, saying 'masond did not come back after the update'"
+swift = "done"
+compose = "done"
+ios = "done"
+platform_reason = "The phone app (Android) has no connection banner of this kind: it only says Connection lost, so it never reads the Restarting message"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): PhoneApp.kt only says Connection lost, with no daemon-restart state to count down"
+
 [feature.sidebar-resize]
 description = "The left panel is resized by dragging its divider (220 to 640 before text zoom, the main view keeps 360, the width is remembered per device), and Home and search are pinned above the scrolling list"
 swift = "done"

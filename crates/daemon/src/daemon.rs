@@ -169,6 +169,10 @@ pub struct Daemon {
     /// The live progress records of running steps, and their changes for the sockets.
     pub(crate) progress: crate::progress::Book,
     pub progress_bus: tokio::sync::broadcast::Sender<crate::progress::Update>,
+    /// A planned restart, for every socket to pass on (task 2987); each session that has sent
+    /// the frame counts itself in `restart_acks`.
+    pub restart_bus: tokio::sync::broadcast::Sender<Arc<crate::restart_notice::Notice>>,
+    pub restart_acks: std::sync::atomic::AtomicUsize,
     /// `--demo`: plays a scripted scenario; runs no work.
     pub demo: bool,
     pub(crate) demo_pos: Mutex<usize>,
@@ -485,6 +489,8 @@ impl Daemon {
             bus: tokio::sync::broadcast::channel(1024).0,
             progress: Default::default(),
             progress_bus: tokio::sync::broadcast::channel(1024).0,
+            restart_bus: tokio::sync::broadcast::channel(4).0,
+            restart_acks: std::sync::atomic::AtomicUsize::new(0),
             demo,
             demo_pos: Mutex::new(0),
             landing: Default::default(),

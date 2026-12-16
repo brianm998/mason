@@ -3347,6 +3347,9 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
         .data_dir
         .join(mason_adapter_api::contract::TAKEOVER_MARKER);
     let _ = std::fs::write(&marker, now_ms().to_string());
+    // Tell the monitors this is on purpose and how long it takes. Only a message, and a wait of
+    // at most two seconds for the sessions to flush it; nothing about the update changes.
+    crate::restart_notice::announce(d, "update", sha, crate::restart_notice::FLUSH_BOUND);
     let err = mason_platform::process::replace_process(Command::new(exe).args(&args));
     // Still here: the exec failed. Put things back.
     let _ = std::fs::remove_file(&marker);

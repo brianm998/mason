@@ -186,9 +186,11 @@ extension MonitorModel {
         if refusedStatus != nil {
             client("monitor-refused", Self.refusedText, icon: "connection_lost")
         } else if !connected {
-            client("connection", linkStatus ?? (reconnecting ? "Daemon restarting, reconnecting…" : "Connection lost. Reconnecting…"), icon: "connection_lost")
+            client("connection", restartBannerText(now: clock) ?? linkStatus ?? (reconnecting ? "Daemon restarting, reconnecting…" : "Connection lost. Reconnecting…"), icon: restartBannerText(now: clock) == nil ? "connection_lost" : "update")
         }
-        if daemonDown { client("daemon-down", "Daemon down: MASON has lost its daemon. Check that masond is running.", icon: "daemon_down") }
+        if daemonDown {
+            client("daemon-down", restarting.map { "Daemon down: masond \($0.afterWhat)." } ?? "Daemon down: MASON has lost its daemon. Check that masond is running.", icon: "daemon_down")
+        }
         if let why = readOnlyReason { client("read-only", "Read-only: \(why)", icon: "read_only") }
         if !daemonUpdateText.isEmpty && !daemonUpdateIsInfo {
             client("daemon-update", daemonUpdateText,

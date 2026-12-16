@@ -117,7 +117,9 @@ public final class MonitorConnection {
                 break
             }
             if welcomed { timing.policy.reset() }
-            let pause = timing.policy.nextPause()
+            var pause = timing.policy.nextPause()
+            // A planned restart: try once right when the daemon is due back.
+            if let wait = model.restartRetryWait(now: Date()), wait < pause { pause = wait }
             try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
         }
     }
