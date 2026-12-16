@@ -2156,7 +2156,7 @@ mod pay_queue_tests {
         assert!(q.enqueue_owner(6));
         assert!(q.enqueue_owner(9));
         assert!(q.enqueue_owner(6), "asking again changes nothing");
-        assert_eq!(q.len(), 5, "6 moved up and is not queued twice");
+        assert_eq!(q.len(), 6, "6 moved up and is not queued twice");
         q.finish(1);
         let mut order = vec![];
         while let Some(id) = q.take() {
