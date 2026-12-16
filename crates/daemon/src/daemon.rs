@@ -93,6 +93,8 @@ pub struct Daemon {
     pub(crate) pending_ssh: Mutex<std::collections::HashSet<String>>,
     /// What the extensions' notices last said (see `notices`).
     pub(crate) notices: crate::notices::Notices,
+    /// The testing-pause suggestion's episodes (#2817).
+    pub(crate) pause_suggest: crate::testing_pause_suggest::Suggest,
     /// The known-red filers' storm brake and attention lines (task 2358).
     pub(crate) filer: crate::basecheck::FilerState,
     /// Tasks whose agent gave its session back to wait on a `run_check` (#765).
@@ -444,6 +446,7 @@ impl Daemon {
             agent_holds: Default::default(),
             pending_ssh: Default::default(),
             notices: Default::default(),
+            pause_suggest: Default::default(),
             filer: Default::default(),
             parked: Mutex::default(),
             parked_at: Mutex::default(),
