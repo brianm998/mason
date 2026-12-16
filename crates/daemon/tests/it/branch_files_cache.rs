@@ -103,3 +103,31 @@ fn a_second_view_reads_no_branch_and_a_push_reads_only_its_branch() {
     view(&d);
     assert_eq!(hold_spawns(), first + 1, "only the pushed branch was read");
 }
+
+#[test]
+fn a_shared_in_flight_lookup_gives_the_answer_of_asking_each_task_alone() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "hold_back_secs = 7200");
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    mason_daemon::attention::pause(&d, "", "landing", "test", 3600).unwrap();
+    let held_by = in_landing(&s, &d, "first");
+    let naming = file(&d, "names it", "**Change**\nEdit `src/shared.rs`.\n", true);
+    let other = file(
+        &d,
+        "names another",
+        "**Change**\nEdit `src/other.rs`.\n",
+        true,
+    );
+    let w = d.world().unwrap();
+    let cache = mason_daemon::file_hold::InFlightCache::default();
+    for id in [naming, other] {
+        let t = &w.tasks[&id];
+        assert_eq!(d.file_hold_with(&w, t, &cache), d.file_hold(&w, t));
+    }
+    assert_eq!(
+        d.file_hold_with(&w, &w.tasks[&naming], &cache).map(|h| h.0),
+        Some(held_by)
+    );
+    assert!(d.file_hold_with(&w, &w.tasks[&other], &cache).is_none());
+}

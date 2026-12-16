@@ -740,6 +740,7 @@ name = "mason-adapter-api"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "libc",
  "mason-platform",
  "mason-workspace-hack",
  "ring",
@@ -799,7 +800,9 @@ dependencies = [
  "mason-definition",
  "mason-devices",
  "mason-engine",
+ "mason-it-modules",
  "mason-landing",
+ "mason-modlist",
  "mason-onboard",
  "mason-platform",
  "mason-plugins",
@@ -868,6 +871,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mason-it-modules"
+version = "0.1.0"
+dependencies = [
+ "mason-modlist",
+ "mason-workspace-hack",
+]
+
+[[package]]
 name = "mason-landing"
 version = "0.1.0"
 dependencies = [
@@ -877,6 +888,14 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml_edit",
+]
+
+[[package]]
+name = "mason-modlist"
+version = "0.1.0"
+dependencies = [
+ "mason-workspace-hack",
+ "tempfile",
 ]
 
 [[package]]

@@ -11,5 +11,6 @@ grep -q 'known_red_max' crates/landing/src/config.rs
 grep -q 'first_error' crates/store/src/migrations.rs
 grep -q 'known_red_ceiling' crates/daemon/src/views.rs
 grep -q 'known_red = 14' schemas/mason.proto
-grep -q 'known_red_debt' crates/daemon/tests/it/main.rs
+test -f crates/daemon/tests/it/known_red_debt.rs
+grep -Fxq 'mason_it_modules::it_modules!();' crates/daemon/tests/it/main.rs
 echo "OK s2411"
