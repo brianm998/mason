@@ -4436,7 +4436,7 @@ pub(super) enum End {
 /// cargo-workspace run on this tree. Only a run that passed gives one, from its parsed cases: `ok`
 /// for each pass, `ignored` for each case that did not run, so a filter matching one is never
 /// credited. A red, reused, unparsed or empty run gives none: the scripts then run whole.
-pub(crate) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
+pub(super) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
     let SuiteRun::Done {
         outcome: SuiteOutcome::Proven,
         results: Some(r),
