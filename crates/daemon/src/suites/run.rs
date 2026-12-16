@@ -4432,6 +4432,42 @@ pub(super) enum End {
     },
 }
 
+/// What the exit scripts read as `MASON_CARGO_RUN_LOG` (decision 2751): the libtest lines of a
+/// cargo-workspace run on this tree. Only a run that passed gives one, from its parsed cases: `ok`
+/// for each pass, `ignored` for each case that did not run, so a filter matching one is never
+/// credited. A red, reused, unparsed or empty run gives none: the scripts then run whole.
+pub(crate) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
+    let SuiteRun::Done {
+        outcome: SuiteOutcome::Proven,
+        results: Some(r),
+        ..
+    } = res
+    else {
+        return None;
+    };
+    let mut out = String::new();
+    let mut passed = false;
+    // A case answered from another run did not run here: it is no proof for this tree's log.
+    for c in r.cases.iter().filter(|c| !c.credited) {
+        let word = match c.status {
+            mason_testing::Status::Pass => {
+                passed = true;
+                "ok"
+            }
+            mason_testing::Status::Skip => "ignored",
+            mason_testing::Status::Fail(_) => return None,
+        };
+        if c.name.contains('\n') {
+            continue;
+        }
+        out.push_str(&format!("test {} ... {word}\n", c.name));
+    }
+    passed.then_some(out)
+}
+
+/// Read by the exit-script runners: the file of libtest lines of a cargo-workspace run on this tree.
+pub(crate) const CARGO_RUN_LOG_ENV: &str = "MASON_CARGO_RUN_LOG";
+
 /// Run the named suites in `wt` (a batch's integration worktree, at the tree
 /// to be landed) once, as the landing engine does over a batch's union diff.
 /// They belong to no task, so a skip is read from `members`: the run stops when every member
@@ -4519,6 +4555,8 @@ pub(crate) fn run_over(
             })
         })
         .collect();
+    // The file of libtest lines the cargo-workspace suite of this round wrote, once it passed.
+    let cargo_log: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
     let one = |name: &String| -> Prepared {
         let mut notes: Vec<String> = vec![];
         let Some(suite) = def.testing.suite(name) else {
@@ -4590,6 +4628,18 @@ pub(crate) fn run_over(
             None => None,
         };
         let mut report = crate::batch_red_tests::Report::default();
+        // The exit tier's runner reads the names this round's cargo-workspace run passed on this
+        // very tree (decision 2751); a suite that runs off this Mac cannot read the file.
+        let here = suites
+            .iter()
+            .position(|s| s == name)
+            .is_some_and(|i| !concurrent[i]);
+        if here && is_exit_runner(suite) {
+            if let Some(log) = cargo_log.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                who.env
+                    .push((CARGO_RUN_LOG_ENV.into(), log.display().to_string()));
+            }
+        }
         let mut res = run_suite_observed(
             &who,
             &p.path,
@@ -4601,6 +4651,12 @@ pub(crate) fn run_over(
             &mut |_| {},
             Some(&mut report),
         );
+        if here && name == CARGO_SUITE {
+            let file = log_dir.join(format!("{id_prefix}-cargo-run-names.log"));
+            let text = cargo_run_log(&res);
+            let written = text.as_deref().is_some_and(|t| std::fs::write(&file, t).is_ok());
+            *cargo_log.lock().unwrap_or_else(|e| e.into_inner()) = written.then_some(file);
+        }
         // Whatever the run did not give back as its jobs ended goes now: the next suite takes
         // its own units when it goes to GitHub.
         who.cover.release_units();
@@ -5342,5 +5398,60 @@ mod attempts_tests {
         assert_ne!(a, run_key_for(d.path(), "cargo test -p x"));
         std::fs::write(d.path().join("a"), "2").unwrap();
         assert_ne!(a, run_key_for(d.path(), "cargo test"));
+    }
+}
+
+#[cfg(test)]
+mod cargo_run_log_tests {
+    use super::*;
+    use mason_testing::{Case, Results, Status};
+
+    fn done(outcome: SuiteOutcome, cases: Vec<(&str, Status)>) -> SuiteRun {
+        SuiteRun::Done {
+            outcome,
+            results: Some(Results {
+                cases: cases
+                    .into_iter()
+                    .map(|(n, s)| Case {
+                        name: n.into(),
+                        status: s,
+                        ms: None,
+                        credited: false,
+                    })
+                    .collect(),
+                starved: vec![],
+            }),
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn a_passed_run_gives_ok_and_ignored_lines() {
+        let r = done(
+            SuiteOutcome::Proven,
+            vec![("x::a", Status::Pass), ("x::b", Status::Skip)],
+        );
+        assert_eq!(
+            cargo_run_log(&r).as_deref(),
+            Some("test x::a ... ok\ntest x::b ... ignored\n")
+        );
+    }
+
+    #[test]
+    fn a_red_reused_or_empty_run_gives_no_log() {
+        let red = done(SuiteOutcome::Proven, vec![("x::a", Status::Fail("no".into()))]);
+        assert!(cargo_run_log(&red).is_none());
+        let reused = SuiteRun::Done {
+            outcome: SuiteOutcome::Reused,
+            results: None,
+            notes: vec![],
+        };
+        assert!(cargo_run_log(&reused).is_none());
+        let failed = done(SuiteOutcome::Failed, vec![("x::a", Status::Pass)]);
+        assert!(cargo_run_log(&failed).is_none());
+        let none = done(SuiteOutcome::Proven, vec![("x::a", Status::Skip)]);
+        assert!(cargo_run_log(&none).is_none());
+        let empty = done(SuiteOutcome::Proven, vec![]);
+        assert!(cargo_run_log(&empty).is_none());
     }
 }
