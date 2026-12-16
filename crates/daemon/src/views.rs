@@ -1974,6 +1974,8 @@ impl<'a> Ctx<'a> {
             .collect();
         let mut attention: Vec<&&Task> = tasks.iter().filter(|t| self.wants_owner(t)).collect();
         attention.sort_by_key(|t| (t.enqueued_at, t.id));
+        let mut failed: Vec<&&Task> = tasks.iter().filter(|t| t.state == State::Failed).collect();
+        failed.sort_by_key(|t| (std::cmp::Reverse(t.state_entered_at), t.id));
         let (sessions_used, sessions_limit) = self.d.accounts.iter().fold((0, 0), |(u, l), a| {
             let r = crate::sched::llm_resource(&a.name);
             (
@@ -1999,6 +2001,20 @@ impl<'a> Ctx<'a> {
                     card: self.card(t),
                     approval: self.approval(t),
                     owner_action: self.owner_action_need(t),
+                    ..Default::default()
+                })
+                .collect(),
+            failed: failed
+                .iter()
+                .map(|t| {
+                    let diagnosing = crate::diagnose::running(self.d, t.id.0).is_some();
+                    AttentionItem {
+                        task: Some(self.row(t)),
+                        card: self.card(t),
+                        failure: t.failure.clone().unwrap_or_default(),
+                        diagnosing,
+                        ..Default::default()
+                    }
                 })
                 .collect(),
             active: tasks

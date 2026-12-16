@@ -3720,6 +3720,18 @@ public nonisolated struct Mason_V1_AttentionItem: @unchecked Sendable {
   /// Clears the value of `ownerAction`. Subsequent reads from it will return its default value.
   public mutating func clearOwnerAction() {_uniqueStorage()._ownerAction = nil}
 
+  /// For an item of `HomeView.failed`: the failure line, and whether a diagnosis session runs
+  /// now (a card, when there is one, still wins on the page). Additive (#2986).
+  public var failure: String {
+    get {_storage._failure}
+    set {_uniqueStorage()._failure = newValue}
+  }
+
+  public var diagnosing: Bool {
+    get {_storage._diagnosing}
+    set {_uniqueStorage()._diagnosing = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -4203,6 +4215,13 @@ public nonisolated struct Mason_V1_HomeView: @unchecked Sendable {
   public var runnerPools: [Mason_V1_RunnerPool] {
     get {_storage._runnerPools}
     set {_uniqueStorage()._runnerPools = newValue}
+  }
+
+  /// One item per failed task, for the Failed page: its pending diagnosis card when it has one.
+  /// `attention` stays without them. Additive (#2986).
+  public var failed: [Mason_V1_AttentionItem] {
+    get {_storage._failed}
+    set {_uniqueStorage()._failed = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -14548,13 +14567,15 @@ nonisolated extension Mason_V1_Approval: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_AttentionItem: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AttentionItem"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}card\0\u{1}approval\0\u{3}owner_action\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}card\0\u{1}approval\0\u{3}owner_action\0\u{1}failure\0\u{1}diagnosing\0")
 
   fileprivate class _StorageClass {
     var _task: Mason_V1_TaskRow? = nil
     var _card: Mason_V1_DecisionCard? = nil
     var _approval: Mason_V1_Approval? = nil
     var _ownerAction: Mason_V1_OwnerActionNeed? = nil
+    var _failure: String = String()
+    var _diagnosing: Bool = false
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -14569,6 +14590,8 @@ nonisolated extension Mason_V1_AttentionItem: SwiftProtobuf.Message, SwiftProtob
       _card = source._card
       _approval = source._approval
       _ownerAction = source._ownerAction
+      _failure = source._failure
+      _diagnosing = source._diagnosing
     }
   }
 
@@ -14591,6 +14614,8 @@ nonisolated extension Mason_V1_AttentionItem: SwiftProtobuf.Message, SwiftProtob
         case 2: try { try decoder.decodeSingularMessageField(value: &_storage._card) }()
         case 3: try { try decoder.decodeSingularMessageField(value: &_storage._approval) }()
         case 4: try { try decoder.decodeSingularMessageField(value: &_storage._ownerAction) }()
+        case 5: try { try decoder.decodeSingularStringField(value: &_storage._failure) }()
+        case 6: try { try decoder.decodeSingularBoolField(value: &_storage._diagnosing) }()
         default: break
         }
       }
@@ -14615,6 +14640,12 @@ nonisolated extension Mason_V1_AttentionItem: SwiftProtobuf.Message, SwiftProtob
       try { if let v = _storage._ownerAction {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
       } }()
+      if !_storage._failure.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._failure, fieldNumber: 5)
+      }
+      if _storage._diagnosing != false {
+        try visitor.visitSingularBoolField(value: _storage._diagnosing, fieldNumber: 6)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -14628,6 +14659,8 @@ nonisolated extension Mason_V1_AttentionItem: SwiftProtobuf.Message, SwiftProtob
         if _storage._card != rhs_storage._card {return false}
         if _storage._approval != rhs_storage._approval {return false}
         if _storage._ownerAction != rhs_storage._ownerAction {return false}
+        if _storage._failure != rhs_storage._failure {return false}
+        if _storage._diagnosing != rhs_storage._diagnosing {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -15275,7 +15308,7 @@ nonisolated extension Mason_V1_HostView: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_HomeView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".HomeView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}status\0\u{1}attention\0\u{1}active\0\u{3}sessions_used\0\u{3}sessions_limit\0\u{1}stages\0\u{1}compilation\0\u{1}cpu\0\u{1}project\0\u{3}queue_hold\0\u{1}developing\0\u{1}remote\0\u{1}github\0\u{1}placement\0\u{3}project_placement\0\u{1}hosts\0\u{3}runner_pools\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}status\0\u{1}attention\0\u{1}active\0\u{3}sessions_used\0\u{3}sessions_limit\0\u{1}stages\0\u{1}compilation\0\u{1}cpu\0\u{1}project\0\u{3}queue_hold\0\u{1}developing\0\u{1}remote\0\u{1}github\0\u{1}placement\0\u{3}project_placement\0\u{1}hosts\0\u{3}runner_pools\0\u{1}failed\0")
 
   fileprivate class _StorageClass {
     var _status: String = String()
@@ -15295,6 +15328,7 @@ nonisolated extension Mason_V1_HomeView: SwiftProtobuf.Message, SwiftProtobuf._M
     var _projectPlacement: Mason_V1_Placement? = nil
     var _hosts: [Mason_V1_HostView] = []
     var _runnerPools: [Mason_V1_RunnerPool] = []
+    var _failed: [Mason_V1_AttentionItem] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -15322,6 +15356,7 @@ nonisolated extension Mason_V1_HomeView: SwiftProtobuf.Message, SwiftProtobuf._M
       _projectPlacement = source._projectPlacement
       _hosts = source._hosts
       _runnerPools = source._runnerPools
+      _failed = source._failed
     }
   }
 
@@ -15357,6 +15392,7 @@ nonisolated extension Mason_V1_HomeView: SwiftProtobuf.Message, SwiftProtobuf._M
         case 15: try { try decoder.decodeSingularMessageField(value: &_storage._projectPlacement) }()
         case 16: try { try decoder.decodeRepeatedMessageField(value: &_storage._hosts) }()
         case 17: try { try decoder.decodeRepeatedMessageField(value: &_storage._runnerPools) }()
+        case 18: try { try decoder.decodeRepeatedMessageField(value: &_storage._failed) }()
         default: break
         }
       }
@@ -15420,6 +15456,9 @@ nonisolated extension Mason_V1_HomeView: SwiftProtobuf.Message, SwiftProtobuf._M
       if !_storage._runnerPools.isEmpty {
         try visitor.visitRepeatedMessageField(value: _storage._runnerPools, fieldNumber: 17)
       }
+      if !_storage._failed.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._failed, fieldNumber: 18)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -15446,6 +15485,7 @@ nonisolated extension Mason_V1_HomeView: SwiftProtobuf.Message, SwiftProtobuf._M
         if _storage._projectPlacement != rhs_storage._projectPlacement {return false}
         if _storage._hosts != rhs_storage._hosts {return false}
         if _storage._runnerPools != rhs_storage._runnerPools {return false}
+        if _storage._failed != rhs_storage._failed {return false}
         return true
       }
       if !storagesAreEqual {return false}

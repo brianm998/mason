@@ -1367,6 +1367,10 @@ message AttentionItem {
   Approval approval = 3;
   // Set for an owner-action task that waits for steps only the owner can do. Additive.
   OwnerActionNeed owner_action = 4;
+  // For an item of `HomeView.failed`: the failure line, and whether a diagnosis session runs
+  // now (a card, when there is one, still wins on the page). Additive (#2986).
+  string failure = 5;
+  bool diagnosing = 6;
 }
 
 // What an owner-action task waits for: the filer's summary, how far it is, and the first open
@@ -1538,6 +1542,9 @@ message HomeView {
   // The `gha` and `gha-macos` runner pools, for the limit control (#1261). Additive; an older
   // daemon sends none.
   repeated RunnerPool runner_pools = 17;
+  // One item per failed task, for the Failed page: its pending diagnosis card when it has one.
+  // `attention` stays without them. Additive (#2986).
+  repeated AttentionItem failed = 18;
 }
 
 // One job of a remote run, from the Actions jobs API.

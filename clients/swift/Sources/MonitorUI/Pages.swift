@@ -1600,6 +1600,8 @@ struct SectionPage: View {
                     IntakePage(model: model, compact: compact)
                 case "needs_attention":
                     NeedsYouList(model: model, compact: compact)
+                case "failed":
+                    FailedList(model: model, compact: compact)
                 default:
                     StageRows(model: model, name: name, compact: compact)
                 }
