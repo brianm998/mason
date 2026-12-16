@@ -407,6 +407,9 @@ pub struct Site {
     pub resplit: Option<ResplitFn>,
     /// `[remote_runs] test_env`, added to every run's environment.
     pub test_env: Vec<(String, String)>,
+    /// The OS of this machine ([`crate::nodes::host_os`] in the daemon): a Windows or Linux run
+    /// never falls back here when it differs. A field, so tests give the same answer anywhere.
+    pub host_os: crate::nodes::Os,
     pub gh: GitHub,
     pub clock: Arc<dyn Clock>,
     /// Seconds between looks at a run.
@@ -529,6 +532,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         no_place_wait: None,
         resplit: None,
         test_env: r.test_env,
+        host_os: crate::nodes::host_os(),
         gh: GitHub::new(http, &r.api, &r.repo, token),
         clock: Arc::new(SystemClock),
         poll_s: 10,
@@ -6161,7 +6165,7 @@ fn run_or_fallback_inner(
         }
         Err(Fail::Environmental(why))
             if why.starts_with(NO_RESULT_INFRA)
-                || (site.fallback_local && foreign_os(&spec.runs_on)) =>
+                || (site.fallback_local && foreign_os(&spec.runs_on, site.host_os)) =>
         {
             // This Mac never takes a Windows or Linux suite, and a run that found no place ends
             // here: its units go back and the caller records "no result (infrastructure)".
@@ -6188,10 +6192,9 @@ fn run_or_fallback_inner(
     }
 }
 
-/// Is `runs_on` a Windows or Linux runner, which this Mac cannot stand in for?
-fn foreign_os(runs_on: &str) -> bool {
-    crate::nodes::os_of(runs_on)
-        .is_some_and(|o| o != crate::nodes::Os::Macos && o != crate::nodes::host_os())
+/// Is `runs_on` a Windows or Linux runner that a machine of OS `host` cannot stand in for?
+fn foreign_os(runs_on: &str, host: crate::nodes::Os) -> bool {
+    crate::nodes::os_of(runs_on).is_some_and(|o| o != crate::nodes::Os::Macos && o != host)
 }
 
 /// Why this machine cannot run a run at all now (a hold, or a slot of limit 0), when the site
@@ -7315,6 +7318,9 @@ mod tests {
             no_place_wait: None,
             resplit: None,
             test_env: vec![],
+            // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
+            // machine that runs the test; the OS rule has its own test.
+            host_os: crate::nodes::Os::Linux,
             gh: GitHub::new(
                 gh,
                 "https://api.github.com",
@@ -9409,6 +9415,43 @@ mod tests {
         assert_eq!(refs(&r.bare), "");
     }
 
+    /// The same run on a Mac host: an `ubuntu-latest` run never falls back to a machine of
+    /// another OS, so it ends as an environmental failure instead of coming back here.
+    #[test]
+    fn a_linux_run_never_falls_back_to_a_mac_host() {
+        token();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let r = repo();
+        let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
+        let clk = clock();
+        let mut s = site(&r, gh.clone(), clk.clone(), true);
+        s.host_os = crate::nodes::Os::Macos;
+        s.spill_after = Some(Duration::from_secs(30));
+        let logs = tempfile::tempdir().unwrap();
+        let out = run_or_fallback(
+            &s,
+            &spec("x12m"),
+            logs.path(),
+            &give_up_after_many_looks(),
+            &Grant::test(),
+        );
+        assert!(out.is_err(), "{:?}", out.map(|o| o.is_some()));
+        assert_eq!(refs(&r.bare), "");
+    }
+
+    #[test]
+    fn foreign_os_depends_on_the_host_not_the_build_machine() {
+        use crate::nodes::Os;
+        assert!(foreign_os("ubuntu-latest", Os::Macos));
+        assert!(!foreign_os("ubuntu-latest", Os::Linux));
+        assert!(foreign_os("windows-2022", Os::Linux));
+        assert!(!foreign_os("windows-2022", Os::Windows));
+        // A macOS run and a label naming no OS are never foreign.
+        assert!(!foreign_os("macos-latest", Os::Linux));
+        assert!(!foreign_os("self-hosted", Os::Macos));
+    }
+
     /// #2523: a run no runner has picked up for the move bound is cancelled when a node has room
     /// for it, and the caller places it there. The run did no work; its ref is deleted.
     #[test]
@@ -11094,6 +11137,9 @@ mod tests {
             no_place_wait: None,
             resplit: None,
             test_env: vec![],
+            // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
+            // machine that runs the test; the OS rule has its own test.
+            host_os: crate::nodes::Os::Linux,
             gh: GitHub::new(
                 gh.clone(),
                 "https://api.github.com",
