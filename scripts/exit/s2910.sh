@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2910 exit test: the landing resolver merges a task's added `mod` line with a generated module list.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
