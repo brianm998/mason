@@ -222,6 +222,10 @@ fn release_lease(d: &Daemon, id: u64, body: &Value) -> Option<String> {
     let said = d
         .call("POST", &format!("/leases/{id}/release"), Some(body))
         .ok();
+    if said.as_ref().is_some_and(|v| v["stale_epoch"] == true) {
+        // The daemon restarted while this command ran: its lease went with the old daemon.
+        eprintln!("mason: the daemon restarted while this ran; its lease was already released");
+    }
     let stopped = said
         .as_ref()
         .and_then(|v| v["stopped"].as_str())
@@ -931,6 +935,9 @@ pub fn gha_line(g: &Value, now: u64) -> Option<String> {
         "MASON {mason}, other {other} running{queued}{label}, ceiling {}",
         g["ceiling"].as_u64().unwrap_or(0)
     );
+    if let Some(n) = g["landing_units"].as_u64().filter(|n| *n > 0) {
+        line.push_str(&format!("; {n} kept for landing"));
+    }
     if let Some(share) = g["full_share_pct"].as_u64() {
         line.push_str(&format!("; full CI share {share}%"));
         match g["full_deferred"].as_str() {
@@ -1223,6 +1230,17 @@ pub(crate) fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_gha_line_says_how_many_units_are_kept_for_landing() {
+        let g = serde_json::json!({"mason": 3, "ceiling": 20, "landing_units": 2});
+        let line = super::gha_line(&g, 0).unwrap();
+        assert!(line.contains("; 2 kept for landing"), "{line}");
+        let none = serde_json::json!({"mason": 3, "ceiling": 20, "landing_units": 0});
+        assert!(!super::gha_line(&none, 0)
+            .unwrap()
+            .contains("kept for landing"));
+    }
+
     #[test]
     fn a_node_that_runs_more_than_the_broker_holds_lists_its_jobs_and_the_gap() {
         let nodes = serde_json::json!([{

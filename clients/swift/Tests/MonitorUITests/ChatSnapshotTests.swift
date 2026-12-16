@@ -49,6 +49,54 @@ final class ChatSnapshotTests: XCTestCase {
         return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]).map { [UInt8]($0) }
     }
 
+    func testTwoTranscriptRendersParseEachMessageOnce() {
+        let m = model(Self.everyKind)
+        var session = OwnerSessionTranscript()
+        session.messages = (1...200).map {
+            ChatMessage(id: UInt64($0), role: "agent", text: "**Reply** \($0)")
+        }
+        let cache = ChatMarkdownCache()
+        for _ in 0..<2 {
+            let content = ChatTranscriptContent(model: m, session: session, cache: cache)
+            let renderer = ImageRenderer(content: VStack { content }.frame(width: 320))
+            renderer.scale = 0.25
+            XCTAssertNotNil(renderer.cgImage)
+            XCTAssertEqual(cache.parseCount, 200)
+        }
+        _ = cache.blocks(id: 1, text: "edited")
+        XCTAssertEqual(cache.parseCount, 201)
+    }
+
+    func testBurstSamplesOnlyTheLatestPartialOnTick() {
+        let cache = ChatMarkdownCache()
+        let partial = ChatPartial("start")
+        for i in 1...100 {
+            partial.offer("reply \(i)")
+            _ = cache.blocks(id: nil, text: partial.displayed)
+        }
+        XCTAssertEqual(cache.parseCount, 1)
+        partial.tick()
+        XCTAssertEqual(partial.displayed, "reply 100")
+        _ = cache.blocks(id: nil, text: partial.displayed)
+        partial.tick()
+        _ = cache.blocks(id: nil, text: partial.displayed)
+        XCTAssertEqual(cache.parseCount, 2)
+    }
+
+    func testFollowNeedsOnePointOfGrowthAndASettledScroll() {
+        var gate = ChatScrollGate()
+        func metrics(_ height: CGFloat, offset: CGFloat = 0) -> ChatScrollMetrics {
+            ChatScrollMetrics(offset: offset, content: height)
+        }
+        XCTAssertFalse(gate.shouldScroll(from: metrics(100), to: metrics(100.75)))
+        XCTAssertTrue(gate.shouldScroll(from: metrics(100.75), to: metrics(101)))
+        XCTAssertFalse(gate.shouldScroll(from: metrics(101), to: metrics(120)))
+        gate.settled()
+        XCTAssertFalse(gate.shouldScroll(from: metrics(120), to: metrics(140, offset: 20)))
+        XCTAssertFalse(gate.shouldScroll(from: metrics(140, offset: 20), to: metrics(140.5, offset: 20)))
+        XCTAssertTrue(gate.shouldScroll(from: metrics(140.5, offset: 20), to: metrics(142, offset: 20)))
+    }
+
     func testTheSheetRendersWithEveryRowKind() {
         let all = model(Self.everyKind)
         guard let full = render(all) else { return XCTFail("the sheet did not render") }

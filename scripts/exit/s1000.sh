@@ -12,7 +12,7 @@ run() {
     echo "$out" | grep -E '^test result' | tail -3
 }
 
-run "the spec, precedence and effort check" -p mason-daemon --lib -- diagnose_session_spec diagnose_effort diagnose_bad_effort diagnose_builtin
+run "the spec, precedence and effort check" -p mason-daemon --lib -- tiermap::tests::diagnose_
 # The CLI prints the `diagnosis: <model>, <effort> (<source>)` line the daemon stores per row.
 grep -q 'println!("    diagnosis: {r}")' crates/cli/src/main.rs || { echo "FAILED: no diagnosis line in mason task diagnosis" >&2; exit 1; }
 grep -q 'println!("  diagnosis: {r}")' crates/cli/src/main.rs || { echo "FAILED: no diagnosis line in mason task show" >&2; exit 1; }

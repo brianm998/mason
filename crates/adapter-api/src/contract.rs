@@ -561,7 +561,16 @@ const OWNER_STEPS_DESCRIPTION: &str =
      own `command` with a filter added. A branch a step names must be on the remote (MASON pushes \
      the task's branch, or refuses the card). Prefer run_check with a suite when one can do it. \
      Say who acts: a label that needs the owner starts with \"You \", and work by hand counts as \
-     owner work, not only commands (leave `run` empty where it is only a judgement or labelling).";
+     owner work, not only commands (leave `run` empty where it is only a judgement or labelling). \
+     A step's `dir` must already exist when it starts: never the directory its own `run` creates \
+     (`git worktree add`, `git clone`, `mkdir`); repository commands (`git worktree`, `git \
+     checkout`, `.mason/…`, repo-relative scripts) must `cd` into the project's checkout first or \
+     use `git -C`; a refusal names the checkout. A node has no checkout unless the project names \
+     one. Under `[nodes] coordinator_only` the coordinator Mac only coordinates: a `coordinator` \
+     or `any` step that starts `mason run`, `cargo build|test`, `swift build|test` or `xcodebuild` \
+     is refused, so name a node. A step that runs a script whose header or `why` names \
+     prerequisites (built binaries, fetched data) must include them or come after a step that \
+     does; use the suite's own `command` prefix for builds.";
 
 /// Name, description and JSON Schema for a tool, as shown to the agent.
 pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
@@ -3195,12 +3204,19 @@ struct Inner {
     checks: Box<dyn CheckHandler>,
     flag: SubmissionFlag,
     sock: Mutex<Option<PathBuf>>,
+    /// The token every request line must carry (see `set_token`).
+    token: Mutex<Option<String>>,
+    refused: std::sync::atomic::AtomicUsize,
+    on_refused: Mutex<Option<OnRefused>>,
     stop: AtomicBool,
     /// Calls being answered right now.
     in_flight: std::sync::atomic::AtomicUsize,
     /// The answers given to calls that carry a `call_id` (see [`ContractHandle::call_once`]).
     replies: Replies,
 }
+
+/// Told of the first call a socket refused, with the caller's pid when the OS gives it.
+pub type OnRefused = Arc<dyn Fn(Option<i32>) + Send + Sync>;
 
 /// What is known of a call id: being answered, or answered.
 #[derive(Clone)]
@@ -3261,6 +3277,9 @@ impl ContractHandle {
             checks,
             flag: SubmissionFlag::default(),
             sock: Mutex::new(None),
+            token: Mutex::new(None),
+            refused: std::sync::atomic::AtomicUsize::new(0),
+            on_refused: Mutex::new(None),
             stop: AtomicBool::new(false),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             replies: Replies::default(),
@@ -3269,6 +3288,32 @@ impl ContractHandle {
 
     pub fn step(&self) -> StepKind {
         self.0.step
+    }
+
+    /// Require this token on every request line of the socket (`"token"`). Without one the
+    /// server answers anyone who connects, which only a test that builds a server by hand wants.
+    pub fn set_token(&self, token: String) {
+        *self.0.token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+    }
+
+    /// The token the server requires, for the adapter to hand to the MCP bridge in its
+    /// environment (`MASON_CONTRACT_TOKEN`), never in an argument list.
+    pub fn token(&self) -> Option<String> {
+        self.0
+            .token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Calls refused for a missing or wrong token.
+    pub fn refusals(&self) -> usize {
+        self.0.refused.load(Ordering::SeqCst)
+    }
+
+    /// Called once, on the first refusal, with the caller's pid when the OS says it.
+    pub fn set_on_refused(&self, f: OnRefused) {
+        *self.0.on_refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     /// This session has no task to move (a slowdown investigation): an option the owner acts on
@@ -3824,7 +3869,7 @@ impl ContractHandle {
     /// thread ends when the last handle is dropped.
     pub fn serve(&self, sock: &Path) -> io::Result<()> {
         let _ = std::fs::remove_file(sock);
-        let listener = UnixListener::bind(sock)?;
+        let listener = bind_private(sock)?;
         listener.set_nonblocking(true)?;
         *self.0.sock.lock().unwrap_or_else(|e| e.into_inner()) = Some(sock.to_path_buf());
         let weak: Weak<Inner> = Arc::downgrade(&self.0);
@@ -3855,12 +3900,44 @@ impl ContractHandle {
         Ok(())
     }
 
+    /// Whether a request line carries this server's token. A server with none set accepts all.
+    fn token_ok(&self, v: &Value) -> bool {
+        let guard = self.0.token.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_deref() {
+            None => true,
+            Some(want) => v
+                .get("token")
+                .and_then(Value::as_str)
+                .is_some_and(|got| ct_eq(got.as_bytes(), want.as_bytes())),
+        }
+    }
+
+    fn refuse(&self, pid: Option<i32>) -> ToolReply {
+        if self.0.refused.fetch_add(1, Ordering::SeqCst) == 0 {
+            let f = self
+                .0
+                .on_refused
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(f) = f {
+                f(pid);
+            }
+        }
+        ToolReply {
+            ok: false,
+            text: "this contract socket belongs to another session".into(),
+        }
+    }
+
     fn serve_conn(&self, s: UnixStream) -> io::Result<()> {
         s.set_nonblocking(false)?; // BSD: accepted sockets inherit O_NONBLOCK
+        let pid = peer_pid(&s);
         let mut w = s.try_clone()?;
         for line in BufReader::new(s).lines() {
             let line = line?;
             let reply = match serde_json::from_str::<Value>(&line) {
+                Ok(v) if !self.token_ok(&v) => self.refuse(pid),
                 Ok(v) => match v.get("tool").and_then(Value::as_str) {
                     Some(t) => {
                         if let Some(u) = v.get("unavailable") {
@@ -3895,6 +3972,7 @@ impl ContractHandle {
             if let Some(v) = serde_json::from_str::<Value>(&line)
                 .ok()
                 .filter(|v| v.get("tool").and_then(Value::as_str) == Some("run_check"))
+                .filter(|v| self.token_ok(v))
             {
                 let args = v.get("args").cloned().unwrap_or(json!({}));
                 let name = args["name"].as_str().unwrap_or_default();
@@ -3910,6 +3988,77 @@ impl ContractHandle {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Equal bytes, compared without stopping at the first difference.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |x, (p, q)| x | (p ^ q)) == 0
+}
+
+/// Bind a socket that only its owner can open: umask 0077 around the bind (the bind creates
+/// the file). Another local user cannot connect; the same user still can, which the token covers.
+#[allow(unsafe_code)]
+fn bind_private(sock: &Path) -> io::Result<UnixListener> {
+    #[cfg(unix)]
+    {
+        // SAFETY: umask only swaps the process file-mode mask.
+        let old = unsafe { libc::umask(0o077) };
+        let r = UnixListener::bind(sock);
+        unsafe { libc::umask(old) };
+        r
+    }
+    #[cfg(not(unix))]
+    {
+        UnixListener::bind(sock)
+    }
+}
+
+/// The pid at the other end of a connection: `LOCAL_PEERPID` on macOS, `SO_PEERCRED` on Linux.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn peer_pid(s: &UnixStream) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `pid` and `len` are valid for the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            0, // SOL_LOCAL
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(pid)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn peer_pid(s: &UnixStream) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let mut cred: libc::ucred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are valid for the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(cred.pid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn peer_pid(_: &UnixStream) -> Option<i32> {
+    None
 }
 
 impl Drop for Inner {
@@ -5273,6 +5422,69 @@ mod tests {
             !fresh.call("submit_plan", &plan()).ok,
             "and it is not accepted twice"
         );
+    }
+
+    #[test]
+    fn a_token_socket_refuses_a_call_without_its_token_and_changes_nothing() {
+        let d = std::env::temp_dir().join(format!("mason-ct-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("c.sock");
+        let c = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
+        c.set_token("r1.good".into());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        c.set_on_refused(Arc::new(move |pid| s2.lock().unwrap().push(pid)));
+        c.serve(&sock).unwrap();
+        let mut s = UnixStream::connect(&sock).unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap()).lines();
+        let mut ask = |line: Value| -> Value {
+            writeln!(s, "{line}").unwrap();
+            serde_json::from_str(&r.next().unwrap().unwrap()).unwrap()
+        };
+        let plan_call = |t: Option<&str>| {
+            let mut v = json!({"tool": "submit_plan", "args": plan()});
+            if let Some(t) = t {
+                v["token"] = json!(t);
+            }
+            v
+        };
+        for bad in [
+            plan_call(None),
+            plan_call(Some("r1.evil")),
+            plan_call(Some("")),
+        ] {
+            let a = ask(bad);
+            assert_eq!(a["ok"], false);
+            assert_eq!(a["text"], "this contract socket belongs to another session");
+            assert!(!c.flag().is_set(), "a refused call changes no state");
+            assert!(c.state().accepted.is_none());
+        }
+        assert_eq!(c.refusals(), 3);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "only the first refusal is reported"
+        );
+        let ok = ask(plan_call(Some("r1.good")));
+        assert_eq!(ok, json!({"ok": true, "text": "accepted"}));
+        assert!(c.flag().is_set());
+        c.shutdown();
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_is_private_to_its_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("mason-cp-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let sock = d.join("c.sock");
+        let c = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
+        c.serve(&sock).unwrap();
+        let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "mode {mode:o}");
+        c.shutdown();
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

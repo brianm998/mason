@@ -10,6 +10,7 @@
 
 use crate::ci_schedule::{due_at, latest_start};
 
+const DAY_MS: u64 = 24 * 3_600_000;
 /// How long after its time a nightly build may still start (a daemon that was down at 02:30
 /// builds when it comes back, until this has passed).
 pub const CATCH_UP_MS: u64 = 6 * 3_600_000;
@@ -21,9 +22,33 @@ pub const DEFAULT_SETTLE_MS: u64 = 10 * 60_000;
 /// Default minimum gap since the newest build.
 pub const DEFAULT_MIN_GAP_MS: u64 = 6 * 3_600_000;
 
+/// Where a train's schedule was declared (task 2525).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    /// The machine-local `[schedule.x] kind = "release"`; it replaces the repository's.
+    #[default]
+    Registration,
+    /// `[train.schedule]` in `.mason/release.toml`; inert until a build has ended `ready`.
+    Repository,
+}
+
+impl Source {
+    fn tag(self) -> &'static str {
+        match self {
+            Source::Registration => "from the registration",
+            Source::Repository => "from .mason/release.toml",
+        }
+    }
+}
+
 /// What a `kind = "release"` schedule says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    /// `false` (registration `enabled = false`): the train never builds by itself.
+    pub enabled: bool,
+    pub source: Source,
+    /// Build at `nightly_at` only when this many days have passed since the newest build.
+    pub every_days: u32,
     /// Minutes after midnight, local time: build once a night at this time.
     pub nightly_at: Option<u32>,
     /// Build once nothing that would ship is in flight.
@@ -35,6 +60,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
+            enabled: true,
+            source: Source::Registration,
+            every_days: 1,
             nightly_at: None,
             when_drained: false,
             settle_ms: DEFAULT_SETTLE_MS,
@@ -67,6 +95,8 @@ pub struct Facts {
     /// A task that is in flight (the lowest number), for `waiting: held by #N`.
     pub busy_task: Option<u64>,
     pub newest: Option<Newest>,
+    /// The train has a build that ended `ready` (a dry run records nothing, so none counts).
+    pub has_ready: bool,
     /// A build of the train is running now.
     pub building: bool,
     /// Commits landed since the build the train would carry on from; `None` when unknown.
@@ -103,12 +133,16 @@ fn held(f: &Facts) -> bool {
 
 /// Does the train build now, and by which trigger?
 pub fn decide(s: &Settings, f: &Facts) -> Verdict {
+    if !armed(s, f) {
+        return Verdict::Wait(outlook(s, f).unwrap_or_default());
+    }
     if f.building || held(f) || (f.newest.is_some() && f.landed == Some(0)) {
         return Verdict::Wait(outlook(s, f).unwrap_or_default());
     }
     if let Some(at) = s.nightly_at {
         let start = latest_start(f.now, at, f.tz_min);
-        if due_at(f.last_run, f.now, at, f.tz_min)
+        if gap_passed(s, f)
+            && due_at(f.last_run, f.now, at, f.tz_min)
             && f.now.saturating_sub(start.max(0) as u64) <= CATCH_UP_MS
         {
             return Verdict::Build(Trigger::Nightly);
@@ -118,6 +152,41 @@ pub fn decide(s: &Settings, f: &Facts) -> Verdict {
         return Verdict::Build(Trigger::Drained);
     }
     Verdict::Wait(outlook(s, f).unwrap_or_default())
+}
+
+/// Does the schedule act at all: not switched off, and a repository's waits for a first
+/// ready build, so landing a release.toml never starts an unattended first build.
+fn armed(s: &Settings, f: &Facts) -> bool {
+    s.enabled && (s.source == Source::Registration || f.has_ready)
+}
+
+/// Have `every_days` days passed since the newest build? The catch-up window is allowed as
+/// slack, so a build that started late one night does not push the next one a day further.
+fn gap_passed(s: &Settings, f: &Facts) -> bool {
+    match &f.newest {
+        Some(n) if s.every_days > 1 => {
+            f.now.saturating_sub(n.created_ms) + CATCH_UP_MS >= u64::from(s.every_days) * DAY_MS
+        }
+        _ => true,
+    }
+}
+
+/// The date (local) the nightly build is next due, when `every_days` makes it not tomorrow.
+fn next_nightly_date(s: &Settings, f: &Facts, at: u32) -> Option<String> {
+    let n = f.newest.as_ref()?;
+    if s.every_days <= 1 {
+        return None;
+    }
+    let eligible = (n.created_ms + u64::from(s.every_days) * DAY_MS).saturating_sub(CATCH_UP_MS);
+    let t = eligible.max(f.now) as i64;
+    let off = i64::from(f.tz_min) * 60_000;
+    let local = t + off;
+    let mut day = local.div_euclid(DAY_MS as i64);
+    if local.rem_euclid(DAY_MS as i64) > i64::from(at) * 60_000 {
+        day += 1;
+    }
+    let (y, m, d) = crate::introspect::civil(day);
+    Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
 /// How long until a drain build may start; `None` while the train is not drained.
@@ -141,8 +210,14 @@ fn clock(ms: u64, tz_min: i32) -> String {
 
 /// The sidebar's one line for the train, or `None` when no trigger is on.
 pub fn outlook(s: &Settings, f: &Facts) -> Option<String> {
-    if s.nightly_at.is_none() && !s.when_drained {
+    if !s.enabled || (s.nightly_at.is_none() && !s.when_drained) {
         return None;
+    }
+    if s.source == Source::Repository && !f.has_ready {
+        return Some(format!(
+            "automatic builds start after the first ready build ({})",
+            s.source.tag()
+        ));
     }
     if f.building {
         let n = f.newest.as_ref().map(|n| n.build)?;
@@ -166,8 +241,17 @@ pub fn outlook(s: &Settings, f: &Facts) -> Option<String> {
             return Some(format!("next build in about {min} min"));
         }
     }
-    s.nightly_at
-        .map(|a| format!("next nightly build at {:02}:{:02}", a / 60, a % 60))
+    s.nightly_at.map(|a| {
+        let on = next_nightly_date(s, f, a)
+            .map(|d| format!(" on {d}"))
+            .unwrap_or_default();
+        format!(
+            "next nightly build{on} at {:02}:{:02} ({})",
+            a / 60,
+            a % 60,
+            s.source.tag()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -339,8 +423,86 @@ mod tests {
         // running, nightly only, and no trigger at all
         f.building = true;
         assert_eq!(say(&drain(), &f), "build 15 is running");
-        assert_eq!(say(&nightly(), &facts(D0)), "next nightly build at 02:30");
+        assert_eq!(
+            say(&nightly(), &facts(D0)),
+            "next nightly build at 02:30 (from the registration)"
+        );
         assert_eq!(outlook(&Settings::default(), &facts(D0)), None);
+    }
+
+    fn repo(s: Settings) -> Settings {
+        Settings {
+            source: Source::Repository,
+            ..s
+        }
+    }
+
+    #[test]
+    fn every_days_waits_for_the_days_to_pass() {
+        let s = Settings {
+            every_days: 2,
+            ..nightly()
+        };
+        let now = D0 + 2 * HOUR + 31 * MIN;
+        let mut f = facts(now);
+        f.newest = Some(newest(4, now - 30 * HOUR));
+        assert!(matches!(decide(&s, &f), Verdict::Wait(_)));
+        f.newest = Some(newest(4, now - 47 * HOUR));
+        assert_eq!(decide(&s, &f), Verdict::Build(Trigger::Nightly));
+    }
+
+    #[test]
+    fn a_repository_schedule_waits_for_a_ready_build() {
+        let s = repo(nightly());
+        let mut f = facts(D0 + 2 * HOUR + 31 * MIN);
+        f.newest = Some(newest(4, D0 - 3 * DAY));
+        assert!(matches!(decide(&s, &f), Verdict::Wait(_)));
+        assert_eq!(
+            outlook(&s, &f).unwrap(),
+            "automatic builds start after the first ready build (from .mason/release.toml)"
+        );
+        f.has_ready = true;
+        assert_eq!(decide(&s, &f), Verdict::Build(Trigger::Nightly));
+        // A registration schedule has no such wait.
+        f.has_ready = false;
+        assert_eq!(decide(&nightly(), &f), Verdict::Build(Trigger::Nightly));
+    }
+
+    #[test]
+    fn a_disabled_schedule_never_builds_and_says_nothing() {
+        let s = Settings {
+            enabled: false,
+            ..nightly()
+        };
+        let mut f = facts(D0 + 2 * HOUR + 31 * MIN);
+        f.has_ready = true;
+        f.drained_since = Some(D0);
+        assert_eq!(decide(&s, &f), Verdict::Wait(String::new()));
+        assert_eq!(outlook(&s, &f), None);
+    }
+
+    #[test]
+    fn the_outlook_names_its_source_and_the_date() {
+        let mut f = facts(D0 + 6 * HOUR);
+        f.has_ready = true;
+        let s = repo(Settings {
+            nightly_at: Some(3 * 60 + 30),
+            ..Default::default()
+        });
+        assert_eq!(
+            outlook(&s, &f).unwrap(),
+            "next nightly build at 03:30 (from .mason/release.toml)"
+        );
+        let s2 = Settings { every_days: 3, ..s };
+        f.newest = Some(newest(4, D0 + 3 * HOUR + 31 * MIN));
+        let say = outlook(&s2, &f).unwrap();
+        let (y, m, d) = crate::introspect::civil((D0 / DAY) as i64 + 3);
+        assert_eq!(
+            say,
+            format!(
+                "next nightly build on {y:04}-{m:02}-{d:02} at 03:30 (from .mason/release.toml)"
+            )
+        );
     }
 
     #[test]

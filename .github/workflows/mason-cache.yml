@@ -29,15 +29,27 @@ jobs:
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      # The cache key hashes the rustc version and Cargo.lock, so the lookup runs after the
+      # checkout and the toolchain install. On a push it only looks the entry up (no download,
+      # no save); on the daily schedule it restores, which marks the entry as used.
+      - id: lookup
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: mason-run
+          cache-on-failure: true
+          lookup-only: ${{ github.event_name == 'push' }}
       - name: Link the suite's target directory into the workspace
+        if: steps.lookup.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$PWD/target" "$HOME/.cache/mason-target"
           ln -sfn "$PWD/target" "$HOME/.cache/mason-target/$(basename "$PWD")"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.lookup.outputs.cache-hit != 'true'
         with:
           shared-key: mason-run
           cache-on-failure: true
       - name: Build the workspace's tests
+        if: steps.lookup.outputs.cache-hit != 'true'
         run: cargo test --workspace --no-run --target-dir "$HOME/.cache/mason-target/$(basename "$PWD")"

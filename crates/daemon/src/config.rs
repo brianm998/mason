@@ -105,6 +105,9 @@ pub struct DaemonConfig {
     /// How long a suite waits before trying again after an environmental
     /// failure (no device, the stack would not come up). Charged to no task.
     pub env_retry: Duration,
+    /// How long a suite or a build waits in all for an environmental failure to pass, then
+    /// ends as "no result (infrastructure)" (#2927).
+    pub env_wait: Duration,
     /// The waits between the tries of a landing's git call that met a network error (#1185).
     pub network_backoff: Vec<Duration>,
     /// How long before a suite that was red only because the network failed runs again.
@@ -1792,6 +1795,7 @@ impl DaemonConfig {
             speech_timeout: Duration::from_secs(30),
             attention_interval: Duration::from_secs(5),
             env_retry: Duration::from_secs(30),
+            env_wait: Duration::from_secs(2 * 3600),
             network_backoff: [10, 30, 90].map(Duration::from_secs).to_vec(),
             network_rerun: Duration::from_secs(30),
             network_probe: Duration::from_secs(15),
@@ -2593,6 +2597,9 @@ pub struct RemoteCfg {
     /// Debt payments hold at most this many `gha` units in all at once, and a debt of a sharded
     /// suite runs as at most this many shards (`[remote_runs] debt_units`, default 4).
     pub debt_units: u32,
+    /// `gha` units kept for landing's runs: other work never holds the last of them
+    /// (`[remote_runs] landing_units`, default 1; 0 keeps none).
+    pub landing_units: u32,
     /// `favor-remote` (#833): GitHub is overloaded when the account has more than this many
     /// jobs queued.
     pub remote_queue_max: u32,
@@ -3157,6 +3164,12 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             pickup_timeout_s: int(t, "pickup_timeout", 1200),
             spill_after_s: int(t, "spill_after", 120),
             debt_units: int(t, "debt_units", 4).max(1) as u32,
+            // 0 is allowed (it keeps none), which `int` never returns; a negative value clamps
+            // to it, and a value that is not a whole number is the default.
+            landing_units: t
+                .get("landing_units")
+                .and_then(|v| v.as_integer())
+                .map_or(1, |n| n.clamp(0, i64::from(u32::MAX)) as u32),
             remote_queue_max: int(t, "remote_queue_max", 4) as u32,
             fallback_local,
             mode,
@@ -4579,6 +4592,32 @@ mod tests {
             let e = parse_project("p", &format!("{base}[placement]\nmode={bad}\n")).unwrap_err();
             assert!(e.contains("`[placement] mode`"), "{e}");
         }
+    }
+
+    #[test]
+    fn landing_units_defaults_to_one_and_a_bad_value_does_not_make_it_negative() {
+        let head = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n[ci]\nkind=\"github-actions\"\nrepo=\"o/r\"\ntoken=\"env:T\"\n[remote_runs]\nkind=\"github-actions\"\n";
+        let units = |extra: &str| {
+            parse_project("p", &format!("{head}{extra}"))
+                .unwrap()
+                .services
+                .remote
+                .unwrap()
+                .landing_units
+        };
+        assert_eq!(units(""), 1, "the default keeps one unit");
+        assert_eq!(units("landing_units = 2\n"), 2);
+        assert_eq!(units("landing_units = 0\n"), 0, "0 turns it off");
+        assert_eq!(
+            units("landing_units = -3\n"),
+            0,
+            "a negative one clamps to off"
+        );
+        assert_eq!(
+            units("landing_units = \"two\"\n"),
+            1,
+            "not a number: the default"
+        );
     }
 
     #[test]
