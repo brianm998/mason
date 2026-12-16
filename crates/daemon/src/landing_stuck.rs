@@ -251,7 +251,6 @@ impl Tracker {
         batch: Key,
         step: &str,
         round: u32,
-        entered_ms: u64,
         fingerprint: u64,
         waiting: bool,
         now: u64,
@@ -353,7 +352,6 @@ pub fn assess(
             key_of(d, b.id),
             &step.id,
             step.round,
-            step.entered_ms,
             print,
             !step.waiting.is_empty(),
             now,
@@ -528,11 +526,11 @@ mod tests {
         let mut t = Tracker::default();
         let fig = Some((2, 5, "suites".to_string()));
         let print = fingerprint(&fig, "suite 3 of 5", &[]);
-        let (at, _) = t.observe((0, 7), "suites", 1, 0, print, false, 0);
+        let (at, _) = t.observe((0, 7), "suites", 1, print, false, 0);
         assert_eq!(at, 0);
         // Polled again and again with the same data: still the entry time.
         for now in [MIN, 5 * MIN, 11 * MIN] {
-            assert_eq!(t.observe((0, 7), "suites", 1, 0, print, false, now).0, 0);
+            assert_eq!(t.observe((0, 7), "suites", 1, print, false, now).0, 0);
         }
         let v = judge(&figure_step(0, 11 * MIN)).expect("stuck");
         assert_eq!(v.severity, "stuck");
@@ -543,7 +541,7 @@ mod tests {
         // A changed figure resets it.
         let fig = Some((3, 5, "suites".to_string()));
         let print = fingerprint(&fig, "suite 4 of 5", &[]);
-        let (at, _) = t.observe((0, 7), "suites", 1, 0, print, false, 12 * MIN);
+        let (at, _) = t.observe((0, 7), "suites", 1, print, false, 12 * MIN);
         assert_eq!(at, 12 * MIN);
         assert!(judge(&figure_step(at, 21 * MIN)).is_none());
         assert!(judge(&figure_step(at, 23 * MIN)).is_some());
@@ -644,10 +642,10 @@ mod tests {
     #[test]
     fn the_wait_start_is_when_the_wait_was_first_seen() {
         let mut t = Tracker::default();
-        assert_eq!(t.observe((0, 1), "suites", 1, 0, 9, false, 10).1, 0);
-        assert_eq!(t.observe((0, 1), "suites", 1, 0, 9, true, 20).1, 20);
-        assert_eq!(t.observe((0, 1), "suites", 1, 0, 9, true, 90).1, 20);
-        assert_eq!(t.observe((0, 1), "suites", 1, 0, 9, false, 95).1, 0);
+        assert_eq!(t.observe((0, 1), "suites", 1, 9, false, 10).1, 0);
+        assert_eq!(t.observe((0, 1), "suites", 1, 9, true, 20).1, 20);
+        assert_eq!(t.observe((0, 1), "suites", 1, 9, true, 90).1, 20);
+        assert_eq!(t.observe((0, 1), "suites", 1, 9, false, 95).1, 0);
     }
 
     /// (4) A stacked batch inherits the stuck state of the one ahead.
@@ -725,10 +723,10 @@ mod tests {
     #[test]
     fn a_new_step_starts_the_clock_again() {
         let mut t = Tracker::default();
-        assert_eq!(t.observe((0, 3), "merging", 1, 0, 1, false, 5 * MIN).0, 5 * MIN);
-        assert_eq!(t.observe((0, 3), "merging", 1, 0, 1, false, 9 * MIN).0, 5 * MIN);
-        assert_eq!(t.observe((0, 3), "lint", 1, 8 * MIN, 1, false, 9 * MIN).0, 9 * MIN);
+        assert_eq!(t.observe((0, 3), "merging", 1, 1, false, 5 * MIN).0, 5 * MIN);
+        assert_eq!(t.observe((0, 3), "merging", 1, 1, false, 9 * MIN).0, 5 * MIN);
+        assert_eq!(t.observe((0, 3), "lint", 1, 1, false, 9 * MIN).0, 9 * MIN);
         // The same step in another round is a new entry too.
-        assert_eq!(t.observe((0, 3), "lint", 2, 20 * MIN, 1, false, 21 * MIN).0, 21 * MIN);
+        assert_eq!(t.observe((0, 3), "lint", 2, 1, false, 21 * MIN).0, 21 * MIN);
     }
 }
