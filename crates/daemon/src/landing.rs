@@ -173,9 +173,6 @@ struct Running {
     slot: usize,
     footprint: Footprint,
     link: Arc<Link>,
-    /// It went red and is being searched (rerun, fix, blame, split): it no longer holds its
-    /// lane, so the next batch may form beside it.
-    searching: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Where a running batch stands, for the batch stacked on it.
@@ -312,6 +309,9 @@ struct State {
     waiting: HashMap<ProjectId, Vec<Wait>>,
     verdicts: HashMap<TaskId, Verdict>,
     running: HashMap<ProjectId, Vec<Running>>,
+    /// Batches (by their link's address) that went red and are being searched (rerun, fix,
+    /// blame, split): they no longer hold their lane, so the next batch may form beside them.
+    searching: HashSet<usize>,
     coordinators: HashSet<ProjectId>,
     /// Tasks in a running batch that have not been given a verdict yet: what a batch that
     /// panics owes an answer to.
@@ -704,7 +704,6 @@ impl Landing {
                 slot: 0,
                 footprint: Footprint::default(),
                 link: Arc::new(Link::default()),
-                searching: Default::default(),
             });
         }
     }
@@ -3390,22 +3389,23 @@ fn form_and_start(
                 let fp = members
                     .iter()
                     .fold(Footprint::default(), |a, w| a.union(&w.footprint));
-                let running: Vec<Footprint> = d
-                    .landing
-                    .lock()
-                    .running
+                let running: Vec<Footprint> = {
+                    let g = d.landing.lock();
+                    let searching = &g.searching;
+                    g.running
                     .get(&pid)
                     .map(|v| {
                         let all: Vec<(Footprint, bool)> = v
                             .iter()
                             .map(|r| (
                                 r.footprint.clone(),
-                                r.searching.load(std::sync::atomic::Ordering::SeqCst),
+                                searching.contains(&(Arc::as_ptr(&r.link) as usize)),
                             ))
                             .collect();
                         plan::holding_lane(&all)
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                };
                 let ahead = if plan::may_run_alongside(&running, &fp, cfg.parallel) {
                     None
                 } else {
@@ -3635,7 +3635,6 @@ fn start(
             slot,
             footprint: fp,
             link: link.clone(),
-            searching: Default::default(),
         });
         g.owed.extend(members.iter().map(|w| w.task));
         slot
@@ -3717,7 +3716,9 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         // Whatever is stacked on it hears that it ended.
         self.link.end();
-        if let Some(r) = self.d.landing.lock().running.get_mut(&self.pid) {
+        let mut g = self.d.landing.lock();
+        g.searching.remove(&(Arc::as_ptr(&self.link) as usize));
+        if let Some(r) = g.running.get_mut(&self.pid) {
             // By link: a slot given back early may already be another batch's.
             r.retain(|x| !Arc::ptr_eq(&x.link, &self.link));
         }
@@ -3746,14 +3747,6 @@ fn run_batch(
                 .iter()
                 .map(|w| (w.task.0, w.footprint.clone()))
                 .collect();
-            let searching = d2
-                .landing
-                .lock()
-                .running
-                .get(&pid)
-                .and_then(|v| v.iter().find(|r| Arc::ptr_eq(&r.link, &link)))
-                .map(|r| r.searching.clone())
-                .unwrap_or_default();
             let p = d2.project(pid).expect("project exists");
             let built = (|| -> Result<_, String> {
                 Ok((crate::services::ci(p)?, crate::services::host(p)?))
@@ -3811,7 +3804,6 @@ fn run_batch(
                     offline: Mutex::new(None),
                     stopped: Default::default(),
                     link,
-                    searching,
                     stack: Mutex::new(None),
                 }
                 .run(tasks),
@@ -4117,8 +4109,6 @@ struct Runner {
     stopped: Arc<Mutex<BTreeSet<String>>>,
     /// This batch's side of the stack: what it tells the batches behind it.
     link: Arc<Link>,
-    /// Shared with the batch's [`Running`] entry: set once the batch goes red.
-    searching: Arc<std::sync::atomic::AtomicBool>,
     /// Set while the batch's tree is built on a batch that has not landed (task 1385).
     stack: Mutex<Option<Arc<Stack>>>,
 }
@@ -5544,7 +5534,12 @@ impl Runner {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             };
-            if !vr.green && !self.searching.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if !vr.green
+                && d.landing
+                    .lock()
+                    .searching
+                    .insert(Arc::as_ptr(&self.link) as usize)
+            {
                 // Red: the batch leaves the line while it is searched, so the next one forms.
                 d.landing.wake();
             }
