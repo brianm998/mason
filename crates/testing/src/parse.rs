@@ -917,3 +917,27 @@ mod report_time {
         );
     }
 }
+
+#[cfg(test)]
+mod android_unit_results {
+    use super::*;
+
+    // #2865: the android-unit suite joins Gradle's per-class files under one <testsuites> root.
+    #[test]
+    fn a_joined_android_results_file_gives_one_pass_per_testcase() {
+        let mut x = String::from("<testsuites>\n");
+        for c in 0..5 {
+            x.push_str(&format!("<testsuite name=\"C{c}\" tests=\"7\">\n"));
+            for t in 0..7 {
+                x.push_str(&format!(
+                    "<testcase name=\"t{t}\" classname=\"C{c}\" time=\"0.1\"/>\n"
+                ));
+            }
+            x.push_str("</testsuite>\n");
+        }
+        x.push_str("</testsuites>\n");
+        let cases = junit(&x);
+        assert_eq!(cases.len(), 35);
+        assert!(cases.iter().all(|c| matches!(c.status, Status::Pass)));
+    }
+}
