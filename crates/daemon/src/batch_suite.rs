@@ -112,8 +112,17 @@ pub fn placed(d: &Daemon, project: &str, round: &str, suite: &str, place: &Place
         Place::GitHub { .. } => Some((placetimes::GITHUB, "GitHub")),
         Place::Local { .. } => None,
     };
+    // The pick the plan recorded for this suite decides which runs the estimate comes from.
+    let picked = crate::sweep::parse_batch_host_id(round)
+        .and_then(|b| {
+            read(&d.store, b)
+                .into_iter()
+                .find(|r| r.round == round && r.suite == suite)
+        })
+        .and_then(|r| placetimes::picked_from_scope(&r.scope))
+        .or(Some(0));
     if let Some(estimate) =
-        host.and_then(|(id, name)| placetimes::estimate(d, project, suite, id, name))
+        host.and_then(|(id, name)| placetimes::estimate(d, project, suite, id, name, picked))
     {
         text.push_str(&format!("; {estimate}"));
     }

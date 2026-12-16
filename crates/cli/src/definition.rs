@@ -328,6 +328,7 @@ mod tests {
             "scripts/tests/pick.sh",
             "scripts/install.sh",
             ".mason/smoke-tests.txt",
+            ".mason/regression-tests.txt",
             ".mason/landing.toml",
             ".mason/rules/timing-assertion.toml",
             ".mason/rules/unsigned-binary-copy.toml",
@@ -352,7 +353,11 @@ mod tests {
                 "{f}"
             );
         }
-        for f in ["scripts/rerun-failed.py", "prompts/release-setup.md"] {
+        for f in [
+            "scripts/rerun-failed.py",
+            "prompts/release-setup.md",
+            ".mason/regression-tests.txt",
+        ] {
             let sel = def.testing.impact.select(&[f.to_string()], &all);
             assert!(
                 matches!(&sel, mason_testing::model::Selection::Some(v) if v.iter().any(|s| s == "cargo-workspace")),

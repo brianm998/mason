@@ -4,6 +4,10 @@
 #
 #   cargo-only.sh valid FILE   exit 0 when FILE is marked and its code really is only cargo test lines.
 #   cargo-only.sh problems FILE   prints why a marked FILE is not cargo-only (nothing when it is).
+#   cargo-only.sh covers FILE  exit 0 when FILE is a valid marked script and the log named by
+#                              MASON_CARGO_RUN_LOG (decision 2751: the libtest lines of a cargo-workspace
+#                              run on this very tree) answers each of its cargo lines.
+#   cargo-only.sh answer ARGS  the shim's check for one `cargo test` call (see shim).
 #   cargo-only.sh run          runs the cargo test lines of the selected marked scripts, inside the
 #                              cargo-workspace suite's own run, and prints `test cargo-only/sNNN ... ok`
 #                              for each script whose lines all passed and each ran a test. A script
@@ -27,6 +31,9 @@
 #                              `cargo [+toolchain] test` without --no-run/--list/--help/--version, adds up
 #                              the `test result: ok. N passed` lines: a call that exited 0 with a total
 #                              of 0 prints `MASON-VACUOUS: cargo test ARGS ran no test` and exits 3.
+#                              With MASON_CARGO_SHIM_LOG (the runners' copy of MASON_CARGO_RUN_LOG) a
+#                              call whose filters the log covers is not run: the shim prints the
+#                              matching `test NAME ... ok` lines and a `test result: ok. N passed` line.
 #                              Every other call passes through unchanged. The exit-script runners put
 #                              DIR first on PATH, so every cargo line of every script is covered.
 #
@@ -40,10 +47,11 @@ mark='# mason: cargo-only'
 cargo_re='^cargo test( [A-Za-z0-9_:./=+@%,-]+| "[^"$`\\]*")*$'
 other_re='^(set -[euo]+( pipefail)?|cd "\$\(dirname "\$0"\)/\.\./\.\."|cd "\$\(git rev-parse --show-toplevel\)"|echo "[^"$`\\]*")$'
 
-# Does the main run's log answer this line? Needs filters, each matching a passing test name and no
-# test that did not pass. Prints nothing and returns 1 when it does not.
+# Does the main run's log answer this line? Needs filters, each matching a passing test name (a filter
+# that matches no `ok` name is never covered) and no test that did not pass. The log is `$2`, else
+# MASON_CARGO_ONLY_RUN_LOG. Prints nothing and returns 1 when it does not.
 covered_by_run() {
-  local filt=$1 f log=${MASON_CARGO_ONLY_RUN_LOG:-}
+  local filt=$1 f log=${2:-${MASON_CARGO_ONLY_RUN_LOG:-}}
   [ -n "$filt" ] && [ -n "$log" ] && [ -s "$log" ] || return 1
   local okn badn
   okn=$(sed -n -E 's/^test (.*) \.\.\. ok( <[0-9.]+s>)?$/\1/p' "$log")
@@ -54,6 +62,65 @@ covered_by_run() {
     if [ -n "$badn" ] && printf '%s\n' "$badn" | grep -qF -- "$f"; then set +f; return 1; fi
   done
   set +f
+  return 0
+}
+
+# `covers FILE`: a valid marked script every cargo line of which is answered by the log named by
+# MASON_CARGO_RUN_LOG (decision 2751). Exit 0 when so. The log must exist and be non-empty.
+covers() {
+  local f=$1 l sp tab log=${MASON_CARGO_RUN_LOG:-} n=0
+  tab=$(printf '\t')
+  [ -n "$log" ] && [ -s "$log" ] || return 1
+  [ -z "$(problems "$f")" ] || return 1
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    n=$((n + 1))
+    sp=$(split_line "$l")
+    [ -n "$sp" ] || return 1
+    covered_by_run "${sp#*"$tab"}" "$log" || return 1
+  done <<EOT
+$(cargo_lines "$f")
+EOT
+  [ $n -gt 0 ]
+}
+
+# `answer ARGS...`: the arguments of a `cargo test` call (after `test`). When every filter of it is
+# covered by the log of MASON_CARGO_RUN_LOG, prints the matching `test NAME ... ok` lines and one
+# `test result: ok. N passed` line and returns 0. No filter, a libtest flag after `--`, an uncovered
+# filter or no log: prints nothing and returns 1 (the call runs for real).
+answer() {
+  local log=${MASON_CARGO_RUN_LOG:-} w filt= after=0 skip=0 f names name n=0
+  [ -n "$log" ] && [ -s "$log" ] || return 1
+  set -f
+  for w in "$@"; do
+    if [ $skip -eq 1 ]; then skip=0; continue; fi
+    if [ $after -eq 1 ]; then
+      case "$w" in -*) set +f; return 1 ;; esac
+      filt="$filt $w"; continue
+    fi
+    case "$w" in
+      --) after=1 ;;
+      -p|--package|--test|--bin|--example|--bench|--features|-F|--exclude|--target|--profile|-j|--jobs|--manifest-path|--config|--color|--message-format|--target-dir)
+        skip=1 ;;
+      -*) ;;
+      *) filt="$filt $w" ;;
+    esac
+  done
+  set +f
+  filt=${filt# }
+  covered_by_run "$filt" "$log" || return 1
+  names=$(sed -n -E 's/^test (.*) \.\.\. ok( <[0-9.]+s>)?$/\1/p' "$log")
+  set -f
+  while IFS= read -r name; do
+    for f in $filt; do
+      case "$name" in *"$f"*) printf 'test %s ... ok\n' "$name"; n=$((n + 1)); break ;; esac
+    done
+  done <<EOT
+$names
+EOT
+  set +f
+  printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n' "$n"
+  [ -z "${MASON_CARGO_SHIM_COUNT:-}" ] || echo answered >> "$MASON_CARGO_SHIM_COUNT" 2>/dev/null
   return 0
 }
 
@@ -252,7 +319,8 @@ EOT
 shim() {
   local d=${1:?dir}
   mkdir -p "$d" || return 1
-  cat > "$d/cargo" <<'SHIM'
+  local self; self=$(cd "$(dirname "$0")" && pwd)/cargo-only.sh
+  cat > "$d/cargo.part" <<'SHIM'
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Written by scripts/cargo-only.sh shim: a `cargo test` that runs no test is red (decision 2657).
@@ -268,12 +336,19 @@ if [ -z "$real" ] || [ ! -x "$real" ]; then
   done
 fi
 [ -n "$real" ] || { echo "cargo shim: no real cargo on PATH" >&2; exit 127; }
+orig=("$@")
 i=1
 case "${1:-}" in +*) i=2 ;; esac
 [ "${!i:-}" = test ] || exec "$real" "$@"
 for a in "$@"; do
   case "$a" in --no-run|--list|--help|-h|--version|-V) exec "$real" "$@" ;; esac
 done
+# A call whose filters the cargo-workspace run of this tree already passed is answered from its log.
+if [ -n "${MASON_CARGO_SHIM_LOG:-}" ]; then
+  shift "$((i))"
+  if MASON_CARGO_RUN_LOG=$MASON_CARGO_SHIM_LOG bash "$cargo_only_sh" answer "$@" 2>/dev/null; then exit 0; fi
+  set -- "${orig[@]}"
+fi
 out=$(mktemp)
 "$real" "$@" | tee "$out"
 rc=${PIPESTATUS[0]}
@@ -285,6 +360,8 @@ if [ "$rc" -eq 0 ] && [ "$n" -eq 0 ]; then
 fi
 exit "$rc"
 SHIM
+  { head -n 1 "$d/cargo.part"; printf 'cargo_only_sh=%q\n' "$self"; tail -n +2 "$d/cargo.part"; } > "$d/cargo"
+  rm -f "$d/cargo.part"
   chmod +x "$d/cargo"
 }
 
@@ -293,5 +370,7 @@ case "${1:-}" in
   valid) [ -z "$(problems "${2:?file}")" ] ;;
   problems) problems "${2:?file}" ;;
   run) run ;;
-  *) echo "usage: cargo-only.sh valid|problems FILE | run | shim DIR" >&2; exit 2 ;;
+  covers) covers "${2:?file}" ;;
+  answer) shift; answer "$@" ;;
+  *) echo "usage: cargo-only.sh valid|problems|covers FILE | run | shim DIR | answer ARGS" >&2; exit 2 ;;
 esac

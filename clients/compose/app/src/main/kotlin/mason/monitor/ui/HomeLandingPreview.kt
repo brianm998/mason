@@ -62,7 +62,12 @@ private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Proj
             Text(project.name, style = theme.body(FontWeight.SemiBold), modifier = Modifier.weight(1f))
             Text("›", style = theme.small(color = theme.muted))
         }
-        project.batchSummaries.forEach { Text(it, style = theme.small()) }
+        // A click on a batch line opens that batch's page (#2988).
+        project.batchSummaries.forEachIndexed { i, line ->
+            val id = project.batchIds[i]
+            Text(line, style = theme.small(), modifier = Modifier.clickable(role = Role.Button) { model.go(LandingCards.batchRoute(id)) }
+                .testTag("home:landing-batch:$id"))
+        }
         Text("${project.queuedCount} queued", style = theme.small(color = theme.muted))
         project.attentionLines.forEach { Text(it, style = theme.small(color = theme.attention)) }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
