@@ -2389,6 +2389,27 @@ pub fn set_max_jobs(
     value: &Value,
     who: &str,
 ) -> Result<Value, (u16, String)> {
+    set_node_setting(d, name, "max_jobs", value, who)
+}
+
+/// The node settings the owner can change from a client: the jobs limit and the two ceilings.
+pub const SETTABLE: [&str; 3] = ["max_jobs", "max_other_cpu_pct", "max_swap_used_gb"];
+
+/// One of [`SETTABLE`] for `[nodes.<name>]`, written like [`set_max_jobs`] (which is this for
+/// `max_jobs`): the same check, backup, log line and "was"/"now" reply.
+pub fn set_node_setting(
+    d: &Daemon,
+    name: &str,
+    key: &str,
+    value: &Value,
+    who: &str,
+) -> Result<Value, (u16, String)> {
+    if !SETTABLE.contains(&key) {
+        return Err((
+            400,
+            format!("only {} can be set here, not {key:?}", SETTABLE.join(", ")),
+        ));
+    }
     static EDITING: Mutex<()> = Mutex::new(());
     if !crate::attention::is_owner(d, who) {
         return Err((
@@ -2400,14 +2421,14 @@ pub fn set_max_jobs(
         .into_iter()
         .find(|r| r.name == name)
         .ok_or_else(|| (404, format!("no paired node called {name:?}")))?;
-    let what = format!("nodes.{name}.max_jobs");
+    let what = format!("nodes.{name}.{key}");
     let item = match value.as_i64() {
         Some(n) => toml_edit::value(n),
         None => toml_edit::value(value.to_string()),
     };
     let mut patch = crate::config::SettingsPatch::default();
-    patch.set("max_jobs", &item, &what).map_err(|e| (400, e))?;
-    let new = patch.max_jobs.unwrap_or(0);
+    patch.set(key, &item, &what).map_err(|e| (400, e))?;
+    let new = patch_value(&patch, key);
 
     let _one = EDITING.lock().unwrap_or_else(|e| e.into_inner());
     let path = d.cfg.config_dir.join("daemon.toml");
@@ -2418,7 +2439,7 @@ pub fn set_max_jobs(
     };
     let text = old_text.clone().unwrap_or_default();
     let cfg = crate::config::parse_nodes(&text).map_err(|e| (400, e))?;
-    let old = cfg.settings_for(name).max_jobs;
+    let old = patch_value(&settings_patch_of(&cfg.settings_for(name)), key);
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e| (400, format!("daemon.toml: {e}")))?;
@@ -2439,7 +2460,7 @@ pub fn set_max_jobs(
             400,
             format!("daemon.toml: nodes.{name} must be a table: [nodes.{name}]"),
         ))?;
-    sect.insert("max_jobs", toml_edit::value(new as i64));
+    sect.insert(key, toml_edit::value(new as i64));
     if let Some(t) = &old_text {
         let bak = d
             .cfg
@@ -2459,8 +2480,16 @@ pub fn set_max_jobs(
         .append(true)
         .open(d.cfg.config_dir.join("nodes-changes.log"))
     {
-        let _ = writeln!(f, "{} {who} {name} max_jobs {old} -> {new}", now_ms());
+        let _ = writeln!(f, "{} {who} {name} {key} {old} -> {new}", now_ms());
     }
+    if key != "max_jobs" {
+        return Ok(json!({
+            "name": name, "key": key, key: new, "was": old, "now": new, "changed_by": who,
+            "note": format!("saved; {name} uses {key} {new} from its next poll"),
+        }));
+    }
+    let new = new as u32;
+    let old = old as u32;
     let in_force = d
         .nodes
         .view(&row.nid)
@@ -2475,12 +2504,30 @@ pub fn set_max_jobs(
         None => format!("saved; {name} takes up to {new} from its next poll"),
     };
     Ok(json!({
-        "name": name, "max_jobs": new, "was": old, "held_lower_by_another": lower,
+        "name": name, "key": key, "max_jobs": new, "was": old, "now": new, "held_lower_by_another": lower,
         "effective": lower.unwrap_or(new), "changed_by": who, "note": note,
     }))
 }
 
-/// `POST /nodes/settings {name, max_jobs}`: `mason node set NAME max_jobs N`.
+fn patch_value(p: &crate::config::SettingsPatch, key: &str) -> u64 {
+    match key {
+        "max_other_cpu_pct" => p.max_other_cpu_pct.map_or(0, u64::from),
+        "max_swap_used_gb" => p.max_swap_used_gb.unwrap_or(0),
+        _ => p.max_jobs.map_or(0, u64::from),
+    }
+}
+
+fn settings_patch_of(s: &crate::config::NodeSettings) -> crate::config::SettingsPatch {
+    crate::config::SettingsPatch {
+        max_jobs: Some(s.max_jobs),
+        max_other_cpu_pct: Some(s.max_other_cpu_pct),
+        max_swap_used_gb: Some(s.max_swap_used_gb),
+        ..Default::default()
+    }
+}
+
+/// `POST /nodes/settings {name, max_jobs | max_other_cpu_pct | max_swap_used_gb}`:
+/// `mason node set NAME KEY N`.
 pub async fn settings(
     axum::extract::State(d): axum::extract::State<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
@@ -2495,7 +2542,12 @@ pub async fn settings(
     if name.is_empty() {
         return Err(fail(400, "`name` is the node to change"));
     }
-    let r = set_max_jobs(&d, &name, &b["max_jobs"], &who).map_err(|(c, m)| fail(c, m))?;
+    let key = SETTABLE
+        .iter()
+        .find(|k| b.get(**k).is_some())
+        .copied()
+        .unwrap_or("max_jobs");
+    let r = set_node_setting(&d, &name, key, &b[key], &who).map_err(|(c, m)| fail(c, m))?;
     Ok(axum::Json(r))
 }
 

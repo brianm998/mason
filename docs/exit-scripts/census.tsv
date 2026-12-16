@@ -1107,6 +1107,7 @@ s2901.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_base_red_ve
 s2902.sh	cargo-manifest	-p mason-daemon --test git_blips	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2904.sh	cargo-manifest	-p mason-daemon --lib -- --exact covmap::tests::dep_paths_are_normalised_against_the_crate_directory affected::tests::an	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2913.sh	cargo-manifest	-p mason-daemon --test it -- --exact testing_pause_view::a_queue_over_the_threshold_offers_a_testing_pause_with_the_reas	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2915.sh	e2e	-	max_other_cpu_pct = 60 (was 50) ;; max_swap_used_gb = 8 (was 4) ;; max_other_cpu_pct = 60 ;; max_swap_used_gb = 8 ;; max_other_cpu_pct 60, max_swap_used_gb 8	y	n	-	-
 s292.sh	cargo-manifest	-p mason-daemon --test it plugin_adapters:: ;; -p mason-daemon --lib -- host_ci_and_tracker_can_be_a_plugin ;; -p mason-plugins --test adapters ;; -p mason-testing --test plugin_results	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2924.sh	text-lint	-	HostsSection( ;; TaskCard( ;; Hosts.cards( ;; hosts:card: ;; fun cards(	n	n	-	-
 s293.sh	cargo-manifest	-p mason-definition --test validate what_cannot_run_yet	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
