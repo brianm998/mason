@@ -169,8 +169,8 @@ fn with_two_runners_free_a_four_way_split_starts_two_and_the_others_follow() {
     s.write_project("scratch", "true", "");
     let d = s.start();
     d.broker.set_limit("gha", 18).unwrap();
-    // The test is about task leases sharing the whole gha pool: keep no units for landing
-    // (a248e3244e's `landing_units` default of 1 would hold the last unit back forever).
+    // No units kept for landing ([remote_runs] landing_units): this test is about how a split
+    // run's units are granted and asked for again, and a kept unit would leave the work pool short.
     d.broker.set_landing_units(0);
     let other = lease(&d, 9, 16, false);
     let w = width_now(&d, "ubuntu-latest", 4);

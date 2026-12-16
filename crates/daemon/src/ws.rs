@@ -69,6 +69,9 @@ struct Sub {
     projects: Vec<String>,
     /// The owner chat session whose updates are pushed (0: none).
     session: u64,
+    /// Whether the connection is the owner's (the Welcome's `owner`), for views that offer
+    /// owner-only actions.
+    owner: bool,
 }
 
 impl Default for Sub {
@@ -88,6 +91,7 @@ impl Default for Sub {
             graph_layout: String::new(),
             projects: vec![],
             session: 0,
+            owner: false,
         }
     }
 }
@@ -199,6 +203,7 @@ fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
     ctx.timeline_span_ms = sub.timeline_span_ms;
     ctx.graph_layout = sub.graph_layout.clone();
     ctx.projects = sub.projects.clone();
+    ctx.viewer_owner = sub.owner;
     let views = sub
         .views
         .iter()
@@ -355,6 +360,8 @@ async fn session(
         role: peer.as_ref().map_or("", |p| p.role.as_str()).to_string(),
         now_ms: crate::daemon::now_ms(),
     };
+    let viewer_owner = welcome.owner;
+    sub.owner = viewer_owner;
     if !send(&d, &mut sock, server(S::Welcome(welcome)), enc).await {
         return;
     }
@@ -380,6 +387,7 @@ async fn session(
                     graph_layout: sub.graph_layout.clone(),
                     projects: sub.projects.clone(),
                     session: sub.session,
+                    owner: sub.owner,
                 },
             );
             // Never an empty snapshot: wait for room, and failing that close, so
@@ -566,6 +574,7 @@ async fn session(
                             graph_layout: s.graph_layout,
                             projects: s.projects,
                             session: s.session,
+                            owner: viewer_owner,
                         });
                         gen += 1;
                         // What the client did not have (or what follows the task it
@@ -911,6 +920,7 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             graph_layout: sub.graph_layout.clone(),
             projects: sub.projects.clone(),
             session: sub.session,
+            owner: sub.owner,
         },
     );
     let Ok((seq, views)) = d.view_pool.run(move || compute(&d2, &s2)).await else {
