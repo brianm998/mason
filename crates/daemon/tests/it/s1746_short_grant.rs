@@ -31,6 +31,9 @@ fn a_four_shard_suite_granted_one_unit_waits_and_starts_once_two_are_free() {
     s.write_project("scratch", "true", "");
     let d = s.start();
     d.broker.set_limit("gha", 2).unwrap();
+    // The test is about task leases sharing the whole gha pool: keep no units for landing
+    // (a248e3244e's `landing_units` default of 1 would hold the last unit back forever).
+    d.broker.set_landing_units(0);
     // Another task holds one of the two units; the suite's flexible lease gets the other.
     let other = lease(&d, 9, mason_scheduler::Needs::of(&[("gha", 1)]));
     let mine = lease(&d, 1, mason_scheduler::Needs::of(&[("gha", 4)]).flexible());
