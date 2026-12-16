@@ -736,6 +736,33 @@ fn keep_on_skip_parses_and_defaults_to_false() {
     assert!(off.testing.suite("e2e").is_some_and(|s| !s.keep_on_skip));
 }
 
+#[test]
+fn compile_only_parses_and_is_refused_on_a_suite_that_reads_test_results() {
+    let on = with(
+        r#"parser = "playwright""#,
+        "parser = \"playwright\"\ncompile_only = true",
+    );
+    let d = parse(&on).unwrap();
+    assert!(d.testing.suite("e2e").is_some_and(|s| s.compile_only));
+    // A pass_regex that reads test results is refused.
+    let bad = with(
+        r#"parser = "playwright""#,
+        "parser = \"regex\"\ncompile_only = true\npass_regex = '^test (.+) \\.\\.\\. ok$'",
+    );
+    let p = problems(&bad);
+    assert!(
+        p.iter()
+            .any(|x| x.contains("compile_only") && x.contains("runs no test")),
+        "{p:?}"
+    );
+    // A cargo-check style pass line is fine.
+    let ok = with(
+        r#"parser = "playwright""#,
+        "parser = \"regex\"\ncompile_only = true\npass_regex = '^\\s*(Finished) '",
+    );
+    assert!(problems(&ok).is_empty(), "{:?}", problems(&ok));
+}
+
 // s524: MASON's own definition watches its CI on develop, with the landing freeze off.
 #[test]
 fn masons_own_ci_watch_is_on_with_no_freeze() {

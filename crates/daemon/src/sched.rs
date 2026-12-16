@@ -1048,6 +1048,12 @@ impl Lease {
         self.amounts.get(resource).is_some_and(|n| *n > 0)
     }
 
+    /// How many units of `resource` the lease holds (a node's, say, which [`Lease::units`] does
+    /// not list).
+    pub fn count_of(&self, resource: &str) -> u32 {
+        self.amounts.get(resource).copied().unwrap_or(0)
+    }
+
     pub fn units(&self) -> BTreeMap<String, u32> {
         self.amounts
             .iter()
@@ -1833,6 +1839,25 @@ impl Broker {
                     .any(|k| mason_scheduler::is_gha_pool(k))
             })
             .count()
+    }
+
+    /// How long the oldest request still waiting for GitHub runner units has waited, in ms at
+    /// `now_ms`; 0 when none waits. Waits that have not ended are not in the store's history.
+    pub fn oldest_gha_wait_ms(&self, now_ms: u64) -> u64 {
+        let st = lock(&self.st);
+        st.ledger
+            .snapshot()
+            .waiting
+            .iter()
+            .filter(|r| {
+                r.needs
+                    .amounts
+                    .keys()
+                    .any(|k| mason_scheduler::is_gha_pool(k))
+            })
+            .map(|r| now_ms.saturating_sub(r.since))
+            .max()
+            .unwrap_or(0)
     }
 
     /// How many requests for GitHub runner units are task work: waiting, not a debt payment and
