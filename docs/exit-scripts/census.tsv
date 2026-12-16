@@ -1089,6 +1089,7 @@ s2881.sh	cargo+text	-p mason-daemon --lib -- infra_no_result_tests	-	n	n	-	-
 s2882.sh	cargo-manifest	-p mason-store --lib published_world_tests ;; -p mason-store --test store published_world_includes	-	n	n	-	-
 s2883.sh	cargo-manifest	-p mason-daemon --lib -- --exact covtext::tests::only_plain_private_use_changes_are_uses_only affected::tests::a_changed	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2884.sh	cargo-manifest	-p mason-daemon --lib -- --exact node_split::tests::hand_over_gives_the_unfinished_shards ;; -p mason-daemon --test it -- --exact split_partial_node::finished_node_shards_are_kept_and_only_the_rest_run_on_github s	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2886.sh	e2e	-	-	n	n	-	-
 s2887.sh	cargo-manifest	-p mason-daemon --test it -- --exact world_phases::off_writes_nothing ;; -p mason-daemon --test it -- --exact world_phases::scratch_phases_in_order ;; -p mason-daemon --test it -- --exact world_phases::line_format	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2892.sh	text-lint	-	no newer build is known yet ;; a_refused_config_for_self_holds_without_a_newer_build	n	n	-	-
 s2893.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-action-pins.sh
