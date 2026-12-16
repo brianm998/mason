@@ -35,7 +35,7 @@ public enum CommandPasteboard {
 
 /// One row of the notification bar: what it is, not where it sits.
 public struct NotificationRow: Equatable, Identifiable {
-    public enum Kind: String { case client, push, health, paused, banner, pending }
+    public enum Kind: String { case client, push, health, paused, banner, pending, spoken }
     /// Stable across refreshes and reordering; what a dismissal is kept under.
     public let key: String
     public var id: String { key }
@@ -60,6 +60,11 @@ public struct NotificationRow: Equatable, Identifiable {
     public var detail: String = ""
     /// A command the owner should run, shown in the "?" dialog in a block with a Copy button (s1800).
     public var command: String = ""
+    /// It was spoken or sounded (#2985): the speaker marker shows before the title.
+    public var spoken: Bool = false
+    /// The `mason://` page a spoken row opens, and what a folded summary stood for.
+    public var spokenTarget: String = ""
+    public var parts: [SpokenPart] = []
 
     /// A row with more to say than its one line: the "?" button shows on it.
     public var hasDetails: Bool { !detail.isEmpty || !command.isEmpty || text.count > MonitorModel.notificationTextLimit }
@@ -83,6 +88,9 @@ extension NotificationRow {
                                 bannerIndex: bannerIndex, collapsed: collapsed, issue: issue, clientID: clientID)
         r.detail = detail
         r.command = command
+        r.spoken = spoken
+        r.spokenTarget = spokenTarget
+        r.parts = parts
         return r
     }
 }
@@ -175,6 +183,7 @@ extension MonitorModel {
 
     /// Every notification now showing or dismissed, in display order.
     public func allNotificationRows() -> [NotificationRow] {
+        _ = announcerRevision  // observed: a spoken alert redraws the bar
         var rows: [NotificationRow] = []
         func client(_ id: String, _ text: String, button: String? = nil, icon: String? = nil) {
             let one = Self.oneLine(text)
@@ -240,9 +249,12 @@ extension MonitorModel {
                 let button: String? = notice
                     ? (canAct ? (b.actionLabel.isEmpty ? "Open" : b.actionLabel) : nil)
                     : (b.target.isEmpty ? nil : "Open")
-                rows.append(NotificationRow(key: key, kind: .banner, uiID: notice ? b.action : "banner:\(i)", text: b.text,
-                                            button: button, icon: icon, daemonKind: b.kind,
-                                            bannerIndex: i, collapsed: [], issue: nil, clientID: nil))
+                var row = NotificationRow(key: key, kind: .banner, uiID: notice ? b.action : "banner:\(i)", text: b.text,
+                                          button: button, icon: icon, daemonKind: b.kind,
+                                          bannerIndex: i, collapsed: [], issue: nil, clientID: nil)
+                // The same alert was spoken: this banner is its row, marked, not a second one.
+                row.spoken = announcer.spokenRows.contains { $0.kind == b.kind && !b.target.isEmpty && $0.target == b.target }
+                rows.append(row)
             }
         }
         // The daemon's banners arrive as one line; an older daemon's long text is cut here.
@@ -251,6 +263,18 @@ extension MonitorModel {
             let one = Self.oneLine(rows[i].text, detail: b.detail)
             rows[i] = rows[i].with(text: one.text, detail: one.detail)
             rows[i].command = b.command
+        }
+        for sr in announcer.spokenRows {
+            let covered = banners.contains { !$0.target.isEmpty && $0.kind == sr.kind && $0.target == sr.target }
+            if covered { continue }
+            let one = Self.oneLine(sr.title)
+            var row = NotificationRow(key: sr.key, kind: .spoken, uiID: sr.key, text: one.text, button: "Open", icon: nil, daemonKind: nil,
+                                      bannerIndex: nil, collapsed: [], issue: nil, clientID: nil)
+            row.detail = one.detail
+            row.spoken = true
+            row.spokenTarget = sr.target
+            row.parts = sr.parts
+            rows.append(row)
         }
         for p in header?.pendingIssues ?? [] {
             rows.append(NotificationRow(key: "issue:\(p.number)", kind: .pending, uiID: "pending:\(p.project):\(p.number)",

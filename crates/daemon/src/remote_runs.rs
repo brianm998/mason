@@ -393,6 +393,36 @@ pub fn running_of(scope: &Path, task: u64, now: u64, stale_ms: u64) -> Option<St
         })
 }
 
+/// The GitHub runs that make `task` look alive to nothing: every unfinished run of `task` under
+/// `scope` is a GitHub run that was never polled and went out `stale_ms` or longer ago, and none
+/// waits for a pool unit. Each is `(id, record)`. Empty when the task has no such run, or any
+/// other open run (polled, on a node, or waiting).
+pub fn never_polled_of(
+    scope: &Path,
+    task: u64,
+    now: u64,
+    stale_ms: u64,
+) -> Vec<(String, Option<PathBuf>)> {
+    let scope = scope.display().to_string();
+    let reg = reg();
+    let open: Vec<&Entry> = reg
+        .iter()
+        .filter(|e| e.scope == scope && e.task == task && e.finished_ms.is_none())
+        .collect();
+    let dead = |e: &Entry| {
+        !e.waiting
+            && !is_node_run(e)
+            && e.polled_ms.is_none()
+            && now.saturating_sub(e.since_ms) >= stale_ms
+    };
+    if open.is_empty() || !open.iter().all(|e| dead(e)) {
+        return vec![];
+    }
+    open.iter()
+        .map(|e| (e.id.clone(), e.record.clone()))
+        .collect()
+}
+
 /// One short line for each unfinished run of `task` under `scope`: kind, where it runs, whether it
 /// waits for a runner, and the age of its last successful poll. Evidence for `stuck:long`.
 pub fn open_of(scope: &Path, task: u64, now: u64) -> Vec<String> {

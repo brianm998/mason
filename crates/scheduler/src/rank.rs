@@ -150,6 +150,24 @@ impl Rank {
         self.recompute()
     }
 
+    /// The same rank after the request has waited `waited_ms`: the priority key drops one level
+    /// per `step_ms` waited, to 0 at the lowest. Only ordinary task work ages; an interactive
+    /// caller, a landing, a request that holds a slot and a debt keep their place. A `step_ms`
+    /// of 0 ages nothing. Pure: the caller supplies the times.
+    pub fn aged(mut self, waited_ms: u64, step_ms: u64) -> Rank {
+        if self.interactive() || self.landing || self.holding || self.debt || step_ms == 0 {
+            return self;
+        }
+        let levels = (waited_ms / step_ms).min(u64::from(u8::MAX)) as u8;
+        self.priority_key = self.priority.saturating_sub(levels);
+        self
+    }
+
+    /// The priority the rank orders by, after any aging (0 = urgent).
+    pub fn effective_priority(&self) -> u8 {
+        self.priority_key
+    }
+
     /// The steps remaining the rank was built with (for display only).
     pub fn steps(&self) -> u32 {
         self.steps
@@ -328,6 +346,36 @@ mod tests {
         assert_eq!(far.check(), far);
         assert!(far.check() < near.check());
         assert_eq!(far.priority(), 2);
+    }
+
+    #[test]
+    fn aged_lowers_the_priority_key_one_level_per_step_and_never_below_zero() {
+        let normal = r(false, 2, 7, 3);
+        assert_eq!(normal.aged(0, 10), normal);
+        assert_eq!(normal.aged(9, 10), normal);
+        assert_eq!(normal.aged(10, 10).effective_priority(), 1);
+        assert_eq!(normal.aged(25, 10).effective_priority(), 0);
+        assert_eq!(normal.aged(u64::MAX, 10).effective_priority(), 0);
+        assert_eq!(
+            normal.aged(u64::MAX, 10).priority(),
+            2,
+            "the tracker level stays"
+        );
+        assert_eq!(normal.aged(1000, 0), normal, "a zero step ages nothing");
+        assert!(normal.aged(20, 10) < r(false, 1, 7, 3));
+    }
+
+    #[test]
+    fn aged_leaves_interactive_landing_holding_and_debt_ranks_alone() {
+        let base = r(false, 2, 7, 3);
+        for same in [
+            r(true, 2, 7, 3),
+            base.landing(),
+            base.holding(),
+            base.debt(),
+        ] {
+            assert_eq!(same.aged(1_000_000, 10), same);
+        }
     }
 
     #[test]

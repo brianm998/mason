@@ -14,7 +14,10 @@ A test belongs to the shard whose list names it. A test in no list (new since th
 recorded) belongs to shard `fnv1a64(name) % shards + 1`, so every test runs on exactly one shard.
 An executable that cannot list its tests (`harness = false`) runs whole, on the shard its target
 name hashes to. Doc tests are listed and split the same way, with `cargo test --doc`; a command
-that selects targets (`--test x`, `--lib`) runs none, and `--doc` runs only them.
+that selects targets (`--test x`, `--lib`) runs none, and `--doc` runs only them. Doc tests run only
+in the packages listed in `.mason/doc-test-packages.txt` (one name per line, `#` comments): a
+whole-workspace run gets `-p <name>` for each, an explicit `-p` set is cut down to the listed ones,
+an empty list runs no doc tests and an absent file keeps the old whole-workspace doc run.
 
 The exit status is 0 only when every executable run passed. Leading NAME=value words of the cargo
 command are set in the environment of everything this runs. Each executable runs in its package's
@@ -335,6 +338,77 @@ def strip_package(flags, name):
     return out
 
 
+DOC_LIST = os.path.join(".mason", "doc-test-packages.txt")
+
+
+def read_doc_list(root):
+    """The package names in .mason/doc-test-packages.txt, or None when the file is absent."""
+    try:
+        with open(os.path.join(root, DOC_LIST), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    return [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+
+
+def named_packages(flags):
+    """The package names `-p`/`--package` give in the cargo flags."""
+    out, i = [], 0
+    while i < len(flags):
+        f = flags[i]
+        if f in ("-p", "--package") and i + 1 < len(flags):
+            out.append(flags[i + 1])
+            i += 2
+            continue
+        if f.startswith(("-p=", "--package=")):
+            out.append(f.split("=", 1)[1])
+        elif f.startswith("-p") and len(f) > 2:
+            out.append(f[2:])
+        i += 1
+    return out
+
+
+def workspace_members(root, env):
+    """The workspace's package names from `cargo metadata`, or None when it cannot be read."""
+    rc, out = run(["cargo", "metadata", "--no-deps", "--format-version", "1"], root, env)
+    if rc != 0:
+        return None
+    try:
+        start = out.index("{")
+        return {p["name"] for p in json.loads(out[start:])["packages"]}
+    except (ValueError, KeyError):
+        return None
+
+
+def doc_flags_from_list(flags, listed):
+    """The cargo flags for the doc run, cut down to the listed packages (possibly none)."""
+    excluded, out, i = set(), [], 0
+    while i < len(flags):
+        f = flags[i]
+        if f == "--exclude" and i + 1 < len(flags):
+            excluded.add(flags[i + 1])
+            i += 2
+            continue
+        if f.startswith("--exclude="):
+            excluded.add(f.split("=", 1)[1])
+            i += 1
+            continue
+        out.append(f)
+        i += 1
+    flags = out
+    named = named_packages(flags)
+    if named:
+        for n in named:
+            if n not in listed:
+                flags = strip_package(flags, n)
+        return flags
+    flags = [f for f in flags if f not in ("--workspace", "--all")]
+    for n in listed:
+        if n not in excluded:
+            flags += ["-p", n]
+    return flags
+
+
 def main():
     ap = argparse.ArgumentParser(usage="test-shard.py [--run-json F] [--shard K] [--shards N] -- <cargo test command>")
     ap.add_argument("--run-json", default=".mason/run.json")
@@ -413,8 +487,22 @@ def main():
     docs = None
     no_lib = False
     doc_flags = list(flags)
-    if not selected:
-        rc, out = run(flags + ["--doc"] + filters + ["--", "--list"], root, env)
+    no_doc_packages = False
+    listed = None if selected else read_doc_list(root)
+    if listed is not None:
+        members = workspace_members(root, env)
+        missing = [n for n in listed if members is not None and n not in members]
+        if missing:
+            raise SystemExit(f"test-shard: {DOC_LIST} names a package that is not in the workspace: "
+                             + ", ".join(missing))
+        doc_flags = doc_flags_from_list(flags, listed)
+        no_doc_packages = not named_packages(doc_flags)
+        if no_doc_packages:
+            print(f"test-shard: no doc tests to run ({DOC_LIST} lists none of the selected packages)")
+    if not selected and no_doc_packages:
+        docs, rc = [], 0
+    elif not selected:
+        rc, out = run(doc_flags + ["--doc"] + filters + ["--", "--list"], root, env)
         docs = listing(out) if rc == 0 else None
         # A bin-only package named with `-p` has no doc tests and cargo refuses `--doc` for it:
         # drop it from the doc command and list again.
@@ -435,7 +523,7 @@ def main():
         doc_cmd = []
     elif docs is None:
         doc_cmd = [] if shard_of([], "doc-tests", shards) != shard else \
-            flags + ["--doc"] + filters + (["--"] + libtest if libtest else [])
+            doc_flags + ["--doc"] + filters + (["--"] + libtest if libtest else [])
     else:
         cands = docs
         if wanted:
@@ -444,7 +532,7 @@ def main():
                     matched.add(w)
             cands = [n for n in docs if name_matches(n, wanted, exact)]
         mine = [n for n in cands if shard_of(lists, n, shards) == shard]
-        doc_cmd = flags + ["--doc"] + filters + ["--", "--exact"] + mine + (lt_flags if wanted else libtest) if mine else []
+        doc_cmd = doc_flags + ["--doc"] + filters + ["--", "--exact"] + mine + (lt_flags if wanted else libtest) if mine else []
         kept_total += len(mine)
     if doc_cmd:
         rc, out = run(doc_cmd, root, env, exe_limit())
