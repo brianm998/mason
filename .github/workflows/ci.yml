@@ -49,8 +49,14 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# Only `windows` runs on a Dependabot pull request (s2944 keeps it unconditional). Each run was
+# the full matrix with no max-parallel, and Dependabot rebased its open pull requests whenever
+# develop changed the files they touch: on 2026-12-16 three rebases took 17 of the account's 20
+# runners and queued 76 more jobs, ahead of a landing. dependabot-issues.yml files each one as an
+# issue MASON imports; the task makes the change on its own branch, where MASON tests it.
 jobs:
   lint:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # A job-level block replaces the workflow's: `contents` stays for the checkout, `statuses`
@@ -126,7 +132,7 @@ jobs:
           } finally { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
 
   dco:
-    if: github.event_name == 'pull_request'
+    if: (github.event_name == 'pull_request') && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -135,7 +141,7 @@ jobs:
       - run: bash scripts/check-dco.sh "origin/${{ github.base_ref }}..HEAD"
 
   test:
-    if: github.event_name != 'push'
+    if: (github.event_name != 'push') && github.event.pull_request.user.login != 'dependabot[bot]'
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_runners || '256') }}
@@ -189,7 +195,7 @@ jobs:
   # The macOS rows of `test` (#1655): their own job, so `max_macos_runners` caps them apart
   # from the Linux legs. On a dispatch they run only when `macos` is true.
   test-macos:
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.macos)
+    if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.macos)) && github.event.pull_request.user.login != 'dependabot[bot]'
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_macos_runners || '256') }}
@@ -248,7 +254,7 @@ jobs:
   # The shard count follows the weights (#2898): `exit-plan` asks the runner how many shards keep
   # each under 70 minutes of weight (at least 10, at most 40), and `exit-scripts` runs that many.
   exit-plan:
-    if: github.event_name != 'push'
+    if: (github.event_name != 'push') && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -266,7 +272,7 @@ jobs:
   exit-scripts:
     # Waits for the `test` job (decision 2751): its names answer the cargo lines of the scripts.
     # A red or cancelled `test` still lets the shards run; a missing artifact leaves them whole.
-    if: ${{ !cancelled() && github.event_name != 'push' && needs.exit-plan.result == 'success' }}
+    if: ${{ !cancelled() && github.event_name != 'push' && github.event.pull_request.user.login != 'dependabot[bot]' && needs.exit-plan.result == 'success' }}
     needs: [exit-plan, test]
     strategy:
       fail-fast: false
@@ -312,7 +318,7 @@ jobs:
   # The macOS monitor: builds, its tests, and the conformance run against
   # `masond --demo` (no window is opened on the runner).
   monitor-swift:
-    if: github.event_name != 'push'
+    if: (github.event_name != 'push') && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
@@ -322,7 +328,7 @@ jobs:
   # The Compose monitor: builds, its tests, and conformance against `masond --demo`
   # (no window is opened on the runner). Desktop clients run on every system CI has.
   monitor-compose:
-    if: github.event_name != 'push'
+    if: (github.event_name != 'push') && github.event.pull_request.user.login != 'dependabot[bot]'
     strategy:
       fail-fast: false
       matrix:
@@ -377,7 +383,7 @@ jobs:
   # version number gone stale; running it needs a simulator, an emulator or a phone, which are
   # in docs/real-checks.md.
   device-sample-ios:
-    if: github.event_name != 'push'
+    if: (github.event_name != 'push') && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -385,7 +391,7 @@ jobs:
       - run: swift build --package-path docs/examples/device-sample/ios
 
   device-sample-android:
-    if: github.event_name != 'push'
+    if: (github.event_name != 'push') && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

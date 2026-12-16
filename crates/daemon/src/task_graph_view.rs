@@ -7,7 +7,7 @@ use crate::views::{is_waiting, sort_queued, Ctx};
 use mason_core::task_graph::{self, GraphTask};
 use mason_core::{State, TaskId};
 use mason_protocol::{
-    GraphBand, GraphEdge, GraphGroup, GraphNeed, GraphNode, GraphZone, TaskGraphView,
+    GraphBand, GraphEdge, GraphFold, GraphGroup, GraphNeed, GraphNode, GraphZone, TaskGraphView,
 };
 use std::collections::HashMap;
 
@@ -183,13 +183,21 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
         })
         .collect();
 
-    let g = task_graph::layout_mode(
+    let expanded: Vec<TaskId> = ctx.graph_expanded.iter().map(|i| TaskId(*i)).collect();
+    let g = task_graph::layout_folded(
         &tasks,
         &selected,
         ctx.now,
         task_graph::WINDOW_MS,
         task_graph::LayoutChoice::parse(&ctx.graph_layout),
+        Some(&expanded),
     );
+    let gfold = |f: &task_graph::Fold| GraphFold {
+        key: f.key.0,
+        kind: f.kind.name().to_string(),
+        members: f.members.iter().map(|m| m.0).collect(),
+        open: f.open,
+    };
     TaskGraphView {
         project: project.to_string(),
         nodes: g
@@ -213,6 +221,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                     summary: extras.get(&n.id).map(|e| e.1.clone()).unwrap_or_default(),
                     row: row.clone(),
                     badge: row.and_then(|r| r.badge),
+                    fold: n.fold.as_ref().map(gfold),
                 }
             })
             .collect(),
@@ -248,6 +257,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
             })
             .collect(),
         layout: g.layout.name().to_string(),
+        folds: g.folds.iter().map(gfold).collect(),
         groups: g
             .groups
             .iter()
