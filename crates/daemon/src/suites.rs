@@ -1422,6 +1422,7 @@ fn run_on_node(
                 ),
                 place: Some((task, Box::new(suite.clone()))),
                 global: false,
+                reuse_delivered: false,
             };
             // The step's own lease holds the node's unit: a split run gives it back while only
             // GitHub shards are out (#2596).

@@ -930,6 +930,7 @@ fn a_check_from_run_check_goes_to_the_node_when_placement_says_so() {
         place: None,
         // A check no task owns follows the global switch.
         global: true,
+        reuse_delivered: false,
     };
     assert!(mason_daemon::hostedcheck::goes_remote(
         &p.a,
@@ -995,6 +996,7 @@ fn a_nodes_only_projects_check_waits_for_a_node_and_never_runs_here() {
         place: None,
         // The project's mode, not the global switch (which is local here).
         global: true,
+        reuse_delivered: false,
     };
     assert!(hostedcheck::goes_remote(&p.a, &spec));
     // It is a node run: it holds no slot of this machine, and no node unit while none has room.
@@ -1383,6 +1385,7 @@ fn a_cancelled_job_is_run_again_here_and_the_node_cleans_up() {
             label: String::new(),
             place: None,
             global: true,
+            reuse_delivered: false,
         };
         let b = p.b.clone();
         std::thread::scope(|sc| {
@@ -1492,6 +1495,7 @@ fn a_check_the_node_gives_back_runs_under_the_slot_its_task_holds() {
                 label: format!("#{t} check"),
                 place: None,
                 global: true,
+                reuse_delivered: false,
             };
             let (a, grant, finished) = (p.a.clone(), grant.clone(), finished.clone());
             checks.push(std::thread::spawn(move || {
@@ -2107,6 +2111,7 @@ fn a_check_in_flight_is_listed_under_its_host_until_it_ends() {
         label: String::new(),
         place: Some((Some(mason_core::TaskId(t)), named_suite("unit"))),
         global: false,
+        reuse_delivered: false,
     };
     std::thread::scope(|sc| {
         let h = sc.spawn(|| run_check(&p.a, &spec, &mason_daemon::remote::Grant::attached()));
@@ -3060,6 +3065,7 @@ fn check_spec(p: &Pair, id: &str, cmd: &str, logs: &Path) -> mason_daemon::hoste
         label: "#7 check".into(),
         place: None,
         global: true,
+        reuse_delivered: false,
     }
 }
 
@@ -4067,6 +4073,7 @@ fn sharded_check(
         label: String::new(),
         place: Some((None, Box::new(suite.clone()))),
         global: true,
+        reuse_delivered: false,
     }
 }
 

@@ -58,6 +58,10 @@ pub struct CheckSpec {
     pub place: Option<(Option<mason_core::TaskId>, Box<mason_testing::Suite>)>,
     /// A landing check (#702): no task owns it, so it follows the global switch alone.
     pub global: bool,
+    /// An agent's `run_check` without `fresh`: a delivered run of the same tree and command
+    /// whose result is still on disk answers this call, and nothing is run (#2874). `false`
+    /// for everything else (release, landing, the test step).
+    pub reuse_delivered: bool,
 }
 
 pub use crate::hostholds::{running_holds, HostHold};
@@ -175,6 +179,9 @@ pub struct CheckOutcome {
     /// For a run that carried a build and did not pass: which part ended it, "build" or
     /// "run", when the runner said. `None` otherwise.
     pub phase: Option<String>,
+    /// `Some(id)` when nothing was run: the result of the earlier, delivered run `id` of the
+    /// same tree and command is shown again (#2874).
+    pub reused: Option<String>,
 }
 
 type Shared = Result<CheckOutcome, String>;
@@ -412,7 +419,15 @@ pub fn answered(task: u64, run: u64) {
 /// this takes a new number, instead of attaching to this one's result. For a check that runs a
 /// suite again within one call (#1609).
 pub fn release(spec: &CheckSpec, id: &str) {
-    mark_delivered(spec, id, &run_key(spec));
+    // `released`: not reused by a later call either (#2874).
+    let _ = write_kv(
+        &record_path(spec, id),
+        &[
+            ("key", run_key(spec)),
+            ("delivered", "1".into()),
+            ("released", "1".into()),
+        ],
+    );
 }
 
 fn mark_delivered(spec: &CheckSpec, id: &str, key: &str) {
@@ -504,6 +519,7 @@ pub(crate) fn run_observed(
     // Earlier runs of this prefix on another tree that nobody here is collecting: a call
     // on a new tree means their results will never be asked for.
     let mut superseded: Vec<String> = vec![];
+    let mut reuse_of: Option<String> = None;
     let (id, slot, collector) = {
         let mut map = inflight().lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0u32;
@@ -526,7 +542,17 @@ pub(crate) fn run_observed(
                 Ok(kv) => {
                     let same = kv.get("key") == Some(&key);
                     let delivered = kv.get("delivered").map(String::as_str) == Some("1");
-                    if same && !delivered {
+                    let reusable = same
+                        && delivered
+                        && spec.reuse_delivered
+                        && !kv.contains_key("superseded")
+                        && !kv.contains_key("released")
+                        && !map.contains_key(&mapkey)
+                        && spec.log_dir.join(format!("{id}.log")).exists();
+                    if reusable {
+                        reuse_of = Some(id.clone());
+                    }
+                    if (same && !delivered) || reusable {
                         if let Some(slot) = map.get(&mapkey) {
                             break (id, slot.clone(), false);
                         }
@@ -604,7 +630,12 @@ pub(crate) fn run_observed(
         key: d.cfg.hosts_dir().join(&id),
         armed: true,
     };
-    let res = collect(d, spec, &id, progress, grant, waiting);
+    let mut res = collect(d, spec, &id, progress, grant, waiting);
+    if reuse_of.as_deref() == Some(id.as_str()) {
+        if let Ok(o) = &mut res {
+            o.reused = Some(id.clone());
+        }
+    }
     // A `favor-local` placement stood for this run only (#832).
     if let (Some((t, s)), Some(project)) = (
         spec.place.as_ref(),
@@ -1089,6 +1120,7 @@ fn remote_check(
                 id: id.to_string(),
                 stopped: note.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                 phase: None,
+                reused: None,
             }),
             Ok((Some(rm::Outcome::Done(f)), notes)) => {
                 if let Some((_, ps)) = &spec.place {
@@ -1126,6 +1158,7 @@ fn remote_check(
                     id: id.to_string(),
                     stopped: None,
                     phase: f.phase.clone(),
+                    reused: None,
                 })
             }
             Err(e) => Err(match rm::environmental(&e) {
@@ -1151,6 +1184,7 @@ fn collected_outcome(spec: &CheckSpec, id: &str, f: crate::remote::Finished) -> 
         id: id.to_string(),
         stopped: None,
         phase: f.phase,
+        reused: None,
     }
 }
 
@@ -1258,6 +1292,7 @@ fn node_check(
             id: id.to_string(),
             stopped: note.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             phase: None,
+            reused: None,
         }),
         // Cut off a second time with no test named: no result, never a failure (#2028).
         Ok(rm::Outcome::Done(f)) if crate::node_exec::is_no_result(f.timed_out, &f.output) => {
@@ -1285,6 +1320,7 @@ fn node_check(
                 id: id.to_string(),
                 stopped: None,
                 phase: f.phase.clone(),
+                reused: None,
             })
         }
     })
@@ -1763,6 +1799,7 @@ fn placement_interrupted(d: &Daemon, spec: &CheckSpec, id: &str) -> Option<Share
         id: id.to_string(),
         stopped: Some(note),
         phase: None,
+        reused: None,
     }))
 }
 
@@ -2104,6 +2141,7 @@ fn collect_placed(
                             id: id.to_string(),
                             stopped: Some(note),
                             phase: None,
+                            reused: None,
                         }),
                         None => Err(e),
                     }
@@ -2228,6 +2266,7 @@ fn collect_placed(
         id: id.to_string(),
         stopped,
         phase: None,
+        reused: None,
     })
 }
 
@@ -2352,6 +2391,7 @@ mod build_choice_tests {
                 (Some(mason_core::TaskId(1)), Box::new(s))
             }),
             global: false,
+            reuse_delivered: false,
         }
     }
 

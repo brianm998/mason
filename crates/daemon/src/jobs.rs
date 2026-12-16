@@ -3445,6 +3445,8 @@ impl TestChecks {
                 stop: Some(self.slots.run_over(gen)),
                 place: None,
                 global: false,
+                // The submit gate and the test step decide by a run of their own.
+                reuse_delivered: !scope.fresh && !gating,
             }
         };
         let exit_runs = sels
@@ -4238,6 +4240,26 @@ impl TestChecks {
                         cargo_passed,
                         ..PartOut::default()
                     };
+                }
+                if let Ok(crate::hostedcheck::CheckOutcome {
+                    reused: Some(r), ..
+                }) = &res
+                {
+                    lines.push(format!(
+                        "{name}: same tree and command as the check you ran at {} (run {r}): its \
+                         result is shown again, nothing was run. Pass fresh: true to run it again.",
+                        std::fs::metadata(self.log_dir.join(format!("{r}.log")))
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map_or_else(
+                                || "an earlier call".to_string(),
+                                |d| {
+                                    let s = d.as_secs() % 86400;
+                                    format!("{:02}:{:02}:{:02} UTC", s / 3600, s / 60 % 60, s % 60)
+                                }
+                            )
+                    ));
                 }
                 // A red build inside the run reads as the separate build did.
                 if let (Some(_), Ok(o)) = (&folded, &res) {
@@ -5306,6 +5328,7 @@ impl TestChecks {
                 stop: Some(self.slots.run_over(0)),
                 place: None,
                 global: true,
+                reuse_delivered: false,
             }
         };
         let merges = self.merges();
@@ -9517,6 +9540,7 @@ fn placed_spec(
         })),
         place: Some((Some(c.task), Box::new(placed_suite(c)))),
         global: false,
+        reuse_delivered: false,
     }
 }
 

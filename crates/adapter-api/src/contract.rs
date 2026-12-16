@@ -919,7 +919,9 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
         ),
         "run_check" => s(
             "Run a named check. Short checks return their result. A long check returns at once and \
-             tells you to end your turn; you will be resumed with the result.",
+             tells you to end your turn; you will be resumed with the result. An unchanged tree \
+             and command give the earlier result back; pass `fresh: true` to run again, for \
+             example to see whether a failure is a flake.",
             json!({
                 "name": {"type": "string", "description": "Check name: 'build' (compile the affected tests, clippy), 'unit' (the affected crates' unit tests) or 'tests' (the full check)"},
                 "tests": {"type": "array", "items": {"type": "string"},
@@ -932,6 +934,8 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "description": "Optional. Run only the packages your changes touch and what depends on them, on a suite that can."},
                 "full": {"type": "boolean",
                     "description": "Optional. Run everything, as the landing batch does. Rarely needed: the test step runs what your change affects. After a red run, an unscoped run_check re-runs only the tests that failed and the crates you changed."},
+                "fresh": {"type": "boolean",
+                    "description": "Optional. Run again even if this tree and command were already answered, for example to see whether a failure is a flake."},
                 "why": {"type": "string",
                     "description": "Optional. With full: true, say why everything is needed; it is logged with the check."},
                 "merge_base": {"type": "boolean",
@@ -2861,6 +2865,9 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
             if a.get("merge_base").is_some_and(|c| !c.is_boolean()) {
                 p.push("merge_base: must be true or false".into());
             }
+            if a.get("fresh").is_some_and(|c| !c.is_boolean()) {
+                p.push("fresh: must be true or false".into());
+            }
         }
         "report_progress" => {
             text(a, "message", 300, &mut p);
@@ -3010,6 +3017,9 @@ pub struct CheckScope {
     /// The call's id, made by `mason-mcp` and sent again unchanged when it replays the call
     /// after the controller went away (#1051). `None` from a client that sends none.
     pub call: Option<String>,
+    /// Run again even when the same tree and command were answered before (#2874). Not a
+    /// narrowing: `is_empty` ignores it.
+    pub fresh: bool,
 }
 
 impl CheckScope {
@@ -3029,6 +3039,7 @@ impl CheckScope {
             packages: list("packages"),
             changed: a.get("changed").and_then(Value::as_bool).unwrap_or(false),
             full: a.get("full").and_then(Value::as_bool).unwrap_or(false),
+            fresh: a.get("fresh").and_then(Value::as_bool).unwrap_or(false),
             merge_base: a
                 .get("merge_base")
                 .and_then(Value::as_bool)
@@ -5295,7 +5306,8 @@ mod tests {
                 merge_base: false,
                 suite: None,
                 why: None,
-                call: None
+                call: None,
+                fresh: false,
             }
         );
         // A diagnostic run names a suite and needs filters.
@@ -5987,5 +5999,22 @@ mod tests {
         assert_eq!(StepKind::from_name("challenge"), Some(StepKind::Challenge));
         let c = ContractHandle::new(StepKind::Challenge, Box::new(NoChecks));
         assert!(c.call("submit_challenge", &ok).ok);
+    }
+
+    #[test]
+    fn run_check_fresh_must_be_a_boolean_and_is_in_the_schema() {
+        let (desc, schema) = tool_spec("run_check").expect("run_check has a schema");
+        assert!(schema["properties"].get("fresh").is_some(), "{schema}");
+        assert!(desc.contains("fresh: true"), "{desc}");
+        let bad = validate("run_check", &json!({"name": "tests", "fresh": "yes"}))
+            .expect_err("a string is not a boolean");
+        assert!(
+            bad.iter()
+                .any(|m| m.contains("fresh: must be true or false")),
+            "{bad:?}"
+        );
+        assert!(validate("run_check", &json!({"name": "tests", "fresh": true})).is_ok());
+        assert!(CheckScope::from_args(&json!({"fresh": true})).fresh);
+        assert!(!CheckScope::from_args(&json!({})).fresh);
     }
 }
