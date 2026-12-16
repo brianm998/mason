@@ -88,6 +88,8 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 Value,
                 Option<mason_protocol::BatchCurrentStep>,
                 (u32, u32, u32),
+                String,
+                Value,
             );
             let mut suites: std::collections::HashMap<u64, Shown> = d2
                 .world()
@@ -122,6 +124,14 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                                     ci,
                                     b.current_step.clone(),
                                     (b.verify_round, b.round_limit, b.split_round),
+                                    b.stuck_step.clone(),
+                                    // #3010: when the batch lands if green, and what a red
+                                    // round adds.
+                                    json!({
+                                        "eta_green_ms": (b.eta_green_ms > 0).then_some(b.eta_green_ms),
+                                        "eta_red_round_ms": (b.eta_red_round_ms > 0).then_some(b.eta_red_round_ms),
+                                        "eta_text": b.eta_text,
+                                    }),
                                 ),
                             )
                         })
@@ -134,7 +144,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .unwrap_or_default()
                 .iter()
                 .map(|b| {
-                    let (lines, warning, links, ci, shown_step, rounds) =
+                    let (lines, warning, links, ci, shown_step, rounds, stuck_step, eta) =
                         suites.remove(&b.id).unwrap_or_default();
                     // The repair's live line or result, and the round's rungs (s2959).
                     let (fix_line, rung_line, fix_results, rungs_json) = {
@@ -202,7 +212,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     let step = cur.map(|c| json!({
                         "id": c.id, "name": c.name, "index": c.index, "total": c.total,
                         "round": c.round, "entered_ms": c.entered_ms,
-                        "waiting": c.waiting, "detail": c.detail,
+                        "waiting": c.waiting, "detail": c.detail, "typical_ms": c.typical_ms,
                         "progress": c.progress.map(|p| json!({
                             "done": p.done, "total": p.total, "unit": p.unit,
                             "approximate": p.approximate,
@@ -224,7 +234,10 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         // Every live GitHub piece of the batch, each with a link (#2663).
                         "github_links": links,
                         "ci": ci,
+                        "stuck_step": stuck_step,
                         "step": step, "step_line": step_line, "steps": steps, "ended": ended,
+                        "eta_green_ms": eta["eta_green_ms"], "eta_red_round_ms": eta["eta_red_round_ms"],
+                        "eta_text": eta["eta_text"],
                         "verify_round": rounds.0, "round_limit": rounds.1, "split_round": rounds.2,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
@@ -249,6 +262,38 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .unwrap_or_default()
                 .iter()
                 .map(|f| json!({"project": f.project, "reason": f.reason, "fix_task": f.fix_task, "since": f.since, "source": f.source}))
+                .collect();
+            // #3010: per project, when each planned group lands and how far off the recent
+            // first estimates were.
+            let now = now_ms();
+            let projects: Vec<Value> = projects
+                .into_iter()
+                .map(|mut p| {
+                    let name = p["project"].as_str().unwrap_or_default().to_string();
+                    let running: Vec<u64> = batches
+                        .iter()
+                        .filter(|b| b["project"] == name.as_str() && b["finished_at"].is_null())
+                        .filter_map(|b| b["eta_green_ms"].as_u64())
+                        .collect();
+                    let pid = d2.project_id_by_name(&name);
+                    let groups = pid.map(|pid| crate::landing::planned_groups(&d2, pid));
+                    let lands = crate::landing_eta::queue_texts(
+                        &d2,
+                        &name,
+                        groups.as_ref().map_or(0, Vec::len),
+                        &running,
+                        now,
+                    );
+                    p["queue_eta"] = json!(groups
+                        .unwrap_or_default()
+                        .iter()
+                        .zip(lands)
+                        .map(|(g, t)| json!({"tasks": g.tasks, "lands_text": t}))
+                        .collect::<Vec<_>>());
+                    p["eta_accuracy"] =
+                        json!(crate::landing_eta::accuracy_text(&d2, &name).unwrap_or_default());
+                    p
+                })
                 .collect();
             let drain = crate::update::drain_page_line(&d2).map(|l| l.0);
             json!({"projects": projects, "batches": batches, "freezes": freezes, "drain": drain,
@@ -656,6 +701,48 @@ async fn landing_close_window(
     Ok(Json(json!({"applied": true, "tasks": tasks})))
 }
 
+/// Flag every member of the running batch `id` for Land now, and return the tasks flagged. The
+/// whole-batch form: the batch skips its remaining suites for all of them (the form for one
+/// member takes that member out instead).
+pub fn land_now_whole_batch(
+    d: &Arc<Daemon>,
+    id: u64,
+    who: &str,
+) -> Result<Vec<u64>, (StatusCode, Json<Value>)> {
+    let row = d
+        .store
+        .batches(None, 100_000)
+        .map_err(store_err)?
+        .into_iter()
+        .find(|b| b.id == id && b.finished_at.is_none())
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no running batch #{id}")))?;
+    let tasks: Vec<u64> = row
+        .tasks
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    let w = d.world().map_err(store_err)?;
+    let mut flagged = vec![];
+    for t in tasks {
+        let Some(task) = w.tasks.get(&TaskId(t)) else {
+            continue;
+        };
+        if task.state != State::Landing {
+            continue;
+        }
+        // Queued members too: their batch of one skips the suites (#2819).
+        let flag = crate::suites::LAND_NOW_RUNNING;
+        forget_red_runs(d, TaskId(t));
+        d.store
+            .set_landing_flag(t, flag, who, now_ms(), None, None)
+            .map_err(store_err)?;
+        flagged.push(t);
+    }
+    d.landing.wake();
+    d.poke();
+    Ok(flagged)
+}
+
 /// Land now for a whole batch: flags every member of the running batch.
 async fn land_now_batch(
     Shared(d): Shared<Arc<Daemon>>,
@@ -667,40 +754,7 @@ async fn land_now_batch(
     let d2 = d.clone();
     let members = d
         .pool
-        .run(move || {
-            let row = d2
-                .store
-                .batches(None, 100_000)
-                .map_err(store_err)?
-                .into_iter()
-                .find(|b| b.id == id && b.finished_at.is_none())
-                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no running batch #{id}")))?;
-            let tasks: Vec<u64> = row
-                .tasks
-                .split(',')
-                .filter_map(|x| x.trim().parse().ok())
-                .collect();
-            let w = d2.world().map_err(store_err)?;
-            let mut flagged = vec![];
-            for t in tasks {
-                let Some(task) = w.tasks.get(&TaskId(t)) else {
-                    continue;
-                };
-                if task.state != State::Landing {
-                    continue;
-                }
-                // Queued members too: their batch of one skips the suites (#2819).
-                let flag = crate::suites::LAND_NOW_RUNNING;
-                forget_red_runs(&d2, TaskId(t));
-                d2.store
-                    .set_landing_flag(t, flag, &who, now_ms(), None, None)
-                    .map_err(store_err)?;
-                flagged.push(t);
-            }
-            d2.landing.wake();
-            d2.poke();
-            Ok::<_, (StatusCode, Json<Value>)>(flagged)
-        })
+        .run(move || land_now_whole_batch(&d2, id, &who))
         .await
         .map_err(pool_err)??;
     if members.is_empty() {
