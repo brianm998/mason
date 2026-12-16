@@ -585,6 +585,13 @@ pub fn pass_at(d: &Arc<Daemon>, now: u64) {
                 deliver(d, pid, &suite.name, &ok, (&base, &tip), None, now);
             }
         }
+        // A freeze a landing base check set lifts when its tests pass at this tip.
+        if let Some(pr) = d.project(pid) {
+            let names: Vec<String> = suites.iter().map(|s| s.name.clone()).collect();
+            if crate::base_red_once::lifted(&d.store, &pr.id, &tip, &names) {
+                d.landing.wake();
+            }
+        }
         // 3: the same unexplained failure in several tasks.
         let sightings = d
             .store
