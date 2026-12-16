@@ -110,6 +110,8 @@ pub struct Ctx<'a> {
     pub timeline_span_ms: u64,
     /// The task graph's layout choice: empty or `auto`, `timeline`, `board`.
     pub graph_layout: String,
+    /// The folds of the task graph the owner opened (#2759).
+    pub graph_expanded: Vec<u64>,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// Whether the viewer is the owner: the landing card offers a testing pause only to them.
@@ -319,6 +321,7 @@ impl<'a> Ctx<'a> {
             downloads_other: false,
             timeline_span_ms: 0,
             graph_layout: String::new(),
+            graph_expanded: vec![],
             projects: vec![],
             viewer_owner: false,
             wait_view: d.broker.wait_view(),
