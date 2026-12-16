@@ -3246,30 +3246,40 @@ fn wait_info(d: &Daemon, deadline: &str, since_ms: u64) -> Wait {
     }
 }
 
-/// The local clock time of `at_ms`, `HH:MM` (UTC if `date` cannot say).
+/// The local clock time of `at_ms`, `HH:MM` (UTC if the local time cannot be had).
 pub fn clock_at(at_ms: u64) -> String {
-    let at = at_ms / 1000;
-    let local = Command::new("date")
-        .args(["-r", &at.to_string(), "+%H:%M"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|t| !t.is_empty());
-    local.unwrap_or_else(|| format!("{:02}:{:02} UTC", at / 3600 % 24, at / 60 % 60))
+    clock_of_secs(at_ms / 1000)
 }
 
-/// The local clock time `after` from now, `HH:MM` (UTC if `date` cannot say).
+/// The local clock time `after` from now, `HH:MM` (UTC if the local time cannot be had).
 fn clock_after(after: Duration) -> String {
-    let at = now_ms() / 1000 + after.as_secs();
-    let local = Command::new("/bin/date")
-        .args(["-r", &at.to_string(), "+%H:%M"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|t| t.len() == 5);
-    local.unwrap_or_else(|| format!("{:02}:{:02} UTC", at / 3600 % 24, at / 60 % 60))
+    clock_of_secs(now_ms() / 1000 + after.as_secs())
+}
+
+/// `HH:MM` local time of `at` (seconds since the epoch), formatted in this process: the views
+/// ask for it on every build, and a `date` process each time is not worth a clock.
+fn clock_of_secs(at: u64) -> String {
+    local_hhmm(at).unwrap_or_else(|| format!("{:02}:{:02} UTC", at / 3600 % 24, at / 60 % 60))
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn local_hhmm(at: u64) -> Option<String> {
+    use nix::libc;
+    let t = libc::time_t::try_from(at).ok()?;
+    // SAFETY: `localtime_r` writes only into the `tm` it is given, which is a valid, owned,
+    // zeroed struct; `t` is a plain value.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::localtime_r(&t, &mut tm) };
+    if r.is_null() {
+        return None;
+    }
+    Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
+}
+
+#[cfg(not(unix))]
+fn local_hhmm(_at: u64) -> Option<String> {
+    None
 }
 
 /// The owner's "Update now": stop waiting for landing batches. `Err` with the reason if no
@@ -3353,6 +3363,19 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_clock_reads_the_same_as_date_does() {
+        for at in [0u64, 86_399, 1_700_000_000, 1_765_800_000, 1_782_000_123] {
+            let out = Command::new("/bin/date")
+                .args(["-r", &at.to_string(), "+%H:%M"])
+                .output()
+                .expect("date runs");
+            let want = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert_eq!(clock_at(at * 1000), want, "at {at}");
+        }
+    }
 
     fn boot(at: u64, sha: &str, ev: &str) -> Boot {
         Boot {
