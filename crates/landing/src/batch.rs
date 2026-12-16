@@ -608,8 +608,12 @@ impl Batch<'_> {
                     if matches!(resolution, Resolution::Done) {
                         // Whatever the resolver did, the base's landed lines must still be there.
                         let mb = git::run(wt, &["merge-base", &t.head, &base_tip])?;
-                        let lines =
-                            audit::audit(wt, &mb, &base_tip, &t.head, None, "HEAD", &t.removes)?;
+                        // A generated file was rewritten on the merged tree on purpose.
+                        let lines: Vec<_> =
+                            audit::audit(wt, &mb, &base_tip, &t.head, None, "HEAD", &t.removes)?
+                                .into_iter()
+                                .filter(|d| !self.known.is_generated_file(&d.file))
+                                .collect();
                         if !lines.is_empty() {
                             git::run(wt, &["reset", "--hard", "--quiet", &before])?;
                             git::run(wt, &["clean", "-fd", "--quiet"])?;
