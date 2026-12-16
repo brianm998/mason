@@ -3532,6 +3532,10 @@ fn a_node_without_origin_base_is_a_node_failure_and_node_sync_restores_it() {
 const SPILL_REMOTE_RUNS: &str =
     "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NODE_SPILL_TOKEN\"\n";
 
+/// Like `SPILL_REMOTE_RUNS`, but the runner is a Mac one: a Linux runner is never kept on a Mac
+/// host, and a `macos-latest` one is the only kind this Mac may stand in for.
+const SPILL_MAC_RUNS: &str = "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NODE_SPILL_TOKEN\"\nruns_on = \"macos-latest\"\n";
+
 /// A pair whose project also has `[remote_runs]`, with the node switched off so that placement
 /// at queue time finds no room and picks GitHub, the way it did for checks queued while the node
 /// was full.
@@ -3683,7 +3687,7 @@ fn a_suite_that_must_not_leave_this_mac_never_takes_a_nodes_unit_while_it_waits(
 fn a_check_the_node_gives_back_waits_for_a_node_when_the_project_may_not_run_it_here() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let p = working_pair(1);
-    p.sa.write_project("scratch", "true", SPILL_REMOTE_RUNS);
+    p.sa.write_project("scratch", "true", SPILL_MAC_RUNS);
     p.a.reload_registration("scratch").unwrap();
     std::fs::write(p.sa.repo.join("slow.sh"), "sleep 300\n").unwrap();
     mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
