@@ -74,6 +74,8 @@ HAND = {
     PREFIX + "OWNER_SECRET": ("trust", "names the owner's secret, which must never be copied into a step's environment (runenv.rs); checked by hand", "keep"),
     PREFIX + "TESTING_PAUSE_SUGGEST_QUEUE": ("budget", "overrides the queue length at which a testing pause is suggested (testing_pause_suggest.rs thresholds); checked by hand", "keep"),
     PREFIX + "TESTING_PAUSE_SUGGEST_BATCH_S": ("budget", "overrides the batch age in seconds at which a testing pause is suggested (testing_pause_suggest.rs thresholds); checked by hand", "keep"),
+    PREFIX + "CARGO_SHIM_LOG": ("path", "the exit-script runners' copy of MASON_CARGO_RUN_LOG that the cargo shim in cargo-only.sh answers `cargo test` calls from (#2867); checked by hand", "keep"),
+    PREFIX + "CARGO_SHIM_COUNT": ("test hook", "file the cargo shim in cargo-only.sh appends a line to for each call it answered from the run log, so a test can count them (#2867); checked by hand", "keep"),
 }
 HAND_PREFIX = {
     PREFIX + "CARGO_ONLY_": ("gate", "scripts/cargo-only.sh family; T2's manifest replaces cargo-only.sh; checked by hand", "retired by T2's plan"),
