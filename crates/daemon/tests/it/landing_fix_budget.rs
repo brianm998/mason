@@ -5,6 +5,7 @@
 //! it tried to repair, and against `on_red.fix_failures`, and never against the success budget.
 
 use crate::support::{self, lw::W, *};
+use mason_core::TaskId;
 use serde_json::{json, Value};
 use std::time::Duration;
 
