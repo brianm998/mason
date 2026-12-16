@@ -1048,6 +1048,12 @@ impl Lease {
         self.amounts.get(resource).is_some_and(|n| *n > 0)
     }
 
+    /// How many units of `resource` the lease holds (a node's, say, which [`Lease::units`] does
+    /// not list).
+    pub fn count_of(&self, resource: &str) -> u32 {
+        self.amounts.get(resource).copied().unwrap_or(0)
+    }
+
     pub fn units(&self) -> BTreeMap<String, u32> {
         self.amounts
             .iter()

@@ -4389,6 +4389,33 @@ pub fn take_node_unit(
         .map_err(|_| "the node's unit was taken first".to_string())
 }
 
+/// Up to `want` more units of a node for a split check that runs several shards there at once:
+/// as many as the broker has free now, taken without waiting (one lease, or none). A shard is a
+/// job of the node, so a check that runs N of them holds N of its units, not one.
+pub fn take_node_units_up_to(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    resource: &str,
+    want: u32,
+    label: &str,
+) -> Option<crate::sched::Lease> {
+    let free = d
+        .broker
+        .limit(resource)
+        .map_or(0, |l| l.saturating_sub(d.broker.used(resource)));
+    let mut n = want.min(free);
+    while n > 0 {
+        let units = std::collections::BTreeMap::from([(resource.to_string(), n)]);
+        if let Ok(l) = take_node_unit(d, project, task, &units, label) {
+            return Some(l);
+        }
+        // Another request took some first: try for one fewer.
+        n -= 1;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fallback_lease_as(
     d: &Arc<Daemon>,

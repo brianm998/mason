@@ -1439,6 +1439,11 @@ fn node_check(
     })
 }
 
+/// The units of node resource `res` held for shards beyond the check's own first one.
+fn extra_held(extra: &std::cell::RefCell<Vec<crate::sched::Lease>>, res: &str) -> usize {
+    extra.borrow().iter().map(|l| l.count_of(res) as usize).sum()
+}
+
 /// A run on node `nid`, split into one job per shard when it is the suite's own sharded command
 /// (the shards the node has no room for go to GitHub, #2031), else one job. Also how many jobs it
 /// was split into (1 when not split). A check (`node_check`) and a task's test step
@@ -1458,6 +1463,37 @@ pub(crate) fn execute_on_node(
     use crate::remote as rm;
     let id = rs.id.as_str();
     let split = node_split_plan(d, spec, project, rs, nid);
+    // The check holds one unit of the node, and every shard it runs there is a job of the node:
+    // it holds a unit for each shard that runs at once, as many as the broker has free (the
+    // others wait their turn on the node).
+    let res = crate::nodes::resource(nid);
+    // The grant owns a lease of this node's unit (`Grant::units` lists runner units only).
+    let holds_node = grant.is_some_and(|g| g.node().as_deref() == Some(nid));
+    let extra: std::cell::RefCell<Vec<crate::sched::Lease>> = Default::default();
+    let split = match (split, holds_node) {
+        (Some((jobs, width)), true) => {
+            let owner = spec
+                .place
+                .as_ref()
+                .and_then(|(t, _)| *t)
+                .or_else(|| check_owner(&rs.id).map(|(t, _)| mason_core::TaskId(t)));
+            if let Some(l) = crate::remote::take_node_units_up_to(
+                d,
+                project,
+                owner,
+                &res,
+                width.saturating_sub(1) as u32,
+                &format!("{} (its shards on the node)", spec.label),
+            ) {
+                extra.borrow_mut().push(l);
+            }
+            Some((
+                jobs,
+                crate::node_split::units_width(width, 1 + extra_held(&extra, &res)),
+            ))
+        }
+        (split, _) => split,
+    };
     let ways = split.as_ref().map_or(1, |(jobs, _)| jobs.len() as u32);
     // One limit for the whole split check (#2031), counted from here.
     let budget = crate::node_split::Budget::new(spec.limit);
@@ -1474,10 +1510,11 @@ pub(crate) fn execute_on_node(
             let feed = std::cell::RefCell::new(live);
             let rounds = std::sync::atomic::AtomicU32::new(0);
             // The check's node unit lasts as long as its node shards run (#2596).
-            let res = crate::nodes::resource(nid);
             let manages = grant.is_some_and(|g| g.units().contains_key(&res));
             let one = std::collections::BTreeMap::from([(res.clone(), 1u32)]);
             let release = || {
+                // The units the shards held go back with the check's own.
+                extra.borrow_mut().clear();
                 if let (true, Some(g)) = (manages, grant) {
                     g.give(&one);
                 }
@@ -1490,7 +1527,12 @@ pub(crate) fn execute_on_node(
             };
             let room = || {
                 let (max, running) = node_jobs(d, spec, project, rs, nid);
-                max.saturating_sub(running) as usize
+                let free = max.saturating_sub(running) as usize;
+                // Shards that run at once are bounded by the units the check holds.
+                match holds_node {
+                    true => free.min(1 + extra_held(&extra, &res)),
+                    false => free,
+                }
             };
             let say = |t: &str| {
                 let mut f = feed.borrow_mut();
