@@ -1531,6 +1531,9 @@ const STEPS: &[&str] = &[
          at_ms     INTEGER NOT NULL,
          finish_ms INTEGER NOT NULL
      );",
+    // (#3021) Whether a batch went red in its first verification round, so the batch size can
+    // follow the recent red rate across restarts. Additive.
+    "ALTER TABLE batches ADD COLUMN went_red INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
