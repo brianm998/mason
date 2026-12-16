@@ -88,7 +88,7 @@ final class LandingItemsTests: XCTestCase {
         XCTAssertNil(suiteStepFraction("group 2 of 2"))
         var lint = Mason_V1_BatchSuiteProgress()
         lint.name = "lint"; lint.place = "marmot"; lint.activity = a
-        XCTAssertEqual(LandingCardText.suite(lint), "lint on marmot, \(a)")
+        XCTAssertEqual(LandingCardText.suite(lint), "lint on marmot · \(a)")
     }
 
     private final class Sent { var commands: [Mason_V1_Command] = [] }
