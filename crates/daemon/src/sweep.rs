@@ -272,6 +272,9 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
     // record. Housekeeping: logs each deletion, files nothing, tried again later.
     crate::remote::sweep_stale_refs(d);
 
+    // 4f. A test step whose only GitHub run was never polled: restart the step once (#2971).
+    crate::never_polled::pass(d, &w, crate::daemon::now_ms());
+
     // 5. Projections that no longer match the log (every tenth pass; it replays everything).
     if st.passes.is_multiple_of(10) {
         if let Err(e) = d.store.verify() {
