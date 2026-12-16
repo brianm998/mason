@@ -775,6 +775,16 @@ struct RunJobs {
     macos_queued: u32,
 }
 
+/// What one of MASON's own runs has finished on the runners.
+#[derive(Clone, Debug, Default)]
+struct OwnRun {
+    etag: Option<String>,
+    /// When its jobs were read, ms.
+    read_ms: u64,
+    /// Jobs GitHub reports completed.
+    done: u32,
+}
+
 /// One repository's state: the ETag and runs of each list (`in_progress`, `queued`), and what
 /// each run has, so a 304 changes nothing and costs nothing.
 #[derive(Default)]
@@ -782,6 +792,9 @@ struct RepoState {
     list_etag: [Option<String>; 2],
     lists: [Vec<(u64, String, String)>; 2],
     runs: std::collections::BTreeMap<u64, RunJobs>,
+    /// MASON's own runs (its `[remote_runs]` workflow) in the lists: how many of each one's jobs
+    /// GitHub has finished, so an adopted hold gives those units back ([`shrink_adopted`]).
+    own_runs: std::collections::BTreeMap<u64, OwnRun>,
     /// Read in full at least once.
     read: bool,
     error: Option<String>,
@@ -795,6 +808,17 @@ struct RepoState {
 pub struct AccountJobs {
     repos: std::collections::BTreeMap<String, RepoState>,
     last: crate::sched::OtherJobs,
+}
+
+impl AccountJobs {
+    /// For each of MASON's own runs GitHub lists as in progress or queued, by run id, the jobs
+    /// it has finished.
+    pub fn own_done(&self) -> std::collections::BTreeMap<u64, u32> {
+        self.repos
+            .values()
+            .flat_map(|st| st.own_runs.iter().map(|(id, r)| (*id, r.done)))
+            .collect()
+    }
 }
 
 fn job_is_macos(j: &mason_adapters::github::ActionJob) -> bool {
@@ -880,15 +904,22 @@ impl AccountJobs {
                 changed = true;
             }
         }
-        if !changed {
-            return Ok(());
-        }
-        let mut live: std::collections::BTreeMap<u64, (String, usize)> = Default::default();
-        for (id, name, path) in st.lists.iter().flatten() {
+        let mut own_live: Vec<u64> = vec![];
+        for (id, _, path) in st.lists.iter().flatten() {
             if own
                 .iter()
                 .any(|o| path.rsplit('/').next() == Some(o.as_str()))
             {
+                own_live.push(*id);
+            }
+        }
+        Self::poll_own(st, gh, &own_live, now_ms)?;
+        if !changed {
+            return Ok(());
+        }
+        let mut live: std::collections::BTreeMap<u64, (String, usize)> = Default::default();
+        for (id, name, _) in st.lists.iter().flatten() {
+            if own_live.contains(id) {
                 continue;
             }
             let list = st.lists[1].iter().any(|(i, _, _)| i == id) as usize;
@@ -938,6 +969,32 @@ impl AccountJobs {
         }
         Ok(())
     }
+
+    /// Read the jobs of MASON's own runs in the lists: a run's finished jobs do not change the
+    /// lists, so each is asked again (with its ETag) once its last read is [`JOBS_AGAIN_MS`] old.
+    fn poll_own(
+        st: &mut RepoState,
+        gh: &GitHub,
+        live: &[u64],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        st.own_runs.retain(|id, _| live.contains(id));
+        for id in live {
+            let run = st.own_runs.entry(*id).or_default();
+            if run.read_ms > 0 && now_ms.saturating_sub(run.read_ms) < JOBS_AGAIN_MS {
+                continue;
+            }
+            run.read_ms = now_ms.max(1);
+            if let Some((jobs, etag)) = gh
+                .remote_run_jobs_changed(*id, run.etag.as_deref())
+                .map_err(|e| e.to_string())?
+            {
+                run.etag = etag;
+                run.done = jobs.iter().filter(|j| j.status == "completed").count() as u32;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// How long a run of another workflow keeps the jobs read for it when its status in the lists
@@ -981,6 +1038,7 @@ pub fn spawn_other_workflows(d: &Arc<Daemon>) {
             .collect();
         d.broker
             .set_other_jobs(seen.poll(&sources, crate::daemon::now_ms()));
+        shrink_adopted(&d.broker, &seen.own_done());
         true
     });
 }
@@ -5976,6 +6034,23 @@ fn adopt_out_run_in(b: &crate::sched::Broker, record: &Path, label: &str, why: &
     adopted
 }
 
+/// Give back the runner units of an adopted run's jobs that GitHub has finished: `done` is, by
+/// GitHub run id, the jobs each of MASON's own runs has finished ([`AccountJobs::own_done`]).
+/// The hold keeps one unit per job still out (shards less those done), and never grows.
+pub fn shrink_adopted(b: &crate::sched::Broker, done: &std::collections::BTreeMap<u64, u32>) {
+    if done.is_empty() {
+        return;
+    }
+    let cut = b.shrink_adopted_to(&|record| {
+        let st = State::load(record)?;
+        let n = *done.get(&st.run_id?)?;
+        Some((st.shards.len().max(1) as u32).saturating_sub(n))
+    });
+    for (key, held, now) in cut {
+        tracing::info!(%key, held, now, "an adopted run's finished jobs gave back their runner units");
+    }
+}
+
 /// The guard (#1957): every record under `roots` that is dispatched, not completed, with no
 /// lease and no adoption behind it is counted with its `shards` units. Returns the records.
 pub fn reconcile_out_runs_in(b: &crate::sched::Broker, roots: &[PathBuf]) -> Vec<PathBuf> {
@@ -10409,6 +10484,7 @@ mod tests {
 
     fn dispatched_record(dir: &Path, name: &str, shards: u32) -> PathBuf {
         let rec = dir.join("77").join(format!("{name}.remote"));
+        std::fs::create_dir_all(rec.parent().unwrap()).unwrap();
         State {
             sha: "abc123".into(),
             dispatched: true,
@@ -10454,6 +10530,33 @@ mod tests {
         st.save(&rec);
         assert!(adopt_out_run_in(&b, &rec, "#77 check", "test"));
         assert_eq!(b.used("gha"), 2);
+    }
+
+    /// An adopted run is booked at its jobs still out when found; as GitHub finishes more of
+    /// them, the units of the finished ones go back, down to one, and the hold never grows.
+    #[test]
+    fn an_adopted_run_gives_back_the_units_of_jobs_github_has_finished() {
+        use crate::sched::tests::runner_broker;
+        let logs = tempfile::tempdir().unwrap();
+        let bdir = tempfile::tempdir().unwrap();
+        let b = runner_broker(bdir.path(), 10, 1, 0);
+        let rec = dispatched_record(logs.path(), "t77r1-check-w0", 8);
+        let mut st = State::load(&rec).unwrap();
+        st.run_id = Some(4242);
+        st.save(&rec);
+        assert!(adopt_out_run_in(&b, &rec, "#77 check", "test"));
+        assert_eq!(b.used("gha"), 8);
+        // Another run's count changes nothing.
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(99, 5)]));
+        assert_eq!(b.used("gha"), 8);
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 7)]));
+        assert_eq!(b.used("gha"), 1, "7 of 8 jobs done: one runner still in use");
+        assert_eq!(b.adopted_remote().len(), 1, "the run is still counted");
+        // A smaller count read later does not grow it, and every job done keeps one unit until
+        // the reconcile sees the run end.
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 2)]));
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 8)]));
+        assert_eq!(b.used("gha"), 1);
     }
 
     #[test]
