@@ -21,7 +21,7 @@ stop_daemon() {
 }
 cleanup() { stop_daemon; rm -rf "$root"; }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 cdir=""   # the config directory of the phase being run

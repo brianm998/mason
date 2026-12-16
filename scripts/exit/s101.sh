@@ -14,8 +14,9 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
+. scripts/lib/test-config.sh
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() {
@@ -97,7 +98,7 @@ take() {  # a filed task takes its number
 }
 
 echo "== 1. range starts at 9960: the first task takes s9960 and the warning counts what is left"
-MASON_ADHOC_EXIT_START=9960 start_daemon
+MASON_TEST_CONFIG="$(test_config adhoc_exit_start=9960)" start_daemon
 t=$(take "near the end")
 [ "$(num "$t" exit)" = 9960 ] || fail "expected s9960, got $(num "$t" exit)"
 end=$((SECONDS + 30)); until m alerts | grep -q 'numbers'; do [ $SECONDS -lt $end ] || fail "no numbers alert"; sleep 0.2; done
@@ -111,7 +112,7 @@ stop_daemon
 
 echo "== 2. a daemon starting well below shows no warning"
 rm -rf "$root/d" "$root/c/state" 2>/dev/null || true
-MASON_ADHOC_EXIT_START=100 start_daemon
+MASON_TEST_CONFIG="$(test_config adhoc_exit_start=100)" start_daemon
 t=$(take "far from the end")
 [ "$(num "$t" exit)" = 100 ] || fail "expected s100, got $(num "$t" exit)"
 sleep 1

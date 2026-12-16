@@ -5,6 +5,7 @@
 //! it tried to repair, and against `on_red.fix_failures`, and never against the success budget.
 
 use crate::support::{self, lw::W, *};
+use mason_core::TaskId;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -113,7 +114,8 @@ pub(super) fn batch(w: &W) -> mason_store::BatchRow {
         .batches(Some("scratch"), 20)
         .unwrap()
         .into_iter()
-        .last()
+        .rfind(|b| b.finished_at.is_some())
+        .or_else(|| w.d.store.batches(Some("scratch"), 20).unwrap().pop())
         .unwrap()
 }
 
@@ -125,25 +127,24 @@ pub(super) fn outcomes(w: &W) -> Vec<Value> {
         .collect()
 }
 
-/// How many times the scripted session was started.
-fn sessions(w: &W) -> usize {
-    std::fs::read_to_string(format!("{}.count", w.s.script.display()))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
-}
-
 fn log_dir(w: &W) -> std::path::PathBuf {
     w.s.data_dir.join("t").join("batches").join("1")
 }
 
-pub(super) fn finished(w: &W) {
-    wait_for("the batch to finish", 240, || {
+/// Waits for a finished batch that holds every one of `tasks`: a first batch that formed with
+/// only one of them says nothing about the others.
+pub(super) fn finished(w: &W, tasks: &[TaskId]) {
+    wait_for("the batch with both tasks to finish", 240, || {
         w.d.store
             .batches(Some("scratch"), 20)
             .unwrap()
-            .first()
-            .is_some_and(|b| b.finished_at.is_some())
+            .iter()
+            .any(|b| {
+                b.finished_at.is_some()
+                    && tasks
+                        .iter()
+                        .all(|t| b.tasks.split(',').any(|x| x.trim() == t.0.to_string()))
+            })
     });
 }
 
@@ -169,9 +170,9 @@ fn seed_failure(w: &W, outcome: &str, signature: &str) {
 fn a_failed_attempt_does_not_use_the_success_budget() {
     // fix_attempts = 1. The refusal is remembered against its red and nothing else.
     let w = fixture(vec![refused(), repairs()], "fix_attempts = 1");
-    w.task("left half", &[("left", "1")]);
-    w.task("right half", &[("right", "2")]);
-    finished(&w);
+    let a = w.task("left half", &[("left", "1")]);
+    let b = w.task("right half", &[("right", "2")]);
+    finished(&w, &[a, b]);
     assert_all_outcomes(&w, &["refused by gate"]);
     assert!(!log_dir(&w).join("fix-attempt-1").exists());
     let remembered = std::fs::read_to_string(log_dir(&w).join("fix-failures")).unwrap();
@@ -204,9 +205,9 @@ fn a_later_different_red_still_gets_an_attempt_after_a_failure() {
 fn the_same_red_is_not_retried_after_a_failed_attempt() {
     // The first run learns how this red is written down.
     let w = fixture(vec![refused()], "");
-    w.task("left half", &[("left", "1")]);
-    w.task("right half", &[("right", "2")]);
-    finished(&w);
+    let a = w.task("left half", &[("left", "1")]);
+    let b = w.task("right half", &[("right", "2")]);
+    finished(&w, &[a, b]);
     let remembered = std::fs::read_to_string(log_dir(&w).join("fix-failures")).unwrap();
     let signature = remembered
         .lines()
@@ -221,11 +222,19 @@ fn the_same_red_is_not_retried_after_a_failed_attempt() {
     // A reopened batch has it in its log directory: the same red is not tried again.
     let w = fixture(vec![repairs()], "");
     seed_failure(&w, "refused by gate", &signature);
-    w.task("left half", &[("left", "1")]);
-    w.task("right half", &[("right", "2")]);
-    finished(&w);
+    let a = w.task("left half", &[("left", "1")]);
+    let b = w.task("right half", &[("right", "2")]);
+    finished(&w, &[a, b]);
     assert!(outcomes(&w).is_empty());
-    assert_eq!(sessions(&w), 0);
+    // A session may still run (the ladder can go on to bisect); it must not be a repair.
+    assert_eq!(
+        std::fs::read_to_string(log_dir(&w).join("fix-failures"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(!log_dir(&w).join("fix-inflight").exists());
     let note = batch(&w).note;
     assert!(
         note.contains("an attempt already failed on this red"),
@@ -238,12 +247,20 @@ fn the_same_red_is_not_retried_after_a_failed_attempt() {
 fn fix_failures_caps_failed_attempts_in_a_batch() {
     let w = fixture(vec![repairs()], "fix_failures = 1");
     seed_failure(&w, "timed out", "contract-server");
-    w.task("left half", &[("left", "1")]);
-    w.task("right half", &[("right", "2")]);
-    finished(&w);
+    let a = w.task("left half", &[("left", "1")]);
+    let b = w.task("right half", &[("right", "2")]);
+    finished(&w, &[a, b]);
     // The red differs from the one that failed, but the one failure allowed is spent.
     assert!(outcomes(&w).is_empty());
-    assert_eq!(sessions(&w), 0);
+    // A session may still run (the ladder can go on to bisect); it must not be a repair.
+    assert_eq!(
+        std::fs::read_to_string(log_dir(&w).join("fix-failures"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(!log_dir(&w).join("fix-inflight").exists());
     let note = batch(&w).note;
     assert!(note.contains("the fix_failures cap"), "{note}");
     assert!(!w.on_main("repair"));
@@ -273,9 +290,9 @@ fn repairs_stop_at_fix_attempts_and_continue_below_it() {
     std::fs::write(log_dir(&w).join("fix-attempt-1"), "first").unwrap();
     let a = w.task("left half", &[("left", "1")]);
     let b = w.task("right half", &[("right", "2")]);
-    finished(&w);
+    finished(&w, &[a, b]);
     assert!(outcomes(&w).is_empty());
-    assert_eq!(sessions(&w), 0);
+    assert!(!log_dir(&w).join("fix-attempt-2").exists());
     assert!(!w.landed(a) || !w.landed(b) || !w.on_main("repair"));
     drop(w);
 
@@ -346,9 +363,9 @@ fn the_repair_is_told_which_protected_files_it_may_edit() {
 #[test]
 fn a_repair_may_not_edit_a_protected_file_the_base_has() {
     let w = fixture(vec![agent("echo ok > scripts/exit/old.sh")], "");
-    w.task("breaks a script", &[("scripts/exit/old.sh", "bad\n")]);
-    w.task("other", &[("other", "1")]);
-    finished(&w);
+    let a = w.task("breaks a script", &[("scripts/exit/old.sh", "bad\n")]);
+    let b = w.task("other", &[("other", "1")]);
+    finished(&w, &[a, b]);
     assert_all_outcomes(&w, &["refused by gate"]);
     assert!(
         outcomes(&w)[0]["detail"]

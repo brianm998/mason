@@ -68,6 +68,7 @@ final class ProvidersPhoneFitTests: XCTestCase {
                 XCTAssertNotNil(p[id], "\(id) missing at \(size)")
             }
             XCTAssertEqual(p.keys.filter { $0.hasPrefix("card:") }.count, 3, "cards at \(size)")
+            XCTAssertNotNil(p["stepper"], "the read-only total line is shown")
             for (id, f) in p {
                 XCTAssertGreaterThanOrEqual(f.minX, pad - 0.5, "\(id) at \(size): \(f)")
                 XCTAssertLessThanOrEqual(f.maxX, size.width - pad + 0.5, "\(id) at \(size): \(f)")

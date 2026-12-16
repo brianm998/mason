@@ -227,7 +227,7 @@ pub fn encode(s: &Saved) -> String {
                             "pending": js.pending,
                             "run": js.last_red.run, "job": js.last_red.job,
                             "sha": js.last_red.sha, "url": js.last_red.url,
-                            "ticket": opt(js.ticket), "checked": opt(js.checked),
+                            "ticket": opt(js.ticket), "ticket_sigs": js.ticket_sigs, "checked": opt(js.checked),
                             "freeze": js.freeze,
                             "covered": js.covered, "landed_ms": opt(js.landed_ms),
                             "green_sha": js.green_sha, "first_red_sha": js.first_red_sha,
@@ -310,6 +310,11 @@ pub fn decode(text: &str) -> Saved {
                         .filter_map(|x| x.as_str().map(String::from))
                         .collect(),
                     ticket: jv["ticket"].as_u64(),
+                    ticket_sigs: jv["ticket_sigs"].as_array().map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    }),
                     checked: jv["checked"].as_u64(),
                     freeze: jv["freeze"].as_bool().unwrap_or(false),
                     covered: u(&jv["covered"]),
@@ -906,6 +911,7 @@ fn file_task(
                     job: f.job.clone(),
                     at: f.at.clone(),
                     urgent: f.urgent,
+                    signatures: vec![],
                 },
             );
             return Ok(Some(t));
@@ -1089,7 +1095,13 @@ fn annotate_attached(d: &Arc<Daemon>, a: &rules::Attached) {
         } else {
             ""
         };
-        format!("{}\n\nAlso red: {line}{gate}", t.body.trim_end())
+        let errs = if a.signatures.is_empty() {
+            String::new()
+        } else {
+            let shorts: Vec<&str> = a.signatures.iter().map(|s| rules::short(s)).collect();
+            format!(" with {}", shorts.join(", "))
+        };
+        format!("{}\n\nAlso red: {line}{errs}{gate}", t.body.trim_end())
     };
     let _ = d.emit(EventKind::TrackerEdited {
         task: t.id,

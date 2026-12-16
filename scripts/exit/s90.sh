@@ -17,8 +17,8 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
-cargo build -q -p mason-daemon --example snapshot_probe
+cargo build -q --features mason-daemon/test-config --workspace --bins
+cargo build -q --features mason-daemon/test-config -p mason-daemon --example snapshot_probe
 bin=target/debug
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 

@@ -231,6 +231,16 @@ fn unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Seconds as text (`0.123`, `12`) to rounded milliseconds; `None` when it is not a finite,
+/// non-negative number.
+fn seconds_to_ms(t: &str) -> Option<u64> {
+    let secs: f64 = t.parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some((secs * 1000.0).round() as u64)
+}
+
 fn junit(text: &str) -> Vec<Case> {
     let mut out = vec![];
     let mut rest = text;
@@ -270,10 +280,15 @@ fn junit(text: &str) -> Vec<Case> {
         } else {
             Status::Pass
         };
+        let ms = if matches!(status, Status::Skip) {
+            None
+        } else {
+            attr(tag, "time").and_then(|t| seconds_to_ms(t.trim()))
+        };
         out.push(Case {
             name: full,
             status,
-            ms: None,
+            ms,
             credited: false,
         });
         rest = next;
@@ -339,11 +354,15 @@ fn xctest_re() -> Regex {
 fn xctest_line(r: &Regex, l: &str) -> Option<Case> {
     let c = r.captures(l.trim())?;
     let name = c[1].to_string();
-    Some(match &c[2] {
+    let mut case = match &c[2] {
         "passed" => Case::pass(name),
         "failed" => Case::fail(name, "failed"),
-        _ => Case::skip(name),
-    })
+        _ => return Some(Case::skip(name)),
+    };
+    static SECS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let secs = SECS.get_or_init(|| re(r"\(([^()\s]+) seconds?\)[.\s]*$"));
+    case.ms = secs.captures(l.trim()).and_then(|m| seconds_to_ms(&m[1]));
+    Some(case)
 }
 
 // ---- Swift Testing ---------------------------------------------------------
@@ -915,5 +934,29 @@ mod report_time {
             r.test_times(),
             [("a::b".to_string(), 380), ("a::c".to_string(), 1000)]
         );
+    }
+}
+
+#[cfg(test)]
+mod android_unit_results {
+    use super::*;
+
+    // #2865: the android-unit suite joins Gradle's per-class files under one <testsuites> root.
+    #[test]
+    fn a_joined_android_results_file_gives_one_pass_per_testcase() {
+        let mut x = String::from("<testsuites>\n");
+        for c in 0..5 {
+            x.push_str(&format!("<testsuite name=\"C{c}\" tests=\"7\">\n"));
+            for t in 0..7 {
+                x.push_str(&format!(
+                    "<testcase name=\"t{t}\" classname=\"C{c}\" time=\"0.1\"/>\n"
+                ));
+            }
+            x.push_str("</testsuite>\n");
+        }
+        x.push_str("</testsuites>\n");
+        let cases = junit(&x);
+        assert_eq!(cases.len(), 35);
+        assert!(cases.iter().all(|c| matches!(c.status, Status::Pass)));
     }
 }

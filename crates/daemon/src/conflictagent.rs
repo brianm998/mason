@@ -101,7 +101,7 @@ pub(crate) fn run_session(
     // The live progress file's key and the kind it names (s2959); `None` keeps no progress.
     live: Option<(String, String)>,
 ) -> (End, Vec<String>) {
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, p.agent().provider, &p.overlay_text);
+    let (_, eff) = crate::jobs::session_agent_for(d, p);
     let entry = eff.mapping.entry(
         mason_definition::tiers::Tier::Light,
         mason_definition::tiers::Level::default(),

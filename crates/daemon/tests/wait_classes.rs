@@ -47,11 +47,20 @@ fn two_tasks_behind_one_compile_slot_show_as_one_compile_row() {
     });
     let a = file_task(&d, "First");
     let b = file_task(&d, "Second");
-    wait_for("both tasks to wait", 90, || {
+    let both = try_wait_for_exact("both tasks to wait", 900, 50, || {
         d.world()
             .map(|w| w.waits.contains_key(&a) && w.waits.contains_key(&b))
             .unwrap_or(false)
     });
+    if let Err(why) = both {
+        let w = d.world().unwrap();
+        panic!(
+            "{why}\nwaits: {:?}\n{}\n{}",
+            w.waits,
+            describe_task(&d, a),
+            describe_task(&d, b)
+        );
+    }
     // New waits carry the class, set from the request and not read from the text.
     let w = d.world().unwrap();
     for t in [a, b] {

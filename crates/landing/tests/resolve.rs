@@ -3,7 +3,7 @@
 //! Known resolvers against real git merges (task 1674).
 
 use mason_landing::git::{self, CatchUp};
-use mason_landing::resolve::Resolvers;
+use mason_landing::resolve::{BaseSide, Resolvers};
 use std::path::Path;
 
 fn sh(cwd: &Path, args: &[&str]) -> String {
@@ -28,6 +28,7 @@ fn known() -> Resolvers {
         sorted_lines: vec!["lib.rs".into()],
         append_lines: vec![],
         sorted_rows: vec![],
+        generated_lists: vec![],
     }
 }
 
@@ -138,4 +139,49 @@ fn the_landing_file_names_the_resolvers() {
     assert_eq!(c.resolve.append_lines, ["c"]);
     assert_eq!(c.json_union, ["*.json"]);
     assert!(mason_landing::config::parse("[resolve]\nbogus = [\"x\"]\n").is_err());
+}
+
+#[test]
+fn resolve_known_takes_the_generated_list_when_the_added_module_exists() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path().join("r");
+    std::fs::create_dir(&r).unwrap();
+    sh(&r, &["init", "-q", "-b", "main"]);
+    sh(&r, &["config", "user.email", "t@example.com"]);
+    sh(&r, &["config", "user.name", "t"]);
+    write_commit(
+        &r,
+        &[("lib.rs", "pub mod x;\n\nfn f() {}\n"), ("x.rs", "")],
+        "base",
+    );
+    sh(&r, &["checkout", "-q", "-b", "task"]);
+    write_commit(
+        &r,
+        &[
+            ("lib.rs", "pub mod a;\npub mod x;\n\nfn f() {}\n"),
+            ("a.rs", ""),
+        ],
+        "task",
+    );
+    sh(&r, &["checkout", "-q", "main"]);
+    let generated = "include!(concat!(env!(\"OUT_DIR\"), \"/m.rs\"));\nm!();\n\nfn f() {}\n";
+    write_commit(&r, &[("lib.rs", generated)], "develop");
+    let merge = std::process::Command::new("git")
+        .current_dir(&r)
+        .args(["merge", "--no-commit", "task"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    let res = Resolvers {
+        generated_lists: vec!["lib.rs".into()],
+        ..Default::default()
+    };
+    let left = mason_landing::resolve::resolve_known(&r, &res, "lib.rs\n", BaseSide::Ours);
+    assert!(left.is_empty(), "{left:?}");
+    let text = std::fs::read_to_string(r.join("lib.rs")).unwrap();
+    assert_eq!(text, generated);
+    assert!(!text.contains("<<<<<<<"));
+    assert!(sh(&r, &["diff", "--name-only", "--diff-filter=U"])
+        .trim()
+        .is_empty());
 }

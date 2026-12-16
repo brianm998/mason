@@ -67,7 +67,7 @@ impl Case {
             ]]}}).to_string(),
         ).unwrap();
         let project = if owner_approval {
-            "[self]\nholds = 'owner'\n"
+            "[self]\nholds = 'owner'\nreview = 'owner'\n"
         } else {
             "protect_minimal = false\n"
         };

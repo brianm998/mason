@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s238 exit test: the compile gates change at runtime, are kept across a restart, and reset.
-# A real masond whose CPU reading is a file (MASON_CPU_FILE) says 60%, with one compile held.
+# A real masond whose CPU reading is a file (the test config cpu_file) says 60%, with one compile held.
 #  1. A second compile waits on the CPU gate (default 50).
 #  2. `mason resources gate compile_cpu_max 70` grants it with no restart.
 #  3. After a restart `mason resources --json` still says 70, source "runtime".
@@ -18,12 +18,13 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
+. scripts/lib/test-config.sh
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { set +e; echo "FAILED: $*" >&2; m resources >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
 start() {
-  MASON_CPU_FILE="$root/cpu" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" \
+  MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" \
     --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
   daemon=$!
   until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done

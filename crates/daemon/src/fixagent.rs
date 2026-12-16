@@ -16,7 +16,8 @@ have contradictory requirements, including behavior that conflicts with another 
 do not choose between them or make a commit. End with a line 'Needs a decision: #ID and #ID' \
 naming both tasks and explaining the conflict. Otherwise use git commit -s to make one small commit on the current \
 integration branch. Never amend, rebase, reset, switch branches, or change any other ref. \
-Do not delete, skip, or weaken tests, raise limits, or edit protected files. Leave the tree clean. \
+Do not delete, skip, or weaken tests, raise limits, or edit protected files. In an exit script (scripts/exit/*.sh) you add lines or change markers, and \
+never remove a command line: the weakening scan refuses a removed check. Leave the tree clean. \
 Landing will run the checks again.";
 
 /// The instructions, naming the protected files the repair may edit after all: those a task of
@@ -413,5 +414,17 @@ mod instructions_tests {
         ));
         assert!(!text.contains("or edit protected files. "));
         assert!(text.contains("Do not delete, skip, or weaken tests"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_instructions_say_an_exit_script_check_line_is_never_removed() {
+        let want = "never remove a command line: the weakening scan refuses a removed check";
+        assert!(instructions(&[]).contains(want));
+        assert!(instructions(&["scripts/exit/s1.sh".into()]).contains(want));
     }
 }

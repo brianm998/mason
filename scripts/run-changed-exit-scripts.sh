@@ -56,14 +56,14 @@ SECONDS=0
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$(git rev-parse --show-toplevel)"
 # The run_check's CPU reading is the machine's; a script that drives the gate sets its own file.
-cpu=$(mktemp); echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
+cpu=$(mktemp); echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$cpu.cfg"; export MASON_TEST_CONFIG="$cpu.cfg"
 # A changed repetition script (s80, s99, s169, ...) proves a test stable by repeating it; once is
 # enough to prove the edit still runs, and the full count would outlast the step (s668).
 export MASON_EXIT_REPEAT=${MASON_EXIT_REPEAT:-1}
 log=$(mktemp)
 # A `cargo test` that runs no test fails its script (decision 2657): a shim first on PATH.
 shimdir=$(mktemp -d)
-trap 'rm -f "$cpu" "$log"; rm -rf "$shimdir"' EXIT
+trap 'rm -f "$cpu" "$cpu.cfg" "$log"; rm -rf "$shimdir"' EXIT
 real_cargo=$(command -v cargo)
 if [ -n "$real_cargo" ] && bash "$here/cargo-only.sh" shim "$shimdir"; then
   export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
