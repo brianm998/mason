@@ -5,7 +5,7 @@
 set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
-cargo build -q -p mason-cli --bins
+cargo build -q -p mason-pipeline --bins
 bin=$PWD/target/debug/mason
 "$bin" --help | grep -q 'mason express on' || { echo "mason --help does not list express" >&2; exit 1; }
 cargo test -q -p mason-daemon --test it -- --exact \
