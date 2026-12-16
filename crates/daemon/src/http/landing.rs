@@ -588,6 +588,48 @@ async fn landing_close_window(
     Ok(Json(json!({"applied": true, "tasks": tasks})))
 }
 
+/// Flag every member of the running batch `id` for Land now, and return the tasks flagged. The
+/// whole-batch form: the batch skips its remaining suites for all of them (the form for one
+/// member takes that member out instead).
+pub fn land_now_whole_batch(
+    d: &Arc<Daemon>,
+    id: u64,
+    who: &str,
+) -> Result<Vec<u64>, (StatusCode, Json<Value>)> {
+    let row = d
+        .store
+        .batches(None, 100_000)
+        .map_err(store_err)?
+        .into_iter()
+        .find(|b| b.id == id && b.finished_at.is_none())
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no running batch #{id}")))?;
+    let tasks: Vec<u64> = row
+        .tasks
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    let w = d.world().map_err(store_err)?;
+    let mut flagged = vec![];
+    for t in tasks {
+        let Some(task) = w.tasks.get(&TaskId(t)) else {
+            continue;
+        };
+        if task.state != State::Landing {
+            continue;
+        }
+        // Queued members too: their batch of one skips the suites (#2819).
+        let flag = crate::suites::LAND_NOW_RUNNING;
+        forget_red_runs(d, TaskId(t));
+        d.store
+            .set_landing_flag(t, flag, who, now_ms(), None, None)
+            .map_err(store_err)?;
+        flagged.push(t);
+    }
+    d.landing.wake();
+    d.poke();
+    Ok(flagged)
+}
+
 /// Land now for a whole batch: flags every member of the running batch.
 async fn land_now_batch(
     Shared(d): Shared<Arc<Daemon>>,
@@ -599,40 +641,7 @@ async fn land_now_batch(
     let d2 = d.clone();
     let members = d
         .pool
-        .run(move || {
-            let row = d2
-                .store
-                .batches(None, 100_000)
-                .map_err(store_err)?
-                .into_iter()
-                .find(|b| b.id == id && b.finished_at.is_none())
-                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no running batch #{id}")))?;
-            let tasks: Vec<u64> = row
-                .tasks
-                .split(',')
-                .filter_map(|x| x.trim().parse().ok())
-                .collect();
-            let w = d2.world().map_err(store_err)?;
-            let mut flagged = vec![];
-            for t in tasks {
-                let Some(task) = w.tasks.get(&TaskId(t)) else {
-                    continue;
-                };
-                if task.state != State::Landing {
-                    continue;
-                }
-                // Queued members too: their batch of one skips the suites (#2819).
-                let flag = crate::suites::LAND_NOW_RUNNING;
-                forget_red_runs(&d2, TaskId(t));
-                d2.store
-                    .set_landing_flag(t, flag, &who, now_ms(), None, None)
-                    .map_err(store_err)?;
-                flagged.push(t);
-            }
-            d2.landing.wake();
-            d2.poke();
-            Ok::<_, (StatusCode, Json<Value>)>(flagged)
-        })
+        .run(move || land_now_whole_batch(&d2, id, &who))
         .await
         .map_err(pool_err)??;
     if members.is_empty() {

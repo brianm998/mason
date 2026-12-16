@@ -4977,6 +4977,14 @@ impl Runner {
                     self.say(&format!(
                         "waiting to land again (batch #{batch_id} abandoned by the owner)"
                     ));
+                } else if !self.land_now_split().is_empty() {
+                    // Land now on one member: it keeps its mark and lands alone (its suites
+                    // become its own debts); the rest are verified again without it.
+                    keep_now.extend(self.land_now_split().iter().map(|t| t.0));
+                    note = "Land now on a member by the owner: the batch stopped and its tasks are queued again; that task lands alone, the rest are verified in a smaller batch".to_string();
+                    self.say(&format!(
+                        "waiting to land again (batch #{batch_id} stopped: Land now on a member)"
+                    ));
                 } else if self.forced() {
                     note = "a member was forced by the owner: the batch stopped and its tasks are queued again; the forced one lands alone".to_string();
                     self.say(&format!(
@@ -8755,7 +8763,11 @@ impl Runner {
             failed: BTreeSet::new(),
             notes: vec![format!(
                 "a member was forced by the owner: this batch stops and queues its tasks again; the forced one lands alone, the rest are verified in a new batch (tasks {:?})",
-                self.forced_members().iter().map(|t| t.0).collect::<Vec<_>>()
+                self.forced_members()
+                    .iter()
+                    .chain(self.land_now_split().iter())
+                    .map(|t| t.0)
+                    .collect::<Vec<_>>()
             )],
             failing: Default::default(),
             ..Default::default()
@@ -8768,7 +8780,23 @@ impl Runner {
     fn forced(&self) -> bool {
         // An abandoned batch stops the same way, whatever its kind.
         self.link.abandoned().is_some()
-            || (self.kind != "force" && !self.forced_members().is_empty())
+            || (self.kind != "force"
+                && (!self.forced_members().is_empty() || !self.land_now_split().is_empty()))
+    }
+
+    /// The members Land now takes out of this batch: marked while another member is not. The
+    /// batch stops at the next boundary and queues its tasks again; each marked one lands in
+    /// a batch of its own, and the rest are verified as a smaller batch.
+    fn land_now_split(&self) -> Vec<TaskId> {
+        if self.kind == "force" {
+            return vec![];
+        }
+        crate::suites::Members {
+            tasks: self.member_tasks.clone(),
+            project: self.project().id.clone(),
+            ..Default::default()
+        }
+        .land_now_split(&self.d)
     }
 
     fn verify(
@@ -10292,6 +10320,8 @@ impl Runner {
     fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
         let why = if self.link.abandoned().is_some() {
             "abandoned by the owner: requeue"
+        } else if !self.land_now_split().is_empty() {
+            "land now by the owner on one member: it lands alone, the rest are verified again"
         } else if self.forced() {
             "force by the owner: requeue for separate verification"
         } else {
