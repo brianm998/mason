@@ -3120,6 +3120,42 @@ impl Broker {
             .collect()
     }
 
+    /// Release the adopted remote runs (counted or waiting) for which `release(key, record)` says
+    /// so, and return them: one run, one hold, and a run GitHub has finished holds nothing.
+    pub fn release_adopted_where(
+        &self,
+        release: &dyn Fn(&str, &std::path::Path) -> bool,
+    ) -> Vec<(String, std::path::PathBuf)> {
+        let mut st = lock(&self.st);
+        let ids: Vec<u64> = st
+            .meta
+            .iter()
+            .filter_map(|(id, m)| match m {
+                Meta::Remote { key, record } => release(key, record).then_some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut out = vec![];
+        for id in ids {
+            st.ledger.release(id);
+            if let Some(Meta::Remote { key, record }) = st.meta.remove(&id) {
+                out.push((key, record));
+            }
+        }
+        let before = st.adopt_waiting.len();
+        st.adopt_waiting.retain(|h| {
+            let drop = release(&h.key, &h.record);
+            if drop {
+                out.push((h.key.clone(), h.record.clone()));
+            }
+            !drop
+        });
+        if !out.is_empty() || st.adopt_waiting.len() != before {
+            Self::promote_adopt_waiting(&mut st);
+        }
+        out
+    }
+
     /// The runs taken over by a newer check whose hold, record and ref the reaper still owes a
     /// verdict (#1253).
     pub fn taken_over_remote(&self) -> Vec<(String, std::path::PathBuf)> {
