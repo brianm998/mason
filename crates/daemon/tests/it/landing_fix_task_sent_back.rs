@@ -11,45 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use support::lw::*;
 use support::*;
 
-const DEFINITION: &str = r#"schema = 1
-start = "develop"
-
-[step.develop]
-type = "agent"
-category = "developing"
-next = "land"
-
-[step.land]
-type = "landing"
-category = "landing"
-on_red = "develop"
-max_rounds = 3
-
-[suite.lint]
-command = "sh lintcheck.sh"
-parser = "regex"
-pass_regex = '^$'
-fail_regex = '^error'
-min_tests = 1
-level = "landing"
-"#;
-
-const LINT: &str = r#"#!/bin/sh
-if [ -n "$(find . -name base.red -not -path "./.git/*")" ]; then echo "error: the base is red"; exit 1; fi
-echo "lint clean"
-"#;
-
 #[test]
 fn a_fix_task_red_on_the_base_goes_back_with_the_log_and_raises_no_new_freeze() {
     let w = world(
-        "window = \"60s\"\nmax_size = 1\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n",
-        &[
-            (".mason/mason.toml", DEFINITION),
-            ("lintcheck.sh", LINT),
-            ("base.red", "1"),
-        ],
+        "window = \"60s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n",
+        &[("a/red.alpha", "1")],
     );
-    let fix = w.task_with("the fix", &[("x/fix.txt", "1")], |w, t| {
+    let fix = w.task_with("the fix", &[("a/fix.txt", "1")], |w, t| {
         w.d.store
             .set_freeze("scratch", "the base is red", Some(t.0), 1)
             .unwrap();
