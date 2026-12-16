@@ -377,6 +377,21 @@ pub(super) fn run_hosted_resuming(
 ) -> Result<Ran, String> {
     use crate::hostloss as hl;
     let covered = cover.covered;
+    // A landing batch's GitHub run of this very tree that finished and was collected before a
+    // restart is the result of the step, wherever placement would send it now (#2992).
+    if batch_round.is_some() && !id.starts_with("debt") && !id.starts_with("ledger") {
+        if let Some(f) = crate::remote::collected(log_dir, id, &run_key_for(cwd, cmd)) {
+            if f.stop.is_none() && f.signal == 0 && !f.timed_out {
+                let mut ran = remote_ran(f, watch);
+                ran.ran_on = Some(format!(
+                    "result kept from before the restart ({})",
+                    ran.ran_on.as_deref().unwrap_or("ran on GitHub")
+                ));
+                tracing::info!(run = %id, "result kept from before the restart");
+                return Ok(ran);
+            }
+        }
+    }
     // Where the run goes (#697, #698). A task's test step asks (`place`), and so does its
     // base probe (#1608); a landing batch and a debt follow the global switch (#702). A remote run is returned as the same
     // `Ran`, so it is judged by the code below this call, not by it. A suite whose build runs

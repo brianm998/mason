@@ -489,6 +489,79 @@ fn recorded_off_mac(d: &Arc<Daemon>, spec: &CheckSpec, id: &str) -> bool {
             || crate::remote::collected(&spec.log_dir, id, &spec.tree).is_some())
 }
 
+/// Runs whose kept result a reopened batch has already taken once in this process: a second
+/// call for the same step (a retry of a red result) runs the check.
+fn taken() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// The result of a run of `spec` that finished before a restart, for a landing batch reopened in
+/// its first round (#2992): a finished run of this id prefix (which carries the batch, round,
+/// tier and suite) over the same tree and command whose result is complete, a GitHub run that
+/// was collected or a local run with its exit record. A run cut off, not collected or over
+/// another tree is not one: `None`, and the caller runs the check. Each such run is taken once.
+pub fn kept_result(d: &Arc<Daemon>, spec: &CheckSpec, first_round: bool) -> Option<CheckOutcome> {
+    if !first_round {
+        return None;
+    }
+    let key = run_key(spec);
+    for n in 0u32.. {
+        let id = format!("{}{n}", spec.id_prefix);
+        let Ok(kv) = read_kv(&record_path(spec, &id)) else {
+            break;
+        };
+        let delivered = kv.get("delivered").map(String::as_str) == Some("1");
+        let live = inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&d.cfg.hosts_dir().join(&id));
+        if !delivered || live || kv.contains_key("superseded") {
+            continue;
+        }
+        let github = crate::remote::collected(&spec.log_dir, &id, &spec.tree);
+        let exit = read_kv(&spec.log_dir.join(format!("{id}.exit"))).ok();
+        let num = |k: &str| exit.as_ref().and_then(|e| e.get(k)?.parse::<i64>().ok());
+        let log = spec.log_dir.join(format!("{id}.log"));
+        let facts = crate::reopen::KeptRun {
+            key_match: kv.get("key") == Some(&key),
+            tree_match: true,
+            collected: github.is_some() || (exit.is_some() && log.exists()),
+            signal: github
+                .as_ref()
+                .map_or_else(|| num("signal").unwrap_or(1) != 0, |f| f.signal != 0),
+            timed_out: github.as_ref().is_some_and(|f| f.timed_out),
+            stopped: false,
+        };
+        if !crate::reopen::kept(&facts, first_round) {
+            continue;
+        }
+        if !taken()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(spec.log_dir.join(&id))
+        {
+            continue;
+        }
+        return Some(match github {
+            Some(f) => collected_outcome(spec, &id, f),
+            None => {
+                let full = std::fs::read_to_string(&log).unwrap_or_default();
+                CheckOutcome {
+                    passed: num("code") == Some(0),
+                    timed_out: false,
+                    output: crate::jobs::tail(&full, 40),
+                    full,
+                    id,
+                    stopped: None,
+                    phase: None,
+                }
+            }
+        });
+    }
+    None
+}
+
 /// Run `spec` (or attach to, or take the result of, the run that already is it).
 /// Blocks until there is a result.
 pub fn run(d: &Arc<Daemon>, spec: &CheckSpec, grant: &crate::remote::Grant) -> Shared {
