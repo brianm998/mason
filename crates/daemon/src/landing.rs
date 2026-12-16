@@ -2642,8 +2642,19 @@ fn note_read(d: &Daemon, pid: ProjectId, unread: Option<&str>, after: Duration) 
     }
 }
 
+/// The recent batch outcomes of the project, oldest first (`true` went red), read from the
+/// store so a restart does not forget them (#3021).
+fn recent_outcomes(d: &Daemon, pid: ProjectId) -> Vec<bool> {
+    let Some(p) = d.project(pid) else {
+        return vec![];
+    };
+    d.store
+        .recent_batch_outcomes(&p.id, plan::RECENT_BATCHES as u32)
+        .unwrap_or_default()
+}
+
 /// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
-/// speculative batches that went red.
+/// batches that went red in their first round.
 fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
     // A testing pause (#2812) sets the size; landing.toml's value applies again when it ends.
     if cfg.mode != config::Mode::PrEach {
@@ -2651,15 +2662,30 @@ fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize 
             return p.batch_size as usize;
         }
     }
-    let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
     if cfg.mode == config::Mode::PrEach {
         1
-    } else if speculate > 0 {
-        let (_, recent) = d.landing.speculation(pid, speculate);
-        plan::batch_size(cfg.max_size, &recent)
     } else {
-        cfg.max_size
+        plan::batch_size(cfg.max_size, &recent_outcomes(d, pid))
     }
+}
+
+/// Why the batch size is what it is, when the red rate shrank it: "batch size 2 of 4: 10 of the
+/// last 20 batches went red".
+pub fn batch_size_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<String> {
+    if cfg.mode == config::Mode::PrEach {
+        return None;
+    }
+    let recent = recent_outcomes(d, pid);
+    let size = plan::batch_size(cfg.max_size, &recent);
+    if size >= cfg.max_size {
+        return None;
+    }
+    let red = recent.iter().filter(|r| **r).count();
+    Some(format!(
+        "batch size {size} of {}: {red} of the last {} batches went red",
+        cfg.max_size,
+        recent.len()
+    ))
 }
 
 /// The tasks `task` must not share a batch with, from conflicts that were resolved when a
@@ -5564,8 +5590,12 @@ impl Runner {
                 self.link
                     .failed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                if self.cfg.speculate > 0 && !force && !went_red {
-                    d.landing.note_outcome(self.pid, self.cfg.speculate, true);
+                if !force && !went_red {
+                    let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = d.store.set_batch_went_red(batch);
+                    if self.cfg.speculate > 0 {
+                        d.landing.note_outcome(self.pid, self.cfg.speculate, true);
+                    }
                 }
                 went_red = true;
             }

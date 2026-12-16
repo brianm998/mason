@@ -4784,6 +4784,38 @@ impl Store {
         })
     }
 
+    /// Mark a batch as having gone red in its first verification round (#3021).
+    pub fn set_batch_went_red(&self, id: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE batches SET went_red=1 WHERE id=?1",
+                params![id as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The outcomes of the project's newest `limit` batches that went red or landed, oldest
+    /// first: `true` went red (#3021).
+    pub fn recent_batch_outcomes(
+        &self,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<bool>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT went_red FROM batches
+                 WHERE project = ?1 AND (went_red = 1 OR phase = 'landed')
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![p, limit], |r| Ok(r.get::<_, i64>(0)? != 0))?;
+            let mut v: Vec<bool> = rows.collect::<Result<_, _>>()?;
+            v.reverse();
+            Ok(v)
+        })
+    }
+
     /// Every recorded phase entry of the project's newest `limit` batches, oldest first
     /// within a batch.
     pub fn batch_phases(
