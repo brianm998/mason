@@ -8,3 +8,6 @@ updates:
     directories: ["/", "/.github/actions/*"]
     schedule:
       interval: weekly
+    # A pull request is not rebased when develop moves: each rebase ran CI again (2026-12-16).
+    # dependabot-issues.yml files it as an issue, and MASON's task makes the change itself.
+    rebase-strategy: disabled
