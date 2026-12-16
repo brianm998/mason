@@ -198,7 +198,7 @@ fn poll_once(script: &str, p: &mut Poller, now: u64) -> (PollEvent, usize) {
 }
 
 #[test]
-fn a_404_stops_polling_at_once_and_nothing_more_is_asked() {
+fn a_404_stops_polling_at_once_and_asks_again_after_max_backoff() {
     let mut p = Poller::new(30);
     let (e, n) = poll_once("err_404.json", &mut p, 0);
     assert!(
@@ -206,9 +206,10 @@ fn a_404_stops_polling_at_once_and_nothing_more_is_asked() {
         "{e:?}"
     );
     assert_eq!(n, 1);
-    for t in [1, 60, 3600, 86_400] {
-        assert!(!p.due(t), "a stopped poll must not ask again (t={t})");
+    for t in [1, 60, 3599] {
+        assert!(!p.due(t), "a stopped poll waits max_backoff (t={t})");
     }
+    assert!(p.due(3600), "then asks again");
 }
 
 #[test]

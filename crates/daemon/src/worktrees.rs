@@ -894,7 +894,11 @@ fn empty_trash(d: &Daemon) {
 
 /// Carry out one planned item, under the repository lock, after looking again. Returns whether
 /// anything was removed.
-fn act(d: &Arc<Daemon>, item: &Item, now: u64) -> bool {
+///
+/// `hosts` and `pressure` are read once for the pass, before the repository lock: the host
+/// registry scan (thousands of directories on a slow disk) must not run under it, where it
+/// would hold up every job preparing a worktree.
+fn act(d: &Arc<Daemon>, item: &Item, now: u64, hosts: &HashSet<u64>, pressure: bool) -> bool {
     let Some(action) = &item.action else {
         return false;
     };
@@ -914,8 +918,8 @@ fn act(d: &Arc<Daemon>, item: &Item, now: u64) -> bool {
             let look = Look {
                 d,
                 w: &w,
-                hosts: running_task_hosts(d),
-                pressure: pressure(d),
+                hosts: hosts.clone(),
+                pressure,
                 all_outputs: false,
                 now,
                 fresh: true,
@@ -982,7 +986,13 @@ static ONE_SWEEP: Mutex<()> = Mutex::new(());
 pub fn pass(d: &Arc<Daemon>, now: u64) -> Vec<Item> {
     let _one = ONE_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     let mut done = vec![];
-    for item in plan(d, now, false) {
+    let items = plan(d, now, false);
+    let (hosts, under_pressure) = if items.iter().any(|i| i.action.is_some()) {
+        (running_task_hosts(d), pressure(d))
+    } else {
+        (HashSet::new(), false)
+    };
+    for item in items {
         // Said once for each reason, not at every pass.
         if let Some(why) = &item.skipped {
             if d.worktree_sizes
@@ -993,7 +1003,7 @@ pub fn pass(d: &Arc<Daemon>, now: u64) -> Vec<Item> {
                 tracing::warn!("worktree {} left alone: {why}", item.path.display());
             }
         }
-        if act(d, &item, now) {
+        if act(d, &item, now, &hosts, under_pressure) {
             done.push(item);
         }
     }

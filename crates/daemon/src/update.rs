@@ -16,6 +16,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// How long `masond compat` may take: a binary frozen at launch must not hold the update.
+const COMPAT_DEADLINE: Duration = Duration::from_secs(120);
+
 // ---- channels and configuration -------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,7 +395,11 @@ impl Runtimes {
     /// Ask the build itself (`masond compat`) what it reads and record it as `COMPAT` in `dir`.
     /// Best effort: a build that cannot answer is simply treated as one that cannot be asked.
     pub fn write_compat(dir: &Path) {
-        let Ok(out) = Command::new(dir.join("masond")).arg("compat").output() else {
+        Self::write_compat_within(dir, COMPAT_DEADLINE);
+    }
+
+    pub fn write_compat_within(dir: &Path, limit: Duration) {
+        let Ok(out) = mason_landing::proc::output(Command::new(dir.join("masond")).arg("compat"), limit) else {
             return;
         };
         let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -3363,6 +3370,21 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_compat_binary_that_never_exits_leaves_no_file_and_returns() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("mason-compat-hang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = d.join("masond");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 60\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Runtimes::write_compat_within(&d, Duration::from_millis(500));
+        assert!(!d.join("COMPAT").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[cfg(unix)]
     #[test]
