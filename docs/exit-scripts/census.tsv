@@ -1089,6 +1089,7 @@ s2881.sh	cargo+text	-p mason-daemon --lib -- infra_no_result_tests	-	n	n	-	-
 s2882.sh	cargo-manifest	-p mason-store --lib published_world_tests ;; -p mason-store --test store published_world_includes	-	n	n	-	-
 s2883.sh	cargo-manifest	-p mason-daemon --lib -- --exact covtext::tests::only_plain_private_use_changes_are_uses_only affected::tests::a_changed	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2884.sh	cargo-manifest	-p mason-daemon --lib -- --exact node_split::tests::hand_over_gives_the_unfinished_shards ;; -p mason-daemon --test it -- --exact split_partial_node::finished_node_shards_are_kept_and_only_the_rest_run_on_github s	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2886.sh	e2e	-	-	n	n	-	-
 s2887.sh	cargo-manifest	-p mason-daemon --test it -- --exact world_phases::off_writes_nothing ;; -p mason-daemon --test it -- --exact world_phases::scratch_phases_in_order ;; -p mason-daemon --test it -- --exact world_phases::line_format	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2892.sh	text-lint	-	no newer build is known yet ;; a_refused_config_for_self_holds_without_a_newer_build	n	n	-	-
 s2893.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-action-pins.sh
@@ -1100,6 +1101,7 @@ s290.sh	cargo-manifest	-p mason-daemon --lib -- the_project_files_own_settings_a
 s2901.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_base_red_verdict::a_member_red_with_the_base_alone_green_blames_the_member_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2902.sh	cargo-manifest	-p mason-daemon --test git_blips	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2904.sh	cargo-manifest	-p mason-daemon --lib -- --exact covmap::tests::dep_paths_are_normalised_against_the_crate_directory affected::tests::an	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2913.sh	cargo-manifest	-p mason-daemon --test it -- --exact testing_pause_view::a_queue_over_the_threshold_offers_a_testing_pause_with_the_reas	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s292.sh	cargo-manifest	-p mason-daemon --test it plugin_adapters:: ;; -p mason-daemon --lib -- host_ci_and_tracker_can_be_a_plugin ;; -p mason-plugins --test adapters ;; -p mason-testing --test plugin_results	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s293.sh	cargo-manifest	-p mason-definition --test validate what_cannot_run_yet	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s294.sh	cargo-manifest	-p mason-daemon --test it prompt_packs:: ;; -p mason-daemon --lib pack_candidates ;; -p mason-definition prompt ;; -p mason-pipeline missing_prompt	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
