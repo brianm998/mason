@@ -109,6 +109,8 @@ pub struct Holder {
     pub since: u64,
     /// When it is expected to be done, from its request's `expected_ms`. `None`: unknown.
     pub expected_ms: Option<u64>,
+    /// Granted to an interactive caller (a person's run): counted against the interactive share.
+    pub interactive: bool,
 }
 
 /// What the plan is made against.
@@ -148,6 +150,12 @@ pub struct World<'a> {
     pub pool_reserve_max: Option<u64>,
     /// Set while the die is over the hard ceiling: even a hold-exempt request waits.
     pub heat_ceiling: Option<HeatCeiling>,
+    /// A waiting request's priority drops one level per this long waited (same unit as `now`,
+    /// measured from its `since`). `None`: how long it has waited does not count.
+    pub age_step: Option<u64>,
+    /// The most percent of a machine resource's units interactive holders may take while a
+    /// pipeline request waits for it (at least one unit). `None`: no cap.
+    pub interactive_share_pct: Option<u32>,
 }
 
 /// The build disk has stopped answering promptly. A stall shows up as *less* CPU
@@ -630,7 +638,11 @@ fn fit(capacity: &BTreeMap<String, Capacity>, usage: &Usage, n: &Needs) -> Fit {
 pub fn plan(world: &World, waiting: &[Request]) -> Plan {
     let capacity = world.capacity;
     // One rule for every queue (#1273): the rank alone orders requests.
-    let rank_of = |r: &Request| r.rank;
+    // Aging (when set) lowers the priority of ordinary work by one level per `age_step` waited.
+    let rank_of = |r: &Request| match world.age_step {
+        Some(step) => r.rank.aged(world.now.saturating_sub(r.since), step),
+        None => r.rank,
+    };
     let mut order: Vec<&Request> = waiting.iter().collect();
     order.sort_by_key(|r| (rank_of(r), r.id));
     let mut usage = Usage::new(capacity, world.holders);
@@ -726,7 +738,32 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
             }
             _ => None,
         };
+        // An interactive caller over its share of a resource while pipeline work waits for it
+        // is queued, never refused. It sets nothing aside, so it holds no one up.
+        let over_share = world
+            .interactive_share_pct
+            .filter(|_| r.rank.interactive() && !needs.exclusive)
+            .and_then(|pct| {
+                needs.amounts.iter().find_map(|(res, a)| {
+                    let cap = capacity.get(res).filter(|c| c.kind == Kind::Machine)?;
+                    let limit = (u64::from(cap.units) * u64::from(pct) / 100).max(1) as u32;
+                    let held: u32 = holders
+                        .iter()
+                        .filter(|h| h.interactive)
+                        .filter_map(|h| h.needs.amounts.get(res))
+                        .sum();
+                    let pipeline_waits = waiting
+                        .iter()
+                        .any(|o| !o.rank.interactive() && o.needs.amounts.contains_key(res));
+                    (pipeline_waits && held + a > limit).then(|| WaitCause::InteractiveShare {
+                        resource: res.clone(),
+                        held,
+                        limit,
+                    })
+                })
+            });
         let cause = match (&fitted, &touch, low_memory) {
+            (Fit::Yes, _, _) if over_share.is_some() => over_share.clone(),
             (Fit::Never(c), _, _) | (Fit::Full(c), _, _) => Some(c.clone()),
             // Every request the disk gate holds says so, not only the first in line: the
             // ones behind it are held by the disk too. Who is granted does not change.
@@ -804,6 +841,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     label: r.label.clone(),
                     since: world.now,
                     expected_ms: r.expected_ms,
+                    interactive: r.rank.interactive(),
                 });
                 out.grants.push(r.id);
                 for (id, amounts) in &lapsed {
@@ -879,9 +917,14 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                         lapsed_for_work.extend(r.needs.amounts.keys().cloned());
                     }
                 }
+                let aged = rank_of(r).effective_priority();
+                if world.age_step.is_some() && !r.rank.interactive() && aged < r.rank.priority() {
+                    wait.aged = Some((r.rank.priority(), aged, world.age_step.unwrap_or(0)));
+                }
                 out.waits.insert(r.id, wait);
                 // A request that can never fit must not hold up the others.
-                if !matches!(fitted, Fit::Never(_)) && !reserve_lapsed {
+                let share_wait = matches!(cause, WaitCause::InteractiveShare { .. });
+                if !matches!(fitted, Fit::Never(_)) && !reserve_lapsed && !share_wait {
                     blocked.add(
                         capacity,
                         &usage,
@@ -1035,5 +1078,6 @@ fn build_wait(
         reserve_lapsed_ms: None,
         reserve_again_ms: None,
         passed_by: 0,
+        aged: None,
     }
 }

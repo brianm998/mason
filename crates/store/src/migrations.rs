@@ -1522,6 +1522,18 @@ const STEPS: &[&str] = &[
     // before this stay '' (unknown). Additive.
     "ALTER TABLE test_times ADD COLUMN host TEXT NOT NULL DEFAULT '';
      CREATE INDEX test_times_host_key ON test_times(project, suite, test, host, at_ms);",
+    // (#3010) How many tests a recorded run picked (0: the whole suite or not known), so a
+    // run time is only compared with runs of the same size; and each batch's first green
+    // estimate of its finish, kept next to the actual finish. Additive.
+    "ALTER TABLE placement_times ADD COLUMN picked INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE batch_eta (
+         batch     INTEGER PRIMARY KEY,
+         at_ms     INTEGER NOT NULL,
+         finish_ms INTEGER NOT NULL
+     );",
+    // (#3021) Whether a batch went red in its first verification round, so the batch size can
+    // follow the recent red rate across restarts. Additive.
+    "ALTER TABLE batches ADD COLUMN went_red INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

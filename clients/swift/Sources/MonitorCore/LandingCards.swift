@@ -157,7 +157,7 @@ public enum LandingCards {
             return PlannedGroupRows(
                 heading: i == 0 ? "Next batch" : "Then", ordinal: g.ordinal, tasks: g.tasks,
                 size: "\(n) task\(n == 1 ? "" : "s")",
-                why: g.endsText.isEmpty ? g.ends : g.endsText,
+                why: [g.endsText.isEmpty ? g.ends : g.endsText, g.landsText].filter { !$0.isEmpty }.joined(separator: " · "),
                 starts: i == 0 ? g.starts : "", canCloseWindow: g.canCloseWindow)
         }
     }
@@ -175,19 +175,20 @@ public enum LandingCards {
     public struct SplitBranch: Equatable {
         public let label: String
         public let tasks: [UInt64]
-        /// "landed", "parked", "verifying" or "pushing".
+        /// "landed", "parked", "held", "verifying" or "pushing".
         public let kind: String
     }
 
     /// The halves of a batch that has split: what landed, what was parked, and what is still
     /// being verified (with the round). Empty for a batch that never split.
     public static func splitBranches(_ b: Mason_V1_BatchLine) -> [SplitBranch] {
-        guard b.splitRound > 0 || !b.landed.isEmpty || !b.parked.isEmpty else { return [] }
-        let done = Set(b.landed).union(b.parked)
+        guard b.splitRound > 1 || !b.landed.isEmpty || !b.parked.isEmpty || !b.heldBack.isEmpty else { return [] }
+        let done = Set(b.landed).union(b.parked).union(b.heldBack)
         let rest = b.tasks.filter { !done.contains($0) }
         var out: [SplitBranch] = []
         if !b.landed.isEmpty { out.append(SplitBranch(label: "Landed", tasks: b.landed, kind: "landed")) }
         if !b.parked.isEmpty { out.append(SplitBranch(label: "Parked", tasks: b.parked, kind: "parked")) }
+        if !b.heldBack.isEmpty { out.append(SplitBranch(label: "Sent back", tasks: b.heldBack, kind: "held")) }
         if !rest.isEmpty && b.phase == "promoting" {
             // Past verifying: the rest are being pushed, not verified again.
             out.append(SplitBranch(label: "Pushing", tasks: rest, kind: "pushing"))
@@ -214,6 +215,10 @@ public enum LandingCardText {
         let n = [b?.tasks.count ?? 0, b?.members.count ?? 0, rows].first { $0 > 0 } ?? 0
         return "\(n) task\(n == 1 ? "" : "s")"
     }
+
+    /// "lands ~07:25 if green, +~40 min per red round" (#3010): the daemon's estimate of when the batch
+    /// lands, and what each red round adds; empty while it has none.
+    public static func etaText(_ b: Mason_V1_BatchLine?) -> String { b?.etaText ?? "" }
 
     /// "17 min", "45 s".
     public static func duration(_ ms: UInt64) -> String {

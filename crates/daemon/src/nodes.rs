@@ -2518,11 +2518,30 @@ pub fn set_node_setting(
         ))?;
     sect.insert(key, toml_edit::value(new as i64));
     if let Some(t) = &old_text {
-        let bak = d
-            .cfg
-            .config_dir
-            .join(format!("daemon.toml.{}.bak", now_ms()));
-        std::fs::write(&bak, t).map_err(|e| (500, format!("{}: {e}", bak.display())))?;
+        use std::io::Write as _;
+        let ms = now_ms();
+        let mut n = 1u32;
+        loop {
+            let name = if n == 1 {
+                format!("daemon.toml.{ms}.bak")
+            } else {
+                format!("daemon.toml.{ms}-{n}.bak")
+            };
+            let bak = d.cfg.config_dir.join(name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&bak)
+            {
+                Ok(mut f) => {
+                    f.write_all(t.as_bytes())
+                        .map_err(|e| (500, format!("{}: {e}", bak.display())))?;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err((500, format!("{}: {e}", bak.display()))),
+            }
+        }
     }
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, doc.to_string()).map_err(|e| (500, format!("{}: {e}", tmp.display())))?;
