@@ -246,7 +246,7 @@ impl AgentAdapter for CopilotAdapter {
             guard_hook: false,
             // Fields other tasks add (read-only mode, model on resume, model list) keep
             // their defaults, so this builds with or without them.
-            ..AgentCaps::default()
+            ..AgentCaps::default()..Default::default()
         }
     }
 
