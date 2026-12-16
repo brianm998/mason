@@ -5839,7 +5839,7 @@ impl Runner {
                                         continue 'outer;
                                     }
                                     Settled::Base(why) => {
-                                        self.raise_base(&why, &vr, batch_id, &log_dir);
+                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                         break 'outer Err(why);
                                     }
                                     Settled::Inconclusive(why) => {
@@ -6240,7 +6240,7 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
-                                    self.raise_base(&why, &vr, batch_id, &log_dir);
+                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     break 'outer Err(why);
                                 }
                                 Settled::Inconclusive(why) => {
@@ -6610,7 +6610,7 @@ impl Runner {
                                             );
                                             continue 'outer;
                                         }
-                                        self.raise_base(&why, &vr, batch_id, &log_dir);
+                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                         break 'outer Err(why);
                                     }
                                     Ok(Some(false)) => {}
@@ -6950,7 +6950,7 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
-                                    self.raise_base(&why, &vr, batch_id, &log_dir);
+                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     break 'outer Err(why);
                                 }
                                 Settled::Inconclusive(why) => {
@@ -12589,7 +12589,14 @@ impl Runner {
         }
     }
 
-    fn raise_base(&self, why: &str, vr: &crate::suites::OverRun, batch_id: u64, log_dir: &Path) {
+    fn raise_base(
+        &self,
+        why: &str,
+        vr: &crate::suites::OverRun,
+        batch_id: u64,
+        log_dir: &Path,
+        members: &[BatchTask],
+    ) {
         self.d.landing.raise(
             self.pid,
             "redbase",
@@ -12623,7 +12630,21 @@ impl Runner {
             &open,
         );
         let reason = format!("after batch #{batch_id} found the base red: {why}");
-        self.freeze_base(&reason, &body, covering);
+        let ids: Vec<u64> = members.iter().map(|m| m.id).collect();
+        if !crate::base_red_once::record_confirmed(
+            &self.d,
+            self.pid,
+            &crate::base_red_once::Confirmed {
+                failing: &vr.failing,
+                members: &ids,
+                tip: &commit,
+                reason: &reason,
+                body: &body,
+                covering,
+            },
+        ) {
+            self.freeze_base(&reason, &body, covering);
+        }
         self.d.poke();
     }
 

@@ -7385,6 +7385,24 @@ impl Store {
         self.set_freeze_from("ci", project, reason, fix_task, now_ms)
     }
 
+    /// Freeze landing because a landing base check confirmed named tests red at the base tip.
+    /// A green batch of something else does not lift it (`clear_freeze` is the post-land
+    /// source's); [`Store::clear_base_red_freeze`] does, when the tests pass at a moved tip.
+    pub fn set_base_red_freeze(
+        &self,
+        project: &str,
+        reason: &str,
+        fix_task: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.set_freeze_from("base-red", project, reason, fix_task, now_ms)
+    }
+
+    /// Lift the freeze a base-confirmed red set. Other sources' freezes stay.
+    pub fn clear_base_red_freeze(&self, project: &str) -> Result<bool, StoreError> {
+        self.clear_freeze_from("base-red", project)
+    }
+
     fn set_freeze_from(
         &self,
         source: &'static str,
