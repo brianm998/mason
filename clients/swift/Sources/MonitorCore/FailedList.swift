@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import MasonProtocol
 
 /// The Failed page's list (#2986): one item per failed task, with what the task page would show
 /// first for it. The Compose client has the same rules (`FailedList.kt`).
