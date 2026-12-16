@@ -26,6 +26,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Test the picker
         run: bash scripts/tests/pick.sh
+      - name: Copy the latest release into the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Read-only. On any failure write no file; the page then falls back to the live API.
+          if curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/latest" -o "$RUNNER_TEMP/release-full.json"; then
+            jq '{tag_name, published_at, html_url, assets: [.assets[] | {name, size, browser_download_url}]}' \
+              "$RUNNER_TEMP/release-full.json" > site/release.json || rm -f site/release.json
+          else
+            echo "no release copy made; the page will call the API"
+          fi
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
