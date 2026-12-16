@@ -1121,6 +1121,17 @@ impl Giver {
         })
     }
 
+    /// Does a run of `units` need runner units its lease was never granted? A lease for a node's
+    /// slot or this machine's has none: a run that goes on to GitHub under it asks for them first,
+    /// in line, or it would take a runner ahead of every waiter (a landing included).
+    pub fn never_granted(&self, units: &BTreeMap<String, u32>) -> bool {
+        units.iter().any(|(k, n)| {
+            *n > 0
+                && mason_scheduler::is_gha_pool(k)
+                && self.granted.get(k).copied().unwrap_or(0) == 0
+        })
+    }
+
     /// The runner units the lease holds now.
     pub fn held(&self) -> BTreeMap<String, u32> {
         self.b.lease_units(self.id)
@@ -3120,6 +3131,60 @@ impl Broker {
                     .map(|h| (h.key.clone(), h.record.clone())),
             )
             .collect()
+    }
+
+    /// Cut each counted adopted run to `want(record)` runner jobs (at least 1) when it holds more:
+    /// GitHub finished the rest. An adopted run is booked at its jobs still out when it is
+    /// found, and no thread of ours gives a unit back as each later job ends, so without this
+    /// it held a finished job's runner until the whole run ended (on 2026-12-16 a run with 7 of
+    /// 8 jobs done held 8). Never grows a hold. Returns `(key, held, now)` for each one cut.
+    pub fn shrink_adopted_to(
+        &self,
+        want: &dyn Fn(&std::path::Path) -> Option<u32>,
+    ) -> Vec<(String, u32, u32)> {
+        let mut st = lock(&self.st);
+        let adopted: Vec<(u64, String, std::path::PathBuf)> = st
+            .meta
+            .iter()
+            .filter_map(|(id, m)| match m {
+                Meta::Remote { key, record } => Some((*id, key.clone(), record.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut out = vec![];
+        for (id, key, record) in adopted {
+            let Some(want) = want(&record).map(|n| n.max(1)) else {
+                continue;
+            };
+            let Some(h) = st.ledger.holder(id) else {
+                continue;
+            };
+            let held = h.needs.amounts.get(GHA).copied().unwrap_or(0);
+            if want >= held {
+                continue;
+            }
+            let cut = held - want;
+            // Every runner pool share the run holds moves with its jobs: one unit per job.
+            let give: BTreeMap<String, u32> = h
+                .needs
+                .amounts
+                .iter()
+                .filter(|(k, _)| {
+                    mason_scheduler::is_gha_pool(k)
+                        || k.as_str() == GHA_WORK
+                        || k.as_str() == mason_scheduler::GHA_DEBT
+                })
+                .map(|(k, n)| (k.clone(), (*n).min(cut)))
+                .collect();
+            st.ledger.shrink(id, &give);
+            out.push((key, held, want));
+        }
+        if !out.is_empty() {
+            st = self.pass(st);
+            drop(st);
+            self.cv.notify_all();
+        }
+        out
     }
 
     /// Release the adopted remote runs (counted or waiting) for which `release(key, record)` says
