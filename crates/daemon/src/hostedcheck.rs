@@ -60,61 +60,15 @@ pub struct CheckSpec {
     pub global: bool,
 }
 
-/// What a step host's command holds of the machine, as recorded at its start.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostHold {
-    pub dir: PathBuf,
-    pub label: String,
-    pub uses: std::collections::BTreeMap<String, u32>,
-}
-
-const HOLDS_FILE: &str = "holds.kv";
+pub use crate::hostholds::{running_holds, HostHold};
 
 fn write_holds(dir: &Path, spec: &CheckSpec) {
-    if spec.holds.is_empty() {
-        return;
-    }
-    let uses = spec
-        .holds
-        .iter()
-        .map(|(k, n)| format!("{k}={n}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let _ = write_kv(
-        &dir.join(HOLDS_FILE),
-        &[("label", spec.label.replace('\n', " ")), ("uses", uses)],
-    );
-}
-
-/// Every step host under `hosts` whose command still runs and recorded slots it holds.
-/// A host whose command ended, or that was lost, holds nothing.
-pub fn running_holds(hosts: &Path) -> Vec<HostHold> {
-    use mason_step_host::registry::{HostState, Registry};
-    let Ok(all) = Registry::new(hosts).scan() else {
-        return vec![];
-    };
-    all.into_iter()
-        .filter(|h| h.state == HostState::Running)
-        .filter_map(|h| {
-            let kv = read_kv(&h.info.dir.join(HOLDS_FILE)).ok()?;
-            let uses = kv
-                .get("uses")?
-                .split(',')
-                .filter_map(|p| {
-                    let (k, n) = p.split_once('=')?;
-                    Some((k.to_string(), n.parse().ok()?))
-                })
-                .collect();
-            Some(HostHold {
-                dir: h.info.dir,
-                label: kv
-                    .get("label")
-                    .cloned()
-                    .unwrap_or_else(|| h.info.id.clone()),
-                uses,
-            })
-        })
-        .collect()
+    crate::hostholds::write(&HostHold {
+        dir: dir.to_path_buf(),
+        label: spec.label.clone(),
+        uses: spec.holds.clone(),
+        ..Default::default()
+    });
 }
 
 /// Where a check's live counts go: the develop step's run, as the sub-count `name`, from

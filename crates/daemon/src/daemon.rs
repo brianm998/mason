@@ -380,9 +380,8 @@ impl Daemon {
         broker.set_epoch(epoch);
         broker.sweep_lease_markers(epoch);
         // Commands that kept running under their step hosts while the last daemon was away
-        // hold slots the old daemon's kernel locks no longer show (s589): count them before
-        // anything can be granted.
-        broker.adopt_hosts(&crate::hostedcheck::running_holds(&cfg.hosts_dir()));
+        // hold slots the old daemon's kernel locks no longer show (s589): they are counted
+        // (`adopt_hosts_with`, below, once the device locks exist) before anything is granted.
         // So do the GitHub runs a record says are still going (#700).
         broker.adopt_remote(&crate::remote::running_holds(&crate::remote::holds_dir(
             &cfg.hosts_dir(),
@@ -415,6 +414,12 @@ impl Daemon {
             crate::config::load_targets(&cfg.config_dir)?,
             &cfg.data_dir.join("locks"),
         )?;
+        // The devices those commands are on are locked again: the old daemon's flocks went
+        // with it, and nobody else may be given the device while its command runs (#2399).
+        broker.adopt_hosts_with(
+            &crate::hostholds::running_holds(&cfg.hosts_dir()),
+            Some(targets.leases()),
+        );
         let registry: BTreeMap<ProjectId, &'static ProjectCfg> = projects
             .into_iter()
             .map(|(k, v)| (k, &*Box::leak(Box::new(v))))
@@ -2081,7 +2086,19 @@ impl Daemon {
     pub fn recover(self: &Arc<Self>) {
         if let Ok(w) = self.store.world() {
             let now = std::time::Instant::now();
+            // A command that kept running under its host through the restart is stopped at
+            // its limit even while its job waits in the queue for a lease (#2399).
+            let holds = crate::hostholds::running_holds(&self.cfg.hosts_dir());
             for r in w.step_runs.values().filter(|r| r.outcome.is_none()) {
+                for h in holds.iter().filter(|h| h.run == Some(r.id.0)) {
+                    if let Some(l) = h.limit_s {
+                        crate::jobs::watch_limit(
+                            &h.dir,
+                            Duration::from_secs(l),
+                            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        );
+                    }
+                }
                 self.recovered
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

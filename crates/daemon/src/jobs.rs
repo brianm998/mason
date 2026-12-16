@@ -1578,6 +1578,14 @@ fn acquire_needs_as(
     if d.is_shutting_down() {
         return Err(crate::sched::Cancelled);
     }
+    // A step found again after a restart whose command still runs under its host: the units
+    // the daemon counted for that host are this step's lease now, not a second request
+    // beside them (#2399). A host that ended meanwhile is not found: the step asks as usual.
+    if recovering(c) && !beside {
+        if let Some(l) = d.broker.take_over_host(c.task, c.run.0, &needs, rank) {
+            return Ok(l);
+        }
+    }
     let mut waited = false;
     let asked = needs.clone();
     let mut on_wait = |why: &str| {
@@ -9706,6 +9714,47 @@ pub(crate) fn pty_wrap(pty: bool, cmd: &str) -> String {
     }
 }
 
+/// Stop the host in `hdir` when its command has run `limit` (minutes the shed held it stopped
+/// are not charged), unless `done` is set first. The host's own start is the origin, so it
+/// does not matter when this is called, nor by whom: a recovered host's watchdog starts before
+/// its job has a lease (#2399), and the job's own sees the host already stopped.
+pub(crate) fn watch_limit(hdir: &Path, limit: Duration, done: Arc<AtomicBool>) {
+    let hdir = hdir.to_path_buf();
+    std::thread::spawn(move || {
+        let mut end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
+        let mut credited = mason_step_host::registry::paused_ms(&hdir);
+        loop {
+            let mut naps = 0u32;
+            while Instant::now() < end {
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                naps += 1;
+                // A host that ended or was lost needs no stopping.
+                if naps >= 50
+                    && !matches!(
+                        mason_step_host::registry::status_of(&hdir),
+                        Ok(s) if s.state == mason_step_host::registry::HostState::Running
+                    )
+                {
+                    return;
+                }
+                if naps >= 50 {
+                    naps = 0;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // Minutes the shed held the command stopped for heat are not charged.
+            let more = mason_step_host::registry::new_pause_credit(&hdir, &mut credited);
+            if more.is_zero() {
+                break;
+            }
+            end += more;
+        }
+        mason_step_host::client::stop_or_reap(&hdir, 1000, "daemon");
+    });
+}
+
 /// One run of the command on host number `host` (0 the first, 1 the fresh one),
 /// or collect the run a restarted daemon finds already started.
 fn run_command_on(
@@ -9786,31 +9835,22 @@ fn run_command_on(
         if let Err(e) = started {
             return Err(format!("cannot start the command: {e}").into());
         }
+        // What the command holds, so a daemon that starts while it runs counts it and hands
+        // it to this step again (#2399).
+        crate::hostholds::write(&crate::hostholds::HostHold {
+            dir: dir.clone(),
+            label: format!("#{} {}", c.task.0, c.step.name),
+            uses: held.clone(),
+            task: Some(c.task.0),
+            run: Some(c.run.0),
+            step: Some(c.step.name.clone()),
+            limit_s: Some(limit.as_secs()),
+            ..Default::default()
+        });
     }
     // Stop the run if it takes too long.
     let done = Arc::new(AtomicBool::new(false));
-    {
-        let (done, hdir) = (done.clone(), dir.clone());
-        std::thread::spawn(move || {
-            let mut end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
-            let mut credited = mason_step_host::registry::paused_ms(&hdir);
-            loop {
-                while Instant::now() < end {
-                    if done.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                // Minutes the shed held the command stopped for heat are not charged.
-                let more = mason_step_host::registry::new_pause_credit(&hdir, &mut credited);
-                if more.is_zero() {
-                    break;
-                }
-                end += more;
-            }
-            mason_step_host::client::stop_or_reap(&hdir, 1000, "daemon");
-        });
-    }
+    watch_limit(&dir, limit, done.clone());
     let name = format!("{suffix}-r{}{}{hsuf}", c.run.0, again(k));
     let log = c.task_dir().join(format!("{name}.log"));
     // Silence, judged on the whole tree: continue what is stopped, kill what is stuck.
