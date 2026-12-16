@@ -110,6 +110,8 @@ pub struct Ctx<'a> {
     pub timeline_span_ms: u64,
     /// The task graph's layout choice: empty or `auto`, `timeline`, `board`.
     pub graph_layout: String,
+    /// The folds of the task graph the owner opened (#2759).
+    pub graph_expanded: Vec<u64>,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
     /// Whether the viewer is the owner: the landing card offers a testing pause only to them.
@@ -313,6 +315,7 @@ impl<'a> Ctx<'a> {
             downloads_other: false,
             timeline_span_ms: 0,
             graph_layout: String::new(),
+            graph_expanded: vec![],
             projects: vec![],
             viewer_owner: false,
             wait_view: d.broker.wait_view(),
@@ -1549,10 +1552,11 @@ impl<'a> Ctx<'a> {
     fn section_of(&self, s: State, mut tasks: Vec<&Task>) -> SidebarSection {
         // Queued is the real queue: what the daemon would admit first is on
         // top (tasks that can go, then held/paused/not_before ones, each by
-        // `queued_rank`). Every other section has the task that entered it
+        // `blockers::AdmissionKey`). Every other section has the task that entered it
         // most recently on top, tasks that are not waiting above those that are.
         if s == State::Queued {
-            sort_queued(&mut tasks, |t| self.d.queued_rank(t));
+            let order = crate::blockers::QueueOrder::of(self.w);
+            sort_queued(&mut tasks, |t| order.key(t));
         } else {
             sort_unqueued(&mut tasks);
         }
