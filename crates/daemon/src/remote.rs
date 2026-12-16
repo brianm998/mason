@@ -7539,8 +7539,11 @@ mod tests {
         }
     }
 
+    /// Where every test's fake clock starts, in ms.
+    const CLOCK_START_MS: u64 = 1_000_000_000;
+
     fn clock() -> Arc<FakeClock> {
-        Arc::new(FakeClock(AtomicU64::new(1_000_000_000)))
+        Arc::new(FakeClock(AtomicU64::new(CLOCK_START_MS)))
     }
 
     fn token() {
@@ -8577,7 +8580,9 @@ mod tests {
         assert!(!hold_file(&holds, "late").exists());
     }
 
-    /// An adopted run: its ref pushed, its record saying it is out with run 4242, and its hold.
+    /// An adopted run: its ref pushed when the fake clock starts, its record saying it is out with
+    /// run 4242, and its hold. Pushed "now", not at 0: a record pushed at 0 reads as queued for
+    /// days, and the reaper cancels a run queued with no job past `QUEUED_NO_JOB_MS`.
     fn adopted(r: &Repo, logs: &Path, id: &str) -> (PathBuf, PathBuf) {
         let name = ref_name("proj", id);
         let sha = git_ok(&r.wt, &["rev-parse", "HEAD"]);
@@ -8591,6 +8596,7 @@ mod tests {
             sha,
             run_id: Some(4242),
             runs_on: "ubuntu-latest".into(),
+            pushed_ms: CLOCK_START_MS,
             ..Default::default()
         }
         .save(&rec);

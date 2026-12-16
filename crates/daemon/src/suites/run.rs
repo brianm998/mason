@@ -31,6 +31,8 @@ pub(super) struct Ran {
     pub(super) resumed: Option<String>,
     /// It ran on GitHub Actions, not here (#697): where, for the step's note.
     pub(super) ran_on: Option<String>,
+    /// Where it ran, as the run-time history names hosts: `github`, a node's id or `local`.
+    pub(super) host: String,
     /// What the runner said about how the command ended (GitHub runs), for the note of a red
     /// whose results file is missing.
     pub(super) step: Option<StepFacts>,
@@ -781,6 +783,7 @@ pub(super) fn off_machine_until_placed(
                         resumed: None,
                         step: None,
                         ran_on: None,
+                        host: "local".into(),
                     })
                 }
             }
@@ -968,6 +971,7 @@ pub(super) fn run_remote(
                 resumed: None,
                 step: None,
                 ran_on: None,
+                host: "local".into(),
             }),
             Some(rm::Outcome::Done(f)) => {
                 let ran = remote_ran(f, watch);
@@ -1122,7 +1126,8 @@ pub(super) fn run_on_node(
     };
     match outcome {
         Ok(rm::Outcome::Done(f)) => {
-            let ran = remote_ran(f, watch);
+            let mut ran = remote_ran(f, watch);
+            ran.host = nid.to_string();
             if let (Some(r), Some(w), true) = (run, watch, build.is_some() && ran.code == 0) {
                 d.progress_build_done(r, &w.name);
             }
@@ -1143,6 +1148,7 @@ pub(super) fn run_on_node(
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         })),
         Err(rm::Fail::Environmental(why)) => {
             tracing::warn!(run = %id, "{why}; not on this node");
@@ -1190,6 +1196,7 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
         resumed: None,
         step: Some(step),
         ran_on: Some(f.ran_on),
+        host: crate::placetimes::GITHUB.into(),
     }
 }
 
@@ -1438,6 +1445,7 @@ pub(super) fn run_hosted_once(
         resumed: None,
         step: None,
         ran_on: None,
+        host: "local".into(),
     })
 }
 
@@ -4839,6 +4847,7 @@ mod lossy_tests {
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         };
         (ran, dir)
     }
@@ -4896,6 +4905,7 @@ mod remote_tests {
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         }
     }
 

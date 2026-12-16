@@ -2510,6 +2510,12 @@ impl<'a> Ctx<'a> {
         let mut current_step = current_step(&entries, &views, waiting);
         if let Some(cur) = current_step.as_mut().filter(|_| open) {
             note_step(cur, b.id, &info.suites);
+            // A step that plans no suites still says what its waiting run waits for (#2770).
+            if cur.waiting.is_empty() {
+                if let Some(w) = info.suites.iter().find(|s| !s.waiting.is_empty()) {
+                    cur.waiting = w.waiting.clone();
+                }
+            }
         }
         // The round limit is landing's, known while the batch runs.
         let round_limit = if open {
@@ -5044,7 +5050,7 @@ mod batch_state_tests {
 
     // ---- s1444: the run's own progress ----
 
-    use crate::batch_progress::{assemble, Inputs, Live};
+    use crate::batch_progress::{assemble, BatchProgressInputs, Live};
     use crate::remote_runs::{Job, Seen};
     use crate::running::{Host, Kind, Run};
     use mason_core::progress::{Figure, Progress, SubProgress};
@@ -5117,13 +5123,14 @@ mod batch_state_tests {
     }
 
     fn live(run: Run, records: &[Progress], remote: &[Seen]) -> Live {
-        assemble(&Inputs {
+        assemble(&BatchProgressInputs {
             entered_ms: ENTERED,
             records,
             runs: &[run],
             remote,
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(3635),
             whole: &|_| Some(3635),
             groups: &[],
@@ -5278,13 +5285,14 @@ mod batch_state_tests {
     #[test]
     fn a_batch_waiting_for_a_slot_is_not_stuck() {
         let now = ENTERED + 45 * MIN;
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: ENTERED,
             records: &records(ENTERED, 0),
             runs: &[],
             remote: &[],
             node_waits: &[],
             slot_wait: Some("waiting for a compile slot".into()),
+            broker_waits: &[],
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],
