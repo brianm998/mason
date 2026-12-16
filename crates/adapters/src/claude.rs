@@ -902,6 +902,8 @@ pub struct ParseState {
     pub usage: Option<UsageSnapshot>,
     /// A refusal of the host's making seen on stderr or in command output (Codex only).
     pub refusal: Option<String>,
+    /// The `terminal_reason` of the result event (`api_error`, ...), when the CLI gave one.
+    pub terminal_reason: Option<String>,
     /// `CODEX_HOME` of the step's environment (Codex only); none: the process's, else `~/.codex`.
     pub codex_home: Option<PathBuf>,
     /// From the stream's own `apiKeySource`: a key means pay-per-token.
@@ -1656,6 +1658,7 @@ pub fn parse_line(line: &str, st: &mut ParseState) -> Vec<AgentEvent> {
                 st.usage = Some(snap.clone());
                 out.push(AgentEvent::Usage(snap));
             }
+            st.terminal_reason = v["terminal_reason"].as_str().map(String::from);
             st.result = Some(ResultInfo {
                 is_error: v["is_error"].as_bool().unwrap_or(false),
                 text: v["result"].as_str().unwrap_or_default().to_string(),
@@ -1690,6 +1693,55 @@ pub fn is_auth_failure(status: Option<u32>, text: &str) -> bool {
 /// Does this say the Console organization's prepaid credits are used up?
 pub fn is_credits_exhausted(text: &str) -> bool {
     text.to_lowercase().contains("credit balance is too low")
+}
+
+/// The start of a crash detail that says the conversation outgrew the model's context window.
+/// The daemon starts a fresh session with a brief on it; it is not a usage limit.
+pub const CONTEXT_OVERFLOW: &str = "context overflow";
+
+/// Does this say the prompt or conversation is too long for the model's context window?
+pub fn is_context_overflow(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "prompt is too long",
+        "context_length_exceeded",
+        "exceeds the context window",
+        "exceed context limit",
+        "context window exceeded",
+        "maximum context length",
+        "conversation is too long",
+        "input is too long",
+    ]
+    .iter()
+    .any(|m| t.contains(m))
+}
+
+/// Does this say the API could not be reached or did not answer in time? Wording of the CLI's
+/// own retry-exhausted results, which carry no status.
+pub fn is_connection_trouble(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("connection error")
+        || t.contains("request timed out")
+        || t.contains("socket hang up")
+        || t.contains("fetch failed")
+}
+
+/// Name resolution or routing failures: the daemon waits for the network on those (#1257)
+/// instead of holding the provider.
+fn is_unreachable_network(lower: &str) -> bool {
+    [
+        "can't reach the api server",
+        "unable to connect to api",
+        "check your internet or dns",
+        "enotfound",
+        "eai_again",
+        "enetunreach",
+        "ehostunreach",
+        "econnrefused",
+        "etimedout",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
 }
 
 /// Decide how an invocation ended, from its stream and exit.
@@ -1746,6 +1798,11 @@ pub fn final_outcome(
         };
     }
     let t = r.text.to_lowercase();
+    if is_context_overflow(&r.text) {
+        return Outcome::Crash {
+            detail: format!("{CONTEXT_OVERFLOW}: {}", clip(&r.text, 300)),
+        };
+    }
     if is_credits_exhausted(&r.text) {
         return Outcome::CreditsExhausted {
             detail: clip(&r.text, 300),
@@ -1761,7 +1818,10 @@ pub fn final_outcome(
             u.blocked.is_some() || u.windows.iter().any(|w| w.state == WindowState::Blocked)
         })
         || (t.contains("limit")
-            && (t.contains("usage") || t.contains("hit your") || t.contains("reached")));
+            && (t.contains("usage")
+                || t.contains("hit your")
+                || t.contains("limit reached")
+                || t.contains("reached your")));
     if limited {
         let resets_at = r
             .text
@@ -1783,7 +1843,14 @@ pub fn final_outcome(
             });
         return Outcome::UsageLimit { resets_at };
     }
+    let client_error = r
+        .api_error_status
+        .is_some_and(|s| (400..500).contains(&s) && s != 429);
     let down = r.api_error_status.is_some_and(|s| s >= 500)
+        || (!client_error
+            && ((st.terminal_reason.as_deref() == Some("api_error")
+                && !is_unreachable_network(&t))
+                || is_connection_trouble(&r.text)))
         || t.contains("overloaded")
         || t.contains("api error: 5")
         || t.contains("service unavailable");
@@ -2230,6 +2297,45 @@ mod tests {
         std::fs::write(&file, "CLAUDE_CODE_OAUTH_TOKEN=plan\n").unwrap();
         assert!(a.build_command(&spec, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthetic_connection_error_and_timeout_are_provider_down() {
+        for f in [
+            "synthetic_connection_error.jsonl",
+            "synthetic_request_timed_out.jsonl",
+        ] {
+            let (_, st) = parse(f);
+            assert!(
+                matches!(
+                    final_outcome(&st, false, Some(1), ""),
+                    Outcome::ProviderDown { .. }
+                ),
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_error_is_not_a_provider_outage_even_with_api_error_reason() {
+        let mut st = ParseState::default();
+        parse_line(
+            r#"{"type":"result","is_error":true,"api_error_status":404,"result":"model not found","terminal_reason":"api_error"}"#,
+            &mut st,
+        );
+        assert!(matches!(
+            final_outcome(&st, false, Some(1), ""),
+            Outcome::Crash { .. }
+        ));
+    }
+
+    #[test]
+    fn synthetic_context_overflow_is_a_crash_not_a_usage_hold() {
+        let (_, st) = parse("synthetic_context_overflow.jsonl");
+        match final_outcome(&st, false, Some(1), "") {
+            Outcome::Crash { detail } => assert!(detail.starts_with(CONTEXT_OVERFLOW), "{detail}"),
+            o => panic!("{o:?}"),
+        }
     }
 
     #[test]
