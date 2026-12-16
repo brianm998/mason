@@ -1,0 +1,3 @@
+# 2703: a rerun that selects nothing is an answer, not "unknown"
+
+A finished run (exit code 0, not cut off) that executed 0 tests for the asked names means no test has that name. Reading it as Unknown made the daemon run the whole suite again, bounded but costly and restarted by step retries. It now ends the suite red with a note, through the ordinary ladder; it is not counted base red, flaky or environmental. Runs that timed out, were signalled or stopped stay Unknown. Parser-synthetic cases are judged from the run that produced them. Touches protected `crates/daemon/src/suites.rs` (verdict logic): needs owner approval.

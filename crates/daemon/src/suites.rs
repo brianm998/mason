@@ -397,6 +397,44 @@ struct Ran {
 /// Whether the command ended by itself. A run cut off at the runner's limit, stopped at our time
 /// limit or killed by the stall watcher did not reach most of its tests, so its named failures
 /// never make it pass (decision 2437).
+/// Whether the command ended by itself with exit code 0: a run that executed no test then
+/// selected none, it did not fail to finish.
+fn ran_clean(ran: &Ran) -> bool {
+    ran.code == 0 && ran.signal == 0 && ran.stop == Stop::No && run_finished(ran)
+}
+
+/// A failed case the result parser adds itself (a world held, a world slot leaked): it is no
+/// test of the suite, so no `rerun` filter or base run can select it. It is judged from the run
+/// that produced it.
+fn is_synthetic_case(name: &str) -> bool {
+    name.starts_with("world_slot_hung::") || name.starts_with("world_slot_leak::")
+}
+
+/// The note for a red whose failing names no rerun can select, with the first lines of the
+/// output that produced them.
+fn not_selectable_note(suite: &str, names: &[String], output: &str) -> String {
+    let mut lines: Vec<&str> = output
+        .lines()
+        .filter(|l| {
+            l.contains("mason-world-hung")
+                || l.contains("mason-world-leak")
+                || names.iter().any(|n| {
+                    let leaf = n.rsplit("::").next().unwrap_or(n);
+                    !leaf.is_empty() && l.contains(leaf)
+                })
+        })
+        .take(5)
+        .collect();
+    if lines.is_empty() {
+        lines = output.lines().take(5).collect();
+    }
+    format!(
+        "`{suite}` is red: `{}` not selectable by the rerun (no test of that name ran in the rerun or on develop); the suite is not run again.\nFirst lines of the output that named them:\n{}\n",
+        names.join("`, `"),
+        lines.join("\n")
+    )
+}
+
 fn run_finished(ran: &Ran) -> bool {
     !ran.timed_out && ran.stalled.is_none() && !ran.step.as_ref().is_some_and(|s| s.cut)
 }
@@ -3735,7 +3773,7 @@ fn baseline_noted(
             return Some((failing, names));
         }
     }
-    let (failing, names, executed) = run_on_base(
+    let (failing, names, executed, _) = run_on_base(
         who,
         c_repo,
         def,
@@ -3763,7 +3801,8 @@ fn baseline_noted(
 }
 
 /// What a run at the base found: each failure with its error, every name seen, tests run.
-type BaseRun = (Vec<(String, String)>, Vec<String>, usize);
+/// The last is whether the run ended by itself with exit code 0 (not cut off, not signalled).
+type BaseRun = (Vec<(String, String)>, Vec<String>, usize, bool);
 
 /// Run `cmd` in a checkout of `base`: what failed, every name seen, and how many tests ran.
 /// `None` if the checkout, the run or its time limit did not give a result (a signal, a
@@ -3841,6 +3880,7 @@ fn run_on_base(
             failure_errors(&j.results, &j.output, &failed),
             j.results.names(),
             j.results.executed(),
+            ran_clean(&ran),
         ))
     })();
     env_down(who, def, suite, &wt, dev);
@@ -3982,6 +4022,10 @@ enum AtBase {
     Failing(Vec<(String, String)>),
     /// No run finished with the tests' names read.
     Unknown,
+    /// A run finished (exit code 0, not cut off) and its filter selected no test: develop has no
+    /// test of that name, so it says nothing of them. Not [`AtBase::Unknown`] (that is the
+    /// machine's fault and is run again): nothing a rerun could change.
+    NoneSelected,
 }
 
 /// Run only `tests` at `base`, with the suite's `rerun` command (`{tests}` filled in). A run
@@ -4005,11 +4049,14 @@ fn failing_at_base(
     );
     for _ in 0..2 {
         let tag = format!("t{}", now_ms());
-        if let Some((failing, _, executed)) =
+        if let Some((failing, _, executed, clean)) =
             run_on_base(who, c_repo, def, suite, base, lock, dev, &cmd, &tag)
         {
             if executed > 0 {
                 return AtBase::Failing(failing);
+            }
+            if clean {
+                return AtBase::NoneSelected;
             }
         }
     }
@@ -4640,15 +4687,30 @@ fn run_suite_observed(
                 let yielding = who.task.is_none()
                     && d.project_id_by_name(&who.project)
                         .map_or_else(|| d.landing.draining(), |p| d.landing.holds_batch_work(p));
-                let rerun = if failures.is_empty() || yielding {
+                // Cases the parser adds itself are no tests: they are judged from this run, never
+                // sent to the rerun or the base.
+                let selectable: Vec<String> = failures
+                    .iter()
+                    .filter(|f| !is_synthetic_case(f))
+                    .cloned()
+                    .collect();
+                let mut none_selected = false;
+                let rerun = if failures.is_empty() || yielding || selectable.is_empty() {
                     None
                 } else {
                     let from = now_ms();
-                    let r = rerun_failing(who, suite, cwd, failures, attempt, dev.as_ref());
+                    let r = rerun_failing(who, suite, cwd, &selectable, attempt, dev.as_ref());
                     note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                     match r {
-                        Rerun::Ran(v) => Some(v),
+                        Rerun::Ran(mut v) => {
+                            v.extend(failures.iter().filter(|f| is_synthetic_case(f)).cloned());
+                            Some(v)
+                        }
                         Rerun::Unclear => None,
+                        Rerun::NoneSelected => {
+                            none_selected = true;
+                            None
+                        }
                         Rerun::Gone => {
                             env_down(who, def, suite, cwd, dev.as_ref());
                             return SuiteRun::Gone;
@@ -4704,7 +4766,7 @@ fn run_suite_observed(
                             note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                             let still = match r {
                                 Rerun::Ran(v) => v,
-                                Rerun::Unclear => break,
+                                Rerun::Unclear | Rerun::NoneSelected => break,
                                 Rerun::Gone => {
                                     env_down(who, def, suite, cwd, dev.as_ref());
                                     return SuiteRun::Gone;
@@ -4737,6 +4799,37 @@ fn run_suite_observed(
                                 ));
                             }
                         }
+                    }
+                }
+                // Every failing name is one no runner can select: running the suite again would
+                // end the same way. End it red with a note (not a base red, not flaky, not the
+                // machine's), after asking develop once for a name the rerun found nothing for.
+                if !failures.is_empty() && !yielding && (selectable.is_empty() || none_selected) {
+                    let at_base = match (suite.rerun.as_deref(), who.trust_base, none_selected) {
+                        (Some(tpl), true, true) => failing_at_base(
+                            who,
+                            c_repo,
+                            def,
+                            suite,
+                            &tree.base,
+                            repo_lock,
+                            dev.as_ref(),
+                            tpl,
+                            &selectable,
+                        ),
+                        _ => AtBase::NoneSelected,
+                    };
+                    if matches!(at_base, AtBase::NoneSelected) {
+                        env_down(who, def, suite, cwd, dev.as_ref());
+                        if waiting {
+                            on_wait(None);
+                        }
+                        let note = not_selectable_note(&suite.name, failures, &j.output);
+                        return SuiteRun::Product {
+                            feedback: out(&note),
+                            red: None,
+                            failing: failures.to_vec(),
+                        };
                     }
                 }
                 // Baseline only when something still fails after a rerun.
@@ -4788,9 +4881,16 @@ fn run_suite_observed(
                     // Only the tests that failed, not the suite (#494).
                     let ask: Vec<String> = persistent
                         .iter()
-                        .filter(|t| !quarantined.contains(t) && !ledger_red.contains(t))
+                        .filter(|t| {
+                            !quarantined.contains(t)
+                                && !ledger_red.contains(t)
+                                && !is_synthetic_case(t)
+                        })
                         .cloned()
                         .collect();
+                    if ask.is_empty() {
+                        None
+                    } else {
                     match failing_at_base(
                         who,
                         c_repo,
@@ -4816,6 +4916,9 @@ fn run_suite_observed(
                             unknown_at_base = ask;
                             None
                         }
+                        // develop has no test of that name: nothing to excuse them by.
+                        AtBase::NoneSelected => None,
+                    }
                     }
                 } else {
                     baseline_noted(
@@ -5535,6 +5638,8 @@ enum Rerun {
     Ran(Vec<String>),
     /// It ran, or was stopped, and could not tell.
     Unclear,
+    /// It finished (exit code 0) and its filter selected no test: the names are not tests.
+    NoneSelected,
     /// The daemon is stopping or the task went away.
     Gone,
     /// It could not be run (infrastructure): nothing is known of the tests.
@@ -5637,8 +5742,13 @@ fn run_tests_alone_in(
     }
     let j = judge_ran_with(suite, &ran, cwd, who.plugin_parser(suite).as_deref());
     if j.results.executed() == 0 {
-        // It ran nothing, so it proved nothing: not flaky.
-        return Rerun::Unclear;
+        // It ran nothing, so it proved nothing: not flaky. When it finished cleanly, the filter
+        // selected nothing: the names cannot be rerun, which is an answer of its own.
+        return if ran_clean(&ran) && suite.rerun.is_some() {
+            Rerun::NoneSelected
+        } else {
+            Rerun::Unclear
+        };
     }
     if let Some(report) = report {
         report_passes(report, suite, &j.results);
@@ -15456,5 +15566,59 @@ mod infra_no_result_tests {
     fn a_rerun_that_did_not_run_is_not_a_list_of_failures() {
         assert_ne!(Rerun::Infra("x".into()), Rerun::Ran(vec![]));
         assert_ne!(Rerun::Infra("x".into()), Rerun::Unclear);
+    }
+}
+
+#[cfg(test)]
+mod not_selectable_tests {
+    use super::*;
+
+    fn ran(code: i32, timed_out: bool, stop: Stop) -> Ran {
+        Ran {
+            code,
+            signal: 0,
+            output: String::new(),
+            stop,
+            timed_out,
+            stalled: None,
+            ran_ms: None,
+            narrowed: false,
+            resumed: None,
+            step: None,
+            ran_on: None,
+        }
+    }
+
+    #[test]
+    fn parser_cases_are_synthetic_and_real_tests_are_not() {
+        assert!(is_synthetic_case("world_slot_hung::x"));
+        assert!(is_synthetic_case("world_slot_leak::a::b"));
+        assert!(!is_synthetic_case("a::world_slot_hung"));
+        assert!(!is_synthetic_case("hung::holder"));
+    }
+
+    #[test]
+    fn a_run_that_ended_by_itself_selected_nothing_but_a_cut_off_one_is_unknown() {
+        assert!(ran_clean(&ran(0, false, Stop::No)));
+        assert!(!ran_clean(&ran(101, false, Stop::No)));
+        assert!(!ran_clean(&ran(0, true, Stop::No)));
+        assert!(!ran_clean(&ran(0, false, Stop::Gone)));
+    }
+
+    #[test]
+    fn zero_selected_is_its_own_answer_not_unknown() {
+        assert_ne!(Rerun::NoneSelected, Rerun::Unclear);
+        assert!(!matches!(AtBase::NoneSelected, AtBase::Unknown));
+    }
+
+    #[test]
+    fn the_note_names_the_tests_and_quotes_the_line_that_produced_them() {
+        let out = "running 3 tests\nmason-world-hung hung::holder held a world\nok\n";
+        let n = not_selectable_note("cargo-workspace", &["world_slot_hung::hung::holder".into()], out);
+        assert!(n.contains("not selectable by the rerun"));
+        assert!(n.contains("no test of that name ran in the rerun or on develop"));
+        assert!(n.contains("world_slot_hung::hung::holder"));
+        assert!(n.contains("mason-world-hung hung::holder"));
+        assert!(!n.contains("running 3 tests"));
     }
 }
