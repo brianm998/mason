@@ -27,16 +27,16 @@ fn world() -> (Scratch, Arc<Daemon>) {
 
 fn failed(d: &Arc<Daemon>, reason: &str, cause: FailCause) -> TaskId {
     let t = file_task(d, "x");
-    fail_again(d, t, reason, cause);
-    t
-}
-
-fn fail_again(d: &Arc<Daemon>, t: TaskId, reason: &str, cause: FailCause) {
     d.emit(EventKind::Admitted {
         task: t,
         entry: None,
     })
     .unwrap();
+    fail_again(d, t, reason, cause);
+    t
+}
+
+fn fail_again(d: &Arc<Daemon>, t: TaskId, reason: &str, cause: FailCause) {
     d.emit(EventKind::StepFailed {
         task: t,
         reason: reason.into(),

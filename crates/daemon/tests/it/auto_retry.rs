@@ -64,7 +64,10 @@ fn failed_outside(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> bool {
 }
 
 #[test]
-fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
+fn an_identical_outside_failure_is_retried_once_and_the_second_stays_failed() {
+    // #2921: the second failure meets the same task head, base tip and signature, so another
+    // retry would fail the same way: no retry, the failed alert, and the task goes to recovery.
+    // That the retries go on when something changed is checked in `auto_retry_changed`.
     let s = Scratch::new("test -f hello.txt", happy_script());
     hook(&s, true);
     let d = start(&s);
@@ -82,25 +85,13 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
                 .count()
                 >= 2
     });
-    // Second retry.
+    // Nothing changed: it stays failed, and the usual alert is raised.
     settled(&d, t, 2);
     mason_daemon::autoretry::pass(&d);
-    assert_eq!(auto_retries(&d, t), 2);
-    wait_for("the third outside failure", 180, || {
-        failed_outside(&d, t)
-            && steps_run(&d, t)
-                .iter()
-                .filter(|s| s.as_str() == "land")
-                .count()
-                >= 3
-    });
-    // No retry is left in the window: it stays failed, and the usual alert is raised.
-    settled(&d, t, 3);
-    mason_daemon::autoretry::pass(&d);
-    assert_eq!(auto_retries(&d, t), 2);
+    assert_eq!(auto_retries(&d, t), 1);
     assert_eq!(state_of(&d, t), State::Failed);
     let (done, next) = mason_daemon::autoretry::status(&d, &task_of(&d, t)).unwrap();
-    assert_eq!((done, next), (2, None));
+    assert_eq!((done, next), (1, None));
     assert!(mason_daemon::attention::alerts_now(&d)
         .iter()
         .any(|a| a.0 == format!("failed:{}", t.0)));
