@@ -152,6 +152,9 @@ pub fn sanitized_env_for(
     set("MASON_STEP_KIND", spec.step.name().into());
     if let Some(s) = contract_sock {
         set("MASON_CONTRACT_SOCK", s.display().to_string());
+        if let Some(t) = spec.contract.as_ref().and_then(|c| c.token()) {
+            set("MASON_CONTRACT_TOKEN", t);
+        }
     }
     for (k, v) in &spec.env {
         set(k, v.clone());
@@ -463,11 +466,23 @@ impl ClaudeAdapter {
         }
         if let Some(s) = sock {
             env["MASON_CONTRACT_SOCK"] = json!(s.display().to_string());
+            if let Some(t) = spec.contract.as_ref().and_then(|c| c.token()) {
+                env["MASON_CONTRACT_TOKEN"] = json!(t);
+            }
         }
         let cfg = json!({"mcpServers": {"mason": {
             "command": self.mcp_bin.display().to_string(), "args": [], "env": env}}});
         let path = dir.join("mcp.json");
-        std::fs::write(&path, cfg.to_string()).map_err(AdapterError::Spawn)?;
+        // It holds the session's contract token: the owner alone reads it.
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        mason_platform::fs::owner_only(&mut o);
+        {
+            use std::io::Write;
+            let mut f = o.open(&path).map_err(AdapterError::Spawn)?;
+            f.write_all(cfg.to_string().as_bytes())
+                .map_err(AdapterError::Spawn)?;
+        }
         Ok(path)
     }
 

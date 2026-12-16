@@ -267,6 +267,26 @@ private extension View {
     }
 }
 
+extension View {
+    /// Allow on a pairing request opens the same sheet as Settings > Devices > "Pair a device…";
+    /// the code and QR show only here.
+    func pairSheet(model: MonitorModel) -> some View {
+        sheet(isPresented: Binding(get: { model.pairSheetRole != nil }, set: { if !$0 { model.closePairSheet() } })) {
+            PairSheet(model: model, close: { model.closePairSheet() }, startsAsViewer: model.pairSheetRole == "viewer")
+        }
+    }
+
+    /// The masond update's confirmation, shared by the desktop bar and the phone bar.
+    func daemonUpdateAlert(model: MonitorModel) -> some View {
+        alert("Update masond now?", isPresented: Binding(get: { model.confirmingDaemonUpdate }, set: { if !$0 { model.cancelDaemonUpdate() } })) {
+            Button("Update now") { model.confirmDaemonUpdate() }
+            Button("Keep waiting", role: .cancel) { model.cancelDaemonUpdate() }
+        } message: {
+            Text(BannersView.compactConfirm(model.daemonUpdateConfirm, listedIn: nil))
+        }
+    }
+}
+
 struct BannersView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
@@ -274,6 +294,9 @@ struct BannersView: View {
     var windowHeight: CGFloat = 800
     /// Called with the frames of the bar's parts (tests only).
     var onProbe: (([String: CGRect]) -> Void)?
+    /// The phone's full list: every row, no 3-row cap and no resize handle. The phone bar owns
+    /// the session sheets and the masond-update alert, so this mode leaves them out.
+    var fullList = false
     @State private var heights: [String: CGFloat] = [:]
     @State private var buttonWidth: CGFloat = 0
     /// The (i) popover of the masond update's advice is open.
@@ -281,22 +304,18 @@ struct BannersView: View {
     @State private var dragStart: CGFloat?
 
     var body: some View {
-        bar
-            .sessionSheets(model: model)
-            .sheet(isPresented: Binding(get: { model.pairSheetRole != nil }, set: { if !$0 { model.closePairSheet() } })) {
-                // Allow on a pairing request opens the same sheet as Settings > Devices > "Pair a
-                // device…"; the code and QR show only here.
-                PairSheet(model: model, close: { model.closePairSheet() }, startsAsViewer: model.pairSheetRole == "viewer")
-            }
-            .sheet(isPresented: Binding(get: { detailRow != nil }, set: { if !$0 { model.notificationDetailKey = nil } })) {
+        if fullList {
+            bar.sheet(isPresented: Binding(get: { detailRow != nil }, set: { if !$0 { model.notificationDetailKey = nil } })) {
                 if let row = detailRow { detailSheet(row) }
             }
-            .alert("Update masond now?", isPresented: Binding(get: { model.confirmingDaemonUpdate }, set: { if !$0 { model.cancelDaemonUpdate() } })) {
-                Button("Update now") { model.confirmDaemonUpdate() }
-                Button("Keep waiting", role: .cancel) { model.cancelDaemonUpdate() }
-            } message: {
-                Text(BannersView.compactConfirm(model.daemonUpdateConfirm, listedIn: nil))
-            }
+        } else {
+            bar.sessionSheets(model: model)
+                .pairSheet(model: model)
+                .sheet(isPresented: Binding(get: { detailRow != nil }, set: { if !$0 { model.notificationDetailKey = nil } })) {
+                    if let row = detailRow { detailSheet(row) }
+                }
+                .daemonUpdateAlert(model: model)
+        }
     }
 
     /// The row whose "?" dialog is open.
@@ -459,7 +478,7 @@ struct BannersView: View {
         let hidden = model.hiddenNotificationCount()
         return ZStack(alignment: .topTrailing) {
             Group {
-                if rows.count > MonitorModel.visibleNotificationRows {
+                if !fullList && rows.count > MonitorModel.visibleNotificationRows {
                     VStack(spacing: 0) {
                         ScrollView(.vertical) { stack(rows, hidden: hidden) }
                             .frame(height: scrollHeight(rows))

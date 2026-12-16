@@ -425,6 +425,31 @@ pub struct HeldBackRow {
     pub mates: String,
 }
 
+/// One entry of a batch into a landing step (`mason_core::landing_step`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchStepRow {
+    pub batch: u64,
+    /// The step's stable id: `forming`, `merging`, `lint`, ... `ended`.
+    pub step: String,
+    pub round: u64,
+    pub entered_at: u64,
+    /// `None` while the step is open.
+    pub left_at: Option<u64>,
+    /// `done`, `failed`, `interrupted`, `skipped`; for `ended`, how the batch ended.
+    pub outcome: String,
+}
+
+fn batch_step_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BatchStepRow> {
+    Ok(BatchStepRow {
+        batch: r.get::<_, i64>(0)? as u64,
+        step: r.get(1)?,
+        round: r.get::<_, i64>(2)? as u64,
+        entered_at: r.get::<_, i64>(3)? as u64,
+        left_at: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+        outcome: r.get(5)?,
+    })
+}
+
 /// What a batch in its first verification kept so a restarted daemon can reopen it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeRow {
@@ -566,6 +591,8 @@ pub struct TestingPause {
     pub tasks: Vec<u64>,
     pub ended_at: Option<u64>,
     pub end_reason: String,
+    /// The batch size landing forms at while the pause is on (#2812).
+    pub batch_size: u64,
 }
 
 impl TestingPause {
@@ -589,11 +616,12 @@ fn testing_pause_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TestingPause> {
         tasks: tasks.split(',').filter_map(|t| t.parse().ok()).collect(),
         ended_at: r.get::<_, Option<i64>>(9)?.map(|e| e as u64),
         end_reason: r.get(10)?,
+        batch_size: r.get::<_, i64>(11)?.max(1) as u64,
     })
 }
 
 const TESTING_PAUSE_COLS: &str = "id, project, started_by, reason, started_at, expires_at, scope, \
-     set_kind, tasks, ended_at, end_reason";
+     set_kind, tasks, ended_at, end_reason, batch_size";
 
 fn standing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingApproval> {
     Ok(StandingApproval {
@@ -4825,6 +4853,149 @@ impl Store {
         })
     }
 
+    // ---- landing steps (#2657) ----
+
+    /// Enter a landing step. The caller ends the one before it with [`Store::end_batch_step`].
+    pub fn add_batch_step(
+        &self,
+        batch: u64,
+        step: &str,
+        round: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let s = step.to_string();
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO batch_steps(batch, step, round, entered_at) VALUES (?1,?2,?3,?4)",
+                params![batch as i64, s, round as i64, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// End the batch's open step (there is at most one) with `outcome`. Returns the step that
+    /// was open and its round.
+    pub fn end_batch_step(
+        &self,
+        batch: u64,
+        outcome: &str,
+        now_ms: u64,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let o = outcome.to_string();
+        self.write(move |c| {
+            let open: Option<(String, i64)> = c
+                .query_row(
+                    "SELECT step, round FROM batch_steps WHERE batch=?1 AND left_at IS NULL
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![batch as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            c.execute(
+                "UPDATE batch_steps SET left_at=?3, outcome=?2 WHERE batch=?1 AND left_at IS NULL",
+                params![batch as i64, o, now_ms as i64],
+            )?;
+            Ok(open.map(|(s, r)| (s, r as u64)))
+        })
+    }
+
+    /// Record which of the batch's optional steps do not apply: `skipped` entries replace any
+    /// earlier ones, so a later round decides again.
+    pub fn set_batch_plan(
+        &self,
+        batch: u64,
+        round: u64,
+        skipped: &[&str],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let sk: Vec<String> = skipped.iter().map(|s| s.to_string()).collect();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM batch_steps WHERE batch=?1 AND outcome='skipped'",
+                params![batch as i64],
+            )?;
+            for s in sk {
+                c.execute(
+                    "INSERT INTO batch_steps(batch, step, round, entered_at, left_at, outcome)
+                     VALUES (?1,?2,?3,?4,?4,'skipped')",
+                    params![batch as i64, s, round as i64, now_ms as i64],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Every step entry of one batch, in the order they were made.
+    pub fn batch_steps(&self, batch: u64) -> Result<Vec<BatchStepRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT batch, step, round, entered_at, left_at, outcome FROM batch_steps
+                 WHERE batch = ?1 ORDER BY rowid",
+            )?;
+            let rows = st.query_map(params![batch as i64], batch_step_row)?;
+            rows.collect()
+        })
+    }
+
+    /// Every step entry of the project's newest `limit` batches, oldest first within a batch.
+    pub fn project_batch_steps(
+        &self,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<BatchStepRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT batch, step, round, entered_at, left_at, outcome FROM batch_steps
+                 WHERE batch IN (SELECT id FROM batches WHERE project = ?1 ORDER BY id DESC LIMIT ?2)
+                 ORDER BY batch, rowid",
+            )?;
+            let rows = st.query_map(params![p, limit], batch_step_row)?;
+            rows.collect()
+        })
+    }
+
+    /// The batches with a step open: a batch in its post-land tier has a finished row but is
+    /// still live.
+    pub fn batches_with_open_step(&self) -> Result<Vec<u64>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT batch FROM batch_steps WHERE left_at IS NULL ORDER BY batch",
+            )?;
+            let rows = st.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+            rows.collect()
+        })
+    }
+
+    /// The daemon left these batches: end their open step as interrupted and, for a batch that
+    /// is not coming back, enter `ended` with `ending`.
+    fn close_steps_in(
+        c: &rusqlite::Connection,
+        batch: u64,
+        ending: Option<&str>,
+        now_ms: u64,
+    ) -> rusqlite::Result<()> {
+        c.execute(
+            "UPDATE batch_steps SET left_at=?2, outcome='interrupted' WHERE batch=?1 AND left_at IS NULL",
+            params![batch as i64, now_ms as i64],
+        )?;
+        if let Some(e) = ending {
+            let has: i64 = c.query_row(
+                "SELECT COUNT(*) FROM batch_steps WHERE batch=?1 AND step='ended'",
+                params![batch as i64],
+                |r| r.get(0),
+            )?;
+            if has == 0 {
+                c.execute(
+                    "INSERT INTO batch_steps(batch, step, round, entered_at, left_at, outcome)
+                     VALUES (?1,'ended',(SELECT COALESCE(MAX(round),0) FROM batch_steps WHERE batch=?1),?2,?2,?3)",
+                    params![batch as i64, now_ms as i64, e],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Newest first.
     pub fn batches(&self, project: Option<&str>, limit: u32) -> Result<Vec<BatchRow>, StoreError> {
         let p = project.map(String::from);
@@ -5149,6 +5320,9 @@ impl Store {
                  WHERE project=?1 AND finished_at IS NULL",
                 params![p, now_ms as i64],
             )?;
+            for id in &ids {
+                Self::close_steps_in(c, *id, Some("abandoned"), now_ms)?;
+            }
             Ok(ids)
         })
     }
@@ -5292,11 +5466,14 @@ impl Store {
     pub fn abandon_batch(&self, id: u64, note: &str, now_ms: u64) -> Result<(), StoreError> {
         let n = note.to_string();
         self.write(move |c| {
-            c.execute(
+            let n = c.execute(
                 "UPDATE batches SET phase='abandoned', note=?2, finished_at=?3 WHERE id=?1 AND finished_at IS NULL",
                 params![id as i64, n, now_ms as i64],
-            )
-            .map(|_| ())
+            )?;
+            if n > 0 {
+                Self::close_steps_in(c, id, Some("abandoned"), now_ms)?;
+            }
+            Ok(())
         })
     }
 
@@ -5949,6 +6126,7 @@ impl Store {
         scope: &str,
         set_kind: &str,
         tasks: &[u64],
+        batch_size: u64,
     ) -> Result<u64, StoreError> {
         let (w, r, s, k) = (
             who.to_string(),
@@ -5963,9 +6141,9 @@ impl Store {
             .join(",");
         self.write(move |c| {
             c.execute(
-                "INSERT INTO testing_pauses(project, started_by, reason, started_at, expires_at, scope, set_kind, tasks)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![project as i64, w, r, now_ms as i64, expires_at as i64, s, k, ids],
+                "INSERT INTO testing_pauses(project, started_by, reason, started_at, expires_at, scope, set_kind, tasks, batch_size)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![project as i64, w, r, now_ms as i64, expires_at as i64, s, k, ids, batch_size as i64],
             )?;
             Ok(c.last_insert_rowid() as u64)
         })
@@ -7541,6 +7719,61 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()
+        })
+    }
+
+    /// The cached trial merges of waiting tasks against `base_tip`: `(head_a, head_b, files)`.
+    pub fn conflict_predictions(
+        &self,
+        base_tip: &str,
+    ) -> Result<Vec<(String, String, Vec<String>)>, StoreError> {
+        let base_tip = base_tip.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT head_a, head_b, files FROM conflict_predictions WHERE base_tip = ?1",
+            )?;
+            let rows = st.query_map(params![base_tip], |r| {
+                let files: String = r.get(2)?;
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    files.split_terminator('\0').map(String::from).collect(),
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Save one pass in a single transaction, including clean trials.
+    pub fn put_conflict_predictions(
+        &self,
+        base_tip: &str,
+        entries: Vec<(String, String, Vec<String>)>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let tip = base_tip.to_string();
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT OR REPLACE INTO conflict_predictions (head_a, head_b, base_tip, files, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (a, b, files) in entries {
+                    insert.execute(params![a, b, tip, files.join("\0"), now_ms as i64])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
+    /// Forget predictions older than `before_ms`.
+    pub fn prune_conflict_predictions(&self, before_ms: u64) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM conflict_predictions WHERE at < ?1",
+                params![before_ms as i64],
+            )
         })
     }
 
