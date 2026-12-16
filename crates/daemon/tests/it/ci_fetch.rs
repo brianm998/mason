@@ -71,7 +71,7 @@ impl Fake {
     }
 
     fn site(&self, file_max: u64, task_max: u64) -> Site {
-        Site {
+        cifiles::Site {
             gh: self.gh(),
             file_max,
             task_max,

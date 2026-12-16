@@ -55,7 +55,7 @@ impl Fake {
     }
 
     fn site(&self) -> Site {
-        Site {
+        cifiles::Site {
             gh: GitHub::new(
                 Arc::new(Curl::default()),
                 &format!("http://127.0.0.1:{}", self.port),
