@@ -164,6 +164,9 @@ pub struct DaemonConfig {
     pub move_after_ms: Option<u64>,
     /// Where Add Project looks for repositories (`[onboarding] roots` in `daemon.toml`).
     pub onboarding: OnboardingCfg,
+    /// Where `store.db` lives when it is not in the data directory (`[store] dir` in
+    /// `daemon.toml`, #2936). `None`: the data directory.
+    pub store_dir: Option<PathBuf>,
     /// The New Project session (`[newproject]` in `daemon.toml`, task 2113).
     pub newproject: NewProjectCfg,
     /// The commit of the runtime this process is (set when started from
@@ -1828,12 +1831,16 @@ impl DaemonConfig {
             second_stage: false,
             move_after_ms: None,
             onboarding: OnboardingCfg::default(),
+            store_dir: None,
             newproject: NewProjectCfg::default(),
         }
     }
 
     pub fn store_path(&self) -> PathBuf {
-        self.data_dir.join("store.db")
+        self.store_dir
+            .as_deref()
+            .unwrap_or(&self.data_dir)
+            .join("store.db")
     }
     /// Step hosts. Short on purpose: each host's socket lives under it.
     pub fn hosts_dir(&self) -> PathBuf {
@@ -3921,6 +3928,26 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
         Ok(out)
     } else {
         Err(errs)
+    }
+}
+
+/// `dir` from `[store]` in `daemon.toml`, if set: the directory that holds `store.db` (#2936).
+pub fn parse_store_dir(text: &str) -> Result<Option<PathBuf>, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    match doc.get("store").and_then(|d| d.get("dir")) {
+        None => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.trim().is_empty() => Ok(Some(PathBuf::from(s))),
+            _ => Err("daemon.toml: store.dir must be a non-empty path".to_string()),
+        },
+    }
+}
+
+pub fn load_store_dir(config_dir: &std::path::Path) -> Result<Option<PathBuf>, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_store_dir(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("daemon.toml: {e}")),
     }
 }
 
