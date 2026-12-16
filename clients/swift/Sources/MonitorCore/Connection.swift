@@ -254,6 +254,8 @@ public final class MonitorConnection {
         s.session = model.ownerSessionDialog ?? 0
         s.downloadsBy = model.downloadsBy
         s.downloadsOther = model.downloadsOther
+        // Only the graph page asks for its chosen layout; Home's mini graph always takes `auto`.
+        if case .graph = model.page { s.graphLayout = model.taskGraphLayout.rawValue }
         return s
     }
 
