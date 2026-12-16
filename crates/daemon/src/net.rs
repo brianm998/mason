@@ -189,7 +189,7 @@ pub fn network_blocked(output: &str, tests: &[String]) -> Vec<String> {
 
 /// Said by an agent CLI that could not reach its API: Node's error codes and the CLI's own
 /// wording. Looked for in the end reason of the run, never in what the agent wrote.
-const AGENT_UNREACHABLE: [&str; 9] = [
+const AGENT_UNREACHABLE: [&str; 11] = [
     "can't reach the api server",
     "unable to connect to api",
     "check your internet or dns",
@@ -199,6 +199,8 @@ const AGENT_UNREACHABLE: [&str; 9] = [
     "ehostunreach",
     "econnrefused",
     "etimedout",
+    "api error: connection error",
+    "request timed out",
 ];
 
 /// Whether an agent run ended because its API could not be reached (name resolution, no route,

@@ -267,6 +267,8 @@ pub struct StepReport {
     pub runs: Vec<RunUsage>,
     /// Efforts the provider refused and the adapter replaced: `(asked, used, detail)` (task 2793).
     pub effort_retries: Vec<(String, String, String)>,
+    /// Notes the adapter made about its launch, e.g. a dropped foreign model name (task 2961).
+    pub warnings: Vec<String>,
 }
 
 impl StepReport {
@@ -287,6 +289,7 @@ impl StepReport {
             elapsed_ms: 0,
             runs: vec![],
             effort_retries: vec![],
+            warnings: vec![],
         }
     }
 }
@@ -448,6 +451,7 @@ impl<'a> StepRunner<'a> {
                         r.usage = Some(u);
                     }
                     Some(AgentEvent::ApiRetry { .. }) => r.api_retries += 1,
+                    Some(AgentEvent::Warning(w)) => r.warnings.push(w),
                     Some(AgentEvent::EffortRetry {
                         asked,
                         used,

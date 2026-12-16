@@ -35,18 +35,18 @@ pub struct DaemonConfig {
     pub force_ttl: Duration,
     /// How long after a step run closes (and its hosts exited) the sweep leaves its host
     /// directories in `h/` before moving them to `t/<task>/hosts/` (default a day;
-    /// `MASON_HOST_GRACE_MS` sets it for the exit script).
+    /// the test config key `host_grace_ms` sets it for the exit script).
     pub host_grace: Duration,
     /// How long a step host may sit launching before `launch-frozen` is raised.
     pub launch_frozen: Duration,
     /// How many days moved host directories are kept before they are deleted (default 90;
     /// 0 keeps them for ever). `retention_days` in `[daemon]` of `daemon.toml`.
     pub retention_days: u64,
-    /// Where CPU use is read for the compile gate. `None`: `MASON_CPU_FILE`, else the OS.
+    /// Where CPU use is read for the compile gate. `None`: the test config's `cpu_file`, else the OS.
     pub cpu: Option<std::sync::Arc<dyn crate::cpu::CpuSource>>,
-    /// Where free disk is read for the disk floor. `None`: `MASON_DISK_FILE`, else the OS.
+    /// Where free disk is read for the disk floor. `None`: the test config's `disk_file`, else the OS.
     pub disk: Option<std::sync::Arc<dyn crate::disk::DiskSource>>,
-    /// How often the volume is read (`MASON_DISK_EVERY_MS` sets it for the exit script).
+    /// How often the volume is read (the test config key `disk_every_ms` sets it for the exit script).
     pub disk_every: Duration,
     pub heartbeat: Duration,
     /// How often the stall watcher reads a silent tree (`--watch-tick-ms` sets it for tests).
@@ -165,6 +165,9 @@ pub struct DaemonConfig {
     pub move_after_ms: Option<u64>,
     /// Where Add Project looks for repositories (`[onboarding] roots` in `daemon.toml`).
     pub onboarding: OnboardingCfg,
+    /// Where `store.db` lives when it is not in the data directory (`[store] dir` in
+    /// `daemon.toml`, #2936). `None`: the data directory.
+    pub store_dir: Option<PathBuf>,
     /// The New Project session (`[newproject]` in `daemon.toml`, task 2113).
     pub newproject: NewProjectCfg,
     /// The commit of the runtime this process is (set when started from
@@ -175,7 +178,7 @@ pub struct DaemonConfig {
     /// How long a start must live to be called healthy (and not a crash).
     pub healthy_after: Duration,
     /// Where the stage and exit-script numbers of ad-hoc tasks start (above the planned
-    /// stages). Read from `MASON_ADHOC_EXIT_START`; default 40.
+    /// stages). Read from the test config key `adhoc_exit_start`; default 40.
     pub adhoc_exit_start: u32,
     /// How often the detector cycle runs (Part 14: daily).
     pub introspect_interval: Duration,
@@ -1759,17 +1762,12 @@ impl DaemonConfig {
             debt_red_backoff: Duration::from_secs(24 * 3600),
             debt_red_stop: 3,
             force_ttl: Duration::from_secs(24 * 3600),
-            host_grace: std::env::var("MASON_HOST_GRACE_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
+            host_grace: crate::testcfg::num("host_grace_ms")
                 .map_or(Duration::from_secs(24 * 3600), Duration::from_millis),
-            launch_frozen: std::env::var("MASON_LAUNCH_FROZEN_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map_or(
-                    Duration::from_millis(crate::attention::LAUNCH_FROZEN_MS),
-                    Duration::from_millis,
-                ),
+            launch_frozen: crate::testcfg::num("launch_frozen_ms").map_or(
+                Duration::from_millis(crate::attention::LAUNCH_FROZEN_MS),
+                Duration::from_millis,
+            ),
             retention_days: DEFAULT_RETENTION_DAYS,
             heartbeat: Duration::from_secs(1),
             watch_tick: Duration::from_secs(5),
@@ -1819,9 +1817,7 @@ impl DaemonConfig {
             runtime_sha: None,
             exec_args: vec![],
             healthy_after: Duration::from_secs(30),
-            adhoc_exit_start: std::env::var("MASON_ADHOC_EXIT_START")
-                .ok()
-                .and_then(|v| v.parse().ok())
+            adhoc_exit_start: crate::testcfg::num("adhoc_exit_start")
                 .filter(|n| (1..=crate::numbers::EXIT_CEILING).contains(n))
                 .unwrap_or(crate::numbers::DEFAULT_ADHOC_START),
             introspect_interval: Duration::from_secs(24 * 3600),
@@ -1836,12 +1832,16 @@ impl DaemonConfig {
             second_stage: false,
             move_after_ms: None,
             onboarding: OnboardingCfg::default(),
+            store_dir: None,
             newproject: NewProjectCfg::default(),
         }
     }
 
     pub fn store_path(&self) -> PathBuf {
-        self.data_dir.join("store.db")
+        self.store_dir
+            .as_deref()
+            .unwrap_or(&self.data_dir)
+            .join("store.db")
     }
     /// Step hosts. Short on purpose: each host's socket lives under it.
     pub fn hosts_dir(&self) -> PathBuf {
@@ -2433,6 +2433,22 @@ pub struct SelfCfg {
     pub cooldown_h: u64,
     /// What a change to a protected file, or one that weakens a check, does at landing.
     pub holds: Holds,
+    /// Who judges a protected change first under `holds = "owner"` (#2939).
+    pub review: ReviewBy,
+    /// `[self] review_model`: an explicit model for the trust reviewer, instead of the `strong`
+    /// tier's.
+    pub review_model: Option<String>,
+}
+
+/// `[self] review`: who looks at a protected change before the owner is asked (#2939).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewBy {
+    /// A strong reviewing model judges it; the owner is asked only when it objects, is unsure
+    /// or cannot run. The default of a `[self]` project.
+    #[default]
+    Agent,
+    /// The owner is asked first, as before.
+    Owner,
 }
 
 /// `[self] holds`: who judges a change to MASON's own rules.
@@ -2489,6 +2505,20 @@ fn parse_self(id: &str, doc: &DocumentMut) -> Result<Option<SelfCfg>, String> {
                 ))
             }
         },
+        review: match t.get("review").and_then(|v| v.as_str()) {
+            None | Some("agent") => ReviewBy::Agent,
+            Some("owner") => ReviewBy::Owner,
+            Some(other) => {
+                return Err(format!(
+                    "{id}: `[self] review` must be \"agent\" or \"owner\", not {other:?}"
+                ))
+            }
+        },
+        review_model: t
+            .get("review_model")
+            .and_then(|v| v.as_str())
+            .filter(|m| !m.trim().is_empty())
+            .map(String::from),
     }))
 }
 
@@ -3509,6 +3539,39 @@ pub(crate) fn valid_id(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
+/// Lines for each model key of a project file that names another provider's model than the
+/// project's `provider`: `escalate_model`, `validate_model`, `diagnose_model`,
+/// `diagnose_repeat_model`, `model` and each entry of `ladder`. A warning only (task 2961).
+pub fn foreign_model_problems(id: &str, doc: &DocumentMut, provider: Provider) -> Vec<String> {
+    let mut names: Vec<(String, String)> = vec![];
+    for k in [
+        "escalate_model",
+        "validate_model",
+        "diagnose_model",
+        "diagnose_repeat_model",
+        "model",
+    ] {
+        if let Some(m) = doc.get(k).and_then(|v| v.as_str()) {
+            names.push((k.to_string(), m.to_string()));
+        }
+    }
+    if let Some(a) = doc.get("ladder").and_then(|v| v.as_array()) {
+        for m in a.iter().filter_map(|x| x.as_str()) {
+            names.push(("ladder".to_string(), m.to_string()));
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|(k, m)| {
+            let owner = mason_adapter_api::foreign_model(provider.name(), &m)?;
+            Some(format!(
+                "{id}: `{k}` is {m:?}, a {owner} model, but the project's provider is {}",
+                provider.name()
+            ))
+        })
+        .collect()
+}
+
 pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
     if !valid_id(id) {
         return Err(format!(
@@ -3538,6 +3601,9 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         }
     }
     let agent = parse_agent(id, &doc)?;
+    for line in foreign_model_problems(id, &doc, agent.provider) {
+        tracing::warn!("{line}");
+    }
     if agent.provider == Provider::Claude {
         let window = match doc.get("autocompact_window") {
             None => DEFAULT_AUTOCOMPACT_WINDOW,
@@ -3932,8 +3998,47 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
     }
 }
 
+/// `dir` from `[store]` in `daemon.toml`, if set: the directory that holds `store.db` (#2936).
+pub fn parse_store_dir(text: &str) -> Result<Option<PathBuf>, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    match doc.get("store").and_then(|d| d.get("dir")) {
+        None => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.trim().is_empty() => Ok(Some(PathBuf::from(s))),
+            _ => Err("daemon.toml: store.dir must be a non-empty path".to_string()),
+        },
+    }
+}
+
+pub fn load_store_dir(config_dir: &std::path::Path) -> Result<Option<PathBuf>, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_store_dir(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_model_of_another_provider_is_a_config_problem() {
+        let doc = |t: &str| t.parse::<DocumentMut>().unwrap();
+        let d = doc(
+            "escalate_model = \"opus\"\nvalidate_model = \"gpt-5-codex\"\nladder = [\"sonnet\", \"gpt-5\"]\n",
+        );
+        let on_codex = foreign_model_problems("p", &d, Provider::Codex);
+        assert_eq!(on_codex.len(), 2, "{on_codex:?}");
+        assert!(on_codex.iter().any(|l| l.contains("`escalate_model`")));
+        assert!(on_codex
+            .iter()
+            .any(|l| l.contains("`ladder`") && l.contains("sonnet")));
+        let on_claude = foreign_model_problems("p", &d, Provider::Claude);
+        assert_eq!(on_claude.len(), 2, "{on_claude:?}");
+        assert!(
+            foreign_model_problems("p", &doc("model = \"qwen\"\n"), Provider::Codex).is_empty()
+        );
+    }
+
     #[test]
     fn second_stage_is_off_unless_the_recovery_table_turns_it_on() {
         assert_eq!(parse_second_stage(""), Ok(false));
@@ -3982,6 +4087,17 @@ mod tests {
         assert_eq!(holds("holds = \"owner\"\n"), Holds::Owner);
         assert_eq!(holds("holds = \"review\"\n"), Holds::Review);
         assert_eq!(Holds::default(), Holds::Owner);
+    }
+
+    #[test]
+    fn a_self_section_reviews_by_agent_unless_it_says_owner() {
+        let base = "path = \"/r\"\nbase = \"develop\"\ntest = \"t\"\n[self]\n";
+        let rev = |extra: &str| {
+            parse_project("m", &format!("{base}{extra}")).map(|p| p.self_cfg.unwrap().review)
+        };
+        assert_eq!(rev(""), Ok(ReviewBy::Agent));
+        assert_eq!(rev("review = \"owner\"\n"), Ok(ReviewBy::Owner));
+        assert!(rev("review = \"x\"\n").is_err());
     }
 
     #[test]

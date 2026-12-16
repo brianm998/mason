@@ -16,7 +16,7 @@ const GATE: &str = "crates/testing/src/verdict.rs";
 fn world_owner() -> W {
     world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
-        &|_| "[self]\nholds = \"owner\"\n".to_string(),
+        &|_| "[self]\nholds = \"owner\"\nreview = \"owner\"\n".to_string(),
         &[
             ("crates/engine/tests/matrix.rs", MATRIX),
             ("crates/testing/src/verdict.rs", "// the verdict\n"),

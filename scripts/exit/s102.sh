@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s102 exit test: a disk reading below the floor reaches the owner. A real masond with
-# MASON_DISK_FILE holding 3 (GB, below the 20 GB floor):
+# a test config disk_file holding 3 (GB, below the 20 GB floor):
 #   1. `mason notify status` lists the disk route (monitor, sound, speech, push after 10 min);
 #   2. a client claiming over HTTP is handed one announcement of kind disk, with sound and speech.
 set -euo pipefail
@@ -9,11 +9,12 @@ cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s102.XXXXXX); pids=()
 cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }
 trap cleanup EXIT
-cargo build -q -p mason-daemon --bins -p mason-step-host --bins -p mason-adapters -p mason-pipeline --bins 2>/dev/null || cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config -p mason-daemon --bins -p mason-step-host --bins -p mason-adapters -p mason-pipeline --bins 2>/dev/null || cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
+. scripts/lib/test-config.sh
 d=$root/d; c=$root/c; mkdir -p "$c" "$d"
 echo 3 > "$root/disk"
-MASON_DISK_FILE="$root/disk" MASON_DISK_EVERY_MS=100 "$bin/masond" --port 0 --data-dir "$d" --config-dir "$c" \
+MASON_TEST_CONFIG="$(test_config disk_file="$root/disk" disk_every_ms=100)" "$bin/masond" --port 0 --data-dir "$d" --config-dir "$c" \
   --host-bin "$bin/step-host" --mcp-bin "$bin/mason-mcp" --heartbeat-ms 100 --sweep-ms 3600000 2>"$root/masond.log" &
 pids+=($!)
 m=("$bin/mason" --data-dir "$d" --config-dir "$c")

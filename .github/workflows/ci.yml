@@ -53,13 +53,37 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # A job-level block replaces the workflow's: `contents` stays for the checkout, `statuses`
+    # is for the `landed` step below.
+    permissions:
+      contents: read
+      statuses: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with: { fetch-depth: 0 }
+      # The landing batch posts `mason/lint` as a success on the commit it pushes to develop,
+      # after its own lint tier ran clean on exactly that commit (decision 2696). Then fmt,
+      # clippy and the SPDX check below would repeat that work and are skipped. Any other
+      # event, a missing, late or red status, or a failed read: `landed_lint` is false and
+      # every step runs.
+      - id: landed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          landed=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/develop ]; then
+            state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/status" \
+              --jq '[.statuses[] | select(.context == "mason/lint")] | first | .state' 2>/dev/null) || state=
+            if [ "$state" = success ]; then landed=true; fi
+          fi
+          echo "landed_lint=$landed" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: bash scripts/check-spdx.sh
+      - if: steps.landed.outputs.landed_lint != 'true'
+        run: cargo fmt --all --check
+      - if: steps.landed.outputs.landed_lint != 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - if: steps.landed.outputs.landed_lint != 'true'
+        run: bash scripts/check-spdx.sh
       # Every action is pinned to a commit SHA.
       - run: bash scripts/check-action-pins.sh
       # The two monitors stay in parity by machine check (Part 17).
@@ -190,14 +214,34 @@ jobs:
   # On push the repetition scripts run MASON_EXIT_REPEAT=2 times instead of 10-20 (the
   # full run keeps their own counts), and every script has a 900 s limit so a slow one
   # fails by name instead of the shard being cancelled at 60 minutes (decision 0661).
+  #
+  # The shard count follows the weights (#2898): `exit-plan` asks the runner how many shards keep
+  # each under 70 minutes of weight (at least 10, at most 40), and `exit-scripts` runs that many.
+  exit-plan:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: plan
+        run: |
+          n=$(MASON_EXIT_SHARDS_FOR=4200 bash scripts/run-exit-scripts.sh)
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+          echo "shards=[$(seq -s, 1 "$n")]" >> "$GITHUB_OUTPUT"
+          echo "exit scripts: $n shards"
+
   exit-scripts:
     if: github.event_name != 'push'
+    needs: exit-plan
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_runners || '256') }}
       matrix:
         os: [ubuntu-latest]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        shard: ${{ fromJSON(needs.exit-plan.outputs.shards) }}
     runs-on: ${{ matrix.os }}
     # The full run's repeat scripts (s170, s482, s497, s636, s773) take about 60 minutes of cargo time, so the job limit is 90.
     timeout-minutes: 90
@@ -206,7 +250,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash scripts/run-exit-scripts.sh
         env:
-          MASON_EXIT_SHARD: "${{ matrix.shard }}/10"
+          MASON_EXIT_SHARD: "${{ matrix.shard }}/${{ needs.exit-plan.outputs.count }}"
           # The workspace suite has a job of its own (above); exit scripts skip re-running it.
           MASON_TESTS_ALREADY_RAN: "1"
           # The monitors have jobs of their own (below); these are the Rust jobs.

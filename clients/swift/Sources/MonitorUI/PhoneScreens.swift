@@ -48,30 +48,3 @@ struct PhoneDetailScreen: View {
     }
 }
 
-/// "Sessions (all projects): 3 of 4 [-] 4 [+]" for a narrow screen: the words on one line, the
-/// buttons under them. It sends what the Mac's stepper sends (`MonitorModel.stepSessionLimit`).
-struct PhoneSessionStepper: View {
-    @Environment(\.theme) var theme
-    let model: MonitorModel
-
-    var body: some View {
-        let used = model.home?.sessionsUsed ?? 0
-        let limit = model.home?.sessionsLimit ?? 0
-        VStack(alignment: .leading, spacing: theme.spacingSmall) {
-            Text("Sessions (all projects): \(used) of \(limit)").font(theme.body())
-            HStack(spacing: theme.spacing) {
-                Button { model.stepSessionLimit(by: -1) } label: { Image(systemName: "minus") }
-                    .accessibilityLabel("Fewer sessions")
-                    .accessibilityIdentifier("sessions:decrease")
-                Text("\(limit)").font(theme.body(.semibold))
-                Button { model.stepSessionLimit(by: 1) } label: { Image(systemName: "plus") }
-                    .accessibilityLabel("More sessions")
-                    .accessibilityIdentifier("sessions:increase")
-            }
-            .buttonStyle(.bordered)
-            Text("Lowering the limit never stops anything running; it holds back new work until the count falls.")
-                .font(theme.small()).foregroundStyle(theme.muted)
-        }
-        .accessibilityIdentifier("sessions")
-    }
-}

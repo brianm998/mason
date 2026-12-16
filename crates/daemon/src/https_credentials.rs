@@ -228,6 +228,40 @@ fn https_projects(d: &crate::daemon::Daemon) -> Vec<(String, String, Option<Stri
         .collect()
 }
 
+/// Refresh only the reloaded project's helper result. An SSH remote needs no probe.
+pub fn refresh_project(d: &crate::daemon::Daemon, p: &crate::config::ProjectCfg) {
+    let key = crate::ssh_keys::alert_key(&p.id);
+    let url = p
+        .remote
+        .as_deref()
+        .and_then(|r| crate::ssh_keys::repo_remote_url(&p.path, r));
+    let Some(url) = url.filter(|u| u.starts_with("https://")) else {
+        LAST.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|a| a.0 != key);
+        return;
+    };
+    let config = d.cfg.data_dir.join("git").join("gitconfig");
+    let project = p.id.clone();
+    let helper = p.credential_helper.clone();
+    let _ = std::thread::Builder::new()
+        .name("credential-check".into())
+        .spawn(move || {
+            let alerts = evaluate(
+                &config,
+                &[Probe {
+                    project: &project,
+                    url: &url,
+                    helper: helper.as_deref(),
+                }],
+                None,
+            );
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            last.retain(|a| a.0 != key);
+            last.extend(alerts);
+        });
+}
+
 fn check_all(config: &Path, found: &[(String, String, Option<String>)]) {
     let probes: Vec<Probe> = found
         .iter()

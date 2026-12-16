@@ -89,8 +89,12 @@ pub struct Daemon {
     pub(crate) branch_files: Mutex<HashMap<TaskId, crate::file_hold::BranchFiles>>,
     /// The projects whose agent CLI cannot be started (see `agentbin`).
     pub(crate) agent_holds: crate::agentbin::Holds,
+    /// GitHub remotes switched by the owner, awaiting a successful SSH probe.
+    pub(crate) pending_ssh: Mutex<std::collections::HashSet<String>>,
     /// What the extensions' notices last said (see `notices`).
     pub(crate) notices: crate::notices::Notices,
+    /// The testing-pause suggestion's episodes (#2817).
+    pub(crate) pause_suggest: crate::testing_pause_suggest::Suggest,
     /// The known-red filers' storm brake and attention lines (task 2358).
     pub(crate) filer: crate::basecheck::FilerState,
     /// Tasks whose agent gave its session back to wait on a `run_check` (#765).
@@ -335,34 +339,32 @@ impl Daemon {
         }
 
         let rcfg = crate::sched::load_resource_cfg(&cfg.config_dir)?;
-        // `MASON_CPU_FILE` names a file holding the percentage: how tests and the
+        // the test config key `cpu_file` names a file holding the percentage: how tests and the
         // exit scripts drive the compile gate without load.
-        let cpu: Arc<dyn crate::cpu::CpuSource> =
-            match (&cfg.cpu, std::env::var_os("MASON_CPU_FILE")) {
-                (Some(c), _) => c.clone(),
-                (None, Some(f)) => Arc::new(crate::cpu::FileCpu(f.into())),
-                // The demo shows the same thing every run: the conformance check compares two
-                // demo daemons' views, and the machine's own reading differed between them.
-                (None, None) if demo => crate::cpu::FakeCpu::new(20),
-                (None, None) => crate::cpu::Sampler::start(),
-            };
+        let cpu: Arc<dyn crate::cpu::CpuSource> = match (&cfg.cpu, crate::testcfg::path("cpu_file"))
+        {
+            (Some(c), _) => c.clone(),
+            (None, Some(f)) => Arc::new(crate::cpu::FileCpu(f)),
+            // The demo shows the same thing every run: the conformance check compares two
+            // demo daemons' views, and the machine's own reading differed between them.
+            (None, None) if demo => crate::cpu::FakeCpu::new(20),
+            (None, None) => crate::cpu::Sampler::start(),
+        };
         let accounts = if demo {
             crate::demo::accounts()
         } else {
             crate::providers::load(&cfg.config_dir)?
         };
         crate::providers::check_llm_conflict(&accounts, &rcfg.llm)?;
-        // `MASON_DISK_FILE` names a file holding the free gigabytes: how tests and the exit
+        // the test config key `disk_file` names a file holding the free gigabytes: how tests and the exit
         // scripts drive the disk floor without touching the real disk.
         let disk: Arc<dyn crate::disk::DiskSource> =
-            match (&cfg.disk, std::env::var_os("MASON_DISK_FILE")) {
+            match (&cfg.disk, crate::testcfg::path("disk_file")) {
                 (Some(s), _) => s.clone(),
-                (None, Some(f)) => Arc::new(crate::disk::FileDisk(f.into())),
+                (None, Some(f)) => Arc::new(crate::disk::FileDisk(f)),
                 (None, None) => Arc::new(crate::disk::Statvfs),
             };
-        let disk_every = std::env::var("MASON_DISK_EVERY_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        let disk_every = crate::testcfg::num::<u64>("disk_every_ms")
             .map_or(cfg.disk_every, Duration::from_millis);
         let broker = crate::sched::Broker::new(
             cfg.data_dir.join("locks"),
@@ -380,9 +382,8 @@ impl Daemon {
         broker.set_epoch(epoch);
         broker.sweep_lease_markers(epoch);
         // Commands that kept running under their step hosts while the last daemon was away
-        // hold slots the old daemon's kernel locks no longer show (s589): count them before
-        // anything can be granted.
-        broker.adopt_hosts(&crate::hostedcheck::running_holds(&cfg.hosts_dir()));
+        // hold slots the old daemon's kernel locks no longer show (s589): they are counted
+        // (`adopt_hosts_with`, below, once the device locks exist) before anything is granted.
         // So do the GitHub runs a record says are still going (#700).
         broker.adopt_remote(&crate::remote::running_holds(&crate::remote::holds_dir(
             &cfg.hosts_dir(),
@@ -400,7 +401,7 @@ impl Daemon {
         let sample_disk = cfg.disk.is_none();
         // A daemon whose CPU reading is injected is a test's: like the sampler, the
         // disk probe would add one set of threads per daemon, to no use.
-        let measures_machine = cfg.cpu.is_none() && std::env::var_os("MASON_CPU_FILE").is_none();
+        let measures_machine = cfg.cpu.is_none() && crate::testcfg::path("cpu_file").is_none();
         // Started even when the gate is off, so the owner can turn it on while masond runs.
         if measures_machine {
             broker.set_stall(
@@ -415,6 +416,12 @@ impl Daemon {
             crate::config::load_targets(&cfg.config_dir)?,
             &cfg.data_dir.join("locks"),
         )?;
+        // The devices those commands are on are locked again: the old daemon's flocks went
+        // with it, and nobody else may be given the device while its command runs (#2399).
+        broker.adopt_hosts_with(
+            &crate::hostholds::running_holds(&cfg.hosts_dir()),
+            Some(targets.leases()),
+        );
         let registry: BTreeMap<ProjectId, &'static ProjectCfg> = projects
             .into_iter()
             .map(|(k, v)| (k, &*Box::leak(Box::new(v))))
@@ -437,7 +444,9 @@ impl Daemon {
             file_held: Mutex::default(),
             branch_files: Mutex::default(),
             agent_holds: Default::default(),
+            pending_ssh: Default::default(),
             notices: Default::default(),
+            pause_suggest: Default::default(),
             filer: Default::default(),
             parked: Mutex::default(),
             parked_at: Mutex::default(),
@@ -573,14 +582,14 @@ impl Daemon {
             crate::health::on_start(&d);
             // A daemon whose CPU reading is injected is a test's: it would add a
             // thread running `ps` every few seconds, to no use.
-            if d.cfg.cpu.is_none() && std::env::var_os("MASON_CPU_FILE").is_none()
+            if d.cfg.cpu.is_none() && crate::testcfg::path("cpu_file").is_none()
                 || std::env::var_os("MASON_PS_FILE").is_some()
             {
                 crate::cputasks::spawn(&d);
             }
             // The disk history reads the real disk, or the file a script names; a daemon
             // whose disk or CPU is injected in process is a test's and records by hand.
-            if sample_disk && (measures_machine || std::env::var_os("MASON_DISK_FILE").is_some()) {
+            if sample_disk && (measures_machine || crate::testcfg::path("disk_file").is_some()) {
                 crate::diskhistory::spawn(&d, history_disk);
             }
             crate::usage::spawn_probe(&d);
@@ -849,17 +858,22 @@ impl Daemon {
                     self.landing().clear(pid, "tracker");
                 }
             }
-            if changed
-                .iter()
-                .any(|k| k == "ssh_command" || k == "credential_helper")
-            {
-                crate::ssh_keys::apply_registrations(
-                    &self.cfg.data_dir,
-                    self.projects().values().copied(),
-                );
-                crate::https_credentials::spawn_refresh(self);
-            }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
+        }
+        // The repository's own remote is not part of the registration, so the credential look
+        // is repeated for every reload, changed file or not.
+        if changed
+            .iter()
+            .any(|k| k == "ssh_command" || k == "credential_helper")
+        {
+            crate::ssh_keys::apply_registrations(
+                &self.cfg.data_dir,
+                self.projects().values().copied(),
+            );
+            crate::https_credentials::spawn_refresh(self);
+        } else if let Some(p) = self.project(pid) {
+            crate::ssh_keys::recheck_credentials(p);
+            crate::https_credentials::refresh_project(self, p);
         }
         self.broker
             .set_landing_units(landing_units_of(self.projects().values().copied()));
@@ -2081,7 +2095,19 @@ impl Daemon {
     pub fn recover(self: &Arc<Self>) {
         if let Ok(w) = self.store.world() {
             let now = std::time::Instant::now();
+            // A command that kept running under its host through the restart is stopped at
+            // its limit even while its job waits in the queue for a lease (#2399).
+            let holds = crate::hostholds::running_holds(&self.cfg.hosts_dir());
             for r in w.step_runs.values().filter(|r| r.outcome.is_none()) {
+                for h in holds.iter().filter(|h| h.run == Some(r.id.0)) {
+                    if let Some(l) = h.limit_s {
+                        crate::jobs::watch_limit(
+                            &h.dir,
+                            Duration::from_secs(l),
+                            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        );
+                    }
+                }
                 self.recovered
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

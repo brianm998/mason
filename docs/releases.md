@@ -276,7 +276,7 @@ exit code to `success`, `failed`, `retry` or `blocked` (code 0 must mean `succes
 `[train.assets]`: `patterns` (expected file names, `{version}` `{build}` `{train}` allowed)
 `require_signed`, and `platforms`, a list of `{ glob, platform }` that overrides the platform
 guessed from an asset's name for the downloads views (`platform` is `macos`, `windows`, `linux`
-or `other`; an unknown name is refused). `[train.notes]`: `style` = `user-facing` or `changelog` (default).
+or `other`; an unknown name is refused). `[train.notes]`: `style` = `user-facing` or `changelog` (default); `footer` = a repository path of a Markdown file, read from the build's base commit and appended after a blank line to the notes MASON writes for the draft (first draft, every regeneration and every owner edit). `{version}`, `{build}` and `{tag}` are filled in. The recorded notes hold only the generated part, so the owner's edits never contain the footer and it cannot be doubled or lost. A footer file missing at the base commit fails the `releasable` step naming the path (`failed-before-upload`).
 
 ## Downloads totals and buckets (D3)
 

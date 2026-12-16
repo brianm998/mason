@@ -1,0 +1,1851 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Debts: skips, settling and paying what was owed.
+
+use super::*;
+
+pub(super) fn record_skip_debt(d: &Arc<Daemon>, c: &Ctx, suite: &str) -> Option<()> {
+    // The debt was recorded when the skip was requested; nothing to add.
+    let _ = (d, c, suite);
+    Some(())
+}
+
+/// Skip a suite or a whole step by force, now or ahead of time. The task's
+/// running suite is stopped within a moment, green lanes keep their results,
+/// the closing verdict is downgraded, and a debt is recorded. `tests:all` makes the
+/// task immune to testing: every check, suite and test tier is skipped for it until it lands.
+pub fn skip(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    scope: &str,
+    reason: &str,
+    owner: &str,
+    deferred: bool,
+) -> Result<u64, String> {
+    let w = d.world().map_err(|e| e.to_string())?;
+    let t = w.tasks.get(&task).ok_or("no such task")?;
+    let project = d.project(t.project).ok_or("no such project")?.id.clone();
+    if scope == ALL_TESTS {
+        if matches!(t.state, State::Landed | State::Canceled) {
+            return Err("the task is done; there is no testing left to skip".into());
+        }
+        if let Some(id) = immune(d, task) {
+            return Err(format!(
+                "the task is already immune to testing (debt #{id})"
+            ));
+        }
+        return d
+            .store
+            .add_debt(
+                task.0,
+                &project,
+                ALL_TESTS,
+                reason,
+                owner,
+                deferred,
+                now_ms(),
+            )
+            .map_err(|e| e.to_string());
+    }
+    let (kind, name) = scope
+        .split_once(':')
+        .ok_or("scope is `suite:NAME`, `step:NAME` or `tests:all`")?;
+    // A task that has not started yet is pinned to nothing (an empty hash), and
+    // `pinned_def("")` is the built-in graph: judge it by the project's current one instead
+    // (s1007 went red when its task was still queued at the skip).
+    let def = d
+        .pinned_def(&t.def)
+        .filter(|_| !t.def.is_empty())
+        .unwrap_or_else(|| d.current_def(t.project));
+    // A client that has no step name for the row (a task waiting in `base-red` shows none)
+    // leaves it empty: that means the task's test step.
+    let test_scope;
+    let (scope, name) = if kind == "step" && name.is_empty() {
+        let test = test_step_name(&def).ok_or("this project has no test step")?;
+        test_scope = format!("step:{test}");
+        (test_scope.as_str(), test)
+    } else {
+        (scope, name.to_string())
+    };
+    let name = name.as_str();
+    match kind {
+        "suite" if def.testing.suite(name).is_none() => {
+            return Err(format!("there is no suite `{name}`"))
+        }
+        "step" if def.step(name).is_none() => return Err(format!("there is no step `{name}`")),
+        "suite" | "step" => {}
+        _ => return Err("scope is `suite:NAME` or `step:NAME`".into()),
+    }
+    let scope = landing_scope(&def, t.state, scope);
+    // Only the Test step reads a step skip; a skip of any other step would be recorded and do
+    // nothing, so it is refused (s1007).
+    if let Some(("step", n)) = scope.split_once(':') {
+        if def
+            .step(n)
+            .is_none_or(|s| s.kind != mason_definition::StepType::Test)
+        {
+            return Err(format!(
+                "step `{n}` cannot be skipped: only the test step can. To get a task past \
+                 review use `mason task force` or `mason task land-now`"
+            ));
+        }
+    }
+    d.store
+        .add_debt(task.0, &project, &scope, reason, owner, deferred, now_ms())
+        .map_err(|e| e.to_string())
+}
+
+/// Whether an open debt skips a step that nothing reads a skip of (any step but the Test
+/// step), so it has no effect. Debts recorded before such skips were refused (s1007).
+pub fn skip_has_no_effect(d: &Arc<Daemon>, debt: &mason_store::DebtRow) -> bool {
+    let Some(("step", name)) = debt.scope.split_once(':') else {
+        return false;
+    };
+    if debt.status != "open" {
+        return false;
+    }
+    let Ok(w) = d.world() else {
+        return false;
+    };
+    let Some(t) = w.tasks.get(&TaskId(debt.task)) else {
+        return false;
+    };
+    let def = d
+        .pinned_def(&t.def)
+        .filter(|_| !t.def.is_empty())
+        .unwrap_or_else(|| d.current_def(t.project));
+    def.step(name)
+        .is_some_and(|s| s.kind != mason_definition::StepType::Test)
+}
+
+/// The scope a skip is recorded against. A task in landing is shown with its landing step, and
+/// the clients send that step's name, but what landing can honour is a skip of the Test step
+/// (`tests_skipped`, and a batch's verification, read `step:<Test step>`). So a `step:` scope
+/// that names a step other than the Test step is, for a task in landing, the Test step's.
+/// Every other scope stays as it was.
+pub fn landing_scope(def: &Definition, state: State, scope: &str) -> String {
+    let Some(("step", name)) = scope.split_once(':') else {
+        return scope.to_string();
+    };
+    let named_is_test = def
+        .step(name)
+        .is_some_and(|s| s.kind == mason_definition::StepType::Test);
+    match test_step_name(def) {
+        Some(test) if state == State::Landing && !named_is_test => format!("step:{test}"),
+        _ => scope.to_string(),
+    }
+}
+
+/// The suites a debt's scope names in `def`. Immunity (`tests:all`) owes the Test step's
+/// suites, or every suite when there is no Test step.
+///
+/// A force or an early Land now (`landing:force`, `landing:land_now`) skipped the landing tier
+/// and owes its suites: `tier` (the batch tier's suite names; empty when the project has none,
+/// then the Test step's suites).
+pub(super) fn debt_suites(def: &Definition, tier: &[String], scope: &str) -> Vec<Suite> {
+    if scope == ALL_TESTS {
+        return match test_step_name(def) {
+            Some(test) => debt_suites(def, tier, &format!("step:{test}")),
+            None => def.testing.suites.clone(),
+        };
+    }
+    let (kind, name) = scope.split_once(':').unwrap_or(("", ""));
+    match kind {
+        "landing" if matches!(name, "force" | "land_now") => {
+            if tier.is_empty() {
+                match test_step_name(def) {
+                    Some(test) => debt_suites(def, tier, &format!("step:{test}")),
+                    None => vec![],
+                }
+            } else {
+                tier.iter()
+                    .filter_map(|n| def.testing.suite(n).cloned())
+                    .collect()
+            }
+        }
+        "suite" => def.testing.suite(name).cloned().into_iter().collect(),
+        "step" => def
+            .step(name)
+            .map(|s| {
+                s.suites
+                    .iter()
+                    .filter_map(|n| def.testing.suite(n).cloned())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => vec![],
+    }
+}
+
+/// The task's last commit as the second parent of the oldest merge in `tip`'s history whose
+/// subject starts `Merge branch '<branch>'`; `None` when no such merge exists. For a task whose
+/// branch has been deleted, so its debt can still be proven landed and paid.
+pub(super) fn merged_branch_commit(
+    path: &std::path::Path,
+    branch: &str,
+    tip: &str,
+) -> Option<String> {
+    let subject = format!("Merge branch '{branch}'");
+    let out = git::run(
+        path,
+        &[
+            "log",
+            "--merges",
+            "--fixed-strings",
+            "--format=%H%x09%s",
+            &format!("--grep={subject}"),
+            tip,
+        ],
+    )
+    .ok()?;
+    let merge = out
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        // The closing quote keeps `t96` from matching `t966`.
+        .filter(|(_, s)| s.starts_with(&subject))
+        .map(|(h, _)| h.trim().to_string())
+        .next_back()?;
+    let second = git::run(path, &["rev-parse", &format!("{merge}^2")]).ok()?;
+    Some(second.trim().to_string())
+}
+
+/// The commit a debt's task landed, when the base branch `tip` contains it. Recorded on the
+/// debt the first time it is seen; `None` when the task's branch is gone or never landed, so a
+/// debt without proof of landing is never closed.
+pub(super) fn debt_landed(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+    tip: &str,
+) -> Option<String> {
+    let landed = if row.landed.is_empty() {
+        let branch = p.branch(row.task);
+        match git::run(
+            &p.path,
+            &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+        ) {
+            Ok(c) => c.trim().to_string(),
+            // The branch is deleted once its task lands; the merge on the base names it still.
+            Err(_) => merged_branch_commit(&p.path, &branch, tip)?,
+        }
+    } else {
+        row.landed.clone()
+    };
+    if !is_anc(&p.path, &landed, tip) {
+        return None;
+    }
+    if row.landed.is_empty() {
+        let _ = d.store.set_debt_landed(row.id, &landed);
+    }
+    Some(landed)
+}
+
+/// The part of a test's name that appears in source: the last `::` or `.` segment.
+pub(super) fn test_leaf(test: &str) -> &str {
+    let t = test.rsplit("::").next().unwrap_or(test);
+    t.rsplit('.').next().unwrap_or(t).trim()
+}
+
+/// Answers of settlement's git questions, kept by commit: a commit's ancestry and the diff of
+/// a merge never change, so a pass that finds nothing new starts no git. Only full 40-digit
+/// commit names are kept (a ref name moves). No verdict changes: only how often git is asked.
+pub(super) static SETTLE_MEMO: std::sync::Mutex<
+    Option<std::collections::HashMap<String, Option<String>>>,
+> = std::sync::Mutex::new(None);
+
+pub(super) fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `f()`, kept under `key` when `shas` are all full commit names.
+pub(super) fn memo(
+    key: String,
+    shas: &[&str],
+    f: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let keep = shas.iter().all(|s| is_sha(s));
+    let lock = || SETTLE_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if keep {
+        if let Some(v) = lock().get_or_insert_with(Default::default).get(&key) {
+            return v.clone();
+        }
+    }
+    let v = f();
+    if keep {
+        let mut g = lock();
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() > 20_000 {
+            m.clear();
+        }
+        m.insert(key, v.clone());
+    }
+    v
+}
+
+/// The base's tip commit, read from the ref files when they allow it, else by git.
+pub(super) fn base_tip(p: &crate::config::ProjectCfg) -> Option<String> {
+    crate::file_hold::read_ref(&p.path, &p.base_ref()).or_else(|| {
+        git::run(&p.path, &["rev-parse", &p.base_ref()])
+            .ok()
+            .map(|t| t.trim().to_string())
+    })
+}
+
+/// `git merge-base --is-ancestor`, answered from the ancestor set of `b` that one `git
+/// rev-list` listed ([`crate::anc`]); no git process per pair.
+pub(super) fn is_anc(repo: &std::path::Path, a: &str, b: &str) -> bool {
+    crate::anc::is_ancestor(repo, a, b)
+}
+
+/// The commit on the base's first-parent line that holds the task's commit `landed`: a merge
+/// (its first parent is the base before the task) or the task's own commit when fast-forwarded.
+/// `None` when the history cannot be read.
+pub(super) fn task_entry(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
+    memo(
+        format!("entry\0{}\0{landed}\0{tip}", p.path.display()),
+        &[landed, tip],
+        || task_entry_git(p, landed, tip),
+    )
+}
+
+pub(super) fn task_entry_git(
+    p: &crate::config::ProjectCfg,
+    landed: &str,
+    tip: &str,
+) -> Option<String> {
+    if landed == tip {
+        return Some(landed.to_string());
+    }
+    let range = format!("{landed}..{tip}");
+    let l = git::run(
+        &p.path,
+        &["rev-list", "--first-parent", "--ancestry-path", &range],
+    )
+    .ok()?;
+    Some(match l.lines().last().map(str::trim) {
+        // Only a merge that took the task's commit as its second parent is the entry;
+        // otherwise the task's commit is itself on the line (fast-forwarded).
+        Some(c)
+            if git::run(&p.path, &["rev-parse", &format!("{c}^2")])
+                .is_ok_and(|x| x.trim() == landed) =>
+        {
+            c.to_string()
+        }
+        _ => landed.to_string(),
+    })
+}
+
+/// The files the debt's own task changed, one path per line; `None` when they cannot be read.
+pub(super) fn task_files(p: &crate::config::ProjectCfg, landed: &str, tip: &str) -> Option<String> {
+    let entry = task_entry(p, landed, tip)?;
+    memo(
+        format!("files\0{}\0{entry}", p.path.display()),
+        &[&entry],
+        || {
+            git::run(
+                &p.path,
+                &["diff", "--name-only", &format!("{entry}^1"), &entry],
+            )
+            .ok()
+        },
+    )
+}
+
+/// Whether the debt's own task added or changed one of these tests: a line its diff against
+/// the base adds or removes names the test. Errs toward yes (an unreadable diff counts).
+pub(super) fn task_touched(
+    p: &crate::config::ProjectCfg,
+    landed: &str,
+    tip: &str,
+    skipped: &[String],
+) -> Option<String> {
+    let Some(entry) = task_entry(p, landed, tip) else {
+        return skipped.first().cloned();
+    };
+    let Some(diff) = memo(
+        format!("diff0\0{}\0{entry}", p.path.display()),
+        &[&entry],
+        || git::run(&p.path, &["diff", "-U0", &format!("{entry}^1"), &entry]).ok(),
+    ) else {
+        return skipped.first().cloned();
+    };
+    let changed: Vec<&str> = diff
+        .lines()
+        .filter(|l| {
+            (l.starts_with('+') && !l.starts_with("+++"))
+                || (l.starts_with('-') && !l.starts_with("---"))
+        })
+        .collect();
+    skipped
+        .iter()
+        .find(|t| {
+            let leaf = test_leaf(t);
+            !leaf.is_empty() && changed.iter().any(|l| l.contains(leaf))
+        })
+        .cloned()
+}
+
+/// How one suite stands for a debt, by any of the rules that settle it: a recorded green
+/// ([`suite_proof`]), the landing batch's whole run ([`batch_whole_proof`]) or a red that is
+/// not the task's ([`red_excuse`]).
+pub(super) fn suite_settled(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+    suite: &str,
+    landed: &str,
+    tip: &str,
+) -> Option<String> {
+    let moved = row
+        .reason
+        .strip_prefix(OWED_TO_FULL_TEST)
+        .unwrap_or(&row.reason)
+        .starts_with(MOVED_BASE_DEBT);
+    suite_proof(d, p, row, suite, landed, tip)
+        .or_else(|| {
+            (!moved)
+                .then(|| batch_whole_proof(d, p, row, suite, landed, tip))
+                .flatten()
+        })
+        .or_else(|| red_excuse(d, p, row, suite, landed, tip))
+}
+
+/// Whether `name` is a suite the definition no longer has. A definition with no suites at all
+/// is taken as unloaded, not as proof that the suite is gone.
+pub(super) fn suite_gone(def: &Definition, name: &str) -> bool {
+    !def.testing.suites.is_empty() && def.testing.suite(name).is_none()
+}
+
+/// Why an open debt can never matter, or `None` (s1619). Nothing is proven by it: the debt is
+/// closed with a `how` that starts `moot:`, apart from the proofs `settle_debts` writes.
+/// - A `step:` skip of a step other than the Test step has no effect (`skip_has_no_effect`).
+/// - The task was canceled and its commit was never seen on the base (`landed` empty, and the
+///   branch is neither an ancestor of the base tip nor named by a merge on it). A revived task
+///   is not canceled, so it is not moot; a skip acts only while its debt is open, so once this
+///   closes the debt a revived task is tested in full. A debt ever proven landed stays.
+pub(super) fn moot_reason(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+) -> Option<String> {
+    if skip_has_no_effect(d, row) {
+        let name = row.scope.strip_prefix("step:").unwrap_or(&row.scope);
+        return Some(format!(
+            "moot: `{name}` is not the test step, so skipping it had no effect"
+        ));
+    }
+    if !row.landed.is_empty() {
+        return None;
+    }
+    let canceled = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| t.state))
+        == Some(State::Canceled);
+    if !canceled {
+        return None;
+    }
+    let tip = base_tip(p)?;
+    if debt_landed(d, p, row, tip.trim()).is_some() {
+        return None;
+    }
+    Some(format!(
+        "moot: task #{} was canceled and its branch never merged into {}",
+        row.task, p.base
+    ))
+}
+
+/// Close every open debt whose suites (all of its step's, for a step) have been recorded
+/// green at a base that contains the commit its task landed. A green with known-red tests
+/// skipped counts too, unless the debt's own task touched a skipped test; the skipped tests
+/// are written in `how`. The proof is written on the debt. Returns how many were closed.
+pub fn settle_debts(d: &Arc<Daemon>) -> usize {
+    settle_debts_counting(d).0
+}
+
+/// What a debt's proof reads, as one number: the tip, the commit its task landed, its own
+/// record, and, per suite, the greens, the greens with skips, the red record, the known-red
+/// ledger and the landing batches' runs. `None` when a read failed (the debt is then looked at).
+pub(super) fn proof_inputs(
+    d: &Arc<Daemon>,
+    row: &mason_store::DebtRow,
+    suites: &[Suite],
+    tip: &str,
+    landed: &str,
+) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        tip,
+        landed,
+        &row.reason,
+        row.red_streak,
+        &row.red_tests,
+        row.attempts,
+        row.tried_at,
+    )
+        .hash(&mut h);
+    for s in suites {
+        s.name.hash(&mut h);
+        d.store
+            .suite_green_bases(&row.project, &s.name)
+            .ok()?
+            .hash(&mut h);
+        d.store
+            .suite_skip_green_bases(&row.project, &s.name)
+            .ok()?
+            .hash(&mut h);
+        d.store.suite_red(&row.project, &s.name).ok()?.hash(&mut h);
+        for k in crate::knownred::known_for(&d.store, &s.name) {
+            k.test.hash(&mut h);
+        }
+    }
+    d.store
+        .green_batch_runs_with(&row.project, row.task)
+        .ok()?
+        .hash(&mut h);
+    Some(h.finish())
+}
+
+pub(super) type SettleSeen = std::collections::HashMap<(usize, u64), (u64, std::time::Instant)>;
+
+/// The debts [`settle_debts_counting`] looked at, by daemon and debt, with the inputs of their
+/// last look that closed nothing and when it was. A debt whose inputs are the same is not
+/// looked at again until an hour has passed (the hour bounds what an input missed here could
+/// delay). Lost on a restart: the first pass looks at everything.
+pub(super) static SETTLE_SEEN: Mutex<Option<SettleSeen>> = Mutex::new(None);
+
+pub(super) const SETTLE_SEEN_FOR: Duration = Duration::from_secs(3600);
+
+/// [`settle_debts`], and how many open debts it skipped because nothing their proof reads
+/// changed since the last pass that found nothing to close.
+pub fn settle_debts_counting(d: &Arc<Daemon>) -> (usize, usize) {
+    single_flight_settle(Arc::as_ptr(d) as usize, || settle_pass(d))
+}
+
+/// Per daemon: (a pass is running, another was asked for meanwhile).
+static SETTLE_FLIGHT: Mutex<Option<std::collections::HashMap<usize, (bool, bool)>>> =
+    Mutex::new(None);
+
+/// One settling pass at a time per daemon: a call made while a pass runs only marks it dirty
+/// and returns (0, 0); the running pass goes round once more when it ends. Counts are the
+/// sums over the rounds this call ran.
+fn single_flight_settle(me: usize, pass: impl Fn() -> (usize, usize)) -> (usize, usize) {
+    fn state<R>(f: impl FnOnce(&mut (bool, bool)) -> R, me: usize) -> R {
+        let mut m = SETTLE_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        f(m.get_or_insert_with(Default::default)
+            .entry(me)
+            .or_default())
+    }
+    if state(
+        |s| {
+            let was = s.0;
+            if was {
+                s.1 = true;
+            } else {
+                s.0 = true;
+            }
+            was
+        },
+        me,
+    ) {
+        return (0, 0);
+    }
+    // A pass that panics still leaves the daemon idle.
+    struct Done(usize);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            // On a normal return the loop already went idle; clearing again here could undo
+            // a pass another call has started since.
+            if std::thread::panicking() {
+                state(|s| *s = (false, false), self.0);
+            }
+        }
+    }
+    let _done = Done(me);
+    let mut closed = 0;
+    loop {
+        let (c, skipped) = pass();
+        closed += c;
+        // Check for a rerun and go idle under one lock, so a call made in between is never
+        // lost.
+        let again = state(
+            |s| {
+                if s.1 {
+                    s.1 = false;
+                } else {
+                    *s = (false, false);
+                }
+                s.0
+            },
+            me,
+        );
+        if !again {
+            return (closed, skipped);
+        }
+    }
+}
+
+fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
+    let Ok(rows) = d.store.debts(None, true) else {
+        return (0, 0);
+    };
+    let me = Arc::as_ptr(d) as usize;
+    let open: std::collections::HashSet<u64> = rows.iter().map(|r| r.id).collect();
+    let (mut closed, mut skipped) = (0, 0);
+    for row in rows {
+        let Some(pid) = d.project_id_by_name(&row.project) else {
+            continue;
+        };
+        let Some(p) = d.project(pid).cloned() else {
+            continue;
+        };
+        if let Some(how) = moot_reason(d, &p, &row) {
+            if d.store.moot_debt(row.id, now_ms(), &how).unwrap_or(false) {
+                closed += 1;
+            }
+            continue;
+        }
+        let def = d.current_def(pid);
+        if let Some(name) = row.scope.strip_prefix("suite:") {
+            if suite_gone(&def, name) {
+                let how = format!(
+                    "suite `{name}` is no longer in the project's definition, so nothing can pay this debt"
+                );
+                if d.store.pay_debt(row.id, now_ms(), &how).unwrap_or(false) {
+                    closed += 1;
+                }
+                continue;
+            }
+        }
+        let suites = debt_suites(&def, &landing_tier(d, pid), &row.scope);
+        if suites.is_empty() {
+            continue;
+        }
+        let Some(tip) = base_tip(&p) else {
+            continue;
+        };
+        let Some(landed) = debt_landed(d, &p, &row, &tip) else {
+            continue;
+        };
+        let inputs = proof_inputs(d, &row, &suites, &tip, &landed);
+        let unchanged = inputs.is_some_and(|i| {
+            SETTLE_SEEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|m| m.get(&(me, row.id)))
+                .is_some_and(|(j, at)| *j == i && at.elapsed() < SETTLE_SEEN_FOR)
+        });
+        if unchanged {
+            skipped += 1;
+            continue;
+        }
+        let mut proofs = vec![];
+        for s in &suites {
+            match suite_settled(d, &p, &row, &s.name, &landed, &tip) {
+                Some(x) => proofs.push(x),
+                None => break,
+            }
+        }
+        if proofs.len() != suites.len() {
+            if let Some(i) = inputs {
+                SETTLE_SEEN
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(Default::default)
+                    .insert((me, row.id), (i, std::time::Instant::now()));
+            }
+        }
+        if proofs.len() == suites.len() {
+            let how = format!(
+                "{} (base holds the task's commit {})",
+                proofs.join("; "),
+                &landed[..landed.len().min(10)]
+            );
+            if d.store.pay_debt(row.id, now_ms(), &how).unwrap_or(false) {
+                closed += 1;
+                tracing::info!(debt = row.id, "debt settled: {how}");
+            }
+        }
+    }
+    if let Some(m) = SETTLE_SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        m.retain(|(who, id), _| *who != me || open.contains(id));
+    }
+    (closed, skipped)
+}
+
+/// Ask the debt-settle loop to look at the open debts: new greens were recorded.
+pub fn request_settle(d: &Daemon) {
+    d.debt_settle_wake.store(true, Ordering::SeqCst);
+}
+
+/// The least time between two passes of the debt-settle loop.
+pub(super) const SETTLE_GAP: Duration = Duration::from_secs(120);
+
+/// Settle the open debts on a thread of their own (s2700), after [`request_settle`]. The
+/// CI-watch thread records greens and moves on: with hundreds of debts a settling pass took
+/// half an hour there, and every project's CI freeze was set and lifted that late.
+pub fn spawn_debt_settle(d: &Arc<Daemon>) {
+    crate::bg::spawn_loop(d, "debt-settle", move |weak| {
+        crate::bg::sleep(Duration::from_millis(500));
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        if !d.debt_settle_wake.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+        let (closed, skipped) = settle_debts_counting(&d);
+        tracing::info!(closed, skipped, "debt-settle pass");
+        drop(d);
+        crate::bg::sleep(SETTLE_GAP);
+        true
+    });
+}
+
+/// The error of a payment that stopped waiting because its daemon is shutting down or its debt
+/// was closed by another path. The debt stays as it was; it is not marked tried.
+pub const PAY_CANCELLED: &str = "cancelled: the debt was closed or the daemon is shutting down";
+
+/// Whether a payment of `debt` should keep waiting: the daemon runs and the debt is still open.
+pub fn debt_wait_goes_on(d: &Daemon, debt: u64) -> bool {
+    if d.is_shutting_down() {
+        return false;
+    }
+    match d.store.debt(debt) {
+        Ok(row) => row.is_some_and(|x| x.status == "open"),
+        Err(_) => true,
+    }
+}
+
+/// A debt's suites run as at most `debt_units` shards; the shard lists are made from `shards`.
+pub(super) fn cap_debt_shards(suites: &mut [Suite], debt_units: u32) {
+    for s in suites.iter_mut() {
+        s.shards = s.shards.min(debt_units.max(1));
+    }
+}
+
+/// `[remote_runs] debt_units` when a project has no `[remote_runs]`.
+pub(super) const DEFAULT_DEBT_UNITS: u32 = crate::sched::DEFAULT_DEBT_CAP_UNITS;
+
+/// Hold what the definition's test step `uses` (`compile` and `test-suite` for MASON) while a
+/// debt runs, ranked in the debts band (behind all task work), so a payment queues like a
+/// test step and never runs beside a full set of them, nor ahead of any task (#835). Nothing to hold gives `Ok(None)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hold_for_debt(
+    d: &Arc<Daemon>,
+    def: &Definition,
+    project: &str,
+    task: TaskId,
+    debt: u64,
+    at: u64,
+    suite: Option<&Suite>,
+    debt_units: u32,
+    what: &str,
+    goes_on: &dyn Fn() -> bool,
+) -> Result<Option<crate::sched::Lease>, String> {
+    let Some(step) = def
+        .steps
+        .iter()
+        .find(|s| s.kind == mason_definition::StepType::Test)
+    else {
+        return Ok(None);
+    };
+    let needs = needs_of(&step.uses, None);
+    if !needs.exclusive && needs.amounts.is_empty() {
+        return Ok(None);
+    }
+    // A payment that runs on GitHub holds runner pool units, not this machine's slots (#761).
+    let mut _waiting = None;
+    // The units are those of the jobs the debt's suite starts (#818).
+    let pooled = match suite {
+        Some(s) => crate::remote::suite_pool_needs(d, project, Some(task), &needs, s, false),
+        None => crate::remote::pool_needs(d, project, &needs, Some(task)),
+    };
+    let needs = match pooled {
+        Some(n) => {
+            _waiting = Some(crate::remote_runs::waiting(
+                d,
+                task.0,
+                "debt payment",
+                &format!("debt #{}", task.0),
+            ));
+            n
+        }
+        None => needs,
+    };
+    // Debt payments together hold at most `debt_units` runner units: each asks for its `gha`
+    // units from the `gha-debt` pool too, which has that size.
+    let mut needs = needs;
+    if let Some(g) = needs.amounts.get(mason_scheduler::GHA).copied() {
+        d.broker
+            .set_pool_units(mason_scheduler::GHA_DEBT, debt_units);
+        needs
+            .amounts
+            .insert(mason_scheduler::GHA_DEBT.to_string(), g.min(debt_units));
+    }
+    if needs.amounts.keys().any(|n| n.starts_with("device:")) {
+        d.targets.declare_all(d);
+    }
+    for name in needs.amounts.keys() {
+        if !name.starts_with("llm:")
+            && !name.starts_with("device:")
+            && name != mason_scheduler::GHA_DEBT
+        {
+            d.broker
+                .declare(name, def.resources.get(name).copied().unwrap_or(1));
+        }
+    }
+    // The debts band: behind all task work, the landing band and every step, oldest first.
+    let rank = mason_scheduler::Rank::new(false, 0, 0, at, debt, false).debt();
+    // Beside: the task may still hold a step's own request (a debt paid by hand).
+    d.broker
+        .acquire_beside(
+            task,
+            &format!("{what} (behind task work)"),
+            rank,
+            needs,
+            goes_on,
+            &mut |_| {},
+        )
+        .map(Some)
+        .map_err(|_| PAY_CANCELLED.to_string())
+}
+
+/// The path-and-module words of red tests: every `::`, `.` or `/` segment but the last of each
+/// name, with `-` read as `_`, three characters or more.
+pub(super) fn red_modules(tests: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for t in tests {
+        let segs: Vec<&str> = t.split(['/', '.']).flat_map(|x| x.split("::")).collect();
+        for seg in segs.iter().take(segs.len().saturating_sub(1)) {
+            let seg = seg.trim().replace('-', "_");
+            if seg.len() >= 3 && !out.contains(&seg) {
+                out.push(seg);
+            }
+        }
+    }
+    out
+}
+
+/// Whether a file in `files` (one path per line) has a path component, extension off, named
+/// like one of the `modules`.
+pub(super) fn touches_modules(files: &str, modules: &[String]) -> bool {
+    files.lines().any(|f| {
+        f.split(['/', '.'])
+            .map(|c| c.replace('-', "_"))
+            .any(|c| modules.contains(&c))
+    })
+}
+
+/// Whether the suite's last red record keeps it from running for debts at `tip`: yes at the
+/// base it was red at; at a later one only until a landing touched a module of the red tests or
+/// `debt_red_backoff` has passed (#774).
+pub(super) fn red_blocks(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    suite: &str,
+    tip: &str,
+    now: u64,
+) -> bool {
+    let Ok(Some((base, tests, at))) = d.store.suite_red(&p.id, suite) else {
+        return false;
+    };
+    if now.saturating_sub(at) >= d.cfg.debt_red_backoff.as_millis() as u64 {
+        return false;
+    }
+    if base == tip {
+        return true;
+    }
+    let modules = red_modules(&tests);
+    if modules.is_empty() {
+        return true;
+    }
+    match git::run(&p.path, &["diff", "--name-only", &base, tip]) {
+        Ok(files) => !touches_modules(&files, &modules),
+        // A base that cannot be compared with is no reason to hold the suite back.
+        Err(_) => false,
+    }
+}
+
+/// Mark every open debt of the project that needs `suite` as tried: the suite was red on
+/// `tests` (empty: the red named none). A debt whose last `debt_red_stop` runs failed on the
+/// same tests stops being retried (#2359); `stuck_debts` raises the one attention line.
+pub fn mark_tried_covering(d: &Arc<Daemon>, project: &str, suite: &str, tests: &[String]) {
+    let Some(pid) = d.project_id_by_name(project) else {
+        return;
+    };
+    let (def, tier) = (d.current_def(pid), landing_tier(d, pid));
+    for row in d.store.debts(None, true).unwrap_or_default() {
+        if row.project == project
+            && !row.scope.starts_with("ci:")
+            && debt_suites(&def, &tier, &row.scope)
+                .iter()
+                .any(|s| s.name == suite)
+        {
+            let streak = d.store.debt_red_run(row.id, now_ms(), tests).unwrap_or(0);
+            let stop = u64::from(d.cfg.debt_red_stop);
+            if stop > 0 && streak >= stop {
+                let _ = d.store.set_debt_stuck(row.id, now_ms());
+            }
+        }
+    }
+}
+
+/// The open debts the idle pass stopped retrying, as one attention text: the debts and the
+/// tests they keep failing on. `None` when there are none.
+pub fn stuck_debts_text(d: &Daemon) -> Option<String> {
+    let rows: Vec<_> = d
+        .store
+        .debts(None, true)
+        .ok()?
+        .into_iter()
+        .filter(|r| r.stuck_at > 0)
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let mut tests: Vec<String> = rows
+        .iter()
+        .flat_map(|r| r.red_tests.lines().map(str::to_string))
+        .collect();
+    tests.sort();
+    tests.dedup();
+    let more = |n: usize, shown: usize| {
+        if n > shown {
+            format!(" and {} more", n - shown)
+        } else {
+            String::new()
+        }
+    };
+    let ids: Vec<String> = rows.iter().take(15).map(|r| format!("#{}", r.id)).collect();
+    Some(format!(
+        "{} skip debt(s) stopped retrying after {} red runs on the same tests: debts {}{}; tests {}{}",
+        rows.len(),
+        d.cfg.debt_red_stop,
+        ids.join(", "),
+        more(rows.len(), 15),
+        tests.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
+        more(tests.len(), 8)
+    ))
+}
+
+/// Whether the project's runs go to GitHub (a node uses no `gha` unit) and the `gha` pool has no idle unit: a debt run
+/// then waits for the next pass instead of queueing behind every task.
+pub(super) fn gha_full(d: &Arc<Daemon>, project: &str) -> bool {
+    matches!(
+        crate::remote::executor_global(d, project),
+        crate::remote::Executor::GitHub { .. }
+    ) && d
+        .broker
+        .limit("gha")
+        .is_some_and(|l| d.broker.used("gha") >= l)
+}
+
+/// One thing the idle pass may run: a debt to run it for, and which suite of its scope (`None`
+/// for a CI debt, which runs as a whole).
+pub(super) struct Pick {
+    pub(super) row: mason_store::DebtRow,
+    pub(super) suite: Option<String>,
+    pub(super) tip: String,
+}
+
+/// The next suite some open debt needs and that may run now, or `None`. A suite is needed when
+/// a landed debt's scope names it and no proof of it is recorded; it may run when it has not run
+/// in this pass at this tip and its red record (if any) does not hold it back.
+pub(super) fn next_pick(
+    d: &Arc<Daemon>,
+    ran: &[(String, String, String)],
+) -> Option<Result<Pick, ()>> {
+    let rows = d.store.debts(None, true).ok()?;
+    let now = now_ms();
+    for row in rows {
+        // The idle pass gave up on it after repeated reds on the same tests (#2359).
+        if row.stuck_at > 0 {
+            continue;
+        }
+        let Some(pid) = d.project_id_by_name(&row.project) else {
+            continue;
+        };
+        let Some(p) = d.project(pid).cloned() else {
+            continue;
+        };
+        let Some(tip) = base_tip(&p) else {
+            continue;
+        };
+        let Some(landed) = debt_landed(d, &p, &row, &tip) else {
+            continue;
+        };
+        if row.scope.starts_with("ci:") {
+            let key = (row.project.clone(), tip.clone(), row.scope.clone());
+            // A CI debt that was tried and failed is tried again after the backoff, as a
+            // suite debt is (s1619).
+            let backoff = d.cfg.debt_red_backoff.as_millis() as u64;
+            let due = row.tried_at == 0 || now.saturating_sub(row.tried_at) >= backoff;
+            if due && !ran.contains(&key) {
+                return Some(Ok(Pick {
+                    row,
+                    suite: None,
+                    tip,
+                }));
+            }
+            continue;
+        }
+        let backoff = d.cfg.debt_red_backoff.as_millis() as u64;
+        for s in debt_suites(&d.current_def(pid), &landing_tier(d, pid), &row.scope) {
+            if suite_settled(d, &p, &row, &s.name, &landed, &tip).is_some() {
+                continue;
+            }
+            let key = (row.project.clone(), tip.clone(), s.name.clone());
+            if ran.contains(&key) {
+                continue;
+            }
+            let allowed = match d.store.suite_red(&p.id, &s.name) {
+                Ok(Some(_)) => !red_blocks(d, &p, &s.name, &tip, now),
+                // No red on record: a debt that was tried waits out the backoff.
+                _ => row.tried_at == 0 || now.saturating_sub(row.tried_at) >= backoff,
+            };
+            if !allowed {
+                continue;
+            }
+            if gha_full(d, &row.project) {
+                return Some(Err(()));
+            }
+            return Some(Ok(Pick {
+                suite: Some(s.name.clone()),
+                row,
+                tip,
+            }));
+        }
+    }
+    None
+}
+
+/// The id of the debt the idle pass would run next (and which suite of its scope, `None` for a
+/// CI debt), without running it. For tests of what is due and what waits out the backoff.
+pub fn next_due_debt(d: &Arc<Daemon>) -> Option<(u64, Option<String>)> {
+    match next_pick(d, &[])? {
+        Ok(p) => Some((p.row.id, p.suite)),
+        Err(()) => None,
+    }
+}
+
+/// Run the suites that open debts need, one at a time, as work below every task: only while the
+/// compile queue is empty and a slot is free (and, with remote on, the `gha` pool has an idle
+/// unit). The pass picks suites, not debts (#774): each suite runs at most once per base tip
+/// however many debts of whatever scope need it, [`settle_debts`] then closes every debt the
+/// recorded green covers, and a suite that was red is not run again until a landing touched a
+/// module of its red tests or `debt_red_backoff` passed. Only debts whose task landed count.
+pub fn run_idle_debts(d: &Arc<Daemon>) {
+    if d.idle_run.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    struct Reset(Arc<Daemon>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            self.0.idle_run.store(false, Ordering::SeqCst);
+        }
+    }
+    let _reset = Reset(d.clone());
+    // (project, tip, suite or CI scope) already run in this pass.
+    let mut ran: Vec<(String, String, String)> = vec![];
+    loop {
+        settle_debts(d);
+        let c = d.broker.compilation();
+        // A limit of 0 means no `compile` pool is declared: nothing to wait for.
+        if !c.pending.is_empty() || (c.limit > 0 && c.used >= c.limit) {
+            return;
+        }
+        // Debt payments go to GitHub only when nothing else waits for a runner (#766).
+        if d.broker.gha_waiting() > 0 {
+            return;
+        }
+        let Some(Ok(pick)) = next_pick(d, &ran) else {
+            return;
+        };
+        let (row, tip) = (pick.row, pick.tip);
+        let unit = pick.suite.clone().unwrap_or_else(|| row.scope.clone());
+        ran.push((row.project.clone(), tip, unit.clone()));
+        let started = now_ms();
+        match pay_with(d, row.id, pick.suite.as_deref()) {
+            Ok(m) => tracing::info!(debt = row.id, "idle run: {m}"),
+            Err(e) if e == PAY_CANCELLED || e == PAY_YIELDED => {
+                tracing::info!(debt = row.id, "idle run: {e}");
+                if d.is_shutting_down() || e == PAY_YIELDED {
+                    return;
+                }
+            }
+            Err(e) => {
+                if pick.suite.is_some() {
+                    // The tests this run found red; a record older than the run is not its.
+                    let tests = match d.store.suite_red(&row.project, &unit) {
+                        Ok(Some((_, t, at))) if at >= started => t,
+                        _ => vec![],
+                    };
+                    mark_tried_covering(d, &row.project, &unit, &tests);
+                } else {
+                    let _ = d.store.debt_tried(row.id, now_ms());
+                }
+                tracing::warn!(debt = row.id, "idle run: {e}");
+            }
+        }
+    }
+}
+
+/// `*` matches any run of characters; everything else matches itself.
+pub(super) fn glob_match(pat: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == text;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !text.starts_with(first) || text.len() < first.len() + last.len() || !text.ends_with(last) {
+        return false;
+    }
+    let mut at = first.len();
+    let end = text.len() - last.len();
+    for mid in &parts[1..parts.len() - 1] {
+        match text[at..end].find(mid) {
+            Some(i) => at += i + mid.len(),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Look at the open debts once an hour (`debt_interval`), the first time soon after start.
+pub fn spawn_debts(d: &Arc<Daemon>) {
+    let every = d.cfg.debt_interval;
+    // A zero interval turns the idle pass off (a test that pays by hand).
+    if every.is_zero() {
+        return;
+    }
+    let mut first = true;
+    crate::bg::spawn_loop(d, "debts", move |weak| {
+        crate::bg::sleep(if first {
+            every.min(Duration::from_secs(60))
+        } else {
+            every
+        });
+        first = false;
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        run_idle_debts(&d);
+        true
+    });
+}
+
+/// Pay a debt by running the skipped suite on the base branch's tip. Green
+/// pays it; red leaves it open and says why.
+/// The debts a run is paying now, for the landing view's debt state (#1568).
+pub(super) static PAYING: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a run is paying this debt now.
+pub fn debt_running(id: u64) -> bool {
+    PAYING.lock().is_ok_and(|g| g.contains(&id))
+}
+
+/// Marks a debt as being paid until dropped.
+pub(super) struct Paying(u64);
+
+impl Paying {
+    fn mark(id: u64) -> Paying {
+        if let Ok(mut g) = PAYING.lock() {
+            g.insert(id);
+        }
+        Paying(id)
+    }
+}
+
+impl Drop for Paying {
+    fn drop(&mut self) {
+        if let Ok(mut g) = PAYING.lock() {
+            g.remove(&self.0);
+        }
+    }
+}
+
+/// The error of a payment whose run was stopped to let waiting work through: not a result, the
+/// debt stays open and is not marked tried.
+pub const PAY_YIELDED: &str = "stopped to let waiting work through; the debt stays open";
+
+/// A debt payment's or ledger re-run's stop flag, by the id prefix of its runs.
+pub(super) struct YieldEntry {
+    pub(super) prefix: String,
+    pub(super) debt: u64,
+    pub(super) flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(super) static YIELDABLE: std::sync::Mutex<Vec<YieldEntry>> = std::sync::Mutex::new(Vec::new());
+
+/// Debts whose run was stopped for waiting work, and what it gave way to, until they run again.
+pub(super) static YIELDED: std::sync::Mutex<std::collections::BTreeMap<u64, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Registers the stop flag of a run's debt until dropped.
+pub(super) struct Yieldable(String);
+
+impl Yieldable {
+    pub(super) fn new(prefix: &str, debt: u64) -> (Yieldable, Arc<std::sync::atomic::AtomicBool>) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut g) = YIELDABLE.lock() {
+            g.push(YieldEntry {
+                prefix: format!("{prefix}-"),
+                debt,
+                flag: flag.clone(),
+            });
+        }
+        if debt > 0 {
+            if let Ok(mut g) = YIELDED.lock() {
+                g.remove(&debt);
+            }
+        }
+        (Yieldable(format!("{prefix}-")), flag)
+    }
+}
+
+impl Drop for Yieldable {
+    fn drop(&mut self) {
+        if let Ok(mut g) = YIELDABLE.lock() {
+            g.retain(|e| e.prefix != self.0);
+        }
+    }
+}
+
+/// Tell the run `key` (the id of a GitHub run of a debt payment or ledger re-run of this
+/// daemon) to stop for the request `to`; its payment then ends with [`PAY_YIELDED`]. `false`:
+/// no payment of this daemon owns the run.
+pub fn yield_run(key: &str, to: &str) -> bool {
+    let Ok(g) = YIELDABLE.lock() else {
+        return false;
+    };
+    let Some(e) = g.iter().find(|e| key.starts_with(&e.prefix)) else {
+        return false;
+    };
+    e.flag.store(true, Ordering::SeqCst);
+    if e.debt > 0 {
+        if let Ok(mut y) = YIELDED.lock() {
+            y.insert(e.debt, to.to_string());
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn yield_test_register(
+    prefix: &str,
+    debt: u64,
+) -> (impl Drop, Arc<std::sync::atomic::AtomicBool>) {
+    Yieldable::new(prefix, debt)
+}
+
+/// Has the run `key` been told to stop, and not ended yet?
+pub fn yield_pending(key: &str) -> bool {
+    YIELDABLE.lock().is_ok_and(|g| {
+        g.iter()
+            .any(|e| key.starts_with(&e.prefix) && e.flag.load(Ordering::SeqCst))
+    })
+}
+
+/// What the debt's last run was stopped for, while it has not run again.
+pub fn debt_yielded(debt: u64) -> Option<String> {
+    YIELDED.lock().ok().and_then(|g| g.get(&debt).cloned())
+}
+
+pub fn pay(d: &Arc<Daemon>, debt: u64) -> Result<String, String> {
+    pay_with(d, debt, None)
+}
+
+/// [`pay`], or with `only` set, run just that one suite of the debt's scope on the tip: what the
+/// idle pass does, so a suite runs once however many debts need it. A green is recorded for the
+/// base and closes the debts it covers through [`settle_debts`]; a red is recorded in `suite_red`.
+pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, String> {
+    let row = d
+        .store
+        .debt(debt)
+        .map_err(|e| e.to_string())?
+        .ok_or("no such debt")?;
+    if row.status == "waived" {
+        return Ok("already waived".into());
+    }
+    if row.status != "open" {
+        return Ok("already paid".into());
+    }
+    let _paying = Paying::mark(row.id);
+    let pid = d
+        .project_id_by_name(&row.project)
+        .ok_or("its project is gone")?;
+    let p = d.project(pid).ok_or("its project is gone")?.clone();
+    let def = d.current_def(pid);
+    if row.scope.starts_with("ci:") {
+        return pay_ci(d, &row, &p);
+    }
+    let mut suites = debt_suites(&def, &landing_tier(d, pid), &row.scope);
+    if let Some(name) = only {
+        suites.retain(|s| s.name == name);
+    }
+    if suites.is_empty() {
+        return Err("the debt's suite no longer exists in the definition".into());
+    }
+    // A debt never waits for more runner units than `debt_units`: a sharded suite runs as at
+    // most that many shards, and its shard lists are made for that many.
+    let debt_units =
+        crate::remote::remote_cfg(d, &row.project).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
+    cap_debt_shards(&mut suites, debt_units);
+    // One payment at a time in this daemon. The wait ends when the daemon shuts down or the
+    // debt is closed meanwhile; there is no fixed timeout.
+    let _one = loop {
+        match d.paying.try_lock() {
+            Ok(g) => break g,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if d.is_shutting_down() {
+                    return Err(PAY_CANCELLED.into());
+                }
+                // Another payment may have settled this one while it waited.
+                if d.store
+                    .debt(debt)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|x| x.status != "open")
+                {
+                    return Err(PAY_CANCELLED.into());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    // Another payment may have settled this one while it waited.
+    if d.store
+        .debt(debt)
+        .map_err(|e| e.to_string())?
+        .is_some_and(|x| x.status != "open")
+    {
+        return Ok("already paid".into());
+    }
+    let _lease = hold_for_debt(
+        d,
+        &def,
+        &row.project,
+        TaskId(row.task),
+        debt,
+        row.at,
+        suites.first(),
+        debt_units,
+        &format!("debt #{debt}"),
+        &|| debt_wait_goes_on(d, debt),
+    )?;
+    if p.remote.is_some() {
+        let _ = d.fetch_remote(pid);
+    }
+    let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).map_err(|e| e.to_string())?;
+    let tip = tip.trim().to_string();
+    let dir = d.cfg.task_dir(row.task).join(format!("debt-{debt}"));
+    let wt = dir.join("wt");
+    let lock = d.repo_lock(pid);
+    {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::remove_worktree(&p.path, &wt);
+        git::run(
+            &p.path,
+            &["worktree", "add", "--detach", &wt.to_string_lossy(), &tip],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = crate::jobs::setup_checkout(&def, &wt) {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::remove_worktree(&p.path, &wt);
+        return Err(e);
+    }
+    let (_yieldable, yield_flag) = Yieldable::new(&format!("debt{debt}"), debt);
+    let who = Who {
+        d: d.clone(),
+        task: None,
+        step: String::new(),
+        project: p.id.clone(),
+        log_dir: dir.clone(),
+        id_prefix: format!("debt{debt}"),
+        sink: None,
+        env: vec![],
+        trust_base: true,
+        fresh: false,
+        candidate: false,
+        members: Members::default(),
+        reuse: None,
+        fail_first: false,
+        stop: Some(yield_flag.clone()),
+        own_files: vec![],
+        cover: Cover {
+            giver: _lease.as_ref().map(|l| l.giver()),
+            runners: _lease.as_ref().and_then(|l| l.granted_runners()),
+            ..Cover::default()
+        },
+    };
+    let tree_hash = git::run(&wt, &["rev-parse", "HEAD^{tree}"])
+        .map(|s| s.trim().to_string())
+        .map_err(|e| e.to_string())?;
+    let tree = Tree {
+        tree: tree_hash,
+        base: tip.clone(),
+    };
+    let mut verdicts = vec![];
+    let mut all_green = true;
+    // The tests a red run named, for the backoff (#774).
+    let mut red_tests: Vec<String> = vec![];
+    let mut red_suite: Option<String> = None;
+    let mut network: Option<String> = None;
+    for s in &suites {
+        let r = run_suite(&who, &p.path, &lock, &def, s, &wt, &tree, &mut |_| {});
+        match r {
+            SuiteRun::Done {
+                outcome: SuiteOutcome::Proven | SuiteOutcome::Reused,
+                results,
+                notes,
+            } => {
+                // A deferred debt runs on the base branch's tip: what passed there is proven.
+                if let Some(r) = &results {
+                    lift_proven(d, &s.name, r);
+                }
+                verdicts.push(notes.join("; "))
+            }
+            SuiteRun::Done { notes, .. } => {
+                all_green = false;
+                red_suite.get_or_insert(s.name.clone());
+                verdicts.push(notes.join("; "));
+            }
+            SuiteRun::Product {
+                feedback, failing, ..
+            } => {
+                all_green = false;
+                red_suite.get_or_insert(s.name.clone());
+                red_tests.extend(failing);
+                verdicts.push(feedback.lines().next().unwrap_or("red").to_string());
+            }
+            SuiteRun::Network { line, .. } => {
+                all_green = false;
+                network = Some(network_reason(&s.name, &line));
+                break;
+            }
+            SuiteRun::Gone => all_green = false,
+        }
+    }
+    {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::remove_worktree(&p.path, &wt);
+    }
+    // Stopped for waiting work and nothing red came first: no result, the debt stays open and
+    // is not marked tried.
+    if yield_flag.load(Ordering::SeqCst) && red_suite.is_none() {
+        return Err(PAY_YIELDED.into());
+    }
+    if let Some(name) = &red_suite {
+        let _ = d
+            .store
+            .put_suite_red(&row.project, name, &tip, &red_tests, now_ms());
+    } else if let Some(why) = network {
+        // Neither paid nor red: it is tried again, as a run that could not start is.
+        return Err(why);
+    }
+    if all_green {
+        for s in &suites {
+            let _ = d.store.clear_suite_red(&row.project, &s.name);
+        }
+    }
+    let _ = who.project;
+    // Tests a green run skipped as known red at this tip. A debt whose own task touched one of
+    // them is not paid by a run that never ran it (s476).
+    let mut skipped_at_tip: Vec<String> = vec![];
+    if all_green {
+        for s in &suites {
+            let skips = d
+                .store
+                .suite_skip_green_bases(&row.project, &s.name)
+                .unwrap_or_default();
+            if let Some((_, sk)) = skips.into_iter().find(|(b, _)| *b == tip) {
+                skipped_at_tip.extend(sk);
+            }
+        }
+        if let Some(landed) = debt_landed(d, &p, &row, &tip) {
+            if let Some(t) = task_touched(&p, &landed, &tip, &skipped_at_tip) {
+                let _ = d.store.debt_tried(debt, now_ms());
+                return Err(format!(
+                    "still owed: the task touched `{t}`, which the run skipped as known red"
+                ));
+            }
+        }
+    }
+    if all_green && only.is_some() {
+        // The green is recorded for the tip; every debt it covers closes in `settle_debts`.
+        return Ok(format!("suite green at {}", &tip[..tip.len().min(10)]));
+    }
+    if all_green {
+        let mut how = format!(
+            "green when run on {} at {}",
+            p.base_ref(),
+            &tip[..tip.len().min(10)]
+        );
+        if !skipped_at_tip.is_empty() {
+            skipped_at_tip.sort();
+            skipped_at_tip.dedup();
+            how.push_str(&format!(
+                ", with known-red tests skipped: {}",
+                skipped_at_tip.join(", ")
+            ));
+        }
+        d.store
+            .pay_debt(debt, now_ms(), &how)
+            .map_err(|e| e.to_string())?;
+        Ok(format!("paid: {}", verdicts.join("; ")))
+    } else {
+        let _ = d.store.debt_tried(debt, now_ms());
+        Err(format!("still owed: {}", verdicts.join("; ")))
+    }
+}
+
+#[cfg(test)]
+mod land_now_debt_tests {
+    use super::*;
+    use mason_testing::ParserKind;
+
+    #[test]
+    fn a_forced_or_land_now_debt_owes_the_suites_of_the_tier_it_skipped() {
+        let mut def = Definition::empty();
+        for n in ["unit", "integration", "smoke"] {
+            def.testing.suites.push(Suite::new(n, "x", ParserKind::Tap));
+        }
+        let tier = vec!["integration".to_string(), "smoke".to_string()];
+        for scope in ["landing:force", "landing:land_now"] {
+            let names: Vec<String> = debt_suites(&def, &tier, scope)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            assert_eq!(names, ["integration", "smoke"], "{scope}");
+        }
+        // A tier that names a suite the definition lost owes the rest, not an error.
+        let gone = vec!["integration".to_string(), "removed".to_string()];
+        assert_eq!(debt_suites(&def, &gone, "landing:force").len(), 1);
+        // Other scopes are as before.
+        assert_eq!(debt_suites(&def, &tier, "suite:unit").len(), 1);
+        assert!(debt_suites(&def, &tier, "landing:other").is_empty());
+    }
+
+    #[test]
+    fn a_ci_scope_names_the_workflow_or_ci() {
+        // `ci:` debts are paid by running CI on the base, not by suites.
+        let def = Definition::empty();
+        assert!(debt_suites(&def, &[], "ci:build").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod merged_branch_tests {
+    use super::merged_branch_commit;
+    use std::path::Path;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}: {o:?}");
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn a_deleted_branch_is_found_by_its_merge_and_t96_does_not_match_t966() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        git(d, &["init", "-q", "-b", "main"]);
+        git(d, &["commit", "-q", "--allow-empty", "-m", "root"]);
+        git(d, &["checkout", "-q", "-b", "mason/mason/t966"]);
+        git(d, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        let work = git(d, &["rev-parse", "HEAD"]);
+        git(d, &["checkout", "-q", "main"]);
+        git(d, &["commit", "-q", "--allow-empty", "-m", "other"]);
+        git(
+            d,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "mason/mason/t966",
+                "-m",
+                "Merge branch 'mason/mason/t966'",
+            ],
+        );
+        git(d, &["branch", "-q", "-D", "mason/mason/t966"]);
+        assert_eq!(
+            merged_branch_commit(d, "mason/mason/t966", "main"),
+            Some(work)
+        );
+        assert_eq!(merged_branch_commit(d, "mason/mason/t96", "main"), None);
+    }
+}
+
+#[cfg(test)]
+mod debt_units_tests {
+    use super::*;
+
+    #[test]
+    fn a_debt_of_eight_shards_runs_as_four_and_the_lists_are_made_for_four() {
+        let mut s = Suite::new(
+            "cargo-workspace",
+            "cargo test",
+            mason_testing::ParserKind::Tap,
+        );
+        s.shards = 8;
+        let mut v = vec![s];
+        cap_debt_shards(&mut v, 4);
+        assert_eq!(v[0].shards, 4);
+        let names: std::collections::BTreeSet<String> = (0..20).map(|i| format!("t{i}")).collect();
+        let weights = std::collections::BTreeMap::new();
+        let lists = crate::shards::assign(&names, &weights, v[0].shards);
+        assert_eq!(lists.len(), 4);
+        let mut small = vec![Suite::new("a", "b", mason_testing::ParserKind::Tap)];
+        small[0].shards = 2;
+        cap_debt_shards(&mut small, 4);
+        assert_eq!(small[0].shards, 2, "a smaller suite is not raised");
+    }
+
+    #[test]
+    fn cargo_only_results_are_read_from_names_and_logs() {
+        let names = [
+            "cargo-only/s477",
+            "a::b",
+            "cargo-only/s12",
+            "cargo-only/",
+            "cargo-only/x y",
+        ];
+        assert_eq!(cargo_only_passed(names.into_iter()), vec!["s12", "s477"]);
+        let log = "test a::b ... ok\ntest cargo-only/s477 ... ok\ntest cargo-only/s9 ... FAILED\n";
+        assert_eq!(cargo_only_passed_in(log), vec!["s477"]);
+        assert!(cargo_only_passed_in("MASON-CARGO-ONLY s9 FAILED\n").is_empty());
+    }
+
+    #[test]
+    fn scripts_answered_from_cargo_are_counted_and_said() {
+        let names = [
+            "s477 (from cargo-workspace)",
+            "s1",
+            "PASS s2 (from cargo-workspace)",
+        ];
+        assert_eq!(from_cargo_count(names.into_iter()), 2);
+        assert!(from_cargo_note("exit-scripts", 0).is_none());
+        let n = from_cargo_note("exit-scripts", 2).unwrap();
+        assert!(
+            n.contains("2 script(s) answered from the cargo-workspace run"),
+            "{n}"
+        );
+    }
+
+    #[test]
+    fn the_cargo_run_is_followed_by_the_cargo_only_scripts_and_keeps_both_statuses() {
+        let c = with_cargo_only_for("cargo test -p x -- --report-time mod::", None);
+        assert!(
+            c.contains("{ cargo test -p x -- --report-time mod::\n}"),
+            "{c}"
+        );
+        assert!(
+            c.contains("bash \"${MASON_GATES:-.}/scripts/cargo-only.sh\" run"),
+            "{c}"
+        );
+        assert!(c.ends_with("exit $mason_wrap_co"), "{c}");
+        assert!(!c.contains("MASON_EXIT_ONLY"), "{c}");
+    }
+
+    #[test]
+    fn a_checks_own_scripts_are_given_to_the_cargo_only_helper_alone() {
+        let c = with_cargo_only_for(
+            "cargo test -p x",
+            Some("scripts/exit/s1.sh scripts/exit/s2.sh"),
+        );
+        // Set for the helper's call, after the cargo run has ended: not for the run's tests.
+        let at = c
+            .find(
+                "MASON_EXIT_ONLY='scripts/exit/s1.sh scripts/exit/s2.sh' MASON_CARGO_ONLY_RUN_LOG",
+            )
+            .unwrap();
+        assert!(at > c.find("{ cargo test -p x\n}").unwrap(), "{c}");
+        assert!(!with_cargo_only_for("cargo test -p x", None).contains("MASON_EXIT_ONLY"));
+    }
+
+    #[test]
+    fn a_test_steps_own_exit_list_replaces_a_list_the_command_has_and_none_is_not_empty() {
+        let paths = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let c = exit_only_paths_command(
+            "bash scripts/run-changed-exit-scripts.sh",
+            &paths(&["scripts/exit/s1.sh", "scripts/exit/s2.sh"]),
+        );
+        assert_eq!(
+            c,
+            "MASON_EXIT_ONLY='scripts/exit/s1.sh scripts/exit/s2.sh' bash scripts/run-changed-exit-scripts.sh"
+        );
+        // The follow-up and the rerun of a red name their own scripts: one prefix, theirs.
+        assert_eq!(
+            exit_only_command(&c, &paths(&["s2"])),
+            "MASON_EXIT_ONLY='scripts/exit/s2.sh' bash scripts/run-changed-exit-scripts.sh"
+        );
+        // No script: a name no file has, not an empty list (which the runner reads as "select").
+        assert_eq!(
+            exit_only_paths_command("bash r.sh", &[]),
+            "MASON_EXIT_ONLY='scripts/exit/(none)' bash r.sh"
+        );
+    }
+
+    #[test]
+    fn the_cargo_only_helper_is_run_from_the_gate_directory() {
+        let c = with_cargo_only_for("cargo test", None);
+        assert!(
+            c.contains("bash \"${MASON_GATES:-.}/scripts/cargo-only.sh\" run"),
+            "{c}"
+        );
+        assert!(
+            c.contains("[ -f \"${MASON_GATES:-.}/scripts/cargo-only.sh\" ]"),
+            "{c}"
+        );
+    }
+
+    #[test]
+    fn a_narrowed_run_of_several_groups_keeps_its_own_status_through_the_wrapper() {
+        // The narrowed command sets `mason_rc` itself (scope::expand); the wrapper's own
+        // variables must not be the same ones, or every such run read as red.
+        let dir = tempfile::tempdir().unwrap();
+        for (a, b, status) in [("true", "true", 0), ("true", "(exit 7)", 1)] {
+            let cmd = format!(
+                "mason_rc=0; ( {a} ) || mason_rc=1; ( {b} ) || mason_rc=1; [ $mason_rc -eq 0 ]"
+            );
+            let got = std::process::Command::new("/bin/sh")
+                .args(["-c", &with_cargo_only_for(&cmd, None)])
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert_eq!(got.code(), Some(status), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_project_without_the_cargo_only_helper_keeps_the_cargo_runs_status() {
+        let dir = tempfile::tempdir().unwrap();
+        for (cmd, status) in [("true", 0), ("(exit 7)", 7)] {
+            let got = std::process::Command::new("/bin/sh")
+                .args(["-c", &with_cargo_only_for(cmd, None)])
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert_eq!(got.code(), Some(status), "{cmd}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod debt_settle_rules {
+    use super::*;
+
+    const WHOLE: &str = "full|checks,lint|fast=false|narrow=whole";
+
+    fn detail(notes: &[&str], timed_out: &[&str]) -> String {
+        serde_json::json!({"notes": notes, "timed_out": timed_out}).to_string()
+    }
+
+    #[test]
+    fn a_full_whole_round_that_listed_the_suite_counts() {
+        assert_eq!(
+            batch_ran_whole(WHOLE, &detail(&[], &[]), "checks"),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn a_suite_not_in_the_round_or_a_split_or_the_fast_tier_does_not_count() {
+        let d = detail(&[], &[]);
+        assert_eq!(batch_ran_whole(WHOLE, &d, "other"), None);
+        assert_eq!(
+            batch_ran_whole("split|alone=None|checks", &d, "checks"),
+            None
+        );
+        assert_eq!(
+            batch_ran_whole("full|checks|fast=true|narrow=whole", &d, "checks"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_suite_the_owner_stopped_or_that_timed_out_does_not_count() {
+        let stopped = detail(&["checks: skipped by the owner (debt #5)"], &[]);
+        assert_eq!(batch_ran_whole(WHOLE, &stopped, "checks"), None);
+        let late = detail(&[], &["checks"]);
+        assert_eq!(batch_ran_whole(WHOLE, &late, "checks"), None);
+        // Another suite's stop note says nothing of this one.
+        let other = detail(&["lint: skipped by the owner (debt #5)"], &[]);
+        assert!(batch_ran_whole(WHOLE, &other, "checks").is_some());
+    }
+
+    #[test]
+    fn a_narrowed_round_counts_only_for_a_suite_its_note_says_ran_whole() {
+        let f = "full|checks|fast=false|narrow=narrow";
+        assert_eq!(batch_ran_whole(f, &detail(&[], &[]), "checks"), None);
+        let whole = detail(
+            &["checks: the batch runs it whole because the pick is everything"],
+            &[],
+        );
+        assert_eq!(batch_ran_whole(f, &whole, "checks"), Some(vec![]));
+    }
+
+    #[test]
+    fn known_red_tests_a_round_set_aside_are_returned() {
+        let n = detail(
+            &["checks: green, 9 tests ran; skipped, known red: a::b, c::d"],
+            &[],
+        );
+        assert_eq!(
+            batch_ran_whole(WHOLE, &n, "checks"),
+            Some(vec!["a::b".to_string(), "c::d".to_string()])
+        );
+        assert_eq!(
+            note_excused("checks: excused, quarantined: x"),
+            vec!["x".to_string()]
+        );
+    }
+}
+
+#[cfg(test)]
+mod settle_single_flight_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_call_during_a_pass_runs_no_second_pass_but_one_rerun() {
+        let me = 0x5e77_0001;
+        let passes = Cell::new(0);
+        let inner = Cell::new((99, 99));
+        let r = single_flight_settle(me, || {
+            passes.set(passes.get() + 1);
+            if passes.get() == 1 {
+                // Asked for while this pass runs: marks dirty, runs nothing itself.
+                inner.set(single_flight_settle(me, || {
+                    passes.set(passes.get() + 100);
+                    (7, 7)
+                }));
+            }
+            (1, 5)
+        });
+        assert_eq!(inner.get(), (0, 0));
+        assert_eq!(passes.get(), 2, "one pass plus exactly one rerun");
+        assert_eq!(r, (2, 5));
+        // Idle again: the next call runs a pass.
+        assert_eq!(single_flight_settle(me, || (3, 4)), (3, 4));
+    }
+}

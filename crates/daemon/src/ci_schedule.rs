@@ -724,6 +724,62 @@ pub fn full_start_deferred(
     None
 }
 
+/// How a due full test is let go (`max_defer`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    /// Nothing holds it.
+    Now,
+    /// Something holds it, but it has been deferred for `max_defer` (the milliseconds since it
+    /// was due): it starts anyway.
+    Late(u64),
+    /// Wait; the schedule asks again on the next tick.
+    Defer(String),
+}
+
+/// [`full_start_deferred`] with a latest start: a run due at `due` (ms) that `max_defer` ms have
+/// passed since is no longer deferred. With `max_defer` or `due` unset the deferral is unchanged.
+pub fn full_start_gate(
+    used: u32,
+    limit: u32,
+    share_pct: u32,
+    task_waiting: u32,
+    max_defer: Option<u64>,
+    due: Option<u64>,
+    now: u64,
+) -> Start {
+    let Some(why) = full_start_deferred(used, limit, share_pct, task_waiting) else {
+        return Start::Now;
+    };
+    match (max_defer, due) {
+        (Some(m), Some(due)) if now.saturating_sub(due) >= m => Start::Late(now - due),
+        _ => Start::Defer(why),
+    }
+}
+
+/// When a timed full-CI schedule fell due: its latest time of day, or its last run plus its
+/// period. `None` for a schedule with only `when_quiet`, which has no clock.
+fn due_since(ci: &CiSpec, row: &ScheduleRow, now: u64) -> Option<u64> {
+    match ci.at {
+        Some(at) => {
+            let t = mason_core::ci_schedule::latest_start(now, at, local_offset_min());
+            Some(t.max(0) as u64)
+        }
+        None if ci.every || ci.when_quiet.is_none() => {
+            Some(row.last_run.saturating_add(row.every_ms))
+        }
+        None => None,
+    }
+}
+
+/// "4 h" or "35 min": a span for a status line.
+fn span_text(ms: u64) -> String {
+    if ms >= 3_600_000 {
+        format!("{} h", ms / 3_600_000)
+    } else {
+        format!("{} min", ms / 60_000)
+    }
+}
+
 /// Why a full run goes without its macOS legs (#1655): a task request waits for `gha-macos`,
 /// or the pool is already full (`cap`: its limit or the account's macOS ceiling, the lower). `None`: the legs may run.
 pub fn macos_left_out(used: u32, cap: u32, task_waiting: u32) -> Option<String> {
@@ -817,12 +873,24 @@ pub fn dispatch_as(
         if !decision.dispatch && !asked.force {
             return Ok(format!("not dispatched: {}", decision.reason));
         }
+        let mut late = None;
         if !asked.force {
             let (used, limit, share) = d.broker.gha_use();
-            if let Some(why) =
-                full_start_deferred(used, limit, share, d.broker.gha_task_waiting() as u32)
-            {
-                return Ok(format!("{DEFERRED}{why}"));
+            let due = (asked.trigger == full::NIGHTLY)
+                .then(|| due_since(ci, row, now))
+                .flatten();
+            match full_start_gate(
+                used,
+                limit,
+                share,
+                d.broker.gha_task_waiting() as u32,
+                ci.max_defer_ms,
+                due,
+                now,
+            ) {
+                Start::Now => {}
+                Start::Late(ms) => late = Some(ms),
+                Start::Defer(why) => return Ok(format!("{DEFERRED}{why}")),
             }
         }
         let (m_used, m_limit, m_ceiling, m_waiting) = d.broker.gha_macos_use();
@@ -849,9 +917,13 @@ pub fn dispatch_as(
             failures: vec![],
         });
         Ok(format!(
-            "dispatched {} on {branch} ({}): {}",
+            "dispatched {} on {branch} ({}){}: {}",
             ci.workflow,
             asked.trigger,
+            late.map_or(String::new(), |ms| format!(
+                "; started after {} of deferral, max_runners capped to {cap}",
+                span_text(ms)
+            )),
             if decision.dispatch {
                 decision.reason
             } else {
@@ -860,6 +932,106 @@ pub fn dispatch_as(
         ))
     };
     go().unwrap_or_else(|e| format!("could not dispatch: {e}"))
+}
+
+/// The exit scripts a log says never ran: the `FAIL sNNN (not run: out of time; ...)` lines, and
+/// the scripts of a `MASON-EXIT-PLAN` line (what a shard of `scripts/run-exit-scripts.sh` was to
+/// run) that have no `sNNN: N s` line (the runner prints one when a script ends), which is what a
+/// job GitHub cut off at its time limit leaves.
+pub fn not_run_scripts(log: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut plan: Vec<String> = vec![];
+    let mut done: Vec<String> = vec![];
+    for l in log.lines() {
+        if l.contains("not run: out of time") {
+            if let Some(id) = l
+                .split("FAIL ")
+                .nth(1)
+                .and_then(|r| r.split_whitespace().next())
+            {
+                out.push(id.to_string());
+            }
+        } else if let Some(r) = l.split("MASON-EXIT-PLAN ").nth(1) {
+            plan.extend(r.split_whitespace().map(String::from));
+        } else {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            for w in t.windows(3) {
+                if let (Some(id), true, true) = (
+                    w[0].strip_suffix(':'),
+                    w[1].chars().all(|c| c.is_ascii_digit()) && !w[1].is_empty(),
+                    w[2] == "s",
+                ) {
+                    if id.starts_with('s') {
+                        done.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.extend(plan.into_iter().filter(|p| !done.contains(p)));
+    out
+}
+
+/// The cards of full tests that ended without a verdict (#2898), as `(key, kind, text)`: one
+/// needs_you card for the latest cut-off run of each full-CI schedule (naming the exit scripts
+/// that never ran), and one failed alert when the run before it was cut off too. A testing
+/// pause's own run has its card in [`crate::testing_pause::alerts`]; a run somebody cancelled
+/// is not one.
+pub fn cut_off_alerts(d: &Daemon) -> Vec<(String, String, String)> {
+    let mut out = vec![];
+    for proj in d.projects().values() {
+        for spec in proj.schedules() {
+            if spec.kind == "ci" {
+                let rows = d.store.full_tests(&proj.id, &spec.name).unwrap_or_default();
+                out.extend(cut_off_cards(&proj.id, &spec.name, &rows));
+            }
+        }
+    }
+    out
+}
+
+/// The cards for one schedule's rows (newest first); see [`cut_off_alerts`].
+pub fn cut_off_cards(
+    project: &str,
+    schedule: &str,
+    rows: &[mason_store::FullTestRow],
+) -> Vec<(String, String, String)> {
+    let rows: Vec<&mason_store::FullTestRow> = rows
+        .iter()
+        .filter(|r| r.finished_ms != 0 && !r.note.starts_with("cancelled"))
+        .collect();
+    let Some(last) = rows.first() else {
+        return vec![];
+    };
+    if last.verdict != full::CUT_OFF || last.trigger == full::TESTING_PAUSE {
+        return vec![];
+    }
+    let what = if last.note.trim().is_empty() {
+        "no detail was kept".to_string()
+    } else {
+        last.note.trim().to_string()
+    };
+    let mut out = vec![(
+        format!("full-cut-off:{}", last.id),
+        "needs_you".to_string(),
+        format!(
+            "{project}/{schedule}: the full test of {} was cut off and gave no verdict: {what}",
+            full::short(&last.commit)
+        ),
+    )];
+    if rows
+        .get(1)
+        .is_some_and(|r| r.verdict == full::CUT_OFF && r.trigger != full::TESTING_PAUSE)
+    {
+        out.push((
+            format!("full-cut-off-twice:{project}/{schedule}"),
+            "failed".to_string(),
+            format!(
+                "{project}/{schedule}: two full tests in a row were cut off; the backstop gives no verdict"
+            ),
+        ));
+    }
+    out
 }
 
 fn is_green(c: &str) -> bool {
@@ -1019,7 +1191,12 @@ pub fn follow(
                 Ok((say, verdict, red)) => {
                     // Before the row ends, so a finished red is never seen without its jobs.
                     record_red(d, pid, name, &r.sha, &red);
-                    finish_full_of(d, pid, name, &r.sha, verdict, &r.url, "");
+                    let why = if verdict == full::CUT_OFF {
+                        format!("cut off: {say}")
+                    } else {
+                        String::new()
+                    };
+                    finish_full_of(d, pid, name, &r.sha, verdict, &r.url, &why);
                     note_testing_pause(d, pid, name, &say);
                     say
                 }
@@ -1313,6 +1490,25 @@ fn classify_and_file(
     } else {
         full::GREEN
     };
+    if verdict == full::CUT_OFF {
+        // No verdict: say which exit scripts never ran, for the card (#2898).
+        let mut never: Vec<String> = vec![];
+        for j in jobs
+            .iter()
+            .filter(|j| j.conclusion.as_deref().is_some_and(is_cut))
+        {
+            never.extend(not_run_scripts(&host.log_long(j.id).unwrap_or_default()));
+        }
+        never.sort();
+        never.dedup();
+        if !never.is_empty() {
+            parts.push(format!(
+                "{} exit script(s) never ran: {}",
+                never.len(),
+                never.join(", ")
+            ));
+        }
+    }
     Ok((parts.join("; "), verdict, red_jobs))
 }
 
@@ -1612,8 +1808,93 @@ pub fn full_views(d: &Daemon) -> Vec<Value> {
 }
 
 #[cfg(test)]
+mod cut_off_tests {
+    use super::{cut_off_cards, not_run_scripts};
+    use mason_store::FullTestRow;
+
+    fn row(id: u64, verdict: &str, note: &str) -> FullTestRow {
+        FullTestRow {
+            id,
+            commit: "abcdef123456".into(),
+            trigger: "nightly".into(),
+            started_ms: 1,
+            finished_ms: 2,
+            verdict: verdict.into(),
+            note: note.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn one_cut_off_run_raises_one_card_and_two_in_a_row_an_alert() {
+        let one = [row(
+            2,
+            "cut off",
+            "cut off: 3 exit script(s) never ran: s1, s2, s3",
+        )];
+        let c = cut_off_cards("p", "nightly", &one);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].1, "needs_you");
+        assert!(c[0].2.contains("s1, s2, s3"), "{}", c[0].2);
+        let two = [one[0].clone(), row(1, "cut off", "")];
+        let c = cut_off_cards("p", "nightly", &two);
+        assert_eq!(
+            c.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(),
+            ["needs_you", "failed"]
+        );
+        // A verdict after it, a cancel and a green one raise nothing.
+        assert!(cut_off_cards(
+            "p",
+            "nightly",
+            &[row(3, "green", ""), row(2, "cut off", "")]
+        )
+        .is_empty());
+        let cancelled = [row(3, "cut off", "cancelled"), row(2, "green", "")];
+        assert!(cut_off_cards("p", "nightly", &cancelled).is_empty());
+    }
+
+    #[test]
+    fn the_scripts_that_never_ran_are_read_from_the_log() {
+        let log = "s12: 40 s\nFAIL s301 (not run: out of time; 5 s left)\nFAIL s7 (exit 1)\nFAIL s302 (not run: out of time; 5 s left)\n";
+        assert_eq!(not_run_scripts(log), vec!["s301", "s302"]);
+        // A job cut at its time limit: the plan names three, two finished.
+        let cut = "2026-12-15T01:00:00Z MASON-EXIT-PLAN s1 s2 s3 \n== scripts/exit/s1.sh\ns1: 5 s\nMASON-EXIT-TIME s1 5\ns2: 70 s\n== scripts/exit/s3.sh\n";
+        assert_eq!(not_run_scripts(cut), vec!["s3"]);
+    }
+}
+
+#[cfg(test)]
 mod share_tests {
-    use super::full_start_deferred;
+    use super::{full_start_deferred, full_start_gate, Start};
+
+    const H: u64 = 3_600_000;
+
+    #[test]
+    fn without_max_defer_the_deferral_is_unchanged() {
+        let g = full_start_gate(0, 16, 50, 3, None, Some(0), 100 * H);
+        assert!(matches!(g, Start::Defer(_)), "{g:?}");
+        // No due time (a quiet-only schedule): never forced.
+        let g = full_start_gate(0, 16, 50, 3, Some(4 * H), None, 100 * H);
+        assert!(matches!(g, Start::Defer(_)), "{g:?}");
+        assert_eq!(full_start_gate(0, 16, 50, 0, None, None, 0), Start::Now);
+    }
+
+    #[test]
+    fn a_run_deferred_for_max_defer_starts_late() {
+        let due = Some(10 * H);
+        let g = full_start_gate(0, 16, 50, 3, Some(4 * H), due, 13 * H);
+        assert!(matches!(g, Start::Defer(_)), "{g:?}");
+        let g = full_start_gate(0, 16, 50, 3, Some(4 * H), due, 14 * H + 5);
+        assert_eq!(g, Start::Late(4 * H + 5));
+        // The pool over its share is deferred, and overridden, the same way.
+        let g = full_start_gate(12, 16, 50, 0, Some(4 * H), due, 20 * H);
+        assert_eq!(g, Start::Late(10 * H));
+        // Nothing holding it: it starts now, not late.
+        assert_eq!(
+            full_start_gate(0, 16, 50, 0, Some(4 * H), due, 20 * H),
+            Start::Now
+        );
+    }
 
     #[test]
     fn waiting_task_work_defers() {

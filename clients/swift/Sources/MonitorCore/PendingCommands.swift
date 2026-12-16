@@ -88,6 +88,7 @@ public struct PendingCommand: Equatable, Sendable {
         case "pause", "pause_provider": return ("Pausing…", "Paused")
         case "resume", "resume_provider": return ("Resuming…", "Resumed")
         case "order_providers": return ("Saving order…", "Order saved")
+        case "close_window": return ("Closing window…", "Window closed")
         case "add_provider": return ("Adding…", "Added")
         case "remove_provider": return ("Removing…", "Removed")
         case "test_provider": return ("Testing…", "Tested")
@@ -117,6 +118,7 @@ public struct PendingCommand: Equatable, Sendable {
     static func describeNamed(_ c: Mason_V1_Command) -> NamedTarget? {
         switch c.body {
         case .addTask(let x)?: return NamedTarget(action: "add_task", kind: "project", name: x.project)
+        case .closeWindow(let x)?: return NamedTarget(action: "close_window", kind: "close_window", name: x.project)
         case .pause(let x)?: return NamedTarget(action: "pause", kind: "work", name: x.project)
         case .resume(let x)?: return NamedTarget(action: "resume", kind: "work", name: x.project)
         case .setLimit(let x)?: return NamedTarget(action: "set_limit", kind: "limit", name: x.resource)

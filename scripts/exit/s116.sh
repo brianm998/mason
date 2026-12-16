@@ -8,11 +8,12 @@ cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s116.XXXXXX); pids=()
 cleanup() { for p in "${pids[@]:-}"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }
 trap cleanup EXIT
-cargo build -q -p mason-daemon --bins -p mason-step-host --bins -p mason-adapters -p mason-pipeline --bins 2>/dev/null || cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config -p mason-daemon --bins -p mason-step-host --bins -p mason-adapters -p mason-pipeline --bins 2>/dev/null || cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
+. scripts/lib/test-config.sh
 d=$root/d; c=$root/c; mkdir -p "$c" "$d"
 echo 3 > "$root/disk"
-MASON_DISK_FILE="$root/disk" MASON_DISK_EVERY_MS=100 "$bin/masond" --port 0 --debug --data-dir "$d" --config-dir "$c" \
+MASON_TEST_CONFIG="$(test_config disk_file="$root/disk" disk_every_ms=100)" "$bin/masond" --port 0 --debug --data-dir "$d" --config-dir "$c" \
   --host-bin "$bin/step-host" --mcp-bin "$bin/mason-mcp" --heartbeat-ms 100 --sweep-ms 3600000 2>"$root/masond.log" &
 pids+=($!)
 m=("$bin/mason" --data-dir "$d" --config-dir "$c")

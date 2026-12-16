@@ -23,7 +23,7 @@ stop_daemon() {
 cleanup() { stop_daemon; rm -rf "$root"; }
 trap cleanup EXIT
 
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 LOG="$root/masond.log"
 fail() { echo "FAIL: $*" >&2; [ -f "$LOG" ] && tail -20 "$LOG" >&2; exit 1; }

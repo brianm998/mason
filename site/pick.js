@@ -26,8 +26,37 @@
     return { os: os, arch: arch };
   }
 
+  // Asset version of a tag: drops the leading `v` and a trailing `-<digits>` build number, as
+  // crates/daemon/src/release.rs parse_tag does (v0.4.2-17 is version 0.4.2, build 17). A
+  // pre-release suffix such as `-rc1` stays.
   function versionOf(release) {
-    return String((release && release.tag_name) || "").replace(/^v/, "");
+    return String((release && release.tag_name) || "").replace(/^v/, "").replace(/-\d+$/, "");
+  }
+
+  // Build number of a tag, or "" when the tag has none.
+  function buildOf(release) {
+    var m = /-(\d+)$/.exec(String((release && release.tag_name) || ""));
+    return m ? m[1] : "";
+  }
+
+  // The text for the status line. outcome: {kind: "none"} | {kind: "release", version, build} |
+  // {kind: "rate_limit", reset: epoch seconds or 0} | {kind: "network"}.
+  function statusFor(outcome) {
+    var o = outcome || { kind: "network" };
+    if (o.kind === "none") return "There is no MASON release yet.";
+    if (o.kind === "release") {
+      return "Latest release: " + o.version + (o.build ? " (build " + o.build + ")" : "");
+    }
+    if (o.kind === "rate_limit") {
+      var when = "";
+      if (o.reset) {
+        var d = new Date(o.reset * 1000);
+        if (!isNaN(d.getTime())) when = " It resets at " + d.toUTCString() + ".";
+      }
+      return "GitHub's download list is busy for your network right now (rate limit)." + when +
+        " Use the releases page.";
+    }
+    return "Could not reach GitHub. Use the releases page.";
   }
 
   function esc(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
@@ -57,10 +86,11 @@
   // A missing file is null; the function never substitutes a file for another system.
   function pickAssets(platform, release) {
     var p = platform || { os: "unknown", arch: "unknown" };
-    var out = { status: "none", version: "", published: "", platform: p, gui: null, cli: null, extras: [] };
+    var out = { status: "none", version: "", build: "", published: "", platform: p, gui: null, cli: null, extras: [] };
     if (!release || !release.tag_name) return out;
     var v = versionOf(release);
     out.version = v;
+    out.build = buildOf(release);
     out.published = release.published_at || "";
     var byName = {};
     (release.assets || []).forEach(function (a) { byName[a.name] = a; });
@@ -115,7 +145,7 @@
     return out;
   }
 
-  var api = { detectPlatform: detectPlatform, pickAssets: pickAssets, assetNames: names };
+  var api = { detectPlatform: detectPlatform, pickAssets: pickAssets, statusFor: statusFor, assetNames: names };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.MasonPick = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

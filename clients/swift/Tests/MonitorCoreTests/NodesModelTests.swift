@@ -131,6 +131,47 @@ final class NodesModelTests: XCTestCase {
     }
 
     @MainActor
+    func testTheCeilingsBuildTheExpectedJsonAndStayInRange() throws {
+        let (m, sent) = jobsModel()
+        m.setNodeCeiling("marmot", key: "max_other_cpu_pct", 60)
+        m.setNodeCeiling("marmot", key: "max_swap_used_gb", 8)
+        m.setNodeCeiling("marmot", key: "max_other_cpu_pct", 0)
+        m.setNodeCeiling("marmot", key: "max_other_cpu_pct", 101)
+        m.setNodeCeiling("marmot", key: "max_swap_used_gb", -1)
+        m.setNodeCeiling("marmot", key: "min_disk_free_gb", 5)
+        XCTAssertEqual(sent().count, 2)
+        XCTAssertEqual(sent()[0].raw.json, #"{"max_other_cpu_pct":60,"name":"marmot"}"#)
+        XCTAssertEqual(sent()[1].raw.json, #"{"max_swap_used_gb":8,"name":"marmot"}"#)
+        XCTAssertEqual(sent()[0].id, "node-setting:marmot")
+        // A refusal shows its error under the card.
+        var no = Mason_V1_CommandResult()
+        no.id = "node-setting:marmot"; no.ok = false
+        no.error = "daemon.toml: nodes.marmot.max_other_cpu_pct must be a whole number from 1 to 100"
+        m.handle(result: no)
+        XCTAssertEqual(m.nodeNotices["marmot"], no.error)
+    }
+
+    func testOnlyAPairedNodesCardCarriesTheControl() {
+        let snap = NodesSnapshot(json: """
+        {"enabled": true, "nodes": [{"name": "marmot", "paired": true, "jobs": {"running": 2, "max": 2},
+          "settings": {"max_other_cpu_pct": 50, "max_swap_used_gb": 4}},
+          {"name": "found", "paired": false}]}
+        """)
+        var node = HostView(); node.kind = "node"; node.name = "marmot"
+        var local = HostView(); local.kind = "local"; local.name = "marmot"
+        var github = HostView(); github.kind = "github"
+        var unpaired = HostView(); unpaired.kind = "node"; unpaired.name = "found"
+        let row = NodeRow.forHost(node, in: snap)
+        XCTAssertEqual(row?.jobsOfLimit, "2 of 2")
+        XCTAssertEqual(row?.canSetCeilings, true)
+        XCTAssertEqual(row?.maxSwapUsedGb, 4)
+        XCTAssertNil(NodeRow.forHost(local, in: snap))
+        XCTAssertNil(NodeRow.forHost(github, in: snap))
+        XCTAssertNil(NodeRow.forHost(unpaired, in: snap))
+        XCTAssertNil(NodeRow.forHost(node, in: nil))
+    }
+
+    @MainActor
     func testTheLimitStopsAtOneAndSixtyFour() {
         let (low, sentLow) = jobsModel(running: 0, max: 1)
         low.stepNodeMaxJobs("marmot", by: -1)
