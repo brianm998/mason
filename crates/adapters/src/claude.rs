@@ -271,6 +271,16 @@ impl ClaudeAdapter {
             .unwrap_or_else(|| std::env::vars().collect())
     }
 
+    /// The note for a model name this adapter drops because it belongs to another provider.
+    pub fn foreign_note(&self, spec: &SessionSpec) -> Option<String> {
+        if self.local_base_url.is_some() {
+            return None;
+        }
+        let m = spec.model.as_deref()?;
+        let owner = mason_adapter_api::foreign_model("claude-code", m)?;
+        Some(mason_adapter_api::foreign_model_note("claude", m, owner))
+    }
+
     pub fn build_command(
         &self,
         spec: &SessionSpec,
@@ -354,7 +364,12 @@ impl ClaudeAdapter {
         .map(String::from)
         .to_vec();
         if let Some(m) = &spec.model {
-            args.extend(["--model".into(), m.clone()]);
+            // A codex model name never reaches this CLI: it runs its default (task 2961).
+            if self.local_base_url.is_some()
+                || mason_adapter_api::foreign_model("claude-code", m).is_none()
+            {
+                args.extend(["--model".into(), m.clone()]);
+            }
         }
         if let Some(e) = &spec.effort {
             args.extend(["--effort".into(), e.clone()]);
@@ -628,7 +643,11 @@ impl AgentAdapter for ClaudeAdapter {
 
     fn start(&self, spec: SessionSpec) -> Result<Box<dyn SessionHandle>, AdapterError> {
         let cmd = self.build_command(&spec, None)?;
-        self.launch(cmd, &spec)
+        let note = self.foreign_note(&spec);
+        Ok(mason_adapter_api::Warned::wrap(
+            self.launch(cmd, &spec)?,
+            note,
+        ))
     }
 
     fn resume(
@@ -638,7 +657,11 @@ impl AgentAdapter for ClaudeAdapter {
         spec: SessionSpec,
     ) -> Result<Box<dyn SessionHandle>, AdapterError> {
         let cmd = self.build_command(&spec, Some((id, &note)))?;
-        self.launch(cmd, &spec)
+        let warn = self.foreign_note(&spec);
+        Ok(mason_adapter_api::Warned::wrap(
+            self.launch(cmd, &spec)?,
+            warn,
+        ))
     }
 
     fn reattach(
@@ -2337,6 +2360,24 @@ mod tests {
             Outcome::Crash { detail } => assert!(detail.starts_with(CONTEXT_OVERFLOW), "{detail}"),
             o => panic!("{o:?}"),
         }
+    }
+
+    #[test]
+    fn a_codex_model_name_never_reaches_the_claude_cli() {
+        let a = adapter(&[]);
+        for m in ["gpt-5-codex", "codex-mini", "o3"] {
+            let mut sp = spec(StepKind::Develop);
+            sp.model = Some(m.into());
+            let c = a.build_command(&sp, None).unwrap();
+            assert!(!c.args.iter().any(|x| x == "--model"), "{m}: {:?}", c.args);
+            let note = a.foreign_note(&sp).unwrap();
+            assert!(note.contains(m) && note.contains("codex"), "{note}");
+        }
+        let mut sp = spec(StepKind::Develop);
+        sp.model = Some("opus".into());
+        let c = a.build_command(&sp, None).unwrap();
+        assert!(c.args.join(" ").contains("--model opus"));
+        assert!(a.foreign_note(&sp).is_none());
     }
 
     #[test]

@@ -3538,6 +3538,39 @@ pub(crate) fn valid_id(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
+/// Lines for each model key of a project file that names another provider's model than the
+/// project's `provider`: `escalate_model`, `validate_model`, `diagnose_model`,
+/// `diagnose_repeat_model`, `model` and each entry of `ladder`. A warning only (task 2961).
+pub fn foreign_model_problems(id: &str, doc: &DocumentMut, provider: Provider) -> Vec<String> {
+    let mut names: Vec<(String, String)> = vec![];
+    for k in [
+        "escalate_model",
+        "validate_model",
+        "diagnose_model",
+        "diagnose_repeat_model",
+        "model",
+    ] {
+        if let Some(m) = doc.get(k).and_then(|v| v.as_str()) {
+            names.push((k.to_string(), m.to_string()));
+        }
+    }
+    if let Some(a) = doc.get("ladder").and_then(|v| v.as_array()) {
+        for m in a.iter().filter_map(|x| x.as_str()) {
+            names.push(("ladder".to_string(), m.to_string()));
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|(k, m)| {
+            let owner = mason_adapter_api::foreign_model(provider.name(), &m)?;
+            Some(format!(
+                "{id}: `{k}` is {m:?}, a {owner} model, but the project's provider is {}",
+                provider.name()
+            ))
+        })
+        .collect()
+}
+
 pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
     if !valid_id(id) {
         return Err(format!(
@@ -3567,6 +3600,9 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         }
     }
     let agent = parse_agent(id, &doc)?;
+    for line in foreign_model_problems(id, &doc, agent.provider) {
+        tracing::warn!("{line}");
+    }
     if agent.provider == Provider::Claude {
         let window = match doc.get("autocompact_window") {
             None => DEFAULT_AUTOCOMPACT_WINDOW,
@@ -3983,6 +4019,25 @@ pub fn load_store_dir(config_dir: &std::path::Path) -> Result<Option<PathBuf>, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_model_of_another_provider_is_a_config_problem() {
+        let doc = |t: &str| t.parse::<DocumentMut>().unwrap();
+        let d = doc(
+            "escalate_model = \"opus\"\nvalidate_model = \"gpt-5-codex\"\nladder = [\"sonnet\", \"gpt-5\"]\n",
+        );
+        let on_codex = foreign_model_problems("p", &d, Provider::Codex);
+        assert_eq!(on_codex.len(), 2, "{on_codex:?}");
+        assert!(on_codex.iter().any(|l| l.contains("`escalate_model`")));
+        assert!(on_codex
+            .iter()
+            .any(|l| l.contains("`ladder`") && l.contains("sonnet")));
+        let on_claude = foreign_model_problems("p", &d, Provider::Claude);
+        assert_eq!(on_claude.len(), 2, "{on_claude:?}");
+        assert!(
+            foreign_model_problems("p", &doc("model = \"qwen\"\n"), Provider::Codex).is_empty()
+        );
+    }
+
     #[test]
     fn second_stage_is_off_unless_the_recovery_table_turns_it_on() {
         assert_eq!(parse_second_stage(""), Ok(false));
