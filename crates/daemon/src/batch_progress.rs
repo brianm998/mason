@@ -723,9 +723,12 @@ pub fn assemble(i: &Inputs) -> Live {
                 |r| github_activity(&r.jobs, r.waiting),
             );
         } else {
+            // Only the landing record (unit "phases") carries the batch's own runs' counts: a
+            // member's test step may have a sub of the same name, counted from another run.
             let sub = i
                 .records
                 .iter()
+                .filter(|p| p.unit == "phases")
                 .flat_map(|p| p.subs.iter())
                 .find(|x| x.name == s.name);
             if building(&run.id) {
@@ -1234,12 +1237,51 @@ mod tests {
 
     fn counted(done: u64) -> Progress {
         let mut p = Progress::new(1, "land", 0);
+        p.unit = "phases".into();
         p.subs.push(SubProgress {
             name: "cargo-workspace".into(),
             done: Figure::counted(done),
             ..Default::default()
         });
         p
+    }
+
+    fn members_test_step(done: u64) -> Progress {
+        let mut p = counted(done);
+        p.unit = "tests".into();
+        p.step = "test".into();
+        p
+    }
+
+    fn run_with(records: &[Progress]) -> Live {
+        assemble(&Inputs {
+            entered_ms: 0,
+            records,
+            runs: &[node_run("b9-r2-0-u-cargo-workspace")],
+            remote: &[],
+            node_waits: &[],
+            slot_wait: None,
+            expected: &|_| Some(2057),
+            whole: &|_| Some(6207),
+            groups: &[],
+            web_base: "",
+            pool: (0, 0),
+        })
+    }
+
+    #[test]
+    fn a_members_own_test_step_count_is_not_shown_as_the_batch_runs() {
+        let live = run_with(&[members_test_step(6878)]);
+        assert_eq!(live.suites[0].done, 0);
+        assert_eq!(live.suites[0].activity, "running");
+        assert_eq!(live.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_batch_runs_own_count_is_shown() {
+        let live = run_with(&[members_test_step(6878), counted(120)]);
+        assert_eq!(count_text(&live.suites[0]), "120 of ~2,057 tests");
+        assert_eq!(live.warnings, Vec::<String>::new());
     }
 
     fn github_run(id: &str) -> Run {
@@ -1420,6 +1462,7 @@ mod tests {
     #[test]
     fn a_node_run_shows_its_count_against_the_expected_total() {
         let mut p = Progress::new(1, "land", 0);
+        p.unit = "phases".into();
         p.subs.push(SubProgress {
             name: "cargo-workspace".into(),
             done: Figure::counted(640),
