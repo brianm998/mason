@@ -4746,6 +4746,15 @@ pub fn reap_hold_etag(site: &Site, holds: &Path, record: &Path, etag: &mut Optio
                 *etag = e;
                 Some(r)
             }
+            // GitHub has no such run: nobody will collect it, so the hold goes.
+            Err(e) if e.kind == ErrorKind::NotFound => {
+                tracing::info!(run = %id, "GitHub has no such run; freeing its runner unit");
+                st.released = true;
+                delete_ref(site, &mut st, record);
+                let _ = std::fs::remove_file(record);
+                remove_hold(holds, &id);
+                return true;
+            }
             Ok(None) | Err(_) => return false,
         },
         None => match site.gh.runs_for_sha(&st.sha) {
@@ -4964,6 +4973,9 @@ pub fn look_at_run(site: &Site, record: &Path, written_ms: Option<u64>) -> Look 
         Some(rid) => match site.gh.run_changed(rid, None) {
             Ok(Some((r, _))) => Some(r),
             Ok(None) => return Look::Unknown,
+            Err(e) if e.kind == ErrorKind::NotFound => {
+                return Look::Over("GitHub has no such run".into())
+            }
             Err(_) => return Look::Unknown,
         },
         None => match site.gh.runs_for_sha(&st.sha) {
@@ -5059,12 +5071,13 @@ pub fn reap_stale_holds(d: &Arc<Daemon>) {
     LAST.store(now, std::sync::atomic::Ordering::SeqCst);
     let d = d.clone();
     std::thread::spawn(move || {
+        let _busy = BusyGuard(&BUSY);
         let _caller = github_budget::as_caller("remote-hold");
         let leases = lease_holds();
         let site_for_record = |rec: &Path| site_of_state(&d, &State::load(rec)?);
         let look = |h: &LeaseHold| match site_for_record(&h.record) {
             Some(site) => look_at_run(&site, &h.record, h.written_ms),
-            None => Look::Unknown,
+            None => no_site_look(h.written_ms, now_ms()),
         };
         let mut memo = OVER
             .lock()
@@ -5085,8 +5098,28 @@ pub fn reap_stale_holds(d: &Arc<Daemon>) {
             keep.push(rec);
         }
         retain_seen(&keep);
-        BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
     });
+}
+
+/// What a hold whose project has no GitHub site (removed, or its remote unset) amounts to: over
+/// once it is older than the shortest orphan window, as [`look_at_run`] treats a missing record.
+/// A hold that does not say when it was written is over too. Pure.
+pub fn no_site_look(written_ms: Option<u64>, now_ms: u64) -> Look {
+    let young = written_ms.is_some_and(|w| now_ms.saturating_sub(w) < ORPHAN_WINDOW_MS);
+    if young {
+        Look::Active("being pushed".into())
+    } else {
+        Look::Over("its project has no GitHub site".into())
+    }
+}
+
+/// Clears a reaper's `BUSY` flag when it goes out of scope, a panic included.
+struct BusyGuard(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// How long after its push a record with no run on GitHub is given up: the pickup timeout, and
@@ -5618,6 +5651,7 @@ pub fn reap_untracked(d: &Arc<Daemon>) {
     LAST.store(now, std::sync::atomic::Ordering::SeqCst);
     let d = d.clone();
     std::thread::spawn(move || {
+        let _busy = BusyGuard(&BUSY);
         let _caller = github_budget::as_caller("remote-hold");
         // An ordinary pass walks the recent tasks only; once an hour (and on the first pass) the
         // walk is full. `recorded` must be complete or the backstop would cancel live runs of
@@ -5667,7 +5701,6 @@ pub fn reap_untracked(d: &Arc<Daemon>) {
                 tracing::info!(project = %id, "backstop cancelled {line}");
             }
         }
-        BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 }
 
@@ -5776,6 +5809,7 @@ pub fn reap_adopted(d: &Arc<Daemon>) {
     }
     let d = d.clone();
     std::thread::spawn(move || {
+        let _busy = BusyGuard(&BUSY);
         let _caller = github_budget::as_caller("remote-hold");
         let holds = holds_dir(&d.cfg.hosts_dir());
         let live: Vec<(String, PathBuf)> = running_holds(&holds)
@@ -5811,7 +5845,6 @@ pub fn reap_adopted(d: &Arc<Daemon>) {
             }
             *MEMO.lock().unwrap_or_else(|e| e.into_inner()) = Some(memo);
         }
-        BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 }
 
@@ -8388,6 +8421,46 @@ mod tests {
         // The result is still there for a call that attaches later.
         let st = State::load(&rec).unwrap();
         assert!(st.released && st.ref_deleted && !st.collected);
+    }
+
+    #[test]
+    fn a_hold_whose_run_github_says_is_not_found_is_released() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let s = site(&r, FakeGh::new(&r, &zip, Mode::Status(404)), clock(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let (holds, rec) = adopted(&r, logs.path(), "n4");
+        match look_at_run(&s, &rec, None) {
+            Look::Over(why) => assert_eq!(why, "GitHub has no such run"),
+            _ => panic!("a 404 is over"),
+        }
+        assert!(reap_hold(&s, &holds, &rec));
+        assert!(running_holds(&holds).is_empty());
+        assert!(record_ended(&rec));
+    }
+
+    #[test]
+    fn a_hold_with_no_site_is_over_once_old() {
+        let now = 10 * ORPHAN_WINDOW_MS;
+        assert!(matches!(no_site_look(Some(now - 1000), now), Look::Active(_)));
+        assert!(matches!(
+            no_site_look(Some(now - ORPHAN_WINDOW_MS), now),
+            Look::Over(_)
+        ));
+        assert!(matches!(no_site_look(None, now), Look::Over(_)));
+    }
+
+    #[test]
+    fn a_reaper_that_panics_leaves_its_busy_flag_clear() {
+        static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let r = std::panic::catch_unwind(|| {
+            let _busy = BusyGuard(&BUSY);
+            panic!("reaper blew up");
+        });
+        assert!(r.is_err());
+        assert!(!BUSY.load(Ordering::SeqCst));
     }
 
     #[test]

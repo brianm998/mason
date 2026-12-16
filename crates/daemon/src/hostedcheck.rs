@@ -1941,7 +1941,7 @@ fn collect(
 /// outage (#2792).
 const NO_RUNNER_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 
-fn no_runner_wait_over(waited: Duration) -> bool {
+pub(crate) fn no_runner_wait_over(waited: Duration) -> bool {
     waited >= NO_RUNNER_WAIT
 }
 

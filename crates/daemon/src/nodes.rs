@@ -259,8 +259,41 @@ pub enum Fault {
     LocalNetworkUnapplied,
 }
 
-/// The state a view amounts to. Pure.
+/// `[nodes] status_every_s` as the poller last read it (0 until it has): what [`state_of`] judges
+/// a stale poll by.
+static STATUS_EVERY_S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A view whose last poll is older than this many poll intervals is as good as lost: the poller
+/// that would have refreshed it is gone or stuck.
+pub const STALE_POLLS: u64 = 3;
+
+/// The state a view amounts to, by the clock and the poll interval the poller last used.
 pub fn state_of(v: &View, lost_after: u32) -> NodeState {
+    state_at(
+        v,
+        lost_after,
+        now_ms(),
+        STATUS_EVERY_S.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// [`state_of`] at the time `now` with polls expected every `every_s` seconds (0: not known, so
+/// no view is stale). A view polled more than [`STALE_POLLS`] intervals ago is
+/// [`NodeState::Lost`], whatever its last status said. Pure.
+pub fn state_at(v: &View, lost_after: u32, now: u64, every_s: u64) -> NodeState {
+    let s = state_now(v, lost_after);
+    let stale = every_s > 0
+        && v.polled_ms > 0
+        && now.saturating_sub(v.polled_ms) > STALE_POLLS * every_s * 1000;
+    match s {
+        NodeState::Accepting | NodeState::NotAccepting(_) | NodeState::Silent(_) if stale => {
+            NodeState::Lost(v.failures.max(lost_after.max(1)))
+        }
+        s => s,
+    }
+}
+
+fn state_now(v: &View, lost_after: u32) -> NodeState {
     match &v.fault {
         Some(Fault::NotPaired) => return NodeState::NotPaired,
         Some(Fault::WrongCertificate) => return NodeState::WrongCertificate,
@@ -801,7 +834,16 @@ pub async fn poll_once(d: &Arc<Daemon>) {
             (row.nid, v)
         });
     }
-    while let Some(Ok((nid, v))) = set.join_next().await {
+    while let Some(joined) = set.join_next().await {
+        // A poll that panicked is lost; the others still count.
+        let Ok((nid, v)) = joined else {
+            crate::bg::report(
+                d,
+                "nodes-poller poll_one",
+                &"a node poll task panicked",
+            );
+            continue;
+        };
         set_capacity(d, &nid, &v, cfg.lost_after_polls);
         d.nodes.set_view(&nid, v);
         if let Some(r) = rows_again.iter().find(|r| r.nid == nid) {
@@ -1904,6 +1946,22 @@ pub fn may_take(d: &Daemon, project: &str) -> bool {
     cfg.enabled && cfg.allows(project) && !d.nodes.lock().paired.is_empty()
 }
 
+/// One pass of the poller under `catch_unwind`: a panic in it (the polls, the GitHub hop's
+/// sweep, the stale-hold release, the runtime push) is filed as a `thread_panic` and the next
+/// pass still runs.
+fn poll_pass(d: &Arc<Daemon>, rt: &tokio::runtime::Runtime) {
+    if let Err(p) = guarded(|| rt.block_on(poll_once(d))) {
+        crate::bg::report(d, "nodes-poller", p.as_ref());
+    }
+}
+
+/// Run one pass, giving back what it panicked with. Pure of the daemon, so a test can drive it.
+pub fn guarded(
+    pass: impl FnOnce(),
+) -> Result<(), Box<dyn std::any::Any + Send>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass))
+}
+
 /// Start the browse thread and the poller. The poller wakes every `[nodes] status_every_s`
 /// (read afresh each time) and does nothing while no node is paired.
 pub fn start(d: &Arc<Daemon>) {
@@ -1921,10 +1979,11 @@ pub fn start(d: &Arc<Daemon>) {
                 let Some(d) = weak.upgrade() else {
                     return;
                 };
-                rt.block_on(poll_once(&d));
+                poll_pass(&d, &rt);
                 let every = load_nodes(&d.cfg.config_dir)
                     .map_or(5, |c| c.status_every_s)
                     .max(1);
+                STATUS_EVERY_S.store(every, std::sync::atomic::Ordering::Relaxed);
                 drop(d);
                 std::thread::sleep(Duration::from_secs(every));
             }
@@ -2569,6 +2628,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_panicking_poll_pass_is_caught_and_the_next_pass_runs() {
+        let mut runs = 0;
+        let first = guarded(|| {
+            runs += 1;
+            panic!("poll blew up");
+        });
+        let msg = crate::bg::message(first.unwrap_err().as_ref());
+        assert_eq!(msg, "poll blew up");
+        assert!(guarded(|| runs += 1).is_ok());
+        assert_eq!(runs, 2);
+    }
+
+    #[test]
+    fn a_view_not_polled_for_three_intervals_is_lost() {
+        let v = View {
+            status: Some(serde_json::json!({"accepting": true})),
+            polled_ms: 100_000,
+            ..Default::default()
+        };
+        assert_eq!(state_at(&v, 6, 100_000 + 15_000, 5), NodeState::Accepting);
+        assert_eq!(state_at(&v, 6, 100_000 + 15_001, 5), NodeState::Lost(6));
+        // An interval that is not known judges nothing; a view never polled stays unpolled.
+        assert_eq!(state_at(&v, 6, 9_000_000, 0), NodeState::Accepting);
+        assert_eq!(
+            state_at(&View::default(), 6, 9_000_000, 5),
+            NodeState::NotPolled
+        );
+    }
 
     fn rec(nid: &str, name: &str, fp: &str) -> Discovered {
         Discovered {
