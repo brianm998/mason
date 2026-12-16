@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2966 exit test: doc tests run only in the packages of .mason/doc-test-packages.txt (decision 2718).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
