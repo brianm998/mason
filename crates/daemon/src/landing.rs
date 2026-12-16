@@ -197,6 +197,9 @@ struct Link {
     tip: Mutex<Tip>,
     /// It went red once: nothing stacks on it again, whatever its reruns find.
     failed: std::sync::atomic::AtomicBool,
+    /// It went red and is being searched (rerun, fix, blame, split): it no longer holds its
+    /// lane, so the next batch may form beside it.
+    searching: std::sync::atomic::AtomicBool,
     /// The batch this one is (or was last) stacked on.
     ahead: Mutex<Option<Arc<Link>>>,
     /// The owner abandoned the batch (`POST /batches/{id}/abandon`), with this reason: its runs
@@ -215,6 +218,10 @@ impl Link {
 
     fn failed(&self) -> bool {
         self.failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn searching(&self) -> bool {
+        self.searching.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn ahead(&self) -> Option<Arc<Link>> {
@@ -3391,7 +3398,13 @@ fn form_and_start(
                     .lock()
                     .running
                     .get(&pid)
-                    .map(|v| v.iter().map(|r| r.footprint.clone()).collect())
+                    .map(|v| {
+                        let all: Vec<(Footprint, bool)> = v
+                            .iter()
+                            .map(|r| (r.footprint.clone(), r.link.searching()))
+                            .collect();
+                        plan::holding_lane(&all)
+                    })
                     .unwrap_or_default();
                 let ahead = if plan::may_run_alongside(&running, &fp, cfg.parallel) {
                     None
@@ -5519,6 +5532,13 @@ impl Runner {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             };
+            if !vr.green && !self.link.searching() {
+                // Red: the batch leaves the line while it is searched, so the next one forms.
+                self.link
+                    .searching
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                d.landing.wake();
+            }
             // -- a stacked batch's result waits for the batch ahead
             if let Some(s) = &stack {
                 if !vr.green {

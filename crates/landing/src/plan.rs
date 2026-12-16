@@ -355,6 +355,16 @@ pub fn plan_groups(
     out
 }
 
+/// The running batches that still hold their lane: those not (`true`) in the red search. A red
+/// batch in its ladder or split leaves the line, so the next batch may form beside it.
+pub fn holding_lane(running: &[(Footprint, bool)]) -> Vec<Footprint> {
+    running
+        .iter()
+        .filter(|(_, searching)| !searching)
+        .map(|(f, _)| f.clone())
+        .collect()
+}
+
 /// May a batch with this footprint run while these are running? Only if it shares no file with
 /// any of them, and no suite with one of its own lane, and the cap allows it. The cap counts
 /// per lane: a client-only batch and a Rust batch share no cargo suite, so each lane has its
@@ -1214,6 +1224,21 @@ mod tests {
         ));
         let both = [rust, fp("c", Lane::Clients)];
         assert!(!may_run_alongside(&both, &fp("d", Lane::Clients), 1));
+    }
+
+    #[test]
+    fn a_red_batch_does_not_hold_its_lane() {
+        let fp = Footprint {
+            files: ["a".to_string()].into(),
+            suites: ["cargo-workspace".to_string()].into(),
+            lane: Lane::Rust,
+            ..Default::default()
+        };
+        let held = holding_lane(&[(fp.clone(), false)]);
+        assert!(!may_run_alongside(&held, &fp, 1));
+        let red = holding_lane(&[(fp.clone(), true)]);
+        assert!(red.is_empty());
+        assert!(may_run_alongside(&red, &fp, 1));
     }
 
     #[test]
