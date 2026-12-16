@@ -1726,6 +1726,24 @@ pub fn is_connection_trouble(text: &str) -> bool {
         || t.contains("fetch failed")
 }
 
+/// Name resolution or routing failures: the daemon waits for the network on those (#1257)
+/// instead of holding the provider.
+fn is_unreachable_network(lower: &str) -> bool {
+    [
+        "can't reach the api server",
+        "unable to connect to api",
+        "check your internet or dns",
+        "enotfound",
+        "eai_again",
+        "enetunreach",
+        "ehostunreach",
+        "econnrefused",
+        "etimedout",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
 /// Decide how an invocation ended, from its stream and exit.
 pub fn decide(st: &ParseState, accepted: bool, exit_code: Option<i32>, stderr: &str) -> Outcome {
     final_outcome(st, accepted, exit_code, stderr)
@@ -1830,7 +1848,8 @@ pub fn final_outcome(
         .is_some_and(|s| (400..500).contains(&s) && s != 429);
     let down = r.api_error_status.is_some_and(|s| s >= 500)
         || (!client_error
-            && (st.terminal_reason.as_deref() == Some("api_error")
+            && ((st.terminal_reason.as_deref() == Some("api_error")
+                && !is_unreachable_network(&t))
                 || is_connection_trouble(&r.text)))
         || t.contains("overloaded")
         || t.contains("api error: 5")
