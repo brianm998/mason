@@ -7,7 +7,7 @@ fail() { echo "s567: $1" >&2; exit 1; }
 grep -q -- '--test it landing_split::' scripts/exit/s546.sh || fail "s546 does not run the it binary's landing_split module"
 ! grep -q -- '--test landing_split' scripts/exit/s546.sh || fail "s546 still names a landing_split test target"
 [ -f crates/daemon/tests/it/landing_split.rs ] || fail "landing_split.rs is gone"
-grep -q 'mod landing_split;' crates/daemon/tests/it/main.rs || fail "main.rs does not declare landing_split"
+grep -Fxq 'mason_it_modules::it_modules!();' crates/daemon/tests/it/main.rs || fail "main.rs does not generate the module list"
 g=$(grep -n 'MASON_SKIP_SWIFT' scripts/exit/s557.sh | head -1 | cut -d: -f1)
 d=$(grep -n 'Darwin' scripts/exit/s557.sh | head -1 | cut -d: -f1)
 w=$(grep -n 'swift build\|swift test' scripts/exit/s557.sh | head -1 | cut -d: -f1)
