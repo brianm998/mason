@@ -8484,7 +8484,10 @@ mod tests {
     #[test]
     fn a_hold_with_no_site_is_over_once_old() {
         let now = 10 * ORPHAN_WINDOW_MS;
-        assert!(matches!(no_site_look(Some(now - 1000), now), Look::Active(_)));
+        assert!(matches!(
+            no_site_look(Some(now - 1000), now),
+            Look::Active(_)
+        ));
         assert!(matches!(
             no_site_look(Some(now - ORPHAN_WINDOW_MS), now),
             Look::Over(_)

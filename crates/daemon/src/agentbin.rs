@@ -212,9 +212,16 @@ pub const TRANSIENT_HOLD: std::time::Duration = std::time::Duration::from_secs(6
 /// found, not executable, wrong format)? Only these hold the project until the binary changes.
 pub fn permanent_launch_failure(said: &str) -> bool {
     let s = said.to_lowercase();
-    ["os error 2)", "os error 13)", "os error 8)", "no such file", "permission denied", "exec format error"]
-        .iter()
-        .any(|m| s.contains(m))
+    [
+        "os error 2)",
+        "os error 13)",
+        "os error 8)",
+        "no such file",
+        "permission denied",
+        "exec format error",
+    ]
+    .iter()
+    .any(|m| s.contains(m))
 }
 
 /// The held projects of one daemon.
@@ -489,10 +496,18 @@ mod tests {
 
     #[test]
     fn only_a_missing_or_unrunnable_program_is_a_permanent_launch_failure() {
-        assert!(permanent_launch_failure("\"/x/claude\": No such file or directory (os error 2)"));
-        assert!(permanent_launch_failure("x: Permission denied (os error 13)"));
-        assert!(!permanent_launch_failure("x: Resource temporarily unavailable (os error 35)"));
-        assert!(!permanent_launch_failure("x: Too many open files (os error 24)"));
+        assert!(permanent_launch_failure(
+            "\"/x/claude\": No such file or directory (os error 2)"
+        ));
+        assert!(permanent_launch_failure(
+            "x: Permission denied (os error 13)"
+        ));
+        assert!(!permanent_launch_failure(
+            "x: Resource temporarily unavailable (os error 35)"
+        ));
+        assert!(!permanent_launch_failure(
+            "x: Too many open files (os error 24)"
+        ));
         assert!(!permanent_launch_failure("x: Text file busy (os error 26)"));
     }
 

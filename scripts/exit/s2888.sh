@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # s2888 exit test: JUnit and XCTest times reach Case.ms (decision 2641).
 set -euo pipefail
 cd "$(dirname "$0")/../.."

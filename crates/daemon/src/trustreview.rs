@@ -433,7 +433,11 @@ mod tests {
         let r = parse(&serde_json::json!({"verdict": "approve"}), "opus").unwrap();
         remember(a, 1, "p:h", &r);
         assert_eq!(cached(a, 1, "p:h"), Some(r));
-        assert_eq!(cached(b, 1, "p:h"), None, "the same task number in another daemon");
+        assert_eq!(
+            cached(b, 1, "p:h"),
+            None,
+            "the same task number in another daemon"
+        );
         forget(a, 1);
         assert_eq!(cached(a, 1, "p:h"), None);
     }

@@ -130,9 +130,11 @@ fn pair(w: &W, first: (&str, &str), second: (&str, &str)) -> (TaskId, TaskId) {
 fn a_lint_error_in_a_file_one_member_added_parks_it_before_any_fix() {
     let w = fixture(agent("git rm -q bad"));
     let (bad, good) = pair(&w, ("bad", "1"), ("right", "2"));
-    wait_for("the author to be sent back and the other to land", 180, || {
-        w.sent_back(bad).is_some() && w.landed(good) && batch(&w).finished_at.is_some()
-    });
+    wait_for(
+        "the author to be sent back and the other to land",
+        180,
+        || w.sent_back(bad).is_some() && w.landed(good) && batch(&w).finished_at.is_some(),
+    );
     assert!(outcomes(&w).is_empty(), "{:?}", outcomes(&w));
     assert!(!w.on_main("bad"));
 }

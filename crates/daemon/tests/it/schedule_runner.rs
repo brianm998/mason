@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! #2401: a scheduled check waits for the test step's units like pipeline work, kills its whole
 //! process group on timeout and removes the checkout only after the group is gone; a recurring

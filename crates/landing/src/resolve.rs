@@ -346,14 +346,6 @@ fn matches(globs: &[String], f: &str) -> bool {
     globs.iter().any(|g| glob_match(g, f))
 }
 
-/// The module name of a `mod x;` or `pub mod x;` line.
-fn mod_name(line: &str) -> Option<&str> {
-    let t = line.trim();
-    let t = t.strip_prefix("pub ").unwrap_or(t).trim_start();
-    let n = t.strip_prefix("mod ")?.strip_suffix(';')?.trim();
-    (!n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(n)
-}
-
 fn has_include(s: &str) -> bool {
     s.lines().any(|l| l.trim().ends_with("!();"))
 }
@@ -507,8 +499,8 @@ mod tests {
         }
     }
     const LIB: &str = "crates/daemon/src/lib.rs";
-    const BASE: &str = "mod a;\nmod b;\n";
-    const GEN: &str = "daemon_mods!();\n";
+    const SIDE_BASE: &str = "mod a;\nmod b;\n";
+    const SIDE_GEN: &str = "daemon_mods!();\n";
 
     #[test]
     fn generated_root_takes_the_include_side() {
@@ -516,12 +508,12 @@ mod tests {
         let ex =
             |p: &str| p == "crates/daemon/src/fixagent.rs" || p == "crates/daemon/src/d/mod.rs";
         assert_eq!(
-            generated_root_side(&sl(), LIB, BASE, GEN, other, &ex),
-            Some(GEN.into())
+            generated_root_side(&sl(), LIB, SIDE_BASE, SIDE_GEN, other, &ex),
+            Some(SIDE_GEN.into())
         );
         assert_eq!(
-            generated_root_side(&sl(), LIB, BASE, other, GEN, &ex),
-            Some(GEN.into())
+            generated_root_side(&sl(), LIB, SIDE_BASE, other, SIDE_GEN, &ex),
+            Some(SIDE_GEN.into())
         );
     }
 
@@ -529,7 +521,7 @@ mod tests {
     fn generated_root_refuses_a_mod_without_a_file() {
         let other = "mod a;\nmod b;\nmod missing;\n";
         assert_eq!(
-            generated_root_side(&sl(), LIB, BASE, GEN, other, &|_| false),
+            generated_root_side(&sl(), LIB, SIDE_BASE, SIDE_GEN, other, &|_| false),
             None
         );
     }
@@ -538,16 +530,29 @@ mod tests {
     fn generated_root_refuses_other_edits() {
         let all = |_: &str| true;
         let extra = "mod a;\nmod b;\nfn x() {}\n";
-        assert_eq!(generated_root_side(&sl(), LIB, BASE, GEN, extra, &all), None);
+        assert_eq!(
+            generated_root_side(&sl(), LIB, SIDE_BASE, SIDE_GEN, extra, &all),
+            None
+        );
         let removed = "mod a;\nmod c;\n";
-        assert_eq!(generated_root_side(&sl(), LIB, BASE, GEN, removed, &all), None);
+        assert_eq!(
+            generated_root_side(&sl(), LIB, SIDE_BASE, SIDE_GEN, removed, &all),
+            None
+        );
     }
 
     #[test]
     fn generated_root_only_for_sorted_lines() {
         let other = "mod a;\nmod b;\nmod c;\n";
         assert_eq!(
-            generated_root(&Resolvers::default(), LIB, BASE, GEN, other, &|_| true),
+            generated_root_side(
+                &Resolvers::default(),
+                LIB,
+                SIDE_BASE,
+                SIDE_GEN,
+                other,
+                &|_| true
+            ),
             None
         );
     }

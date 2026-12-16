@@ -399,7 +399,9 @@ impl Runtimes {
     }
 
     pub fn write_compat_within(dir: &Path, limit: Duration) {
-        let Ok(out) = mason_landing::proc::output(Command::new(dir.join("masond")).arg("compat"), limit) else {
+        let Ok(out) =
+            mason_landing::proc::output(Command::new(dir.join("masond")).arg("compat"), limit)
+        else {
             return;
         };
         let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -3412,7 +3414,11 @@ mod tests {
             } else {
                 format!("@{at}")
             };
-            let flag = if cfg!(target_os = "macos") { "-r" } else { "-d" };
+            let flag = if cfg!(target_os = "macos") {
+                "-r"
+            } else {
+                "-d"
+            };
             let out = Command::new("date")
                 .args([flag, &when, "+%H:%M"])
                 .output()

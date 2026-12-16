@@ -4981,8 +4981,7 @@ impl Broker {
         let (snap, task_of, interactive, cap) = {
             let st = lock(&self.st);
             let snap = st.ledger.snapshot();
-            let task_of: HashMap<u64, u64> =
-                st.by_task.iter().map(|(t, id)| (*id, t.0)).collect();
+            let task_of: HashMap<u64, u64> = st.by_task.iter().map(|(t, id)| (*id, t.0)).collect();
             let interactive: std::collections::HashSet<u64> = snap
                 .holders
                 .iter()

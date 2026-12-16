@@ -2,10 +2,10 @@
 
 //! Historical suite observations. Only the batch views consume these records.
 use crate::{daemon::Daemon, place::Place, placetimes};
-use mason_protocol::{BatchSuiteRun, BatchSuiteSegment};
 use mason_definition::code_tiers::{Tier, Tiers};
-use mason_store::Store;
 use mason_landing::git;
+use mason_protocol::{BatchSuiteRun, BatchSuiteSegment};
+use mason_store::Store;
 use std::path::Path;
 
 fn key(batch: u64) -> String {
@@ -248,7 +248,10 @@ pub fn tier_line(cwd: &Path, names: &[&str]) -> Option<String> {
     for name in names {
         let mut segs: Vec<&str> = name.split("::").collect();
         let leaf = segs.pop().unwrap_or("");
-        let mut files: Vec<&String> = defs.get(leaf).map(|v| v.iter().collect()).unwrap_or_default();
+        let mut files: Vec<&String> = defs
+            .get(leaf)
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
         if files.len() > 1 {
             let by_module: Vec<&String> = files
                 .iter()

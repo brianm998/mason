@@ -32,6 +32,7 @@ fn a_run_check_command_does_not_inherit_the_daemons_secrets() {
         label: String::new(),
         place: None,
         global: false,
+        reuse_delivered: false,
     };
     let r = run(&d, &sp, &mason_daemon::remote::Grant::attached()).unwrap();
     assert!(r.passed, "{r:?}");

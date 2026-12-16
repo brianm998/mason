@@ -33,12 +33,19 @@ fn close_window_forms_the_waiting_group_as_one_verified_batch() {
         w.task("three", &[("x/three.txt", "3")]),
     ];
     wait_for("all three to wait in the window", 60, || queued(&w) == 3);
-    assert!(ts.iter().all(|t| !w.landed(*t)), "the window is ten minutes");
+    assert!(
+        ts.iter().all(|t| !w.landed(*t)),
+        "the window is ten minutes"
+    );
     let (code, body) = close(&w);
     assert_eq!(code, 200, "{body}");
     wait_for("the batch to land", 90, || ts.iter().all(|t| w.landed(*t)));
     for t in ts {
-        assert_eq!(w.d.store.landing_flag(t.0).unwrap(), None, "no landing flag");
+        assert_eq!(
+            w.d.store.landing_flag(t.0).unwrap(),
+            None,
+            "no landing flag"
+        );
         assert!(
             w.d.store.debts(Some(t.0), false).unwrap().is_empty(),
             "no debt for #{t}"
@@ -60,7 +67,10 @@ fn close_window_does_not_pass_a_freeze() {
     let t = w.task("held", &[("x/held.txt", "1")]);
     let (code, body) = close(&w);
     assert_eq!(code, 409, "a frozen queue has no group to close: {body}");
-    assert!(!w.d.landing().window_close_pending(pid_of(&w)), "nothing was queued to close");
+    assert!(
+        !w.d.landing().window_close_pending(pid_of(&w)),
+        "nothing was queued to close"
+    );
     assert!(!w.landed(t), "a freeze holds the task");
     assert!(w.d.store.batches(Some("scratch"), 10).unwrap().is_empty());
 }

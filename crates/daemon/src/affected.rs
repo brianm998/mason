@@ -224,9 +224,8 @@ fn dir_target(
         .any(|line| line.trim() == mason_modlist::GENERATED_MARKER)
     {
         let prefix = format!("{dir}/");
-        names = mason_modlist::test_modules_of(
-            files.iter().filter_map(|f| f.strip_prefix(&prefix)),
-        );
+        names =
+            mason_modlist::test_modules_of(files.iter().filter_map(|f| f.strip_prefix(&prefix)));
     } else {
         let mut prev_path = false;
         for line in main.lines() {
@@ -3792,7 +3791,9 @@ mod tests {
         // Every test of the first two submodules of each module.
         let picked: BTreeSet<String> = tests
             .iter()
-            .filter(|t| t.contains("::submodule_number_0::") || t.contains("::submodule_number_1::"))
+            .filter(|t| {
+                t.contains("::submodule_number_0::") || t.contains("::submodule_number_1::")
+            })
             .cloned()
             .collect();
         assert!(picked.len() >= 400);

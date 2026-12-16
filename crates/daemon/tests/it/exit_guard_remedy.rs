@@ -20,11 +20,7 @@ fn a_cargo_only_script_with_a_grep_line_names_the_marker_as_the_fix() {
     let d = tmp.path();
     std::fs::create_dir_all(d.join("scripts/exit")).unwrap();
     std::fs::create_dir_all(d.join("crates/x")).unwrap();
-    std::fs::write(
-        d.join("crates/x/Cargo.toml"),
-        "[package]\nname = \"x\"\n",
-    )
-    .unwrap();
+    std::fs::write(d.join("crates/x/Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
     for f in ["check-exit-guards.sh", "cargo-only.sh"] {
         std::fs::copy(root.join("scripts").join(f), d.join("scripts").join(f)).unwrap();
     }

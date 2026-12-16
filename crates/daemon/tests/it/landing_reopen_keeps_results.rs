@@ -218,14 +218,26 @@ fn a_reopened_batch_keeps_a_finished_suite_run_and_does_not_start_it_again() {
     // The crash comes after the suite run finished; the batch lands after the restart with the
     // suite started once in all.
     let c = scenario("suites_finished", Tamper::Nothing);
-    assert_eq!(c.suite, c.landed, "the suite was started again: {:?}", c.notes);
-    assert_eq!(c.lint, c.landed, "the lint was started again: {:?}", c.notes);
+    assert_eq!(
+        c.suite, c.landed,
+        "the suite was started again: {:?}",
+        c.notes
+    );
+    assert_eq!(
+        c.lint, c.landed,
+        "the lint was started again: {:?}",
+        c.notes
+    );
 }
 
 #[test]
 fn a_reopened_batch_keeps_a_finished_lint_run() {
     let c = scenario("check_finished", Tamper::Nothing);
-    assert_eq!(c.lint, c.landed, "the lint was started again: {:?}", c.notes);
+    assert_eq!(
+        c.lint, c.landed,
+        "the lint was started again: {:?}",
+        c.notes
+    );
     assert!(
         c.notes
             .iter()

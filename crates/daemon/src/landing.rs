@@ -1094,7 +1094,12 @@ fn list_marks(
     }
     let numstat = mason_landing::git::run(
         repo,
-        &["diff", "--numstat", "--no-renames", &format!("{base}...{head}")],
+        &[
+            "diff",
+            "--numstat",
+            "--no-renames",
+            &format!("{base}...{head}"),
+        ],
     )
     .unwrap_or_default();
     list_marks_in(&numstat, sorted_lines, &|f| {
@@ -5700,7 +5705,8 @@ impl Runner {
                     let mut ok = !files.is_empty() && compile_errors(&text).is_empty();
                     if ok {
                         for f in &files {
-                            let owners = blame_by_files(std::slice::from_ref(f), &active, &self.fps);
+                            let owners =
+                                blame_by_files(std::slice::from_ref(f), &active, &self.fps);
                             match (owners.as_slice(), sole) {
                                 ([o], None) => sole = Some(*o),
                                 ([o], Some(s)) if *o == s => {}
@@ -5712,10 +5718,8 @@ impl Runner {
                         }
                     }
                     if let (true, Some(id)) = (ok, sole) {
-                        let ev = format!(
-                            "lint file {}: only task #{id} touches it",
-                            files.join(", ")
-                        );
+                        let ev =
+                            format!("lint file {}: only task #{id} touches it", files.join(", "));
                         self.park(&mut parked, &mut active, &[id], batch_id, &vr);
                         if let Some(p) = parked.last_mut() {
                             p.reason.push_str(&format!("; evidence: {ev}"));
@@ -9616,15 +9620,14 @@ impl Runner {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
-        for context in lint_status_plan(
-            head,
-            fast_forward,
-            lint.as_deref(),
-            windows.as_deref(),
-        ) {
+        for context in lint_status_plan(head, fast_forward, lint.as_deref(), windows.as_deref()) {
             let why = format!("batch #{batch}: this commit passed the landing {context} tier");
             if let Err(e) = host.post_commit_status(head, context, "success", &why) {
-                tracing::warn!(batch, "could not post the {context} status on {head}: {}", e.detail);
+                tracing::warn!(
+                    batch,
+                    "could not post the {context} status on {head}: {}",
+                    e.detail
+                );
             }
         }
     }
@@ -16266,7 +16269,13 @@ mod tests {
     fn footprint_marks_a_list_file_and_a_deleted_one() {
         let lists = vec!["crates/*/src/lib.rs".to_string()];
         let numstat = "3\t0\tcrates/a/src/lib.rs\n1\t9\tcrates/b/src/lib.rs\n5\t5\tdocs/x.md\n";
-        let (l, solo) = list_marks_in(numstat, &lists, &|f| if f.contains("/b/") { 10 } else { 50 });
+        let (l, solo) = list_marks_in(numstat, &lists, &|f| {
+            if f.contains("/b/") {
+                10
+            } else {
+                50
+            }
+        });
         assert_eq!(l.len(), 2);
         assert!(l.contains("crates/a/src/lib.rs") && l.contains("crates/b/src/lib.rs"));
         assert!(solo, "9 of 10 lines removed");
@@ -16768,7 +16777,10 @@ mod base_red_names_tests {
             vec!["known_red".to_string(), "other".to_string()],
         );
         let why = super::base_red_why(7, &vr, "run b7-r1-bis1");
-        assert!(why.starts_with("batch #7: the failing checks are red on the base alone"), "{why}");
+        assert!(
+            why.starts_with("batch #7: the failing checks are red on the base alone"),
+            "{why}"
+        );
         assert!(why.contains("integration/known_red"), "{why}");
         assert!(why.contains("integration/other"), "{why}");
         assert!(why.contains("lint"), "{why}");

@@ -837,11 +837,7 @@ pub async fn poll_once(d: &Arc<Daemon>) {
     while let Some(joined) = set.join_next().await {
         // A poll that panicked is lost; the others still count.
         let Ok((nid, v)) = joined else {
-            crate::bg::report(
-                d,
-                "nodes-poller poll_one",
-                &"a node poll task panicked",
-            );
+            crate::bg::report(d, "nodes-poller poll_one", &"a node poll task panicked");
             continue;
         };
         set_capacity(d, &nid, &v, cfg.lost_after_polls);
@@ -1956,9 +1952,7 @@ fn poll_pass(d: &Arc<Daemon>, rt: &tokio::runtime::Runtime) {
 }
 
 /// Run one pass, giving back what it panicked with. Pure of the daemon, so a test can drive it.
-pub fn guarded(
-    pass: impl FnOnce(),
-) -> Result<(), Box<dyn std::any::Any + Send>> {
+pub fn guarded(pass: impl FnOnce()) -> Result<(), Box<dyn std::any::Any + Send>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass))
 }
 

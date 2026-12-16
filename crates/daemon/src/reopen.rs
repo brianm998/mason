@@ -498,10 +498,22 @@ mod tests {
     #[test]
     fn an_uncollected_or_cut_run_is_not_kept() {
         for run in [
-            KeptRun { collected: false, ..done() },
-            KeptRun { signal: true, ..done() },
-            KeptRun { timed_out: true, ..done() },
-            KeptRun { stopped: true, ..done() },
+            KeptRun {
+                collected: false,
+                ..done()
+            },
+            KeptRun {
+                signal: true,
+                ..done()
+            },
+            KeptRun {
+                timed_out: true,
+                ..done()
+            },
+            KeptRun {
+                stopped: true,
+                ..done()
+            },
         ] {
             assert!(!kept(&run, true), "{run:?}");
         }
@@ -509,8 +521,20 @@ mod tests {
 
     #[test]
     fn another_tree_or_key_is_not_kept() {
-        assert!(!kept(&KeptRun { tree_match: false, ..done() }, true));
-        assert!(!kept(&KeptRun { key_match: false, ..done() }, true));
+        assert!(!kept(
+            &KeptRun {
+                tree_match: false,
+                ..done()
+            },
+            true
+        ));
+        assert!(!kept(
+            &KeptRun {
+                key_match: false,
+                ..done()
+            },
+            true
+        ));
     }
 
     #[test]

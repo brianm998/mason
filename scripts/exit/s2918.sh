@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# mason: cargo-only
 # Stage 2918 exit test: client suites reuse builds; Gradle runs once; iOS Release is nightly (#2896).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

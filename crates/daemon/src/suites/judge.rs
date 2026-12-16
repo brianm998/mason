@@ -142,9 +142,6 @@ pub(super) fn judge_ran_with(
                             executed: 0,
                             needed: 1,
                         }
-                        // develop has no test of that name: nothing to excuse them by.
-                        AtBase::NoneSelected => None,
-                    }
                     }
                     v => v,
                 }
@@ -467,7 +464,7 @@ pub(crate) fn from_cargo_note(suite: &str, n: usize) -> Option<String> {
 }
 
 /// Whether a run at the base finished and left its results file (when the suite names one).
-fn base_run_usable(suite: &Suite, ran: &Ran, wt: &Path) -> bool {
+pub(super) fn base_run_usable(suite: &Suite, ran: &Ran, wt: &Path) -> bool {
     run_finished(ran)
         && suite
             .results_file
@@ -479,7 +476,10 @@ fn base_run_usable(suite: &Suite, ran: &Ran, wt: &Path) -> bool {
 /// `remote = false`, its device rules), never the project's default runner. With no place a
 /// base run of a Windows suite (`windows-check`) went to an Ubuntu runner, passed there, and
 /// the batch it was compared with was blamed for develop's own Windows break (batch #1619).
-fn base_run_place<'a>(who: &Who, suite: &'a Suite) -> Option<(Option<TaskId>, &'a Suite)> {
+pub(super) fn base_run_place<'a>(
+    who: &Who,
+    suite: &'a Suite,
+) -> Option<(Option<TaskId>, &'a Suite)> {
     place_of_run(who.task.map(|(t, _)| t), suite)
 }
 
@@ -503,7 +503,7 @@ pub fn script_absent_at(c_repo: &Path, base: &str, id: &str) -> bool {
 
 /// The tests red at the base that the ledger and the quarantine hold, for every suite of the
 /// definition, and the tests this batch's own readings found red at the base.
-fn known_red_names(
+pub(super) fn known_red_names(
     d: &Daemon,
     def: &Definition,
     report: Option<&crate::batch_red_tests::Report>,
@@ -1376,7 +1376,7 @@ pub(super) fn split_unrun_names(failing: &[String]) -> (Vec<String>, Vec<String>
 
 /// How many entries a red suite lists, when every one of them never started (`not run: ...`);
 /// 0 when there is none, or when any entry did run and fail (a real red).
-fn unrun_only(failing: &[String]) -> usize {
+pub(super) fn unrun_only(failing: &[String]) -> usize {
     let (_, not_run) = split_unrun_names(failing);
     if not_run.len() == failing.len() {
         not_run.len()
@@ -1386,7 +1386,7 @@ fn unrun_only(failing: &[String]) -> usize {
 }
 
 /// The reason of a step ended by scripts that never ran, even after the continue passes.
-fn unrun_reason(suite: &str, failing: &[String]) -> String {
+pub(super) fn unrun_reason(suite: &str, failing: &[String]) -> String {
     format!(
         "suite `{suite}` did not finish: {} script(s) never started ({}); no result, not a red round",
         failing.len(),
@@ -1444,6 +1444,19 @@ pub(super) fn network_reason(suite: &str, line: &str) -> String {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+
+    #[test]
+    fn a_base_run_is_placed_by_its_suite_so_a_windows_suite_is_not_read_on_ubuntu() {
+        // Batch #1619 (2026-12-15): the base run of `windows-check` was given no place, went to the
+        // default Ubuntu runner, read green, and the batch was blamed for develop's Windows break.
+        let mut suite = Suite::new("windows-check", "x", mason_testing::ParserKind::Regex);
+        suite.runs_on = Some("windows-2022".into());
+        for task in [None, Some(TaskId(7))] {
+            let (t, s) = place_of_run(task, &suite).expect("a base run always has a place");
+            assert_eq!(t, task);
+            assert_eq!(s.runs_on.as_deref(), Some("windows-2022"));
+        }
+    }
 
     #[test]
     fn the_tests_still_running_at_the_kill_are_the_slow_ones_with_no_result() {

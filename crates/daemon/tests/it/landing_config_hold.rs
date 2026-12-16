@@ -75,6 +75,9 @@ fn an_urgent_update_for_a_refused_file_skips_the_gap() {
         last_takeover_ms: Some(100_000_000 - 30 * 60_000),
         min_gap_s: 7200,
         config_refused,
+        express: false,
+        held_by_express: false,
+        blocks_landing: false,
     };
     assert!(matches!(decide(&cfg, &input(false)), Verdict::Wait { .. }));
     assert_eq!(decide(&cfg, &input(true)), Verdict::Go("urgent".into()));

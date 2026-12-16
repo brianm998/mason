@@ -1021,10 +1021,7 @@ pub fn retries_over(failed: u32, since_first: Option<Duration>) -> Option<String
     }
     let waited = since_first?;
     if crate::hostedcheck::no_runner_wait_over(waited) {
-        return Some(format!(
-            "no node gave a result in {} s",
-            waited.as_secs()
-        ));
+        return Some(format!("no node gave a result in {} s", waited.as_secs()));
     }
     None
 }

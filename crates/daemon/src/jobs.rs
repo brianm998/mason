@@ -8461,7 +8461,9 @@ fn crash_cause(detail: &str) -> FailCause {
         || detail.starts_with("the CLI was killed and gave no result")
     {
         FailCause::NoResult
-    } else if detail.contains("stream ended without Finished") || detail.contains("event stream lost") {
+    } else if detail.contains("stream ended without Finished")
+        || detail.contains("event stream lost")
+    {
         FailCause::HostLost
     } else {
         FailCause::AgentError
@@ -8631,7 +8633,11 @@ fn settle_all(
                 overflowed = true;
                 let changed = git::run(
                     &c.wt,
-                    &["log", "--oneline", &format!("{}..HEAD", c.project.base_ref())],
+                    &[
+                        "log",
+                        "--oneline",
+                        &format!("{}..HEAD", c.project.base_ref()),
+                    ],
                 )
                 .unwrap_or_default()
                     + &git::run(&c.wt, &["status", "--short"]).unwrap_or_default();
@@ -11438,7 +11444,10 @@ mod signaled_tests {
         let killed = "the CLI was killed and gave no result; stderr: ";
         assert!(cli_was_signaled(killed));
         assert_eq!(crash_cause(killed), FailCause::NoResult);
-        assert_eq!(crash_cause("stream ended without Finished"), FailCause::HostLost);
+        assert_eq!(
+            crash_cause("stream ended without Finished"),
+            FailCause::HostLost
+        );
         assert_eq!(crash_cause("event stream lost"), FailCause::HostLost);
         assert_eq!(crash_cause("bad request"), FailCause::AgentError);
         for c in [FailCause::NoResult, FailCause::HostLost] {

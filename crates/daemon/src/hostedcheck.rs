@@ -555,6 +555,7 @@ pub fn kept_result(d: &Arc<Daemon>, spec: &CheckSpec, first_round: bool) -> Opti
                     id,
                     stopped: None,
                     phase: None,
+                    reused: None,
                 }
             }
         });

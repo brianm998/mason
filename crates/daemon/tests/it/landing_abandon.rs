@@ -112,7 +112,8 @@ fn abandoning_a_verifying_batch_stops_it_and_queues_its_members_again() {
     });
     let row = w.d.store.batch(first.id).unwrap().unwrap();
     assert!(
-        row.note.contains("abandoned by the owner: rebuild on the new base"),
+        row.note
+            .contains("abandoned by the owner: rebuild on the new base"),
         "{}",
         row.note
     );

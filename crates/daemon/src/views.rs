@@ -5547,10 +5547,7 @@ mod landing_card_tests {
             behind: 9,
             text: text.into(),
         };
-        let waits = [
-            w(1, "predicted conflict with #9"),
-            w(2, "overlaps #9"),
-        ];
+        let waits = [w(1, "predicted conflict with #9"), w(2, "overlaps #9")];
         let base = || "waiting for the 600s window to close".to_string();
         assert_eq!(
             queued_why_apart(base(), false, 1, &waits, 1),

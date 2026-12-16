@@ -260,8 +260,7 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
             st.branch_gone.insert(t.id);
             continue;
         }
-        if confirmed(&st, format!("branch:{}", t.id))
-        {
+        if confirmed(&st, format!("branch:{}", t.id)) {
             d.record_bug(
                 "leftover_branch",
                 &format!(

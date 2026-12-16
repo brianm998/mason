@@ -1022,13 +1022,7 @@ fn run_suite_observed(
         }
         let j = judge_ran_with(suite, &ran, cwd, who.plugin_parser(suite).as_deref());
         if who.task.is_none() && suite.narrowed && run_finished(&ran) {
-            crate::batch_suite::counted(
-                &d.store,
-                &who.id_prefix,
-                &suite.name,
-                cwd,
-                &j.results,
-            );
+            crate::batch_suite::counted(&d.store, &who.id_prefix, &suite.name, cwd, &j.results);
         }
         if let Some(report) = report.as_deref_mut() {
             report_passes(report, suite, &j.results);
@@ -1422,30 +1416,33 @@ fn run_suite_observed(
                     if ask.is_empty() {
                         None
                     } else {
-                    match failing_at_base(
-                        who,
-                        c_repo,
-                        def,
-                        suite,
-                        &tree.base,
-                        repo_lock,
-                        dev.as_ref(),
-                        tpl,
-                        &ask,
-                    ) {
-                        AtBase::Failing(f) => {
-                            let own = who.task.map_or(vec![], |(t, _)| {
-                                crate::basecheck::own_tests(&d.store, &suite.name, t.0)
-                            });
-                            Some(
-                                f.into_iter()
-                                    .filter(|(t, _)| !own.contains(t))
-                                    .collect::<Vec<_>>(),
-                            )
-                        }
-                        AtBase::Unknown => {
-                            unknown_at_base = ask;
-                            None
+                        match failing_at_base(
+                            who,
+                            c_repo,
+                            def,
+                            suite,
+                            &tree.base,
+                            repo_lock,
+                            dev.as_ref(),
+                            tpl,
+                            &ask,
+                        ) {
+                            AtBase::Failing(f) => {
+                                let own = who.task.map_or(vec![], |(t, _)| {
+                                    crate::basecheck::own_tests(&d.store, &suite.name, t.0)
+                                });
+                                Some(
+                                    f.into_iter()
+                                        .filter(|(t, _)| !own.contains(t))
+                                        .collect::<Vec<_>>(),
+                                )
+                            }
+                            AtBase::Unknown => {
+                                unknown_at_base = ask;
+                                None
+                            }
+                            // develop has no test of that name: nothing to excuse them by.
+                            AtBase::NoneSelected => None,
                         }
                     }
                 } else {
@@ -2158,7 +2155,11 @@ mod not_selectable_tests {
     #[test]
     fn the_note_names_the_tests_and_quotes_the_line_that_produced_them() {
         let out = "running 3 tests\nmason-world-hung hung::holder held a world\nok\n";
-        let n = not_selectable_note("cargo-workspace", &["world_slot_hung::hung::holder".into()], out);
+        let n = not_selectable_note(
+            "cargo-workspace",
+            &["world_slot_hung::hung::holder".into()],
+            out,
+        );
         assert!(n.contains("not selectable by the rerun"));
         assert!(n.contains("no test of that name ran in the rerun or on develop"));
         assert!(n.contains("world_slot_hung::hung::holder"));

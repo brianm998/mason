@@ -10,7 +10,8 @@ use mason_core::*;
 use support::lw::*;
 use support::*;
 
-const SOLO: &str = "window = \"1s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const SOLO: &str =
+    "window = \"1s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 
 fn mark(w: &W, t: TaskId, flag: &str) {
     w.d.store
@@ -24,11 +25,9 @@ fn flag(w: &W, t: TaskId) -> Option<String> {
 
 fn red_marked(flag_name: &'static str) -> (W, TaskId) {
     let w = world_built(SOLO, &[]);
-    let t = w.task_with(
-        "red and marked",
-        &[("a/red.alpha", "x")],
-        move |w, t| mark(w, t, flag_name),
-    );
+    let t = w.task_with("red and marked", &[("a/red.alpha", "x")], move |w, t| {
+        mark(w, t, flag_name)
+    });
     (w, t)
 }
 
@@ -48,8 +47,10 @@ fn a_now_task_whose_own_batch_is_red_loses_its_mark() {
     assert_eq!(flag(&w, t), None, "the mark is spent with its batch");
     let b = batch_of(&w, t).unwrap();
     assert!(
-        b.note
-            .contains(&format!("Land now on #{} used; it goes back to the ordinary queue", t.0)),
+        b.note.contains(&format!(
+            "Land now on #{} used; it goes back to the ordinary queue",
+            t.0
+        )),
         "{}",
         b.note
     );

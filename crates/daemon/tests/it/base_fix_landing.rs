@@ -92,14 +92,13 @@ fn batch_notes(w: &W) -> Vec<String> {
 
 /// What a stuck wait shows: the batches, the freezes and the task.
 fn report(w: &W, t: mason_core::TaskId) -> String {
-    let batches: Vec<String> = w
-        .d
-        .store
-        .batches(Some("scratch"), 10)
-        .unwrap()
-        .into_iter()
-        .map(|b| format!("#{} {} round {}: {}", b.id, b.phase, b.round, b.note))
-        .collect();
+    let batches: Vec<String> =
+        w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .into_iter()
+            .map(|b| format!("#{} {} round {}: {}", b.id, b.phase, b.round, b.note))
+            .collect();
     format!(
         "batches:\n{}\nfreezes: {:?}\n{}",
         batches.join("\n"),
@@ -136,7 +135,9 @@ fn a_base_fix_still_red_is_failed_with_the_check_names_and_raises_no_new_freeze(
     let why = w.sent_back(t).unwrap();
     assert!(why.contains("integration/still_red"), "{why}");
     assert!(
-        batch_notes(&w).iter().any(|n| n.contains("integration/still_red")),
+        batch_notes(&w)
+            .iter()
+            .any(|n| n.contains("integration/still_red")),
         "{:?}",
         batch_notes(&w)
     );
