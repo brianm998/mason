@@ -62,6 +62,8 @@ public struct ConnectionTiming: Sendable {
     public var watchEvery: TimeInterval = 2
     /// The pause before each retry.
     public var policy = ReconnectPolicy()
+    /// The time source for liveness and pings; tests replace it so no test waits for a clock.
+    public var clock: @Sendable () -> Date = { Date() }
 
     public init() {}
 }

@@ -16,6 +16,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// How long `masond compat` may take: a binary frozen at launch must not hold the update.
+const COMPAT_DEADLINE: Duration = Duration::from_secs(120);
+
 // ---- channels and configuration -------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,7 +395,13 @@ impl Runtimes {
     /// Ask the build itself (`masond compat`) what it reads and record it as `COMPAT` in `dir`.
     /// Best effort: a build that cannot answer is simply treated as one that cannot be asked.
     pub fn write_compat(dir: &Path) {
-        let Ok(out) = Command::new(dir.join("masond")).arg("compat").output() else {
+        Self::write_compat_within(dir, COMPAT_DEADLINE);
+    }
+
+    pub fn write_compat_within(dir: &Path, limit: Duration) {
+        let Ok(out) =
+            mason_landing::proc::output(Command::new(dir.join("masond")).arg("compat"), limit)
+        else {
             return;
         };
         let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -3164,6 +3173,23 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             );
             return;
         }
+        // While express is on, a takeover waits for the batch in flight to land or be parked,
+        // not for a fixed time (#2955). The owner's Update now was handled above.
+        if Instant::now() >= deadline
+            && crate::update_plan::drain_waits_for_batches(
+                crate::update_plan::express_on(d),
+                !blocking.is_empty(),
+                false,
+            )
+        {
+            let text = format!("express is on: {}", wait_text(&checks, &lines));
+            if text != said {
+                say(d, "waiting for landing", &text);
+                said = text;
+            }
+            d.landing.wait_idle_once(Duration::from_secs(1));
+            continue;
+        }
         if Instant::now() >= deadline {
             let promoting = promoting_batches(d);
             let step = grace_step(&mut grace_at, Instant::now(), grace, !promoting.is_empty());
@@ -3369,10 +3395,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_compat_binary_that_never_exits_leaves_no_file_and_returns() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("mason-compat-hang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = d.join("masond");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 60\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Runtimes::write_compat_within(&d, Duration::from_millis(500));
+        assert!(!d.join("COMPAT").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn the_clock_reads_the_same_as_date_does() {
         for at in [0u64, 86_399, 1_700_000_000, 1_765_800_000, 1_782_000_123] {
-            let out = Command::new("/bin/date")
-                .args(["-r", &at.to_string(), "+%H:%M"])
+            let when = if cfg!(target_os = "macos") {
+                at.to_string()
+            } else {
+                format!("@{at}")
+            };
+            let flag = if cfg!(target_os = "macos") {
+                "-r"
+            } else {
+                "-d"
+            };
+            let out = Command::new("date")
+                .args([flag, &when, "+%H:%M"])
                 .output()
                 .expect("date runs");
             let want = String::from_utf8_lossy(&out.stdout).trim().to_string();

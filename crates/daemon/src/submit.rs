@@ -62,16 +62,24 @@ pub fn skips_review(d: &Daemon, task: u64) -> bool {
 pub fn workflows_from_branch(d: &Daemon, task: u64) -> bool {
     is_submitted(d, task)
         && (d.store.protected_approval(task).ok().flatten().is_some()
-            || d.store
-                .hold(task)
-                .ok()
-                .flatten()
-                .is_some_and(|h| h.approved_by.as_deref().is_some_and(|by| by != REVIEWED)))
+            || d.store.hold(task).ok().flatten().is_some_and(|h| {
+                h.approved_by
+                    .as_deref()
+                    .is_some_and(|by| !is_reviewed_by(by))
+            }))
 }
 
 /// Who approves a hold that `holds = "review"` let through without a person
 /// ([`crate::selfguard`]): not an approval that lets a branch's own workflows run.
 pub const REVIEWED: &str = "review";
+
+/// Starts the `approved_by` of a hold the trust reviewer approved (#2939): a model, not a person.
+pub const REVIEWER_PREFIX: &str = "reviewer:";
+
+/// Was this approval given by the review or the trust reviewer, not by a person?
+pub fn is_reviewed_by(by: &str) -> bool {
+    by == REVIEWED || by.starts_with(REVIEWER_PREFIX)
+}
 
 /// Is `branch` the name MASON gives a task's own branch in `project` (`mason/<project>/t<N>`)?
 pub fn is_task_branch(project: &str, branch: &str) -> bool {

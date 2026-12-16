@@ -14,9 +14,9 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 
 echo "== 1. a healthy daemon reports no findings"
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
-cpu="$root/cpu"; echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
+cpu="$root/cpu"; echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$root/test-config"; export MASON_TEST_CONFIG="$root/test-config"
 free() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
 port=$(free)
 mkdir -p "$root/c"

@@ -1129,6 +1129,11 @@ fn call_for(c: &Command) -> Result<Call, String> {
             Some(json!({"as": c.actor})),
             None,
         ),
+        Cmd::CloseWindow(p) => post(
+            format!("/projects/{}/landing/close-window", p.project),
+            Some(json!({"as": c.actor})),
+            None,
+        ),
         Cmd::Force(t) => post(
             format!("/tasks/{}/force", t.task),
             Some(json!({"reason": c.reason, "as": c.actor})),

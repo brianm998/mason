@@ -27,7 +27,7 @@ chk crates/daemon/src/holds.rs '^pub fn when[(]'
 chk crates/daemon/src/holds.rs '^pub fn when_tz'
 chk crates/daemon/src/nodes.rs '^fn clock_hm'
 chk crates/daemon/src/node_doctor.rs '^pub[(]crate[)] fn hhmm'
-chk crates/daemon/src/http.rs '^fn pause_text'
+chk crates/daemon/src/http/admin.rs '^fn pause_text'
 chk crates/daemon/src/releases/downloads.rs '^fn local_date'
 # The slowdown title is built from the local time; the body keeps UTC for the parser.
 grep -q 'since {since_local}' crates/core/src/introspect.rs

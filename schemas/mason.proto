@@ -177,6 +177,9 @@ message Command {
     ReleaseCommand release = 31;
     // Change the priority of a task that has not landed or been canceled (#2585). Owner only.
     SetTaskPriority set_task_priority = 32;
+    // Stop waiting for the batch window: the next planned group forms now and lands the normal
+    // way (suites, split on red; no override, no debt). `project` is the project's name.
+    ProjectRef close_window = 33;
   }
   // Who is acting and, optionally, why (recorded with overrides).
   string actor = 40;
@@ -206,6 +209,10 @@ message ReleaseCommand {
 
 message TaskRef {
   uint64 task = 1;
+}
+
+message ProjectRef {
+  string project = 1;
 }
 
 // Set the placement mode (#834). `scope` is "global", "project" (with `project`) or "task" (with
@@ -2039,6 +2046,10 @@ message BatchLine {
   // steps, and once it has ended), and every step it plans or has entered, in order.
   optional BatchCurrentStep current_step = 24;
   repeated BatchStep steps = 25;
+  // #2658: the verification round the batch is in (1 from its first verify) and the most rounds
+  // it may take; 0 when not known. `split_round` is now 0 until a split search has started.
+  uint32 verify_round = 26;
+  uint32 round_limit = 27;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2054,6 +2065,18 @@ message BatchCurrentStep {
   uint64 entered_ms = 6;
   // What the step waits on right now ("a node", "CI queued"); empty when nothing.
   string waiting = 7;
+  // #2658: how far along the step is, where the daemon can know ("suite 2 of 5", "member 1 of 3"),
+  // and one line saying what it is doing now. Display only.
+  optional BatchProgress progress = 8;
+  string detail = 9;
+}
+
+// A progress figure: `done` of `total` `unit`s, `approximate` when the total is a guess ("~").
+message BatchProgress {
+  uint64 done = 1;
+  uint64 total = 2;
+  string unit = 3;
+  bool approximate = 4;
 }
 
 // One landing step of a batch.
@@ -2088,6 +2111,10 @@ message BatchSuiteProgress {
   // branch, or the runners page) and what that page is ("waiting for a runner unit (3/4)").
   string url = 7;
   string url_label = 8;
+  // #2658: the tier the suite belongs to: lint, floor, batch, clients, exit, fast or new; and
+  // what it waits for ("a node (marmot busy)") while it is queued, empty when it runs.
+  string tier = 9;
+  string waiting = 10;
 }
 
 // A task's standing within its batch: "verifying", "parked by blame", "landed", ...
@@ -2278,6 +2305,9 @@ message PlannedGroup {
   string starts = 5;
   // Seconds until the window ends, when `ends` is "window".
   uint64 window_left_s = 6;
+  // True only for the first group while it waits out the window (`ordinal` 1 and `ends` is
+  // "window"): the Close window command applies.
+  bool can_close_window = 7;
 }
 
 // One batch of a project, in the history list.

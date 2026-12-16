@@ -14,7 +14,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=${CARGO_TARGET_DIR:-target}/debug
 case "$bin" in /*) ;; *) bin="$PWD/$bin" ;; esac
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }

@@ -30,6 +30,9 @@ fn a_four_shard_suite_granted_one_unit_waits_and_starts_once_two_are_free() {
     let s = Scratch::new("true", serde_json::json!({"steps": {}}));
     s.write_project("scratch", "true", "");
     let d = s.start();
+    // Keep no gha units for landing (a248e3244e): with one of two kept, the flexible lease
+    // waits on the gha-work pool forever. The short grant is what is checked here.
+    d.broker.set_landing_units(0);
     d.broker.set_limit("gha", 2).unwrap();
     // No units kept for landing ([remote_runs] landing_units): this test is about how a split
     // run's units are granted and asked for again, and a kept unit would leave the work pool short.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Long waits (s105) exit test: a real masond, with [stall] long_wait = 1 (second) in notify.toml.
-#  1. With MASON_CPU_FILE at 100 and one compile running, a second compile waits (the first always
+#  1. With the test config cpu_file at 100 and one compile running, a second compile waits (the first always
 #     starts, 8cb1c7b); `mason alerts` raises long_wait for the compile resource and names the CPU
 #     gate; dropping the reading lets it run and the alert clears.
 #  2. A limit set to 0 and a request for it: `mason alerts` raises never_fits at once, with the fix.
@@ -16,8 +16,9 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
+. scripts/lib/test-config.sh
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { set +e; echo "FAILED: $*" >&2; m alerts >&2 2>&1; m resources >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
 # Wait until `mason alerts` matches the pattern (or, with "absent", stops matching).
@@ -34,7 +35,7 @@ alerts_match() {  # PATTERN present|absent
 mkdir -p "$root/c" "$root/d"
 printf '[stall]\nlong_wait = 1\n' > "$root/c/notify.toml"
 echo 100 > "$root/cpu"
-MASON_CPU_FILE="$root/cpu" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
+MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 

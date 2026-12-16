@@ -1,0 +1,756 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Semantic overlaps (#2926): two changes that merge without a text conflict and still do not
+//! compile (or decode) together. A light parse of a unified diff (read with a lot of context, so
+//! a struct or function is whole in its hunk) says which structs gained or lost fields, which
+//! functions changed their parameters, which struct literals and calls were added, and which
+//! proto field numbers were taken. Then:
+//!
+//! - (a) a struct's fields change while other code builds or destructures it without `..`
+//!   ([`against_sites`] for code already in a tree, [`between`] for another waiting task);
+//! - (b) a function's parameters change while another task adds a call to it;
+//! - (c) two tasks add the same field number to one proto message.
+//!
+//! The parse is textual: no macros, no `Self { .. }` literals, structs only (not enum variants),
+//! and a struct whose header is outside the hunk is not seen. A miss is "no finding", never a
+//! wrong one, except that a name shared by two unrelated structs in different modules matches.
+
+use crate::git;
+use crate::proc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// The fields a struct gained and lost.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldChange {
+    pub added: BTreeSet<String>,
+    pub removed: BTreeSet<String>,
+}
+
+/// A place that builds or destructures a struct with braces: `Name { .. }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Site {
+    pub name: String,
+    pub path: String,
+    pub line: usize,
+    /// The body has a `..` (struct update or rest pattern): new fields cannot break it.
+    pub rest: bool,
+    /// The fields the body names.
+    pub fields: BTreeSet<String>,
+    /// The line is one the diff added.
+    pub added: bool,
+}
+
+/// What a diff changes, in the terms above.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Symbols {
+    pub structs: BTreeMap<String, FieldChange>,
+    /// Functions whose parameter list changed.
+    pub fns: BTreeSet<String>,
+    /// Functions called on added lines, with up to a few `path:line` places.
+    pub calls: BTreeMap<String, Vec<String>>,
+    /// Struct literals and patterns on added lines.
+    pub literals: Vec<Site>,
+    /// `(message, field number)` the diff adds.
+    pub proto: BTreeSet<(String, u32)>,
+}
+
+impl Symbols {
+    pub fn is_empty(&self) -> bool {
+        self.structs.is_empty()
+            && self.fns.is_empty()
+            && self.calls.is_empty()
+            && self.literals.is_empty()
+            && self.proto.is_empty()
+    }
+
+    /// The struct names whose fields change.
+    pub fn changed_structs(&self) -> BTreeSet<String> {
+        self.structs.keys().cloned().collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// (a) a struct's fields change under a literal elsewhere.
+    Literal,
+    /// (b) a function's parameters change under a new call.
+    Params,
+    /// (c) the same proto field number.
+    ProtoNumber,
+}
+
+/// One semantic overlap, with where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub kind: Kind,
+    /// What the change does ("adds `approved_text` to `Task`").
+    pub summary: String,
+    /// The places that break: `path:line` with what is there.
+    pub evidence: Vec<String>,
+}
+
+impl Finding {
+    /// One line for the task and the views.
+    pub fn message(&self) -> String {
+        if self.evidence.is_empty() {
+            self.summary.clone()
+        } else {
+            format!("{}; {}", self.summary, self.evidence.join("; "))
+        }
+    }
+}
+
+// ---- the diff ----
+
+struct Hunk {
+    path: String,
+    new_start: usize,
+    lines: Vec<(char, String)>,
+}
+
+fn hunks(diff: &str) -> Vec<Hunk> {
+    let mut out: Vec<Hunk> = vec![];
+    let mut path = String::new();
+    let mut open = false;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            path = rest
+                .rsplit_once(" b/")
+                .map(|(_, p)| p.to_string())
+                .unwrap_or_default();
+            open = false;
+        } else if line.starts_with("@@") {
+            let start = line
+                .split(" +")
+                .nth(1)
+                .and_then(|s| s.split([',', ' ']).next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(1);
+            out.push(Hunk {
+                path: path.clone(),
+                new_start: start,
+                lines: vec![],
+            });
+            open = true;
+        } else if open {
+            if let (Some(c), Some(h)) = (line.chars().next(), out.last_mut()) {
+                if matches!(c, ' ' | '+' | '-') {
+                    h.lines.push((c, line[1..].to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- Rust ----
+
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn code(line: &str) -> &str {
+    line.split_once("//").map_or(line, |(a, _)| a)
+}
+
+/// `rest` without a leading visibility (`pub`, `pub(crate)`).
+fn strip_vis(rest: &str) -> &str {
+    let t = rest.trim_start();
+    if let Some(r) = t.strip_prefix("pub") {
+        if let Some(r) = r.strip_prefix('(') {
+            return r.split_once(')').map_or(t, |(_, a)| a.trim_start());
+        }
+        if r.starts_with(char::is_whitespace) {
+            return r.trim_start();
+        }
+    }
+    t
+}
+
+fn leading_ident(s: &str) -> &str {
+    let end = s.find(|c: char| !is_ident(c)).unwrap_or(s.len());
+    &s[..end]
+}
+
+/// The field named by one `name: Type` (or bare name) part of a body or pattern.
+fn field_name(part: &str) -> Option<String> {
+    let mut p = strip_vis(part.trim());
+    loop {
+        let q = p
+            .strip_prefix("ref ")
+            .or_else(|| p.strip_prefix("mut "))
+            .map(str::trim_start);
+        match q {
+            Some(q) => p = q,
+            None => break,
+        }
+    }
+    let id = leading_ident(p);
+    if id.is_empty() || p[id.len()..].starts_with("::") {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+/// Struct name to its field names, for every `struct Name { .. }` whole in `lines`.
+fn rust_structs(lines: &[&str]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    let mut cur: Option<(String, i32, BTreeSet<String>)> = None;
+    for raw in lines {
+        let l = code(raw);
+        if let Some((name, depth, fields)) = cur.as_mut() {
+            let t = l.trim();
+            if *depth == 1 && !t.starts_with("#[") {
+                if let Some((id, after)) = t_field(t) {
+                    if after.starts_with(':') && !after.starts_with("::") {
+                        fields.insert(id);
+                    }
+                }
+            }
+            *depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+            if *depth <= 0 {
+                out.insert(name.clone(), std::mem::take(fields));
+                cur = None;
+            }
+            continue;
+        }
+        let t = strip_vis(l.trim());
+        let Some(rest) = t.strip_prefix("struct ") else {
+            continue;
+        };
+        let name = leading_ident(rest.trim_start());
+        if name.is_empty() {
+            continue;
+        }
+        let Some((_, after)) = l.split_once('{') else {
+            continue;
+        };
+        if let Some((inner, _)) = after.rsplit_once('}') {
+            // One line: `struct A { x: u32, y: u32 }`.
+            let fields = inner
+                .split(',')
+                .filter_map(|p| p.split_once(':').and_then(|(f, _)| field_name(f)))
+                .collect();
+            out.insert(name.to_string(), fields);
+            continue;
+        }
+        let depth = 1 + after.matches('{').count() as i32 - after.matches('}').count() as i32;
+        cur = Some((name.to_string(), depth, BTreeSet::new()));
+    }
+    out
+}
+
+/// The leading identifier of a field line (after visibility) and what follows it.
+fn t_field(t: &str) -> Option<(String, &str)> {
+    let p = strip_vis(t);
+    let id = leading_ident(p);
+    if id.is_empty() {
+        return None;
+    }
+    Some((id.to_string(), p[id.len()..].trim_start()))
+}
+
+/// Function name to the set of its normalized parameter lists, for every `fn name(` in `lines`.
+fn rust_fns(lines: &[&str]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (i, raw) in lines.iter().enumerate() {
+        let l = code(raw);
+        let mut from = 0;
+        while let Some(p) = l[from..].find("fn ") {
+            let at = from + p;
+            from = at + 3;
+            if l[..at].chars().next_back().is_some_and(is_ident) {
+                continue;
+            }
+            let name = leading_ident(l[at + 3..].trim_start());
+            if name.is_empty() {
+                continue;
+            }
+            let Some(open) = l[at..].find('(') else {
+                continue;
+            };
+            let mut text = String::new();
+            let mut depth = 0i32;
+            let mut done = false;
+            let mut first = true;
+            for seg in lines.iter().skip(i).take(40) {
+                let seg = code(seg);
+                let seg = if first { &seg[at + open..] } else { seg };
+                first = false;
+                for c in seg.chars() {
+                    match c {
+                        '(' => {
+                            depth += 1;
+                            if depth == 1 {
+                                continue;
+                            }
+                        }
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                done = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !c.is_whitespace() {
+                        text.push(c);
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+            if done {
+                let text = text.trim_end_matches(',').to_string();
+                out.entry(name.to_string()).or_default().insert(text);
+            }
+        }
+    }
+    out
+}
+
+const NOT_A_LITERAL: [&str; 9] = [
+    "struct", "enum", "impl", "for", "trait", "union", "mod", "dyn", "where",
+];
+
+/// Every `Name { .. }` in `lines` (`(line number, added, text)`), for the names in `only` (every
+/// capitalized name when `None`). Definitions, impl headers and return types are not sites.
+pub fn scan_literals(
+    path: &str,
+    lines: &[(usize, bool, &str)],
+    only: Option<&BTreeSet<String>>,
+) -> Vec<Site> {
+    let mut text = String::new();
+    let mut starts = vec![];
+    for (_, _, l) in lines {
+        starts.push(text.len());
+        text.push_str(code(l));
+        text.push('\n');
+    }
+    let b = text.as_bytes();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i] as char;
+        let word_start = c.is_ascii_uppercase() && (i == 0 || !is_ident(b[i - 1] as char));
+        if !word_start {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() && is_ident(b[j] as char) {
+            j += 1;
+        }
+        let name = &text[i..j];
+        let mut k = j;
+        while k < b.len() && (b[k] == b' ' || b[k] == b'\t') {
+            k += 1;
+        }
+        let wanted = only.is_none_or(|s| s.contains(name));
+        if !wanted || k >= b.len() || b[k] != b'{' {
+            i = j;
+            continue;
+        }
+        let before = text[..i].trim_end();
+        let prev_word = before
+            .rsplit(|c: char| !is_ident(c))
+            .next()
+            .unwrap_or_default();
+        if NOT_A_LITERAL.contains(&prev_word) || before.ends_with("->") || before.ends_with('>') {
+            i = j;
+            continue;
+        }
+        let Some(close) = matching(&text, k) else {
+            i = j;
+            continue;
+        };
+        let body = &text[k + 1..close];
+        let idx = starts.partition_point(|s| *s <= i).saturating_sub(1);
+        let (line, added, _) = lines[idx];
+        out.push(Site {
+            name: name.to_string(),
+            path: path.to_string(),
+            line,
+            rest: has_rest(body),
+            fields: body_fields(body),
+            added,
+        });
+        i = j;
+    }
+    out
+}
+
+/// The index of the `}` closing the `{` at `open`.
+fn matching(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (n, c) in text[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + n);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The body's parts split at top-level commas.
+fn top_level_parts(body: &str) -> Vec<&str> {
+    let mut parts = vec![];
+    let mut depth = 0i32;
+    let mut from = 0;
+    for (n, c) in body.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&body[from..n]);
+                from = n + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&body[from..]);
+    parts
+}
+
+/// A part that starts with `..` (not `..=`): struct update syntax or a rest pattern.
+fn has_rest(body: &str) -> bool {
+    top_level_parts(body).iter().any(|p| {
+        let t = p.trim();
+        t.starts_with("..") && !t.starts_with("..=")
+    })
+}
+
+fn body_fields(body: &str) -> BTreeSet<String> {
+    top_level_parts(body)
+        .iter()
+        .filter(|p| !p.trim().starts_with(".."))
+        .filter_map(|p| field_name(p))
+        .collect()
+}
+
+/// Does the site break when the struct changes this way?
+fn breaks(site: &Site, change: &FieldChange) -> bool {
+    !site.rest
+        && (change.added.iter().any(|f| !site.fields.contains(f))
+            || change.removed.iter().any(|f| site.fields.contains(f)))
+}
+
+fn describe(name: &str, change: &FieldChange) -> String {
+    let list = |s: &BTreeSet<String>| {
+        s.iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (change.added.is_empty(), change.removed.is_empty()) {
+        (false, true) => format!("adds {} to `{name}`", list(&change.added)),
+        (true, false) => format!("removes {} from `{name}`", list(&change.removed)),
+        _ => format!(
+            "adds {} to and removes {} from `{name}`",
+            list(&change.added),
+            list(&change.removed)
+        ),
+    }
+}
+
+/// Is the call a keyword or std noise no task would change the parameters of on purpose? No:
+/// every name counts, but the common keywords that take `(` are not calls.
+const NOT_CALLS: [&str; 12] = [
+    "if", "while", "match", "for", "return", "in", "loop", "fn", "Some", "Ok", "Err", "None",
+];
+
+fn calls_in(line: &str, out: &mut Vec<String>) {
+    let l = code(line);
+    let b = l.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !((b[i] as char).is_ascii_alphabetic() || b[i] == b'_')
+            || (i > 0 && is_ident(b[i - 1] as char))
+        {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < b.len() && is_ident(b[j] as char) {
+            j += 1;
+        }
+        let name = &l[i..j];
+        let is_call = b.get(j) == Some(&b'(');
+        let is_def = l[..i].trim_end().ends_with("fn");
+        if is_call && !is_def && !NOT_CALLS.contains(&name) {
+            out.push(name.to_string());
+        }
+        i = j;
+    }
+}
+
+// ---- proto ----
+
+/// Message name to its field numbers, for the messages in `lines`. A `oneof` counts for its
+/// message; an `enum` has no field numbers.
+fn proto_numbers(lines: &[&str]) -> BTreeMap<String, BTreeSet<u32>> {
+    let mut out: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut stack: Vec<Option<String>> = vec![];
+    for raw in lines {
+        let t = code(raw).trim();
+        let first = leading_ident(t);
+        if t.starts_with('}') {
+            stack.pop();
+            continue;
+        }
+        if matches!(
+            first,
+            "message" | "enum" | "oneof" | "service" | "extend" | "rpc"
+        ) && t.contains('{')
+        {
+            let name = t[first.len()..].trim_start();
+            let name = leading_ident(name).to_string();
+            let scope = match first {
+                "message" => Some(name),
+                "oneof" => stack.last().cloned().flatten(),
+                _ => None,
+            };
+            if !t.contains('}') {
+                stack.push(scope);
+            }
+            continue;
+        }
+        let Some(Some(msg)) = stack.last() else {
+            continue;
+        };
+        if matches!(first, "reserved" | "option" | "extensions" | "") {
+            continue;
+        }
+        if let Some((_, after)) = t.split_once('=') {
+            let n: String = after
+                .trim_start()
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(n) = n.parse() {
+                out.entry(msg.clone()).or_default().insert(n);
+            }
+        }
+    }
+    out
+}
+
+impl Symbols {
+    /// What a unified diff (of `.rs` and `.proto` files; others are ignored) changes.
+    pub fn from_diff(diff: &str) -> Symbols {
+        let mut s = Symbols::default();
+        for h in hunks(diff) {
+            let old: Vec<&str> = h
+                .lines
+                .iter()
+                .filter(|(c, _)| *c != '+')
+                .map(|(_, l)| l.as_str())
+                .collect();
+            let mut new: Vec<(usize, bool, &str)> = vec![];
+            let mut n = h.new_start;
+            for (c, l) in &h.lines {
+                if *c != '-' {
+                    new.push((n, *c == '+', l.as_str()));
+                    n += 1;
+                }
+            }
+            let new_text: Vec<&str> = new.iter().map(|(_, _, l)| *l).collect();
+            if h.path.ends_with(".rs") {
+                s.rust_hunk(&h.path, &old, &new, &new_text);
+            } else if h.path.ends_with(".proto") {
+                let (o, nw) = (proto_numbers(&old), proto_numbers(&new_text));
+                for (msg, nums) in nw {
+                    let before = o.get(&msg);
+                    for num in nums {
+                        if before.is_some_and(|b| !b.contains(&num)) {
+                            s.proto.insert((msg.clone(), num));
+                        }
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    fn rust_hunk(
+        &mut self,
+        path: &str,
+        old: &[&str],
+        new: &[(usize, bool, &str)],
+        new_text: &[&str],
+    ) {
+        let (os, ns) = (rust_structs(old), rust_structs(new_text));
+        for (name, nf) in &ns {
+            let Some(of) = os.get(name) else { continue };
+            let e = self.structs.entry(name.clone()).or_default();
+            e.added.extend(nf.difference(of).cloned());
+            e.removed.extend(of.difference(nf).cloned());
+        }
+        self.structs
+            .retain(|_, c| !c.added.is_empty() || !c.removed.is_empty());
+        let (of, nf) = (rust_fns(old), rust_fns(new_text));
+        for (name, params) in &nf {
+            if of.get(name).is_some_and(|o| o != params) {
+                self.fns.insert(name.clone());
+            }
+        }
+        for (line, added, l) in new {
+            if !added {
+                continue;
+            }
+            let mut names = vec![];
+            calls_in(l, &mut names);
+            for n in names {
+                let at = self.calls.entry(n).or_default();
+                if at.len() < 3 {
+                    at.push(format!("{path}:{line}"));
+                }
+            }
+        }
+        self.literals.extend(
+            scan_literals(path, new, None)
+                .into_iter()
+                .filter(|s| s.added),
+        );
+    }
+}
+
+// ---- overlaps ----
+
+/// (a) against code already in a tree: the `sites` that break under the struct changes in `sym`.
+pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
+    let mut out = vec![];
+    for (name, change) in &sym.structs {
+        let hits: Vec<String> = sites
+            .iter()
+            .filter(|s| &s.name == name && breaks(s, change))
+            .map(|s| {
+                format!(
+                    "`{}:{}` builds or destructures `{name}` exhaustively",
+                    s.path, s.line
+                )
+            })
+            .collect();
+        if !hits.is_empty() {
+            out.push(Finding {
+                kind: Kind::Literal,
+                summary: describe(name, change),
+                evidence: hits,
+            });
+        }
+    }
+    out
+}
+
+/// Semantic overlaps of two waiting tasks, either way round.
+pub fn between(a: &Symbols, b: &Symbols) -> Vec<Finding> {
+    let mut out = vec![];
+    for (x, y) in [(a, b), (b, a)] {
+        out.extend(against_sites(x, &y.literals));
+        for f in &x.fns {
+            if let Some(at) = y.calls.get(f) {
+                out.push(Finding {
+                    kind: Kind::Params,
+                    summary: format!("changes the parameters of `{f}`"),
+                    evidence: at
+                        .iter()
+                        .map(|p| format!("`{p}` adds a call to it"))
+                        .collect(),
+                });
+            }
+        }
+    }
+    for (msg, n) in a.proto.intersection(&b.proto) {
+        out.push(Finding {
+            kind: Kind::ProtoNumber,
+            summary: format!("both add field number {n} to message `{msg}`"),
+            evidence: vec![],
+        });
+    }
+    out
+}
+
+/// The tree of a trial merge of `a` and `b` (`git merge-tree --write-tree`), also when it has
+/// conflicts. `None` when git cannot say.
+pub fn merged_tree(repo: &Path, a: &str, b: &str) -> Option<String> {
+    let mut cmd = git::command_in(repo);
+    cmd.args(["merge-tree", "--write-tree", "--no-messages", a, b])
+        .current_dir(repo);
+    let o = proc::output(&mut cmd, git::default_deadline()).ok()?;
+    if !matches!(o.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let out = String::from_utf8_lossy(&o.stdout);
+    let id = out.lines().next()?.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Every site of the `names` structs in the Rust files of `tree`.
+pub fn sites_in_tree(repo: &Path, tree: &str, names: &BTreeSet<String>) -> Vec<Site> {
+    if names.is_empty() {
+        return vec![];
+    }
+    let pat = format!(
+        "({})[[:space:]]*\\{{",
+        names.iter().cloned().collect::<Vec<_>>().join("|")
+    );
+    let Ok(files) = git::run(repo, &["grep", "-l", "-E", &pat, tree, "--", "*.rs"]) else {
+        return vec![];
+    };
+    let prefix = format!("{tree}:");
+    let mut out = vec![];
+    for f in files.lines() {
+        let path = f.strip_prefix(&prefix).unwrap_or(f);
+        let Ok(body) = git::run(repo, &["show", &format!("{tree}:{path}")]) else {
+            continue;
+        };
+        let lines: Vec<(usize, bool, &str)> = body
+            .lines()
+            .enumerate()
+            .map(|(i, l)| (i + 1, false, l))
+            .collect();
+        out.extend(scan_literals(path, &lines, Some(names)));
+    }
+    out
+}
+
+/// The symbols `head` changes against `tip` (the diff from their merge base).
+pub fn symbols_of(repo: &Path, tip: &str, head: &str) -> Option<Symbols> {
+    let range = format!("{tip}...{head}");
+    let out = git::run(
+        repo,
+        &[
+            "diff",
+            "--no-renames",
+            "-U100000",
+            &range,
+            "--",
+            "*.rs",
+            "*.proto",
+        ],
+    )
+    .ok()?;
+    Some(Symbols::from_diff(&out))
+}
+
+/// The semantic overlaps of `head`'s change with the code of `tip` (a trial merge of the two):
+/// struct literals the merge leaves broken.
+pub fn against_base(repo: &Path, tip: &str, head: &str, sym: &Symbols) -> Vec<Finding> {
+    let names = sym.changed_structs();
+    if names.is_empty() {
+        return vec![];
+    }
+    let Some(tree) = merged_tree(repo, head, tip) else {
+        return vec![];
+    };
+    against_sites(sym, &sites_in_tree(repo, &tree, &names))
+}

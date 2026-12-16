@@ -23,7 +23,7 @@ fi
 [ -x "$claude" ] || { echo "cannot find claude; set CLAUDE_BIN" >&2; exit 2; }
 "$claude" auth status 2>/dev/null | grep -q '"loggedIn": true' || { echo "claude is not logged in" >&2; exit 2; }
 
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 

@@ -299,3 +299,50 @@ fn credit_regex_lines_become_credited_cases_and_plain_passes_stay_passes() {
     s.credit_regex = Some("(".into());
     assert!(parse(ParserKind::Regex, log, &s).is_err());
 }
+
+// s2888: the time a JUnit `<testcase>` and an XCTest result line carry reaches `Case.ms`.
+#[test]
+fn junit_keeps_each_cases_time_as_milliseconds() {
+    let r = parse(
+        ParserKind::Junit,
+        "<testsuite><testcase name='a' classname='c' time=\"0.123\"/><testcase name='b' classname='c' time='12'/><testcase name='d' classname='c' time='abc'/><testcase name='e' classname='c' time='-1'/><testcase name='f' classname='c'/></testsuite>",
+        &suite(ParserKind::Junit),
+    )
+    .unwrap();
+    assert_eq!(r.names(), vec!["c.a", "c.b", "c.d", "c.e", "c.f"]);
+    assert_eq!(r.passed(), 5);
+    let ms: Vec<Option<u64>> = r.cases.iter().map(|c| c.ms).collect();
+    assert_eq!(ms, vec![Some(123), Some(12000), None, None, None]);
+}
+
+#[test]
+fn a_skipped_junit_case_has_no_time() {
+    let r = parse(
+        ParserKind::Junit,
+        "<testsuite><testcase name='a' classname='c' time='1.5'><skipped/></testcase></testsuite>",
+        &suite(ParserKind::Junit),
+    )
+    .unwrap();
+    assert_eq!(r.skipped(), 1);
+    assert_eq!(r.cases[0].ms, None);
+}
+
+#[test]
+fn xctest_lines_give_the_trailing_seconds_in_both_forms() {
+    let text = "Test Case '-[A b]' passed (0.1 seconds).\nTest case 'A/c()' passed on 'My Mac - App (123)' (0.1 seconds)\nTest Case '-[A d]' failed (2 seconds).\nTest case 'A/e()' passed on 'Mac (123)'\n";
+    let r = parse(ParserKind::Xctest, text, &suite(ParserKind::Xctest)).unwrap();
+    assert_eq!(r.names(), vec!["-[A b]", "A/c()", "-[A d]", "A/e()"]);
+    let ms: Vec<Option<u64>> = r.cases.iter().map(|c| c.ms).collect();
+    assert_eq!(ms, vec![Some(100), Some(100), Some(2000), None]);
+}
+
+#[test]
+fn test_times_of_a_parsed_junit_document_are_the_timed_cases_only() {
+    let r = parse(
+        ParserKind::Junit,
+        "<testsuite><testcase name='a' classname='c' time='0.5'/><testcase name='b' classname='c'/></testsuite>",
+        &suite(ParserKind::Junit),
+    )
+    .unwrap();
+    assert_eq!(r.test_times(), vec![("c.a".to_string(), 500)]);
+}

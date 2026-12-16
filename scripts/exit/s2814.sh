@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 grep -q 'set_epoch' crates/scheduler/src/ledger.rs
-grep -q 'lease_close_external' crates/daemon/src/http.rs
+grep -q 'lease_close_external' crates/daemon/src/http/resources.rs
 grep -q 'stale_epoch' crates/cli/src/resources.rs
 test -f docs/decisions/2570-lease-boot-epoch.md
 test -f docs/stages/s2814.md

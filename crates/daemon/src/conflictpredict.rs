@@ -11,6 +11,7 @@ use mason_core::ProjectId;
 use mason_landing::config::LandingConfig;
 use mason_landing::git;
 use mason_landing::predict::{self, Cache, AGAINST_BASE};
+use mason_landing::semantic::{self, Finding};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -27,14 +28,22 @@ pub struct Predict {
     pairs: Vec<(u64, u64, Vec<String>)>,
     /// Predicted conflicts of a task with the base tip.
     base: BTreeMap<u64, Vec<String>>,
+    /// Semantic overlaps between waiting tasks (#2926): a struct's fields against a literal, a
+    /// function's parameters against a call, a proto field number taken twice.
+    sem_pairs: Vec<(u64, u64, Vec<Finding>)>,
+    /// What a task's change breaks in the base tip (struct literals), by task.
+    sem_base: BTreeMap<u64, Vec<Finding>>,
 }
 
 impl Predict {
     /// The waiting tasks `task` is predicted to conflict with.
     pub fn apart_of(&self, task: u64) -> BTreeSet<u64> {
+        let sem = self.sem_pairs.iter().map(|(a, b, _)| (a, b));
         self.pairs
             .iter()
-            .filter_map(|(a, b, _)| match (*a == task, *b == task) {
+            .map(|(a, b, _)| (a, b))
+            .chain(sem)
+            .filter_map(|(a, b)| match (*a == task, *b == task) {
                 (true, _) => Some(*b),
                 (_, true) => Some(*a),
                 _ => None,
@@ -45,6 +54,19 @@ impl Predict {
     /// The files `task` is predicted to conflict with the base tip over.
     pub fn base_conflict(&self, task: u64) -> Option<&Vec<String>> {
         self.base.get(&task)
+    }
+
+    /// What `task`'s change breaks in the base tip, one message per finding (#2926).
+    pub fn semantic_base(&self, task: u64) -> Vec<String> {
+        self.sem_base
+            .get(&task)
+            .map(|v| v.iter().map(Finding::message).collect())
+            .unwrap_or_default()
+    }
+
+    /// The semantic overlaps between waiting tasks, for the views.
+    pub fn semantic_pairs(&self) -> &[(u64, u64, Vec<Finding>)] {
+        &self.sem_pairs
     }
 
     /// The predicted pairs, for the views.
@@ -102,6 +124,9 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, waiting: &[
             st.pairs
                 .retain(|(a, b, _)| unchanged.contains(a) && unchanged.contains(b));
             st.base.retain(|t, _| unchanged.contains(t));
+            st.sem_pairs
+                .retain(|(a, b, _)| unchanged.contains(a) && unchanged.contains(b));
+            st.sem_base.retain(|t, _| unchanged.contains(t));
             st.waiting = waiting.to_vec();
             st.complete = false;
         }
@@ -117,10 +142,15 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, waiting: &[
         .name("conflict-predict".into())
         .spawn(move || {
             let cache = pass(&worker, &repo, &old, &tip, &cfg, &waiting);
+            let (sem_pairs, sem_base) = semantic_pass(&repo, &tip, &waiting);
             crate::landing::with_predict(&worker, pid, |st| {
                 st.running = false;
                 if st.tip == tip {
                     st.rebuild(&cache, &cfg);
+                    if st.waiting == waiting {
+                        st.sem_pairs = sem_pairs;
+                        st.sem_base = sem_base;
+                    }
                     let n = waiting.iter().map(|w| &w.1).collect::<BTreeSet<_>>().len();
                     st.complete = st.waiting == waiting && cache.len() == n * (n + 1) / 2;
                 }
@@ -194,4 +224,32 @@ fn carry(cache: &mut Cache, repo: &std::path::Path, old: &str, new: &str, live: 
         own.insert(h.as_str(), files);
     }
     cache.carry(old, new, &touched, &|h| own[h].clone());
+}
+
+type SemanticResult = (Vec<(u64, u64, Vec<Finding>)>, BTreeMap<u64, Vec<Finding>>);
+
+/// Semantic overlaps (#2926): the symbols each waiting head changes against the base tip, the
+/// overlaps of each pair, and what each head breaks in a trial merge with the tip.
+fn semantic_pass(repo: &std::path::Path, tip: &str, waiting: &[(u64, String)]) -> SemanticResult {
+    let syms: Vec<_> = waiting
+        .iter()
+        .map(|(t, h)| (*t, h, semantic::symbols_of(repo, tip, h)))
+        .collect();
+    let mut pairs = vec![];
+    let mut base = BTreeMap::new();
+    for (i, (ta, ha, sa)) in syms.iter().enumerate() {
+        let Some(sa) = sa else { continue };
+        let found = semantic::against_base(repo, tip, ha, sa);
+        if !found.is_empty() {
+            base.insert(*ta, found);
+        }
+        for (tb, _, sb) in &syms[i + 1..] {
+            let Some(sb) = sb else { continue };
+            let found = semantic::between(sa, sb);
+            if !found.is_empty() {
+                pairs.push((*ta, *tb, found));
+            }
+        }
+    }
+    (pairs, base)
 }

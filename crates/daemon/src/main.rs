@@ -378,6 +378,47 @@ fn main() {
         }
         cfg.exec_args = keep;
     }
+    // Where the store lives (#2936): `[store] dir`, else on a new macOS install with the data
+    // directory on another volume, the system volume. A move needs the single-instance lock.
+    match mason_daemon::config::load_store_dir(&cfg.config_dir) {
+        Ok(Some(d)) => cfg.store_dir = Some(d),
+        Ok(None) => {
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            cfg.store_dir =
+                home.and_then(|h| mason_daemon::store_move::default_store_dir(&cfg.data_dir, &h));
+        }
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    }
+    if let Some(dir) = cfg.store_dir.clone() {
+        let moved = http::ensure_single(&cfg)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                mason_daemon::store_move::ensure_moved(
+                    &cfg.data_dir,
+                    &dir,
+                    mason_daemon::daemon::now_ms(),
+                    &|a, b| std::fs::copy(a, b),
+                )
+            });
+        match moved {
+            Ok(mason_daemon::store_move::Outcome::Moved(sfx)) => eprintln!(
+                "masond: moved the store to {} (old files kept as store.db{sfx})",
+                dir.display()
+            ),
+            Ok(_) => {}
+            Err(e) => {
+                // Never stop the pipeline for this: keep using the original place.
+                eprintln!(
+                    "masond: store not moved to {}: {e}; using the data directory",
+                    dir.display()
+                );
+                cfg.store_dir = None;
+            }
+        }
+    }
     // Run from `runtimes/<sha>/`: the loader picks the runtime, rolling back by itself
     // after three crashes in five minutes. Unix replaces itself with it (exec); Windows
     // has no exec, so the loader stays and supervises the daemon as a child.

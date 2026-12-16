@@ -55,6 +55,7 @@ fn handled(r: &Resolvers, json_union: &[String], path: &str) -> bool {
         &r.sorted_lines,
         &r.append_lines,
         &r.sorted_rows,
+        &r.generated_lists,
         json_union,
     ]
     .iter()
