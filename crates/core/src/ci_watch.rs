@@ -757,6 +757,7 @@ pub fn error_excerpt(log: &str, max_lines: usize) -> String {
 /// the canceled tickets let go, which no cover rule may pick again, and the jobs freed.
 fn release_dead_tickets(
     state: &mut State,
+    runs: &[RunRec],
     ctx: &Ctx,
 ) -> (BTreeSet<u64>, Vec<(String, String, u64)>) {
     let mut cleared = BTreeSet::new();
@@ -765,10 +766,22 @@ fn release_dead_tickets(
         for (name, js) in ws.jobs.iter_mut() {
             // A job that holds nothing keeps its canceled ticket (the owner closed it on
             // purpose), unless it now fails with an error the ticket was not for.
+            // The newest failing run not yet folded into the state counts as the current error.
+            let newest = runs
+                .iter()
+                .filter(|r| {
+                    r.workflow == *w
+                        && r.id > ws.last_run
+                        && r.jobs
+                            .iter()
+                            .any(|j| j.name == *name && j.conclusion.as_deref() == Some("failure"))
+                })
+                .max_by_key(|r| (r.created_ms, r.id))
+                .and_then(|r| r.jobs.iter().find(|j| j.name == *name))
+                .map(|j| &j.signatures);
+            let current = newest.unwrap_or(&js.signatures);
             let changed = js.ticket_sigs.as_ref().is_some_and(|ts| {
-                !ts.is_empty()
-                    && !js.signatures.is_empty()
-                    && !js.signatures.iter().any(|s| ts.contains(s))
+                !ts.is_empty() && !current.is_empty() && !current.iter().any(|s| ts.contains(s))
             });
             let Some(t) = js
                 .ticket
@@ -803,7 +816,7 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
     let mut open_auto = ctx.open_auto;
     let mut open_approved = ctx.open_approved;
     let mut decided: BTreeSet<String> = BTreeSet::new();
-    let (cleared, released) = release_dead_tickets(state, ctx);
+    let (cleared, released) = release_dead_tickets(state, runs, ctx);
 
     let mut file = |state: &mut State, out: &mut Vec<File>, mut f: File| {
         let k = f.key();
