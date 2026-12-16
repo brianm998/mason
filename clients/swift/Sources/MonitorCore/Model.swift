@@ -321,6 +321,11 @@ public final class MonitorModel {
     public var notificationDetailKey: String?
     /// The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm).
     public var landNowAsk: LandNowTarget?
+    /// The Testing pause dialog (#2815); nil when closed. Its options come from `TESTING_PAUSE_OPTIONS`.
+    public var testingPauseAsk: TestingPauseDialog?
+    public var testingPauseOptions: Mason_V1_TestingPauseOptionsView?
+    /// The project whose End the testing pause the owner pressed and has not confirmed.
+    public var endTestingPauseAsk: String?
     /// The Close window the owner pressed and has not yet confirmed.
     public var closeWindowAsk: CloseWindowAsk?
     /// The Release now dialog and the release-plan picker (#1701); nil when closed.
@@ -2075,6 +2080,7 @@ public final class MonitorModel {
         case .landing(let x)?: if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
         case .timeline(let x)?: if timeline != x { timeline = x }
+        case .testingPauseOptions(let x)?: noteTestingPauseOptions(x)
         case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
         case .releases(let x)?: if releases != x { releases = x }
         case .downloads(let x)?:

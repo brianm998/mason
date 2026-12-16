@@ -37,7 +37,7 @@ fi
 echo 'ok 1 - second'
 "#;
 
-fn fixture(turns: Vec<Value>, on_red: &str) -> W {
+pub(super) fn fixture(turns: Vec<Value>, on_red: &str) -> W {
     let scratch = Scratch::new("true", json!({"turns": turns}));
     scratch.write_project("scratch", "true", "");
     let definition = r#"
@@ -109,7 +109,7 @@ fn repairs() -> Value {
     agent("echo repaired > repair")
 }
 
-fn batch(w: &W) -> mason_store::BatchRow {
+pub(super) fn batch(w: &W) -> mason_store::BatchRow {
     w.d.store
         .batches(Some("scratch"), 20)
         .unwrap()
@@ -119,7 +119,7 @@ fn batch(w: &W) -> mason_store::BatchRow {
         .unwrap()
 }
 
-fn outcomes(w: &W) -> Vec<Value> {
+pub(super) fn outcomes(w: &W) -> Vec<Value> {
     std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
         .unwrap_or_default()
         .lines()
@@ -133,7 +133,7 @@ fn log_dir(w: &W) -> std::path::PathBuf {
 
 /// Waits for a finished batch that holds every one of `tasks`: a first batch that formed with
 /// only one of them says nothing about the others.
-fn finished(w: &W, tasks: &[TaskId]) {
+pub(super) fn finished(w: &W, tasks: &[TaskId]) {
     wait_for("the batch with both tasks to finish", 240, || {
         w.d.store
             .batches(Some("scratch"), 20)

@@ -56,6 +56,10 @@ impl ConflictAgent for SessionResolver {
             &prompt,
             req.deadline,
             format!("conflict{}x{}", req.task, crate::daemon::now_ms()),
+            Some((
+                format!("p{}", p.id),
+                format!("conflict resolver for task #{}", req.task),
+            )),
         )
         .0
     }
@@ -94,6 +98,8 @@ pub(crate) fn run_session(
     prompt: &str,
     deadline: Duration,
     key: String,
+    // The live progress file's key and the kind it names (s2959); `None` keeps no progress.
+    live: Option<(String, String)>,
 ) -> (End, Vec<String>) {
     let (_, eff) = crate::jobs::session_agent_for(d, p);
     let entry = eff.mapping.entry(
@@ -111,18 +117,26 @@ pub(crate) fn run_session(
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(deadline);
-    spec.run_key = Some(key);
+    spec.run_key = Some(key.clone());
+    let mut tracker = live
+        .map(|(k, kind)| crate::fixvisible::Tracker::start(&d.cfg.data_dir, &k, &kind, &key));
     let mut h = match adapter.start(spec) {
         Ok(h) => h,
         Err(e) => {
+            if let Some(t) = tracker {
+                t.finish();
+            }
             return (
                 End::Failed(format!("the agent could not be started: {e}")),
                 vec![],
-            )
+            );
         }
     };
     let mut text = Vec::new();
     while let Some(ev) = h.next_event() {
+        if let Some(t) = tracker.as_mut() {
+            t.event(&ev);
+        }
         match ev {
             AgentEvent::Text(s) => text.push(s),
             AgentEvent::Finished(end) => {
@@ -131,10 +145,16 @@ pub(crate) fn run_session(
                     AgentOutcome::Timeout => End::TimedOut,
                     other => End::Failed(format!("{other:?}")),
                 };
+                if let Some(t) = tracker {
+                    t.finish();
+                }
                 return (end, text);
             }
             _ => {}
         }
+    }
+    if let Some(t) = tracker {
+        t.finish();
     }
     (
         End::Failed("the session ended without a result".into()),

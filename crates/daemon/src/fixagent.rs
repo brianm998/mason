@@ -101,6 +101,7 @@ pub(crate) fn session(
     time_left: Duration,
 ) -> Result<(), Failure> {
     let prompt = format!("{}\n\n{context}", instructions(repairable));
+    let before = git::rev_parse(wt, "HEAD").ok();
     let (end, text) = crate::conflictagent::run_session(
         d,
         p,
@@ -108,6 +109,27 @@ pub(crate) fn session(
         &prompt,
         time_left,
         format!("fix{batch}x{}", crate::daemon::now_ms()),
+        Some((format!("b{batch}"), "repair session".to_string())),
+    );
+    // What the session left, kept for the result the ladder records next (s2959).
+    let after = git::rev_parse(wt, "HEAD").ok();
+    let (commit, files) = match (&before, &after) {
+        (Some(b), Some(a)) if a != b => (
+            a.clone(),
+            git::run(wt, &["diff", "--name-only", b, a])
+                .map(|o| o.lines().map(str::to_string).collect())
+                .unwrap_or_default(),
+        ),
+        _ => (String::new(), vec![]),
+    };
+    crate::fixvisible::keep_session(
+        &d.cfg.data_dir,
+        batch,
+        &crate::fixvisible::Session {
+            commit,
+            files,
+            summary: crate::fixvisible::clip_summary(text.last().map_or("", String::as_str)),
+        },
     );
     match end {
         End::TimedOut => return Err(Failure::TimedOut),
@@ -307,6 +329,15 @@ pub(crate) fn finish(log_dir: &Path, signature: &str, failure: Option<&str>) {
 }
 
 pub(crate) fn record(d: &Daemon, record: Record<'_>) {
+    crate::fixvisible::keep_result(
+        &d.cfg.data_dir,
+        record.batch,
+        record.round,
+        record.attempt,
+        record.at_ms,
+        record.outcome,
+        record.detail,
+    );
     let path = d.cfg.data_dir.join(RUNS_FILE);
     let line = serde_json::json!({
         "at_ms": record.at_ms,

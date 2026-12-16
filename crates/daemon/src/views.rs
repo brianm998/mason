@@ -2510,6 +2510,12 @@ impl<'a> Ctx<'a> {
         let mut current_step = current_step(&entries, &views, waiting);
         if let Some(cur) = current_step.as_mut().filter(|_| open) {
             note_step(cur, b.id, &info.suites);
+            // A step that plans no suites still says what its waiting run waits for (#2770).
+            if cur.waiting.is_empty() {
+                if let Some(w) = info.suites.iter().find(|s| !s.waiting.is_empty()) {
+                    cur.waiting = w.waiting.clone();
+                }
+            }
         }
         // The round limit is landing's, known while the batch runs.
         let round_limit = if open {
@@ -2553,6 +2559,15 @@ impl<'a> Ctx<'a> {
             pr_url,
             current_step,
             steps: step_lines(&views, &entries),
+            fix_line: String::new(),
+            rung_line: String::new(),
+        };
+        let line = {
+            let mut line = line;
+            let (_, fixes, live, rungs) = self.fix_view(b);
+            line.fix_line = crate::fixvisible::fix_line(live.as_ref(), &fixes);
+            line.rung_line = crate::fixvisible::rung_line(&rungs, &fixes);
+            line
         };
         if open {
             crate::github_links::check_batch(&base, &line);
@@ -2984,6 +2999,39 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// What the owner sees of a batch's repair (s2959): the suite runs, the repair results, the
+    /// live session (a conflict resolver's is kept per project, so it shows on the project's open
+    /// batch) and every rung with its runs.
+    fn fix_view(
+        &self,
+        b: &mason_store::BatchRow,
+    ) -> (
+        Vec<BatchSuiteRun>,
+        Vec<FixResult>,
+        Option<FixLive>,
+        Vec<RungDetail>,
+    ) {
+        let data = &self.d.cfg.data_dir;
+        let runs = crate::batch_suite::read(&self.d.store, b.id);
+        let fixes = crate::fixvisible::results(data, b.id);
+        let live = if b.finished_at.is_some() {
+            None
+        } else {
+            crate::fixvisible::live(data, &format!("b{}", b.id), self.now)
+                .or_else(|| crate::fixvisible::live(data, &format!("p{}", b.project), self.now))
+        };
+        let splits: Vec<(u32, Vec<u64>)> = self
+            .d
+            .store
+            .batch_splits(b.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.round as u32, r.tasks))
+            .collect();
+        let rungs = crate::fixvisible::rungs(b.id, &runs, &fixes, &splits);
+        (runs, fixes, live, rungs)
+    }
+
     /// Everything known about one batch.
     pub fn batch_detail(&self, id: u64) -> BatchDetail {
         let Ok(Some(b)) = self.d.store.batch(id) else {
@@ -3050,7 +3098,11 @@ impl<'a> Ctx<'a> {
                 parallel: r.parallel,
             })
             .collect();
+        let (_, fix_results, fix_live, rungs) = self.fix_view(&b);
         BatchDetail {
+            fix_live,
+            fix_results,
+            rungs,
             resolver_runs,
             started_ms: b.at,
             finished_ms: b.finished_at.unwrap_or(0),
@@ -5044,7 +5096,7 @@ mod batch_state_tests {
 
     // ---- s1444: the run's own progress ----
 
-    use crate::batch_progress::{assemble, Inputs, Live};
+    use crate::batch_progress::{assemble, BatchProgressInputs, Live};
     use crate::remote_runs::{Job, Seen};
     use crate::running::{Host, Kind, Run};
     use mason_core::progress::{Figure, Progress, SubProgress};
@@ -5117,13 +5169,14 @@ mod batch_state_tests {
     }
 
     fn live(run: Run, records: &[Progress], remote: &[Seen]) -> Live {
-        assemble(&Inputs {
+        assemble(&BatchProgressInputs {
             entered_ms: ENTERED,
             records,
             runs: &[run],
             remote,
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(3635),
             whole: &|_| Some(3635),
             groups: &[],
@@ -5277,13 +5330,14 @@ mod batch_state_tests {
     #[test]
     fn a_batch_waiting_for_a_slot_is_not_stuck() {
         let now = ENTERED + 45 * MIN;
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: ENTERED,
             records: &records(ENTERED, 0),
             runs: &[],
             remote: &[],
             node_waits: &[],
             slot_wait: Some("waiting for a compile slot".into()),
+            broker_waits: &[],
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],

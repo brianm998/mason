@@ -27,6 +27,15 @@ use std::time::{Duration, Instant};
 /// a stale binary would silently test old behaviour.
 pub fn bin(package: &str, name: &str) -> PathBuf {
     static BUILT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    // The coverage job builds every binary once, instrumented, and names where they are: a
+    // nested build here would compile an uninstrumented copy whose counters reach no profile.
+    // A binary the job did not build (no test of its package needs it) is built as usual.
+    if let Some(dir) = std::env::var_os("MASON_COVMAP_BINS") {
+        let exe = PathBuf::from(dir).join(name);
+        if exe.exists() {
+            return exe;
+        }
+    }
     let exe = std::env::current_exe().unwrap();
     let target = exe.parent().unwrap().parent().unwrap();
     let mut built = BUILT.lock().unwrap();
@@ -1249,10 +1258,44 @@ impl Drop for Masond {
         let pid = self.child.id();
         DAEMONS.with(|d| d.borrow_mut().retain(|p| *p != pid));
         forget_daemon(pid);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if std::env::var_os("MASON_COVMAP").is_some() {
+            // The coverage job: let the daemon exit so it writes its profile.
+            stop_child(&mut self.child, STOP_POLLS, &mut || {
+                std::thread::sleep(Duration::from_millis(10))
+            });
+        } else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         kill_hosts(&self.data_dir);
     }
+}
+
+/// How many times [`stop_child`] looks for the child's exit before it kills it.
+pub const STOP_POLLS: u32 = 500;
+
+/// How [`stop_child`] ended the child.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stop {
+    Exited,
+    Killed,
+}
+
+/// SIGTERM, then up to `polls` looks (`tick` between them) for the exit, then SIGKILL.
+pub fn stop_child(child: &mut Child, polls: u32, tick: &mut dyn FnMut()) -> Stop {
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    for _ in 0..polls {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Stop::Exited;
+        }
+        tick();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Stop::Killed
 }
 
 /// Step hosts outlive the daemon by design; tests must not leak them.
