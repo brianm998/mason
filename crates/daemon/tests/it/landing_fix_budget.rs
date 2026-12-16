@@ -325,6 +325,24 @@ fn a_repair_may_edit_a_protected_file_a_member_added() {
     assert!(w.on_main("scripts/exit/new.sh"));
 }
 
+/// The repair is told, in its instructions, which protected files it may edit: an agent that
+/// edits a protected file only when its prompt allows that one still repairs the batch.
+#[test]
+fn the_repair_is_told_which_protected_files_it_may_edit() {
+    let w = fixture(
+        vec![agent(
+            "printf '%s' \"$FAKE_PROMPT\" | grep -qF 'so you may repair them: scripts/exit/new.sh.' \
+             && echo fine > scripts/exit/new.sh",
+        )],
+        "",
+    );
+    let a = w.task("adds a script", &[("scripts/exit/new.sh", "bad\n")]);
+    let b = w.task("other", &[("other", "1")]);
+    wait_for("both tasks to land", 240, || w.landed(a) && w.landed(b));
+    assert_all_outcomes(&w, &["fixed"]);
+    assert!(w.on_main("scripts/exit/new.sh"));
+}
+
 #[test]
 fn a_repair_may_not_edit_a_protected_file_the_base_has() {
     let w = fixture(vec![agent("echo ok > scripts/exit/old.sh")], "");

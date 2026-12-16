@@ -32,8 +32,8 @@ pub mod write;
 
 pub use config::{
     parse, validate, Assets, BranchModel, Build, BuildSource, Config, Destination, DraftsConfig,
-    ExitMeaning, FileRule, FixConfig, Github, NotesStyle, PlayTrack, Problem, Provider, Scheme,
-    Scope, Script, Secret, SecretScope, Train, VersionConfig, Workflow,
+    ExitMeaning, FileRule, FixConfig, Github, NotesStyle, PlayTrack, Problem, Provider,
+    ScheduleConfig, Scheme, Scope, Script, Secret, SecretScope, Train, VersionConfig, Workflow,
 };
 pub use downloads::{classify_tag, platform_of, Platform, PlatformRule, ReleaseClass};
 pub use history::{plan, Entry, Facts, Plan, Record, Refusal, Rule, Verdict};

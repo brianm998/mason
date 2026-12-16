@@ -7734,13 +7734,24 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         });
         let mut last = on_disk;
         std::thread::spawn(move || {
+            let every = crate::deadline::SAVE_EVERY;
+            let mut wrote_at = Instant::now();
             while !stop2.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_secs(1));
                 if let Some(e) = ext.as_mut() {
                     e.tick(already + started.elapsed(), &extra, &head, seen2.count());
                 }
-                last = crate::deadline::save(&extra, &extra_file, last);
+                last = crate::deadline::save_throttled(
+                    &extra,
+                    &extra_file,
+                    last,
+                    &mut wrote_at,
+                    every,
+                    false,
+                );
             }
+            // The last value is on disk when the step ends.
+            crate::deadline::save_throttled(&extra, &extra_file, last, &mut wrote_at, every, true);
         });
         struct StopExtending(Arc<AtomicBool>);
         impl Drop for StopExtending {
