@@ -97,10 +97,11 @@ internal fun Section(
     state: String? = null,
     open: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
+    modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val theme = LocalTheme.current
-    Column(verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
             modifier = if (trailing != null) Modifier.fillMaxWidth() else Modifier) {
             // The title and the '>' next to it both open the section's page.
@@ -254,6 +255,7 @@ fun HomePage(model: MonitorModel) {
         PlacementControl(model, PlacementScope.Global)
         h?.project?.takeIf { it.isNotEmpty() }?.let { PlacementControl(model, PlacementScope.Project(it)) }
         CpuDiskRow(model)
+        HostsSection(model)
         h?.compilation?.let { CompilationSection(model, it, open = { model.go(Page.Section("compilation")) }) }
     }
 }
@@ -453,6 +455,9 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
         ProviderServing.pageLine(r)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("detail:account")) }
         if (ctl.cpu) Text(cpuTaskLine(d.cpu_permille), style = theme.body(color = theme.muted), modifier = Modifier.testTag("cpu"))
         if (ctl.runsOn) PlacementControl(model, PlacementScope.Task(r.id))
+        if (!loading) Hosts.runningOn(d.running_on, model.daemonNow())?.let {
+            Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("detail:running-on"))
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge)) {
             CopyButton(r.key, r.key)
             CopyTarget.detail(d.branch, d.worktree).forEach { t ->
