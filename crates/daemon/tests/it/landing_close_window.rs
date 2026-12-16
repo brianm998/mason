@@ -2,8 +2,7 @@
 
 //! Close window: the owner stops the wait for the batch window. The waiting group forms at once
 //! with the members it would have had, and lands the normal way: its suites run, nothing is
-//! flagged and no debt is recorded. Nothing here sleeps for the window: it is ten minutes, and
-//! the tests never let it elapse.
+//! flagged and no debt is recorded. The window is ten minutes and the tests never let it elapse.
 
 use crate::landing::post_api;
 use crate::support::lw::*;
@@ -13,9 +12,12 @@ use mason_core::*;
 const TOML: &str =
     "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
 
+fn pid_of(w: &W) -> mason_core::ProjectId {
+    w.d.project_id_by_name("scratch").unwrap()
+}
+
 fn queued(w: &W) -> usize {
-    let pid = w.d.project_id_by_name("scratch").unwrap();
-    w.d.landing().queued(pid).len()
+    w.d.landing().queued(pid_of(w)).len()
 }
 
 fn close(w: &W) -> (u16, serde_json::Value) {
@@ -58,7 +60,7 @@ fn close_window_does_not_pass_a_freeze() {
     let t = w.task("held", &[("x/held.txt", "1")]);
     let (code, body) = close(&w);
     assert_eq!(code, 409, "a frozen queue has no group to close: {body}");
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(!w.d.landing().window_close_pending(pid_of(&w)), "nothing was queued to close");
     assert!(!w.landed(t), "a freeze holds the task");
     assert!(w.d.store.batches(Some("scratch"), 10).unwrap().is_empty());
 }
@@ -83,8 +85,12 @@ fn close_window_only_closes_once() {
     // A later task waits for a window of its own.
     let b = w.task("later", &[("x/b.txt", "1")]);
     wait_for("it to wait", 60, || queued(&w) == 1);
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(
+        !w.d.landing().window_close_pending(pid_of(&w)),
+        "the request was spent by the first batch"
+    );
     assert!(!w.landed(b), "the closed window did not stay closed");
+    assert_eq!(w.d.store.batches(Some("scratch"), 10).unwrap().len(), 1);
     let (code, _) = close(&w);
     assert_eq!(code, 200, "its own window can be closed again");
     wait_for("the later task to land", 90, || w.landed(b));
