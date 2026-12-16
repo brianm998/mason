@@ -1496,6 +1496,12 @@ public final class MonitorModel {
     }
 
     /// Ask for the Settings page's data: the project's settings and the notification routes.
+    /// The Health page's two fetches: resources and introspection.
+    public func loadHealth() {
+        raw("GET", "/resources")
+        raw("GET", "/health")
+    }
+
     public func loadSettings() {
         let p = editorProject
         if !p.isEmpty { raw("GET", SettingsPayload.settingsPath(project: p), id: "settings") }
@@ -1783,9 +1789,21 @@ public final class MonitorModel {
         didSet {
             guard visible != oldValue else { return }
             if visible { publishHeld() }
-            subscribe?()
+            // The daemon resends every view whole for a changed subscription, so flips are debounced:
+            // only the last one in a burst resubscribes.
+            resubscribeGeneration += 1
+            let g = resubscribeGeneration
+            scheduleResubscribe { [weak self] in
+                guard let self, g == self.resubscribeGeneration else { return }
+                self.subscribe?()
+            }
         }
     }
+    /// Runs `fire` once, about a second later, on the main actor; tests replace it to drive the debounce.
+    @ObservationIgnored public var scheduleResubscribe: (@escaping @MainActor () -> Void) -> Void = { fire in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { MainActor.assumeIsolated { fire() } }
+    }
+    @ObservationIgnored private var resubscribeGeneration = 0
     @ObservationIgnored var heldHeader: HeaderView?
     @ObservationIgnored var heldSidebar: SidebarView? {
         didSet { if let heldSidebar { updateLinkSidebar(heldSidebar) } }

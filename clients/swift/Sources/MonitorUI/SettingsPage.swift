@@ -35,7 +35,9 @@ struct SettingsPage: View {
                 DevicesSection(model: model)
             }.padding(compact ? theme.spacing : theme.spacingLarge)
         }
-        .onAppear { model.loadSettings(); model.loadDevices(); model.refreshStandingApprovals() }
+        .onAppear { model.loadDevices(); model.refreshStandingApprovals() }
+        // Once when the page appears, and again whenever the connection comes back while it is shown.
+        .task(id: model.connected) { if model.connected { model.loadSettings() } }
     }
 
     func review() -> some View {

@@ -1324,6 +1324,8 @@ struct HealthPage: View {
                 }
             }.padding(theme.spacingLarge)
         }
+        // Once when the page appears, and again whenever the connection comes back while it is shown.
+        .task(id: model.connected) { if model.connected { model.loadHealth() } }
     }
 }
 
