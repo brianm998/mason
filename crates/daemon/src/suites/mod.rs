@@ -909,6 +909,7 @@ fn run_suite_observed(
             resume.as_deref(),
             who.place(suite),
             &who.cover,
+            who.task.is_none().then_some(&who.id_prefix),
         ) {
             Ok(r) => r,
             Err(e) if host_error(d.is_shutting_down(), &e) == HostErr::Gone => {
@@ -976,6 +977,16 @@ fn run_suite_observed(
                 .saturating_sub(ran.ran_ms.unwrap_or(end.saturating_sub(hosted_from)))
                 .max(hosted_from);
             note_phase(who, &suite.name, "wait", hosted_from, began, None);
+            if who.task.is_none() {
+                crate::batch_suite::segment(
+                    &d.store,
+                    &who.id_prefix,
+                    &suite.name,
+                    "run",
+                    end.saturating_sub(began),
+                    Some(ran.ran_on.as_deref().unwrap_or("ran on this Mac")),
+                );
+            }
             let phase = if who.fail_first { "fail-first" } else { "run" };
             note_phase(
                 who,
@@ -1010,6 +1021,15 @@ fn run_suite_observed(
             Stop::No => {}
         }
         let j = judge_ran_with(suite, &ran, cwd, who.plugin_parser(suite).as_deref());
+        if who.task.is_none() && suite.narrowed && run_finished(&ran) {
+            crate::batch_suite::counted(
+                &d.store,
+                &who.id_prefix,
+                &suite.name,
+                cwd,
+                &j.results,
+            );
+        }
         if let Some(report) = report.as_deref_mut() {
             report_passes(report, suite, &j.results);
         }
@@ -1399,6 +1419,36 @@ fn run_suite_observed(
                 };
                 let checked_base = base.is_some();
                 let base = merge_ledger_red(base, &ledger_red, &errors);
+                // A script the member adds does not exist at the base, so the base run cannot
+                // have run it: that is "absent", not green. What it fails on that is red at the
+                // base is not the member's.
+                let mut absent: Vec<String> = vec![];
+                let mut absent_excused: Vec<String> = vec![];
+                let mut absent_note = String::new();
+                let base = if who.trust_base && is_exit_runner(suite) {
+                    let known = known_red_names(d, def, report.as_deref());
+                    let judged = judge_absent_scripts(
+                        &persistent,
+                        &quarantined,
+                        base.as_deref().unwrap_or(&[]),
+                        &errors,
+                        &j.output,
+                        &|id| script_absent_at(c_repo, &tree.base, id),
+                        &|n| known.iter().any(|k| k == n),
+                    );
+                    absent = judged.absent;
+                    absent_excused = judged.excused;
+                    absent_note = judged.note;
+                    if judged.base_add.is_empty() {
+                        base
+                    } else {
+                        let mut b = base.unwrap_or_default();
+                        b.extend(judged.base_add);
+                        Some(b)
+                    }
+                } else {
+                    base
+                };
                 let class = classify(&Inputs {
                     failing: failures,
                     output: &j.output,
@@ -1425,6 +1475,12 @@ fn run_suite_observed(
                         .collect(),
                     _ => vec![],
                 };
+                // A script that is not at the base is no base red of its own: it is not ledgered,
+                // and no fix task is filed for it.
+                let known_red: Vec<String> = known_red
+                    .into_iter()
+                    .filter(|t| !absent_excused.contains(t))
+                    .collect();
                 if let Some(report) = report.as_deref_mut() {
                     for (name, error) in &errors {
                         if !crate::exhausted::ran(name) {
@@ -1450,6 +1506,11 @@ fn run_suite_observed(
                         } else if known_red.contains(name) {
                             test.base = "red".into();
                             test.outcome = "excused".into();
+                        } else if absent.contains(name) {
+                            test.base = "absent".into();
+                            if absent_excused.contains(name) {
+                                test.outcome = "excused".into();
+                            }
                         } else if checked_base
                             && persistent.contains(name)
                             && !quarantined.contains(name)
@@ -1476,6 +1537,7 @@ fn run_suite_observed(
                     ran.ran_on.as_deref(),
                     &errors,
                 );
+                let fixes = format!("{fixes}{absent_note}");
                 match class {
                     RedClass::Environmental { signature, advice } => {
                         env_down(who, def, suite, cwd, dev.as_ref());
@@ -1946,5 +2008,54 @@ mod infra_no_result_tests {
     fn a_rerun_that_did_not_run_is_not_a_list_of_failures() {
         assert_ne!(Rerun::Infra("x".into()), Rerun::Ran(vec![]));
         assert_ne!(Rerun::Infra("x".into()), Rerun::Unclear);
+    }
+}
+
+#[cfg(test)]
+mod unfinished_base_run_tests {
+    use super::*;
+
+    fn ran(timed_out: bool, stalled: bool) -> Ran {
+        Ran {
+            code: 0,
+            signal: 0,
+            output: String::new(),
+            stop: Stop::No,
+            timed_out,
+            stalled: stalled.then(|| "stalled".to_string()),
+            ran_ms: None,
+            narrowed: false,
+            resumed: None,
+            ran_on: None,
+            step: None,
+        }
+    }
+
+    #[test]
+    fn a_stalled_or_timed_out_base_run_is_not_usable() {
+        let s = Suite::new("x", "x", mason_testing::ParserKind::Regex);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(base_run_usable(&s, &ran(false, false), dir.path()));
+        assert!(!base_run_usable(&s, &ran(true, false), dir.path()));
+        assert!(!base_run_usable(&s, &ran(false, true), dir.path()));
+    }
+
+    #[test]
+    fn a_base_run_without_its_results_file_is_not_usable() {
+        let mut s = Suite::new("x", "x", mason_testing::ParserKind::Regex);
+        s.results_file = Some("results.txt".into());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!base_run_usable(&s, &ran(false, false), dir.path()));
+        std::fs::write(dir.path().join("results.txt"), "PASS a\n").unwrap();
+        assert!(base_run_usable(&s, &ran(false, false), dir.path()));
+    }
+
+    #[test]
+    fn only_never_started_scripts_end_a_step_as_no_result() {
+        let n = "s5 (not run: out of time; run the check again to continue)".to_string();
+        assert_eq!(unrun_only(&[n.clone(), n.clone()]), 2);
+        assert_eq!(unrun_only(&[n.clone(), "a::b".to_string()]), 0);
+        assert_eq!(unrun_only(&[]), 0);
+        assert!(unrun_reason("exit-scripts", &[n]).contains("not a red round"));
     }
 }

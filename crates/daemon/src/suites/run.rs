@@ -68,8 +68,8 @@ pub(super) fn counts_of(shards: u32, granted: Option<u32>) -> Option<(u32, u32)>
 }
 
 /// Record one phase of a suite in this test step's run (#1587): what the owner reads in
-/// `task show` to see where a long step went. Recording only; a run with no task (a debt run, a
-/// landing batch) records nothing, and so does a phase that ended before it began.
+/// `task show` to see where a long step went. Batches keep waits and reruns alongside their
+/// host-specific run segments.
 pub(super) fn note_phase(
     who: &Who,
     suite: &str,
@@ -78,7 +78,19 @@ pub(super) fn note_phase(
     end_ms: u64,
     runners: Option<(u32, u32)>,
 ) {
-    let Some((task, run)) = who.task else { return };
+    let Some((task, run)) = who.task else {
+        if matches!(phase, "wait" | "rerun") && end_ms >= start_ms {
+            crate::batch_suite::segment(
+                &who.d.store,
+                &who.id_prefix,
+                suite,
+                phase,
+                end_ms - start_ms,
+                None,
+            );
+        }
+        return;
+    };
     if end_ms < start_ms || (phase == "wait" && end_ms == start_ms) {
         return;
     }
@@ -299,6 +311,7 @@ pub(super) fn run_hosted(
 ) -> Result<Ran, String> {
     run_hosted_resuming(
         d, project, id, cmd, cwd, limit, log_dir, check, run, watch, th, env, None, place, cover,
+        None,
     )
 }
 
@@ -322,6 +335,7 @@ pub(super) fn run_hosted_resuming(
     resume: Option<&str>,
     place: Option<(Option<TaskId>, &Suite)>,
     cover: &Cover,
+    batch_round: Option<&str>,
 ) -> Result<Ran, String> {
     use crate::hostloss as hl;
     let covered = cover.covered;
@@ -332,7 +346,17 @@ pub(super) fn run_hosted_resuming(
     // Held until this function returns, so for the whole local run.
     let mut fallback: Option<crate::sched::Lease> = None;
     // A node returns the same `Ran` GitHub does (`run_on_node`, the multi-machine plan).
-    let exec = crate::remote::executor_for(d, project, crate::remote::Kind::Suite, place);
+    let exec = crate::remote::executor_observed(
+        d,
+        project,
+        crate::remote::Kind::Suite,
+        place,
+        |decision| {
+            if let Some((round, suite)) = batch_round.zip(watch) {
+                crate::batch_suite::placed(d, project, round, &suite.name, decision);
+            }
+        },
+    );
     // Why a node cannot be sent the run at all (not a loss that a wait mends).
     let mut refused: Option<String> = None;
     if exec.is_off_machine() {
@@ -1002,6 +1026,7 @@ pub(super) fn run_on_node(
                 ),
                 place: Some((task, Box::new(suite.clone()))),
                 global: false,
+                reuse_delivered: false,
             };
             // The step's own lease holds the node's unit: a split run gives it back while only
             // GitHub shards are out (#2596).
@@ -1155,8 +1180,12 @@ pub(super) fn run_hosted_once(
             cwd: Some(cwd.to_path_buf()),
             // The run budget is this suite's own limit, the one the watcher below kills at, not
             // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
-            env: crate::jobs::with_run_budget(env, limit),
-            clear_env: false,
+            // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
+            env: crate::jobs::with_run_budget(
+                crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
+                limit,
+            ),
+            clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
@@ -1698,17 +1727,26 @@ pub(super) fn run_on_base(
             None,
             who.thresholds(),
             who.env.clone(),
-            None,
+            base_run_place(who, suite),
             &who.cover,
         )
         .ok()?;
         if ran.stop != Stop::No {
             return None;
         }
+        // A run that was cut off (stalled, timed out, runner limit) or has no results file
+        // reached an unknown part of the suite: no answer, never cached as develop's truth.
+        if !base_run_usable(suite, &ran, &wt) {
+            return None;
+        }
         let j = judge_ran_with(suite, &ran, &wt, who.plugin_parser(suite).as_deref());
         // A base run that could not reach the network says nothing about the base.
         if network_failed_run(&ran, &j.output).is_some() {
             who.d.net.note(now_ms(), who.task.map_or(0, |t| t.0 .0));
+            return None;
+        }
+        // Tests that starved for a test world say nothing about the base either.
+        if !j.results.starved.is_empty() {
             return None;
         }
         let failed = j.results.failed_names();
@@ -2081,7 +2119,8 @@ pub fn run_alone(
             }
         }
         let id = format!("{id_prefix}-n-{name}");
-        match run_tests_alone(
+        let rerun_start = now_ms();
+        let result = run_tests_alone(
             who,
             &suite,
             wt,
@@ -2090,7 +2129,9 @@ pub fn run_alone(
             serial,
             None,
             Some(&mut out.test_report),
-        ) {
+        );
+        note_phase(who, name, "rerun", rerun_start, now_ms(), None);
+        match result {
             Some(still) if still.is_empty() => out.notes.push(format!(
                 "{name}: {} failing test(s) green on their own",
                 tests.len()
@@ -3421,9 +3462,43 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         &mut on_wait,
                     );
                 }
+                // Scripts that never started (`not run: out of time`) are unfinished, not red:
+                // run the suite again, which runs only those not yet run for this tree, while
+                // each pass reaches more of them (as landing does, #2492).
+                let mut left: Option<usize> = None;
+                let mut passes = 0;
+                while let SuiteRun::Product { failing, .. } = &ran {
+                    let before = unrun_only(failing);
+                    if before == 0
+                        || passes >= MAX_CONTINUE_PASSES
+                        || left.is_some_and(|l| before >= l)
+                    {
+                        break;
+                    }
+                    passes += 1;
+                    left = Some(before);
+                    let mut again = runner.clone();
+                    again.id_prefix.push_str(&format!("c{passes}"));
+                    ran = run_suite(
+                        &again,
+                        &c.project.path,
+                        &lock,
+                        &c.def,
+                        run_suite_def,
+                        &c.wt,
+                        &tree,
+                        &mut on_wait,
+                    );
+                }
                 ran
             }
         };
+        // Still unrun after the continue passes: no result (infrastructure), never a red round.
+        if let SuiteRun::Product { failing, .. } = &ran {
+            if unrun_only(failing) > 0 {
+                return c.fail_cause(FailCause::CheckNoResult, unrun_reason(&name, failing));
+            }
+        }
         let red = matches!(ran, SuiteRun::Product { .. });
         if runs_here && (first_ms.is_some() || red) {
             // The slot time not spent on the rest: its expected time, when that is known.
@@ -3786,7 +3861,7 @@ pub(super) fn run_new_tests_at_base(
             None,
             who.thresholds(),
             who.env.clone(),
-            None,
+            base_run_place(who, suite),
             &who.cover,
         )
         .ok()?;
@@ -4415,12 +4490,16 @@ pub(crate) fn run_over(
         let suite = left_out.as_ref().unwrap_or(suite);
         // A suite placed on GitHub queues for its own runner units, as the batch, and may move
         // to a node while it waits. One already green for this tree, or skipped, waits for none.
+        let wait_from = now_ms();
         let runners =
             if (!who.fresh && proven(d, &tree, name)) || members.stop_running(d, name).is_some() {
                 None
             } else {
                 cover.runner_lease(d, &p.id, def, suite, members, &format!("batch {id_prefix}"))
             };
+        if runners.is_some() {
+            note_phase(&who, name, "wait", wait_from, now_ms(), None);
+        }
         let runners = match runners {
             Some(Ok((lease, pool))) => {
                 who.cover = who.cover.clone().with_runner_pool(pool);

@@ -1144,9 +1144,19 @@ pub fn narrow_for_batch_plus(
     extra: &[String],
     medians: Option<&std::collections::BTreeMap<String, u64>>,
 ) -> Result<(Suite, String, Vec<String>), String> {
-    narrow_for_batch_paths(def, suite, wt, base, extra, medians, None)
+    narrow_for_batch_paths(
+        def,
+        suite,
+        wt,
+        base,
+        extra,
+        medians,
+        None,
+        &mut String::new(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn narrow_for_batch_paths(
     def: &Definition,
     suite: &Suite,
@@ -1155,6 +1165,7 @@ pub(crate) fn narrow_for_batch_paths(
     extra: &[String],
     medians: Option<&std::collections::BTreeMap<String, u64>>,
     ordinary_paths: Option<&[String]>,
+    explanation: &mut String,
 ) -> Result<(Suite, String, Vec<String>), String> {
     let dc = suite
         .dev_command
@@ -1189,14 +1200,20 @@ pub(crate) fn narrow_for_batch_paths(
     let own_only = extra.is_empty()
         && crate::scope::wants_tests(dc)
         && crate::scope::only_new_own_files_since(wt, Some(base), &paths);
-    let mut n = match crate::scope::narrow_for(
+    let mut n = match crate::scope::narrow_noted(
         wt,
         &paths,
         crate::scope::wants_tests(dc),
         !own_only,
         &named,
     ) {
-        Ok(n) => n,
+        Ok((n, notes)) => {
+            *explanation = notes
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| format!("{} changed file(s), {}", all.len(), n.describe()));
+            n
+        }
         Err(why) if own_only && why == "no test target reads what changed" => {
             return Err(format!(
                 "{BATCH_NOT_RUN}{}: only new stage/exit files and client paths changed; not run at landing; the nightly full test runs it",

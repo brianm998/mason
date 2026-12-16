@@ -1734,6 +1734,18 @@ mod debt_units_tests {
                 .unwrap();
             assert_eq!(got.code(), Some(status), "{cmd}");
         }
+        // The device the command is on stays locked for it across a restart (#2399). The units
+        // are the attempt's lease's, which this function is not given: they are not recorded.
+        crate::hostholds::write(&crate::hostholds::HostHold {
+            dir: dir.clone(),
+            label: id.to_string(),
+            devices: crate::hostholds::device_in_command(cmd)
+                .into_iter()
+                .collect(),
+            run: run.map(|r| r.0),
+            step: watch.map(|w| w.name.clone()),
+            ..Default::default()
+        });
     }
 
     #[test]
@@ -1825,6 +1837,19 @@ mod debt_settle_rules {
 mod settle_single_flight_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_base_run_is_placed_by_its_suite_so_a_windows_suite_is_not_read_on_ubuntu() {
+        // Batch #1619 (2026-12-15): the base run of `windows-check` was given no place, went to the
+        // default Ubuntu runner, read green, and the batch was blamed for develop's Windows break.
+        let mut suite = Suite::new("windows-check", "x", ParserKind::Regex);
+        suite.runs_on = Some("windows-2022".into());
+        for task in [None, Some(TaskId(7))] {
+            let (t, s) = place_of_run(task, &suite).expect("a base run always has a place");
+            assert_eq!(t, task);
+            assert_eq!(s.runs_on.as_deref(), Some("windows-2022"));
+        }
+    }
 
     #[test]
     fn a_call_during_a_pass_runs_no_second_pass_but_one_rerun() {
