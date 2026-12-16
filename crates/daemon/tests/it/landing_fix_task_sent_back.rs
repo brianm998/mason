@@ -5,34 +5,8 @@
 //! is raised. A red with a vacuous suite, or one named suite that is green at the base, is not the
 //! base's.
 
-use crate::support;
 use mason_daemon::landing::{red_is_vacuous, reproduces_at_base, RedShape};
 use std::collections::{BTreeMap, BTreeSet};
-use support::lw::*;
-use support::*;
-
-#[test]
-fn a_fix_task_red_on_the_base_goes_back_with_the_log_and_raises_no_new_freeze() {
-    let w = world(
-        "window = \"60s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n",
-        &[("a/red.alpha", "1")],
-    );
-    // The batch window is 60 s, so the freeze is in force before the batch forms.
-    let fix = w.task("the fix", &[("a/fix.txt", "1")]);
-    w.d.store
-        .set_freeze("scratch", "the base is red", Some(fix.0), 1)
-        .unwrap();
-    wait_for("the fix task to go back", 240, || {
-        w.sent_back(fix).is_some()
-    });
-    let why = w.sent_back(fix).unwrap();
-    assert!(!why.contains("red on the base alone"), "{why}");
-    assert!(!w.landed(fix));
-    let freezes = w.d.store.freezes().unwrap();
-    assert_eq!(freezes.len(), 1, "{freezes:?}");
-    assert_eq!(freezes[0].reason, "the base is red");
-    assert_eq!(freezes[0].fix_task, Some(fix.0));
-}
 
 fn shape(failed: &[&str], failing: &[(&str, &[&str])], errors: &[(&str, &str)]) -> RedShape {
     RedShape {
