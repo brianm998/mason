@@ -9,6 +9,7 @@
 //!
 //! Tests script the reply with [`script`]: while a script is set no session is started.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
 use mason_adapter_api::{SessionSpec, StepKind};
@@ -58,7 +59,7 @@ pub fn ask(
     let contract = ContractHandle::new(StepKind::Judge, Box::new(NoChecks));
     let key = format!("judge{}x{}", task.0, now_ms());
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .ok()?;
     let mut spec = SessionSpec::new(StepKind::Judge, prompt, wt);
     spec.model = mapped.model.or_else(|| agent.ladder.first().cloned());

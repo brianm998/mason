@@ -261,7 +261,7 @@ fn start_is_cached(pid: u32, want: &str) -> bool {
     if seen_within(&STARTS_SEEN, &key, START_TRUST) {
         return true;
     }
-    let same = proc_start(pid).as_deref() == Some(want);
+    let same = start_is(pid, want);
     if same {
         note_seen(&STARTS_SEEN, key);
     }
@@ -284,6 +284,10 @@ fn not_zombie_cached(pid: u32) -> bool {
 pub fn is_zombie(pid: u32) -> bool {
     #[cfg(unix)]
     {
+        #[cfg(target_os = "macos")]
+        if let Some(i) = bsd(pid) {
+            return i.is_some_and(|i| i.zombie);
+        }
         ps_field(pid, "stat").is_some_and(|s| s.starts_with('Z'))
     }
     #[cfg(windows)]
@@ -471,6 +475,14 @@ pub fn read_journal(dir: &Path, offset: u64, max: usize) -> io::Result<Vec<u8>> 
 
 // ---- Why a host was lost, and killing only what is verifiably ours ----
 
+/// One kernel lookup of a process (counts like a `ps` in the tests: it is the same question).
+#[cfg(target_os = "macos")]
+fn bsd(pid: u32) -> Option<Option<mason_platform::process::BsdInfo>> {
+    #[cfg(test)]
+    PS_ASKED.with(|c| c.set(c.get() + 1));
+    mason_platform::process::bsd_info(pid)
+}
+
 #[cfg(unix)]
 fn ps_field(pid: u32, field: &str) -> Option<String> {
     #[cfg(all(test, unix))]
@@ -492,11 +504,30 @@ fn ps_field(pid: u32, field: &str) -> Option<String> {
 pub fn proc_start(pid: u32) -> Option<String> {
     #[cfg(unix)]
     {
+        #[cfg(target_os = "macos")]
+        if let Some(i) = bsd(pid) {
+            return i.map(|i| i.lstart);
+        }
         ps_field(pid, "lstart")
     }
     #[cfg(windows)]
     {
         mason_platform::process::start_time(pid)
+    }
+}
+
+/// Whether the process `pid` started at `want`, a start time as recorded by [`proc_start`] now
+/// or by an earlier build that took it from `ps`. The two spell it the same on a Mac (`%c` of
+/// the C locale); where `ps` spelled it another way (another locale) a start that differs is
+/// compared once more against `ps` itself, so a recorded string never stops matching.
+pub fn start_is(pid: u32, want: &str) -> bool {
+    match proc_start(pid) {
+        None => false,
+        Some(s) if s == want => true,
+        #[cfg(target_os = "macos")]
+        Some(_) => ps_field(pid, "lstart").as_deref() == Some(want),
+        #[cfg(not(target_os = "macos"))]
+        Some(_) => false,
     }
 }
 
@@ -519,6 +550,10 @@ pub fn proc_command(pid: u32) -> Option<String> {
 pub fn proc_pgid(pid: u32) -> Option<u32> {
     #[cfg(unix)]
     {
+        #[cfg(target_os = "macos")]
+        if let Some(i) = bsd(pid) {
+            return i.map(|i| i.pgid);
+        }
         ps_field(pid, "pgid")?.parse().ok()
     }
     #[cfg(windows)]
@@ -619,7 +654,7 @@ impl std::fmt::Display for LostReport {
 
 fn kv_matches(kv: &HashMap<String, String>, key: &str, pid: u32) -> bool {
     match kv.get(key) {
-        Some(want) if !want.is_empty() => proc_start(pid).as_deref() == Some(want.as_str()),
+        Some(want) if !want.is_empty() => start_is(pid, want),
         _ => pid_alive(pid),
     }
 }
@@ -817,7 +852,7 @@ pub fn reap_dir_by(dir: &Path, who: &str) -> Reaped {
     let own_pg = own_group();
     let start_ok = |key: &str, pid: u32| -> bool {
         match kv.get(key) {
-            Some(want) if !want.is_empty() => proc_start(pid).as_deref() == Some(want.as_str()),
+            Some(want) if !want.is_empty() => start_is(pid, want),
             _ => false,
         }
     };
@@ -1245,5 +1280,56 @@ mod retire_tests {
         assert_eq!(ids, vec!["a".to_string()]);
         let hacked = Registry::new(d.path().join("done")).scan().unwrap();
         assert_eq!(hacked.len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_lookup_equals_ps_for_this_process_and_a_recorded_ps_start_still_matches() {
+        let pid = std::process::id();
+        let i = mason_platform::process::bsd_info(pid).unwrap().unwrap();
+        assert!(!i.zombie);
+        assert_eq!(Some(i.lstart.clone()), ps_field(pid, "lstart"));
+        assert_eq!(
+            Some(i.pgid),
+            ps_field(pid, "pgid").and_then(|g| g.parse().ok())
+        );
+        assert_eq!(
+            ps_field(pid, "stat").is_some_and(|s| s.starts_with('Z')),
+            i.zombie
+        );
+        // A start string a host recorded from `ps` before this change matches.
+        let recorded = ps_field(pid, "lstart").unwrap();
+        assert!(start_is(pid, &recorded));
+        assert!(!start_is(pid, "Mon Jan  1 00:00:00 2001"));
+        // A process that is not there is not there, and not a zombie.
+        assert_eq!(mason_platform::process::bsd_info(u32::MAX / 2), Some(None));
+        assert!(!is_zombie(u32::MAX / 2));
+        assert_eq!(proc_start(u32::MAX / 2), None);
+    }
+
+    #[test]
+    fn an_exited_unreaped_child_is_a_zombie_and_a_live_one_is_not() {
+        let mut live = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let (lp, dp) = (live.id(), dead.id());
+        assert!(!is_zombie(lp));
+        assert_eq!(
+            proc_pgid(lp),
+            ps_field(lp, "pgid").and_then(|g| g.parse().ok())
+        );
+        assert!(mason_platform::process::wait_until(
+            Duration::from_secs(10),
+            || is_zombie(dp)
+        ));
+        assert_eq!(
+            is_zombie(dp),
+            ps_field(dp, "stat").is_some_and(|s| s.starts_with('Z'))
+        );
+        dead.wait().unwrap();
+        live.kill().unwrap();
+        live.wait().unwrap();
     }
 }

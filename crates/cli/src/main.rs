@@ -946,6 +946,7 @@ fn main() {
 
     let d: Daemon = or_die(client::find(&data_dir));
     if cmd == "new" {
+        act_as_owner();
         exit(new::run_real(std::mem::take(&mut a.rest), &d));
     }
     if cmd == "narrowing" {
@@ -3854,6 +3855,10 @@ fn main() {
                         }
                     );
                 }
+                // The canonical landing step it is in, and for how long (#2657), or how it ended.
+                if let Some(l) = landing_step_line(b) {
+                    println!("    {l}");
+                }
                 // What a promoting batch is doing: merging, re-checking after develop moved,
                 // pushing (#2183).
                 if let Some(p) = b["promote"].as_str() {
@@ -3870,11 +3875,21 @@ fn main() {
                 for line in batch_red_tests::lines(b) {
                     println!("    {line}");
                 }
+                for line in phases::batch_lines(b) {
+                    println!("    {line}");
+                }
                 // Where each of the batch's runs went, with its link when it went to GitHub (#702).
                 let prefix = format!("b{}-", b["id"]);
                 for run in r["runs"].as_array().into_iter().flatten() {
                     let id = run["id"].as_str().unwrap_or("");
-                    if id.starts_with(&prefix) {
+                    if id.starts_with(&prefix)
+                        && !b["suite_runs"].as_array().into_iter().flatten().any(|r| {
+                            r["suite"] == run["suite"]
+                                && r["round"]
+                                    .as_str()
+                                    .is_some_and(|round| id.starts_with(&format!("{round}-")))
+                        })
+                    {
                         println!(
                             "    {} ({id}): {}",
                             run["suite"].as_str().unwrap_or("?"),
@@ -6432,6 +6447,22 @@ fn challenge_line(c: &Value) -> String {
         ),
         None => format!("Challenger: {n} cards challenged, none answered yet.\n"),
     }
+}
+
+/// `step 6 of 9: suites (round 1), 14 min` for a batch in a step, `ended: landed` for one that
+/// has ended; nothing for a batch recorded before steps (#2657).
+fn landing_step_line(b: &Value) -> Option<String> {
+    if let Some(line) = b["step_line"].as_str() {
+        let since = b["step"]["entered_ms"].as_u64().filter(|m| *m > 0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |t| t.as_millis() as u64);
+        return Some(match since {
+            Some(at) => format!("{line}, {} min", now.saturating_sub(at) / 60_000),
+            None => line.to_string(),
+        });
+    }
+    b["ended"].as_str().map(|e| format!("ended: {e}"))
 }
 
 fn usage_text(r: &Value) -> String {

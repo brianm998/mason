@@ -347,6 +347,96 @@ pub fn node_step_gaps(steps: &[OwnerStep], nodes: &[String], at: &str) -> Vec<St
     out
 }
 
+/// What the card-time step check knows about the coordinator Mac.
+pub struct StepEnv<'a> {
+    /// `[nodes] coordinator_only`: this Mac builds and runs nothing.
+    pub coordinator_only: bool,
+    /// The project's checkout on the coordinator, when it has one.
+    pub checkout: Option<&'a str>,
+    /// Does this directory exist on the coordinator?
+    pub dir_exists: &'a dyn Fn(&str) -> bool,
+}
+
+/// The commands of a `run`, split at `&&`, `||`, `;`, `|` and newlines, each as its words.
+fn command_words(run: &str) -> Vec<Vec<&str>> {
+    run.split(['\n', ';', '&', '|'])
+        .map(|c| c.split_whitespace().collect::<Vec<_>>())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Does `run` create `dir` itself (`git worktree add`, `git clone`, `mkdir`)?
+fn run_creates_dir(run: &str, dir: &str) -> bool {
+    let norm = |p: &str| p.trim_end_matches('/').to_string();
+    let d = norm(dir);
+    command_words(run).iter().any(|w| {
+        let creates = matches!(
+            w.as_slice(),
+            ["git", "worktree", "add", ..] | ["git", "clone", ..] | ["mkdir", ..]
+        ) || (w.len() > 3
+            && w[0] == "git"
+            && w[1] == "-C"
+            && matches!(w[3..], ["worktree", "add", ..] | ["clone", ..]));
+        creates
+            && w.iter()
+                .skip(1)
+                .any(|t| norm(t.trim_matches(['"', '\''])) == d)
+    })
+}
+
+/// Does `run` start a build or a `mason run` (what a coordinator-only Mac refuses)?
+fn run_builds(run: &str) -> bool {
+    command_words(run).iter().any(|w| {
+        let w: Vec<&str> = w
+            .iter()
+            .copied()
+            .skip_while(|t| t.contains('=') && !t.starts_with('-'))
+            .collect();
+        matches!(
+            w.as_slice(),
+            ["mason", "run", ..]
+                | ["cargo", "build" | "test", ..]
+                | ["swift", "build" | "test", ..]
+                | ["xcodebuild", ..]
+        )
+    })
+}
+
+/// Problems with steps that cannot run as written on this Mac: a `dir` the step itself creates,
+/// a `dir` missing on the coordinator, and builds or `mason run` on a coordinator-only Mac.
+pub fn step_env_gaps(steps: &[OwnerStep], env: &StepEnv, at: &str) -> Vec<String> {
+    let mut out = vec![];
+    let checkout = env.checkout.map_or(String::new(), |c| {
+        format!(" (the project's checkout on the coordinator is {c})")
+    });
+    for (i, s) in steps.iter().enumerate() {
+        let dir = s.dir.trim();
+        let created_before = |d: &str| steps[..i].iter().any(|e| run_creates_dir(&e.run, d));
+        if !dir.is_empty() && run_creates_dir(&s.run, dir) {
+            out.push(format!(
+                "{at}[{i}].dir: {dir:?} is created by this step's own `run`, so it does not exist                  when the step starts; run it from the project's checkout or a directory an                  earlier step created{checkout}, and `cd`/`git -C` there for repository commands"
+            ));
+        } else if (s.host == "coordinator" || s.host == "any")
+            && dir.starts_with('/')
+            && !created_before(dir)
+            && !(env.dir_exists)(dir)
+        {
+            out.push(format!(
+                "{at}[{i}].dir: {dir:?} does not exist on the coordinator; use the project's                  checkout or a directory an earlier step created{checkout}"
+            ));
+        }
+        if env.coordinator_only
+            && (s.host == "coordinator" || s.host == "any")
+            && run_builds(&s.run)
+        {
+            out.push(format!(
+                "{at}[{i}].run: this Mac only coordinates and refuses `mason run` and builds;                  name a node as the step's host"
+            ));
+        }
+    }
+    out
+}
+
 /// Steps from whatever the agent gave, for the fallback: what can be kept is kept, cut to the
 /// limits, so the card that results is itself valid.
 fn lenient_steps(v: Option<&Value>) -> Vec<OwnerStep> {
@@ -1323,6 +1413,49 @@ mod tests {
         has(json!([s]), "why: required");
         has(json!("run it"), "must be a list of steps");
         has(json!(["ls"]), "must be an object");
+    }
+
+    #[test]
+    fn step_env_refusals() {
+        let step = |host: &str, dir: &str, run: &str| OwnerStep {
+            host: host.into(),
+            dir: dir.into(),
+            run: run.into(),
+            why: "w".into(),
+            expect: "e".into(),
+            ..Default::default()
+        };
+        let exists = |d: &str| d == "/repo";
+        let env = StepEnv {
+            coordinator_only: true,
+            checkout: Some("/repo"),
+            dir_exists: &exists,
+        };
+        let run = "git worktree add /tmp/m2739 origin/develop && cd /tmp/m2739 && .mason/scripts/link-artifacts.sh && mason run --exclusive -- gherkin/measure-removal.sh linux /tmp/out";
+        let bad = step_env_gaps(&[step("any", "/tmp/m2739", run)], &env, "s");
+        assert_eq!(bad.len(), 2, "{bad:?}");
+        assert!(
+            bad[0].contains("created by this step's own `run`"),
+            "{bad:?}"
+        );
+        assert!(bad[1].contains("only coordinates"), "{bad:?}");
+        let ok = step("marmot", "/repo", run);
+        assert!(step_env_gaps(&[ok], &env, "s").is_empty());
+        let bad = step_env_gaps(&[step("coordinator", "/nope", "ls")], &env, "s");
+        assert!(
+            bad[0].contains("does not exist on the coordinator"),
+            "{bad:?}"
+        );
+        let two = [
+            step("coordinator", "/repo", "mkdir /x"),
+            step("coordinator", "/x", "ls"),
+        ];
+        assert!(step_env_gaps(&two, &env, "s").is_empty());
+        let off = StepEnv {
+            coordinator_only: false,
+            ..env
+        };
+        assert!(step_env_gaps(&[step("any", "/repo", "FOO=1 cargo test")], &off, "s").is_empty());
     }
 
     #[test]

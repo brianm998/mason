@@ -91,6 +91,72 @@ pub fn image_path(pid: u32) -> Option<String> {
     }
 }
 
+/// What the kernel says about a process, without starting `ps` (macOS).
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BsdInfo {
+    /// The process has exited and not yet been waited for (`ps` stat `Z`).
+    pub zombie: bool,
+    /// Process group id.
+    pub pgid: u32,
+    /// Start time as `ps -o lstart=` prints it: `Tue Dec 15 09:39:20 2026`, local time.
+    pub lstart: String,
+}
+
+/// `Some(Some(info))` for a process, `Some(None)` when there is no such process, `None` when
+/// the kernel would not say, or the process is a zombie (the caller asks `ps`). Macs only.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn bsd_info(pid: u32) -> Option<Option<BsdInfo>> {
+    use nix::libc;
+    use std::mem::size_of;
+    // SAFETY: an all-zero `proc_bsdinfo` is a valid value of that plain C struct.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is live and `size` is its size in bytes, which is what
+    // PROC_PIDTBSDINFO takes and fills in.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if n != size {
+        // The kernel also answers ESRCH for a zombie, which `ps` still lists: only a pid that
+        // `kill(pid, 0)` cannot find is certainly gone.
+        return (!exists(pid)).then_some(None);
+    }
+    let secs = info.pbi_start_tvsec as libc::time_t;
+    // SAFETY: `tm` is plain data; `localtime_r` fills it from `secs` and `strftime` writes at
+    // most `buf.len()` bytes, NUL included, and returns how many.
+    let lstart = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&secs, &mut tm).is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 64];
+        // `%c` of the C locale, which is what `ps` prints for lstart.
+        let n = libc::strftime(
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            c"%a %b %e %H:%M:%S %Y".as_ptr(),
+            &tm,
+        );
+        if n == 0 {
+            return None;
+        }
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+    Some(Some(BsdInfo {
+        zombie: info.pbi_status == libc::SZOMB,
+        pgid: info.pbi_pgid,
+        lstart,
+    }))
+}
+
 /// Start `cmd` as the leader of a new process tree that [`signal_group`] can
 /// stop as a whole. Unix: `process_group(0)` then spawn. Windows: spawn, then
 /// put the child in a Job Object named after its pid. The job does not kill on

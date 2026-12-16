@@ -183,7 +183,7 @@ impl ProjectCfg {
 /// What the daemon remembers between ticks.
 #[derive(Default)]
 pub struct Runtime {
-    pub(crate) running: Mutex<BTreeSet<String>>,
+    pub running: Mutex<BTreeSet<String>>,
     /// Tasks whose shadow routing comparison was logged (task 2102).
     pub(crate) shadow_seen: Mutex<BTreeSet<u64>>,
     /// The last cycle's summary, for the Health page.
@@ -260,7 +260,7 @@ pub fn tick(d: &Arc<Daemon>) {
     crate::review::tick(d, now);
     crate::whole_every::tick(d);
     for p in d.projects().values() {
-        for spec in p.schedules() {
+        for spec in crate::release_schedule::all_specs(p) {
             let name = crate::schedule::row_name(&p.id, &spec.name);
             let row = ensure_row(d, &name, &p.id, &spec.kind, spec.every_ms, now);
             let is_due = if spec.kind == "ci" || spec.kind == "suites" {
@@ -361,7 +361,7 @@ enum Job {
     Schedule(String, String),
 }
 
-pub(crate) fn claim(d: &Daemon, name: &str) -> bool {
+pub fn claim(d: &Daemon, name: &str) -> bool {
     d.intro
         .running
         .lock()
@@ -380,7 +380,7 @@ fn run_job(d: &Arc<Daemon>, name: &str, job: &Job) -> String {
                 .project_id_by_name(p)
                 .and_then(|pid| d.project(pid))
                 .and_then(|pc| {
-                    pc.schedules()
+                    crate::release_schedule::all_specs(pc)
                         .into_iter()
                         .find(|x| &x.name == s)
                         .map(|x| (pc.clone(), x))
@@ -439,7 +439,11 @@ pub fn run_now_as(
         let known = d
             .project_id_by_name(p)
             .and_then(|pid| d.project(pid))
-            .is_some_and(|pc| pc.schedules().iter().any(|x| &x.name == s));
+            .is_some_and(|pc| {
+                crate::release_schedule::all_specs(pc)
+                    .iter()
+                    .any(|x| &x.name == s)
+            });
         if !known {
             return Err(format!("no schedule {name:?}; see `mason schedule list`"));
         }
@@ -1274,7 +1278,7 @@ pub fn review_body(d: &Daemon, since: u64, now: u64, max_proposals: u32) -> Stri
          For MASON's own project write `body` in the format of CLAUDE.md \"Filing tasks\": one paragraph on the problem; \
          **Cause** with file:line on `origin/develop` (read it with `git show origin/develop:<path>`, not from the worktree); \
          **Change**; **Coordinate**; **Trust** (paths in `PROTECTED`, `crates/daemon/src/protect.rs`); **Tests** (no timing assertions); \
-         **Exit test**; then the \"How to work in this repository\" footer, copied from an existing task (`mason task show 54`). \
+         **Exit test** (the cargo tests that prove it, named; a script only for what a cargo test cannot do); then the \"How to work in this repository\" footer, copied from `.mason/task-footer.md`. \
          For another project use that project's own task format, with no footer. The owner approves each one before anything runs. \
          At most {max_proposals} findings are filed per review, in the order you write them: put the most important first.\n\n\
          ## The result\n\
