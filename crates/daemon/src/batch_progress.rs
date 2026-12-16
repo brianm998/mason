@@ -1552,6 +1552,7 @@ mod tests {
             runs: &[node_run("b9-r2-0-u-cargo-workspace")],
             remote: &[],
             node_waits: &[],
+            broker_waits: &[],
             slot_wait: None,
             expected: &|_| Some(2057),
             whole: &|_| Some(6207),
