@@ -57,14 +57,26 @@ targets:
         CODE_SIGN_ENTITLEMENTS: MasonIOS/MasonIOS-Debug.entitlements
       Release:
         CODE_SIGN_ENTITLEMENTS: MasonIOS/MasonIOS-Release.entitlements
-  # Logic tests for the iOS-only branches (`#if os(iOS)`), host-less: no app is launched and no
-  # window opens. Run by `make ios-test` (CI only). There is no UI-test bundle.
+  # Provide an application lifecycle for UIKit without running Mason startup in CI.
+  MasonIOSTestHost:
+    type: application
+    platform: iOS
+    sources:
+      - path: TestHost
+    settings:
+      base:
+        SUPPORTED_PLATFORMS: iphonesimulator
+        PRODUCT_BUNDLE_IDENTIFIER: com.brianm998.mason.ios.testhost
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
   MasonIOSTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - path: MasonIOSTests
     dependencies:
+      - target: MasonIOSTestHost
       - package: MasonMonitor
         product: MonitorCore
       - package: MasonMonitor
@@ -74,6 +86,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.brianm998.mason.ios.tests
         GENERATE_INFOPLIST_FILE: YES
         ENABLE_TESTABILITY: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/MasonIOSTestHost.app/MasonIOSTestHost
+        BUNDLE_LOADER: $(TEST_HOST)
 schemes:
   MasonIOS:
     build:

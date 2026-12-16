@@ -446,14 +446,27 @@ async fn session(
     let mut pending = false;
     let mut dirty = false;
     let mut shown = Shown::default();
+    // When the last rebuild started, how long to leave after that start before the next one
+    // (`rebuild_gap` of how long the last took), and whether one waits for it to pass: a busy
+    // bus asks for a rebuild many times a second, and the newest state is what the one rebuild
+    // after the gap computes, so the ones skipped in between are not missed.
+    let mut last_rebuild: Option<tokio::time::Instant> = None;
+    let mut last_gap = std::time::Duration::ZERO;
+    let mut gap_wait = false;
     macro_rules! rebuild {
         () => {
             if pending {
                 dirty = true;
+            } else if !rebuild_due(last_rebuild, last_gap, tokio::time::Instant::now()) {
+                gap_wait = true;
+                dirty = false;
+                owed = false;
             } else {
                 pending = true;
                 dirty = false;
                 owed = false;
+                gap_wait = false;
+                last_rebuild = Some(tokio::time::Instant::now());
                 spawn_rebuild(&d, &out_tx, sub.clone(), sent, gen);
             }
         };
@@ -474,6 +487,10 @@ async fn session(
                 v, ViewKind::Sidebar | ViewKind::Home | ViewKind::TaskGraph | ViewKind::TaskDetail)) => {
                 rebuild!();
             }
+            // A rebuild that waited out the gap.
+            _ = tokio::time::sleep_until(last_rebuild.map_or_else(tokio::time::Instant::now, |t| t + last_gap)), if gap_wait && !pending => {
+                rebuild!();
+            }
             // Views are owed (the pool was busy): try again shortly, no event needed.
             _ = tokio::time::sleep(VIEW_RETRY), if owed => {
                 rebuild!();
@@ -485,6 +502,9 @@ async fn session(
                     }
                     Out::Rebuilt { gen: g, res } => {
                         pending = false;
+                        if let Some(t) = last_rebuild {
+                            last_gap = rebuild_gap(tokio::time::Instant::now().saturating_duration_since(t));
+                        }
                         match res {
                             Err(()) => {
                                 owed = true;
@@ -498,7 +518,9 @@ async fn session(
                                 if g == gen {
                                     if !send_views(&d, &mut sock, seq, views, &mut shown, enc).await { return }
                                 } else {
+                                    // The subscription changed meanwhile: its views go out at once.
                                     dirty = true;
+                                    last_rebuild = None;
                                 }
                                 if dirty {
                                     rebuild!();
@@ -568,7 +590,9 @@ async fn session(
                         if !first.is_empty() {
                             spawn_first(&d, &out_tx, Sub { views: first, ..sub.clone() }, gen);
                         }
-                        // Then the rest, as one rebuild once any running one lands.
+                        // Then the rest, as one rebuild once any running one lands. A new
+                        // subscription is not held back by the gap.
+                        last_rebuild = None;
                         if pending { dirty = true } else { rebuild!(); }
                     }
                     Ok(ClientMessage { body: Some(C::Command(c)) }) => {
@@ -687,6 +711,31 @@ fn wants_progress(d: &Daemon, sub: &Sub, u: &crate::progress::Update) -> bool {
 
 /// How often the task lists are re-evaluated for a health badge that time alone brings.
 const BADGE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The most time left between the starts of two rebuilds of one subscription.
+const MAX_REBUILD_GAP: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How many times as long as a rebuild took the next one waits to start, so rebuilds use at
+/// most about a fifth of a core.
+const REBUILD_GAP_FACTOR: u32 = 4;
+
+/// The least time between the starts of two rebuilds of one subscription, given how long the
+/// last took. Events that come in meanwhile are served by the one rebuild after it (it reads
+/// the newest state), so a busy bus does not recompute every view back to back, while a cheap
+/// rebuild (a small store) is followed by the next at once and only an expensive one is spaced.
+fn rebuild_gap(took: std::time::Duration) -> std::time::Duration {
+    took.saturating_mul(REBUILD_GAP_FACTOR).min(MAX_REBUILD_GAP)
+}
+
+/// Whether a rebuild may start at `now`, the last one having started at `last` and asking for
+/// `gap` before the next.
+fn rebuild_due(
+    last: Option<tokio::time::Instant>,
+    gap: std::time::Duration,
+    now: tokio::time::Instant,
+) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= gap)
+}
 
 /// How soon to try again when the view pool was full.
 const VIEW_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
@@ -1300,9 +1349,14 @@ async fn dispatch(
         Err(e) => return result(&id, false, 400, e, String::new()),
     };
     if let Some(principal) = principal {
-        if !mason_core::access::is_self_push(call.method, &call.path) {
+        // Decide on the parsed path, without its query or fragment.
+        let Ok(uri) = call.path.parse::<axum::http::Uri>() else {
+            return result(&id, false, 400, "the path does not parse", String::new());
+        };
+        let decided = uri.path();
+        if !mason_core::access::is_self_push(call.method, decided) {
             if let mason_core::access::Access::Refuse(code, why) =
-                mason_core::access::authorize(principal.kind(), call.method, &call.path)
+                mason_core::access::authorize(principal.kind(), call.method, decided)
             {
                 return result(&id, false, u32::from(code), why, String::new());
             }
@@ -1386,6 +1440,35 @@ async fn dispatch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rebuild_waits_for_the_gap_after_the_last_one() {
+        let t0 = tokio::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let gap = ms(400);
+        assert!(rebuild_due(None, gap, t0), "the first goes at once");
+        assert!(!rebuild_due(Some(t0), gap, t0));
+        assert!(!rebuild_due(Some(t0), gap, t0 + gap - ms(1)));
+        assert!(rebuild_due(Some(t0), gap, t0 + gap));
+        // A clock that reads earlier than the last start does not underflow.
+        assert!(!rebuild_due(Some(t0 + gap), gap, t0));
+    }
+
+    #[test]
+    fn a_cheap_rebuild_is_followed_at_once_and_an_expensive_one_is_spaced() {
+        let t0 = tokio::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        // Nothing measurable: the next is due at once.
+        assert_eq!(rebuild_gap(ms(0)), ms(0));
+        assert!(rebuild_due(Some(t0), rebuild_gap(ms(0)), t0));
+        // A few milliseconds: a few times that, far under a client's latency budget.
+        assert_eq!(rebuild_gap(ms(5)), ms(20));
+        assert!(rebuild_gap(ms(5)) < ms(100));
+        // Hundreds of milliseconds: it waits, and is capped.
+        assert!(!rebuild_due(Some(t0), rebuild_gap(ms(200)), t0 + ms(100)));
+        assert!(rebuild_due(Some(t0), rebuild_gap(ms(200)), t0 + ms(800)));
+        assert_eq!(rebuild_gap(ms(5000)), MAX_REBUILD_GAP);
+    }
+
     #[test]
     fn an_answer_carries_its_context_only_when_there_is_some() {
         let mut a = Answer {
@@ -1603,7 +1686,7 @@ mod tests {
             cmd(
                 "x",
                 Cmd::Raw(mason_protocol::Raw {
-                    method: "GET".into(),
+                    method: "POST".into(),
                     path: p.into(),
                     json: String::new(),
                 }),

@@ -30,6 +30,9 @@ pub struct DaemonConfig {
     /// After this many red runs in a row that failed on the same tests, the idle pass stops
     /// retrying a debt and raises one attention line instead (#2359). 0: never stops.
     pub debt_red_stop: u32,
+    /// How long a Force mark counts after the owner pressed it, bound to the head they saw
+    /// (default 24 h; `force_ttl_h` in `[daemon]` of `daemon.toml`).
+    pub force_ttl: Duration,
     /// How long after a step run closes (and its hosts exited) the sweep leaves its host
     /// directories in `h/` before moving them to `t/<task>/hosts/` (default a day;
     /// `MASON_HOST_GRACE_MS` sets it for the exit script).
@@ -102,6 +105,9 @@ pub struct DaemonConfig {
     /// How long a suite waits before trying again after an environmental
     /// failure (no device, the stack would not come up). Charged to no task.
     pub env_retry: Duration,
+    /// How long a suite or a build waits in all for an environmental failure to pass, then
+    /// ends as "no result (infrastructure)" (#2927).
+    pub env_wait: Duration,
     /// The waits between the tries of a landing's git call that met a network error (#1185).
     pub network_backoff: Vec<Duration>,
     /// How long before a suite that was red only because the network failed runs again.
@@ -1239,6 +1245,29 @@ pub fn parse_retention_days(text: &str) -> Result<Option<u64>, String> {
     }
 }
 
+/// `force_ttl_h` from `[daemon]` in `daemon.toml`: hours a Force mark counts (#2391).
+pub fn parse_force_ttl_h(text: &str) -> Result<Option<u64>, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    match doc.get("daemon").and_then(|d| d.get("force_ttl_h")) {
+        None => Ok(None),
+        Some(v) => v
+            .as_integer()
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                "daemon.toml: daemon.force_ttl_h must be a whole number of hours".to_string()
+            }),
+    }
+}
+
+pub fn load_force_ttl_h(config_dir: &std::path::Path) -> Result<Option<u64>, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_force_ttl_h(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 pub fn load_retention_days(config_dir: &std::path::Path) -> Result<Option<u64>, String> {
     match std::fs::read_to_string(config_dir.join("daemon.toml")) {
         Ok(t) => parse_retention_days(&t),
@@ -1694,6 +1723,7 @@ pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
                     )
                 }
                 "retention_days" => {} // read by `parse_retention_days`
+                "force_ttl_h" => {}    // read by `parse_force_ttl_h`
                 other => return Err(format!("daemon.toml: unknown setting daemon.{other}")),
             }
         }
@@ -1727,6 +1757,7 @@ impl DaemonConfig {
             debt_interval: Duration::from_secs(3600),
             debt_red_backoff: Duration::from_secs(24 * 3600),
             debt_red_stop: 3,
+            force_ttl: Duration::from_secs(24 * 3600),
             host_grace: std::env::var("MASON_HOST_GRACE_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1764,6 +1795,7 @@ impl DaemonConfig {
             speech_timeout: Duration::from_secs(30),
             attention_interval: Duration::from_secs(5),
             env_retry: Duration::from_secs(30),
+            env_wait: Duration::from_secs(2 * 3600),
             network_backoff: [10, 30, 90].map(Duration::from_secs).to_vec(),
             network_rerun: Duration::from_secs(30),
             network_probe: Duration::from_secs(15),

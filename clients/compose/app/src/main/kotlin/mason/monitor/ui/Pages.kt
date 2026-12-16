@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
 import mason.monitor.*
 import mason.v1.AttentionItem
+import mason.v1.OwnerActionNeed
 import mason.v1.CellState
 import mason.v1.StepPhase
 import mason.v1.Compilation
@@ -59,6 +60,7 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Health -> HealthPage(model)
             Page.Settings -> SettingsPage(model)
             Page.Graph -> TaskGraphPage(model)
+            Page.Timeline -> TimelinePage(model)
             is Page.Section -> SectionPage(model, p.name)
         }
     }
@@ -167,11 +169,7 @@ internal fun Scrolling(model: MonitorModel, ready: Boolean = true, content: @Com
     )
 }
 
-/**
- * Home: the overall status, the attention queue, the active models with their task and
- * step, the session-limit stepper, the landing queue, and detail for the tasks in each
- * stage. (Counts and task lists live in the top bar and the sidebar, not here.)
- */
+/** Home status, notices, task stages, and previews of the monitor pages. */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun HomePage(model: MonitorModel) {
@@ -210,50 +208,24 @@ fun HomePage(model: MonitorModel) {
             }
         }
         if (adding) AddTaskDialog(model) { adding = false }
-        Section("Task graph", open = { model.go(Page.Graph) }) { MiniTaskGraph(model) }
-        h?.queue_hold?.let { QueueHoldBanner(model, it) }
+        val questions = h?.attention?.size ?: 0
+        if (questions > 0) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
+            ) {
+                StateIcon("needs_attention")
+                Text(
+                    if (questions == 1) "1 question needs you" else "$questions questions need you",
+                    style = theme.body(color = theme.attention),
+                    modifier = Modifier.testTag("home:question-count"),
+                )
+                Pill("Open Needs you ›", modifier = Modifier.testTag("home:needs-you")) {
+                    model.go(Page.Section("needs_attention"))
+                }
+            }
+        }
         if (model.standingApprovals.isNotEmpty()) StandingNotice(model, rememberDaemonNow(model))
-        val attention = h?.attention.orEmpty()
-        if (attention.isNotEmpty()) {
-            Section("Needs you") {
-                NeedsYouQuestions(model, attention)
-            }
-        }
-        PlacementControl(model, PlacementScope.Global)
-        h?.project?.takeIf { it.isNotEmpty() }?.let { PlacementControl(model, PlacementScope.Project(it)) }
-        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge * 2)) {
-            Section("Active models", open = { model.go(Page.Section("active_models")) }) {
-                val active = h?.active.orEmpty()
-                val head = ActiveSummary.header(active)
-                if (head == null) Text("Nothing is running.", style = theme.body(color = theme.muted))
-                else Text(head, style = theme.body(FontWeight.SemiBold), modifier = Modifier.testTag("active:header"))
-                ActiveSummary.github(h?.remote)?.let {
-                    Text("On GitHub: $it", style = theme.body(color = theme.muted), modifier = Modifier.testTag("active:github"))
-                }
-                active.forEach { a ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), modifier = Modifier.testTag("active:${a.task}")) {
-                        Text(a.display.ifEmpty { a.model }, style = theme.body(FontWeight.SemiBold))
-                        Link("${a.project} #${a.task}") { model.go(Page.Task(a.task)) }
-                        Text(a.step, style = theme.body(color = theme.muted))
-                        Text(ActiveSummary.state(a), style = theme.body(color = theme.muted))
-                    }
-                }
-                SessionStepper(model)
-            }
-            Section("Landing queue", open = { model.go(Page.Landing) }) {
-                val items = model.landing?.items.orEmpty()
-                if (items.isNotEmpty()) {
-                    LandingItems(model, items, model.landing?.batches.orEmpty())
-                } else {
-                    val queue = h?.stages?.firstOrNull { it.state == "landing" }?.rows.orEmpty()
-                    if (queue.isEmpty()) Text("Nothing is landing.", style = theme.body(color = theme.muted))
-                    queue.forEach { r -> Link("${r.key} ${r.title}") { model.go(Page.Task(r.id)) } }
-                }
-            }
-        }
-        CpuDiskRow(model)
-        h?.github?.takeIf { it.enabled }?.let { GitHubSection(model, it, open = { model.go(Page.Section("github")) }) }
-        h?.compilation?.let { CompilationSection(model, it, open = { model.go(Page.Section("compilation")) }) }
         h?.stages?.forEach { st ->
             Section(st.title, st.state, open = Page.sectionPage(st.state)?.let { p -> { model.go(p) } }) {
                 st.rows.forEach { r ->
@@ -273,6 +245,16 @@ fun HomePage(model: MonitorModel) {
                 }
             }
         }
+        Section("Task graph", open = { model.go(Page.Graph) }) { MiniTaskGraph(model) }
+        h?.queue_hold?.let { QueueHoldBanner(model, it) }
+        Section("Landing", open = { model.go(Page.Landing) }) {
+            HomeLandingPreview(model)
+            Pill("Open landing queue ›", modifier = Modifier.testTag("home:open-landing")) { model.go(Page.Landing) }
+        }
+        PlacementControl(model, PlacementScope.Global)
+        h?.project?.takeIf { it.isNotEmpty() }?.let { PlacementControl(model, PlacementScope.Project(it)) }
+        CpuDiskRow(model)
+        h?.compilation?.let { CompilationSection(model, it, open = { model.go(Page.Section("compilation")) }) }
     }
 }
 
@@ -378,14 +360,6 @@ fun CompilationSection(model: MonitorModel, c: Compilation, open: (() -> Unit)? 
                     },
                     style = theme.small(color = theme.muted),
                 )
-            }
-        }
-        if (c.leases.isNotEmpty()) Text("Commands with no task", style = theme.body(FontWeight.SemiBold))
-        c.leases.forEachIndexed { i, l ->
-            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.testTag("compile:lease:$i")) {
-                who(l.label, 0L, l.command)
-                LinkedText(model, QueueWait.leaseDetail(l, now), theme.body(color = theme.muted))
             }
         }
         c.notes.forEachIndexed { i, n ->
@@ -592,9 +566,16 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
 @Composable
 fun LandingPage(model: MonitorModel) {
     val theme = LocalTheme.current
+    val focus = model.landingFocus
+    val landing = model.landing
+    LaunchedEffect(focus, landing) {
+        if (focus != null && landing != null && landing.cards.none { it.project == focus && !LandingCards.isIdle(it) }) {
+            model.consumeLandingFocus(focus)
+        }
+    }
     Scrolling(model) {
         Text("Landing", style = theme.title())
-        model.landing?.let { l ->
+        landing?.let { l ->
             LandingCards.drainLine(l)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain")) }
             if (l.note.isNotEmpty()) Text(l.note, style = theme.body(color = if (l.frozen) theme.attention else theme.muted))
             l.modes.forEach { Text(it, style = theme.body(color = theme.muted)) }
@@ -1241,42 +1222,9 @@ fun SectionPage(model: MonitorModel, name: String) {
     if (name == "intake") { IntakePage(model); return }
     Scrolling(model) {
         when (name) {
-            "active_models" -> Section(SectionPages.title(name)) {
-                val active = model.home?.active.orEmpty()
-                val uri = androidx.compose.ui.platform.LocalUriHandler.current
-                val head = ActiveSummary.header(active)
-                if (head == null) Text("Nothing is running.", style = theme.body(color = theme.muted))
-                else Text(head, style = theme.body(FontWeight.SemiBold))
-                active.forEach { a ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), modifier = Modifier.testTag("active:${a.task}")) {
-                        Text(a.display.ifEmpty { a.model }, style = theme.body(FontWeight.SemiBold))
-                        Link("${a.project} #${a.task}") { model.go(Page.Task(a.task)) }
-                        Text(a.step, style = theme.body(color = theme.muted))
-                        Text(ActiveSummary.state(a), style = theme.body(color = theme.muted))
-                        if (a.run_url.isNotEmpty()) Link("run") { runCatching { uri.openUri(a.run_url) } }
-                    }
-                }
-                val remote = model.home?.remote
-                ActiveSummary.github(remote)?.let { gh ->
-                    Text("On GitHub: $gh", style = theme.body(FontWeight.SemiBold))
-                    remote?.runs.orEmpty().forEach { r ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-                            Text(ActiveSummary.runLine(r), style = theme.body())
-                            if (r.url.isNotEmpty()) Link("run") { runCatching { uri.openUri(r.url) } }
-                            else Text("starting", style = theme.body(color = theme.muted))
-                        }
-                    }
-                }
-                SessionStepper(model)
-            }
             "needs_attention" -> NeedsYouList(model)
             "cpu" -> CpuSection(model)
             "disk" -> DiskSection(model)
-            "github" -> {
-                val g = model.home?.github
-                if (g != null && g.enabled) GitHubSection(model, g, detail = true)
-                else Section(SectionPages.title(name)) { Text(GitHubRuns.EMPTY, style = theme.body(color = theme.muted)) }
-            }
             "compilation" -> {
                 val c = model.home?.compilation
                 if (c != null) CompilationSection(model, c)
@@ -1297,9 +1245,27 @@ fun NeedsYouQuestions(model: MonitorModel, items: List<AttentionItem>) {
         val t = a.task ?: return@forEach
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("needs-you:${t.id}")) {
             Link("${t.project} ${t.key}: ${t.title}", theme.body(FontWeight.SemiBold)) { model.go(Page.Task(t.id)) }
+            model.waitingOnOwner(t.id)?.let {
+                Text(OwnerStepsRules.waitingLine(it), style = theme.small(color = theme.attention), modifier = Modifier.testTag("needs-you:${t.id}:waiting"))
+            }
             a.card?.let { DecisionCardView(model, t.id, it) }
             a.approval?.let { ApprovalView(model, t.id, it, t.project) }
+            a.owner_action?.let { OwnerActionNeedView(model, t.id, it) }
         }
+    }
+}
+
+/** An owner-action task under Needs you: how far it is, the next open step and a button to its checklist. */
+@Composable
+fun OwnerActionNeedView(model: MonitorModel, id: Long, n: OwnerActionNeed) {
+    val theme = LocalTheme.current
+    Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), modifier = Modifier.testTag("needs-you:owner-action:$id")) {
+        Text("Steps only you can do: ${n.done} of ${n.total} done", style = theme.body(FontWeight.SemiBold), modifier = Modifier.testTag("needs-you:progress:$id"))
+        if (n.name.isNotEmpty()) {
+            val how = if (n.how.isEmpty()) "" else ": ${n.how}"
+            Text("Next: ${n.name} (${n.kind})$how", style = theme.body(color = theme.muted), modifier = Modifier.testTag("needs-you:next:$id"))
+        }
+        androidx.compose.material3.Button(onClick = { model.go(Page.Task(id)) }, modifier = Modifier.testTag("needs-you:open-checklist:$id")) { Text("Open checklist") }
     }
 }
 

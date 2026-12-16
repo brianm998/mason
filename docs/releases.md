@@ -152,9 +152,12 @@ A train must meet these items. The setup session's gap analysis walks this list.
 - **C2** Version and build source: where the current version and build number are read from and written to.
 - **C3** Version and build rule: how the next version is chosen; the build number only goes up.
 - **C4** Change scope: which changes belong to a build (landed and incoming, since the last build).
-- **C5** Start: how a build is started (trigger, schedule or webhook). Besides the owner's start, a
-  project's `[schedule.x] kind = "release"` (`at = "02:30"`, `when_drained = true`, `settle`,
-  `min_gap`, `train`) starts private builds with the trigger `nightly` or `drained`; see decision 1847.
+- **C5** Start: how a build is started (trigger, schedule or webhook). Besides the owner's start, the
+  repository declares a default schedule in `.mason/release.toml` (`[train.schedule]`: `at = "03:30"`,
+  `every_days`, `when_drained`, `settle`, `min_gap`), and a project's `[schedule.x] kind = "release"`
+  (same keys, plus `train` and `enabled`) replaces it for that train or, with `enabled = false`,
+  switches it off. Either starts private builds with the trigger `nightly` or `drained`; see
+  decisions 1847 and 2583. A repository schedule waits for the train's first ready build.
 - **C6** Progress: how MASON follows the run, step by step.
 - **C7** Outcome: how the run's result is read back and mapped to one of the five outcomes.
 - **C8** Resume: how an interrupted or unconfirmed run is picked up again by watching the tag.
@@ -169,9 +172,20 @@ A train must meet these items. The setup session's gap analysis walks this list.
 ## Where configuration lives
 
 - How a train releases lives in the repository: `.mason/release.toml`, a protected
-  path, edited through the Pipeline editor.
-- When it releases (triggers, webhook URLs, token refs) lives in the machine-local
-  registration, as `[schedule.*]` does today (`crates/daemon/src/ci_schedule.rs`).
+  path, edited through the Pipeline editor. That includes the default schedule,
+  `[train.schedule]`: `at` (local `HH:MM`), `every_days` (1 to 14, default 1: build at `at`
+  only when that many days have passed since the train's newest build), `when_drained`,
+  `settle` and `min_gap`; at least one of `at` or `when_drained`.
+- The machine-local registration holds webhook URLs and token refs, and may override the
+  schedule: a `[schedule.x] kind = "release"` table for a train replaces the repository's
+  schedule for it entirely, and `enabled = false` on such a table turns that train's
+  automatic builds off. `every_days` is accepted there too.
+- A repository schedule is inert until the train has a build that ended `ready`, so landing
+  a new release.toml never starts an unattended first build; the sidebar says "automatic
+  builds start after the first ready build". A registration schedule starts as it always did.
+- A train whose release run takes many GitHub runners should build nightly only (no
+  `when_drained`) or with `every_days` of 2 or more: those runs share the account's job
+  limit with MASON's own remote runs.
 
 ## Version and build rules
 

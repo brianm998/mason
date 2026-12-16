@@ -159,6 +159,24 @@ pub fn run_gated_in(
     base_tip: &str,
     removes: &[Removal],
 ) -> Result<bool, GitError> {
+    run_gated_outcome(
+        agent, task, wt, files, allowed, task_head, base_tip, removes,
+    )
+    .map(|o| o == Outcome::Resolved)
+}
+
+/// [`run_gated_in`] saying how the attempt ended (task 2818).
+#[allow(clippy::too_many_arguments)]
+pub fn run_gated_outcome(
+    agent: &dyn ConflictAgent,
+    task: u64,
+    wt: &Path,
+    files: &str,
+    allowed: &str,
+    task_head: &str,
+    base_tip: &str,
+    removes: &[Removal],
+) -> Result<Outcome, GitError> {
     let allowed = crate::gate::file_list(allowed);
     let list: Vec<String> = files
         .lines()
@@ -212,5 +230,56 @@ pub fn run_gated_in(
         }
     };
     agent.record(task, &list, outcome);
-    Ok(outcome == Outcome::Resolved)
+    Ok(outcome)
+}
+
+/// Gate the history and size of a fix commit before checking what it changed.
+/// Return the pinned fix head for all subsequent checks and verification.
+pub fn fix_commit(
+    wt: &Path,
+    branch: &str,
+    before: &str,
+    max_lines: usize,
+) -> Result<String, String> {
+    let run = |args: &[&str]| git::run(wt, args).map_err(|e| e.to_string());
+    if run(&["symbolic-ref", "--short", "HEAD"])?.trim() != branch {
+        return Err("the session left the integration branch".into());
+    }
+    let head = run(&["rev-parse", "HEAD"])?.trim().to_string();
+    let parents = run(&["rev-list", "--parents", "-n", "1", &head])?;
+    if !parents.split_whitespace().eq([head.as_str(), before]) {
+        return Err("the repair must be exactly one commit on top of the assembled batch".into());
+    }
+    if !run(&["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+        return Err("the repair left uncommitted files".into());
+    }
+    let stat = run(&[
+        "diff",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        before,
+        &head,
+    ])?;
+    let mut size = 0usize;
+    for entry in stat.split_terminator('\0') {
+        let mut columns = entry.splitn(3, '\t');
+        for count in columns.by_ref().take(2) {
+            size = size.saturating_add(
+                count
+                    .parse::<usize>()
+                    .map_err(|_| "the repair changes a binary file")?,
+            );
+        }
+        // Count even a mode-only change or an empty file against the budget.
+        size = size.saturating_add(usize::from(entry.starts_with("0\t0\t")));
+    }
+    if size == 0 || size > max_lines {
+        return Err(format!(
+            "the repair changes {size} lines (allowed 1 to {max_lines})"
+        ));
+    }
+    Ok(head)
 }

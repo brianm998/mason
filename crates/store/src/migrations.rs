@@ -1475,6 +1475,49 @@ const STEPS: &[&str] = &[
         detail TEXT NOT NULL,
         PRIMARY KEY (batch, suite, name)
      );",
+    // Force binds to the head the owner saw and ends at `expires_at` (#2391); rows from before
+    // have neither and never count as forced.
+    "ALTER TABLE landing_flags ADD COLUMN head TEXT;
+     ALTER TABLE landing_flags ADD COLUMN expires_at INTEGER;",
+    // (#2811) The owner's testing pause: one row per pause, with its set of tasks (comma
+    // separated ids), its scope, its expiry and how it ended. Additive.
+    "CREATE TABLE testing_pauses (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        project    INTEGER NOT NULL,
+        started_by TEXT NOT NULL,
+        reason     TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        scope      TEXT NOT NULL,
+        set_kind   TEXT NOT NULL,
+        tasks      TEXT NOT NULL DEFAULT '',
+        ended_at   INTEGER,
+        end_reason TEXT NOT NULL DEFAULT ''
+     );",
+    // (#2822) Predicted merge conflicts of waiting tasks: a trial merge of two heads (or of one
+    // head and the base tip, head_b = 'base'), keyed by the heads and the base tip it was tried
+    // against. files: the conflicted paths no known resolver handles, newline-separated.
+    "CREATE TABLE conflict_predictions (
+        head_a TEXT NOT NULL,
+        head_b TEXT NOT NULL,
+        base_tip TEXT NOT NULL,
+        files TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (head_a, head_b, base_tip)
+     );",
+    // The canonical landing steps a batch passes through, one row per entry (#2657). `left_at`
+    // and `outcome` stay NULL while the step is open. Additive; `batch_phases` is unchanged.
+    "CREATE TABLE batch_steps (
+         batch      INTEGER NOT NULL,
+         step       TEXT NOT NULL,
+         round      INTEGER NOT NULL DEFAULT 0,
+         entered_at INTEGER NOT NULL,
+         left_at    INTEGER,
+         outcome    TEXT NOT NULL DEFAULT ''
+     );
+     CREATE INDEX batch_steps_batch ON batch_steps(batch);",
+    // (#2812) The batch size landing forms at while the pause is on (default 32). Additive.
+    "ALTER TABLE testing_pauses ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 32;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

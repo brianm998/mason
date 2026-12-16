@@ -158,9 +158,9 @@ android_phone = "phone.agent-sessions"
 
 [feature.owner-work-badge]
 description = "A decision-card option whose who is owner or both shows a red filled YOU DO THIS badge before its number and a red outline while not selected; a card with one shows the line \"Options marked YOU DO THIS are work you do yourself. Picking one opens instructions and a chat for help; MASON waits until you press Done.\" above its options; picking one (click, Return or number key) always opens the Instructions dialog and never sends an answer, with a Get help chat from the start and a Done that sends the plain answer when the option has no steps; while the dialog was opened and not sent the task's sidebar row and the Needs-you list say \"waiting on you: <label>\" in red with Open instructions"
-platform_reason = "The phone and iPad apps have no agent sessions, and the Compose monitor has not drawn the badge yet"
+platform_reason = "The phone and iPad apps have no agent sessions"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "difference"
 ios_ipad = "ipad.agent-sessions"
 ios_iphone = "phone.agent-sessions"
@@ -229,7 +229,7 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.home-view]
-description = "On Swift, Home shows status and version, a Needs you notice and standing approvals, tasks by stage, Task graph, the queue hold and Landing preview, then placement, CPU and disk, Nodes, Hosts and Compilation. The phone uses the same order in a single column"
+description = "On Swift and Compose desktop, Home shows status and version, a Needs you notice and standing approvals, tasks by stage, Task graph, the queue hold and Landing preview, then placement, CPU and disk, and Compilation. Swift also shows Nodes and Hosts. The Swift phone uses the same order in a single column"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -239,18 +239,16 @@ android = "done"
 description = "Home counts the questions that need the owner and opens the Needs you page with one button. The notice is hidden when there are no questions"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "todo"
-platform_reason = "Swift monitor first; the Compose monitor follows in its own task"
 android_reason = "The Android monitor follows in its own task"
 
 [feature.home-landing-preview]
 description = "Home previews up to three Landing project cards in Landing order, with batch tasks, queued counts and holds. A project opens its card on Landing and a task opens its task page"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "todo"
-platform_reason = "Swift monitor first; the Compose monitor follows in its own task"
 android_reason = "The Android monitor follows in its own task"
 
 [feature.home-compilation]
@@ -379,9 +377,8 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 
 [feature.owner-action-needs-you]
 description = "Needs you shows an owner-action task's open steps under its link line: 'Steps only you can do: N of M done', the next item (name, kind, one-line how) and an Open checklist button that goes to the task page"
-platform_reason = "Compose gets it in its own task (the daemon block is already sent)"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
@@ -465,6 +462,15 @@ compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.github-links]
+description = "Every live GitHub run of a landing batch or a task has a clickable link: suites, CI (also while queued), PRs, and the runners page while a run waits for a runner unit; task cards carry a GitHub chip"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose task follows this Swift one (stage 2835)"
+android_reason = "Not in the Android phone app yet: it has no landing batch or task card screens for it"
 
 [feature.landing-batch-size]
 description = "Every batch shows its size at the top, '12 tasks' ('1 task' for one): the card header, the batch page and the Batches lines count the tasks the batch formed with, not the ones still in flight"
@@ -616,8 +622,16 @@ description = "Each notification is one line; a \"?\" button on a row with more 
 platform_reason = "Not in the first pass (#951): the phone layout draws its own banner rows, and the Android phone app has no screen for it yet (stage 469)"
 swift = "done"
 compose = "done"
-ios = "todo"
-ios_reason = "Not in the first pass (#951): the phone layout draws its own banner rows"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.phone-notification-bar]
+description = "On a phone the notifications are one compact bar (the single title, or a count) that opens the full list with every row's actions"
+platform_reason = "The desktop and iPad keep the stacked notification bar; the phone alone collapses it (#2732)"
+swift = "n/a"
+compose = "n/a"
+ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
@@ -1096,6 +1110,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
 
+[feature.settings-in-flight-cap]
+description = "Settings has a Work in progress section after Where runs go: a stepper for the project's in-flight cap (max_in_flight, 1 to 200) and a No cap switch, saved through POST /projects/{name}/settings, and a line with the tasks taking a slot now (not those landing or waiting for the owner) and the queued tasks the cap holds, from the settings answer's in_flight object. A queued task held by the cap links from its task page to this section (#2839)"
+swift = "done"
+compose = "todo"
+platform_reason = "Compose follows in its own task: the Swift monitor gets the section first"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
+
 [feature.settings-review]
 description = "Settings starts with a Pipeline review section: an on/off switch, the time of day, every N days (with Daily and Weekly), each saved through POST /review; the last run with links to the proposals it filed and its summary, the next run, any problem with review.toml, and Run now through POST /review/run, off while a review is running (s1093)"
 swift = "done"
@@ -1302,11 +1325,9 @@ platform_reason = "The Compose Landed page is task #2141 (Compose todo); Android
 [feature.task-timeline-page]
 description = "The Timeline page (ViewKind TIMELINE): time left to right, tasks packed into rows, each bar coloured by state for as long as the task was in it; hover (tap on phones) gives task, state and length; a state filter hides states; a landed badge ends a landed task and frees its row."
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
-android = "todo"
-platform_reason = "The daemon view is #2620 and the Swift page (macOS and iOS) is #2621; the Compose page is #2622 and Android follows it"
-android_reason = "The Compose page is #2622; Android follows it"
+android = "done"
 
 [feature.new-project]
 description = "File > New Project… (and the \"New Project\" button in the top bar) opens a window to start a project from nothing: the owner chats with the setup agent (the same chat view as every owner session) on the left, and on the right sees the Brief as the agent fills it (each field changes only by asking in chat: a pencil puts 'Change <field> to ' in the composer), the Machines with a verdict badge per machine (builds and tests / builds only / cannot), why and what is missing and a Re-check button, with a blocking assessment shown in red and Create disabled, Setup ('N steps for you' opens the Instructions dialog for the session's own steps: Open in browser for a step with a url, the last result of its check as passed / failed with words / can't verify, Done runs the check, Skip, the chat below writes to the New Project session itself, revised steps replace the list with the revised marker; never a field for a secret), a Create button enabled once the agent said the brief is ready, no assessment blocks and every checked step passed or was skipped, with its progress notices and then the project id and path, and the Starter tasks as an ordered list with dependency indent, each expandable, with Remove, Edit, Approve all and Approve selected, then Open project; the window stays reachable from Active sessions while the session is open and Close keeps the session open"
@@ -1318,3 +1339,15 @@ ios_ipad = "ipad.agent-sessions"
 ios_iphone = "phone.agent-sessions"
 android = "difference"
 android_phone = "phone.agent-sessions"
+
+[feature.new-project-design]
+description = "The New Project start screen asks \"How do you want to start?\": Design it now and start building (the default) or Just create a skeleton. Design shows a large multi-line description editor (at least 12 lines, grows with the window, hint \"Describe the problem, how you want to solve it, and any open questions\", Start disabled while empty, Load from file… fills it from a text or Markdown file); skeleton has no description field. In design mode the right column has a Specification section (Draft / Ready for your review / Approved / Stuck; the checker's problems while a draft; the proposed STARTUP.md rendered as Markdown in a scrollable box with Approve spec; the agent's reason in the attention colour when stuck), Fall back to skeleton and Cancel project (each with a confirmation), Create says \"Approve the specification first\" until the spec is approved, and the Starter tasks section is hidden. After Create a Plan section shows \"Planning from STARTUP.md…\" with a link to the planning chat, then the filed tasks grouped by milestone with each task's state and \"Milestone 1: N of M landed\", or the failure reason with Retry planning"
+platform_reason = "Swift monitor first; the Compose desktop design mode is the Compose task that follows it. The phone and iPad apps have no New Project window"
+swift = "done"
+compose = "todo"
+ios = "difference"
+ios_ipad = "ipad.agent-sessions"
+ios_iphone = "phone.agent-sessions"
+android = "difference"
+android_phone = "phone.agent-sessions"
+android_reason = "The Android phone app has no New Project window (phone.agent-sessions); the Compose desktop wizard is the follow-up"

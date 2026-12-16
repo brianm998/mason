@@ -35,6 +35,7 @@
 //! chose it; nothing here lands anything by itself.
 
 use crate::ci_watch::Source;
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapters::github::{ActionsJob, ActionsRun};
 use mason_core::*;
@@ -890,10 +891,12 @@ fn hold(scope: &str, task: u64, from: u64) {
 
 /// The cause rows (`args.kind = "cause"`) that are pending, with their arguments.
 pub fn pending_causes(d: &Daemon) -> Vec<(DiagnosisRow, Value)> {
-    d.store
-        .diagnoses(None)
-        .unwrap_or_default()
-        .into_iter()
+    causes_in(d.store.diagnoses(None).unwrap_or_default())
+}
+
+/// The pending cause rows among `rows` (every diagnosis, in id order), with their arguments.
+pub fn causes_in(rows: Vec<DiagnosisRow>) -> Vec<(DiagnosisRow, Value)> {
+    rows.into_iter()
         .filter(|r| r.status == "pending" && r.args.contains("\"kind\":\"cause\""))
         .filter_map(|r| {
             let a: Value = serde_json::from_str(&r.args).ok()?;
@@ -930,11 +933,19 @@ pub fn open_card_of(d: &Daemon, t: &Task) -> Option<DiagnosisRow> {
     if !serves(t) {
         return None;
     }
-    pending_causes(d)
-        .into_iter()
+    open_card_in(&pending_causes(d), t)
+}
+
+/// [`open_card_of`] over cause rows already read ([`causes_in`]), for a build of many rows.
+pub fn open_card_in(causes: &[(DiagnosisRow, Value)], t: &Task) -> Option<DiagnosisRow> {
+    if !serves(t) {
+        return None;
+    }
+    causes
+        .iter()
         .rev()
         .find(|(r, _)| tasks_of(r).contains(&t.id.0))
-        .map(|(r, _)| r)
+        .map(|(r, _)| r.clone())
         .filter(|r| crate::diagnose::row_card(r).is_some())
 }
 
@@ -1273,9 +1284,9 @@ fn run_slowdown(
     let trigger = Trigger::Slowdown { finding: f.id };
     let text = crate::diagslow::prompt(key, &trigger.text(), &facts);
     let checkout = make_checkout(d, f.task, &project);
-    let agent = project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &project.overlay_text);
-    let (mut spec, ran_on) = crate::diagnose::session_spec(&text, &checkout, &project, &eff);
+    let (agent, eff) = crate::jobs::session_agent_for(d, &project);
+    let (mut spec, ran_on) =
+        crate::diagnose::session_spec(&text, &checkout, &project, &eff, agent.provider);
     guard.ran_on(&ran_on);
     let materials = vec![("the facts it was given".to_string(), facts.clone())];
     let validator: mason_adapter_api::contract::Validator =
@@ -1292,7 +1303,7 @@ fn run_slowdown(
     crate::statetools::attach(&contract, d);
     let sock = format!("slow{}-{now}", f.id);
     if contract
-        .serve(&d.cfg.sockets_dir().join(format!("{sock}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
         .is_err()
     {
         remove_checkout(&project, Some(&checkout));
@@ -1653,9 +1664,8 @@ fn run_cause(
         .clone()
         .or(checkout.clone())
         .unwrap_or_else(|| c.wt.clone());
-    let agent = c.project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &c.project.overlay_text);
-    let (_, ran_on) = crate::diagnose::session_spec(&text, &wt, &c.project, &eff);
+    let (agent, eff) = crate::jobs::session_agent(&c);
+    let (_, ran_on) = crate::diagnose::session_spec(&text, &wt, &c.project, &eff, agent.provider);
     guard.ran_on(&ran_on);
     let adapter = crate::jobs::adapter_for(d, &c.project, &wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
@@ -1709,13 +1719,14 @@ fn run_cause(
         };
         let sock = format!("t{primary}r{}cause{so_far}{again}", run.0);
         if contract
-            .serve(&d.cfg.sockets_dir().join(format!("{sock}.sock")))
+            .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
             .is_err()
         {
             return None;
         }
         // A spec of its own each time: a spec carries its session's acceptance flag.
-        let (mut spec, _) = crate::diagnose::session_spec(text, &wt, &c.project, &eff);
+        let (mut spec, _) =
+            crate::diagnose::session_spec(text, &wt, &c.project, &eff, agent.provider);
         spec.env = c.project.agent_env.clone();
         spec.env.retain(|(k, _)| k != "MASON_TASK");
         spec.env.push(("MASON_TASK".into(), primary.to_string()));
@@ -2353,7 +2364,7 @@ pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value, owner: bool) -> Result<S
 pub fn land_now(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String> {
     let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
     let reason = s_of(a, "reason").unwrap_or_else(|| "chosen on a diagnosis card".into());
-    let (debt, in_batch) =
+    let crate::http::LandOverride { debt, in_batch, .. } =
         crate::http::mark_land_override(d, task, "land-now", &who, &reason).map_err(|(_, e)| e)?;
     let failed = d
         .world()

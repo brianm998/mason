@@ -122,6 +122,11 @@ final class NewProjectTests: XCTestCase {
             XCTAssertEqual(NewProjectRules.canCreate(ready: ready, blocked: blocked, steps: steps), want, name)
             XCTAssertEqual(NewProjectRules.whyNotCreate(ready: ready, blocked: blocked, steps: steps) == nil, want, name)
         }
+        XCTAssertEqual(NewProjectRules.whyNotCreate(ready: false, blocked: false, steps: []), "Waiting for you to confirm the brief in the chat.")
+        XCTAssertTrue(NewProjectRules.createReasonNeedsOwner(ready: false, blocked: false, steps: []))
+        XCTAssertTrue(NewProjectRules.createReasonNeedsOwner(ready: true, blocked: false, steps: [step("file:x", passed: false)]))
+        XCTAssertFalse(NewProjectRules.createReasonNeedsOwner(ready: false, blocked: true, steps: []))
+        XCTAssertFalse(NewProjectRules.createReasonNeedsOwner(ready: true, blocked: false, steps: []))
         XCTAssertFalse(NewProjectRules.canCreate(ready: true, blocked: false, steps: [], creating: true))
         XCTAssertFalse(NewProjectRules.canCreate(ready: true, blocked: false, steps: [], created: true))
     }
@@ -212,5 +217,151 @@ final class NewProjectTests: XCTestCase {
         XCTAssertEqual(steps([true]).label, "Step done")
         XCTAssertFalse(steps([true, true]).label.contains("for you"))
         XCTAssertEqual(steps([false]).label, "1 step for you")
+    }
+
+    // MARK: design mode
+
+    static func designShow(spec: String, mode: String = "design", plan: String = "null") -> String {
+        "{\"session\":{\"id\":7},\"ready\":true,\"mode\":\"\(mode)\",\"spec\":\(spec),\"plan\":\(plan),\"brief\":{\"name\":\"Trail\"}}"
+    }
+
+    static let planJSON = """
+    {"session":9,"state":"filed","why":null,"tasks":[
+      {"id":101,"title":"Skeleton","milestone":1,"state":"landed"},
+      {"id":102,"title":"Login","milestone":1,"state":"developing"},
+      {"id":103,"title":"Profile","milestone":2,"state":"queued"}]}
+    """
+
+    func testTheStartChoiceSendsTheMode() {
+        let f = Fake()
+        f.model.startNewProject(prompt: "  a hiking log ", mode: .design)
+        XCTAssertTrue(f.sent.last!.raw.json.contains("\"mode\":\"design\""))
+        XCTAssertTrue(f.sent.last!.raw.json.contains("a hiking log"))
+        let g = Fake()
+        g.model.startNewProject(mode: .skeleton)
+        XCTAssertEqual(g.sent.last?.raw.json, "{\"mode\":\"skeleton\"}")
+    }
+
+    func testStartIsDisabledForAnEmptyDesignPrompt() {
+        XCTAssertFalse(NewProjectRules.canStart(mode: .design, prompt: ""))
+        XCTAssertFalse(NewProjectRules.canStart(mode: .design, prompt: " \n "))
+        XCTAssertTrue(NewProjectRules.canStart(mode: .design, prompt: "x"))
+        XCTAssertTrue(NewProjectRules.canStart(mode: .skeleton, prompt: ""))
+        let f = Fake()
+        f.model.startNewProject(prompt: "", mode: .design)
+        XCTAssertTrue(f.sent.filter { $0.raw.path == "/newproject" }.isEmpty)
+        XCTAssertNil(f.model.newProject)
+    }
+
+    func testSpecStatesMapToSectionContentAndButtons() {
+        func state(_ spec: String) -> NewProjectState {
+            var s = NewProjectState()
+            s.apply(show: Self.designShow(spec: spec))
+            return s
+        }
+        let draft = state("{\"state\":\"draft\",\"problems\":[\"missing ## Goals\"],\"why\":null}")
+        XCTAssertEqual(draft.spec?.state, .draft)
+        XCTAssertEqual(NewProjectWords.specState(.draft), "Draft")
+        XCTAssertEqual(draft.spec?.shownProblems, ["missing ## Goals"])
+        XCTAssertFalse(draft.canApproveSpec)
+        var proposed = state("{\"state\":\"proposed\",\"problems\":[],\"why\":null}")
+        proposed.apply(spec: "{\"state\":\"proposed\",\"text\":\"# Trail\",\"problems\":[\"stale\"]}")
+        XCTAssertEqual(NewProjectWords.specState(.proposed), "Ready for your review")
+        XCTAssertEqual(proposed.spec?.text, "# Trail")
+        XCTAssertEqual(proposed.spec?.shownProblems, [], "problems are listed only for a draft")
+        XCTAssertTrue(proposed.canApproveSpec)
+        // A summary with the same state keeps the fetched text.
+        proposed.apply(show: Self.designShow(spec: "{\"state\":\"proposed\",\"problems\":[]}"))
+        XCTAssertEqual(proposed.spec?.text, "# Trail")
+        let approved = state("{\"state\":\"approved\",\"problems\":[]}")
+        XCTAssertEqual(NewProjectWords.specState(.approved), "Approved")
+        XCTAssertFalse(approved.canApproveSpec)
+        let stuck = state("{\"state\":\"blocked\",\"problems\":[],\"why\":\"the goal contradicts itself\"}")
+        XCTAssertEqual(NewProjectWords.specState(.blocked), "Stuck")
+        XCTAssertEqual(stuck.spec?.why, "the goal contradicts itself")
+    }
+
+    func testCreateWaitsForTheApprovedSpecInDesignMode() {
+        var s = NewProjectState()
+        s.apply(show: Self.designShow(spec: "{\"state\":\"proposed\",\"problems\":[]}"))
+        XCTAssertEqual(s.createDisabledReason, "Approve the specification first")
+        XCTAssertFalse(s.canCreate)
+        s.apply(show: Self.designShow(spec: "{\"state\":\"approved\",\"problems\":[]}"))
+        XCTAssertNil(s.createDisabledReason)
+        XCTAssertTrue(s.canCreate)
+        var skeleton = NewProjectState()
+        skeleton.apply(show: Self.designShow(spec: "null", mode: "skeleton"))
+        XCTAssertNil(skeleton.spec)
+        XCTAssertTrue(skeleton.canCreate)
+    }
+
+    func testApproveFallBackAndCancelCallTheRightEndpoints() {
+        let f = Fake()
+        f.model.resumeNewProject(7)
+        f.reply("np-show", Self.designShow(spec: "{\"state\":\"proposed\",\"problems\":[]}"))
+        f.reply("np-spec", "{\"state\":\"proposed\",\"text\":\"# T\",\"problems\":[]}")
+        f.model.approveNewProjectSpec()
+        XCTAssertEqual(f.sent.last?.raw.path, "/newproject/7/spec/approve")
+        f.reply("np-spec-approve", "{\"state\":\"approved\"}")
+        XCTAssertEqual(f.sent.last?.raw.path, "/newproject/7/spec")
+        f.model.fallBackNewProject()
+        XCTAssertEqual(f.sent.last?.raw.path, "/newproject/7/fallback")
+        f.reply("np-fallback", "{\"mode\":\"skeleton\"}")
+        XCTAssertEqual(f.model.newProject?.mode, .skeleton)
+        XCTAssertNil(f.model.newProject?.spec)
+        // Cancel is a design-mode action: not offered after the fall back.
+        f.model.cancelNewProject()
+        XCTAssertNotNil(f.model.newProject)
+        f.reply("np-show", Self.designShow(spec: "{\"state\":\"draft\",\"problems\":[]}"))
+        f.model.cancelNewProject()
+        XCTAssertEqual(f.sent.last?.raw.path, "/sessions/7/end")
+        XCTAssertNil(f.model.newProject)
+    }
+
+    func testSpecNoticesRefetchAndAFallbackNoticeLeavesDesign() {
+        var s = NewProjectState()
+        s.apply(show: Self.designShow(spec: "{\"state\":\"draft\",\"problems\":[]}"))
+        func notice(_ what: String) -> ChatMessage {
+            var m = ChatMessage(id: 1, role: "system", kind: "notice", text: "")
+            m.what = what
+            m.metaJSON = "{}"
+            return m
+        }
+        let r = s.apply(notices: [notice("spec")])
+        XCTAssertTrue(r.contains(.spec) && r.contains(.show))
+        XCTAssertTrue(s.apply(notices: [notice("plan_failed")]).contains(.plan))
+        s.apply(notices: [notice("fallback")])
+        XCTAssertEqual(s.mode, .skeleton)
+    }
+
+    func testPlanGroupsTasksByMilestoneAndCountsLanded() {
+        var s = NewProjectState()
+        s.apply(show: Self.designShow(spec: "{\"state\":\"approved\",\"problems\":[]}"))
+        s.created = NewProjectCreated(json: "{\"project\":\"trail\",\"dir\":\"/r\"}")
+        XCTAssertTrue(s.showsPlan)
+        s.apply(plan: Self.planJSON)
+        let ms = s.plan!.milestones
+        XCTAssertEqual(ms.map(\.number), [1, 2])
+        XCTAssertEqual(ms[0].tasks.map(\.id), [101, 102])
+        XCTAssertEqual(ms[0].label, "Milestone 1: 1 of 2 landed")
+        XCTAssertEqual(s.plan?.firstIteration?.landed, 1)
+        XCTAssertFalse(s.canRetryPlan)
+        var skeleton = NewProjectState()
+        skeleton.created = s.created
+        XCTAssertFalse(skeleton.showsPlan)
+    }
+
+    func testAFailedPlanOffersRetry() {
+        let f = Fake()
+        f.model.resumeNewProject(7)
+        f.reply("np-show", Self.designShow(spec: "{\"state\":\"approved\",\"problems\":[]}",
+            plan: "{\"session\":9,\"state\":\"failed\",\"why\":\"the planning session ended\",\"tasks\":[]}"))
+        f.model.newProject?.created = NewProjectCreated(json: "{\"project\":\"trail\",\"dir\":\"/r\"}")
+        XCTAssertEqual(f.model.newProject?.plan?.why, "the planning session ended")
+        XCTAssertTrue(f.model.newProject!.canRetryPlan)
+        f.model.retryNewProjectPlan()
+        XCTAssertEqual(f.sent.last?.raw.path, "/newproject/7/plan/retry")
+        f.model.openNewProjectPlanChat()
+        XCTAssertEqual(f.model.ownerSessionDialog, 9)
     }
 }

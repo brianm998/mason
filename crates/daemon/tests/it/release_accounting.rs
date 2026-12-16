@@ -188,6 +188,13 @@ fn the_numbers_follow_the_builds_and_the_tasks() {
 
     // The route reads the snapshot; what the emits queued is worked out the same way.
     accounting::refresh(&w.d);
+    wait_for("the snapshot shows the tasks", 30, || {
+        accounting::refresh(&w.d);
+        let (_, v) = get(&w.d, "/releases/accounting?project=scratch");
+        let t = &v["trains"][0];
+        ids(&t["in_flight"]) == vec![a.0, b.0]
+            && t["waiting"].as_array().is_some_and(|x| x.len() == 1)
+    });
     let (code, v) = get(&w.d, "/releases/accounting?project=scratch");
     assert_eq!(code, 200, "{v}");
     let t = &v["trains"][0];

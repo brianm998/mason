@@ -479,7 +479,7 @@ pub fn pending(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&d.cfg.hosts_dir().join(&id))
             || matches!(
-                mason_step_host::registry::status_of(&d.cfg.hosts_dir().join(&id)),
+                mason_step_host::registry::status_of(&host_dir_of(&d.cfg.hosts_dir(), &id)),
                 Ok(s) if s.state != mason_step_host::registry::HostState::Lost
             )
             || recorded_off_mac(d, spec, &id)
@@ -643,6 +643,13 @@ pub(crate) fn run_observed(
         }
         return g.clone().unwrap_or_else(|| Err("no result".into()));
     }
+    // A panic in the collector leaves every joiner waiting for good (#2926): the guard gives
+    // them an error and frees the slot, so the next check of this tree runs again.
+    let mut guard = CollectorGuard {
+        slot: slot.clone(),
+        key: d.cfg.hosts_dir().join(&id),
+        armed: true,
+    };
     let res = collect(d, spec, &id, progress, grant, waiting);
     // A `favor-local` placement stood for this run only (#832).
     if let (Some((t, s)), Some(project)) = (
@@ -682,13 +689,41 @@ pub(crate) fn run_observed(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&d.cfg.hosts_dir().join(&id));
+    guard.armed = false;
     res
+}
+
+/// Ends a run whose collector died: waiters get `Err("collector died")` and the `inflight`
+/// entry goes.
+struct CollectorGuard {
+    slot: Arc<Slot>,
+    key: PathBuf,
+    armed: bool,
+}
+
+impl Drop for CollectorGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        {
+            let mut g = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() {
+                *g = Some(Err("collector died".into()));
+            }
+            self.slot.cv.notify_all();
+        }
+        inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
 }
 
 /// Is the step host `id` alive with its command still running?
 fn running(d: &Daemon, id: &str) -> bool {
     matches!(
-        mason_step_host::registry::status_of(&d.cfg.hosts_dir().join(id)),
+        mason_step_host::registry::status_of(&host_dir_of(&d.cfg.hosts_dir(), id)),
         Ok(s) if s.state == mason_step_host::registry::HostState::Running
     )
 }
@@ -696,7 +731,15 @@ fn running(d: &Daemon, id: &str) -> bool {
 /// Ask the step host `id` to stop its command (and its children). `false`: it could not be
 /// reached.
 fn stop_host(d: &Daemon, id: &str) -> bool {
-    mason_step_host::client::stop_or_reap(&d.cfg.hosts_dir().join(id), 1000, "daemon")
+    mason_step_host::client::stop_or_reap(&host_dir_of(&d.cfg.hosts_dir(), id), 1000, "daemon")
+}
+
+/// The directory of host `id`: where it is now, `h/<id>` or, once retired, `h/done/<id>`. A
+/// check whose result was never delivered can be collected from either (a retired host has
+/// exited, and its exit record and journal are all collecting reads). The in-flight map keys
+/// stay `h/<id>`: a host in flight is running, so never retired.
+fn host_dir_of(hosts: &Path, id: &str) -> PathBuf {
+    mason_step_host::registry::find_dir(hosts, id)
 }
 
 /// The task and run a develop check's host id names (`t575r3670-check-cargo-workspace2`).
@@ -919,7 +962,7 @@ pub fn without_build(suite: &mason_testing::Suite) -> mason_testing::Suite {
 /// A local host for this run already exists: a restarted daemon is collecting a run that
 /// started here, so its slots were taken (and counted from `holds.kv`) when it started.
 fn dir_has_host(d: &Arc<Daemon>, id: &str) -> bool {
-    d.cfg.hosts_dir().join(id).join("host.kv").exists()
+    host_dir_of(&d.cfg.hosts_dir(), id).join("host.kv").exists()
 }
 
 /// The run spec of a check placed on GitHub. It names the suite the check runs for, so that the
@@ -2118,7 +2161,7 @@ fn collect_placed(
         None
     };
     let hosts = d.cfg.hosts_dir();
-    let dir = hosts.join(id);
+    let dir = host_dir_of(&hosts, id);
     if !dir.join("host.kv").exists() {
         let mut env = spec.env.clone();
         crate::exitcov::provide(&spec.cmd, &spec.cwd, id, &mut env);
@@ -2315,6 +2358,20 @@ mod build_choice_tests {
         assert_eq!(build_choice(Some(&without_build(&s)), "x"), None);
     }
 
+    #[test]
+    fn a_retired_host_is_still_the_started_one_and_is_collected_from_done() {
+        let d = tempfile::tempdir().unwrap();
+        let live = d.path().join("redwatch-x-0");
+        let done = d.path().join("done").join("redwatch-x-0");
+        std::fs::create_dir_all(&done).unwrap();
+        std::fs::write(done.join("host.kv"), "id=redwatch-x-0\n").unwrap();
+        assert_eq!(host_dir_of(d.path(), "redwatch-x-0"), done);
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("host.kv"), "id=redwatch-x-0\n").unwrap();
+        assert_eq!(host_dir_of(d.path(), "redwatch-x-0"), live);
+        assert_eq!(host_dir_of(d.path(), "new-1"), d.path().join("new-1"));
+    }
+
     fn check(place: Option<&str>) -> CheckSpec {
         CheckSpec {
             id_prefix: "t1r1-check".into(),
@@ -2397,5 +2454,45 @@ mod no_runner_wait_tests {
     fn no_runner_wait_is_bounded() {
         assert!(!no_runner_wait_over(Duration::ZERO));
         assert!(no_runner_wait_over(NO_RUNNER_WAIT));
+    }
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_collector_wakes_its_waiters_with_an_error_and_frees_the_slot() {
+        let slot = Arc::new(Slot::default());
+        let key = PathBuf::from("/nonexistent/panic-guard-test-host");
+        inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), slot.clone());
+        let waiter = {
+            let slot = slot.clone();
+            std::thread::spawn(move || {
+                let mut g = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+                while g.is_none() {
+                    g = slot.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                g.clone()
+            })
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = CollectorGuard {
+                slot: slot.clone(),
+                key: key.clone(),
+                armed: true,
+            };
+            panic!("injected collector panic");
+        }));
+        assert!(r.is_err());
+        let got = waiter.join().unwrap();
+        assert!(matches!(got, Some(Err(ref e)) if e == "collector died"));
+        assert!(!inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key));
     }
 }

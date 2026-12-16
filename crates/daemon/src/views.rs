@@ -7,6 +7,7 @@
 
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::card;
+use mason_core::landing_step::{self, place, steps_view, StepId};
 use mason_core::owner_action::OWNER_ACTION_WAIT;
 use mason_core::*;
 use mason_engine::World;
@@ -121,6 +122,33 @@ pub struct Ctx<'a> {
     red_held: std::collections::BTreeMap<u64, crate::redwatch::Held>,
     /// The unfinished landing batches, read once when a landing task's row first needs them.
     live_batches: std::sync::OnceLock<Vec<mason_store::BatchRow>>,
+    /// Per-build bulk reads that stand in for one store query per row. Each is read once, on the
+    /// first row that needs it; `per_row` turns them off and every row asks the store itself.
+    bulk: Bulk,
+}
+
+/// What a build of many rows reads once instead of once per row. Every value is the same
+/// answer the per-row query gives, read at one moment of the build.
+#[derive(Default)]
+struct Bulk {
+    /// Rows read for each row separately, as before (tests compare the two).
+    off: bool,
+    /// Every diagnosis, in id order.
+    diagnoses: std::sync::OnceLock<Vec<mason_store::DiagnosisRow>>,
+    /// The pending cause rows among them.
+    causes: std::sync::OnceLock<Vec<(mason_store::DiagnosisRow, serde_json::Value)>>,
+    /// Every proposal by task.
+    proposals: std::sync::OnceLock<std::collections::HashMap<u64, mason_store::ProposalRow>>,
+    /// Every self-hold by task.
+    holds: std::sync::OnceLock<std::collections::HashMap<u64, mason_store::HoldRow>>,
+    /// The newest step run of each task.
+    latest_run: std::sync::OnceLock<std::collections::HashMap<TaskId, u64>>,
+    /// Each project's tracker rows and deps, by project id.
+    tracker: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<crate::blockers::TrackerRead>>,
+    >,
+    /// The nightly hold's reads, by project.
+    nightly: crate::selfguard::NightlyCache,
 }
 
 type LogCache = std::collections::HashMap<u64, (Vec<crate::http::LogStamp>, String)>;
@@ -271,6 +299,7 @@ impl<'a> Ctx<'a> {
             now,
             red_held: crate::redwatch::held(d, w, now),
             live_batches: std::sync::OnceLock::new(),
+            bulk: Bulk::default(),
             issues,
             owner_sessions: d.store.open_owner_sessions().unwrap_or_default(),
             runs: RunIndex::of_world(w),
@@ -302,6 +331,138 @@ impl<'a> Ctx<'a> {
                 .map(|x| x.task)
                 .collect(),
         }
+    }
+
+    /// Read for each row separately, as before the bulk reads (for tests that compare the two).
+    pub fn per_row(mut self) -> Self {
+        self.bulk.off = true;
+        self
+    }
+
+    /// The nightly hold's store reads, when this build shares them.
+    fn nightly(&self) -> Option<&crate::selfguard::NightlyCache> {
+        (!self.bulk.off).then_some(&self.bulk.nightly)
+    }
+
+    /// `store.diagnoses(Some(task))`.
+    fn diagnoses_of(&self, task: u64) -> Vec<mason_store::DiagnosisRow> {
+        if self.bulk.off {
+            return self.d.store.diagnoses(Some(task)).unwrap_or_default();
+        }
+        self.bulk
+            .diagnoses
+            .get_or_init(|| self.d.store.diagnoses(None).unwrap_or_default())
+            .iter()
+            .filter(|r| r.task == task)
+            .cloned()
+            .collect()
+    }
+
+    /// [`crate::diagcause::open_card_of`].
+    fn open_card(&self, t: &Task) -> Option<mason_store::DiagnosisRow> {
+        if self.bulk.off {
+            return crate::diagcause::open_card_of(self.d, t);
+        }
+        if !crate::diagcause::serves(t) {
+            return None;
+        }
+        let causes = self.bulk.causes.get_or_init(|| {
+            let all = self
+                .bulk
+                .diagnoses
+                .get_or_init(|| self.d.store.diagnoses(None).unwrap_or_default());
+            crate::diagcause::causes_in(all.clone())
+        });
+        crate::diagcause::open_card_in(causes, t)
+    }
+
+    /// [`crate::diagnose::pending_for`].
+    fn pending_card_row(&self, t: &Task) -> Option<mason_store::DiagnosisRow> {
+        if self.bulk.off {
+            return crate::diagnose::pending_for(self.d, t);
+        }
+        let rows = self.diagnoses_of(t.id.0);
+        crate::diagnose::pending_in(&rows, t)
+            .cloned()
+            .or_else(|| self.open_card(t))
+    }
+
+    /// `store.proposal(task)`.
+    fn proposal_of(&self, task: u64) -> Option<mason_store::ProposalRow> {
+        if self.bulk.off {
+            return self.d.store.proposal(task).ok().flatten();
+        }
+        self.bulk
+            .proposals
+            .get_or_init(|| {
+                let mut m = std::collections::HashMap::new();
+                for r in self.d.store.proposals().unwrap_or_default() {
+                    // The per-row query takes the first row of the task.
+                    m.entry(r.task).or_insert(r);
+                }
+                m
+            })
+            .get(&task)
+            .cloned()
+    }
+
+    /// `store.hold(task)`.
+    fn hold_of(&self, task: u64) -> Option<mason_store::HoldRow> {
+        if self.bulk.off {
+            return self.d.store.hold(task).ok().flatten();
+        }
+        self.bulk
+            .holds
+            .get_or_init(|| {
+                self.d
+                    .store
+                    .holds()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| (h.task, h))
+                    .collect()
+            })
+            .get(&task)
+            .cloned()
+    }
+
+    /// [`crate::http::latest_run`].
+    fn latest_run(&self, id: TaskId) -> u64 {
+        if self.bulk.off {
+            return crate::http::latest_run(self.w, id);
+        }
+        self.bulk
+            .latest_run
+            .get_or_init(|| {
+                // Run ids ascend, so the last write for a task is its newest run.
+                let mut m = std::collections::HashMap::new();
+                for (rid, r) in self.w.step_runs.iter() {
+                    m.insert(r.task, rid.0);
+                }
+                m
+            })
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// [`crate::blockers::links`].
+    fn blocker_links(&self, t: &Task) -> Vec<crate::blockers::Link> {
+        if self.bulk.off {
+            return crate::blockers::links(self.d, self.w, t);
+        }
+        let read = |project: &str| {
+            let mut m = self.bulk.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            m.entry(project.to_string())
+                .or_insert_with(|| {
+                    std::sync::Arc::new((
+                        self.d.store.tracker_items(project).unwrap_or_default(),
+                        self.d.store.tracker_deps(project).unwrap_or_default(),
+                    ))
+                })
+                .clone()
+        };
+        crate::blockers::links_in(self.d, self.w, t, Some(&read))
     }
 
     /// A proposed task imported from the tracker: it has its own section.
@@ -344,7 +505,7 @@ impl<'a> Ctx<'a> {
             State::Landing => {
                 let mut a = vec!["cancel", "skip_test", "land_now", "force"];
                 // A cause's card for a batch that is stuck (s1176).
-                if crate::diagcause::open_card_of(self.d, t).is_some() {
+                if self.open_card(t).is_some() {
                     a.insert(0, "answer");
                 }
                 a
@@ -383,8 +544,8 @@ impl<'a> Ctx<'a> {
     /// A failed task's actions: `answer` first when it holds a diagnosis card, and `diagnose`
     /// when one may be asked for (none pending or running, and the budget allows).
     fn failed_actions(&self, t: &Task) -> Vec<&'static str> {
-        let rows = self.d.store.diagnoses(Some(t.id.0)).unwrap_or_default();
-        let pending = crate::diagnose::pending_for(self.d, t);
+        let rows = self.diagnoses_of(t.id.0);
+        let pending = self.pending_card_row(t);
         let mut a = vec![];
         if pending
             .as_ref()
@@ -412,7 +573,7 @@ impl<'a> Ctx<'a> {
         if crate::diagnose::running(self.d, t.id.0).is_some() {
             return "running".into();
         }
-        let rows = self.d.store.diagnoses(Some(t.id.0)).unwrap_or_default();
+        let rows = self.diagnoses_of(t.id.0);
         match crate::diagnose::pending_in(&rows, t).and_then(crate::diagnose::row_card) {
             Some(_) => "ready".into(),
             None => String::new(),
@@ -424,12 +585,7 @@ impl<'a> Ctx<'a> {
         if !t.state.is_step() {
             return None;
         }
-        self.d
-            .store
-            .hold(t.id.0)
-            .ok()
-            .flatten()
-            .filter(|h| h.approved_by.is_none())
+        self.hold_of(t.id.0).filter(|h| h.approved_by.is_none())
     }
 
     /// Does the task wait for the owner's decision on something other than a question?
@@ -621,7 +777,7 @@ impl<'a> Ctx<'a> {
         if matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
             return self
                 .d
-                .queued_wait(self.w, t)
+                .queued_wait_in(self.w, t, self.nightly())
                 .unwrap_or_else(|| plain("Waiting for an LLM session to be free".into()));
         }
         plain(match &t.activity {
@@ -733,16 +889,27 @@ impl<'a> Ctx<'a> {
         let model_use = crate::launchview::task_use(self.d, self.w, t);
         let live = self.develop_record(t);
         let active_github = self.active_github(t);
+        let mut activity = self
+            .d
+            .queued_wait_text_in(self.w, t, self.nightly())
+            .unwrap_or_else(|| crate::http::activity_text(&t.activity));
+        if t.state == State::Landing {
+            if let Some((mark, state, left)) = crate::landing::force_status(self.d, t.id, self.now)
+            {
+                let head = mark.head.as_deref().unwrap_or("unbound");
+                let time = left.map_or(String::new(), |ms| {
+                    format!(", {} min left", ms.div_ceil(60_000))
+                });
+                activity = format!("Force {state} {head}{time} · {activity}");
+            }
+        }
         TaskRow {
             id: t.id.0,
             key: format!("#{}", t.id.0),
             title: t.title.clone(),
             project: self.project_name(t),
             state: state_name(t.state).to_string(),
-            activity: self
-                .d
-                .queued_wait_text(self.w, t)
-                .unwrap_or_else(|| crate::http::activity_text(&t.activity)),
+            activity,
             why_waiting: self.why_waiting(t),
             wait: self
                 .wait_view
@@ -778,7 +945,7 @@ impl<'a> Ctx<'a> {
             allowed_actions: self.allowed_actions(t),
             test_immune: self.immune.contains(&t.id.0),
             blockers: t.blockers.iter().map(|b| b.0).collect(),
-            last_run: crate::http::latest_run(self.w, t.id),
+            last_run: self.latest_run(t.id),
             check: live
                 .as_ref()
                 .map_or_else(String::new, |p| p.check_short(self.now)),
@@ -797,7 +964,8 @@ impl<'a> Ctx<'a> {
                     working: s.state == "working",
                     kind: s.kind.clone(),
                 }),
-            blocker_links: crate::blockers::links(self.d, self.w, t)
+            blocker_links: self
+                .blocker_links(t)
                 .into_iter()
                 .map(|l| BlockerLink {
                     task: l.task.0,
@@ -826,11 +994,7 @@ impl<'a> Ctx<'a> {
             step: t.step.clone(),
             body: t.body.chars().take(2000).collect(),
             proposal: self
-                .d
-                .store
-                .proposal(t.id.0)
-                .ok()
-                .flatten()
+                .proposal_of(t.id.0)
                 .map_or_else(String::new, |r| crate::proposals::tag(&r)),
             issue: self.issues.get(&t.id.0).copied().unwrap_or(0),
             issue_url: self
@@ -898,7 +1062,7 @@ impl<'a> Ctx<'a> {
 
     /// The proposal behind a task, if it is one, and where its improvement branch is.
     fn proposal_info(&self, t: &Task) -> Option<ProposalInfo> {
-        let r = self.d.store.proposal(t.id.0).ok().flatten()?;
+        let r = self.proposal_of(t.id.0)?;
         let channel = crate::improve::switched(self.d)
             .filter(|s| s["task"].as_u64() == Some(r.task))
             .and_then(|s| s["branch"].as_str().map(|b| format!("branch:{b}")))
@@ -1741,11 +1905,20 @@ impl<'a> Ctx<'a> {
     /// What one task's agent waits for, for the task page (`mason task show`): the same facts
     /// the home page's agent list shows ([`Self::agent_state`]). `None` unless it waits.
     pub fn agent_wait_of(&self, t: &Task) -> Option<crate::agentwait::Wait> {
+        self.agent_wait_with(t, &crate::running::runs(self.d, self.w))
+    }
+
+    /// [`Self::agent_wait_of`] given the in-flight runs ([`crate::running::runs`]), for a
+    /// caller that has them already.
+    pub fn agent_wait_with(
+        &self,
+        t: &Task,
+        runs: &[crate::running::Run],
+    ) -> Option<crate::agentwait::Wait> {
         let holders = self.d.broker.llm_holders();
         let holds =
             crate::remote::running_holds(&crate::remote::holds_dir(&self.d.cfg.hosts_dir()));
-        let runs = crate::running::runs(self.d, self.w);
-        self.agent_state(t, &holders, &holds, &runs)
+        self.agent_state(t, &holders, &holds, runs)
             .filter(|w| w.state != "working")
     }
 
@@ -1914,8 +2087,12 @@ impl<'a> Ctx<'a> {
 
     /// The runs of task `id` that are in flight, wherever they are (#1155).
     pub fn running_on(&self, id: u64) -> Vec<HostRun> {
-        crate::running::runs(self.d, self.w)
-            .iter()
+        self.running_on_in(id, &crate::running::runs(self.d, self.w))
+    }
+
+    /// [`Self::running_on`] given the in-flight runs ([`crate::running::runs`]).
+    pub fn running_on_in(&self, id: u64, runs: &[crate::running::Run]) -> Vec<HostRun> {
+        runs.iter()
             .filter(|r| r.task == Some(id))
             .map(|r| self.host_run(r))
             .collect()
@@ -2157,13 +2334,15 @@ impl<'a> Ctx<'a> {
                 c.mode = m.clone();
             }
         }
+        // A batch in its post-land tier has a finished row but still holds its slot: live.
+        let open_step: Vec<u64> = self.d.store.batches_with_open_step().unwrap_or_default();
         let live: std::collections::BTreeSet<u64> = self
             .d
             .store
             .batches(None, 200)
             .unwrap_or_default()
             .iter()
-            .filter(|b| b.finished_at.is_none())
+            .filter(|b| b.finished_at.is_none() || open_step.contains(&b.id))
             .map(|b| b.id)
             .collect();
         let mut histories = std::collections::HashMap::new();
@@ -2269,6 +2448,29 @@ impl<'a> Ctx<'a> {
         } else {
             vec![]
         };
+        let entries =
+            crate::landing::step_entries(&self.d.store.batch_steps(b.id).unwrap_or_default());
+        let views = steps_view(&entries);
+        let waiting = if self
+            .d
+            .store
+            .freezes()
+            .unwrap_or_default()
+            .iter()
+            .any(|f| f.project == b.project)
+        {
+            "the freeze on landing".to_string()
+        } else {
+            self.d
+                .landing
+                .ci
+                .get(b.id)
+                .map(|c| crate::batch_ci::to_proto(&c))
+                .filter(|c| matches!(c.state.as_str(), "queued" | "running"))
+                .map(|c| format!("CI {}", c.state))
+                .unwrap_or_default()
+        };
+        let current_step = current_step(&entries, &views, waiting);
         let line = BatchLine {
             id: b.id,
             project: b.project.clone(),
@@ -2293,6 +2495,8 @@ impl<'a> Ctx<'a> {
             last_progress_ms: info.last_progress_ms,
             github_links,
             pr_url,
+            current_step,
+            steps: step_lines(&views, &entries),
         };
         if open {
             crate::github_links::check_batch(&base, &line);
@@ -2351,7 +2555,10 @@ impl<'a> Ctx<'a> {
                 in_flight,
             )
         });
-        describe_batch(b, h, live.as_ref(), frozen, &held, self.now)
+        let forming = (b.phase == "forming" && b.finished_at.is_none())
+            .then(|| self.d.landing().forming_of(b.id))
+            .flatten();
+        describe_batch_with(b, h, live.as_ref(), frozen, &held, self.now, forming)
     }
 
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
@@ -2377,6 +2584,10 @@ impl<'a> Ctx<'a> {
             let mut seen = std::collections::BTreeSet::new();
             for b in &live {
                 let (index, phase) = batch_phase(&b.phase);
+                let entries = crate::landing::step_entries(
+                    &self.d.store.batch_steps(b.id).unwrap_or_default(),
+                );
+                let step = landing_step::current(&entries).map_or(StepId::Forming, |e| e.step);
                 let ci = self
                     .d
                     .landing
@@ -2399,6 +2610,8 @@ impl<'a> Ctx<'a> {
                         batch: b.id,
                         phase: phase.into(),
                         phase_index: index,
+                        step_id: step.id().into(),
+                        step_name: step.name().into(),
                         phase_total: LANDING_PHASES,
                         phase_ms: self.now.saturating_sub(b.at),
                         standing: held_standing(
@@ -2430,6 +2643,8 @@ impl<'a> Ctx<'a> {
                     title: t.title.clone(),
                     project: p.id.clone(),
                     status: "queued".into(),
+                    step_id: StepId::Queued.id().into(),
+                    step_name: StepId::Queued.name().into(),
                     allowed_actions: vec!["land_now".into()],
                     position,
                     why: with_update_hold(
@@ -2695,7 +2910,14 @@ impl<'a> Ctx<'a> {
         let Ok(Some(b)) = self.d.store.batch(id) else {
             return BatchDetail::default();
         };
-        let live: std::collections::BTreeSet<u64> = if b.finished_at.is_none() {
+        let live: std::collections::BTreeSet<u64> = if b.finished_at.is_none()
+            || self
+                .d
+                .store
+                .batches_with_open_step()
+                .unwrap_or_default()
+                .contains(&b.id)
+        {
             [b.id].into()
         } else {
             Default::default()
@@ -2739,7 +2961,18 @@ impl<'a> Ctx<'a> {
         } else {
             (line.state_text.clone(), line.phase_ms)
         };
+        let resolver_runs = crate::conflictagent::batch_runs(&self.d.cfg.data_dir, id)
+            .into_iter()
+            .map(|r| ResolverRunDetail {
+                task: r.task,
+                files: r.files,
+                outcome: r.outcome,
+                ms: r.ms,
+                parallel: r.parallel,
+            })
+            .collect();
         BatchDetail {
+            resolver_runs,
             started_ms: b.at,
             finished_ms: b.finished_at.unwrap_or(0),
             base_tip: b.base_tip.clone(),
@@ -2748,6 +2981,7 @@ impl<'a> Ctx<'a> {
             phases: timings,
             splits: split_tree(&rows),
             red_tests,
+            suite_runs: crate::batch_suite::read(&self.d.store, id),
             waiting_on,
             waiting_ms,
             members: line
@@ -2767,6 +3001,9 @@ impl<'a> Ctx<'a> {
             github_links: line.github_links.clone(),
             batch: Some(line),
             found: true,
+            steps: detail_steps(&crate::landing::step_entries(
+                &self.d.store.batch_steps(id).unwrap_or_default(),
+            )),
         }
     }
 
@@ -3564,6 +3801,7 @@ fn entered_phase(b: &mason_store::BatchRow, h: &PhaseHistory) -> u64 {
 
 /// [`BatchInfo`] of a batch from its row, its project's phase history and what its runs say.
 /// Pure but for the clock text of a stuck reason.
+#[cfg(test)]
 fn describe_batch(
     b: &mason_store::BatchRow,
     h: &PhaseHistory,
@@ -3572,6 +3810,21 @@ fn describe_batch(
     held: &[mason_store::HeldBackRow],
     now: u64,
 ) -> BatchInfo {
+    describe_batch_with(b, h, live, frozen, held, now, None)
+}
+
+/// [`describe_batch`] with how far a forming batch's assembly has got: its words, and when it
+/// last merged or resolved something. A forming batch is stuck when nothing has happened for
+/// the limit, not when the phase as a whole is long (task 2818).
+fn describe_batch_with(
+    b: &mason_store::BatchRow,
+    h: &PhaseHistory,
+    live: Option<&crate::batch_progress::Live>,
+    frozen: bool,
+    held: &[mason_store::HeldBackRow],
+    now: u64,
+    forming: Option<(String, u64)>,
+) -> BatchInfo {
     let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
     let phase_ms = now.saturating_sub(entered_phase(b, h));
     let typical_ms = (!has_run_to_watch(&b.phase))
@@ -3579,7 +3832,11 @@ fn describe_batch(
         .flatten();
     let (landed, parked) = (ids(&b.landed), ids(&b.parked));
     let all = ids(&b.tasks);
-    let state = batch_state(&BatchFacts {
+    // With progress to go by, the time that counts is the time since it last moved.
+    let quiet_ms = forming
+        .as_ref()
+        .map_or(phase_ms, |(_, at)| now.saturating_sub(*at));
+    let mut state = batch_state(&BatchFacts {
         phase: &b.phase,
         note: &b.note,
         round: b.round,
@@ -3589,12 +3846,16 @@ fn describe_batch(
             .count(),
         landed: &landed,
         parked: &parked,
-        phase_ms,
+        phase_ms: quiet_ms,
         typical_ms,
         frozen,
         run: live,
         now,
     });
+    if let Some((words, _)) = &forming {
+        state.text = format!("{}: {words}", state.text);
+        state.phase_words = state.text.clone();
+    }
     let members = all
         .iter()
         .map(|t| BatchMember {
@@ -3718,8 +3979,11 @@ fn member_standing(phase: &str, task: u64, landed: &[u64], parked: &[u64]) -> St
             "merged" => "integrating",
             "verifying" => "verifying",
             "red" => "verifying, red batch",
+            "fixing" => "fixing forward",
             "promoting" => "pushing",
             "landed" => "landed",
+            "yielded" => "yielded",
+            "abandoned" => "abandoned",
             _ => "forming",
         }
         .into()
@@ -3788,10 +4052,18 @@ fn batch_state(f: &BatchFacts) -> BatchState {
     if let Some(run) = f.run.filter(|_| has_run_to_watch(f.phase)) {
         warns.extend(run.warnings.iter().cloned());
     }
-    if f.frozen && !matches!(f.phase, "landed" | "parked" | "failed" | "abandoned") {
+    if f.frozen
+        && !matches!(
+            f.phase,
+            "landed" | "parked" | "failed" | "abandoned" | "yielded"
+        )
+    {
         stuck.push("the project is frozen".into());
     }
-    let live = !matches!(f.phase, "landed" | "parked" | "failed" | "abandoned");
+    let live = !matches!(
+        f.phase,
+        "landed" | "parked" | "failed" | "abandoned" | "yielded"
+    );
     match f.run.filter(|_| has_run_to_watch(f.phase)) {
         Some(run) => {
             let quiet = f.now.saturating_sub(run.last_progress_ms);
@@ -3860,6 +4132,88 @@ fn batch_state(f: &BatchFacts) -> BatchState {
     }
 }
 
+/// The landing step the batch is in now, with its place among the batch's steps (#2657).
+fn current_step(
+    entries: &[landing_step::Entry],
+    views: &[landing_step::StepView],
+    waiting: String,
+) -> Option<BatchCurrentStep> {
+    let cur = landing_step::current(entries)?;
+    let (index, total) = place(views, cur.step)?;
+    Some(BatchCurrentStep {
+        id: cur.step.id().into(),
+        name: cur.step.name().into(),
+        index,
+        total,
+        round: cur.round as u32,
+        entered_ms: cur.entered_ms,
+        waiting,
+    })
+}
+
+/// A batch's current step and its steps, from its store rows (#2657): what `GET /landing`
+/// and `mason landing` print.
+pub(crate) fn step_report(
+    entries: &[landing_step::Entry],
+) -> (Option<BatchCurrentStep>, Vec<BatchStep>) {
+    let views = steps_view(entries);
+    (
+        current_step(entries, &views, String::new()),
+        step_lines(&views, entries),
+    )
+}
+
+/// The batch's steps as the protocol carries them: one per planned or entered step.
+fn step_lines(views: &[landing_step::StepView], entries: &[landing_step::Entry]) -> Vec<BatchStep> {
+    views
+        .iter()
+        .map(|v| BatchStep {
+            id: v.step.id().into(),
+            name: v.step.name().into(),
+            state: v.state.word().into(),
+            entered_ms: v.entered_ms,
+            left_ms: v.left_ms,
+            round: v.round as u32,
+            outcome: entries
+                .iter()
+                .rfind(|e| e.step == v.step && e.outcome != landing_step::SKIPPED)
+                .filter(|e| e.left_ms.is_some())
+                .map(|e| e.outcome.clone())
+                .filter(|o| o != "done" && o != "failed")
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Every step entry of a batch, every round's, as the batch page lists them.
+fn detail_steps(entries: &[landing_step::Entry]) -> Vec<BatchStep> {
+    entries
+        .iter()
+        .map(|e| BatchStep {
+            id: e.step.id().into(),
+            name: e.step.name().into(),
+            state: if e.outcome == landing_step::SKIPPED {
+                "skipped"
+            } else if e.left_ms.is_none() {
+                "current"
+            } else if e.outcome == "failed" || e.outcome == landing_step::INTERRUPTED {
+                "failed"
+            } else {
+                "done"
+            }
+            .into(),
+            entered_ms: e.entered_ms,
+            left_ms: e.left_ms.unwrap_or(0),
+            round: e.round as u32,
+            outcome: if matches!(e.outcome.as_str(), "done" | "failed" | "") {
+                String::new()
+            } else {
+                e.outcome.clone()
+            },
+        })
+        .collect()
+}
+
 /// Phases a batch goes through while landing: forming, integrating, running suites, landing.
 const LANDING_PHASES: u32 = 4;
 
@@ -3868,8 +4222,12 @@ fn batch_phase(phase: &str) -> (u32, &'static str) {
     match phase {
         "merged" => (1, "integrating"),
         "verifying" | "red" => (2, "running suites"),
+        "fixing" => (3, "fixing forward"),
         "promoting" => (3, "pushing"),
         "landed" => (LANDING_PHASES, "landed"),
+        // Stopped for an update, or left by a daemon that restarted: neither is forming.
+        "yielded" => (0, "yielded"),
+        "abandoned" => (0, "abandoned"),
         _ => (0, "forming"),
     }
 }
@@ -4384,6 +4742,55 @@ mod batch_state_tests {
             phase: phase.into(),
             at,
         }
+    }
+
+    /// A forming batch whose assembly keeps moving is not stuck whatever its phase has taken;
+    /// one that has not moved for the limit is (task 2818).
+    #[test]
+    fn a_forming_batch_is_stuck_only_when_its_assembly_stops_moving() {
+        let b = mason_store::BatchRow {
+            id: 1559,
+            project: "mason".into(),
+            at: 0,
+            finished_at: None,
+            phase: "forming".into(),
+            tasks: "1,2,3,4".into(),
+            ..Default::default()
+        };
+        let h = PhaseHistory {
+            rows: vec![row(1559, "forming", 0)],
+            finished: Default::default(),
+        };
+        let words = "resolving conflicts: 2 of 3, now #3 (a.rs); merged 2 of 4".to_string();
+        let now = 35 * MIN;
+        // Nothing reported, 35 minutes in the phase (no history: 30): the old judgement.
+        let old = describe_batch_with(&b, &h, None, false, &[], now, None);
+        assert_eq!(old.state.severity, "stuck");
+        // The last resolution ended a minute ago.
+        let moving = describe_batch_with(
+            &b,
+            &h,
+            None,
+            false,
+            &[],
+            now,
+            Some((words.clone(), now - MIN)),
+        );
+        assert_eq!(moving.state.severity, "ok", "{}", moving.state.reason);
+        assert!(
+            moving.state.text.contains("resolving conflicts: 2 of 3"),
+            "{}",
+            moving.state.text
+        );
+        // A resolver that never returns: nothing for 31 minutes.
+        let quiet =
+            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)));
+        assert_eq!(quiet.state.severity, "stuck");
+        assert!(
+            quiet.state.reason.contains("no progress for 31 min"),
+            "{}",
+            quiet.state.reason
+        );
     }
 
     #[test]

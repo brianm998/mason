@@ -170,10 +170,25 @@ pub struct Link {
 /// Where each of a task's blockers came from. A task imported from an issue has
 /// the blockers GitHub lists "from GitHub"; every other one is "set by you".
 pub fn links(d: &Daemon, w: &World, t: &Task) -> Vec<Link> {
+    links_in(d, w, t, None)
+}
+
+/// A project's tracker rows and dependencies, read once for a build of many rows.
+pub type TrackerRead = (
+    Vec<mason_store::TrackerItemRow>,
+    std::collections::BTreeMap<u64, BTreeSet<u64>>,
+);
+
+/// Gives a project's tracker reads by project id.
+pub type TrackerFor<'a> = dyn Fn(&str) -> std::sync::Arc<TrackerRead> + 'a;
+
+/// [`links`], with a project's tracker rows and deps taken from `tracker` (by project id) when
+/// it gives them.
+pub fn links_in(d: &Daemon, w: &World, t: &Task, tracker: Option<&TrackerFor<'_>>) -> Vec<Link> {
     if t.blockers.is_empty() {
         return vec![];
     }
-    let from_github = github_blockers(d, t);
+    let from_github = github_blockers(d, t, tracker);
     let open = matches!(t.state, State::Proposed | State::Queued);
     t.blockers
         .iter()
@@ -205,15 +220,25 @@ pub fn links(d: &Daemon, w: &World, t: &Task) -> Vec<Link> {
 }
 
 /// The blocker tasks GitHub's relationship put on this task.
-fn github_blockers(d: &Daemon, t: &Task) -> BTreeSet<TaskId> {
+fn github_blockers(d: &Daemon, t: &Task, tracker: Option<&TrackerFor<'_>>) -> BTreeSet<TaskId> {
     let Some(p) = d.project(t.project) else {
         return BTreeSet::new();
     };
-    let rows = d.store.tracker_items(&p.id).unwrap_or_default();
+    let read = match tracker {
+        Some(f) => f(&p.id),
+        None => {
+            let rows = d.store.tracker_items(&p.id).unwrap_or_default();
+            // The deps are only read for a task that has a row, as before.
+            if !rows.iter().any(|r| r.task == t.id.0) {
+                return BTreeSet::new();
+            }
+            std::sync::Arc::new((rows, d.store.tracker_deps(&p.id).unwrap_or_default()))
+        }
+    };
+    let (rows, deps) = (&read.0, &read.1);
     let Some(row) = rows.iter().find(|r| r.task == t.id.0) else {
         return BTreeSet::new();
     };
-    let deps = d.store.tracker_deps(&p.id).unwrap_or_default();
     let nums = deps.get(&row.number).cloned().unwrap_or_default();
     rows.iter()
         .filter(|r| nums.contains(&r.number))

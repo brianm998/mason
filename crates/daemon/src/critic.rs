@@ -10,6 +10,7 @@
 //! fails or gives no answer changes nothing. Each later develop run adds its working time beside
 //! the predicted one to `critic-log.jsonl` in the task's folder.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use crate::jobs::Ctx;
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
@@ -344,12 +345,10 @@ fn session(c: &Ctx, text: &str) -> Option<Value> {
     let contract = ContractHandle::new(StepKind::Critique, Box::new(NoChecks));
     let key = format!("t{}r{}crit", c.task.0, c.run.0);
     contract
-        .serve(&c.d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(&c.d, &c.d.cfg.sockets_dir().join(format!("{key}.sock")))
         .ok()?;
     let mut spec = SessionSpec::new(StepKind::Critique, text, &c.wt);
-    let agent = c.project.agent();
-    let eff =
-        crate::tiermap::effective(&c.d.cfg.config_dir, agent.provider, &c.project.overlay_text);
+    let (agent, eff) = crate::jobs::session_agent(c);
     let deep = eff.mapping.entry(
         mason_definition::tiers::Tier::Deep,
         mason_definition::tiers::Level::default(),

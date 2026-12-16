@@ -49,37 +49,15 @@ impl ConflictAgent for SessionResolver {
             task_text.unwrap_or_default(),
             req.context
         );
-        let eff = crate::tiermap::effective(&d.cfg.config_dir, p.agent().provider, &p.overlay_text);
-        let entry = eff.mapping.entry(
-            mason_definition::tiers::Tier::Light,
-            mason_definition::tiers::Level::default(),
-        );
-        let adapter = crate::jobs::adapter_for(d, p, req.wt);
-        let mut spec = SessionSpec::new(StepKind::Chat, &prompt, req.wt);
-        // Not an owner chat: no owner to offer choices to (task 2263).
-        spec.tools = Some(vec![]);
-        spec.model = entry.model.or_else(|| p.agent().ladder.first().cloned());
-        spec.effort = entry.effort;
-        spec.access = Some(Access::Write);
-        spec.env = p.agent_env.clone();
-        spec.env.retain(|(k, _)| k != "MASON_TASK");
-        spec.tool_timeout = Duration::from_secs(120);
-        spec.deadline = Some(req.deadline);
-        spec.run_key = Some(format!("conflict{}x{}", req.task, crate::daemon::now_ms()));
-        let mut h = match adapter.start(spec) {
-            Ok(h) => h,
-            Err(e) => return End::Failed(format!("the agent could not be started: {e}")),
-        };
-        while let Some(ev) = h.next_event() {
-            if let AgentEvent::Finished(end) = ev {
-                return match end {
-                    AgentOutcome::Accepted | AgentOutcome::NoResult => End::Done,
-                    AgentOutcome::Timeout => End::TimedOut,
-                    other => End::Failed(format!("{other:?}")),
-                };
-            }
-        }
-        End::Failed("the session ended without a result".into())
+        run_session(
+            d,
+            p,
+            req.wt,
+            &prompt,
+            req.deadline,
+            format!("conflict{}x{}", req.task, crate::daemon::now_ms()),
+        )
+        .0
     }
 
     fn record(&self, task: u64, files: &[String], outcome: Outcome) {
@@ -106,4 +84,125 @@ impl ConflictAgent for SessionResolver {
 /// The resolver for a project whose landing file turns it on.
 pub fn for_project(d: &Arc<Daemon>, project: ProjectId, on: bool) -> Option<SessionResolver> {
     on.then(|| SessionResolver::new(d.clone(), project))
+}
+
+/// A bounded landing chat with write access to its worktree and no pipeline tools.
+pub(crate) fn run_session(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    wt: &std::path::Path,
+    prompt: &str,
+    deadline: Duration,
+    key: String,
+) -> (End, Vec<String>) {
+    let eff = crate::tiermap::effective(&d.cfg.config_dir, p.agent().provider, &p.overlay_text);
+    let entry = eff.mapping.entry(
+        mason_definition::tiers::Tier::Light,
+        mason_definition::tiers::Level::default(),
+    );
+    let adapter = crate::jobs::adapter_for(d, p, wt);
+    let mut spec = SessionSpec::new(StepKind::Chat, prompt, wt);
+    // Not an owner chat: no owner to offer choices to (task 2263).
+    spec.tools = Some(vec![]);
+    spec.model = entry.model.or_else(|| p.agent().ladder.first().cloned());
+    spec.effort = entry.effort;
+    spec.access = Some(Access::Write);
+    spec.env = p.agent_env.clone();
+    spec.env.retain(|(k, _)| k != "MASON_TASK");
+    spec.tool_timeout = Duration::from_secs(120);
+    spec.deadline = Some(deadline);
+    spec.run_key = Some(key);
+    let mut h = match adapter.start(spec) {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                End::Failed(format!("the agent could not be started: {e}")),
+                vec![],
+            )
+        }
+    };
+    let mut text = Vec::new();
+    while let Some(ev) = h.next_event() {
+        match ev {
+            AgentEvent::Text(s) => text.push(s),
+            AgentEvent::Finished(end) => {
+                let end = match end {
+                    AgentOutcome::Accepted | AgentOutcome::NoResult => End::Done,
+                    AgentOutcome::Timeout => End::TimedOut,
+                    other => End::Failed(format!("{other:?}")),
+                };
+                return (end, text);
+            }
+            _ => {}
+        }
+    }
+    (
+        End::Failed("the session ended without a result".into()),
+        text,
+    )
+}
+
+/// Where the resolver runs of each batch's assembly are kept, one JSON object per line
+/// (task 2818).
+pub const BATCH_RUNS_FILE: &str = "batch-resolver-runs.jsonl";
+
+/// Keep the resolver runs of a batch's assembly, for `batch_detail`.
+pub fn record_batch_runs(
+    data_dir: &std::path::Path,
+    batch: u64,
+    runs: &[mason_landing::batch::ResolverRun],
+) {
+    if runs.is_empty() {
+        return;
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(data_dir.join(BATCH_RUNS_FILE))
+    else {
+        return;
+    };
+    use std::io::Write;
+    for r in runs {
+        let line = serde_json::json!({
+            "batch": batch,
+            "task": r.task,
+            "files": r.files,
+            "outcome": r.outcome,
+            "ms": r.ms,
+            "parallel": r.parallel,
+        });
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// The resolver runs kept for a batch, in the order they ended.
+pub fn batch_runs(
+    data_dir: &std::path::Path,
+    batch: u64,
+) -> Vec<mason_landing::batch::ResolverRun> {
+    let text = std::fs::read_to_string(data_dir.join(BATCH_RUNS_FILE)).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["batch"].as_u64() == Some(batch))
+        .map(|v| mason_landing::batch::ResolverRun {
+            task: v["task"].as_u64().unwrap_or(0),
+            files: v["files"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            outcome: v["outcome"].as_str().unwrap_or("").to_string(),
+            ms: v["ms"].as_u64().unwrap_or(0),
+            parallel: v["parallel"].as_bool().unwrap_or(false),
+        })
+        .collect()
+}
+
+/// A forming batch's assembly progress in words and when it last moved, if it is assembling.
+pub fn forming_progress(d: &Daemon, batch: u64) -> Option<(String, u64)> {
+    d.landing().forming_of(batch)
 }

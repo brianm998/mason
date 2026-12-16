@@ -45,7 +45,7 @@ final class Session: ObservableObject {
         #if !MASON_APP_STORE
         Self.claimURLScheme()
         #endif
-        MainThreadWatchdog.shared.start()
+        MainThreadWatchdog.shared.start(flavour: model.flavour)
         pulse = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak model] _ in
             Task { @MainActor in model?.pulse() }
         }

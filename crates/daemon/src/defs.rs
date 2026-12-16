@@ -84,7 +84,11 @@ impl FileIndex {
 }
 
 fn builtin() -> Arc<Definition> {
-    Arc::new(mason_definition::builtin::builtin())
+    // Parsed once: the text is compiled in, and every reader gets the same immutable value.
+    static BUILTIN: std::sync::OnceLock<Arc<Definition>> = std::sync::OnceLock::new();
+    BUILTIN
+        .get_or_init(|| Arc::new(mason_definition::builtin::builtin()))
+        .clone()
 }
 
 fn describe(what: &str, problems: &[mason_definition::Problem]) -> Vec<String> {
@@ -336,7 +340,9 @@ impl Daemon {
             if fetch {
                 self.fetch_project(p);
             }
-            let sha = git::rev_parse(&p.path, &p.base_ref()).ok();
+            // Read from the ref files when they say; git only when they cannot.
+            let sha = crate::file_hold::read_ref(&p.path, &p.base_ref())
+                .or_else(|| git::rev_parse(&p.path, &p.base_ref()).ok());
             let text = std::fs::read_to_string(
                 self.cfg
                     .config_dir

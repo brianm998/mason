@@ -125,6 +125,30 @@ impl Daemon {
         (n >= cap as usize).then_some(cap)
     }
 
+    /// What a client shows beside the cap (#2839): the project's cap (`None` when unset or 0),
+    /// how many of its tasks take a slot, and how many queued tasks the cap holds now (all of
+    /// them while `in_flight_hold` says the project is at the cap, none otherwise).
+    pub fn in_flight_counts(&self, w: &World, project: ProjectId) -> (Option<u32>, usize, usize) {
+        let cap = self
+            .project(project)
+            .and_then(|p| p.max_in_flight)
+            .filter(|c| *c > 0);
+        let taking = w
+            .tasks
+            .values()
+            .filter(|t| t.project == project && takes_slot(t))
+            .count();
+        let held = if self.in_flight_hold(w, project).is_some() {
+            w.tasks
+                .values()
+                .filter(|t| t.project == project && t.state == State::Queued)
+                .count()
+        } else {
+            0
+        };
+        (cap, taking, held)
+    }
+
     /// The cap-held-work alerts, as `(key, kind, text)`. `cap_held_since` remembers when each
     /// project's cap first held a task; it forgets a project when that stops being true, so the
     /// alert clears with it. It only informs: nothing raises the cap.
@@ -139,13 +163,15 @@ impl Daemon {
             .map(|(pid, p)| {
                 let at_cap = self.in_flight_hold(w, pid).is_some();
                 let held = if at_cap {
+                    // One look-up of the in-flight branch files serves every queued task.
+                    let files = crate::file_hold::InFlightCache::default();
                     w.tasks
                         .values()
                         .filter(|t| {
                             t.project == pid
                                 && t.state == State::Queued
                                 && self.check_hold(w, t).is_none()
-                                && self.file_hold(w, t).is_none()
+                                && self.file_hold_with(w, t, &files).is_none()
                         })
                         .count()
                 } else {
