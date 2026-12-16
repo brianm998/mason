@@ -731,6 +731,18 @@ pub(super) fn cap_debt_shards(suites: &mut [Suite], debt_units: u32) {
 /// `[remote_runs] debt_units` when a project has no `[remote_runs]`.
 pub(super) const DEFAULT_DEBT_UNITS: u32 = crate::sched::DEFAULT_DEBT_CAP_UNITS;
 
+/// The rank of a debt payment or ledger re-run: the debts band, behind all task work. While its
+/// project is frozen on the entries a re-run would lift (`frozen`), the landing band instead,
+/// ahead of task checks, oldest entry (`at`) first (#2978).
+pub fn debt_rank(frozen: bool, at: u64, id: u64) -> mason_scheduler::Rank {
+    let rank = mason_scheduler::Rank::new(false, 0, 0, at, id, false);
+    if frozen {
+        rank.landing()
+    } else {
+        rank.debt()
+    }
+}
+
 /// Hold what the definition's test step `uses` (`compile` and `test-suite` for MASON) while a
 /// debt runs, ranked in the debts band (behind all task work), so a payment queues like a
 /// test step and never runs beside a full set of them, nor ahead of any task (#835). Nothing to hold gives `Ok(None)`.
@@ -745,6 +757,7 @@ pub(super) fn hold_for_debt(
     suite: Option<&Suite>,
     debt_units: u32,
     what: &str,
+    frozen: bool,
     goes_on: &dyn Fn() -> bool,
 ) -> Result<Option<crate::sched::Lease>, String> {
     let Some(step) = def
@@ -800,12 +813,17 @@ pub(super) fn hold_for_debt(
         }
     }
     // The debts band: behind all task work, the landing band and every step, oldest first.
-    let rank = mason_scheduler::Rank::new(false, 0, 0, at, debt, false).debt();
+    let rank = debt_rank(frozen, at, debt);
+    let place = if frozen {
+        "ahead of task work: its project is frozen"
+    } else {
+        "behind task work"
+    };
     // Beside: the task may still hold a step's own request (a debt paid by hand).
     d.broker
         .acquire_beside(
             task,
-            &format!("{what} (behind task work)"),
+            &format!("{what} ({place})"),
             rank,
             needs,
             goes_on,
@@ -1337,6 +1355,7 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
         suites.first(),
         debt_units,
         &format!("debt #{debt}"),
+        false,
         &|| debt_wait_goes_on(d, debt),
     )?;
     if p.remote.is_some() {
