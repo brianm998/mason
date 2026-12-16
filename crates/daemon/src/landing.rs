@@ -6003,10 +6003,24 @@ impl Runner {
                                     resolved = true;
                                     break;
                                 }
-                                break 'outer Err(format!(
-                                    "batch #{batch_id}: the base-fix task's merged result is still red on: {}",
-                                    red_check_names(&vr)
-                                ));
+                                // Still red: the fix did not fix it. That is the task's to
+                                // finish, so it goes back to its agent with the checks named;
+                                // the freeze already in force stays, and no new one is raised.
+                                let names = red_check_names(&vr);
+                                let why = format!(
+                                    "batch #{batch_id}: the base-fix task's merged result is still red on: {names}"
+                                );
+                                let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
+                                self.park(&mut parked, &mut active, &ids, batch_id, &vr);
+                                let n = parked.len();
+                                for p in &mut parked[n - ids.len()..] {
+                                    p.reason = why.clone();
+                                    p.feedback = format!(
+                                        "Your change is the fix for the base's red, but these checks are still red on the merged result (batch #{batch_id}): {names}\n{}",
+                                        vr.notes.join("\n")
+                                    );
+                                }
+                                break 'outer Err(why);
                             }
                             if !floor {
                                 let at_base = self.fix_base_reading(
@@ -6031,7 +6045,7 @@ impl Runner {
                                             "the base's own CI run shows the failing jobs red"
                                                 .to_string()
                                         });
-                                        let why = format!("batch #{batch_id}: the failing checks are red on the base alone; evidence: {evidence}");
+                                        let why = base_red_why(batch_id, &vr, &evidence);
                                         self.raise_base(&why, &vr, batch_id, &log_dir);
                                         break 'outer Err(why);
                                     }
@@ -15820,6 +15834,14 @@ mod tests {
     }
 }
 
+/// Why a batch red on the base alone failed: the failing checks by name, then the evidence.
+fn base_red_why(batch_id: u64, vr: &crate::suites::OverRun, evidence: &str) -> String {
+    format!(
+        "batch #{batch_id}: the failing checks are red on the base alone: {}; evidence: {evidence}",
+        red_check_names(vr)
+    )
+}
+
 /// The failing checks of a red run as `suite/test`, plus any failed suite with no named test.
 fn red_check_names(vr: &crate::suites::OverRun) -> String {
     let mut v: Vec<String> = vr
@@ -15833,6 +15855,31 @@ fn red_check_names(vr: &crate::suites::OverRun) -> String {
         }
     }
     v.join(", ")
+}
+
+/// s2891 (decision 2644): a red-on-base failure names its checks, so the owner can tell what to fix.
+#[cfg(test)]
+mod base_red_names_tests {
+    #[test]
+    fn a_red_on_base_failure_names_each_failing_check_and_keeps_the_evidence() {
+        let mut vr = crate::suites::OverRun::default();
+        vr.failed.insert("integration".to_string());
+        vr.failed.insert("lint".to_string());
+        vr.failing.insert(
+            "integration".to_string(),
+            vec!["known_red".to_string(), "other".to_string()],
+        );
+        let why = super::base_red_why(7, &vr, "run b7-r1-bis1");
+        assert!(why.starts_with("batch #7: the failing checks are red on the base alone"), "{why}");
+        assert!(why.contains("integration/known_red"), "{why}");
+        assert!(why.contains("integration/other"), "{why}");
+        assert!(why.contains("lint"), "{why}");
+        assert!(why.ends_with("evidence: run b7-r1-bis1"), "{why}");
+        assert_eq!(
+            super::red_check_names(&vr),
+            "integration/known_red, integration/other, lint"
+        );
+    }
 }
 
 /// Batch #1601 (2026-12-15): a base red written for a lint red that the base alone did not
