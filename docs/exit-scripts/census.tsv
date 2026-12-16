@@ -960,6 +960,7 @@ s2650.sh	cargo-manifest	-p mason-daemon --test it batch_reopen_ci:: ;; -p mason-
 s2651.sh	e2e	-	fun describeRaw ;; NamedPill(model, "provider" ;; feature.control-pending ;; compose = "done"	n	n	-	-
 s2652.sh	cargo+text	-p mason-core --lib -- heartbeat_tests:: ;; -p mason-adapters --test github -- held finished ;; -p mason-daemon --test it -- ci_held::	^Summary:	n	n	-	mentions docs/stages
 s2654.sh	cargo+text	-p mason-conformance --test windows_check	^\[suite.windows-check\] ;; ^runs_on = "windows-2022" ;; "windows-check" ;; ^Summary:	n	n	-	mentions docs/stages
+s2655.sh	cargo+text	-p mason-daemon --test it config_census	^Summary:  ;; docs/config/census	n	n	-	mentions docs/stages
 s2656.sh	dead	-	-	n	n	-	-
 s266.sh	cargo-manifest	-p mason-platform shell:: ;; -p mason-pipeline doctor_reports_the_shell	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2660.sh	cargo+text	-p mason-step-host --test host pinned_gate_variables_are_removed	^Summary:	n	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN
