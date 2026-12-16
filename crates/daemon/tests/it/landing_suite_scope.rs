@@ -3,17 +3,21 @@
 use super::ci_schedule::{
     narrowing_world, narrowing_world_landing, narrowing_world_on, SUITES_SCHEDULE,
 };
-use crate::support::{describe_task, lw, sh, wait_for_reporting};
+use crate::support::{describe_task, lw, sh, wait_for, wait_for_reporting};
 use mason_core::TaskId;
 use mason_daemon::{batch_suite, place, placetimes, selfguard, views::Ctx};
 use mason_protocol::BatchSuiteRun;
 
 fn landed(w: &lw::W, task: TaskId) -> BatchSuiteRun {
+    // A batch that never lands says where it stopped: the task's steps and logs, and the batches.
     wait_for_reporting(
         "batch to land",
         120,
         || w.landed(task),
-        || describe_task(&w.d, task),
+        || {
+            let batches = w.d.store.batches(Some("scratch"), 10).unwrap_or_default();
+            format!("{}\nbatches: {batches:#?}", describe_task(&w.d, task))
+        },
     );
     let batch =
         w.d.store
@@ -39,12 +43,13 @@ fn definition_then_one_crate_in_landing() {
     let def = sh(&w.s.repo, &["show", "origin/main:.mason/mason.toml"]);
     let edit = def.replace("whole\"", "whole changed\"");
     assert_ne!(edit, def);
-    // `.mason/mason.toml` is a protected file: the owner approves it in advance, so the
-    // landing does not wait for a person.
-    let first = w.task_with("definition", &[(path, &edit)], |w, t| {
-        let by = w.d.cfg.owner_names[0].clone();
-        selfguard::set_protected_approval(&w.d, t, true, &by).unwrap();
+    let first = w.task("definition", &[(path, &edit)]);
+    // A definition change waits for the owner before it lands: approve it as the owner would.
+    wait_for("the definition hold", 120, || {
+        w.d.store.hold(first.0).unwrap().is_some()
     });
+    let owner = w.d.cfg.owner_names[0].clone();
+    assert!(selfguard::approve(&w.d, first, &owner).unwrap());
     let whole = landed(&w, first);
     let why = format!("whole: {path} changed (#{})", first.0);
     assert!(whole.scope.contains(&why), "{whole:?}");
