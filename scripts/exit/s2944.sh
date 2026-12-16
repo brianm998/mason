@@ -36,7 +36,7 @@ if "mason/lint" not in lint:
 
 skipped = ["cargo fmt --all --check", "cargo clippy --workspace", "scripts/check-spdx.sh"]
 always = ["scripts/check-action-pins.sh", "-- features", "-- tokens --check",
-          "-- mascot --check", "cargo-deny-action"]
+          "-- mascot --check", "cargo deny check"]
 st = steps(lint)
 for want in skipped:
     hit = [s for s in st if want in s]
