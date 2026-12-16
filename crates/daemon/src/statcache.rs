@@ -30,9 +30,20 @@ impl<T> Default for StatCache<T> {
 }
 
 fn key_of(path: &Path) -> Option<Key> {
-    use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(path).ok()?;
-    Some((m.modified().ok(), m.len(), m.ino()))
+    Some((m.modified().ok(), m.len(), inode(&m)))
+}
+
+#[cfg(unix)]
+fn inode(m: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.ino()
+}
+
+/// Windows has no stable inode in `std`; the key is then the time and the length alone.
+#[cfg(not(unix))]
+fn inode(_: &std::fs::Metadata) -> u64 {
+    0
 }
 
 impl<T> StatCache<T> {
