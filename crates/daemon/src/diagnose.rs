@@ -685,6 +685,100 @@ pub(crate) fn log_tails(dir: &std::path::Path, files: usize, lines: usize) -> St
         .join("\n")
 }
 
+/// The batch a failure reason names (`landing failed: batch #12 ...`), if any.
+pub(crate) fn batch_in_reason(reason: &str) -> Option<u64> {
+    let at = reason.find("batch #")? + "batch #".len();
+    let digits: String = reason[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// The red logs of a batch's folder (`t/batches/<N>/`): for each, the `.where` line (where it
+/// ran) and the tail. A log is red when its `.exit` file says a non-zero code, or, with no such
+/// file, when it shows an error or a failed test. They are copied into `task_dir/batch-<N>/` so the
+/// evidence stays with the task (#2920). Empty when the batch left none.
+pub(crate) fn batch_red_tails(
+    batch_dir: &std::path::Path,
+    task_dir: &std::path::Path,
+    batch: u64,
+    files: usize,
+    lines: usize,
+) -> String {
+    let mut logs: Vec<(std::time::SystemTime, std::path::PathBuf)> = vec![];
+    for e in std::fs::read_dir(batch_dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "log") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        let red = match std::fs::read_to_string(p.with_extension("exit")) {
+            Ok(code) => code.split_whitespace().next().is_some_and(|c| c != "0"),
+            Err(_) => text.contains("FAILED") || text.contains("error"),
+        };
+        if red {
+            if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+                logs.push((t, p));
+            }
+        }
+    }
+    logs.sort_by_key(|l| std::cmp::Reverse(l.0));
+    let keep = task_dir.join(format!("batch-{batch}"));
+    let mut out = vec![];
+    for (_, p) in logs.iter().take(files) {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let text = std::fs::read_to_string(p).unwrap_or_default();
+        let place = std::fs::read_to_string(p.with_extension("where")).unwrap_or_default();
+        if std::fs::create_dir_all(&keep).is_ok() {
+            let _ = std::fs::write(keep.join(&name), &text);
+            if !place.is_empty() {
+                let _ = std::fs::write(keep.join(&name).with_extension("where"), &place);
+            }
+        }
+        out.push(format!(
+            "--- batch #{batch}: {name} (ran on: {})\n{}",
+            place.trim(),
+            crate::jobs::tail(&text, lines)
+        ));
+    }
+    out.join("\n")
+}
+
+/// The evidence of a failure: the newest task log, and for a failure naming `batch #N` the red
+/// logs of that batch first (#2920).
+pub(crate) fn failure_evidence(
+    cfg: &crate::config::DaemonConfig,
+    task: u64,
+    reason: &str,
+    files: usize,
+    lines: usize,
+) -> String {
+    let dir = cfg.task_dir(task);
+    let own = log_tails(&dir, files, lines);
+    let Some(n) = batch_in_reason(reason) else {
+        return own;
+    };
+    let batches = cfg
+        .task_dir(0)
+        .parent()
+        .map_or_else(
+            || std::path::PathBuf::from("."),
+            std::path::Path::to_path_buf,
+        )
+        .join("batches")
+        .join(n.to_string());
+    let theirs = batch_red_tails(&batches, &dir, n, 6, lines);
+    match (theirs.is_empty(), own.is_empty()) {
+        (true, _) => own,
+        (false, true) => theirs,
+        (false, false) => format!("{theirs}\n{own}"),
+    }
+}
+
 /// What every diagnosis prompt says about the `cause` (task 1395).
 pub const CAUSE_ASK: &str = "Always give `cause`, what went wrong, as one of: `plan_gap` (the \
 plan missed or got something wrong), `misread_task` (the task was misunderstood), \
@@ -942,10 +1036,15 @@ fn diagnose(
             .reduce(|a, b| format!("{a}\n\n{b}"))
         }
         .as_deref(),
-        &log_tails(&dir, 3, 40),
+        &failure_evidence(&d.cfg, task.0, &reason, 3, 40),
         &diffstat,
         &steps,
-        &related_tasks(d, task, &reason, &log_tails(&dir, 3, 40)),
+        &related_tasks(
+            d,
+            task,
+            &reason,
+            &failure_evidence(&d.cfg, task.0, &reason, 3, 40),
+        ),
     );
     let text = match (&opts.stall, &stalled_in) {
         (Some(key), Some(how)) => format!(
@@ -979,7 +1078,10 @@ fn diagnose(
                 ),
             ),
             ("what each round was told".to_string(), history.clone()),
-            ("the test logs".to_string(), log_tails(&dir, 20, 200_000)),
+            (
+                "the test logs".to_string(),
+                failure_evidence(&d.cfg, task.0, &reason, 20, 200_000),
+            ),
             (format!("the diff against {base}"), diff),
         ]
     };
@@ -1128,6 +1230,21 @@ impl Drop for BaseCheckout<'_> {
     }
 }
 
+/// The project's model and effort keys name the preferred provider's models and efforts: on
+/// another provider's account they are dropped and that provider's own pair stands (task 2961).
+fn preferred_only(
+    project: &crate::config::ProjectCfg,
+    on: crate::config::Provider,
+    model: &Option<String>,
+    effort: &Option<String>,
+) -> (Option<String>, Option<String>) {
+    if project.agent().provider == on {
+        (model.clone(), effort.clone())
+    } else {
+        (None, None)
+    }
+}
+
 /// The session the diagnosis runs, with the model and effort the project, the provider file
 /// and the built-in table settle on, and the words that say what they were.
 pub fn session_spec(
@@ -1140,9 +1257,11 @@ pub fn session_spec(
     let (entry, from) = crate::tiermap::diagnose_entry(
         eff,
         provider,
-        (
-            project.diagnose_model.clone(),
-            project.diagnose_effort.clone(),
+        preferred_only(
+            project,
+            provider,
+            &project.diagnose_model,
+            &project.diagnose_effort,
         ),
     );
     spec_of(text, wt, entry, from)
@@ -1155,12 +1274,15 @@ pub fn repeat_session_spec(
     wt: &std::path::Path,
     project: &crate::config::ProjectCfg,
     eff: &crate::tiermap::Effective,
+    provider: crate::config::Provider,
 ) -> (SessionSpec, String) {
     let (entry, from) = crate::tiermap::repeat_entry(
         eff,
-        (
-            project.diagnose_repeat_model.clone(),
-            project.diagnose_repeat_effort.clone(),
+        preferred_only(
+            project,
+            provider,
+            &project.diagnose_repeat_model,
+            &project.diagnose_repeat_effort,
         ),
     );
     spec_of(text, wt, entry, from)
@@ -1959,7 +2081,76 @@ fn applied_alerts(d: &Daemon) -> Vec<(String, String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnose_model_is_the_preferred_providers_only() {
+        use crate::config::Provider;
+        let mut p =
+            crate::config::parse_project("p", "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n").unwrap();
+        p.diagnose_model = Some("opus".into());
+        p.diagnose_repeat_model = Some("opus".into());
+        let dir = std::env::temp_dir();
+        let wt = std::path::Path::new("/w");
+        let own = crate::tiermap::effective(&dir, Provider::Claude, "");
+        assert_eq!(
+            session_spec("t", wt, &p, &own, Provider::Claude)
+                .0
+                .model
+                .as_deref(),
+            Some("opus")
+        );
+        let other = crate::tiermap::effective(&dir, Provider::Codex, "");
+        assert_ne!(
+            session_spec("t", wt, &p, &other, Provider::Codex)
+                .0
+                .model
+                .as_deref(),
+            Some("opus")
+        );
+        assert_ne!(
+            repeat_session_spec("t", wt, &p, &other, Provider::Codex)
+                .0
+                .model
+                .as_deref(),
+            Some("opus")
+        );
+    }
+
     use mason_adapters::runner::FailReason;
+
+    #[test]
+    fn a_batch_failure_quotes_that_batchs_red_log_and_keeps_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (batch, task) = (root.path().join("batches/7"), root.path().join("t/3"));
+        std::fs::create_dir_all(&batch).unwrap();
+        std::fs::create_dir_all(&task).unwrap();
+        std::fs::write(batch.join("b7-r1-ok.log"), "all good\n").unwrap();
+        std::fs::write(batch.join("b7-r1-ok.exit"), "0\n").unwrap();
+        std::fs::write(
+            batch.join("b7-r1-red.log"),
+            "test a::b FAILED\nthe real error\n",
+        )
+        .unwrap();
+        std::fs::write(batch.join("b7-r1-red.exit"), "101\n").unwrap();
+        std::fs::write(batch.join("b7-r1-red.where"), "marmot\n").unwrap();
+        // The task's own newest log is another, passing one.
+        std::fs::write(task.join("clippy.log"), "clippy passed\n").unwrap();
+        assert_eq!(
+            super::batch_in_reason("landing failed: batch #7 was red"),
+            Some(7)
+        );
+        assert_eq!(super::batch_in_reason("no batch here"), None);
+        let text = super::batch_red_tails(&batch, &task, 7, 6, 12);
+        assert!(
+            text.contains("the real error") && text.contains("marmot"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("all good") && !text.contains("clippy passed"),
+            "{text}"
+        );
+        assert!(task.join("batch-7/b7-r1-red.log").exists());
+        assert!(task.join("batch-7/b7-r1-red.where").exists());
+    }
 
     fn none_row(id: u64, args: &str) -> DiagnosisRow {
         DiagnosisRow {

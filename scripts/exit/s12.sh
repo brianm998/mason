@@ -20,7 +20,7 @@ cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$
 unregister_and_clean() { bash scripts/tests/lsunregister.sh "$root/build/MASON.app"; cleanup; }
 trap unregister_and_clean EXIT
 
-cargo build -q -p mason-daemon -p mason-conformance
+cargo build -q --features mason-daemon/test-config -p mason-daemon -p mason-conformance
 bin=target/debug
 echo "== 1. the Swift package builds and its tests pass"
 # Write the output to a file: `grep | head -1` closes the pipe early, and under pipefail

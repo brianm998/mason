@@ -237,6 +237,37 @@ pub fn give_up(d: &Arc<Daemon>, o: &Offer, why: &str) {
     d.stop_hosts(&format!("b{}-", o.batch));
 }
 
+/// What is known of a run that finished before a restart, for [`kept`] (#2992).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptRun {
+    /// Its record is for the same command (and the same batch, round and step: the id says so).
+    pub key_match: bool,
+    /// Its record is for the integration tree the reopened batch has now.
+    pub tree_match: bool,
+    /// Its result was collected: the log and the exit or run record are complete.
+    pub collected: bool,
+    /// It was killed by a signal (a stop, a timeout, the restart).
+    pub signal: bool,
+    /// It ran out of time.
+    pub timed_out: bool,
+    /// It was stopped before it ended (land now, force, a skip).
+    pub stopped: bool,
+}
+
+/// Is a finished run's result the result of the step again? Only in the batch's first round
+/// (a later round has its verdicts in the store), and only when the run is the same command over
+/// the same tree and ended by itself with its result collected. Green or red does not matter: a
+/// red result is a result. Anything cut off or not collected runs again.
+pub fn kept(run: &KeptRun, first_round: bool) -> bool {
+    first_round
+        && run.key_match
+        && run.tree_match
+        && run.collected
+        && !run.signal
+        && !run.timed_out
+        && !run.stopped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +477,68 @@ mod tests {
             decide(&offer(), &q, 1_001),
             Decision::Drop("the head of task #2 moved".into())
         );
+    }
+
+    fn done() -> KeptRun {
+        KeptRun {
+            key_match: true,
+            tree_match: true,
+            collected: true,
+            signal: false,
+            timed_out: false,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn a_finished_clean_run_of_the_same_tree_is_kept() {
+        assert!(kept(&done(), true));
+    }
+
+    #[test]
+    fn an_uncollected_or_cut_run_is_not_kept() {
+        for run in [
+            KeptRun {
+                collected: false,
+                ..done()
+            },
+            KeptRun {
+                signal: true,
+                ..done()
+            },
+            KeptRun {
+                timed_out: true,
+                ..done()
+            },
+            KeptRun {
+                stopped: true,
+                ..done()
+            },
+        ] {
+            assert!(!kept(&run, true), "{run:?}");
+        }
+    }
+
+    #[test]
+    fn another_tree_or_key_is_not_kept() {
+        assert!(!kept(
+            &KeptRun {
+                tree_match: false,
+                ..done()
+            },
+            true
+        ));
+        assert!(!kept(
+            &KeptRun {
+                key_match: false,
+                ..done()
+            },
+            true
+        ));
+    }
+
+    #[test]
+    fn a_later_round_is_not_kept() {
+        assert!(!kept(&done(), false));
     }
 }

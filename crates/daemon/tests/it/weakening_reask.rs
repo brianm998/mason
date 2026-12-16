@@ -32,7 +32,7 @@ fn a_weakening_question_after_a_further_commit_reaches_the_owner() {
     s.write_project(
         "scratch",
         "test -f hello.txt",
-        "[self]\nholds = \"owner\"\n",
+        "[self]\nholds = \"owner\"\nreview = \"owner\"\n",
     );
     let d = s.start_with(|c| {
         c.owner_names = vec!["brian".to_string()];

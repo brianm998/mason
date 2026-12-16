@@ -126,6 +126,13 @@ func zoneHeadingLabel(_ title: String, _ count: UInt32) -> String { "\(title) \(
 /// A band's label: its priority with a capital.
 func bandTitle(_ priority: String) -> String { priority.prefix(1).uppercased() + priority.dropFirst() }
 
+/// A board group's label: a cluster's label, then its project names when it has more than one;
+/// a pool's "No dependencies · <project>".
+func groupTitle(_ g: Mason_V1_GraphGroup) -> String {
+    if g.kind == "pool" { return "No dependencies · \(g.label)" }
+    return g.projects.count > 1 ? "\(g.label)\n\(g.projects.joined(separator: ", "))" : g.label
+}
+
 /// The whole graph at full size, in the order: zone headings and separators, edges, cards.
 /// Cards come last, so edges are never drawn above one.
 struct TaskGraphCanvas: View {
@@ -176,6 +183,18 @@ struct TaskGraphCanvas: View {
                                        : CGRect(x: m, y: g.bandSeparatorY(firstLane: Int(b.firstLane)), width: size.width - 2 * m, height: 1))
                 }
             }
+            ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
+                let r = g.groupLabelRect(firstLane: Int(grp.firstLane), lastLane: Int(grp.lastLane))
+                Text(groupTitle(grp)).font(theme.small()).foregroundStyle(theme.muted)
+                    .lineLimit(vertical ? 3 : 6)
+                    .frame(width: r.width, height: r.height, alignment: .topLeading)
+                    .offset(x: r.minX, y: r.minY)
+                    .accessibilityIdentifier("graph:group:\(i)")
+                if i > 0 {
+                    separator(vertical ? CGRect(x: g.groupSeparatorX(firstLane: Int(grp.firstLane)), y: m, width: 1, height: size.height - 2 * m)
+                                       : CGRect(x: m, y: g.groupSeparatorY(firstLane: Int(grp.firstLane)), width: size.width - 2 * m, height: 1))
+                }
+            }
             TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
             ForEach(graph.nodes, id: \.id) { n in
                 let r = g.cardRect(n)
@@ -198,6 +217,13 @@ struct TaskGraphControls: View {
     var body: some View {
         HStack(spacing: 6) {
             TaskCardSizeControls(model: model, view: "graph", legacyScaleKey: MonitorModel.GraphKeys.scale, idPrefix: "graph")
+            Picker("Layout", selection: Binding(get: { model.taskGraphLayout }, set: { model.setTaskGraphLayout($0) })) {
+                ForEach(TaskGraphLayoutChoice.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu).labelsHidden().fixedSize()
+            .help("Graph layout: Auto, Timeline or Board")
+            .accessibilityLabel("Graph layout")
+            .accessibilityIdentifier("graph:layout")
             let vertical = model.taskGraphVertical
             Button { model.toggleTaskGraphVertical() } label: {
                 Image(systemName: vertical ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate")

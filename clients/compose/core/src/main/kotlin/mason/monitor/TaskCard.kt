@@ -83,6 +83,8 @@ data class TaskCardContent(
     val badge: TaskBadge? = null,
     /** The running cell's count (set by the view from the live bar); shown above the bar from M. */
     val countText: String = "",
+    /** The GitHub chips of a task waiting on GitHub (`active_github`); empty from an older daemon. */
+    val github: List<GithubLink> = emptyList(),
 ) {
     /** "12 min, usually 15 to 20 min" at daemon time [now]; null when nothing is known. */
     fun timeText(now: Long): String? {
@@ -130,6 +132,7 @@ data class TaskCardContent(
             canApprove = canAct && r.state == "proposed" && "approve" in r.allowed_actions,
             proposal = r.proposal, testImmune = r.test_immune, diagnosis = r.diagnosis,
             badge = r.badge,
+            github = GithubLinks.chips(r),
         )
 
         /** From a graph node: its `row` when the daemon sent one, else its own fields. */

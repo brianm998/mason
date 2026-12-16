@@ -9,6 +9,11 @@ import MonitorCore
 @MainActor
 final class SystemSink: NSObject, SpeechSink, NSSoundDelegate, AVSpeechSynthesizerDelegate {
     private let synth = AVSpeechSynthesizer()
+    private let osVoices = VoiceList<AVSpeechSynthesisVoice> {
+        AVSpeechSynthesisVoice.speechVoices().map { ($0.name, $0) }
+    }
+    private var sounds: [String: Task<NSSound?, Never>] = [:]
+    private var pendingPlay: Task<Void, Never>?
     private var sound: NSSound?
     private var soundDone: (() -> Void)?
     private var speechDone: (() -> Void)?
@@ -18,13 +23,33 @@ final class SystemSink: NSObject, SpeechSink, NSSoundDelegate, AVSpeechSynthesiz
         synth.delegate = self
     }
 
+    /// Share in-flight loads as well as completed sounds. Only the lookup runs off main.
+    private func loadedSound(_ name: String) async -> NSSound? {
+        if let cached = sounds[name] { return await cached.value }
+        let load = Task.detached(priority: .userInitiated) { NSSound(named: NSSound.Name(name)) }
+        sounds[name] = load
+        return await load.value
+    }
+
+    func chime() {
+        Task {
+            if let s = await loadedSound("Glass") { s.play() } else { NSSound.beep() }
+        }
+    }
+
     func play(sound name: String, volume: Double, then: @escaping () -> Void) {
-        guard let s = NSSound(named: NSSound.Name(name)) else { NSSound.beep(); return then() }
-        sound = s
-        s.volume = Float(volume)
-        soundDone = then
-        s.delegate = self
-        if !s.play() { soundDone = nil; then() }
+        pendingPlay?.cancel()
+        pendingPlay = Task {
+            let loaded = await loadedSound(name)
+            guard !Task.isCancelled else { return }
+            pendingPlay = nil
+            guard let s = loaded else { NSSound.beep(); return then() }
+            sound = s
+            s.volume = Float(volume)
+            soundDone = then
+            s.delegate = self
+            if !s.play() { soundDone = nil; then() }
+        }
     }
 
     nonisolated func sound(_ sound: NSSound, didFinishPlaying: Bool) {
@@ -39,7 +64,7 @@ final class SystemSink: NSObject, SpeechSink, NSSoundDelegate, AVSpeechSynthesiz
         let u = AVSpeechUtterance(string: sentence)
         u.volume = Float(volume)
         if !voice.isEmpty {
-            u.voice = cachedVoice(named: voice)
+            u.voice = osVoices.named(voice)
         }
         speechDone = then
         synth.speak(u)
@@ -58,20 +83,13 @@ final class SystemSink: NSObject, SpeechSink, NSSoundDelegate, AVSpeechSynthesiz
     }
 
     func stop() {
+        pendingPlay?.cancel()
+        pendingPlay = nil
         sound?.stop()
         soundDone = nil
         synth.stopSpeaking(at: .immediate)
         speechDone = nil
     }
 
-    /// The OS voice list is an XPC round trip: asked once, then kept.
-    private lazy var osVoices: [AVSpeechSynthesisVoice] = AVSpeechSynthesisVoice.speechVoices()
-
-    private func cachedVoice(named name: String) -> AVSpeechSynthesisVoice? {
-        osVoices.first { $0.name == name }
-    }
-
-    func voices() -> [String] {
-        Array(Set(osVoices.map(\.name))).sorted()
-    }
+    func voices() -> [String] { osVoices.names }
 }

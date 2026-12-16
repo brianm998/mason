@@ -6,6 +6,16 @@ import SwiftProtobuf
 
 final class WelcomeBox { var value = false }
 
+/// When a frame last arrived, readable from any thread. The receive task records it as soon as a frame
+/// is read, before the main actor has applied anything, so a busy main thread never looks like a silent daemon.
+final class Liveness: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: Date
+    init(_ now: Date = Date()) { last = now }
+    func record(_ now: Date) { lock.lock(); last = now; lock.unlock() }
+    func silence(since now: Date) -> TimeInterval { lock.lock(); defer { lock.unlock() }; return now.timeIntervalSince(last) }
+}
+
 /// Turns one text frame into a message. Runs off the main thread, so it must not touch the model.
 public typealias MessageDecoder = @Sendable (String) -> Mason_V1_ServerMessage?
 
@@ -29,7 +39,7 @@ extension MonitorConnection {
 /// encoding (the proto3 mapping), spoken with the generated types.
 @MainActor
 public final class MonitorConnection {
-    private enum Down: Error { case noDaemon, restarted, stalled }
+    enum Down: Error { case noDaemon, restarted, stalled }
 
     private let model: MonitorModel
     private let discover: () -> DaemonInfo?
@@ -39,7 +49,7 @@ public final class MonitorConnection {
     private var socket: MonitorSocket?
     private var running = false
     private var nextId = 1
-    private var heard = Date()
+    let liveness = Liveness()
     private var pings: UInt64 = 0
     /// Bumped by every `start`, so a loop left over from before a `stop` ends instead of racing the new one.
     private var generation = 0
@@ -131,16 +141,18 @@ public final class MonitorConnection {
         defer { s.close() }
         try await hello(s)
         sendSubscription()
-        heard = Date()
+        liveness.record(timing.clock())
         let box = WelcomeBox()
         let decode = self.decode
         let timing = self.timing
+        let liveness = self.liveness
         do {
             try await withThrowingTaskGroup(of: Void.self) { g in
                 // Reading and decoding run off the main actor; only the finished message comes back.
                 g.addTask {
                     while true {
                         let text = try await s.receive()
+                        liveness.record(timing.clock())
                         await self.deliver(decode(text), welcome: box)
                     }
                 }
@@ -174,7 +186,6 @@ public final class MonitorConnection {
 
     /// A decoded message (nil when the frame did not decode) arrives on the main actor, in order.
     private func deliver(_ msg: Mason_V1_ServerMessage?, welcome: WelcomeBox) {
-        heard = Date()
         guard let msg else { return }
         if case .welcome? = msg.body { welcome.value = true }
         model.apply(msg)
@@ -182,10 +193,10 @@ public final class MonitorConnection {
 
     /// One watch tick on the main actor: throws when the daemon restarted or went quiet;
     /// returns the text of a ping when one is due.
-    private func watch(info: DaemonInfo, now: DaemonInfo?, lastPing: Date) throws -> String? {
+    func watch(info: DaemonInfo, now: DaemonInfo?, lastPing: Date) throws -> String? {
         if let now, info.pid != nil || info.startedMs != nil, now.replaces(info) { throw Down.restarted }
-        if Date().timeIntervalSince(heard) > timing.stallAfter { throw Down.stalled }
-        guard Date().timeIntervalSince(lastPing) >= timing.pingEvery else { return nil }
+        if liveness.silence(since: timing.clock()) > timing.stallAfter { throw Down.stalled }
+        guard timing.clock().timeIntervalSince(lastPing) >= timing.pingEvery else { return nil }
         pings += 1
         var p = Mason_V1_Ping()
         p.nonce = pings
@@ -213,7 +224,7 @@ public final class MonitorConnection {
         write(m)
     }
 
-    /// What to subscribe to, given the model: a pure read, so tests can check what would be sent.
+    /// What to subscribe to, given the model: a pure read (it sends nothing), so tests can check what would be sent.
     public static func subscribe(for model: MonitorModel) -> Mason_V1_Subscribe {
         var views: [Mason_V1_ViewKind] = [.header, .sidebar, .home, .usage]
         var taskId: UInt64 = 0
@@ -232,10 +243,9 @@ public final class MonitorConnection {
         case .graph: views.append(.taskGraph)
         case .pipeline: views.append(.editor)
         case .health:
-            model.raw("GET", "/resources")
-            model.raw("GET", "/health")
+            break  // the Health page fetches its own data when it appears
         case .settings:
-            model.loadSettings()
+            break  // so does Settings
         default: break
         } }
         // The sidebar's Releases block needs the releases (of the selected project, or of all) on every page: its row
@@ -254,6 +264,8 @@ public final class MonitorConnection {
         s.session = model.ownerSessionDialog ?? 0
         s.downloadsBy = model.downloadsBy
         s.downloadsOther = model.downloadsOther
+        // Only the graph page asks for its chosen layout; Home's mini graph always takes `auto`.
+        if case .graph = model.page { s.graphLayout = model.taskGraphLayout.rawValue }
         return s
     }
 

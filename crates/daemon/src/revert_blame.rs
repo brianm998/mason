@@ -151,7 +151,12 @@ pub(crate) fn held(
         }
         match d.store.hold(*id) {
             // A hold the review approved was never the owner's.
-            Ok(Some(h)) if h.approved_by.as_deref() != Some("review") => {
+            Ok(Some(h))
+                if !h
+                    .approved_by
+                    .as_deref()
+                    .is_some_and(crate::submit::is_reviewed_by) =>
+            {
                 return Some(format!("task #{id}'s change was held for the owner"));
             }
             Ok(_) => {}

@@ -162,4 +162,29 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(LandingCards.holdLines(c).count, 2)
         XCTAssertFalse(LandingCards.isIdle(c), "a freeze keeps its card")
     }
+
+    @MainActor
+    func testCloseWindowShownOnlyForTheFirstWindowGroupOnOwnerDevices() {
+        func group(_ n: UInt32, can: Bool) -> Mason_V1_PlannedGroup {
+            var g = Mason_V1_PlannedGroup()
+            g.ordinal = n; g.tasks = [UInt64(n)]; g.canCloseWindow = can
+            return g
+        }
+        var c = Mason_V1_ProjectLanding()
+        c.project = "mason"
+        c.planned = [group(1, can: true), group(2, can: false)]
+        let rows = LandingCards.plannedGroups(c)
+        let m = MonitorModel()
+        m.connected = true
+        m.isOwner = true
+        XCTAssertEqual(rows.map { m.canCloseWindow($0) }, [true, false])
+        m.isOwner = false
+        XCTAssertFalse(m.canCloseWindow(rows[0]), "only a device that can act offers it")
+        // The confirm says the tests still run, and the command is about the project.
+        XCTAssertTrue(CloseWindowAsk(project: "mason", tasks: 3).confirmText.contains("these 3 tasks"))
+        XCTAssertTrue(CloseWindowAsk(project: "mason", tasks: 3).confirmText.contains("with their tests"))
+        var cmd = Mason_V1_Command()
+        cmd.closeWindow = .with { $0.project = "mason" }
+        XCTAssertEqual(PendingCommand.describeNamed(cmd)?.key, "close_window:mason")
+    }
 }

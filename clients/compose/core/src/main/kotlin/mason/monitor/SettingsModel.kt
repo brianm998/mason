@@ -17,7 +17,15 @@ data class SettingsSnapshot(
     val perDay: Int = 0,
     val schedules: List<Schedule> = emptyList(),
     val tracker: Tracker? = null,
+    /** The in-flight cap and what it counts (#2839); null when the daemon does not report it. */
+    val inFlight: InFlight? = null,
 ) {
+    /** [cap] is null for no cap. */
+    data class InFlight(val cap: Int?, val takingSlots: Int, val held: Int) {
+        val line: String
+            get() = "$takingSlots in flight now (not counting tasks landing or waiting for you); $held held by the cap"
+    }
+
     data class Schedule(val name: String, val kind: String, val every: String, val title: String)
 
     /** [token] is `env:NAME`, `file:/path`, or "set in file, not shown"; empty when there is none. */
@@ -42,6 +50,13 @@ data class SettingsSnapshot(
                 perDay = (p["per_day"] as? Number)?.toInt() ?: 0,
                 schedules = (v["schedules"] as? List<Map<String, Any?>> ?: emptyList()).map {
                     Schedule(it["name"] as? String ?: "?", it["kind"] as? String ?: "task", it["every"] as? String ?: "", it["title"] as? String ?: "")
+                },
+                inFlight = (v["in_flight"] as? Map<String, Any?>)?.let {
+                    InFlight(
+                        (it["cap"] as? Number)?.toInt(),
+                        (it["taking_slots"] as? Number)?.toInt() ?: 0,
+                        (it["held"] as? Number)?.toInt() ?: 0,
+                    )
                 },
                 tracker = t?.let {
                     Tracker(
@@ -258,6 +273,11 @@ object SettingsPayload {
     fun disposition(key: String, value: String) = Codec.body(mapOf("proposals" to mapOf(key to value)))
     fun introspection(key: String, value: String) = Codec.body(mapOf("proposals" to mapOf("introspection" to mapOf(key to value))))
     fun cap(key: String, value: Int) = Codec.body(mapOf("proposals" to mapOf(key to value)))
+    /** Is this queued task's activity the daemon's "Held: at the in-flight cap (N)"? */
+    fun isInFlightHold(activity: String) = activity.startsWith("Held: at the in-flight cap")
+
+    /** `{"set": {"max_in_flight": N}}`, or `null` for no cap. */
+    fun inFlightCap(n: Int?) = Codec.body(mapOf("set" to mapOf("max_in_flight" to n)))
     fun schedule(name: String, every: String) = Codec.body(mapOf("schedules" to mapOf(name to mapOf("every" to every))))
     fun tracker(key: String, value: Any) = Codec.body(mapOf("tracker" to mapOf(key to value)))
 

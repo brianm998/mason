@@ -602,7 +602,9 @@ max_jobs = 6
 ```
 
 `max_jobs` of a node can also be changed without editing the file: `mason node set NAME max_jobs N`,
-or the stepper on the node's row in the Swift monitor (owner only; 1 to 64). It writes `[nodes.NAME]`
+or the menu in the upper-right corner of the node's host card on Home in the Swift monitor (owner only;
+1 to 64). `mason node set NAME max_other_cpu_pct N` (1 to 100) and `max_swap_used_gb N` (0 to 100000) do
+the same for the two ceilings, with the same backup and "was/now" answer. It writes `[nodes.NAME]`
 (a backup `daemon.toml.<ms>.bak` is left beside the file) and the node takes it from the next poll.
 Lowering it below the jobs running stops none of them; new jobs wait. A node uses the strictest value
 of its coordinators, and the answer says when another coordinator holds it lower.
