@@ -11,6 +11,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
   cat site/pick.js
   echo "var MasonPick = (typeof module !== 'undefined' && module.exports) ? module.exports : globalThis.MasonPick;"
   printf 'var FIXTURE = '; cat site/test/fixture.json; echo ';'
+  printf 'var FIXTURE_BUILD = '; cat site/test/fixture-build.json; echo ';'
   cat site/test/pick.test.js
 } > "$tmp/run.js"
 if [ -z "${PICK_FORCE_JSC:-}" ] && command -v node >/dev/null; then node "$tmp/run.js" | tee "$tmp/out"

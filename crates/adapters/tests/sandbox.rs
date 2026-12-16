@@ -14,6 +14,7 @@ fn policy(kind: SandboxKind) -> SandboxPolicy {
         state_dir: "/work/state".into(),
         extra: vec![],
         network: NetworkPolicy::Open,
+        ..Default::default()
     }
 }
 
@@ -237,4 +238,136 @@ fn sandbox_exec_really_confines_the_network_when_it_is_installed() {
     );
     other.1.set_nonblocking(true).unwrap();
     assert!(other.1.accept().is_err(), "the other port was reached");
+}
+
+fn reading(kind: SandboxKind) -> SandboxPolicy {
+    SandboxPolicy {
+        deny_read: vec!["/data".into(), "/home/o/.ssh".into()],
+        allow_read: vec!["/data/w/t1".into()],
+        ..policy(kind)
+    }
+}
+
+#[test]
+fn the_sandbox_exec_profile_denies_reads_then_allows_carve_outs() {
+    let p = sandbox_exec_profile(&reading(SandboxKind::SandboxExec)).unwrap();
+    let last_deny = p.rfind("(deny file-read*").expect("a read denial");
+    let first_allow = p.find("(allow file-read*").expect("a carve-out");
+    assert!(last_deny < first_allow, "the later rule wins: {p}");
+    assert!(p.contains("(deny file-read* (subpath \"/data\"))"), "{p}");
+    assert!(
+        p.contains("(deny file-read* (subpath \"/home/o/.ssh\"))"),
+        "{p}"
+    );
+    assert!(
+        p.contains("(allow file-read* (subpath \"/data/w/t1\"))"),
+        "a worktree under the denied data directory is readable: {p}"
+    );
+    // No denial, no read rule at all.
+    let open = sandbox_exec_profile(&policy(SandboxKind::SandboxExec)).unwrap();
+    assert!(!open.contains("file-read"), "{open}");
+    // Quotes and control characters stay contained.
+    let mut q = reading(SandboxKind::SandboxExec);
+    q.deny_read = vec!["/d\") (allow file-read* (subpath \"/".into()];
+    assert!(sandbox_exec_profile(&q).unwrap().contains("\\\""));
+    q.deny_read = vec!["/d\n(allow default)".into()];
+    assert!(sandbox_exec_profile(&q).is_err());
+}
+
+#[test]
+fn bwrap_args_tmpfs_before_rebinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let denied = dir.path().join("data");
+    let keep = denied.join("w");
+    std::fs::create_dir_all(&keep).unwrap();
+    let mut p = policy(SandboxKind::Bubblewrap);
+    p.deny_read = vec![denied.clone(), dir.path().join("absent")];
+    p.allow_read = vec![keep.clone()];
+    let a = bwrap_args(&p).join(" ");
+    let tmpfs = a
+        .find(&format!("--tmpfs {}", denied.display()))
+        .expect("tmpfs");
+    let bind = a
+        .find(&format!("--ro-bind {0} {0}", keep.display()))
+        .expect("re-bind");
+    assert!(tmpfs < bind, "{a}");
+    assert!(!a.contains("absent"), "a missing path is skipped: {a}");
+}
+
+#[test]
+fn default_deny_lists_secrets_and_carves_out_the_step() {
+    let home = Path::new("/Users/o");
+    let d = default_deny(
+        home,
+        Path::new("/data"),
+        Path::new("/Users/o/.config/mason"),
+        &[PathBuf::from("/git/other")],
+    );
+    for want in [
+        "/Users/o/.ssh",
+        "/Users/o/.config/gh",
+        "/Users/o/.aws",
+        "/Users/o/.gnupg",
+        "/Users/o/Library/Keychains",
+        "/Users/o/.netrc",
+        "/Users/o/.git-credentials",
+        "/data",
+        "/Users/o/.config/mason",
+        "/git/other",
+    ] {
+        assert!(d.contains(&PathBuf::from(want)), "{want} in {d:?}");
+    }
+    let c = step_carve_outs(
+        Path::new("/data/w/1"),
+        Path::new("/data/s/1.sock"),
+        Path::new("/data/a/1"),
+        Path::new("/data/c/1"),
+        Path::new("/git/p/.git"),
+        Path::new("/Users/o/.config/mason/bin/mason"),
+    );
+    assert_eq!(c.len(), 6);
+    assert!(c.contains(&PathBuf::from("/Users/o/.config/mason/bin/mason")));
+}
+
+#[test]
+fn wrap_argv_puts_the_sandbox_first_and_none_changes_nothing() {
+    let argv = vec!["sh".to_string(), "-c".into(), "true".into()];
+    assert_eq!(
+        wrap_argv(argv.clone(), &policy(SandboxKind::None)).unwrap(),
+        argv
+    );
+    let w = wrap_argv(argv.clone(), &policy(SandboxKind::SandboxExec)).unwrap();
+    assert_eq!((w[0].as_str(), w[1].as_str()), ("sandbox-exec", "-p"));
+    assert_eq!(&w[3..], argv.as_slice());
+    assert!(wrap_argv(argv, &allowlist(SandboxKind::Bubblewrap)).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_denied_file_cannot_be_read_and_the_worktree_can() {
+    if !available(SandboxKind::SandboxExec) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = canon(root.path());
+    let home = root.join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_test"), "k").unwrap();
+    let wt = root.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::write(wt.join("file"), "x").unwrap();
+    let mut p = SandboxPolicy::new(SandboxKind::SandboxExec, &wt, &root.join("state"));
+    p.deny_read = default_deny(&home, &root.join("data"), &root.join("cfg"), &[]);
+    p.allow_read = vec![wt.clone()];
+    let run = |f: &Path| {
+        let argv = wrap_argv(vec!["/bin/cat".into(), f.display().to_string()], &p).unwrap();
+        std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!run(&home.join(".ssh/id_test")));
+    assert!(run(&wt.join("file")));
 }

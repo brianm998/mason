@@ -310,7 +310,7 @@ impl Collector {
                 } else {
                     (t.median_ms as f64 * 1000.0 / t.suite_total_ms as f64).round() / 10.0
                 };
-                json!({"project": t.project, "suite": t.suite, "test": t.test,
+                json!({"project": t.project, "suite": t.suite, "test": t.test, "host": t.host,
                        "median_ms": t.median_ms, "runs": t.runs, "share_percent": share})
             })
             .collect();
@@ -893,6 +893,7 @@ mod tests {
                     project: "p".into(),
                     suite: "cargo".into(),
                     test: t.to_string(),
+                    host: "marmot".into(),
                     median_ms: m,
                     runs: 3,
                     suite_total_ms: 10_000,
@@ -936,6 +937,7 @@ mod tests {
         let names: Vec<_> = slow.iter().map(|t| t["test"].as_str().unwrap()).collect();
         assert_eq!(names, ["a", "b", "c"]);
         assert_eq!(slow[0]["median_ms"], 4_000);
+        assert_eq!(slow[0]["host"], "marmot");
         assert_eq!(slow[0]["share_percent"], 40.0);
         assert_eq!(
             v["ledger_runs"],

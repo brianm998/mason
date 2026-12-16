@@ -1,0 +1,72 @@
+{
+ "tag_name": "v0.1.0-7",
+ "published_at": "2026-12-14T12:00:00Z",
+ "html_url": "https://github.com/brianm998/mason/releases/tag/v0.1.0-7",
+ "assets": [
+  {
+   "name": "mason-0.1.0-aarch64-apple-darwin.tar.gz",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason-0.1.0-aarch64-apple-darwin.tar.gz"
+  },
+  {
+   "name": "mason-0.1.0-x86_64-apple-darwin.tar.gz",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason-0.1.0-x86_64-apple-darwin.tar.gz"
+  },
+  {
+   "name": "mason-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason-0.1.0-x86_64-unknown-linux-gnu.tar.gz"
+  },
+  {
+   "name": "mason-0.1.0-aarch64-unknown-linux-gnu.tar.gz",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason-0.1.0-aarch64-unknown-linux-gnu.tar.gz"
+  },
+  {
+   "name": "mason-0.1.0-x86_64-pc-windows-msvc.zip",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason-0.1.0-x86_64-pc-windows-msvc.zip"
+  },
+  {
+   "name": "mason-0.1.0-x86_64-windows-setup.msi",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason-0.1.0-x86_64-windows-setup.msi"
+  },
+  {
+   "name": "mason_0.1.0_amd64.deb",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason_0.1.0_amd64.deb"
+  },
+  {
+   "name": "mason_0.1.0_arm64.deb",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason_0.1.0_arm64.deb"
+  },
+  {
+   "name": "mason-0.1.0-macos.pkg",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason-0.1.0-macos.pkg"
+  },
+  {
+   "name": "MASON-0.1.0-macos.dmg",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/MASON-0.1.0-macos.dmg"
+  },
+  {
+   "name": "mason-monitor_0.1.0_amd64.deb",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/mason-monitor_0.1.0_amd64.deb"
+  },
+  {
+   "name": "MASON-Monitor-0.1.0-windows.msi",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/MASON-Monitor-0.1.0-windows.msi"
+  },
+  {
+   "name": "SHA256SUMS",
+   "size": 1048576,
+   "browser_download_url": "https://github.com/brianm998/mason/releases/download/v0.1.0-7/SHA256SUMS"
+  }
+ ]
+}

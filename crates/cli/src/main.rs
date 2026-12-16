@@ -14,10 +14,11 @@
 //! mason logs <id> [--follow]
 //! mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
 //! mason debt list [--project P] | run <id> | waive <id> --reason R
-//! mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test>
+//! mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
 //! mason test parse <parser> <file> [--min N]
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
 //! mason task land-now <id> | force <id> [--reason R]
+//! mason landing abandon <batch> --reason R
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
 //! mason express on [--project P] [--hours H] --reason R | off | status
@@ -77,6 +78,7 @@ mod resources;
 mod service;
 mod submit;
 mod testing;
+mod tiers;
 
 use client::{CallError, Daemon};
 use serde_json::{json, Value};
@@ -175,7 +177,8 @@ mason: command-line client for the MASON pipeline
                                       --steps-file F: JSON, version N and steps [status done|skipped|changed, note],
                                       what you ran of the option's owner steps (shown under it by `task show`)
   mason task refresh <id>             ask the tracker now (what opening a task does)
-  mason task land-now <id> | force <id> [--reason R]   marks the task and records an override and a debt
+  mason landing close-window --project P   owner only: stop waiting for the batch window; the next group forms now and lands with its tests
+  mason task land-now <id> [--off] | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
                                       | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
@@ -210,7 +213,7 @@ mason: command-line client for the MASON pipeline
                                       and the landing floor still build the change and run the tests it
                                       adds (new #[test] fns, new exit scripts); a red there still stops it
   mason debt list | run <id> | waive <id> --reason R   what was skipped and not yet proven; run one on the base branch, or write it off (owner)
-  mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test>
+  mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
   mason test parse <parser> <file> [--min N]   read a results file the way a suite would, and judge it
   mason prompts eval [--project P] [--step review|diagnose|explore] [--against REV] [--candidate REV]
                                       replay past read-only steps under the prompts of two revisions and grade both
@@ -275,6 +278,7 @@ mason: command-line client for the MASON pipeline
                                       MASON agent session destructive git and rm commands are refused
   mason hook guard                    that refusal alone; MASON registers it for every Claude agent it starts
   mason hook skill --policy <file>    refuse a skill that is not the project's or the owner's; registered the same way
+  mason tiers why <path[::fn]>   which code tier a path is in and the rule that decided it
   mason definition check [FILE] [--project P]
                                       validate a definition (default .mason/mason.toml) and dry-run it;
                                       --project also knows P's approved plugin step types
@@ -317,6 +321,7 @@ mason: command-line client for the MASON pipeline
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue
+  mason landing abandon <batch> --reason R   stop a running batch and queue its tasks again (owner only; no strike, debt or send-back)
   mason self                          MASON on its own repository: limits, and changes held for you
   mason proposals held [drop ID]     proposals a weekly cap refused, kept (seen N times)
   mason proposals [--open] [--json]   what agents noticed: source, severity, route, state
@@ -676,6 +681,7 @@ fn main() {
                 | "testing-pause"
                 | "express"
                 | "nightly-lift"
+                | "abandon"
         )
     });
     if !reads_own {
@@ -712,6 +718,23 @@ fn main() {
         match a.pos().as_deref() {
             Some("filing") => print!("{}", mason_definition::filing::HELP),
             _ => println!("{HELP}"),
+        }
+        return;
+    }
+
+    if cmd == "tiers" {
+        let sub = a.pos().unwrap_or_default();
+        if sub != "why" {
+            die("tiers what? why <path[::fn]>");
+        }
+        let target = a
+            .pos()
+            .unwrap_or_else(|| die("tiers why what? give a path or path::fn"));
+        finish(&a);
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        match tiers::why(&root, &target) {
+            Ok(text) => println!("{text}"),
+            Err(e) => die(&e),
         }
         return;
     }
@@ -1804,6 +1827,9 @@ fn main() {
                     exit(1);
                 }
                 _ => println!("Nothing changed"),
+            }
+            if r["credentials_cleared"].as_bool() == Some(true) {
+                println!("The git-credentials alert for {project} is cleared");
             }
         }
         "definition" => {
@@ -3820,7 +3846,54 @@ fn main() {
             }
             print!("{}", usage_text(&r));
         }
+        "landing" if a.rest.first().map(String::as_str) == Some("abandon") => {
+            a.rest.remove(0);
+            let batch: u64 = a
+                .pos()
+                .and_then(|x| x.trim_start_matches('#').parse().ok())
+                .unwrap_or_else(|| die("usage: mason landing abandon <batch> --reason R"));
+            let reason = a.opt("--reason").unwrap_or_default();
+            if reason.trim().is_empty() {
+                die("usage: mason landing abandon <batch> --reason R (a reason is required)");
+            }
+            std::env::set_var("MASON_REASON", &reason);
+            finish(&a);
+            let r = or_die(d.call(
+                "POST",
+                &format!("/batches/{batch}/abandon"),
+                Some(&json!({"reason": reason})),
+            ));
+            if json_out {
+                return println!("{r:#}");
+            }
+            println!("{}", r["note"].as_str().unwrap_or("abandoned"));
+        }
         "landing" => {
+            let close = a.rest.iter().any(|x| x == "close-window");
+            if close {
+                // Owner only: stop waiting for the batch window; the next group forms now and
+                // lands the normal way (suites, no override, no debt).
+                a.pos();
+                let project = project_of(&mut a);
+                finish(&a);
+                act_as_owner();
+                let r = or_die(d.call(
+                    "POST",
+                    &format!("/projects/{project}/landing/close-window"),
+                    Some(&json!({})),
+                ));
+                if json_out {
+                    return println!("{r:#}");
+                }
+                let tasks: Vec<String> = r["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t.as_u64().map(|t| format!("#{t}")))
+                    .collect();
+                println!("window closed: {} form a batch now", tasks.join(" "));
+                return;
+            }
             finish(&a);
             let r = or_die(d.call("GET", "/landing", None));
             if json_out {
@@ -3919,6 +3992,9 @@ fn main() {
                 // The canonical landing step it is in, and for how long (#2657), or how it ended.
                 if let Some(l) = landing_step_line(b) {
                     println!("    {l}");
+                }
+                for l in landing_step_progress(b) {
+                    println!("      {l}");
                 }
                 // What a promoting batch is doing: merging, re-checking after develop moved,
                 // pushing (#2183).
@@ -4067,7 +4143,7 @@ fn main() {
                 }
                 for x in ledger {
                     println!(
-                        "{} :: {}   known red ({}), fix {}, since {}, last seen {}{}",
+                        "{} :: {}   known red ({}), fix {}, since {}, last seen {}{}{}",
                         x["suite"].as_str().unwrap_or("?"),
                         x["test"].as_str().unwrap_or("?"),
                         x["source"].as_str().unwrap_or("?"),
@@ -4079,7 +4155,12 @@ fn main() {
                         x["note"]
                             .as_str()
                             .filter(|n| !n.is_empty())
-                            .map_or(String::new(), |n| format!("   {n}"))
+                            .map_or(String::new(), |n| format!("   {n}")),
+                        if x["fix_landed"].as_bool().unwrap_or(false) {
+                            "   [fix landed, re-run owed]"
+                        } else {
+                            ""
+                        }
                     );
                 }
                 for x in list {
@@ -4118,6 +4199,18 @@ fn main() {
                     Some(&json!({"suite": suite, "test": test, "owner": owner, "days": days, "reason": reason})),
                 ));
                 println!("Quarantined {suite} :: {test} for {days} day(s), owned by {owner}");
+            }
+            Some("rerun") => {
+                let project = a
+                    .opt("--project")
+                    .unwrap_or_else(|| die("which project? --project P"));
+                finish(&a);
+                let r = or_die(d.call(
+                    "POST",
+                    "/quarantine/rerun",
+                    Some(&json!({"project": project})),
+                ));
+                println!("Started the re-runs of tasks {}", r["started"]);
             }
             Some("remove") => {
                 let suite = a.pos().unwrap_or_else(|| die("which suite?"));
@@ -5283,18 +5376,28 @@ fn main() {
                 "land-now" | "force" => {
                     let id = task_id(&mut a);
                     let reason = a.opt("--reason").unwrap_or_default();
+                    let off = sub == "land-now" && a.flag("--off");
                     std::env::set_var("MASON_REASON", &reason);
                     finish(&a);
-                    let r = or_die(d.call(
-                        "POST",
-                        &format!("/tasks/{id}/{sub}"),
-                        Some(&json!({"reason": reason})),
-                    ));
-                    println!(
-                        "Debt #{} recorded. {}",
-                        r["debt"],
-                        r["note"].as_str().unwrap_or("")
-                    );
+                    if off {
+                        let r = or_die(d.call(
+                            "POST",
+                            &format!("/tasks/{id}/land-now"),
+                            Some(&json!({"off": true})),
+                        ));
+                        println!("{}", r["note"].as_str().unwrap_or(""));
+                    } else {
+                        let r = or_die(d.call(
+                            "POST",
+                            &format!("/tasks/{id}/{sub}"),
+                            Some(&json!({"reason": reason})),
+                        ));
+                        println!(
+                            "Debt #{} recorded. {}",
+                            r["debt"],
+                            r["note"].as_str().unwrap_or("")
+                        );
+                    }
                 }
                 "refresh" => {
                     let id = task_id(&mut a);
@@ -6076,11 +6179,15 @@ fn print_report(r: &serde_json::Value) {
         println!("slowest tests (median run time of the last runs, without the wait for a test world; share of the suite's tests):");
         for t in &slow {
             println!(
-                "  {:>8}  {:>5}%  {}::{}",
+                "  {:>8}  {:>5}%  {}::{}{}",
                 format!("{:.2}s", t["median_ms"].as_f64().unwrap_or(0.0) / 1000.0),
                 t["share_percent"],
                 t["suite"].as_str().unwrap_or(""),
-                t["test"].as_str().unwrap_or("")
+                t["test"].as_str().unwrap_or(""),
+                match t["host"].as_str().unwrap_or("") {
+                    "" => String::new(),
+                    h => format!("  [{h}]"),
+                }
             );
         }
     }
@@ -6524,6 +6631,42 @@ fn landing_step_line(b: &Value) -> Option<String> {
         });
     }
     b["ended"].as_str().map(|e| format!("ended: {e}"))
+}
+
+/// What the current step says about how far along it is (#2658): the figure ("2 of 5 suites"),
+/// its detail line, what it waits for, and the verification round.
+fn landing_step_progress(b: &Value) -> Vec<String> {
+    let step = &b["step"];
+    let mut out = vec![];
+    if let Some(p) = step["progress"].as_object() {
+        let n = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let about = if p.get("approximate").and_then(Value::as_bool) == Some(true) {
+            "~"
+        } else {
+            ""
+        };
+        out.push(format!(
+            "{} of {about}{} {}",
+            n("done"),
+            n("total"),
+            p.get("unit").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    if let Some(d) = step["detail"].as_str().filter(|d| !d.is_empty()) {
+        out.push(d.to_string());
+    }
+    if let Some(w) = step["waiting"].as_str().filter(|w| !w.is_empty()) {
+        out.push(format!("waiting: {w}"));
+    }
+    if let Some(r) = b["verify_round"].as_u64().filter(|r| *r > 0) {
+        let limit = b["round_limit"].as_u64().unwrap_or(0);
+        out.push(if limit > 0 {
+            format!("verification round {r} of at most {limit}")
+        } else {
+            format!("verification round {r}")
+        });
+    }
+    out
 }
 
 fn usage_text(r: &Value) -> String {
@@ -7208,5 +7351,32 @@ mod nightly_lift_text_tests {
             nightly_lift_text("mason", &on, 0),
             "mason: the nightly hold is lifted by o (fix), ends in 2h"
         );
+    }
+}
+
+#[cfg(test)]
+mod landing_progress_tests {
+    use super::*;
+
+    #[test]
+    fn the_step_figure_detail_wait_and_round_print_as_lines() {
+        let b = json!({
+            "step": {
+                "progress": {"done": 2, "total": 5, "unit": "split runs", "approximate": true},
+                "detail": "split run 2 of ~5",
+                "waiting": "",
+            },
+            "verify_round": 1,
+            "round_limit": 9,
+        });
+        assert_eq!(
+            landing_step_progress(&b),
+            [
+                "2 of ~5 split runs",
+                "split run 2 of ~5",
+                "verification round 1 of at most 9"
+            ]
+        );
+        assert!(landing_step_progress(&json!({"step": null})).is_empty());
     }
 }

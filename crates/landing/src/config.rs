@@ -259,6 +259,10 @@ pub struct LandingConfig {
     /// project may carry. Over it landing freezes, and only fix tasks pass, until the count
     /// drops to it or below.
     pub known_red_max: usize,
+    /// `ledger_rerun_grace` (#2978): how long after a known-red entry's fix landed its re-run may
+    /// stay owed before the entry stops counting toward `known_red_max` (a failing re-run puts
+    /// it back at once). Default 2 hours.
+    pub ledger_rerun_grace: Duration,
     /// `testing_pause_hint = { tasks = 30, oldest_h = 4, batch_min = 60 }` (#2814): when the
     /// landing view offers the owner a testing pause. Any one threshold tripped offers it.
     pub testing_pause_hint: TestingPauseHint,
@@ -326,6 +330,7 @@ impl Default for LandingConfig {
             narrow_past_red: false,
             llm_blame: false,
             known_red_max: DEFAULT_KNOWN_RED_MAX,
+            ledger_rerun_grace: Duration::from_secs(2 * 3600),
             testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
             predict_jobs: DEFAULT_PREDICT_JOBS,
@@ -455,6 +460,7 @@ pub const TOP: &[&str] = &[
     "narrow_past_red",
     "llm_blame",
     "known_red_max",
+    "ledger_rerun_grace",
     "testing_pause_hint",
     "verify",
     "plan",
@@ -536,6 +542,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "request_full_test" => match v.as_bool() {
                 Some(b) => c.request_full_test = b,
                 None => p.push("request_full_test: must be true or false".into()),
+            },
+            "ledger_rerun_grace" => match v.as_str().and_then(parse_duration) {
+                Some(d) => c.ledger_rerun_grace = d,
+                None => p.push("ledger_rerun_grace: must be a duration like \"2h\"".into()),
             },
             "known_red_max" => match v.as_integer() {
                 Some(n) if (1..=10_000).contains(&n) => c.known_red_max = n as usize,
@@ -635,9 +645,11 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             "sorted_lines" => c.resolve.sorted_lines = g,
                             "append_lines" => c.resolve.append_lines = g,
                             "sorted_rows" => c.resolve.sorted_rows = g,
+                            "generated_lists" => c.resolve.generated_lists = g,
                             "json_union" => c.json_union.extend(g),
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
+                                 generated_lists (a list built from the directory), \
                                  sorted_lines, append_lines, sorted_rows, json_union, max_deferrals, \
                                  parallel"
                             )),

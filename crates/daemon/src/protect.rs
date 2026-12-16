@@ -71,6 +71,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: the test sharder and the scripts the suites run (test-shard.py, test-parallel.py)",
     ),
     ("scripts/lib/**", "gates: helpers the gate scripts source"),
+    (
+        "docs/config/census*",
+        "gates: the config and variable census (census.tsv) and its baseline; a new row needs a reason a typed default cannot cover",
+    ),
     // release trust: what runs with the signing secrets
     (
         "scripts/package/**",
@@ -1847,6 +1851,9 @@ mod tests {
             "CLAUDE.md",
             "crates/daemon/src/protect/timing.rs",
             "crates/daemon/src/suites/base_red.rs",
+            "crates/daemon/src/suites/mod.rs",
+            "crates/daemon/src/suites/judge.rs",
+            "crates/daemon/src/suites/judge/base_red.rs",
         ] {
             assert!(
                 protected_because(p, &[]).is_some(),

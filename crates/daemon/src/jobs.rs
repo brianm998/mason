@@ -1578,6 +1578,14 @@ fn acquire_needs_as(
     if d.is_shutting_down() {
         return Err(crate::sched::Cancelled);
     }
+    // A step found again after a restart whose command still runs under its host: the units
+    // the daemon counted for that host are this step's lease now, not a second request
+    // beside them (#2399). A host that ended meanwhile is not found: the step asks as usual.
+    if recovering(c) && !beside {
+        if let Some(l) = d.broker.take_over_host(c.task, c.run.0, &needs, rank) {
+            return Ok(l);
+        }
+    }
     let mut waited = false;
     let asked = needs.clone();
     let mut on_wait = |why: &str| {
@@ -2271,16 +2279,42 @@ fn run_shell_env(
     timeout: Duration,
     env: &[(String, String)],
 ) -> (bool, String) {
+    match run_group(cmd, cwd, timeout, env) {
+        Ok((ok, text, _)) => (ok, tail(&text, 40)),
+        Err(e) => (false, e),
+    }
+}
+
+/// Like [`run_shell`], but returns the whole capture (the last `TAIL_WINDOW` bytes) and
+/// reports a timeout as an error. The command runs in its own process group and the group is
+/// killed on timeout, so nothing it started outlives the call.
+pub fn run_shell_full(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Result<(bool, String), String> {
+    match run_group(cmd, cwd, timeout, env)? {
+        (_, _, true) => Err(format!("timed out after {}s", timeout.as_secs())),
+        (ok, text, false) => Ok((ok, text)),
+    }
+}
+
+/// Run `cmd` as a process group leader; kill the group at `timeout`. `(exited 0, output,
+/// timed out)`.
+fn run_group(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Result<(bool, String, bool), String> {
     let out = tempfile_path();
     let file = match std::fs::File::create(&out) {
         Ok(f) => f,
-        Err(e) => return (false, format!("cannot capture output: {e}")),
+        Err(e) => return Err(format!("cannot capture output: {e}")),
     };
     let err = file.try_clone();
-    let mut command = match mason_platform::shell::shell_command(cmd) {
-        Ok(c) => c,
-        Err(e) => return (false, e),
-    };
+    let mut command = mason_platform::shell::shell_command(cmd)?;
     command
         .current_dir(cwd)
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -2289,9 +2323,11 @@ fn run_shell_env(
         .stderr(err.map_or_else(|_| Stdio::null(), Stdio::from));
     let child = mason_platform::process::spawn_group(&mut command);
     let Ok(mut child) = child else {
-        return (false, "could not start the command".into());
+        let _ = std::fs::remove_file(&out);
+        return Err("could not start the command".into());
     };
     let end = Instant::now() + timeout;
+    let mut timed_out = false;
     let ok = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st.success(),
@@ -2301,6 +2337,7 @@ fn run_shell_env(
                     mason_platform::process::Signal::Kill,
                 );
                 let _ = child.wait();
+                timed_out = true;
                 break false;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
@@ -2309,7 +2346,7 @@ fn run_shell_env(
     };
     let text = read_tail_lossy(&out).unwrap_or_default();
     let _ = std::fs::remove_file(&out);
-    (ok, tail(&text, 40))
+    Ok((ok, text, timed_out))
 }
 
 fn tempfile_path() -> PathBuf {
@@ -2403,6 +2440,10 @@ pub fn tail(text: &str, lines: usize) -> String {
 /// on stdout means skip exploring. Anything else, or any failure, means explore.
 /// Run `cmd` with `input` on stdin; its stdout if it succeeds within 30 s.
 pub fn run_filter(cmd: &str, input: &str) -> Option<String> {
+    run_filter_within(cmd, input, Duration::from_secs(30))
+}
+
+fn run_filter_within(cmd: &str, input: &str, limit: Duration) -> Option<String> {
     use std::io::{Read, Write};
     let mut child = mason_platform::shell::shell_command(cmd)
         .ok()?
@@ -2411,8 +2452,12 @@ pub fn run_filter(cmd: &str, input: &str) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // Written on its own thread: a filter that never reads must not hold us before the timeout.
     if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(input.as_bytes());
+        let data = input.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+        });
     }
     let (tx, rx) = std::sync::mpsc::channel();
     if let Some(mut so) = child.stdout.take() {
@@ -2422,7 +2467,7 @@ pub fn run_filter(cmd: &str, input: &str) -> Option<String> {
             let _ = tx.send(s);
         });
     }
-    let out = match rx.recv_timeout(Duration::from_secs(30)) {
+    let out = match rx.recv_timeout(limit) {
         Ok(s) => s,
         Err(_) => {
             let _ = child.kill();
@@ -2433,6 +2478,10 @@ pub fn run_filter(cmd: &str, input: &str) -> Option<String> {
 }
 
 pub fn classify(cmd: &str, body: &str) -> bool {
+    classify_within(cmd, body, Duration::from_secs(30))
+}
+
+fn classify_within(cmd: &str, body: &str, limit: Duration) -> bool {
     use std::io::{Read, Write};
     let Some(mut child) = mason_platform::shell::shell_command(cmd)
         .ok()
@@ -2446,8 +2495,12 @@ pub fn classify(cmd: &str, body: &str) -> bool {
     else {
         return false;
     };
+    // Written on its own thread: a filter that never reads must not hold us before the timeout.
     if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(body.as_bytes());
+        let data = body.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+        });
     }
     let mut out = String::new();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2458,7 +2511,7 @@ pub fn classify(cmd: &str, body: &str) -> bool {
             let _ = tx.send(s);
         });
     }
-    match rx.recv_timeout(Duration::from_secs(30)) {
+    match rx.recv_timeout(limit) {
         Ok(s) => out = s,
         Err(_) => {
             let _ = child.kill();
@@ -3408,6 +3461,8 @@ impl TestChecks {
                 stop: Some(self.slots.run_over(gen)),
                 place: None,
                 global: false,
+                // The submit gate and the test step decide by a run of their own.
+                reuse_delivered: !scope.fresh && !gating,
             }
         };
         let exit_runs = sels
@@ -3532,9 +3587,33 @@ impl TestChecks {
                         continue;
                     }
                 }
+                // Where the check has no short list of its own (full, fast track, a kind, unknown
+                // branch files) the suite keeps the runner's selection; the same selection is made
+                // here first, so an empty one is not dispatched and a short one gets only the
+                // shards it needs (decision 2753). A decision error keeps the old behaviour.
+                let mut coord_exits: Option<Vec<String>> = None;
+                if exit_suite
+                    && check_exits.is_none()
+                    && !suite.command.starts_with("MASON_EXIT_ONLY=")
+                {
+                    let map = crate::exitcov::load_fresh(crate::exitcov::now_secs());
+                    if let Ok(csel) =
+                        crate::exitcov::decide_local(&self.wt, &dev.base_ref, map.as_ref())
+                    {
+                        match exit_check_plan(&csel) {
+                            ExitCheckPlan::Skip => {
+                                lines.push(format!("{name}: {EXIT_NO_SCRIPT}"));
+                                continue;
+                            }
+                            ExitCheckPlan::Run(v) if !whole && !light => coord_exits = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
                 let mut exit_handled = false;
-                let exit_picked: Option<Vec<String>> =
-                    check_mine.map(|s| s.picked.keys().cloned().collect());
+                let exit_picked: Option<Vec<String>> = check_mine
+                    .map(|s| s.picked.keys().cloned().collect())
+                    .or(coord_exits);
                 if let (Some(g), Some(d), Some(now)) = (&from_green, &delta, &now_tree) {
                     let impact = delta_impact(d.clone(), &g.tree, now);
                     let selected = crate::suites::plan_impact(
@@ -4202,6 +4281,26 @@ impl TestChecks {
                         ..PartOut::default()
                     };
                 }
+                if let Ok(crate::hostedcheck::CheckOutcome {
+                    reused: Some(r), ..
+                }) = &res
+                {
+                    lines.push(format!(
+                        "{name}: same tree and command as the check you ran at {} (run {r}): its \
+                         result is shown again, nothing was run. Pass fresh: true to run it again.",
+                        std::fs::metadata(self.log_dir.join(format!("{r}.log")))
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map_or_else(
+                                || "an earlier call".to_string(),
+                                |d| {
+                                    let s = d.as_secs() % 86400;
+                                    format!("{:02}:{:02}:{:02} UTC", s / 3600, s / 60 % 60, s % 60)
+                                }
+                            )
+                    ));
+                }
                 // A red build inside the run reads as the separate build did.
                 if let (Some(_), Ok(o)) = (&folded, &res) {
                     if !o.passed && o.phase.as_deref() == Some("build") {
@@ -4746,6 +4845,8 @@ fn light_exit_command(command: &str, exits: &[String]) -> String {
 /// Gives the shard command the same prefix and keeps the suite's shards, so the check goes out
 /// as one job per shard and not as one whole run (#1542). False when the suite has no split.
 fn keep_exit_split(suite: &mut mason_testing::Suite, exits: &[String]) -> bool {
+    // One shard per script, never more than the suite has (decision 2753).
+    suite.shards = crate::suites::exit_shards(suite.shards, exits.len());
     if suite.shards <= 1 {
         return false;
     }
@@ -4755,6 +4856,30 @@ fn keep_exit_split(suite: &mut mason_testing::Suite, exits: &[String]) -> bool {
             true
         }
         None => false,
+    }
+}
+
+/// What the daemon says when a check's exit selection is empty and nothing is dispatched.
+const EXIT_NO_SCRIPT: &str = "exit-scripts: no script selected, not run";
+
+/// What a check does with the exit scripts the daemon selects for it on the coordinator.
+#[derive(Debug, PartialEq, Eq)]
+enum ExitCheckPlan {
+    /// No script: the suite is not dispatched ("not selected", no evidence, no green).
+    Skip,
+    /// Every script runs: the runner keeps its own selection.
+    Whole,
+    /// Exactly these scripts.
+    Run(Vec<String>),
+}
+
+fn exit_check_plan(sel: &crate::exitcov::Selection) -> ExitCheckPlan {
+    if sel.all.is_some() {
+        ExitCheckPlan::Whole
+    } else if sel.picked.is_empty() {
+        ExitCheckPlan::Skip
+    } else {
+        ExitCheckPlan::Run(sel.picked.keys().cloned().collect())
     }
 }
 
@@ -5269,6 +5394,7 @@ impl TestChecks {
                 stop: Some(self.slots.run_over(0)),
                 place: None,
                 global: true,
+                reuse_delivered: false,
             }
         };
         let merges = self.merges();
@@ -6505,6 +6631,41 @@ pub(crate) fn session_agent_in<'a>(
     (agent, eff)
 }
 
+/// Drop the model of `res` that names another provider's model (task 2961). A model from the
+/// definition, a step, the project or the overlay names a model of the project's preferred
+/// provider, so it goes when the step runs on another provider's account; an owner's (runtime
+/// or task) model goes when its name belongs to another provider's family. The mapping of the
+/// step's provider decides then. Returns the note for the launch row's `model_from`.
+pub(crate) fn drop_foreign_model(
+    res: &mason_definition::layers::Resolved,
+    preferred: Provider,
+    step: Provider,
+) -> (mason_definition::layers::Resolved, Option<String>) {
+    use mason_definition::layers::Source;
+    let Some(a) = &res.model else {
+        return (res.clone(), None);
+    };
+    let owner = matches!(a.source, Source::Runtime { .. } | Source::Task);
+    let family = mason_adapter_api::foreign_model(step.name(), &a.value);
+    let drop = if owner {
+        family.is_some()
+    } else {
+        preferred != step
+    };
+    if !drop {
+        return (res.clone(), None);
+    }
+    let names = family.unwrap_or_else(|| preferred.name());
+    let note = format!(
+        "{} names a {names} model; {} used its mapping",
+        a.value,
+        step.name()
+    );
+    let mut out = res.clone();
+    out.model = None;
+    (out, Some(note))
+}
+
 /// [`session_agent_for`] for a step's context.
 pub(crate) fn session_agent(c: &Ctx) -> (crate::config::AgentCfg, crate::tiermap::Effective) {
     session_agent_for(&c.d, &c.project)
@@ -6881,6 +7042,7 @@ fn agent_job(c: &Ctx) {
         StepKind::Chat => "chat",
         StepKind::Health => "health",
         StepKind::Triage => "triage",
+        StepKind::TrustReview => "triage",
         StepKind::Critique => "critique",
         StepKind::Steps | StepKind::PipelineReview => "chat",
         StepKind::Refine => "refine",
@@ -6994,6 +7156,7 @@ fn agent_job(c: &Ctx) {
             | StepKind::Chat
             | StepKind::Health
             | StepKind::Triage
+            | StepKind::TrustReview
             | StepKind::Critique
             | StepKind::Refine
             | StepKind::Judge
@@ -7598,7 +7761,12 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     for p in &eff.problems {
         tracing::warn!(project = %c.project.id, "{p}");
     }
-    let mut launched = mason_definition::tiers::launch(&c.res, &eff.mapping, &agent.ladder);
+    let (res, foreign_note) = drop_foreign_model(&c.res, c.project.agent().provider, step_provider);
+    let mut launched = mason_definition::tiers::launch(&res, &eff.mapping, &agent.ladder);
+    if let Some(n) = foreign_note {
+        tracing::warn!(task = c.task.0, "{n}");
+        launched.model_from = n;
+    }
     if review_task {
         crate::review::pin_effort(&c.d, c.task, &c.step.name, &mut launched);
     }
@@ -7614,7 +7782,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // The account's own model and endpoint (task 1631): the model unless something
     // (a step, the project, the task) names one outright.
     if let Some(a) = c.d.accounts.iter().find(|a| a.name == c.project.account) {
-        if c.res.model.is_none() {
+        if res.model.is_none() {
             if let Some(m) = &a.model {
                 spec.model = Some(m.clone());
             } else if a.is_node_model() {
@@ -8250,8 +8418,17 @@ fn settle_holds(
             return None;
         }
         c.d.provider_waits.end(c.task.0);
-        rec.write(c, "resume", spec);
-        report = runner.resume(report, hold_note(), spec.clone(), contract);
+        // No session id (an auth or credits failure printed only to stderr): there is nothing
+        // to resume, so the step starts fresh, as `settle_all` does.
+        if report.session_id.is_none() {
+            record_usage(c, spec, &report);
+            rec.write(c, "launch", spec);
+            contract.clear_pending();
+            report = runner.run(spec.clone(), contract);
+        } else {
+            rec.write(c, "resume", spec);
+            report = runner.resume(report, hold_note(), spec.clone(), contract);
+        }
     }
     crate::holds::session_ended(&c.d, &c.project.account, c.task.0, false);
     Some(report)
@@ -8321,6 +8498,37 @@ const MAX_SIGNALED_RETRIES: usize = 3;
 fn cli_was_signaled(detail: &str) -> bool {
     detail.contains("the CLI exited with status 143 and no result")
         || detail.contains("the CLI exited with status 137 and no result")
+        || detail.contains("the CLI was killed and gave no result")
+}
+
+/// The failure cause of an agent crash, from its detail. A killed or silent CLI and a lost
+/// event stream are not the code's: they end as "no result" or a lost host, which are retried
+/// (the 2026-12-15 audit: an unknown never ends as a red charged to the change).
+fn crash_cause(detail: &str) -> FailCause {
+    if detail.contains(mason_core::AGENT_UNREACHABLE) {
+        FailCause::ApiUnreachable
+    } else if (detail.starts_with("the CLI exited with status") && detail.contains("and no result"))
+        || detail.starts_with("the CLI was killed and gave no result")
+    {
+        FailCause::NoResult
+    } else if detail.contains("stream ended without Finished")
+        || detail.contains("event stream lost")
+    {
+        FailCause::HostLost
+    } else {
+        FailCause::AgentError
+    }
+}
+
+/// The prompt of a fresh session that carries on after the conversation outgrew the context.
+fn overflow_brief(prompt: &str, changed: &str) -> String {
+    format!(
+        "{prompt}\n\n## Continuing in a new session\n\nYour earlier session grew past the \
+         model's context window, so this session carries on from here with an empty \
+         conversation. Everything you committed is in the worktree.\n\nWhat was changed (`git \
+         log` and `git status` of the worktree):\n{changed}\n\nCarry on: finish what is \
+         left, keeping your reads short, and submit when the change is complete."
+    )
 }
 
 /// Holds, then lost hosts, until the step has an end that is neither. A lost host
@@ -8354,6 +8562,7 @@ fn settle_all(
     let mut report = settle_holds(c, runner, first, spec, contract, rec)?;
     let mut resumed = false;
     let mut fresh_after_gone = false;
+    let mut overflowed = false;
     let mut silent = false;
     let mut signaled_retries = 0usize;
     // How long this step run has waited for its API to be reachable, in all (#1257).
@@ -8465,6 +8674,24 @@ fn settle_all(
                 if resumed && !fresh_after_gone && transcript_gone(detail) =>
             {
                 fresh_after_gone = true;
+                true
+            }
+            StepEnd::Failed(FailReason::Crash { detail })
+                if !overflowed && detail.starts_with(mason_adapters::claude::CONTEXT_OVERFLOW) =>
+            {
+                // The conversation is too long to go on: a new session with a brief, once.
+                overflowed = true;
+                let changed = git::run(
+                    &c.wt,
+                    &[
+                        "log",
+                        "--oneline",
+                        &format!("{}..HEAD", c.project.base_ref()),
+                    ],
+                )
+                .unwrap_or_default()
+                    + &git::run(&c.wt, &["status", "--short"]).unwrap_or_default();
+                brief = Some(overflow_brief(&spec.prompt, &changed));
                 true
             }
             StepEnd::Failed(FailReason::Crash { detail })
@@ -8843,13 +9070,7 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     (r, FailCause::Timeout { queue_pct: pct })
                 }
                 FailReason::Crash { detail } => {
-                    let cause = if detail.contains(mason_core::AGENT_UNREACHABLE) {
-                        FailCause::ApiUnreachable
-                    } else if detail.starts_with("the CLI exited with status") && detail.contains("and no result") {
-                        FailCause::NoResult
-                    } else {
-                        FailCause::AgentError
-                    };
+                    let cause = crash_cause(&detail);
                     (format!("the agent failed: {detail}"), cause)
                 }
                 // Restarted until it could not be (see `settle_all`); the text names the losses.
@@ -9480,6 +9701,7 @@ fn placed_spec(
         })),
         place: Some((Some(c.task), Box::new(placed_suite(c)))),
         global: false,
+        reuse_delivered: false,
     }
 }
 
@@ -9706,6 +9928,47 @@ pub(crate) fn pty_wrap(pty: bool, cmd: &str) -> String {
     }
 }
 
+/// Stop the host in `hdir` when its command has run `limit` (minutes the shed held it stopped
+/// are not charged), unless `done` is set first. The host's own start is the origin, so it
+/// does not matter when this is called, nor by whom: a recovered host's watchdog starts before
+/// its job has a lease (#2399), and the job's own sees the host already stopped.
+pub(crate) fn watch_limit(hdir: &Path, limit: Duration, done: Arc<AtomicBool>) {
+    let hdir = hdir.to_path_buf();
+    std::thread::spawn(move || {
+        let mut end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
+        let mut credited = mason_step_host::registry::paused_ms(&hdir);
+        loop {
+            let mut naps = 0u32;
+            while Instant::now() < end {
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                naps += 1;
+                // A host that ended or was lost needs no stopping.
+                if naps >= 50
+                    && !matches!(
+                        mason_step_host::registry::status_of(&hdir),
+                        Ok(s) if s.state == mason_step_host::registry::HostState::Running
+                    )
+                {
+                    return;
+                }
+                if naps >= 50 {
+                    naps = 0;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // Minutes the shed held the command stopped for heat are not charged.
+            let more = mason_step_host::registry::new_pause_credit(&hdir, &mut credited);
+            if more.is_zero() {
+                break;
+            }
+            end += more;
+        }
+        mason_step_host::client::stop_or_reap(&hdir, 1000, "daemon");
+    });
+}
+
 /// One run of the command on host number `host` (0 the first, 1 the fresh one),
 /// or collect the run a restarted daemon finds already started.
 fn run_command_on(
@@ -9762,8 +10025,14 @@ fn run_command_on(
                 pty_wrap(c.step.pty, cmd),
             ],
             cwd: Some(c.wt.clone()),
-            env,
-            clear_env: false,
+            // Built from an allow-list: no `SSH_AUTH_SOCK` or token of the daemon's (s2923).
+            env: crate::runenv::from_process(
+                &env,
+                &crate::runenv::needs_of_suites(
+                    c.step.suites.iter().filter_map(|n| c.def.testing.suite(n)),
+                ),
+            ),
+            clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: c.d.cfg.heartbeat,
@@ -9786,31 +10055,22 @@ fn run_command_on(
         if let Err(e) = started {
             return Err(format!("cannot start the command: {e}").into());
         }
+        // What the command holds, so a daemon that starts while it runs counts it and hands
+        // it to this step again (#2399).
+        crate::hostholds::write(&crate::hostholds::HostHold {
+            dir: dir.clone(),
+            label: format!("#{} {}", c.task.0, c.step.name),
+            uses: held.clone(),
+            task: Some(c.task.0),
+            run: Some(c.run.0),
+            step: Some(c.step.name.clone()),
+            limit_s: Some(limit.as_secs()),
+            ..Default::default()
+        });
     }
     // Stop the run if it takes too long.
     let done = Arc::new(AtomicBool::new(false));
-    {
-        let (done, hdir) = (done.clone(), dir.clone());
-        std::thread::spawn(move || {
-            let mut end = Instant::now() + mason_step_host::registry::remaining_limit(limit, &hdir);
-            let mut credited = mason_step_host::registry::paused_ms(&hdir);
-            loop {
-                while Instant::now() < end {
-                    if done.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                // Minutes the shed held the command stopped for heat are not charged.
-                let more = mason_step_host::registry::new_pause_credit(&hdir, &mut credited);
-                if more.is_zero() {
-                    break;
-                }
-                end += more;
-            }
-            mason_step_host::client::stop_or_reap(&hdir, 1000, "daemon");
-        });
-    }
+    watch_limit(&dir, limit, done.clone());
     let name = format!("{suffix}-r{}{}{hsuf}", c.run.0, again(k));
     let log = c.task_dir().join(format!("{name}.log"));
     // Silence, judged on the whole tree: continue what is stopped, kill what is stuck.
@@ -10233,7 +10493,75 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_definition_model_of_the_preferred_provider_is_dropped_on_another_providers_account() {
+        use mason_definition::layers::{Attr, Resolved, Source};
+        let res = Resolved {
+            model: Some(Attr {
+                value: "sonnet".into(),
+                source: Source::Project,
+            }),
+            ..Default::default()
+        };
+        let (out, note) = super::drop_foreign_model(
+            &res,
+            crate::config::Provider::Claude,
+            crate::config::Provider::Codex,
+        );
+        assert!(out.model.is_none());
+        assert_eq!(
+            note.as_deref(),
+            Some("sonnet names a claude model; codex used its mapping")
+        );
+        // On the preferred provider's own account it stays.
+        let (out, note) = super::drop_foreign_model(
+            &res,
+            crate::config::Provider::Claude,
+            crate::config::Provider::Claude,
+        );
+        assert_eq!(out.model.as_ref().map(|a| a.value.as_str()), Some("sonnet"));
+        assert!(note.is_none());
+    }
+
+    #[test]
+    fn an_owner_model_override_of_another_provider_is_dropped_with_a_note() {
+        use mason_definition::layers::{Attr, Resolved, Source};
+        let res = |m: &str| Resolved {
+            model: Some(Attr {
+                value: m.into(),
+                source: Source::Task,
+            }),
+            ..Default::default()
+        };
+        let (out, note) = super::drop_foreign_model(
+            &res("opus"),
+            crate::config::Provider::Codex,
+            crate::config::Provider::Codex,
+        );
+        assert!(out.model.is_none());
+        assert!(note.unwrap().contains("opus names a claude model"));
+        // The step provider's own name, or one in neither family, stays.
+        for m in ["gpt-5-codex", "my-local-model"] {
+            let (out, note) = super::drop_foreign_model(
+                &res(m),
+                crate::config::Provider::Claude,
+                crate::config::Provider::Codex,
+            );
+            assert_eq!(out.model.as_ref().map(|a| a.value.as_str()), Some(m));
+            assert!(note.is_none());
+        }
+    }
+
     use mason_core::{State, StepOutcome, StepRun, StepRunId, TaskId, Timestamp};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_filter_that_never_reads_ends_at_the_timeout() {
+        let big = "x".repeat(8 << 20);
+        let lim = std::time::Duration::from_millis(500);
+        assert_eq!(super::run_filter_within("sleep 30", &big, lim), None);
+        assert!(!super::classify_within("sleep 30", &big, lim));
+    }
 
     #[test]
     fn a_fast_track_exit_check_names_only_the_scripts_the_change_adds() {
@@ -10260,10 +10588,8 @@ mod tests {
             "MASON_EXIT_SHARD=$MASON_SHARD/$MASON_SHARDS bash scripts/run-changed-exit-scripts.sh"
                 .into(),
         );
-        assert!(super::keep_exit_split(
-            &mut suite,
-            &["scripts/exit/s1.sh".into()]
-        ));
+        let five: Vec<String> = (0..5).map(|i| format!("scripts/exit/s{i}.sh")).collect();
+        assert!(super::keep_exit_split(&mut suite, &five));
         assert_eq!(suite.shards, 4);
         assert!(suite
             .shard_command
@@ -10275,6 +10601,43 @@ mod tests {
             &mut whole,
             &["scripts/exit/s1.sh".into()]
         ));
+    }
+
+    #[test]
+    fn an_exit_split_has_one_shard_per_script() {
+        let mut suite = mason_testing::Suite::new(
+            "exit-scripts",
+            "bash scripts/run-changed-exit-scripts.sh",
+            mason_testing::ParserKind::Regex,
+        );
+        suite.shards = 4;
+        suite.shard_command = Some("bash scripts/run-changed-exit-scripts.sh".into());
+        assert!(!super::keep_exit_split(
+            &mut suite,
+            &["scripts/exit/s1.sh".into()]
+        ));
+        assert_eq!(suite.shards, 1);
+        let five: Vec<String> = (0..5).map(|i| format!("scripts/exit/s{i}.sh")).collect();
+        suite.shards = 4;
+        assert!(super::keep_exit_split(&mut suite, &five));
+        assert_eq!(suite.shards, 4);
+    }
+
+    #[test]
+    fn an_exit_check_plan_skips_only_an_empty_selection() {
+        use super::ExitCheckPlan;
+        let mut sel = crate::exitcov::Selection::default();
+        assert_eq!(super::exit_check_plan(&sel), ExitCheckPlan::Skip);
+        sel.picked.insert("scripts/exit/s1.sh".into(), "why".into());
+        assert_eq!(
+            super::exit_check_plan(&sel),
+            ExitCheckPlan::Run(vec!["scripts/exit/s1.sh".into()])
+        );
+        let all = crate::exitcov::Selection {
+            all: Some("map missing".into()),
+            ..Default::default()
+        };
+        assert_eq!(super::exit_check_plan(&all), ExitCheckPlan::Whole);
     }
 
     /// A world with one task's runs: `(name, outcome)` in order, ids from 1.
@@ -11040,6 +11403,45 @@ mod tests {
         assert!(!left, "the command outlived its stopped run");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_full_kills_the_whole_group_on_timeout() {
+        let dir = std::env::temp_dir().join(format!("mason-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = "sleep 1000 & echo $! > pidfile; wait";
+        let r = run_shell_full(cmd, &dir, Duration::from_secs(3), &[]);
+        assert!(r.is_err(), "{r:?}");
+        let pid: i32 = std::fs::read_to_string(dir.join("pidfile"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive =
+            |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let t0 = Instant::now();
+        while alive(pid) && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let left = alive(pid);
+        if left {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!left, "the background child outlived the timeout");
+    }
+
+    #[test]
+    fn run_shell_full_returns_the_whole_output() {
+        let dir = std::env::temp_dir();
+        let (ok, text) =
+            run_shell_full("seq 1 100; exit 3", &dir, Duration::from_secs(60), &[]).unwrap();
+        assert!(!ok);
+        assert_eq!(text.lines().count(), 100);
+    }
+
     #[test]
     fn locks_and_deadlines_are_environmental_real_errors_are_not() {
         let e = |stderr: &str, timed_out: bool| git::GitError {
@@ -11119,7 +11521,30 @@ mod tests {
 
 #[cfg(test)]
 mod signaled_tests {
-    use super::cli_was_signaled;
+    use super::{cli_was_signaled, crash_cause, overflow_brief};
+    use mason_core::FailCause;
+
+    #[test]
+    fn transient_agent_failures_are_outside_causes_and_retried() {
+        let killed = "the CLI was killed and gave no result; stderr: ";
+        assert!(cli_was_signaled(killed));
+        assert_eq!(crash_cause(killed), FailCause::NoResult);
+        assert_eq!(
+            crash_cause("stream ended without Finished"),
+            FailCause::HostLost
+        );
+        assert_eq!(crash_cause("event stream lost"), FailCause::HostLost);
+        assert_eq!(crash_cause("bad request"), FailCause::AgentError);
+        for c in [FailCause::NoResult, FailCause::HostLost] {
+            assert_eq!(c.class(), mason_core::FailClass::Outside);
+        }
+    }
+
+    #[test]
+    fn the_overflow_brief_keeps_the_prompt_and_the_changes() {
+        let b = overflow_brief("PROMPT", "abc commit");
+        assert!(b.starts_with("PROMPT") && b.contains("abc commit"));
+    }
 
     #[test]
     fn a_sigterm_exit_is_signaled_and_a_plain_failure_is_not() {
@@ -11664,7 +12089,7 @@ mod session_agent_tests {
         let p = project("cx");
         for text in [
             crate::diagnose::session_spec("t", &dir, &p, &eff, agent.provider).0,
-            crate::diagnose::repeat_session_spec("t", &dir, &p, &eff).0,
+            crate::diagnose::repeat_session_spec("t", &dir, &p, &eff, agent.provider).0,
         ] {
             let m = text.model.unwrap_or_default();
             assert!(!m.contains("opus") && !m.contains("sonnet"), "{m}");

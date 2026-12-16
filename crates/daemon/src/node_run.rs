@@ -1664,20 +1664,7 @@ pub fn job_env(
     let home = base("HOME").unwrap_or_default();
     let base_path = base("PATH").unwrap_or_default();
     put("PATH", job_path(Some(shims), &home, &base_path));
-    for k in [
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "TMPDIR",
-        "LANG",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "DEVELOPER_DIR",
-        "JAVA_HOME",
-        "ANDROID_HOME",
-        "ANDROID_SDK_ROOT",
-    ] {
+    for k in crate::runenv::BASE_NAMES {
         if let Some(v) = base(k).filter(|v| !v.is_empty()) {
             put(k, v);
         }

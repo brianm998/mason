@@ -242,4 +242,160 @@ class NewProjectTest {
         assertEquals("Step done", steps(true).label)
         assertFalse(steps(true, true).label.contains("for you"))
     }
+
+    // ---- design mode ----
+
+    private fun designShow(specState: String = "draft", extra: String = "") =
+        """{"session":{"id":7},"ready":true,"mode":"design","brief":{"name":"Trail"},"spec":{"state":"$specState","problems":["no milestones"]}$extra}"""
+
+    @Test fun startSendsTheModeAndASkeletonSendsNoPrompt() {
+        val f = Fake()
+        f.model.startNewProject("a hiking log\n\nwith maps", NewProjectMode.DESIGN)
+        val body = f.sent.last().raw!!.json
+        assertTrue(body.contains("\"mode\":\"design\""), body)
+        assertTrue(body.contains("hiking log"), body)
+        assertEquals(NewProjectMode.DESIGN, f.model.newProject?.mode)
+        val g = Fake()
+        g.model.startNewProject("", NewProjectMode.SKELETON)
+        assertTrue(g.sent.last().raw!!.json.contains("\"mode\":\"skeleton\""))
+        assertFalse(g.sent.last().raw!!.json.contains("prompt"))
+    }
+
+    @Test fun startIsRefusedForAnEmptyDesignPrompt() {
+        assertFalse(NewProjectRules.canStart(NewProjectMode.DESIGN, "  \n "))
+        assertTrue(NewProjectRules.canStart(NewProjectMode.DESIGN, "x"))
+        assertTrue(NewProjectRules.canStart(NewProjectMode.SKELETON, ""))
+        val f = Fake()
+        f.model.startNewProject("   ", NewProjectMode.DESIGN)
+        assertTrue(f.sent.isEmpty())
+        assertNull(f.model.newProject)
+    }
+
+    @Test fun specStatesDecodeToSectionContent() {
+        val draft = NewProjectSpec.parse("""{"state":"draft","problems":["a","b"]}""")!!
+        assertEquals(listOf("a", "b"), draft.shownProblems)
+        assertFalse(draft.canApprove)
+        assertEquals("Draft", NewProjectWords.specState(draft.state))
+        val proposed = NewProjectSpec.parse("""{"state":"proposed","text":"# Trail","problems":["old"]}""")!!
+        assertTrue(proposed.canApprove)
+        assertTrue(proposed.shownProblems.isEmpty())
+        assertEquals("Ready for your review", NewProjectWords.specState(proposed.state))
+        val approved = NewProjectSpec.parse("""{"state":"approved"}""")!!
+        assertTrue(approved.approved)
+        assertFalse(approved.canApprove)
+        assertEquals("Approved", NewProjectWords.specState(approved.state))
+        val stuck = NewProjectSpec.parse("""{"state":"blocked","why":"needs a decision"}""")!!
+        assertEquals("needs a decision", stuck.why)
+        assertEquals("Stuck", NewProjectWords.specState(stuck.state))
+        assertNull(NewProjectSpec.parse("""{"state":"blocked","why":""}""")!!.why)
+    }
+
+    @Test fun createWaitsForTheApprovedSpecOnlyInDesignMode() {
+        val design = NewProjectState(session = 7).applyShow(designShow())
+        assertTrue(design.isDesign)
+        assertEquals("Approve the specification first", design.createDisabledReason)
+        assertFalse(design.canCreate)
+        val approved = design.applySpec("""{"state":"approved"}""")
+        assertNull(approved.createDisabledReason)
+        assertTrue(approved.canCreate)
+        val skeleton = NewProjectState(session = 7).applyShow(SHOW)
+        assertFalse(skeleton.isDesign)
+        assertNull(skeleton.createDisabledReason)
+    }
+
+    @Test fun showKeepsTheFetchedSpecTextWhileTheStateAgrees() {
+        val s = NewProjectState(session = 7).applyShow(designShow("proposed")).applySpec("""{"state":"proposed","text":"# Trail"}""")
+        assertEquals("# Trail", s.applyShow(designShow("proposed")).spec?.text)
+        assertNull(s.applyShow(designShow("approved")).spec?.text)
+        assertNull(s.applyShow(SHOW).spec)
+    }
+
+    @Test fun specButtonsFollowTheState() {
+        val proposed = NewProjectState(session = 7).applyShow(designShow("proposed"))
+        assertTrue(proposed.canApproveSpec)
+        assertTrue(proposed.canFallBack)
+        assertTrue(proposed.canCancel)
+        assertFalse(proposed.copy(created = NewProjectCreated("trail")).canFallBack)
+        assertFalse(NewProjectState(session = 7).applyShow(designShow("draft")).canApproveSpec)
+        assertFalse(NewProjectState(session = 7).applyShow(SHOW).canFallBack)
+        assertFalse(NewProjectState(session = 7).applyShow(SHOW).canCancel)
+    }
+
+    @Test fun approveFallbackAndCancelCallTheirEndpoints() {
+        val f = Fake()
+        f.model.startNewProject("idea", NewProjectMode.DESIGN)
+        f.reply("np-open", """{"session":{"id":7}}""")
+        f.reply("np-show", designShow("proposed"))
+        assertTrue("/newproject/7/spec" in f.paths)
+        f.reply("np-spec", """{"state":"proposed","text":"# Trail"}""")
+        f.model.approveNewProjectSpec()
+        assertEquals("/newproject/7/spec/approve", f.sent.last().raw!!.path)
+        f.reply("np-spec-approve", "{}")
+        f.reply("np-spec", """{"state":"approved"}""")
+        assertTrue(f.model.newProject!!.spec!!.approved)
+        f.model.fallBackNewProject()
+        assertEquals("/newproject/7/fallback", f.sent.last().raw!!.path)
+        f.reply("np-fallback", "{}")
+        assertEquals(NewProjectMode.SKELETON, f.model.newProject?.mode)
+        assertNull(f.model.newProject?.spec)
+        // Cancel is offered in design mode only: put one back.
+        f.reply("np-show", designShow("draft"))
+        f.model.cancelNewProject()
+        assertEquals("/sessions/7/end", f.sent.last().raw!!.path)
+        assertNull(f.model.newProject)
+        assertFalse(f.model.newProjectWindow)
+    }
+
+    @Test fun specAndPlanNoticesAskForTheirRefetch() {
+        val s = NewProjectState(session = 7).applyShow(designShow())
+        val (_, r) = s.applyNotices(listOf(notice("spec_approved", emptyMap())))
+        assertTrue(r.show && r.spec && !r.plan)
+        val (_, p) = s.applyNotices(listOf(notice("plan_failed", emptyMap())))
+        assertTrue(p.show && p.plan && !p.spec)
+        val (fb, _) = s.applyNotices(listOf(notice("fallback", emptyMap())))
+        assertEquals(NewProjectMode.SKELETON, fb.mode)
+        val (reg, rr) = s.applyNotices(listOf(notice("registered", emptyMap(), "Registered trail")))
+        assertTrue(rr.plan)
+        assertEquals(listOf("Registered trail"), reg.progress)
+    }
+
+    @Test fun planGroupsTasksByMilestoneAndCountsLanded() {
+        val plan = NewProjectPlan.parse(
+            """{"session":9,"state":"filed","tasks":[
+              {"id":12,"title":"b","milestone":2,"state":"developing"},
+              {"id":10,"title":"a","milestone":1,"state":"landed"},
+              {"id":11,"title":"c","milestone":1,"state":"developing"},
+              {"id":13,"title":"d"}]}""",
+        )!!
+        assertEquals(listOf(1L, 2L), plan.milestones.map { it.number })
+        assertEquals(listOf(10L, 11L, 13L), plan.milestones[0].tasks.map { it.id })
+        assertEquals("Milestone 1: 1 of 3 landed", plan.firstIteration!!.label)
+        assertEquals(9L, plan.session)
+        assertFalse(plan.failed)
+        assertTrue(NewProjectPlan().planning)
+        val failed = NewProjectPlan.parse("""{"state":"failed","why":"no tasks"}""")!!
+        assertTrue(failed.failed)
+        assertEquals("no tasks", failed.why)
+        assertNull(NewProjectPlan().firstIteration)
+    }
+
+    @Test fun createFetchesThePlanAndRetrySendsItsEndpoint() {
+        val f = Fake()
+        f.model.startNewProject("idea", NewProjectMode.DESIGN)
+        f.reply("np-open", """{"session":{"id":7}}""")
+        f.reply("np-show", designShow("approved"))
+        f.reply("np-spec", """{"state":"approved"}""")
+        f.reply("np-steps", """{"version":1,"steps":[]}""")
+        f.model.createNewProject()
+        f.reply("np-create", """{"project":"trail","dir":"/r/trail"}""")
+        assertTrue("/projects/trail/plan" in f.paths)
+        assertTrue(f.model.newProject!!.showsPlan)
+        f.reply("np-plan", """{"session":9,"state":"failed","why":"boom"}""")
+        assertTrue(f.model.newProject!!.canRetryPlan)
+        f.model.retryNewProjectPlan()
+        assertEquals("/newproject/7/plan/retry", f.sent.last().raw!!.path)
+        assertTrue(f.model.newProject!!.planRetrying)
+        f.model.openNewProjectPlanChat()
+        assertEquals(9L, f.model.ownerSessionDialog)
+    }
 }

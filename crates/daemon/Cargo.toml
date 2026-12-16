@@ -19,6 +19,11 @@ path = "src/lib.rs"
 name = "masond"
 path = "src/main.rs"
 
+[features]
+# Lets the daemon read MASON_TEST_CONFIG (src/testcfg.rs). Off in every production build; the
+# tests and exit scripts turn it on.
+test-config = []
+
 [dependencies]
 mason-workspace-hack = { path = "../workspace-hack" }
 axum = { version = "0.8.9", features = ["ws"] }
@@ -37,6 +42,8 @@ mason-resources = { path = "../resources" }
 mason-scheduler = { path = "../scheduler" }
 mason-step-host = { path = "../step-host" }
 mason-store = { path = "../store" }
+# The WAL checkpoint before a store move (store_move.rs, #2936).
+rusqlite = "0.41.1"
 mason-telemetry = { path = "../telemetry" }
 mason-testing = { path = "../testing" }
 mason-platform = { path = "../platform" }
@@ -72,10 +79,10 @@ nix = { version = "0.31.3", features = ["process", "signal", "resource", "fs"] }
 mason-modlist = { path = "../modlist" }
 
 [dev-dependencies]
+mason-daemon = { path = ".", features = ["test-config"] }
 mason-it-modules = { path = "../it-modules" }
 tokio = { version = "1.54.1", features = ["test-util"] }
 mason-conformance = { path = "../conformance" }
-rusqlite = "0.41.1"
 tempfile = "3.27.0"
 ring = "0.17"
 base64 = "0.22"

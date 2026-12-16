@@ -357,7 +357,7 @@ pub fn narrowed_explained(
         limit_ms: b.as_millis() as u64,
         times: d
             .store
-            .test_medians(&project.id, &suite.name)
+            .test_medians(&project.id, &suite.name, None)
             .unwrap_or_default(),
         failed: Default::default(),
     });
@@ -658,6 +658,7 @@ fn run_one(d: &Arc<Daemon>, r: &Resolved, id: u64, suite: &Suite) -> Verdict {
         label: label.clone(),
         place: Some((None, Box::new(crate::hostedcheck::without_build(suite)))),
         global: false,
+        reuse_delivered: false,
     };
     let place = crate::hostedcheck::where_ran(d, &spec);
     // As redwatch does: a run for GitHub holds runner units, one for a node that node's unit,

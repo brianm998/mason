@@ -18,7 +18,7 @@ echo "== 2. a scratch daemon"
 root=$(mktemp -d /tmp/mason-s2228.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
-cargo build -q -p mason-daemon -p mason-pipeline --bins
+cargo build -q --features mason-daemon/test-config -p mason-daemon -p mason-pipeline --bins
 bin=$PWD/target/debug
 mkdir -p "$root/d" "$root/c"
 cat > "$root/c/providers.toml" <<'TOML'

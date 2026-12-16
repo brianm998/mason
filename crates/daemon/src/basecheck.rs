@@ -1174,6 +1174,7 @@ fn base_spec(
         })),
         place: Some((Some(c.task), Box::new(crate::jobs::placed_suite(c)))),
         global: false,
+        reuse_delivered: false,
     }
 }
 

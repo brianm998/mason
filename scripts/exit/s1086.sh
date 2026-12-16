@@ -5,6 +5,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 grep -q '^Summary: ' docs/stages/s1086.md
-grep -q 'MASON_ADHOC_EXIT_START=9960 ' scripts/exit/s101.sh
+grep -q 'adhoc_exit_start=9960' scripts/exit/s101.sh
 grep -q "'ceiling is 9999'" scripts/exit/s101.sh
 echo "OK s1086"

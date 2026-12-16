@@ -84,7 +84,14 @@ pub fn batch_lines(batch: &Value) -> Vec<String> {
     for run in runs {
         lines.push(format!("{} ({}): {}", run.suite, run.round, run.actual));
         if !run.scope.is_empty() {
-            lines.push(format!("  scope: {}", run.scope));
+            // Later lines of the scope (the tier counts) sit under it.
+            for (i, line) in run.scope.lines().enumerate() {
+                lines.push(if i == 0 {
+                    format!("  scope: {line}")
+                } else {
+                    format!("  {line}")
+                });
+            }
         }
         if !run.placed.is_empty() {
             lines.push(format!("  placed: {}", run.placed));

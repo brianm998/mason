@@ -804,6 +804,8 @@ fn minimal_cfg() -> SelfCfg {
         period_h: 0,
         cooldown_h: 0,
         holds: crate::config::Holds::Owner,
+        review: crate::config::ReviewBy::Owner,
+        review_model: None,
     }
 }
 
@@ -912,6 +914,9 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str, set: protect::ProtectSet) -> Gat
                 return Gate::Go;
             }
         }
+        if cfg.review == crate::config::ReviewBy::Agent {
+            return agent_review(c, &cfg, &ch, &found, head, &hash, &why, coverable);
+        }
         return wait_for_owner(c, head, &why, &hash, coverable);
     }
     let covered = !found.weakening.is_empty()
@@ -955,6 +960,78 @@ fn gate_with(c: &Ctx, cfg: SelfCfg, head: &str, set: protect::ProtectSet) -> Gat
             .approve_hold(c.task.0, crate::submit::REVIEWED, now_ms());
     }
     Gate::Go
+}
+
+/// The strong reviewing model judges a protected change before the owner is asked (#2939).
+/// `approve` records the approval as `reviewer:<model>` (a weakening finding it accepted is
+/// recorded as a waiver, as the owner's is); `object`, `unsure`, a failed reviewer and a change to
+/// the reviewer's own files ask the owner, with the reviewer's words on the card.
+#[allow(clippy::too_many_arguments)]
+fn agent_review(
+    c: &Ctx,
+    cfg: &SelfCfg,
+    ch: &Change,
+    found: &protect::Inspection,
+    head: &str,
+    hash: &str,
+    why: &str,
+    coverable: bool,
+) -> Gate {
+    let d = &c.d;
+    // Approved already for this diff (a restart, or a retry): nothing to judge again.
+    if let Ok(Some(h)) = d.store.hold(c.task.0) {
+        if h.approved_by.is_some() && h.diff_hash == hash && h.head == head {
+            return Gate::Go;
+        }
+    }
+    let own = crate::trustreview::own_files(&ch.files, &ch.diff);
+    let input = crate::trustreview::Input {
+        found,
+        files: &ch.files,
+        diff: &ch.diff,
+        head,
+        hash,
+        own: &own,
+    };
+    match crate::trustreview::review(c, &input, cfg.review_model.as_deref()) {
+        Ok(r) => {
+            crate::attention::intervene(
+                d,
+                "trust_review",
+                Some(c.task),
+                &format!("{}{}", crate::submit::REVIEWER_PREFIX, r.model),
+                &format!("{}: {}", r.verdict.name(), r.summary),
+                "",
+            );
+            if r.verdict == crate::trustreview::Verdict::Approve && own.is_empty() {
+                let mut reasons = format!(
+                    "{why}\nreviewer {} approved: {}",
+                    r.model,
+                    r.summary.replace('\n', " ")
+                );
+                if !found.weakening.is_empty() {
+                    reasons = waiver_reasons(&reasons, &found.weakening);
+                }
+                if d.store
+                    .put_hold(c.task.0, head, hash, &reasons, now_ms())
+                    .is_ok()
+                {
+                    let _ = d.store.approve_hold(
+                        c.task.0,
+                        &format!("{}{}", crate::submit::REVIEWER_PREFIX, r.model),
+                        now_ms(),
+                    );
+                }
+                return Gate::Go;
+            }
+            let note = crate::trustreview::owner_note(&r, &own);
+            wait_for_owner(c, head, &format!("{why}; {note}"), hash, coverable)
+        }
+        Err(e) => {
+            let note = crate::trustreview::failed_note(&e);
+            wait_for_owner(c, head, &format!("{why}; {note}"), hash, coverable)
+        }
+    }
 }
 
 /// `flag_releases`: the owner's per-task "approve protected file changes" ends this wait when
@@ -1384,6 +1461,8 @@ mod tests {
             period_h: 24,
             cooldown_h: 24,
             holds: crate::config::Holds::Review,
+            review: crate::config::ReviewBy::Agent,
+            review_model: None,
         }
     }
 
