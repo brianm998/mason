@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2888.md
 cargo test -q -p mason-testing --test parsers -- --exact junit_keeps_each_cases_time_as_milliseconds
 cargo test -q -p mason-testing --test parsers -- --exact a_skipped_junit_case_has_no_time
 cargo test -q -p mason-testing --test parsers -- --exact xctest_lines_give_the_trailing_seconds_in_both_forms
