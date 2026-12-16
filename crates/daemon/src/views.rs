@@ -3028,7 +3028,7 @@ impl<'a> Ctx<'a> {
                 parallel: r.parallel,
             })
             .collect();
-        let (_, fix_results, fix_live, rungs) = self.fix_view(b);
+        let (_, fix_results, fix_live, rungs) = self.fix_view(&b);
         BatchDetail {
             fix_live,
             fix_results,
