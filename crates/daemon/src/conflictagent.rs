@@ -56,6 +56,7 @@ impl ConflictAgent for SessionResolver {
             &prompt,
             req.deadline,
             format!("conflict{}x{}", req.task, crate::daemon::now_ms()),
+            (crate::holds::SideKind::Conflict, Some(req.task)),
             Some((
                 format!("p{}", p.id),
                 format!("conflict resolver for task #{}", req.task),
@@ -98,9 +99,33 @@ pub(crate) fn run_session(
     prompt: &str,
     deadline: Duration,
     key: String,
+    // Which side session this is and the task it belongs to (`None`: a batch's own).
+    side: (crate::holds::SideKind, Option<u64>),
     // The live progress file's key and the kind it names (s2959); `None` keeps no progress.
     live: Option<(String, String)>,
 ) -> (End, Vec<String>) {
+    // One gate for every side session (task 2930): a held or paused account starts nothing, a
+    // task's tokens count against its budget, and a limit holds the account.
+    let sess = match crate::holds::side_session(d, &p.account, side.1, side.0) {
+        Ok(s) => s,
+        Err(why) => return (End::Failed(format!("no session started ({why})")), vec![]),
+    };
+    let _slot = side.1.and_then(|t| {
+        let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&p.account));
+        let rank = mason_scheduler::Rank::new(false, 0, 3, crate::daemon::now_ms(), t, false).debt();
+        d.broker
+            .acquire(
+                TaskId(t),
+                &format!("#{t} {}", side.0.name()),
+                rank,
+                needs,
+                &|| true,
+                &mut |_why| {},
+            )
+            .ok()
+    });
+    let started = std::time::Instant::now();
+    let mut tokens = mason_adapters::runner::TokenTotals::default();
     let (_, eff) = crate::jobs::session_agent_for(d, p);
     let entry = eff.mapping.entry(
         mason_definition::tiers::Tier::Light,
@@ -139,7 +164,27 @@ pub(crate) fn run_session(
         }
         match ev {
             AgentEvent::Text(s) => text.push(s),
+            AgentEvent::Tokens(t) => {
+                tokens.input = Some(tokens.input.unwrap_or(0) + t.input.unwrap_or(0));
+                tokens.output = Some(tokens.output.unwrap_or(0) + t.output.unwrap_or(0));
+                tokens.cache_read = Some(tokens.cache_read.unwrap_or(0) + t.cache_read.unwrap_or(0));
+                tokens.cache_create =
+                    Some(tokens.cache_create.unwrap_or(0) + t.cache_create.unwrap_or(0));
+                tokens.cost_usd = t.cost_usd.map(|c| tokens.cost_usd.unwrap_or(0.0) + c);
+            }
+            AgentEvent::Usage(u) => crate::usage::record_snapshot(d, &p.account, &u),
             AgentEvent::Finished(end) => {
+                if let Some(r) = crate::holds::hold_reason_of(&end) {
+                    sess.ended_hold(d, &r);
+                }
+                sess.record(
+                    d,
+                    &p.id,
+                    &key,
+                    None,
+                    started.elapsed().as_millis() as u64,
+                    &tokens,
+                );
                 let end = match end {
                     AgentOutcome::Accepted | AgentOutcome::NoResult => End::Done,
                     AgentOutcome::Timeout => End::TimedOut,
