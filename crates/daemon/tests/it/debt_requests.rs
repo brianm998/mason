@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
+
+//! The owner's request to pay a debt (`POST /debts/{id}/run`, the monitor's `PayDebt`) queues it
+//! on the `debt-pay` thread and answers at once, so a payment that takes hours holds no worker of
+//! the request pool. Every wait here is bounded only so a regression cannot hang the suite; none
+//! of them checks how long anything took.
+
+use crate::support;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use support::*;
+
+const DEF: &str = r#"schema = 1
+start = "develop"
+
+[resource.compile]
+count = 1
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+suites = ["checks"]
+on_red = "develop"
+max_rounds = 4
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+
+[suite.checks]
+command = "sh checks.sh"
+parser = "tap"
+min_tests = 3
+level = "unit"
+"#;
+
+fn http(d: &Arc<mason_daemon::Daemon>, method: &str, path: &str) -> Value {
+    let d = d.clone();
+    let (method, path) = (method.to_string(), path.to_string());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move {
+            use tower::ServiceExt;
+            let req = axum::http::Request::builder()
+                .method(method.as_str())
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("x-mason-as", "brian")
+                .body(axum::body::Body::from("{}"))
+                .unwrap();
+            let resp = mason_daemon::http::api_router(d)
+                .oneshot(req)
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        })
+}
+
+fn pay_cmd(d: &Arc<mason_daemon::Daemon>, debt: u64) -> Value {
+    let cmd = mason_protocol::Command {
+        id: format!("pay-{debt}"),
+        actor: "brian".into(),
+        body: Some(mason_protocol::command::Body::PayDebt(
+            mason_protocol::PayDebt { debt },
+        )),
+        ..Default::default()
+    };
+    let r = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(mason_daemon::ws::run_command(d, cmd));
+    assert!(r.ok, "{}", r.error);
+    serde_json::from_str(&r.json).unwrap()
+}
+
+#[test]
+fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
+    let flag = tempfile::tempdir().unwrap();
+    let flag_file = flag.path().join("go");
+    let checks = format!(
+        "#!/bin/sh\nwhile [ ! -f {} ]; do sleep 0.1; done\necho 1..3\necho ok 1 - a\necho ok 2 - b\necho ok 3 - c\n",
+        flag_file.display()
+    );
+    let s = Scratch::new("false", json!({"steps": {}}));
+    s.push_files(&[(".mason/mason.toml", DEF), ("checks.sh", &checks)], "setup");
+    let d = s.start();
+    let ids: Vec<u64> = (1..=4)
+        .map(|t| {
+            d.store
+                .add_debt(t, "scratch", "suite:checks", "owed", "brian", false, t)
+                .unwrap()
+        })
+        .collect();
+    // The first payment is under way and held at the flag.
+    assert!(d.debt_pay_queue.enqueue(ids[0]));
+    wait_for("the first payment to start", 60, || {
+        d.debt_pay_queue.is_current(ids[0])
+    });
+    // One request over HTTP, one as the monitor sends it: both answer while it is held.
+    let a = http(&d, "POST", &format!("/debts/{}/run", ids[1]));
+    assert_eq!(a["queued"], json!(true), "{a}");
+    assert_eq!(a["ahead"], json!(1), "{a}");
+    let b = pay_cmd(&d, ids[2]);
+    assert_eq!(b["queued"], json!(true), "{b}");
+    assert_eq!(b["ahead"], json!(2), "{b}");
+    let c = pay_cmd(&d, ids[0]);
+    assert_eq!(c["running"], json!(true), "{c}");
+    // The API still answers, and the list says where each debt waits.
+    let st = http(&d, "GET", "/status");
+    assert!(st.is_object(), "{st}");
+    let list = http(&d, "GET", "/debts?open=1&project=");
+    let state_of = |id: u64| {
+        list["debts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == json!(id))
+            .map(|x| x["state"].clone())
+    };
+    assert_eq!(state_of(ids[1]), Some(json!("queued to pay")), "{list}");
+    assert_eq!(state_of(ids[0]), Some(json!("running")), "{list}");
+    // Let the payments go: every debt is paid.
+    std::fs::write(&flag_file, "go").unwrap();
+    wait_for("every debt to be paid", 120, || {
+        ids[..3]
+            .iter()
+            .all(|id| d.store.debt(*id).unwrap().unwrap().status == "paid")
+    });
+    assert!(d.debt_pay_queue.is_empty());
+    let again = http(&d, "POST", &format!("/debts/{}/run", ids[1]));
+    assert_eq!(again["paid"], json!(true), "{again}");
+    let gone = http(&d, "POST", "/debts/99999/run");
+    assert_eq!(gone["detail"], json!("no such debt"), "{gone}");
+}

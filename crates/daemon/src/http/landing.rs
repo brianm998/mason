@@ -31,8 +31,16 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/quarantine/remove", post(quarantine_remove))
 }
 
-pub(super) fn debt_json(x: &mason_store::DebtRow) -> Value {
+pub(super) fn debt_json(d: &Daemon, x: &mason_store::DebtRow) -> Value {
+    let landed = !x.landed.is_empty();
+    let (state, state_why) = crate::views::debt_state_at(
+        x,
+        crate::suites::debt_running(x.id),
+        landed,
+        d.debt_pay_queue.position(x.id),
+    );
     json!({
+        "state": state, "state_why": state_why,
         "id": x.id, "task": x.task, "project": x.project, "scope": x.scope,
         "reason": x.reason, "owner": x.owner, "deferred": x.deferred,
         "status": x.status, "at": x.at, "how": x.how, "landed": x.landed,
@@ -253,7 +261,7 @@ async fn debts_list(
                 rows.iter()
                     .filter(|x| project.is_empty() || x.project == project)
                     .map(|x| {
-                        let mut v = debt_json(x);
+                        let mut v = debt_json(&d2, x);
                         v["no_effect"] = json!(crate::suites::skip_has_no_effect(&d2, x));
                         v
                     })
@@ -356,18 +364,37 @@ async fn batch_detail(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Re
     Ok(Json(v))
 }
 
-/// Pay a debt by running the skipped suite on the base branch now.
+/// Queue a debt to be paid on the base branch by the `debt-pay` thread and answer at once: a
+/// payment takes minutes to hours and must not hold a worker of the request pool. The queue is
+/// in memory; a restart drops it and the debt stays open.
 async fn debt_run(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     let d2 = d.clone();
     let r = d
         .pool
-        .run(move || crate::suites::pay(&d2, id))
+        .run(move || debt_run_answer(&d2, id))
         .await
         .map_err(pool_err)?;
-    match r {
-        Ok(m) => Ok(Json(json!({"paid": true, "detail": m}))),
-        Err(e) => Ok(Json(json!({"paid": false, "detail": e}))),
+    Ok(Json(r))
+}
+
+/// The route's answer for one request (see [`debt_run`]).
+pub(crate) fn debt_run_answer(d: &Arc<Daemon>, id: u64) -> Value {
+    let row = match d.store.debt(id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return json!({"paid": false, "detail": "no such debt"}),
+        Err(e) => return json!({"paid": false, "detail": e.to_string()}),
+    };
+    if row.status == "waived" {
+        return json!({"paid": true, "detail": "already waived"});
     }
+    if row.status != "open" {
+        return json!({"paid": true, "detail": "already paid"});
+    }
+    if !d.debt_pay_queue.enqueue_owner(id) {
+        return json!({"queued": true, "running": true, "detail": "being paid now"});
+    }
+    let ahead = d.debt_pay_queue.position(id).unwrap_or(0);
+    json!({"queued": true, "ahead": ahead, "detail": format!("queued: {ahead} ahead of it")})
 }
 
 async fn quarantine_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
