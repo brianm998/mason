@@ -399,6 +399,14 @@ pub static KEYS: &[K] = &[
         Live,
     ),
     k(
+        "remote_runs.landing_units",
+        "runs",
+        Int(0, NOLIM),
+        "1",
+        Plain,
+        Live,
+    ),
+    k(
         "remote_runs.remote_queue_max",
         "runs",
         Int(1, NOLIM),
