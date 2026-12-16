@@ -57,7 +57,7 @@ fn queued_three(w: &W, skip_first: bool) -> [TaskId; 3] {
 
 #[test]
 fn a_task_with_a_skipped_test_step_lands_in_a_batch_of_one() {
-    let w = world_full(WINDOW, &|_| String::new(), &[], "true", true);
+    let w = world_collecting_tested(WINDOW);
     let [a, b, c] = queued_three(&w, true);
     for t in [a, b, c] {
         wait_state(&w.d, t, State::Landed, 300);
@@ -91,7 +91,7 @@ fn a_skipped_test_step_does_not_qualify_to_land_alone_under_verify_after() {
 
 #[test]
 fn a_paid_skip_debt_lets_the_task_batch_again() {
-    let w = world_full(WINDOW, &|_| String::new(), &[], "true", true);
+    let w = world_collecting_tested(WINDOW);
     let other = file_task_as(&w.d, "later", "x", true, TrustSource::Owner, false);
     let mut debt = 0;
     let a = w.task_with("first", &[("a/one.txt", "1")], |w, t| {
