@@ -564,7 +564,7 @@ impl Promote {
 }
 
 /// What [`assemble`] reads.
-pub struct Inputs<'a> {
+pub struct BatchProgressInputs<'a> {
     /// When the batch entered its phase.
     pub entered_ms: u64,
     /// The progress records of the members still in the batch, in member order.
@@ -577,6 +577,8 @@ pub struct Inputs<'a> {
     pub node_waits: &'a [(String, String)],
     /// Why a member's request for a slot waits, if one does.
     pub slot_wait: Option<String>,
+    /// What the scheduler says of the batch's own waiting requests: `(label, words)` (#2770).
+    pub broker_waits: &'a [(String, String)],
     /// What a suite's run is expected to count: the whole suite's size when the batch runs it
     /// whole, the selection's when it runs narrowed, when one is known.
     pub expected: &'a dyn Fn(&str) -> Option<u64>,
@@ -947,7 +949,7 @@ fn building(id: &str) -> bool {
 }
 
 /// Put together what a batch's runs say. Pure.
-pub fn assemble(i: &Inputs) -> Live {
+pub fn assemble(i: &BatchProgressInputs) -> Live {
     let mut suites: Vec<BatchSuiteProgress> = vec![];
     let mut warnings: Vec<String> = vec![];
     for run in i.runs {
@@ -1045,6 +1047,16 @@ pub fn assemble(i: &Inputs) -> Live {
                 .unwrap_or(&s.activity)
                 .to_string();
         }
+        // The scheduler's own words for a run still waiting in its queue: units wanted and
+        // free, holders, reservation and place in line (#2770).
+        if let Some((_, text)) = i
+            .broker_waits
+            .iter()
+            .find(|(label, _)| label.split_whitespace().any(|w| w.trim_matches('`') == run.id))
+        {
+            s.waiting = text.clone();
+            s.activity = format!("waiting: {text}");
+        }
         suites.push(s);
     }
     for (name, why) in i.node_waits {
@@ -1061,7 +1073,10 @@ pub fn assemble(i: &Inputs) -> Live {
     }
     let waiting = match i.node_waits.first() {
         Some((_, why)) => Some(why.clone()),
-        None if suites.is_empty() => i.slot_wait.clone(),
+        None if suites.is_empty() => i
+            .slot_wait
+            .clone()
+            .or_else(|| i.broker_waits.first().map(|(_, t)| t.clone())),
         None => None,
     };
     let reported = i
@@ -1124,6 +1139,7 @@ pub fn collect(
     let node_waits = crate::nodewait::waits_with_prefix(&prefix);
     let waits = d.broker.waits_snapshot();
     let slot_wait = members.iter().find_map(|t| waits.get(&TaskId(*t)).cloned());
+    let broker_waits = d.broker.batch_waits(batch);
     // The whole suite's size is the total of a whole run only; a narrowed run's is what landing
     // worked out for its selection (#2258). Both are read from the store, so a restart keeps
     // them. Building a view runs no git and no gate.
@@ -1145,13 +1161,14 @@ pub fn collect(
     };
     let groups = groups_with_prefix(&prefix);
     let promote = promote_of(batch);
-    let mut live = assemble(&Inputs {
+    let mut live = assemble(&BatchProgressInputs {
         entered_ms,
         records: &records,
         runs: &mine,
         remote: &remote,
         node_waits: &node_waits,
         slot_wait,
+        broker_waits: &broker_waits,
         expected: &expected,
         whole: &whole,
         groups: &groups,
@@ -1529,12 +1546,13 @@ mod tests {
     }
 
     fn run_with(records: &[Progress]) -> Live {
-        assemble(&Inputs {
+        assemble(&BatchProgressInputs {
             entered_ms: 0,
             records,
             runs: &[node_run("b9-r2-0-u-cargo-workspace")],
             remote: &[],
             node_waits: &[],
+            broker_waits: &[],
             slot_wait: None,
             expected: &|_| Some(2057),
             whole: &|_| Some(6207),
@@ -1567,13 +1585,14 @@ mod tests {
     }
 
     fn suite_link(seen: Vec<Seen>, pool: (u32, u32)) -> (String, String) {
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[],
             runs: &[github_run("b9-r2-0-u-cargo-workspace")],
             remote: &seen,
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],
@@ -1620,13 +1639,14 @@ mod tests {
 
     #[test]
     fn a_narrowed_run_counts_against_its_selections_expected_total() {
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[counted(120)],
             runs: &[node_run("b9-r2-0-u-cargo-workspace")],
             remote: &[],
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &[],
@@ -1639,13 +1659,14 @@ mod tests {
 
     #[test]
     fn a_count_past_the_whole_suite_keeps_its_total_and_warns() {
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[counted(6000)],
             runs: &[node_run("b9-r2-0-u-cargo-workspace")],
             remote: &[],
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(5354),
             whole: &|_| Some(5354),
             groups: &[],
@@ -1658,13 +1679,14 @@ mod tests {
             vec!["cargo-workspace: 6,000 tests — more than the whole suite (~5,354): the run repeats tests".to_string()]
         );
         // Well past a narrowed selection's total, under the whole suite's: a warning too.
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[counted(900)],
             runs: &[node_run("b9-r2-0-u-cargo-workspace")],
             remote: &[],
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &[],
@@ -1699,13 +1721,14 @@ mod tests {
         // A stray third line does not count past the groups there are.
         assert_eq!(f.feed(finished.as_bytes()), (2, 2));
         let groups = groups_with_prefix("b990003-");
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[counted(120)],
             runs: &[node_run(id)],
             remote: &[],
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &groups,
@@ -1856,13 +1879,14 @@ mod tests {
             since_ms: 0,
             url: String::new(),
         }];
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[p],
             runs: &runs,
             remote: &[],
             node_waits: &[],
             slot_wait: Some("compile".into()),
+            broker_waits: &[],
             expected: &|_| Some(1100),
             whole: &|_| Some(1100),
             groups: &[],

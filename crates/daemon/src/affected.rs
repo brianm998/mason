@@ -168,7 +168,7 @@ pub fn reads_none(paths: &[String]) -> bool {
     !paths.is_empty() && paths.iter().all(|p| ignorable(p))
 }
 
-fn owner<'a>(pkgs: &'a [Pkg], path: &str) -> Option<&'a Pkg> {
+pub(crate) fn owner<'a>(pkgs: &'a [Pkg], path: &str) -> Option<&'a Pkg> {
     pkgs.iter()
         .filter(|p| !p.dir.is_empty())
         .filter(|p| {
@@ -282,7 +282,7 @@ pub fn module_texts(
 }
 
 /// The packages that depend on `name` through any chain of path dependencies, and `name`.
-fn family<'a>(pkgs: &'a [Pkg], name: &'a str) -> BTreeSet<&'a str> {
+pub(crate) fn family<'a>(pkgs: &'a [Pkg], name: &'a str) -> BTreeSet<&'a str> {
     let mut family: BTreeSet<&str> = BTreeSet::from([name]);
     loop {
         let more: Vec<&str> = pkgs
@@ -1332,6 +1332,34 @@ pub(crate) fn select_inner(
             } else {
                 a.names.extend(near.into_iter().map(String::from));
                 a.names.extend(picked.into_iter().map(String::from));
+            }
+        }
+        // A changed source file of package P picks the tests that started a binary of P or of
+        // a package that depends on P (`exec:Q/bin` reads), in any binary of the workspace.
+        if let (true, Some(p), Some(r)) = (c.reads_measured, owner_pkg, &rel) {
+            if r.starts_with("src/") || r == "build.rs" {
+                let fam = family(pkgs, &p.name);
+                for (_, id, _) in &all_bins {
+                    if !c.covers(id) {
+                        continue;
+                    }
+                    let execd = c.tests_executing(id, &fam);
+                    if execd.is_empty() {
+                        continue;
+                    }
+                    let a = acc.entry(id.clone()).or_default();
+                    a.because(
+                        &format!("changed binary of `{}` (`{path}`)", p.name),
+                        execd.iter().map(|t| t.to_string()),
+                    );
+                    if budget.is_some() {
+                        for t in execd {
+                            a.extras.entry(t.to_string()).or_insert(1);
+                        }
+                    } else {
+                        a.names.extend(execd.into_iter().map(String::from));
+                    }
+                }
             }
         }
     }
@@ -2775,6 +2803,34 @@ mod tests {
             fx.lines(&[data], Some(&map)),
             vec!["-p leaf --test own", "-p top --test uses"]
         );
+    }
+
+    #[test]
+    fn changed_binary_of_package_picks_readers() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        map.reads_measured = true;
+        let key = crate::covmap::test_key("top/plain", "t_plain");
+        let fns: BTreeSet<String> = map.fns_of(&key).map(String::from).collect();
+        // `t_plain` started the binary of `leaf`; `t_uses` started nothing.
+        map.insert_test(
+            "top/plain",
+            "t_plain",
+            &fns,
+            &BTreeSet::from(["exec:leaf/leafbin".to_string()]),
+        );
+        // A function nothing ran: only the started binary picks.
+        let src = "crates/leaf/src/shapes.rs";
+        fx.edit(src, &fx.base[src].replace("    2;", "    9;"));
+        let out = fx.lines(&[src], Some(&map)).join("\n");
+        assert!(out.contains("-p top --test plain"), "{out}");
+        assert!(!out.contains("uses"), "{out}");
+        // A change in a package no started binary belongs to or depends on picks nothing.
+        let mut fx = Fx::new();
+        let src = "crates/top/src/lib.rs";
+        fx.edit(src, "pub fn go() {\n    leaf::shapes::area();\n    1;\n}\n");
+        let out = fx.lines(&[src], Some(&map)).join("\n");
+        assert!(!out.contains("plain"), "{out}");
     }
 
     #[test]
