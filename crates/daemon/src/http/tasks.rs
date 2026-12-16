@@ -2429,6 +2429,14 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
             );
         }
     }
+    if let Some(b) = open.iter().find(|b| mine(b)) {
+        if in_batch && b.tasks.split(',').count() > 1 {
+            return format!(
+                "marked; it leaves the running batch #{} and lands alone (lint and the build floor still run; its stopped suites are its own debts), while the other members go on verifying as a smaller batch; to land the whole batch without testing, use `--batch`; {tail}",
+                b.id
+            );
+        }
+    }
     if in_batch {
         return format!(
             "marked; the running landing batch stops its remaining testing and lands; {tail}"
@@ -2488,6 +2496,40 @@ async fn land_override(
         } else {
             "the task has no Land now mark"
         }}))
+        .into_response());
+    }
+    // `land-now --batch`: the whole running batch of the task skips its remaining suites.
+    if kind == "land-now" && body.as_ref().is_some_and(|b| b["batch"] == true) {
+        let d2 = d.clone();
+        let who2 = who.clone();
+        let tasks = d
+            .pool
+            .run(move || {
+                let batch = d2
+                    .store
+                    .batches(None, 100_000)
+                    .map_err(store_err)?
+                    .into_iter()
+                    .find(|b| {
+                        b.finished_at.is_none()
+                            && b.tasks
+                                .split(',')
+                                .any(|x| x.trim().parse::<u64>().ok() == Some(id))
+                    })
+                    .ok_or_else(|| {
+                        fail(
+                            StatusCode::CONFLICT,
+                            format!("task #{id} is in no running batch"),
+                        )
+                    })?;
+                super::landing::land_now_whole_batch(&d2, batch.id, &who2)
+            })
+            .await
+            .map_err(pool_err)??;
+        return Ok(Json(json!({
+            "debt": null, "applied": true, "tasks": tasks,
+            "note": format!("marked the whole batch ({} tasks); it stops its remaining testing and lands; the stopped suites run after the merge, as debts", tasks.len()),
+        }))
         .into_response());
     }
     let d2 = d.clone();
