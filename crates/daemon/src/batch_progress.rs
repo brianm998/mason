@@ -564,7 +564,7 @@ impl Promote {
 }
 
 /// What [`assemble`] reads.
-pub struct Inputs<'a> {
+pub struct BatchProgressInputs<'a> {
     /// When the batch entered its phase.
     pub entered_ms: u64,
     /// The progress records of the members still in the batch, in member order.
@@ -949,7 +949,7 @@ fn building(id: &str) -> bool {
 }
 
 /// Put together what a batch's runs say. Pure.
-pub fn assemble(i: &Inputs) -> Live {
+pub fn assemble(i: &BatchProgressInputs) -> Live {
     let mut suites: Vec<BatchSuiteProgress> = vec![];
     let mut warnings: Vec<String> = vec![];
     for run in i.runs {
@@ -1161,7 +1161,7 @@ pub fn collect(
     };
     let groups = groups_with_prefix(&prefix);
     let promote = promote_of(batch);
-    let mut live = assemble(&Inputs {
+    let mut live = assemble(&BatchProgressInputs {
         entered_ms,
         records: &records,
         runs: &mine,
@@ -1546,7 +1546,7 @@ mod tests {
     }
 
     fn run_with(records: &[Progress]) -> Live {
-        assemble(&Inputs {
+        assemble(&BatchProgressInputs {
             entered_ms: 0,
             records,
             runs: &[node_run("b9-r2-0-u-cargo-workspace")],
@@ -1585,7 +1585,7 @@ mod tests {
     }
 
     fn suite_link(seen: Vec<Seen>, pool: (u32, u32)) -> (String, String) {
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[],
             runs: &[github_run("b9-r2-0-u-cargo-workspace")],
@@ -1639,7 +1639,7 @@ mod tests {
 
     #[test]
     fn a_narrowed_run_counts_against_its_selections_expected_total() {
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[counted(120)],
             runs: &[node_run("b9-r2-0-u-cargo-workspace")],
@@ -1659,7 +1659,7 @@ mod tests {
 
     #[test]
     fn a_count_past_the_whole_suite_keeps_its_total_and_warns() {
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[counted(6000)],
             runs: &[node_run("b9-r2-0-u-cargo-workspace")],
@@ -1679,7 +1679,7 @@ mod tests {
             vec!["cargo-workspace: 6,000 tests — more than the whole suite (~5,354): the run repeats tests".to_string()]
         );
         // Well past a narrowed selection's total, under the whole suite's: a warning too.
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[counted(900)],
             runs: &[node_run("b9-r2-0-u-cargo-workspace")],
@@ -1721,7 +1721,7 @@ mod tests {
         // A stray third line does not count past the groups there are.
         assert_eq!(f.feed(finished.as_bytes()), (2, 2));
         let groups = groups_with_prefix("b990003-");
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[counted(120)],
             runs: &[node_run(id)],
@@ -1879,7 +1879,7 @@ mod tests {
             since_ms: 0,
             url: String::new(),
         }];
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[p],
             runs: &runs,
