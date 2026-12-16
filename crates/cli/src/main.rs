@@ -178,7 +178,7 @@ mason: command-line client for the MASON pipeline
                                       what you ran of the option's owner steps (shown under it by `task show`)
   mason task refresh <id>             ask the tracker now (what opening a task does)
   mason landing close-window --project P   owner only: stop waiting for the batch window; the next group forms now and lands with its tests
-  mason task land-now <id> [--off] | force <id> [--reason R]   marks the task and records an override and a debt
+  mason task land-now <id> [--off] [--batch] | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
                                       | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
@@ -3942,6 +3942,10 @@ fn main() {
                 if let Some(l) = p["express"].as_str() {
                     println!("  {l}");
                 }
+
+                for l in landing_queue_eta_lines(p) {
+                    println!("  {l}");
+                }
                 let queued = p["queued"].as_array().map_or(0, Vec::len);
                 let moving: Vec<String> = p["collecting_for"]
                     .as_array()
@@ -4013,6 +4017,10 @@ fn main() {
                 for l in landing_step_progress(b) {
                     println!("      {l}");
                 }
+                // When it lands if green, and what a red round adds (#3010).
+                if let Some(l) = landing_eta_line(b) {
+                    println!("    {l}");
+                }
                 // What a promoting batch is doing: merging, re-checking after develop moved,
                 // pushing (#2183).
                 if let Some(p) = b["promote"].as_str() {
@@ -4024,7 +4032,12 @@ fn main() {
                 }
                 // What looks wrong with it: a count past the whole suite, a split (#2258).
                 if let Some(w) = b["warning"].as_str().filter(|w| !w.is_empty()) {
-                    println!("    warning: {w}");
+                    // A step the batch is stuck in says so in its own words (#2659).
+                    if b["stuck_step"].as_str().is_some_and(|s| !s.is_empty()) {
+                        println!("    {w}");
+                    } else {
+                        println!("    warning: {w}");
+                    }
                 }
                 // The repair session live, or what it left, and the round's rungs (s2959).
                 for key in ["fix_line", "rung_line"] {
@@ -5400,6 +5413,7 @@ fn main() {
                     let id = task_id(&mut a);
                     let reason = a.opt("--reason").unwrap_or_default();
                     let off = sub == "land-now" && a.flag("--off");
+                    let whole = sub == "land-now" && a.flag("--batch");
                     std::env::set_var("MASON_REASON", &reason);
                     finish(&a);
                     if off {
@@ -5413,7 +5427,7 @@ fn main() {
                         let r = or_die(d.call(
                             "POST",
                             &format!("/tasks/{id}/{sub}"),
-                            Some(&json!({"reason": reason})),
+                            Some(&json!({"reason": reason, "batch": whole})),
                         ));
                         println!(
                             "Debt #{} recorded. {}",
@@ -6648,12 +6662,47 @@ fn landing_step_line(b: &Value) -> Option<String> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |t| t.as_millis() as u64);
+        // How long in the step, against its usual time (#2659).
+        let usual = b["step"]["typical_ms"]
+            .as_u64()
+            .filter(|t| *t > 0)
+            .map_or(String::new(), |t| format!(" (usually {} min)", t / 60_000));
         return Some(match since {
-            Some(at) => format!("{line}, {} min", now.saturating_sub(at) / 60_000),
+            Some(at) => format!("{line}, {} min{usual}", now.saturating_sub(at) / 60_000),
             None => line.to_string(),
         });
     }
     b["ended"].as_str().map(|e| format!("ended: {e}"))
+}
+
+/// `lands ~07:25 if green, +~40 min per red round` for a live batch with an estimate (#3010).
+fn landing_eta_line(b: &Value) -> Option<String> {
+    b["eta_text"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// A project's queue estimates: per planned group `lands ~HH:MM` with its tasks, and how far
+/// off the recent first estimates were (#3010).
+fn landing_queue_eta_lines(p: &Value) -> Vec<String> {
+    let mut out = vec![];
+    for g in p["queue_eta"].as_array().into_iter().flatten() {
+        let Some(t) = g["lands_text"].as_str().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let tasks: Vec<String> = g["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_u64().map(|t| format!("#{t}")))
+            .collect();
+        out.push(format!("queued {}: {t}", tasks.join(", ")));
+    }
+    if let Some(a) = p["eta_accuracy"].as_str().filter(|a| !a.is_empty()) {
+        out.push(a.to_string());
+    }
+    out
 }
 
 /// What the current step says about how far along it is (#2658): the figure ("2 of 5 suites"),
@@ -7401,5 +7450,44 @@ mod landing_progress_tests {
             ]
         );
         assert!(landing_step_progress(&json!({"step": null})).is_empty());
+    }
+
+    /// #2659: the step line carries the usual time of the step.
+    #[test]
+    fn stuck_step_line_shows_the_time_in_the_step_against_its_usual_time() {
+        let b = json!({
+            "step_line": "step 2 of 9: merging (round 1)",
+            "step": {"entered_ms": 1, "typical_ms": 240_000},
+            "stuck_step": "merging",
+        });
+        let line = landing_step_line(&b).unwrap();
+        assert!(
+            line.starts_with("step 2 of 9: merging (round 1), "),
+            "{line}"
+        );
+        assert!(line.ends_with(" min (usually 4 min)"), "{line}");
+        let none = json!({"step_line": "step 2 of 9: merging", "step": {"entered_ms": 1}});
+        assert!(!landing_step_line(&none).unwrap().contains("usually"));
+    }
+
+    #[test]
+    fn the_landing_lines_show_the_estimates() {
+        let b = json!({"eta_text": "lands ~07:25 if green, +~40 min per red round"});
+        assert_eq!(
+            landing_eta_line(&b).as_deref(),
+            Some("lands ~07:25 if green, +~40 min per red round")
+        );
+        assert_eq!(landing_eta_line(&json!({"eta_text": ""})), None);
+        let p = json!({
+            "queue_eta": [{"tasks": [4, 5], "lands_text": "lands ~09:10"}, {"tasks": [6], "lands_text": ""}],
+            "eta_accuracy": "estimates: batches landed a median of 5 min late (last 8)",
+        });
+        assert_eq!(
+            landing_queue_eta_lines(&p),
+            [
+                "queued #4, #5: lands ~09:10",
+                "estimates: batches landed a median of 5 min late (last 8)"
+            ]
+        );
     }
 }

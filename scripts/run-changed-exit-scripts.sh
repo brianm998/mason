@@ -48,6 +48,11 @@
 # daemon runs this suite again after it, with MASON_CARGO_ONLY_PASSED, so that script runs here.
 # Each script that runs prints `MASON-EXIT-TIME sNNN <seconds>` (#1277); the daemon feeds these to
 # scripts/record-exit-weights.sh, which keeps the weights file the shard plan reads.
+# MASON_CARGO_RUN_LOG (decision 2751): a file of the libtest lines of a cargo-workspace run on this
+# very tree. A valid marked script whose every cargo line it covers (a filter must match a passing
+# name and no failed or ignored one) prints `PASS sNNN (from cargo-workspace)` and does not run; the
+# cargo shim answers single covered `cargo test` calls of any other script. An empty or absent file
+# changes nothing.
 # Scripts that need a real service, person or device (`sNN-real.sh`, `sNN-manual.sh`) are skipped,
 # as scripts/run-exit-scripts.sh skips them.
 set -uo pipefail
@@ -67,6 +72,17 @@ trap 'rm -f "$cpu" "$cpu.cfg" "$log"; rm -rf "$shimdir"' EXIT
 real_cargo=$(command -v cargo)
 if [ -n "$real_cargo" ] && bash "$here/cargo-only.sh" shim "$shimdir"; then
   export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
+fi
+# MASON_CARGO_RUN_LOG (decision 2751): the libtest lines of a cargo-workspace run on this very tree.
+# Read here and not passed on; the shim gets its own copy, and counts the lines it answers.
+run_log=${MASON_CARGO_RUN_LOG:-}
+unset MASON_CARGO_RUN_LOG MASON_CARGO_SHIM_LOG MASON_CARGO_SHIM_COUNT
+shim_count=
+if [ -n "$run_log" ] && [ -s "$run_log" ]; then
+  shim_count=$(mktemp)
+  export MASON_CARGO_SHIM_LOG=$run_log MASON_CARGO_SHIM_COUNT=$shim_count
+else
+  run_log=
 fi
 fail=0; n=0
 # run_limited SCRIPT SECONDS LOG: runs the script with its output in LOG; 124, with killed=1, when it was
@@ -174,6 +190,11 @@ for s in $selected; do
         continue
       fi ;;
   esac
+  if [ -n "$run_log" ] && MASON_CARGO_RUN_LOG=$run_log bash "$here/cargo-only.sh" covers "$s"; then
+    echo "PASS $id (from cargo-workspace)"
+    passed=$((passed + 1)); answered=$((answered + 1))
+    continue
+  fi
   if [ "$defer_cargo_only" = 1 ] && bash "$here/cargo-only.sh" valid "$s"; then
     # The cargo suite is still running beside this run (#1582): the daemon settles this line from
     # the cargo run's `cargo-only/sNNN` result, or turns it into a FAIL.
@@ -241,6 +262,13 @@ if [ "$n" -eq 0 ]; then
 fi
 if [ "$answered" -gt 0 ]; then
   echo "exit-scripts: $answered script(s) answered from the cargo-workspace run"
+fi
+if [ -n "$shim_count" ]; then
+  shim_n=$(wc -l < "$shim_count" | tr -d ' ')
+  rm -f "$shim_count"
+  if [ "${shim_n:-0}" -gt 0 ]; then
+    echo "exit-scripts: $shim_n cargo line(s) answered from the cargo-workspace run by the shim"
+  fi
 fi
 if [ -n "$budget" ]; then
   echo "exit-scripts: $passed passed, $failed failed, $notrun not run (time budget $budget s)"

@@ -10,7 +10,8 @@
 //! account the proxy picks (or the one named), in the same worktree. A provider's session id
 //! cannot be resumed by another provider, so the new session is told what happened in a
 //! handoff note instead, cut to the bounds below. `[llm] move_after = "30m"` in `daemon.toml`
-//! does the same by itself once the wait has lasted that long.
+//! does the same by itself once the wait has lasted that long, or 5 minutes when the provider gave
+//! no reset time (whichever is shorter).
 //!
 //! The activity is kept here, beside the task's `Waiting` activity (whose text stays the hold's
 //! own sentence), not as a new `Activity` variant: it is shown by `views::why_waiting`, `mason
@@ -206,6 +207,20 @@ pub fn auto_due(since_ms: u64, move_after_ms: Option<u64>, now_ms: u64) -> bool 
     move_after_ms.is_some_and(|m| now_ms >= since_ms.saturating_add(m))
 }
 
+/// How long a wait with no reset time sits before it moves, at most: with no end in sight there
+/// is nothing to wait for.
+pub const UNKNOWN_RESET_MOVE_AFTER_MS: u64 = 5 * 60 * 1000;
+
+/// Is `wait` due for an automatic move at `now_ms`? As [`auto_due`], but a wait whose reset time
+/// is unknown moves after `min(move_after, 5 min)`. With `move_after` unset nothing moves.
+pub fn auto_due_for(wait: &ProviderWait, move_after_ms: Option<u64>, now_ms: u64) -> bool {
+    let span = match (move_after_ms, wait.until_ms) {
+        (Some(m), None) => Some(m.min(UNKNOWN_RESET_MOVE_AFTER_MS)),
+        (m, _) => m,
+    };
+    auto_due(wait.since_ms, span, now_ms)
+}
+
 /// `text` cut to `max` characters, with a mark when it was cut.
 pub fn cut(text: &str, max: usize) -> String {
     let t = text.trim();
@@ -310,7 +325,7 @@ pub fn auto(d: &Daemon, task: u64, now_ms: u64) -> bool {
         return false;
     };
     if d.provider_waits.moving(task).is_some()
-        || !auto_due(wait.since_ms, d.cfg.move_after_ms, now_ms)
+        || !auto_due_for(&wait, d.cfg.move_after_ms, now_ms)
     {
         return false;
     }
@@ -435,6 +450,39 @@ mod tests {
         assert!(!auto_due(1000, None, u64::MAX));
         assert!(!auto_due(1000, Some(500), 1499));
         assert!(auto_due(1000, Some(500), 1500));
+    }
+
+    fn wait(until_ms: Option<u64>) -> ProviderWait {
+        ProviderWait {
+            account: "a".into(),
+            until_ms,
+            reason: String::new(),
+            since_ms: 1000,
+        }
+    }
+
+    #[test]
+    fn auto_due_for_uses_the_shorter_span_when_the_reset_is_unknown() {
+        let hour = 3_600_000;
+        let w = wait(None);
+        assert!(!auto_due_for(&w, Some(hour), 1000 + UNKNOWN_RESET_MOVE_AFTER_MS - 1));
+        assert!(auto_due_for(&w, Some(hour), 1000 + UNKNOWN_RESET_MOVE_AFTER_MS));
+        let known = wait(Some(5_000_000));
+        assert!(!auto_due_for(&known, Some(hour), 1000 + UNKNOWN_RESET_MOVE_AFTER_MS));
+        assert!(auto_due_for(&known, Some(hour), 1000 + hour));
+    }
+
+    #[test]
+    fn auto_due_for_never_moves_when_move_after_is_unset() {
+        assert!(!auto_due_for(&wait(None), None, u64::MAX));
+        assert!(!auto_due_for(&wait(Some(5)), None, u64::MAX));
+    }
+
+    #[test]
+    fn auto_due_for_keeps_a_shorter_move_after_when_the_reset_is_unknown() {
+        let w = wait(None);
+        assert!(!auto_due_for(&w, Some(60_000), 1000 + 59_999));
+        assert!(auto_due_for(&w, Some(60_000), 1000 + 60_000));
     }
 
     #[test]
