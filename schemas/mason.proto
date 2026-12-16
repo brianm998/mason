@@ -1367,6 +1367,10 @@ message AttentionItem {
   Approval approval = 3;
   // Set for an owner-action task that waits for steps only the owner can do. Additive.
   OwnerActionNeed owner_action = 4;
+  // For an item of `HomeView.failed`: the failure line, and whether a diagnosis session runs
+  // now (a card, when there is one, still wins on the page). Additive (#2986).
+  string failure = 5;
+  bool diagnosing = 6;
 }
 
 // What an owner-action task waits for: the filer's summary, how far it is, and the first open
@@ -1538,6 +1542,9 @@ message HomeView {
   // The `gha` and `gha-macos` runner pools, for the limit control (#1261). Additive; an older
   // daemon sends none.
   repeated RunnerPool runner_pools = 17;
+  // One item per failed task, for the Failed page: its pending diagnosis card when it has one.
+  // `attention` stays without them. Additive (#2986).
+  repeated AttentionItem failed = 18;
 }
 
 // One job of a remote run, from the Actions jobs API.
@@ -2061,6 +2068,18 @@ message BatchLine {
   // (Numbered after #2658's 26 and 27, which develop took first.)
   string fix_line = 28;
   string rung_line = 29;
+  // #2659: the step id the batch is stuck in, when `severity` is "stuck" for a step (the reason
+  // names it); empty otherwise.
+  string stuck_step = 30;
+  // Members the batch held back (sent back or deferred at assembly); each also has its
+  // standing in `members`. Empty from an older daemon. (31: develop took 28-30 first.)
+  repeated uint64 held_back = 31;
+  // #3010: "lands ~07:25 if green, +~40 min per red round" (with the recent miss of such
+  // estimates), empty when not known or the batch has ended; `eta_green_ms` is the time left if
+  // every round from here is green and `eta_red_round_ms` what each red round adds (0: unknown). (32-34: develop took 28-31 first.)
+  string eta_text = 32;
+  uint64 eta_green_ms = 33;
+  uint64 eta_red_round_ms = 34;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2080,6 +2099,8 @@ message BatchCurrentStep {
   // and one line saying what it is doing now. Display only.
   optional BatchProgress progress = 8;
   string detail = 9;
+  // #2659: the median of the project's finished stays in this step, 0 with fewer than three.
+  uint64 typical_ms = 10;
 }
 
 // A progress figure: `done` of `total` `unit`s, `approximate` when the total is a guess ("~").
@@ -2319,6 +2340,9 @@ message PlannedGroup {
   // True only for the first group while it waits out the window (`ordinal` 1 and `ends` is
   // "window"): the Close window command applies.
   bool can_close_window = 7;
+  // #3010: "lands ~07:25": when the group's tasks land, from the batch ahead and the recent
+  // batch length. Empty when not known.
+  string lands_text = 8;
 }
 
 // One batch of a project, in the history list.

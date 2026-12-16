@@ -133,37 +133,25 @@ func groupTitle(_ g: Mason_V1_GraphGroup) -> String {
     return g.projects.count > 1 ? "\(g.label)\n\(g.projects.joined(separator: ", "))" : g.label
 }
 
-/// The whole graph at full size, in the order: zone headings and separators, edges, cards.
-/// Cards come last, so edges are never drawn above one.
-struct TaskGraphCanvas: View {
-    @Environment(\.theme) var theme
+/// The zone headings and the "Landed N >" cell, at their canvas positions and nothing else.
+struct TaskGraphHeadingCells: View {
     var model: MonitorModel?
     let graph: TaskGraphView
-    var size: TaskCardSize = .s
-    var vertical = false
-    var open: (UInt64) -> Void = { _ in }
+    let geometry: TaskGraphGeometry
     var openLanded: () -> Void = {}
 
     var body: some View {
-        let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: self.size)
-        let size = g.canvasSize
-        let m = TaskGraphGeometry.margin
+        let g = geometry
         ZStack(alignment: .topLeading) {
-            ForEach(Array(graph.zones.enumerated()), id: \.offset) { i, z in
+            ForEach(Array(graph.zones.enumerated()), id: \.offset) { _, z in
                 let r = g.zoneRect(first: Int(z.firstSlot), last: Int(z.lastSlot))
                 ZoneHeading(state: z.state, text: zoneHeadingLabel(z.title, z.count))
                     .frame(width: r.width, height: r.height, alignment: .topLeading)
                     .modifier(ZoneHeadingTap(model: model, state: z.state))
                     .offset(x: r.minX, y: r.minY)
-                if i > 0 {
-                    separator(vertical ? CGRect(x: m, y: g.separatorY(beforeSlot: Int(z.firstSlot)), width: size.width - m, height: 1)
-                                       : CGRect(x: g.separatorX(beforeSlot: Int(z.firstSlot)), y: m, width: 1, height: size.height - m))
-                }
             }
             if graph.landedCount > 0 {
                 let r = g.landedRect
-                separator(vertical ? CGRect(x: m, y: g.separatorY(beforeSlot: g.slotCount), width: size.width - m, height: 1)
-                                   : CGRect(x: g.separatorX(beforeSlot: g.slotCount), y: m, width: 1, height: size.height - m))
                 Button(action: openLanded) {
                     ZoneHeading(state: "landed", text: "Landed \(graph.landedCount) >")
                         .frame(width: r.width, height: r.height, alignment: .topLeading)
@@ -172,24 +160,155 @@ struct TaskGraphCanvas: View {
                 .offset(x: r.minX, y: r.minY)
                 .accessibilityIdentifier("graph:landed")
             }
-            ForEach(Array(graph.bands.enumerated()), id: \.offset) { i, b in
+        }
+        .frame(width: g.canvasSize.width, height: g.canvasSize.height, alignment: .topLeading)
+    }
+}
+
+/// The priority labels of the bands (and the board layout's group labels), at their canvas positions and nothing else.
+struct TaskGraphBandCells: View {
+    @Environment(\.theme) var theme
+    let graph: TaskGraphView
+    let geometry: TaskGraphGeometry
+
+    var body: some View {
+        let g = geometry
+        ZStack(alignment: .topLeading) {
+            ForEach(Array(graph.bands.enumerated()), id: \.offset) { _, b in
                 let r = g.bandLabelRect(firstLane: Int(b.firstLane))
                 Text(bandTitle(b.priority)).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
                     .frame(width: r.width, height: r.height, alignment: .leading)
                     .offset(x: r.minX, y: r.minY)
                     .accessibilityIdentifier("graph:band:\(b.priority)")
+            }
+            // The board layout's group labels share the band labels' edge (it has no bands).
+            ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
+                let r = g.groupLabelRect(firstLane: Int(grp.firstLane), lastLane: Int(grp.lastLane))
+                Text(groupTitle(grp)).font(theme.small()).foregroundStyle(theme.muted)
+                    .lineLimit(g.vertical ? 3 : 6)
+                    .frame(width: r.width, height: r.height, alignment: .topLeading)
+                    .offset(x: r.minX, y: r.minY)
+                    .accessibilityIdentifier("graph:group:\(i)")
+            }
+        }
+        .frame(width: g.canvasSize.width, height: g.canvasSize.height, alignment: .topLeading)
+    }
+}
+
+/// A strip pinned to one edge of the scroll view: `extent` thick, as long as the view, with the page
+/// background behind it. `cells` is drawn at canvas positions, moved back by the scroll offset of the
+/// strip's free axis only.
+private struct PinnedStrip<Cells: View>: View {
+    @Environment(\.theme) var theme
+    let leading: Bool
+    let extent: CGFloat
+    let shift: CGPoint
+    @ViewBuilder let cells: Cells
+
+    var body: some View {
+        Color.clear
+            .frame(width: leading ? extent : nil, height: leading ? nil : extent)
+            .background(theme.background.allowsHitTesting(false))
+            .overlay(alignment: .topLeading) { cells.offset(x: shift.x, y: shift.y) }
+            .clipped()
+            .frame(maxWidth: leading ? nil : .infinity, maxHeight: leading ? .infinity : nil,
+                   alignment: .topLeading)
+    }
+}
+
+/// The zone headings pinned over the scrolled graph (the left column, or the top row): they follow
+/// the scroll only along their own length. `scroll` is how far the graph is scrolled.
+struct TaskGraphHeadings: View {
+    var model: MonitorModel?
+    let graph: TaskGraphView
+    var size: TaskCardSize = .s
+    var vertical = false
+    var scroll: CGPoint = .zero
+    var openLanded: () -> Void = {}
+    @Environment(\.theme) var theme
+
+    var body: some View {
+        let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: size)
+        PinnedStrip(leading: vertical, extent: g.headingStripExtent, shift: g.pinnedShift(scroll: scroll, headings: true)) {
+            TaskGraphHeadingCells(model: model, graph: graph, geometry: g, openLanded: openLanded)
+        }
+    }
+}
+
+/// The priority band labels pinned over the scrolled graph, on the other edge than the headings.
+struct TaskGraphBandLabels: View {
+    let graph: TaskGraphView
+    var size: TaskCardSize = .s
+    var vertical = false
+    var scroll: CGPoint = .zero
+    @Environment(\.theme) var theme
+
+    var body: some View {
+        let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: size)
+        if g.bandStripExtent > 0 {
+            PinnedStrip(leading: !vertical, extent: g.bandStripExtent, shift: g.pinnedShift(scroll: scroll, headings: false)) {
+                TaskGraphBandCells(graph: graph, geometry: g)
+            }
+        }
+    }
+}
+
+/// Both pinned layers; the state labels are above the band labels where the two meet.
+struct TaskGraphPinnedLayers: View {
+    var model: MonitorModel?
+    let graph: TaskGraphView
+    var size: TaskCardSize = .s
+    var vertical = false
+    var scroll: CGPoint = .zero
+    var openLanded: () -> Void = {}
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            TaskGraphBandLabels(graph: graph, size: size, vertical: vertical, scroll: scroll)
+            TaskGraphHeadings(model: model, graph: graph, size: size, vertical: vertical, scroll: scroll, openLanded: openLanded)
+        }
+    }
+}
+
+/// The whole graph at full size, in the order: zone headings and separators, edges, cards.
+/// Cards come last, so edges are never drawn above one. With `labels` off the zone and band labels
+/// are left out (the scroller pins them over the scroll view instead); the space for them stays.
+struct TaskGraphCanvas: View {
+    @Environment(\.theme) var theme
+    var model: MonitorModel?
+    let graph: TaskGraphView
+    var size: TaskCardSize = .s
+    var vertical = false
+    var labels = true
+    var open: (UInt64) -> Void = { _ in }
+    var openLanded: () -> Void = {}
+
+    var body: some View {
+        let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: self.size)
+        let size = g.canvasSize
+        let m = TaskGraphGeometry.margin
+        ZStack(alignment: .topLeading) {
+            if labels {
+                TaskGraphHeadingCells(model: model, graph: graph, geometry: g, openLanded: openLanded)
+                TaskGraphBandCells(graph: graph, geometry: g)
+            }
+            ForEach(Array(graph.zones.enumerated()), id: \.offset) { i, z in
+                if i > 0 {
+                    separator(vertical ? CGRect(x: m, y: g.separatorY(beforeSlot: Int(z.firstSlot)), width: size.width - m, height: 1)
+                                       : CGRect(x: g.separatorX(beforeSlot: Int(z.firstSlot)), y: m, width: 1, height: size.height - m))
+                }
+            }
+            if graph.landedCount > 0 {
+                separator(vertical ? CGRect(x: m, y: g.separatorY(beforeSlot: g.slotCount), width: size.width - m, height: 1)
+                                   : CGRect(x: g.separatorX(beforeSlot: g.slotCount), y: m, width: 1, height: size.height - m))
+            }
+            ForEach(Array(graph.bands.enumerated()), id: \.offset) { i, b in
                 if i > 0 {
                     separator(vertical ? CGRect(x: g.bandSeparatorX(firstLane: Int(b.firstLane)), y: m, width: 1, height: size.height - 2 * m)
                                        : CGRect(x: m, y: g.bandSeparatorY(firstLane: Int(b.firstLane)), width: size.width - 2 * m, height: 1))
                 }
             }
             ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
-                let r = g.groupLabelRect(firstLane: Int(grp.firstLane), lastLane: Int(grp.lastLane))
-                Text(groupTitle(grp)).font(theme.small()).foregroundStyle(theme.muted)
-                    .lineLimit(vertical ? 3 : 6)
-                    .frame(width: r.width, height: r.height, alignment: .topLeading)
-                    .offset(x: r.minX, y: r.minY)
-                    .accessibilityIdentifier("graph:group:\(i)")
                 if i > 0 {
                     separator(vertical ? CGRect(x: g.groupSeparatorX(firstLane: Int(grp.firstLane)), y: m, width: 1, height: size.height - 2 * m)
                                        : CGRect(x: m, y: g.groupSeparatorY(firstLane: Int(grp.firstLane)), width: size.width - 2 * m, height: 1))
@@ -297,6 +416,12 @@ struct TaskGraphPage: View {
     }
 }
 
+/// The canvas' origin in the scroll view's space: the scroll offset, negated.
+struct GraphScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGPoint { .zero }
+    static func reduce(value: inout CGPoint, nextValue: () -> CGPoint) { value = nextValue() }
+}
+
 /// The canvas in a scroll view (both ways, in either orientation) that opens on the
 /// first running card. After a change of size or orientation the card that was nearest the scroll
 /// origin is brought back to it.
@@ -311,14 +436,21 @@ struct GraphScroller: View {
     let open: (UInt64) -> Void
     var openLanded: () -> Void = {}
     @Environment(\.theme) var theme
+    private static let space = "graph-scroll"
     @State private var placed = false
     @State private var nearOrigin: String?
+    /// How far the graph is scrolled; the pinned labels follow it along their own length.
+    @State private var scroll: CGPoint = .zero
 
     var body: some View {
         let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: size)
         ScrollViewReader { proxy in
             ScrollView([.horizontal, .vertical]) {
-                TaskGraphCanvas(model: model, graph: graph, size: size, vertical: vertical, open: open, openLanded: openLanded)
+                TaskGraphCanvas(model: model, graph: graph, size: size, vertical: vertical, labels: false,
+                                open: open, openLanded: openLanded)
+                    .background(GeometryReader { p in
+                        Color.clear.preference(key: GraphScrollOffsetKey.self, value: p.frame(in: .named(Self.space)).origin)
+                    })
                     .background(alignment: .topLeading) {
                         // One anchor per slot, since cards are placed by offset.
                         if vertical {
@@ -331,6 +463,12 @@ struct GraphScroller: View {
                             }.scrollTargetLayout().padding(.leading, TaskGraphGeometry.margin + g.gutter)
                         }
                     }
+            }
+            .coordinateSpace(name: Self.space)
+            .onPreferenceChange(GraphScrollOffsetKey.self) { o in scroll = CGPoint(x: -o.x, y: -o.y) }
+            .overlay(alignment: .topLeading) {
+                TaskGraphPinnedLayers(model: model, graph: graph, size: size, vertical: vertical, scroll: scroll,
+                                      openLanded: openLanded)
             }
             .scrollPosition(id: $nearOrigin, anchor: vertical ? .top : .leading)
             .simultaneousGesture(MagnifyGesture().onEnded { v in
