@@ -525,12 +525,30 @@ fn masons_own_impact_map_selects_suites_by_path() {
             "rust-toolchain.toml"
         ]),
         Selection::Some(
-            ["cargo-workspace", "fmt", "clippy", "guards"]
-                .map(String::from)
-                .to_vec()
+            [
+                "cargo-workspace",
+                "fmt",
+                "clippy",
+                "guards",
+                "windows-check"
+            ]
+            .map(String::from)
+            .to_vec()
         )
     );
-    assert_eq!(pick(&["Cargo.lock"]), one("cargo-workspace"));
+    assert_eq!(
+        pick(&["Cargo.lock"]),
+        two("cargo-workspace", "windows-check")
+    );
+    // `windows-check` (#2648) runs in each task's test step for Rust and manifest changes, not
+    // for docs or clients.
+    let windows = |paths: &[&str]| match pick(paths) {
+        Selection::Some(v) => v.contains(&"windows-check".to_string()),
+        Selection::All => true,
+    };
+    assert!(windows(&["crates/store/src/lib.rs"]));
+    assert!(!windows(&["docs/x.md"]));
+    assert!(!windows(&["clients/swift/Sources/A.swift"]));
     // Shared client inputs run the three build suites; `exit-scripts` (s249) runs only for a
     // change under `scripts/exit/`.
     let three = Selection::Some(
@@ -582,9 +600,16 @@ fn masons_own_impact_map_selects_suites_by_path() {
     // `exit-census` joined the step's list so a task's test step runs what its impact map
     // selects (2026-12-15), as run_check already did (s998, decision 0991). This follows the
     // definition as written; a change to the bindings updates the number on purpose.
-    assert_eq!(all.len(), 10);
+    // `windows-check` is the eleventh: its `portability` level is bound to the test step only,
+    // so development does not run it (2026-12-15).
+    assert_eq!(all.len(), 11);
     assert_eq!(d.testing.bound(When::Development).len(), 10);
-    assert_eq!(d.testing.bound(When::TestStep).len(), 10);
+    assert_eq!(d.testing.bound(When::TestStep).len(), 11);
+    assert!(!d
+        .testing
+        .bound(When::Development)
+        .iter()
+        .any(|s| s.name == "windows-check"));
 }
 
 #[test]

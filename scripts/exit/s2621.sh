@@ -6,5 +6,6 @@ cd "$(dirname "$0")/../.."
 grep -q 'StoreError::Full' crates/store/src/lib.rs
 grep -q 'FULL_PROBE_INTERVAL_MS' crates/store/src/lib.rs
 ! grep -q 'replay after a failed append' crates/store/src/lib.rs
-grep -q 'store_full;' crates/daemon/tests/it/main.rs
+test -f crates/daemon/tests/it/store_full.rs
+grep -Fxq 'mason_it_modules::it_modules!();' crates/daemon/tests/it/main.rs
 echo "s2621 ok"
