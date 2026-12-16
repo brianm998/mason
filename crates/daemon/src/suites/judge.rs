@@ -1620,6 +1620,7 @@ mod executed_proof_tests {
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         };
         let j = judge_ran_with(&s, &ran, Path::new("."), None);
         assert!(
@@ -1646,6 +1647,7 @@ mod executed_proof_tests {
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         };
         let starved = "test a::ok ... ok\ntest a::d ... FAILED\n\
                        mason-world-timeout 120000 a::d held by: ? (? s)\n";
