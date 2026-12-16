@@ -1855,6 +1855,7 @@ impl Daemon {
 
     /// [`Daemon::next_admission`] and the account the provider proxy chose for it.
     pub fn admission(&self, w: &mason_engine::World) -> Option<(TaskId, String)> {
+        let in_flight = crate::file_hold::InFlightCache::default();
         // Accounts are separate: a full one holds back only its own projects.
         let free: std::collections::HashMap<&str, u32> = self
             .accounts
@@ -1914,7 +1915,7 @@ impl Daemon {
             .filter(|t| self.check_hold(w, t).is_none())
             // A task that changes the same files as one in testing, review or landing waits
             // for it to land (s398).
-            .filter(|t| self.file_hold(w, t).is_none())
+            .filter(|t| self.file_hold_with(w, t, &in_flight).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
             .filter(|t| self.in_flight_hold(w, t.project).is_none())
             // (A usage window that will not last, or too much context parked on checks, is
