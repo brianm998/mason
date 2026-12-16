@@ -19,6 +19,7 @@ while read -r line; do
   done
   if [ $found = 0 ]; then echo "FAIL s599: no test target '$name' for line: $line"; fail=1; fi
 done < .mason/smoke-tests.txt
-grep -q '^mod landing_floor;' crates/daemon/tests/it/main.rs || { echo "FAIL s599: landing_floor module missing"; fail=1; }
+{ [ -f crates/daemon/tests/it/landing_floor.rs ] &&
+  grep -Fxq 'mason_it_modules::it_modules!();' crates/daemon/tests/it/main.rs; } || { echo "FAIL s599: landing_floor module missing"; fail=1; }
 [ $fail = 0 ] && echo "PASS s599"
 exit $fail

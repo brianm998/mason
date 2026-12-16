@@ -89,6 +89,32 @@ pub fn save(
     now
 }
 
+/// How often [`save_throttled`] writes when only the waited time moved.
+pub const SAVE_EVERY: Duration = Duration::from_secs(10);
+
+/// [`save`], but when only the waited time has changed (it moves every second while an agent
+/// queues) it writes at most once per `every`, counted from `wrote_at`; a change in the
+/// progress credit or the GitHub part is written at once, and `force` (the thread stopping)
+/// writes whatever is not yet on disk. What a crash loses is at most `every` of waited time,
+/// which [`load`] only ever credits back, so a restarted agent is stopped that much sooner,
+/// never later. Returns what is on disk; `wrote_at` moves when a write was tried.
+pub fn save_throttled(
+    extra: &DeadlineExtra,
+    path: &std::path::Path,
+    last: (u64, u64, u64),
+    wrote_at: &mut std::time::Instant,
+    every: Duration,
+    force: bool,
+) -> (u64, u64, u64) {
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let parts_moved = ms(extra.progressed()) != last.1 || ms(extra.remote()) != last.2;
+    if force || parts_moved || wrote_at.elapsed() >= every {
+        *wrote_at = std::time::Instant::now();
+        return save(extra, path, last);
+    }
+    last
+}
+
 /// Read what [`save`] wrote into `extra`; returns it. Nothing there leaves `extra` as it is.
 /// A file from before the GitHub part has two numbers; that part is then zero.
 pub fn load(extra: &DeadlineExtra, path: &std::path::Path) -> (u64, u64, u64) {
@@ -152,6 +178,44 @@ pub fn timeout_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_waiting_agent_is_written_every_so_often_and_a_credit_at_once() {
+        let dir = std::env::temp_dir().join(format!("mason-deadline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("extra.kv");
+        let extra = DeadlineExtra::default();
+        let every = Duration::from_secs(3600);
+        let mut at = std::time::Instant::now();
+        let mut last = (0, 0, 0);
+        // Only the waited time moves: inside the interval nothing is written.
+        extra.restore(Duration::from_millis(1000), Duration::ZERO);
+        last = save_throttled(&extra, &path, last, &mut at, every, false);
+        assert_eq!(last, (0, 0, 0));
+        assert!(!path.exists());
+        // The progress credit moved: written at once.
+        extra.restore(Duration::from_millis(2000), Duration::from_millis(500));
+        last = save_throttled(&extra, &path, last, &mut at, every, false);
+        assert_eq!(last, (2000, 500, 0));
+        // The GitHub part moved: written at once.
+        extra.restore_remote(Duration::from_millis(700));
+        last = save_throttled(&extra, &path, last, &mut at, every, false);
+        assert_eq!(last, (2000, 500, 700));
+        // Waited again, inside the interval: kept back; a stop writes it.
+        extra.restore(Duration::from_millis(3000), Duration::from_millis(500));
+        last = save_throttled(&extra, &path, last, &mut at, every, false);
+        assert_eq!(last.0, 2000);
+        last = save_throttled(&extra, &path, last, &mut at, every, true);
+        assert_eq!(last, (3000, 500, 700));
+        let back = DeadlineExtra::default();
+        assert_eq!(load(&back, &path), (3000, 500, 700));
+        // Once the interval has passed the waited time is written without a force.
+        extra.restore(Duration::from_millis(4000), Duration::from_millis(500));
+        let mut old = std::time::Instant::now() - every;
+        last = save_throttled(&extra, &path, last, &mut old, every, false);
+        assert_eq!(last.0, 4000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     const H: Duration = Duration::from_secs(3600);
 

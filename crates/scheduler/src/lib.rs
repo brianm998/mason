@@ -27,6 +27,6 @@ pub use ledger::{Ledger, Snapshot, Stall};
 pub use plan::{
     is_gha_pool, is_runner_request, plan, Capacity, CompilePace, CpuGate, DiskGate, HeatCeiling,
     Holder, Kind, Needs, Plan, PolicyGate, Request, StallGate, ThermalGate, ThermalHold, World,
-    COMPILE, GHA, GHA_DEBT, GHA_MACOS,
+    COMPILE, GHA, GHA_DEBT, GHA_MACOS, GHA_WORK,
 };
 pub use rank::Rank;
