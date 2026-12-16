@@ -1,5 +1,5 @@
-# 2639: the sidebar scroll test jumps to the end
+# 2639: the sidebar scroll test waits on a condition
 
-Decision: wait on a condition (settled extent and last link realised), not on elapsed time.
-The test drew up to 400 times; a jump to the end takes a few passes. `draw` keeps its 0.1 s
-run-loop turn because a zero-wait turn failed in CI. See docs/stages/s2886.md.
+Decision: stop on a settled extent and a realised last link, not on a fixed count, and drop the 0.1 s
+wait per draw. A jump to the end does not realise the lazy list's last row, so the 400-point step stays.
+See docs/stages/s2886.md.
