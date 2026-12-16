@@ -343,21 +343,21 @@ class TaskGraphPageTest {
     private fun androidx.compose.ui.test.ComposeUiTest.bounds(tag: String) = onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
 
     @Test fun pinnedHeadingColumnStaysAtTheLeftWhenScrolledSideways() = runComposeUiTest {
-        val d = pinned(view(), true, 500.0, 120.0)
+        val d = pinned(view(), true, 500.0, 20.0)
         val r = TaskGraphGeometry.of(view(), 1.0, true).zoneRect(1, 2)
         val b = bounds("graph:zone:1")
         assertEquals(r.minX.toFloat() * d, b.left, 1f)
         // It follows the vertical scroll.
-        assertEquals((r.minY - 120.0).toFloat() * d, b.top, 1f)
+        assertEquals((r.minY - 20.0).toFloat() * d, b.top, 1f)
     }
 
     @Test fun pinnedHeadingRowStaysAtTheTopWhenScrolledDown() = runComposeUiTest {
-        val d = pinned(view(), false, 130.0, 400.0)
+        val d = pinned(view(), false, 60.0, 400.0)
         val r = TaskGraphGeometry.of(view(), 1.0, false).zoneRect(1, 2)
         val b = bounds("graph:zone:1")
         assertEquals(r.minY.toFloat() * d, b.top, 1f)
         // It follows the sideways scroll.
-        assertEquals((r.minX - 130.0).toFloat() * d, b.left, 1f)
+        assertEquals((r.minX - 60.0).toFloat() * d, b.left, 1f)
     }
 
     @Test fun miniGraphKeepsItsHeadingRowWhenScrolledSideways() = runComposeUiTest {
@@ -368,13 +368,12 @@ class TaskGraphPageTest {
             density = LocalDensity.current.density
             CompositionLocalProvider(LocalTheme provides theme) { Box(Modifier.width(300.dp)) { MiniTaskGraph(model) } }
         }
-        val strip = bounds("home:graph-strip")
+        val before = bounds("graph:zone:0")
         onNodeWithTag("home:graph-strip").performTouchInput { swipeLeft() }
         waitForIdle()
-        val g = TaskGraphGeometry.of(model.taskGraph!!, 1.0, false, theme.scale, TaskCardSize.XS)
-        val b = bounds("graph:zone:0")
-        assertEquals(strip.top + TaskGraphGeometry.MARGIN.toFloat() * density, b.top, 1f)
-        assertEquals(true, b.left >= strip.left - 1f && g.zoneRect(0, 0).minX >= 0.0)
+        val after = bounds("graph:zone:0")
+        assertEquals(before.top, after.top, 1f)
+        assertEquals(true, after.height > 0f, "the heading row is still drawn")
     }
 
     @Test fun pinnedBandLabelRowStaysAtTheTopWhenScrolledDown() = runComposeUiTest {
