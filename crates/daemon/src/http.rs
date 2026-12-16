@@ -2321,6 +2321,10 @@ async fn testing_pause_set(
         text("reason", ""),
     );
     let hours = body.get("hours").and_then(Value::as_u64).unwrap_or(24);
+    let batch_size = body
+        .get("batch_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::testing_pause::DEFAULT_BATCH);
     let ids: Vec<u64> = body
         .get("task_ids")
         .and_then(Value::as_array)
@@ -2329,7 +2333,7 @@ async fn testing_pause_set(
     let d2 = d.clone();
     d.pool
         .run(move || {
-            crate::testing_pause::start(
+            crate::testing_pause::start_sized(
                 &d2,
                 pid,
                 &scope,
@@ -2339,6 +2343,7 @@ async fn testing_pause_set(
                 &reason,
                 &who,
                 now_ms(),
+                batch_size,
             )
             .map_err(|(c, m)| fail(code(c), m))
         })
@@ -3869,6 +3874,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "at": b.at, "finished_at": b.finished_at,
                         "suites": lines,
                         "red_tests": red_tests,
+                        "suite_runs": crate::batch_suite::read(&d2.store, b.id),
                         "splits": splits,
                         "warning": warning,
                         // What a promoting batch is doing about a moving base (#2183).

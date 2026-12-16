@@ -1516,6 +1516,8 @@ const STEPS: &[&str] = &[
          outcome    TEXT NOT NULL DEFAULT ''
      );
      CREATE INDEX batch_steps_batch ON batch_steps(batch);",
+    // (#2812) The batch size landing forms at while the pause is on (default 32). Additive.
+    "ALTER TABLE testing_pauses ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 32;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
