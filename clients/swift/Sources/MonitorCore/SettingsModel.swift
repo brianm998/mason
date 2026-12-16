@@ -21,6 +21,18 @@ public struct SettingsSnapshot: Equatable, Sendable {
         public var token: String
     }
 
+    /// The in-flight cap and what it counts (#2839): `cap` is nil for no cap.
+    public struct InFlight: Equatable, Sendable {
+        public var cap: Int?
+        public var takingSlots: Int
+        public var held: Int
+
+        /// "M in flight now (not counting tasks landing or waiting for you); H held by the cap".
+        public var line: String {
+            "\(takingSlots) in flight now (not counting tasks landing or waiting for you); \(held) held by the cap"
+        }
+    }
+
     public static let dispositionKeys = ["agent_normal", "agent_blocks", "outside_normal", "outside_blocks"]
     public static let introspectionKeys = ["low_small", "low_large", "high_small", "high_large"]
     public static let dispositions = ["proposed", "queued"]
@@ -33,6 +45,8 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var perDay = 0
     public var schedules: [Schedule] = []
     public var tracker: Tracker? = nil
+    /// Absent when the daemon is too old to send it.
+    public var inFlight: InFlight? = nil
 
     public init() {}
 
@@ -49,6 +63,10 @@ public struct SettingsSnapshot: Equatable, Sendable {
         schedules = (v["schedules"] as? [[String: Any]] ?? []).map {
             Schedule(name: $0["name"] as? String ?? "?", kind: $0["kind"] as? String ?? "task",
                      every: $0["every"] as? String ?? "", title: $0["title"] as? String ?? "")
+        }
+        if let f = v["in_flight"] as? [String: Any] {
+            inFlight = InFlight(cap: f["cap"] as? Int, takingSlots: f["taking_slots"] as? Int ?? 0,
+                                held: f["held"] as? Int ?? 0)
         }
         if let t = v["tracker"] as? [String: Any] {
             tracker = Tracker(intervalS: t["interval_s"] as? Int ?? 60, label: t["label"] as? String ?? "",
@@ -269,6 +287,15 @@ public enum SettingsPayload {
     }
     public static func cap(key: String, value: Int) -> String {
         encode(["proposals": [key: value]])
+    }
+    /// Is this queued task's activity the daemon's "Held: at the in-flight cap (N)"?
+    public static func isInFlightHold(_ activity: String) -> Bool {
+        activity.hasPrefix("Held: at the in-flight cap")
+    }
+    /// `{"set": {"max_in_flight": N}}`, or `null` for no cap.
+    public static func inFlightCap(_ n: Int?) -> String {
+        let v: Any = n.map { $0 as Any } ?? NSNull()
+        return encode(["set": ["max_in_flight": v]])
     }
     public static func schedule(name: String, every: String) -> String {
         encode(["schedules": [name: ["every": every]]])

@@ -192,27 +192,34 @@ public enum ChatRows {
     }
 
     public static func rows(_ messages: [ChatMessage]) -> [Row] {
-        let latestPlan = messages.last(where: { $0.kind == "plan" })?.id
+        var latestPlan: UInt64?
+        var nextOwner: ChatMessage?
         var out: [Row] = []
-        for (i, m) in messages.enumerated() {
+        for m in messages.reversed() {
             switch m.kind {
             case "choices":
-                out.append(.choices(m, answered: messages[(i + 1)...].first(where: { $0.kind == "owner" })))
+                out.append(.choices(m, answered: nextOwner))
             case "suggestion": break
-            case "owner": out.append(.owner(m))
+            case "owner":
+                nextOwner = m
+                out.append(.owner(m))
             case "agent": out.append(.agent(m))
-            case "tool": out.append(.tool(m, edit: nil))
-            case "edit":
-                if case .tool(let t, nil)? = out.last {
-                    out[out.count - 1] = .tool(t, edit: m)
+            case "tool":
+                // In reverse order the next visible row is already at the tail.
+                if case .edit(let edit)? = out.last {
+                    out[out.count - 1] = .tool(m, edit: edit)
                 } else {
-                    out.append(.edit(m))
+                    out.append(.tool(m, edit: nil))
                 }
-            case "plan": if m.id == latestPlan { out.append(.plan(m)) }
+            case "edit": out.append(.edit(m))
+            case "plan":
+                if latestPlan == nil { latestPlan = m.id }
+                if m.id == latestPlan { out.append(.plan(m)) }
             case "status": break
             default: out.append(.notice(m))
             }
         }
+        out.reverse()
         return out
     }
 

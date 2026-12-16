@@ -70,6 +70,9 @@ pub struct Accounts {
     snap: Mutex<BTreeMap<String, ProjectSnap>>,
     dirty: AtomicBool,
     running: AtomicBool,
+    /// Held while a run reads the world and stores its snapshots, so an older run cannot
+    /// overwrite a newer one.
+    refresh_lock: Mutex<()>,
 }
 
 impl Accounts {
@@ -148,6 +151,11 @@ pub fn refresh(d: &Daemon) {
     {
         return;
     }
+    let _run = d
+        .release_accounts()
+        .refresh_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Ok(w) = d.world() else { return };
     for (pid, p) in d.projects() {
         let mut snap = match project_snap(d, &w, pid, p) {

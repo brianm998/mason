@@ -1247,6 +1247,24 @@ pub fn broker_locks_taken_by_this_thread() -> usize {
     LOCKS_TAKEN.with(|c| c.get())
 }
 
+/// Frees a request that `acquire_at` has not turned into a `Lease` yet, when the code between
+/// the two unwinds (#2926).
+struct AcquireGuard<'a> {
+    b: &'a Arc<Broker>,
+    id: u64,
+    task: TaskId,
+    armed: bool,
+}
+
+impl Drop for AcquireGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            lock(&self.b.st).kernel_waits.remove(&self.id);
+            self.b.release(self.id, Some(self.task));
+        }
+    }
+}
+
 fn lock<'a>(m: &'a Mutex<State>) -> MutexGuard<'a, State> {
     LOCKS_TAKEN.with(|c| c.set(c.get() + 1));
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -3361,6 +3379,14 @@ impl Broker {
             self.quick_pass(&mut st);
             id
         };
+        // From here to `Ok(Lease)` caller code runs (`on_wait`, `alive`); a panic in it must
+        // not leave the entry granted or waiting for good (#2926).
+        let mut guard = AcquireGuard {
+            b: self,
+            id,
+            task,
+            armed: true,
+        };
         let mut announced = false;
         let mut last_check = Instant::now();
         loop {
@@ -3387,12 +3413,18 @@ impl Broker {
                 if st.by_task.get(&task) == Some(&id) {
                     st.by_task.remove(&task);
                 }
-                return Err(Cancelled);
+                {
+                    guard.armed = false;
+                    return Err(Cancelled);
+                }
             }
             if nowait {
                 drop(st);
                 self.release(id, Some(task));
-                return Err(Cancelled);
+                {
+                    guard.armed = false;
+                    return Err(Cancelled);
+                }
             }
             if !announced {
                 let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
@@ -3417,7 +3449,10 @@ impl Broker {
                 last_check = Instant::now();
                 if !alive() {
                     self.release(id, Some(task));
-                    return Err(Cancelled);
+                    {
+                        guard.armed = false;
+                        return Err(Cancelled);
+                    }
                 }
                 continue;
             }
@@ -3501,7 +3536,10 @@ impl Broker {
             if !alive() {
                 lock(&self.st).kernel_waits.remove(&id);
                 self.release(id, Some(task));
-                return Err(Cancelled);
+                {
+                    guard.armed = false;
+                    return Err(Cancelled);
+                }
             }
         };
         {
@@ -3509,6 +3547,7 @@ impl Broker {
             st.kernel_waits.remove(&id);
             st.self_waits.remove(&id);
         }
+        guard.armed = false;
         Ok(Lease {
             b: self.clone(),
             id,
@@ -4346,6 +4385,55 @@ impl Broker {
         drop(st);
         self.cv.notify_all();
         had
+    }
+
+    /// Number this daemon boot's lease ids: call once, before any lease is opened.
+    pub fn set_epoch(&self, epoch: u64) {
+        lock(&self.st).ledger.set_epoch(epoch);
+    }
+
+    /// Remove the free lease markers of other boots from the locks directory.
+    pub fn sweep_lease_markers(&self, epoch: u64) -> usize {
+        self.locks.sweep_other_epochs(epoch)
+    }
+
+    /// The boot epoch of the ids this broker hands out.
+    pub fn epoch(&self) -> u64 {
+        lock(&self.st).ledger.epoch()
+    }
+
+    /// Would [`Broker::lease_close_external`] accept this id? Changes nothing.
+    pub fn external_check_id(&self, id: u64) -> Result<(), bool> {
+        Self::external_check(&lock(&self.st), id)
+    }
+
+    fn external_check(st: &State, id: u64) -> Result<(), bool> {
+        if Ledger::epoch_of(id) != st.ledger.epoch() {
+            return Err(true);
+        }
+        match st.meta.get(&id) {
+            Some(Meta::External { .. }) => Ok(()),
+            // Gone already (a retry of a release): nothing to close, nothing wrong.
+            None if !st.ledger.holds(id) && !st.ledger.is_waiting(id) => Ok(()),
+            _ => Err(false),
+        }
+    }
+
+    /// Close a lease only if it is an external one (a `mason run`'s) of this boot: what an
+    /// HTTP release may do. A pipeline step's own lease, an adopted host or another boot's id
+    /// is left alone. `Err(true)`: an id of another epoch; `Err(false)`: not external.
+    pub fn lease_close_external(&self, id: u64) -> Result<bool, bool> {
+        let mut st = lock(&self.st);
+        Self::external_check(&st, id)?;
+        let had = st.ledger.release(id);
+        st.meta.remove(&id);
+        st.lease_tasks.remove(&id);
+        st.self_waits.remove(&id);
+        st.update_leases.remove(&id);
+        st = self.pass(st);
+        drop(st);
+        self.cv.notify_all();
+        Ok(had)
     }
 
     pub fn lease_close(&self, id: u64) -> bool {
@@ -7500,5 +7588,96 @@ pub(crate) mod tests {
         let view = Broker::gha_view(&lock(&b.st));
         assert_eq!(view["macos"]["other"].as_u64(), Some(2));
         assert_eq!(view["other"].as_u64(), Some(2));
+    }
+
+    #[test]
+    fn close_external_leaves_a_job_lease_and_another_epoch_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = compile_broker(dir.path(), 2);
+        b.set_epoch(5);
+        let one = BTreeMap::from([("compile".to_string(), 1)]);
+        let job = queue_task(&b, 1, &one);
+        assert_eq!(Ledger::epoch_of(job), 5);
+        assert_eq!(b.lease_close_external(job), Err(false));
+        assert!(
+            lock(&b.st).ledger.holds(job),
+            "the job's lease is unchanged"
+        );
+        let ext = b.lease_open("run", &one);
+        assert_eq!(Ledger::epoch_of(ext), 5);
+        // The same counter value in an older boot names nothing here.
+        assert_eq!(
+            b.lease_close_external(ext & 0xffff_ffff | 4 << 32),
+            Err(true)
+        );
+        assert!(lock(&b.st).ledger.holds(ext));
+        assert_eq!(b.lease_close_external(ext), Ok(true));
+        assert!(!lock(&b.st).ledger.holds(ext));
+        assert_eq!(
+            b.lease_close_external(ext),
+            Ok(false),
+            "a retry is harmless"
+        );
+        assert!(lock(&b.st).ledger.holds(job));
+    }
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_on_wait_frees_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ResourceCfg {
+            machine: BTreeMap::from([("compile".to_string(), 1)]),
+            ..Default::default()
+        };
+        let b = Broker::new(
+            dir.path().join("locks"),
+            dir.path().join("limits.kv"),
+            &cfg,
+            2,
+            crate::cpu::FakeCpu::new(0),
+            &[],
+        )
+        .unwrap();
+        let rank = |t: u64| Rank::new(false, 1, 2, t, t, false);
+        let first = b
+            .acquire(
+                TaskId(1),
+                "#1",
+                rank(1),
+                Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        // The second request waits; its announcement panics.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            b.acquire(
+                TaskId(2),
+                "#2",
+                rank(2),
+                Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| panic!("injected panic in on_wait"),
+            )
+        }));
+        assert!(r.is_err());
+        assert!(!b.has_lease(TaskId(2)), "the panicked request was freed");
+        drop(first);
+        // Nothing is left granted or queued ahead: a third request gets the unit at once.
+        let third = b
+            .acquire(
+                TaskId(3),
+                "#3",
+                rank(3),
+                Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        drop(third);
     }
 }

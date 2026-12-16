@@ -25,6 +25,10 @@ use std::sync::Arc;
 
 /// The longest a pause may last.
 pub const MAX_HOURS: u64 = 24;
+/// The batch size landing forms at during a pause when the owner names none.
+pub const DEFAULT_BATCH: u64 = 32;
+/// The largest batch size a pause may name.
+pub const MAX_BATCH: u64 = 200;
 pub const SCOPES: [&str; 2] = ["landing", "all"];
 pub const SETS: [&str; 4] = ["waiting", "waiting_and_testing", "until_empty", "list"];
 
@@ -82,7 +86,24 @@ fn ensure_debt(d: &Arc<Daemon>, p: &TestingPause, task: u64) -> bool {
         .is_ok()
 }
 
-/// The owner starts a pause for `hours` (1 to 24).
+/// The open, unexpired pause of a project, if any: what batching reads (#2812).
+pub fn active(d: &Daemon, pid: ProjectId) -> Option<TestingPause> {
+    d.store
+        .open_testing_pause(pid.0)
+        .ok()
+        .flatten()
+        .filter(|p| p.live_at(now_ms()))
+}
+
+/// The batch note while a pause is on: what the batch line and `BatchDetail` say.
+pub fn note(p: &TestingPause) -> String {
+    format!(
+        "testing paused: lint and build only, batches of {}, whole runs paused",
+        p.batch_size
+    )
+}
+
+/// The owner starts a pause for `hours` (1 to 24), with the default batch size.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     d: &Arc<Daemon>,
@@ -94,6 +115,34 @@ pub fn start(
     reason: &str,
     who: &str,
     now: u64,
+) -> Result<TestingPause, (u16, String)> {
+    start_sized(
+        d,
+        pid,
+        scope,
+        set,
+        task_ids,
+        hours,
+        reason,
+        who,
+        now,
+        DEFAULT_BATCH,
+    )
+}
+
+/// [`start`] with the batch size landing forms at while the pause is on (1 to [`MAX_BATCH`]).
+#[allow(clippy::too_many_arguments)]
+pub fn start_sized(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    scope: &str,
+    set: &str,
+    task_ids: &[u64],
+    hours: u64,
+    reason: &str,
+    who: &str,
+    now: u64,
+    batch_size: u64,
 ) -> Result<TestingPause, (u16, String)> {
     if !crate::attention::is_owner(d, who) {
         return Err(crate::selfguard::refuse_not_owner(d, who));
@@ -110,6 +159,9 @@ pub fn start(
     }
     if !(1..=MAX_HOURS).contains(&hours) {
         return Err((400, format!("hours must be 1 to {MAX_HOURS}")));
+    }
+    if !(1..=MAX_BATCH).contains(&batch_size) {
+        return Err((400, format!("batch_size must be 1 to {MAX_BATCH}")));
     }
     if reason.trim().is_empty() {
         return Err((400, "say why testing is paused".to_string()));
@@ -144,7 +196,9 @@ pub fn start(
     let expires = now + hours * 3_600_000;
     let id = d
         .store
-        .start_testing_pause(pid.0, who, reason, now, expires, scope, set, &members)
+        .start_testing_pause(
+            pid.0, who, reason, now, expires, scope, set, &members, batch_size,
+        )
         .map_err(|e| (500, e.to_string()))?;
     let pause = d
         .store
@@ -578,6 +632,7 @@ pub fn status_json(d: &Arc<Daemon>, pid: ProjectId) -> Value {
                 "end_reason": p.end_reason,
                 "tasks": p.tasks,
                 "set_size": p.tasks.len(),
+                "batch_size": p.batch_size,
                 "landed": landed,
                 "left": left,
             })

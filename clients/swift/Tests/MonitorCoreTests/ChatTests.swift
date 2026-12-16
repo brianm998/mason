@@ -42,6 +42,19 @@ final class ChatTests: XCTestCase {
         XCTAssertEqual(t.latestStatus?.costUSD, 0.5)
     }
 
+    func testChoicesUseTheFirstLaterOwnerEvenWithMultipleReplies() {
+        let a = ChatMessage(id: 1, role: "agent", kind: "choices", text: "A?")
+        let b = ChatMessage(id: 2, role: "agent", kind: "choices", text: "B?")
+        let first = ChatMessage(id: 3, role: "owner", text: "yes")
+        let second = ChatMessage(id: 4, role: "owner", text: "no")
+        let c = ChatMessage(id: 5, role: "agent", kind: "choices", text: "C?")
+        XCTAssertEqual(ChatRows.rows([a, first]), [.choices(a, answered: first), .owner(first)])
+        XCTAssertEqual(ChatRows.rows([a, b, first, second, c]), [
+            .choices(a, answered: first), .choices(b, answered: first),
+            .owner(first), .owner(second), .choices(c, answered: nil),
+        ])
+    }
+
     func testRowsDropStatusAndStalePlansAndFoldAnEditIntoItsToolRow() {
         let rows = ChatRows.rows(OwnerSessionTranscript(json: Self.everyKind).messages)
         XCTAssertEqual(rows.map(\.id), [1, 3, 6, 7, 8, 9])
