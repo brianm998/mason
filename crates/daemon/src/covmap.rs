@@ -2272,34 +2272,90 @@ fn save_state(dir: &Path, s: &RunState) {
     let _ = std::fs::write(&tmp, s.encode()).and_then(|()| std::fs::rename(&tmp, state_file(dir)));
 }
 
+/// What the alert pass takes from the map file: its `made_at` and `commit`, and whether it is
+/// the old format. `None` when the file does not decode. Read again only when the file changes
+/// (see [`crate::statcache`]), so the pass every 5 s does not decode a multi-megabyte map.
+#[derive(Debug, Clone, PartialEq)]
+struct MapHead {
+    made_at: u64,
+    commit: String,
+    legacy: bool,
+}
+
+static MAP_HEAD: std::sync::LazyLock<crate::statcache::StatCache<Option<MapHead>>> =
+    std::sync::LazyLock::new(crate::statcache::StatCache::new);
+
+fn map_head(cache: &crate::statcache::StatCache<Option<MapHead>>, file: &Path) -> Option<MapHead> {
+    cache
+        .get(file, |p| {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|t| CoverageMap::decode(&t))
+                .map(|m| MapHead {
+                    made_at: m.made_at,
+                    commit: m.commit.clone(),
+                    legacy: m.legacy(),
+                })
+        })
+        .and_then(|h| (*h).clone())
+}
+
+/// [`stale_estimate`] from the map's head: the answer is kept by (repo, map commit, `made_at`,
+/// tip), so the map itself is decoded (`load`) only when that question is new.
+fn stale_estimate_of(
+    repo: &Path,
+    head: &MapHead,
+    tip: &str,
+    load: impl FnOnce() -> Option<CoverageMap>,
+) -> Option<usize> {
+    if head.legacy {
+        return None;
+    }
+    let key = (
+        repo.to_path_buf(),
+        head.commit.clone(),
+        head.made_at,
+        tip.to_string(),
+    );
+    stale_memo(&STALE_MEMO, key, || {
+        let old = load()?;
+        stale_from_git(repo, &old, tip)
+    })
+}
+
+/// The commit a base ref names: from the ref files, else git. Empty when neither can say.
+fn tip_of(repo: &Path, base_ref: &str) -> String {
+    crate::file_hold::read_ref(repo, base_ref).unwrap_or_else(|| {
+        mason_landing::git::run(repo, &["rev-parse", base_ref])
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default()
+    })
+}
+
 /// The covmap alert, if runs keep failing: (key, kind, text).
 pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
     let dir = d.cfg.data_dir.join("covmap");
-    let made = std::fs::read_to_string(file_in(&dir))
-        .ok()
-        .and_then(|t| CoverageMap::decode(&t))
-        .map(|m| m.made_at);
-    let project = d
-        .projects()
-        .into_values()
-        .find(|p| maps_project(p))
-        .map_or("mason".to_string(), |p| p.id.clone());
+    let file = file_in(&dir);
+    let head = map_head(&MAP_HEAD, &file);
+    let made = head.as_ref().map(|h| h.made_at);
+    let proj = d.projects().into_values().find(|p| maps_project(p));
+    let project = proj.as_ref().map_or("mason".to_string(), |p| p.id.clone());
     let mut out: Vec<(String, String, String)> = load_state(&dir)
         .alert(&project, made, now_secs())
         .map(|t| ("covmap".to_string(), "covmap".to_string(), t))
         .into_iter()
         .collect();
     // No refresh for 12 h while the stale count is over the threshold.
-    if let (Some(made), Some(p)) = (made, d.projects().into_values().find(|p| maps_project(p))) {
-        let age = now_secs().saturating_sub(made);
+    if let (Some(head), Some(p)) = (head, proj) {
+        let age = now_secs().saturating_sub(head.made_at);
         if age >= ALERT_AGE_SECS {
-            let old = std::fs::read_to_string(file_in(&dir))
-                .ok()
-                .and_then(|t| CoverageMap::decode(&t));
-            let tip = mason_landing::git::run(&p.path, &["rev-parse", &p.base_ref()])
-                .map(|t| t.trim().to_string())
-                .unwrap_or_default();
-            let n = stale_estimate(&p.path, old.as_ref(), &tip).unwrap_or(0);
+            let tip = tip_of(&p.path, &p.base_ref());
+            let n = stale_estimate_of(&p.path, &head, &tip, || {
+                std::fs::read_to_string(&file)
+                    .ok()
+                    .and_then(|t| CoverageMap::decode(&t))
+            })
+            .unwrap_or(0);
             if let Some(t) = stale_alert(age, n, refresh_stale(&d.cfg.config_dir)) {
                 out.push(("covmap-stale".to_string(), "covmap".to_string(), t));
             }
@@ -2938,6 +2994,55 @@ mod tests {
             ),
             Some("crates/daemon/src/http.rs".to_string())
         );
+    }
+
+    #[test]
+    fn the_map_head_is_decoded_again_only_when_the_file_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("covmap-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("covmap.kv");
+        let write = |at: u64| {
+            let tmp = dir.join("covmap.kv.tmp");
+            std::fs::write(&tmp, CoverageMap::new("abc", at).encode()).unwrap();
+            std::fs::rename(&tmp, &f).unwrap();
+        };
+        let cache = crate::statcache::StatCache::new();
+        assert!(map_head(&cache, &f).is_none());
+        write(1000);
+        assert_eq!(map_head(&cache, &f).unwrap().made_at, 1000);
+        assert_eq!(map_head(&cache, &f).unwrap().commit, "abc");
+        assert_eq!(cache.loads(), 1, "the second look decodes nothing");
+        write(2000);
+        assert_eq!(map_head(&cache, &f).unwrap().made_at, 2000);
+        assert_eq!(cache.loads(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_map_is_loaded_for_a_stale_estimate_only_when_the_question_is_new() {
+        let head = MapHead {
+            made_at: 77,
+            commit: "no-such-commit".into(),
+            legacy: false,
+        };
+        let loads = std::cell::Cell::new(0);
+        let ask = |repo: &str, h: &MapHead| {
+            stale_estimate_of(Path::new(repo), h, "tip", || {
+                loads.set(loads.get() + 1);
+                None
+            })
+        };
+        // A failed answer is not kept, so each ask loads: the memo is exercised by the older
+        // test; here the legacy format asks for nothing at all.
+        assert_eq!(ask("/nonexistent-repo", &head), None);
+        assert_eq!(loads.get(), 1);
+        let old = MapHead {
+            legacy: true,
+            ..head
+        };
+        assert_eq!(ask("/nonexistent-repo", &old), None);
+        assert_eq!(loads.get(), 1, "an old-format map is never loaded");
     }
 
     #[test]
