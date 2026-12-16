@@ -34,7 +34,7 @@ struct ProvidersPage: View {
                 if cards.isEmpty { Text("No providers yet. Press + to add one.").font(theme.body()).foregroundStyle(theme.muted) }
                 if let n = model.providerNotice { Text(n).font(theme.body()).foregroundStyle(theme.attention) }
                 if let n = model.usage?.note { Text(n).font(theme.body()).foregroundStyle(theme.muted) }
-                if compact { PhoneSessionStepper(model: model).providersProbe("stepper") } else { SessionStepper(model: model) }
+                SessionTotalLine(model: model).providersProbe("stepper")
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(theme.spacingLarge)
@@ -632,7 +632,19 @@ struct ProviderCardView: View {
             if !card.measured.isEmpty {
                 Text("measured: \(card.measured)").font(theme.small()).foregroundStyle(theme.muted).wraps()
             }
-            Text(card.sessions).font(theme.small()).foregroundStyle(theme.muted).wraps()
+            HStack(spacing: theme.spacingSmall) {
+                Text(card.sessions).font(theme.small()).foregroundStyle(theme.muted).wraps()
+                Button { model.stepProviderSessionLimit(card.name, by: -1) } label: { Image(systemName: "minus") }
+                    .accessibilityLabel("Fewer sessions")
+                    .disabled(!model.canAct)
+                    .accessibilityIdentifier("providers:sessions:decrease:\(card.name)")
+                Button { model.stepProviderSessionLimit(card.name, by: 1) } label: { Image(systemName: "plus") }
+                    .accessibilityLabel("More sessions")
+                    .disabled(!model.canAct)
+                    .accessibilityIdentifier("providers:sessions:increase:\(card.name)")
+            }
+            .buttonStyle(.bordered)
+            .hint("Lowering the limit never stops anything running; it holds back new work until the count falls.")
             // Task 2180: the tasks on this account now.
             ForEach(card.serving) { s in
                 ProviderTaskLink(title: s.text, font: theme.small()) { model.go(.task(s.task)) }

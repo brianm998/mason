@@ -223,26 +223,17 @@ struct MascotPicture: View {
     }
 }
 
-/// "Active models: 3 of [-] 4 [+]": changes how many LLM sessions may be held.
-struct SessionStepper: View {
+/// "Sessions in use, all providers: 8 of 32": read-only. Each provider's limit is stepped on its card.
+struct SessionTotalLine: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
 
     var body: some View {
         let used = model.home?.sessionsUsed ?? 0
         let limit = model.home?.sessionsLimit ?? 0
-        HStack(spacing: theme.spacing) {
-            Text("Sessions (all projects): \(used) of")
-            Button { model.stepSessionLimit(by: -1) } label: { Image(systemName: "minus") }.touchTarget()
-                .accessibilityIdentifier("sessions:decrease")
-            Text("\(limit)").font(theme.body(.semibold))
-            Button { model.stepSessionLimit(by: 1) } label: { Image(systemName: "plus") }.touchTarget()
-                .accessibilityIdentifier("sessions:increase")
-        }
-        .font(theme.body())
-        .buttonStyle(.bordered)
-        .hint("Lowering the limit never stops anything running; it holds back new work until the count falls.")
-        .accessibilityIdentifier("sessions")
+        Text("Sessions in use, all providers: \(used) of \(limit)")
+            .font(theme.body()).fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("sessions")
     }
 }
 

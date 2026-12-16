@@ -1161,15 +1161,15 @@ public final class MonitorModel {
     public func addTask(project: String, title: String, body: String) {
         command { $0.addTask = .with { $0.project = project; $0.title = title; $0.body = body } }
     }
-    public func setSessionLimit(_ units: UInt32) {
-        let name = usage?.providers.first?.name ?? "claude"
+    /// Sets one provider's own session limit (`llm:<name>`).
+    public func setProviderSessionLimit(_ name: String, _ units: UInt32) {
         command { $0.setLimit = .with { $0.resource = "llm:\(name)"; $0.units = units } }
     }
-    /// The session stepper's minus (`by: -1`) and plus (`by: 1`), the one rule for the Mac and the
-    /// phone: the limit moves by `delta` and never goes below 0.
-    public func stepSessionLimit(by delta: Int) {
-        let limit = Int(home?.sessionsLimit ?? 0)
-        setSessionLimit(UInt32(max(0, limit + delta)))
+    /// A provider card's minus (`by: -1`) and plus (`by: 1`), the one rule for the Mac and the
+    /// phone: that provider's own limit moves by `delta` and never goes below 0.
+    public func stepProviderSessionLimit(_ name: String, by delta: Int) {
+        let limit = Int(usage?.providers.first { $0.name == name }?.sessionsLimit ?? 0)
+        setProviderSessionLimit(name, UInt32(max(0, limit + delta)))
     }
     /// How many compiles may run at once (the daemon refuses 0).
     public func setCompileLimit(_ units: UInt32) {
