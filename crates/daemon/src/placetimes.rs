@@ -252,6 +252,16 @@ pub fn pool_wait_ms(pool_busy: bool, history: &[u64]) -> u64 {
     median(recent.to_vec()).unwrap_or(0)
 }
 
+/// [`pool_wait_ms`] with the waits that have not ended counted: while the pool is busy, a run
+/// would wait at least as long as the oldest request now waiting for it already has
+/// (`oldest_open_ms`), however short the ended waits were. Pure.
+pub fn pool_wait_live_ms(pool_busy: bool, history: &[u64], oldest_open_ms: u64) -> u64 {
+    if !pool_busy {
+        return 0;
+    }
+    pool_wait_ms(true, history).max(oldest_open_ms)
+}
+
 /// Is `cmd` the whole of the suite: its own command, with no tests filtered out? Only whole runs
 /// say how long the suite takes; a narrowed run of one or two tests would pull a host's median
 /// far down and is not comparable with a whole run on the other host. Pure.
@@ -481,6 +491,38 @@ mod tests {
         )
         .expect("slow");
         assert!(slow_text("k", "marmot", &slow).contains("plus 8 min for a runner"));
+    }
+
+    #[test]
+    fn an_open_wait_longer_than_the_node_run_keeps_a_node_three_times_slower() {
+        // Clippy-like: GitHub 1 min run, 5 s pickup; the node takes 3 min (3x). Ended waits are
+        // short (6 s) but a request has waited 2 h for a unit.
+        let node = vec![s(3 * MIN, 0, false); 5];
+        let gh = vec![s(MIN, 5_000, false); 5];
+        let history = vec![6_000; 20];
+        let ended_only = pool_wait_live_ms(true, &history, 0);
+        assert_eq!(ended_only, 6_000);
+        assert!(too_slow_waiting(&node, &gh, 150, ended_only).is_some());
+        let live = pool_wait_live_ms(true, &history, 120 * MIN);
+        assert_eq!(live, 120 * MIN);
+        assert_eq!(too_slow_waiting(&node, &gh, 150, live), None);
+        let (kept, said) = without_slow_waiting(
+            vec![room("marmot")],
+            "clippy",
+            &gh,
+            &|_| node.clone(),
+            150,
+            live,
+        );
+        assert_eq!((kept.len(), said.len()), (1, 0));
+    }
+
+    #[test]
+    fn an_idle_pool_counts_no_open_wait() {
+        assert_eq!(pool_wait_live_ms(false, &[6_000], 120 * MIN), 0);
+        assert_eq!(pool_wait_live_ms(false, &[], 0), 0);
+        // A busy pool whose longest ended wait is longer than the open one keeps the median.
+        assert_eq!(pool_wait_live_ms(true, &[10 * MIN; 3], MIN), 10 * MIN);
     }
 
     #[test]
