@@ -151,6 +151,7 @@ pub(crate) fn ignorable(path: &str) -> bool {
         || path.ends_with(".md")
         || path.starts_with("scripts/exit/")
         || path == crate::scope::SMOKE_FILE
+        || path == crate::scope::REGRESSION_FILE
 }
 
 /// Does the map record a test reading `path`, or a binary whose build included it? A path that
@@ -3218,6 +3219,9 @@ mod tests {
             Pick::Some(BTreeMap::new())
         );
         assert!(reads_none(&[".mason/smoke-tests.txt".to_string()]));
+        // The regression set is read like the smoke set: by `narrow_for`, never by a cargo test.
+        assert!(ignorable(".mason/regression-tests.txt"));
+        assert!(reads_none(&[".mason/regression-tests.txt".to_string()]));
     }
 
     #[test]
