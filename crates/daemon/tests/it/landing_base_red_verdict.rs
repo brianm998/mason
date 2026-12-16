@@ -5,6 +5,7 @@
 //! alone that is red with the same failure; otherwise the red is the batch's.
 
 use crate::support;
+use mason_core::TaskId;
 use mason_daemon::landing::{base_proof, BaseRun, RedShape};
 use std::collections::{BTreeMap, BTreeSet};
 use support::lw::*;
@@ -17,8 +18,9 @@ fn tiers(size: usize) -> String {
     )
 }
 
-/// The project's lint suite as MASON's own has it: judged by a pass pattern (`^$`) that a clean
-/// run, which prints no blank line, never matches. The landing lint tier judges by exit status;
+/// The project's lint suite as MASON's own was: judged by a pass pattern that a clean run, which
+/// prints `lint clean`, never matches. (The pattern cannot be `^$`: a definition whose
+/// `pass_regex` matches a blank line is invalid, so no task could be pinned to it.) The landing lint tier judges by exit status;
 /// run again as a suite, a clean lint read "proved nothing" and was red.
 const DEFINITION: &str = r#"schema = 1
 start = "develop"
@@ -43,7 +45,7 @@ level = "unit"
 [suite.lint]
 command = "sh lintcheck.sh"
 parser = "regex"
-pass_regex = '^$'
+pass_regex = '^lint passed$'
 fail_regex = '^error'
 min_tests = 1
 level = "landing"
@@ -79,6 +81,24 @@ fn notes(w: &W) -> Vec<String> {
         .collect()
 }
 
+/// What a stuck wait shows: the batches' notes and splits, and each task's runs and logs.
+fn stuck(w: &W, tasks: &[TaskId]) -> String {
+    let mut out = format!("notes: {:#?}\n", notes(w));
+    for b in w.d.store.batches(Some("scratch"), 20).unwrap() {
+        out.push_str(&format!(
+            "batch {} phase {:?}: {:?}\n",
+            b.id,
+            b.phase,
+            w.d.store.batch_splits(b.id).unwrap()
+        ));
+    }
+    for t in tasks {
+        out.push_str(&describe_task(&w.d, *t));
+        out.push('\n');
+    }
+    out
+}
+
 #[test]
 fn a_member_red_with_the_base_alone_green_blames_the_member_and_freezes_nothing() {
     // #1601: the lint named a file of one member; that member was red alone, and the base alone
@@ -90,9 +110,12 @@ fn a_member_red_with_the_base_alone_green_blames_the_member_and_freezes_nothing(
         &[("x/bad/http.rs", "mod http;"), ("x/bad/http/mod.rs", "")],
     );
     let t3 = w.task("three", &[("x/three.txt", "3")]);
-    wait_for("the innocent two to land", 240, || {
-        w.landed(t1) && w.landed(t3)
-    });
+    wait_for_reporting(
+        "the innocent two to land",
+        240,
+        || w.landed(t1) && w.landed(t3),
+        || stuck(&w, &[t1, bad, t3]),
+    );
     wait_for("the member to go back", 60, || w.sent_back(bad).is_some());
     assert!(w.sent_back(bad).unwrap().contains("lint"));
     assert!(w.sent_back(t1).is_none() && w.sent_back(t3).is_none());
@@ -111,9 +134,12 @@ fn a_true_base_red_still_freezes_with_the_run_and_the_error_in_the_reason() {
     let w = project(2, &[("base.red", "1")]);
     let t1 = w.task("one", &[("x/one.txt", "1")]);
     let t2 = w.task("two", &[("x/two.txt", "2")]);
-    wait_for("the freeze", 240, || {
-        !w.d.store.freezes().unwrap().is_empty()
-    });
+    wait_for_reporting(
+        "the freeze",
+        240,
+        || !w.d.store.freezes().unwrap().is_empty(),
+        || stuck(&w, &[t1, t2]),
+    );
     let f = w.d.store.freezes().unwrap();
     assert_eq!(f.len(), 1, "{f:?}");
     assert!(f[0].reason.contains("evidence: run b"), "{}", f[0].reason);
@@ -144,9 +170,12 @@ fn the_base_red_another_way_than_the_batch_is_not_frozen_and_the_batchs_red_goes
     let w = project(2, &[("base.alone", "1")]);
     let one = w.task("one", &[("x/one.red", "1")]);
     let two = w.task("two", &[("x/two.red", "2")]);
-    wait_for("both to go back", 240, || {
-        w.sent_back(one).is_some() && w.sent_back(two).is_some()
-    });
+    wait_for_reporting(
+        "both to go back",
+        240,
+        || w.sent_back(one).is_some() && w.sent_back(two).is_some(),
+        || stuck(&w, &[one, two]),
+    );
     assert!(w.d.store.freezes().unwrap().is_empty());
     assert!(!w.landed(one) && !w.landed(two));
     // The search did reach the base alone, red another way: that is no base red.
