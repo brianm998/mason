@@ -96,7 +96,7 @@ jobs:
       - run: cargo run -q -p mason-conformance -- features clients/features.toml
       - run: cargo run -q -p mason-conformance -- tokens --check
       - run: cargo run -q -p mason-conformance -- mascot --check
-      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   # The workspace builds for Windows (Windows port 1) and the step host and the adapters run
   # their tests there (Windows port 2: AF_UNIX sockets and Job Objects). The rest of the suites
