@@ -40,7 +40,8 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
         .values()
         .filter(|t| t.state == State::Queued && !ctx.needs_you(t) && in_scope(t))
         .collect();
-    sort_queued(&mut queued, |t| ctx.d.queued_rank(t));
+    let order = crate::blockers::QueueOrder::of(ctx.w);
+    sort_queued(&mut queued, |t| order.key(t));
     let queue_pos: HashMap<TaskId, u64> = queued
         .iter()
         .enumerate()

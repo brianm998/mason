@@ -1552,10 +1552,11 @@ impl<'a> Ctx<'a> {
     fn section_of(&self, s: State, mut tasks: Vec<&Task>) -> SidebarSection {
         // Queued is the real queue: what the daemon would admit first is on
         // top (tasks that can go, then held/paused/not_before ones, each by
-        // `queued_rank`). Every other section has the task that entered it
+        // `blockers::AdmissionKey`). Every other section has the task that entered it
         // most recently on top, tasks that are not waiting above those that are.
         if s == State::Queued {
-            sort_queued(&mut tasks, |t| self.d.queued_rank(t));
+            let order = crate::blockers::QueueOrder::of(self.w);
+            sort_queued(&mut tasks, |t| order.key(t));
         } else {
             sort_unqueued(&mut tasks);
         }
