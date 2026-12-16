@@ -1777,7 +1777,7 @@ fn run_suite_observed(
                         }
                         // A timeout whose named tests are all excused is not this task's red.
                         if why == RAN_OUT_OF_TIME
-                            && judge::timeout_excused(&j.output, &tests, &excused)
+                            && timeout_excused(&j.output, &tests, &excused)
                         {
                             return SuiteRun::Done {
                                 outcome: SuiteOutcome::Excused,

@@ -7863,6 +7863,21 @@ mod tests {
     }
 
     #[test]
+    fn a_cargo_workspace_run_json_caps_each_executable_and_other_suites_do_not() {
+        let mut sp = spec("x4");
+        sp.suite = "cargo-workspace".into();
+        let v: serde_json::Value = serde_json::from_str(&run_json(&sp)).unwrap();
+        assert_eq!(v["env"]["MASON_TEST_EXE_LIMIT_S"], "1500");
+        sp.env.push(("MASON_TEST_EXE_LIMIT_S".into(), "99".into()));
+        let v: serde_json::Value = serde_json::from_str(&run_json(&sp)).unwrap();
+        assert_eq!(v["env"]["MASON_TEST_EXE_LIMIT_S"], "99");
+        let mut other = spec("x5");
+        other.suite = "lint".into();
+        let v: serde_json::Value = serde_json::from_str(&run_json(&other)).unwrap();
+        assert!(v["env"].get("MASON_TEST_EXE_LIMIT_S").is_none());
+    }
+
+    #[test]
     fn the_run_json_carries_only_masons_environment_and_the_pinned_definition() {
         let v: serde_json::Value = serde_json::from_str(&run_json(&spec("x3"))).unwrap();
         assert_eq!(v["command"], "cargo test --workspace");
