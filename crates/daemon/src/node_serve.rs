@@ -596,6 +596,18 @@ fn probe(cmd: &str, args: &[&str]) -> Option<String> {
     Some(t)
 }
 
+/// The version in `swift --version`'s first lines: `Apple Swift version 6.4 (swiftlang-...)` is `6.4`.
+pub fn parse_swift_version(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let rest = l.split("Swift version ").nth(1)?;
+        let v = rest.split_whitespace().next()?;
+        v.chars()
+            .next()
+            .filter(|c| c.is_ascii_digit())
+            .map(|_| v.to_string())
+    })
+}
+
 /// `1.96.0-x86_64-apple-darwin (default)` lines of `rustup toolchain list`: the versions.
 pub fn parse_rustup(text: &str) -> Vec<String> {
     let mut v: Vec<String> = text
@@ -737,6 +749,11 @@ pub fn toolchains() -> Value {
         .map(|t| t.split_whitespace().map(String::from).collect())
         .unwrap_or_default();
     let mut v = json!({"rust": rust, "xcode": xcode, "java": java, "rust_targets": rust_targets});
+    // The Swift compiler of the selected Xcode, so a `swift-clients` run can say what proved it.
+    if let Some(sw) = probe("/usr/bin/swift", &["--version"]).and_then(|t| parse_swift_version(&t))
+    {
+        v["swift"] = json!([sw]);
+    }
     // Only where it was asked: a node that does not say leaves `xcodebuild test` runs to the
     // coordinator's old rule (it has Xcode, so it may).
     if let Some(ok) = crate::node_doctor::testmanagerd_reachable() {
@@ -2058,6 +2075,13 @@ pub async fn jobs(State(d): State<Arc<Daemon>>) -> Res {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn swift_version_is_read_from_the_first_lines() {
+        let t = "Apple Swift version 6.4 (swiftlang-6.4.0.1 clang-x)\nTarget: arm64\n";
+        assert_eq!(super::parse_swift_version(t).as_deref(), Some("6.4"));
+        assert_eq!(super::parse_swift_version("nothing"), None);
+    }
+
     /// Running jobs are never a reason to wait; only a job still being set up is, and the note
     /// says which it is.
     #[test]

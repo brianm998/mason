@@ -31,6 +31,7 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
     let target = exe.parent().unwrap().parent().unwrap();
     let mut built = BUILT.lock().unwrap();
     if !built.iter().any(|b| b == name) {
+        let started = Instant::now();
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         // Build into the target directory this test binary came from. The suite passes
         // `--target-dir` on the command line, which a nested cargo does not inherit, so without
@@ -51,8 +52,47 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
             .success();
         assert!(ok, "could not build {name}");
         built.push(name.to_string());
+        report_phase(&format!("bin:{name}"), started.elapsed().as_millis());
     }
     target.join(name)
+}
+
+/// The phases a [`Scratch`] world reports, in the order `Scratch::new` runs them.
+pub const SCRATCH_PHASES: [&str; 4] = ["sweep", "slot", "claim", "git"];
+
+/// The line for one phase of a test's world set-up, or nothing when `on` is false. A pure
+/// function: the switch is a parameter so a test can check it without the process environment.
+pub fn format_phase(on: bool, phase: &str, ms: u128, test: &str) -> Option<String> {
+    on.then(|| format!("mason-world-phase {phase} {ms} {test}"))
+}
+
+/// `MASON_WORLD_PHASES=1` turns the phase lines on; read once.
+fn phases_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MASON_WORLD_PHASES").is_ok_and(|v| v == "1"))
+}
+
+/// Say, on the process's stderr (past output capture, as [`report_world_wait`]), how long
+/// `phase` took for the running test. Writes nothing unless the switch is on.
+pub fn report_phase(phase: &str, ms: u128) {
+    use std::io::Write;
+    let me = std::thread::current();
+    if let Some(line) = format_phase(phases_on(), phase, ms, me.name().unwrap_or("?")) {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+}
+
+/// Run `f` and report how long it took as `phase`.
+pub fn timed<T>(phase: &str, f: impl FnOnce() -> T) -> T {
+    let t = Instant::now();
+    let r = f();
+    report_phase(phase, t.elapsed().as_millis());
+    r
+}
+
+thread_local! {
+    /// When this test's daemon started, until the first wait that succeeds reports `first_launch`.
+    static DAEMON_STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 pub struct Scratch {
@@ -112,6 +152,7 @@ impl Slot {
         // The wait counts in libtest's `--report-time`; say how long it was so the parser can
         // take it off (#778). The thread's name is the test's name.
         let ms = t.elapsed().as_millis();
+        report_phase("slot", ms);
         if ms >= 50 {
             let me = std::thread::current();
             report_world_wait(ms, me.name().unwrap_or("?"));
@@ -559,7 +600,7 @@ fn claim(_root: &Path) -> Owner {
 
 impl Scratch {
     pub fn new(test_cmd: &str, script: Value) -> Scratch {
-        sweep_orphans();
+        timed("sweep", sweep_orphans);
         let slot = if PROCESS_WORLD.get().is_some() {
             None
         } else {
@@ -569,10 +610,11 @@ impl Scratch {
             .prefix("ms")
             .tempdir_in("/tmp")
             .unwrap();
-        let owner = claim(root.path());
+        let owner = timed("claim", || claim(root.path()));
         let r = std::fs::canonicalize(root.path()).unwrap();
         let origin = r.join("o.git");
         let repo = r.join("repo");
+        let git_started = Instant::now();
         std::fs::create_dir_all(&origin).unwrap();
         sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
         sh(&r, &["clone", "-q", origin.to_str().unwrap(), "repo"]);
@@ -583,6 +625,7 @@ impl Scratch {
         sh(&repo, &["push", "-q", "origin", "main"]);
         // The owner's checkout sits on another branch, as it would while MASON works.
         sh(&repo, &["checkout", "-q", "-b", "owner-work"]);
+        report_phase("git", git_started.elapsed().as_millis());
 
         let config_dir = r.join("c");
         std::fs::create_dir_all(config_dir.join("projects")).unwrap();
@@ -677,7 +720,8 @@ impl Scratch {
         self.prefetch();
         let mut c = self.config();
         f(&mut c);
-        let d = Daemon::start(c).expect("daemon starts");
+        let d = timed("daemon_start", || Daemon::start(c).expect("daemon starts"));
+        DAEMON_STARTED.with(|s| s.set(Some(Instant::now())));
         let weak = Arc::downgrade(&d);
         self.daemons.lock().unwrap().push(weak.clone());
         sample_live_daemons(weak);
@@ -1102,6 +1146,10 @@ pub fn wait_for_reporting(
 /// As [`wait_for`], and the condition can also say the wait can no longer succeed.
 pub fn wait_poll(what: &str, secs: u64, poll: impl FnMut() -> Poll) {
     real_wait(what, secs.max(min_wait_secs()), 50, poll);
+    // The first wait that succeeds after a daemon started bounds its first launch.
+    if let Some(t) = DAEMON_STARTED.with(|s| s.take()) {
+        report_phase("first_launch", t.elapsed().as_millis());
+    }
 }
 
 /// As [`wait_for_exact`], but the failure comes back as a message.
@@ -1282,7 +1330,8 @@ impl Scratch {
         for (k, v) in env.iter().filter(|(k, _)| *k != "MASON_TEST_STDERR") {
             cmd.env(k, v);
         }
-        let child = cmd.spawn().expect("masond starts");
+        let child = timed("masond_launch", || cmd.spawn().expect("masond starts"));
+        DAEMON_STARTED.with(|s| s.set(Some(Instant::now())));
         DAEMONS.with(|d| d.borrow_mut().push(child.id()));
         note_daemon(child.id());
         Masond {

@@ -40,24 +40,50 @@ public enum Linkify {
     public static func segments(
         _ text: String, isKnownTask: (UInt64) -> Bool, ciLinks: [Mason_V1_CiLink] = []
     ) -> [LinkSegment] {
+        var visits = 0
+        return segments(text, isKnownTask: isKnownTask, ciLinks: ciLinks, visits: &visits)
+    }
+
+    /// Count scanner work for tests, including the characters copied for look-behind.
+    static func segments(
+        _ text: String, isKnownTask: (UInt64) -> Bool, ciLinks: [Mason_V1_CiLink] = [],
+        visits: inout Int
+    ) -> [LinkSegment] {
         let chars = Array(text)
+        let http = Array("http"), upperHTTP = Array("HTTP")
+        let checks = "pull request's checks ("
+        let window = checks.count + 1
         let labels = ciLinks.filter { !$0.label.isEmpty && isWebURL($0.url) }
-            .sorted { $0.label.count > $1.label.count }
+            .map { (label: $0.label, url: $0.url, chars: Array($0.label)) }
+            .sorted { $0.chars.count > $1.chars.count }
         var out: [LinkSegment] = []
         var plain = ""
         func flush() { if !plain.isEmpty { out.append(.text(plain)); plain = "" } }
         func isWord(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" }
         func matches(_ s: [Character], at i: Int) -> Bool {
-            i + s.count <= chars.count && Array(chars[i..<i + s.count]) == s
+            guard i + s.count <= chars.count else { return false }
+            for k in s.indices {
+                visits += 1
+                if chars[i + k] != s[k] { return false }
+            }
+            return true
+        }
+        // Avoid rescanning the rest of a token for every invalid "http-http-..." prefix.
+        func hasWebScheme(at i: Int) -> Bool {
+            let end = min(i + 8, chars.count)
+            visits += end - i
+            let prefix = String(chars[i..<end]).lowercased()
+            return prefix.hasPrefix("http://") || prefix.hasPrefix("https://")
         }
         var i = 0
         scan: while i < chars.count {
+            visits += 1
             let c = chars[i]
             let prevWord = i > 0 && isWord(chars[i - 1])
             // A CI label, exactly as the notes write it.
             if !prevWord {
                 for l in labels {
-                    let s = Array(l.label)
+                    let s = l.chars
                     guard matches(s, at: i) else { continue }
                     let end = i + s.count
                     if end < chars.count, isWord(chars[end]), isWord(s[s.count - 1]) { continue }
@@ -68,10 +94,11 @@ public enum Linkify {
                 }
             }
             // A bare URL.
-            if (c == "h" || c == "H") && !prevWord, matches(Array("http"), at: i) || matches(Array("HTTP"), at: i) {
+            if (c == "h" || c == "H") && !prevWord, matches(http, at: i) || matches(upperHTTP, at: i),
+               hasWebScheme(at: i) {
                 var j = i
-                while j < chars.count, !chars[j].isWhitespace, !"<>\"'".contains(chars[j]) { j += 1 }
-                while j > i, ".,;:!?)]}".contains(chars[j - 1]) { j -= 1 }
+                while j < chars.count, !chars[j].isWhitespace, !"<>\"'".contains(chars[j]) { visits += 1; j += 1 }
+                while j > i, ".,;:!?)]}".contains(chars[j - 1]) { visits += 1; j -= 1 }
                 let s = String(chars[i..<j])
                 if isWebURL(s) {
                     flush()
@@ -83,13 +110,16 @@ public enum Linkify {
             // A task number.
             if c == "#", !prevWord, i + 1 < chars.count, chars[i + 1].isASCII, chars[i + 1].isNumber {
                 var j = i + 1
-                while j < chars.count, chars[j].isASCII, chars[j].isNumber { j += 1 }
+                while j < chars.count, chars[j].isASCII, chars[j].isNumber { visits += 1; j += 1 }
                 let digits = String(chars[i + 1..<j])
-                let before = String(chars[0..<i]).lowercased()
+                let preceding = chars[max(0, i - window)..<i]
+                visits += preceding.count
+                let before = String(preceding).lowercased()
                 let notATask = notTask.contains { w in
-                    before.hasSuffix(w + " ") && (before.count == w.count + 1
-                        || !isWord(Array(before)[before.count - w.count - 2]))
-                } || before.hasSuffix("pull request's checks (")
+                    guard before.hasSuffix(w + " ") else { return false }
+                    guard let prior = before.dropLast(w.count + 1).last else { return true }
+                    return !isWord(prior)
+                } || before.hasSuffix(checks)
                     || before.hasSuffix("(pr ") || before.hasSuffix("#")
                 if !notATask, let n = UInt64(digits), isKnownTask(n) {
                     flush()
@@ -98,7 +128,7 @@ public enum Linkify {
                     continue scan
                 }
                 // "the pull request's checks (#7)": the pull request, when its URL is known.
-                if before.hasSuffix("pull request's checks ("),
+                if before.hasSuffix(checks), !labels.isEmpty,
                    let l = labels.first(where: { $0.label == "PR #" + digits }) {
                     flush()
                     out.append(.url(url: l.url, text: "#" + digits))

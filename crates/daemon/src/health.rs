@@ -21,6 +21,7 @@
 //! always, and the daemon pushes nothing and lands nothing by a side road: the finished branch
 //! is handed to the owner with `needs_owner`.
 
+use crate::contract_token::ServeSession;
 use crate::cpu::CpuSource;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::HEALTH_ACTIONS;
@@ -327,12 +328,21 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     .push((t.id.0, batch_silence(batch_quiet, silent)));
             }
             // Held for the owner's approval: the same test as views.rs `pending_hold`.
-            let held = d
+            let pending = d
                 .store
                 .hold(t.id.0)
                 .ok()
                 .flatten()
-                .is_some_and(|h| h.approved_by.is_none());
+                .filter(|h| h.approved_by.is_none());
+            let held = pending.is_some();
+            // A test step parked before its tests for a gated diff (selfguard `wait_for_owner`).
+            let hold_on = pending.filter(|_| t.state == State::Testing).map(|h| {
+                format!(
+                    "{} before its tests: {}",
+                    mason_core::full_test::short(&h.head),
+                    h.reasons
+                )
+            });
             let runs = d.store.check_runs(t.id.0).unwrap_or_default();
             let attempt = w
                 .step_runs
@@ -418,6 +428,11 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     }
                     _ => None,
                 },
+                hold_on: hold_on.clone(),
+                never_starts: wait
+                    .as_deref()
+                    .filter(|w| w.contains("can never start here"))
+                    .map(|w| w[w.find("can never start here").unwrap_or(0)..].to_string()),
             });
         } else if t.state == State::Queued {
             if let Some(r) = wait.clone() {
@@ -440,6 +455,8 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     suites_running: false,
                     ci_progress_ms: 0,
                     provider_pause: None,
+                    hold_on: None,
+                    never_starts: None,
                 });
             }
         }
@@ -1161,7 +1178,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
             format!("health{sid}b{n}")
         };
         if contract
-            .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+            .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
             .is_err()
         {
             return None;

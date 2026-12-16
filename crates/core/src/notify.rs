@@ -99,6 +99,7 @@ pub const CONDITIONS: &[&str] = &[
     "provider_budget",
     "stalled",
     "review",
+    "project_ready",
 ];
 
 /// Every alert kind the daemon raises. Add a new kind here when it is raised, and give it a route
@@ -129,6 +130,7 @@ pub const ALERT_KINDS: &[&str] = &[
     "notice",
     "stalled",
     "review",
+    "project_ready",
 ];
 
 /// Kinds that are deliberately shown on the monitor and nothing else: the owner did these
@@ -142,7 +144,7 @@ pub const MONITOR_ONLY: &[&str] = &["paused", "debt", "provider_hold", "notice"]
 pub const REPEATING: &[&str] = &["stalled", "disk"];
 
 /// Kinds that report something that happened and are never reminded of.
-pub const ONCE: &[&str] = &["review"];
+pub const ONCE: &[&str] = &["review", "project_ready"];
 
 /// A daily window in local minutes of the day, `start` up to but not including
 /// `end`; a window that ends before it starts runs over midnight.
@@ -287,6 +289,19 @@ impl Routing {
         put(
             "review",
             vec![rule(Monitor, 0), rule(Speech, 0), rule(Sound, 0)],
+        );
+        // A new project's milestone is done and ready to try: good news, not a decision, so the
+        // channels of `needs_you` and no reminder rounds (see `ONCE`).
+        put(
+            "project_ready",
+            vec![
+                rule(Monitor, 0),
+                rule(Sound, 0),
+                rule(Speech, 0),
+                rule(Push, 10),
+                rule(Email, 60),
+                rule(Apns, 0),
+            ],
         );
         Routing {
             by_kind,
@@ -561,6 +576,7 @@ pub const KIND_PLACES: &[(&str, Place)] = &[
     ("git_stuck", Place::Header),
     ("numbers", Place::Header),
     ("review", Place::Header),
+    ("project_ready", Place::Header),
     ("debt", Place::Header),
     ("known_red", Place::Header),
     ("never_fits", Place::Header),
@@ -817,6 +833,8 @@ pub fn sentence(kind: &str, subject: &str, detail: &str, reminder: bool) -> Stri
         "disk" if detail.is_empty() => "MASON is stopped: disk is nearly full".into(),
         "disk" => format!("MASON is stopped: disk is nearly full, {detail}"),
         "landed" => format!("{subject}, has landed"),
+        // The subject is the whole line: "<project>: Milestone N is done and ready for you to test".
+        "project_ready" => subject,
         // The line is already a sentence: "Pipeline review: 4 proposed, ...".
         "review" if !detail.is_empty() => detail,
         "daemon_down" => "MASON has lost its daemon; check that mason D is running".into(),
@@ -1085,6 +1103,24 @@ mod tests {
         for k in CONDITIONS {
             assert!(ALERT_KINDS.contains(k), "{k} not in ALERT_KINDS");
         }
+    }
+
+    #[test]
+    fn project_ready_is_good_news_with_the_info_sound_and_no_reminder() {
+        let r = Routing::defaults();
+        let got: Vec<Channel> = r.rules("project_ready").iter().map(|x| x.channel).collect();
+        assert!(got.contains(&Channel::Monitor) && got.contains(&Channel::Speech));
+        assert_eq!(sound_for("project_ready"), Sound::Info);
+        assert!(ONCE.contains(&"project_ready"));
+        assert_eq!(
+            sentence(
+                "project_ready",
+                "notes: Milestone 1 is done and ready for you to test",
+                "",
+                false
+            ),
+            "notes: Milestone 1 is done and ready for you to test."
+        );
     }
 
     #[test]

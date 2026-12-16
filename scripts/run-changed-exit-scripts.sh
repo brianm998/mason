@@ -61,7 +61,13 @@ cpu=$(mktemp); echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$cpu.cfg"; expo
 # enough to prove the edit still runs, and the full count would outlast the step (s668).
 export MASON_EXIT_REPEAT=${MASON_EXIT_REPEAT:-1}
 log=$(mktemp)
-trap 'rm -f "$cpu" "$cpu.cfg" "$log"' EXIT
+# A `cargo test` that runs no test fails its script (decision 2657): a shim first on PATH.
+shimdir=$(mktemp -d)
+trap 'rm -f "$cpu" "$cpu.cfg" "$log"; rm -rf "$shimdir"' EXIT
+real_cargo=$(command -v cargo)
+if [ -n "$real_cargo" ] && bash "$here/cargo-only.sh" shim "$shimdir"; then
+  export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
+fi
 fail=0; n=0
 # run_limited SCRIPT SECONDS LOG: runs the script with its output in LOG; 124, with killed=1, when it was
 # killed for time (a script may itself exit 124).

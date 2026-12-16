@@ -172,7 +172,7 @@ pub struct Daemon {
     /// `--demo`: plays a scripted scenario; runs no work.
     pub demo: bool,
     pub(crate) demo_pos: Mutex<usize>,
-    pub(crate) landing: Arc<crate::landing::Landing>,
+    pub landing: Arc<crate::landing::Landing>,
     pub(crate) tracker: Arc<crate::tracker::Hub>,
     pub update_status: Mutex<crate::update::Status>,
     /// The tasks a current health `stuck` finding names, with its summary: kept by the health
@@ -220,7 +220,7 @@ pub struct Daemon {
     pub provider_waits: crate::moves::Waits,
     /// When each project's `max_in_flight` first held a queued task (#1715).
     pub(crate) cap_held_since: Mutex<HashMap<ProjectId, u64>>,
-    pub(crate) intro: crate::introspect::Runtime,
+    pub intro: crate::introspect::Runtime,
     pub(crate) notify: crate::notify::Runtime,
     pub lan: crate::lan::LanState,
     /// This daemon as a node: its listener, its coordinators, their settings.
@@ -283,6 +283,8 @@ impl Daemon {
             std::fs::create_dir_all(&d)
                 .map_err(|e| format!("cannot create {}: {e}", d.display()))?;
         }
+        crate::contract_token::private_dir(&cfg.sockets_dir())
+            .map_err(|e| format!("cannot secure {}: {e}", cfg.sockets_dir().display()))?;
         crate::hostloss::note_daemon_start(&cfg.hosts_dir(), now_ms());
         let configured = if demo {
             vec![]
@@ -368,6 +370,11 @@ impl Daemon {
             cpu,
             &accounts,
         )?;
+        // Lease ids carry this boot's number, so a client of an earlier daemon can neither
+        // release nor collide with a lease of this one (decision 2570).
+        let epoch = next_lease_epoch(&cfg.data_dir.join("lease-epoch"))?;
+        broker.set_epoch(epoch);
+        broker.sweep_lease_markers(epoch);
         // Commands that kept running under their step hosts while the last daemon was away
         // hold slots the old daemon's kernel locks no longer show (s589): count them before
         // anything can be granted.
@@ -1846,6 +1853,7 @@ impl Daemon {
 
     /// [`Daemon::next_admission`] and the account the provider proxy chose for it.
     pub fn admission(&self, w: &mason_engine::World) -> Option<(TaskId, String)> {
+        let in_flight = crate::file_hold::InFlightCache::default();
         // Accounts are separate: a full one holds back only its own projects.
         let free: std::collections::HashMap<&str, u32> = self
             .accounts
@@ -1905,7 +1913,7 @@ impl Daemon {
             .filter(|t| self.check_hold(w, t).is_none())
             // A task that changes the same files as one in testing, review or landing waits
             // for it to land (s398).
-            .filter(|t| self.file_hold(w, t).is_none())
+            .filter(|t| self.file_hold_with(w, t, &in_flight).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
             .filter(|t| self.in_flight_hold(w, t.project).is_none())
             // (A usage window that will not last, or too much context parked on checks, is
@@ -2386,4 +2394,24 @@ mod park_tests {
         assert_eq!(sessions_free(2, 0, 1, 0, None), 1);
         assert_eq!(sessions_free(2, 0, 2, 0, None), 0);
     }
+}
+
+/// Read, increment and write back the boot counter that numbers lease ids. Written through a
+/// temporary file and renamed, so a crash never leaves it empty. It wraps to 1 before the id's
+/// 21 epoch bits run out; 0 is never used (that is an unseeded ledger).
+fn next_lease_epoch(path: &std::path::Path) -> Result<u64, String> {
+    let last = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let next = if last >= mason_scheduler::Ledger::MAX_EPOCH {
+        1
+    } else {
+        last + 1
+    };
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{next}\n"))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(next)
 }

@@ -15,6 +15,7 @@
 
 use crate::config::ProjectCfg;
 use crate::config::Provider;
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{CheckHandler, CheckRun, CheckScope, ContractHandle, Validator};
 use mason_adapter_api::{AgentAdapter, SessionSpec, StepKind};
@@ -221,11 +222,7 @@ impl Ctx {
     /// that lists several adapters runs each step on the one its account belongs to; the
     /// project's preferred adapter when the account is not registered.
     pub fn provider(&self) -> Provider {
-        self.d
-            .accounts
-            .iter()
-            .find(|a| a.name == self.project.account)
-            .map_or_else(|| self.project.agent().provider, |a| a.adapter)
+        project_provider(&self.d, &self.project)
     }
 
     /// The project's settings as registered now, for limits that are safe to change
@@ -2700,8 +2697,9 @@ impl TestChecks {
                     }
                 }
             });
+            let guard = SetOnDrop(&done);
             let out = credit_wait(&self.extra, CHECK_CREDIT_EVERY, wait);
-            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(guard);
             let _ = poll.join();
             out
         })
@@ -5516,6 +5514,16 @@ fn credit_wait<T>(
     credit_wait_with(&|d| extra.add(d), every, wait)
 }
 
+/// Sets a flag when dropped, also on unwind: a scoped ticker watching the flag ends when the
+/// work it ticks for panics, so the panic reaches the job's `catch_unwind` (#2926).
+pub(crate) struct SetOnDrop<'a>(pub(crate) &'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn credit_wait_with<T>(
     add: &(dyn Fn(Duration) + Sync),
     every: Duration,
@@ -5535,8 +5543,9 @@ fn credit_wait_with<T>(
             }
             last
         });
+        let guard = SetOnDrop(&done);
         let out = wait();
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(guard);
         let last = ticker.join().unwrap_or_else(|_| Instant::now());
         add(last.elapsed());
         out
@@ -6454,6 +6463,51 @@ fn waiver_of(d: &Arc<Daemon>, task: TaskId) -> Waived {
         crate::selfguard::waiver_covers(&d, task, hash)
             || crate::selfguard::waiver_covers_findings(&d, task, found)
     })
+}
+
+/// The adapter the project's routed account runs on; the project's preferred adapter when the
+/// account is not registered.
+pub(crate) fn project_provider(d: &Daemon, project: &crate::config::ProjectCfg) -> Provider {
+    provider_in(d.accounts.iter(), project)
+}
+
+fn provider_in<'a>(
+    mut accounts: impl Iterator<Item = &'a crate::providers::Account>,
+    project: &crate::config::ProjectCfg,
+) -> Provider {
+    accounts
+        .find(|a| a.name == project.account)
+        .map_or_else(|| project.agent().provider, |a| a.adapter)
+}
+
+/// The agent settings and tier mapping for a session that runs on the project's routed account
+/// (task 2919): the provider is the account's, and the project's ladder (which names the
+/// preferred adapter's models) is cleared when the account's adapter differs.
+pub(crate) fn session_agent_for(
+    d: &Daemon,
+    project: &crate::config::ProjectCfg,
+) -> (crate::config::AgentCfg, crate::tiermap::Effective) {
+    session_agent_in(d.accounts.iter(), &d.cfg.config_dir, project)
+}
+
+pub(crate) fn session_agent_in<'a>(
+    accounts: impl Iterator<Item = &'a crate::providers::Account>,
+    config_dir: &std::path::Path,
+    project: &crate::config::ProjectCfg,
+) -> (crate::config::AgentCfg, crate::tiermap::Effective) {
+    let mut agent = project.agent();
+    let provider = provider_in(accounts, project);
+    if provider != agent.provider {
+        agent.ladder.clear();
+        agent.provider = provider;
+    }
+    let eff = crate::tiermap::effective(config_dir, provider, &project.overlay_text);
+    (agent, eff)
+}
+
+/// [`session_agent_for`] for a step's context.
+pub(crate) fn session_agent(c: &Ctx) -> (crate::config::AgentCfg, crate::tiermap::Effective) {
+    session_agent_for(&c.d, &c.project)
 }
 
 /// The agent CLI for this project's provider, under the step host and, if the
@@ -7504,7 +7558,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             crate::tried::keep(&dir, run, &step, list)
         }));
     }
-    if let Err(e) = contract.serve(&c.d.cfg.sockets_dir().join(format!("{key}.sock"))) {
+    if let Err(e) = contract.serve_session(&c.d, &c.d.cfg.sockets_dir().join(format!("{key}.sock")))
+    {
         let why = format!("cannot serve the step contract: {e}");
         if c.alt {
             tracing::warn!(task = c.task.0, "second attempt: {why}");
@@ -7534,17 +7589,12 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     let adapter = adapter(c);
     let mut spec = SessionSpec::new(kind, prompt, &c.wt);
     spec.deadline_extra = deadline_extra;
-    let mut agent = c.project.agent();
     // The chosen account's adapter runs the step; the project's ladder names the preferred
     // adapter's models, so another adapter starts from its own tier mapping alone (task 2195).
-    let step_provider = c.provider();
-    if step_provider != agent.provider {
-        agent.ladder.clear();
-    }
     // Both providers go through the mapping: the requested tier and level
     // become the real model and effort, unless something names them outright.
-    let eff =
-        crate::tiermap::effective(&c.d.cfg.config_dir, step_provider, &c.project.overlay_text);
+    let (agent, eff) = session_agent(c);
+    let step_provider = agent.provider;
     for p in &eff.problems {
         tracing::warn!(project = %c.project.id, "{p}");
     }
@@ -7684,13 +7734,24 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         });
         let mut last = on_disk;
         std::thread::spawn(move || {
+            let every = crate::deadline::SAVE_EVERY;
+            let mut wrote_at = Instant::now();
             while !stop2.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_secs(1));
                 if let Some(e) = ext.as_mut() {
                     e.tick(already + started.elapsed(), &extra, &head, seen2.count());
                 }
-                last = crate::deadline::save(&extra, &extra_file, last);
+                last = crate::deadline::save_throttled(
+                    &extra,
+                    &extra_file,
+                    last,
+                    &mut wrote_at,
+                    every,
+                    false,
+                );
             }
+            // The last value is on disk when the step ends.
+            crate::deadline::save_throttled(&extra, &extra_file, last, &mut wrote_at, every, true);
         });
         struct StopExtending(Arc<AtomicBool>);
         impl Drop for StopExtending {
@@ -11568,4 +11629,90 @@ fn hold_behind_named(c: &Ctx, task: TaskId, reason: &str) -> bool {
         blocker,
         reason: reason.to_string(),
     })
+}
+
+#[cfg(test)]
+mod session_agent_tests {
+    use super::*;
+
+    fn project(account: &str) -> crate::config::ProjectCfg {
+        let mut p = crate::config::parse_project(
+            "p",
+            "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nladder=[\"a\",\"b\"]\n\
+             agents=[\"claude\",\"codex\"]\nagents_ack=[\"codex-without-guard-hook\"]\n",
+        )
+        .unwrap();
+        p.account = account.into();
+        p
+    }
+
+    fn accounts() -> Vec<crate::providers::Account> {
+        crate::providers::parse_providers(
+            "[provider.cl]\nadapter = \"claude\"\nbilling = \"free\"\n\
+             [provider.cx]\nadapter = \"codex\"\nbilling = \"free\"\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_codex_routed_task_gets_codex_models_and_an_empty_ladder() {
+        let acc = accounts();
+        let dir = std::env::temp_dir();
+        let (agent, eff) = session_agent_in(acc.iter(), &dir, &project("cx"));
+        assert_eq!(agent.provider, Provider::Codex);
+        assert!(agent.ladder.is_empty());
+        let p = project("cx");
+        for text in [
+            crate::diagnose::session_spec("t", &dir, &p, &eff, agent.provider).0,
+            crate::diagnose::repeat_session_spec("t", &dir, &p, &eff).0,
+        ] {
+            let m = text.model.unwrap_or_default();
+            assert!(!m.contains("opus") && !m.contains("sonnet"), "{m}");
+        }
+        let deep = eff.mapping.entry(
+            mason_definition::tiers::Tier::Deep,
+            mason_definition::tiers::Level::default(),
+        );
+        assert!(!deep.model.unwrap_or_default().contains("opus"));
+    }
+
+    #[test]
+    fn a_task_on_the_preferred_provider_keeps_the_projects_ladder() {
+        let acc = accounts();
+        let (agent, _) = session_agent_in(acc.iter(), &std::env::temp_dir(), &project("cl"));
+        assert_eq!(agent.provider, Provider::Claude);
+        assert_eq!(agent.ladder, vec!["a".to_string(), "b".to_string()]);
+        // An account that is not registered falls back to the project's own adapter.
+        let (agent, _) = session_agent_in(acc.iter(), &std::env::temp_dir(), &project("zz"));
+        assert_eq!(agent.provider, Provider::Claude);
+        assert_eq!(agent.ladder.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_a_credited_wait_ends_its_ticker_and_reaches_the_caller() {
+        let extra = mason_adapter_api::DeadlineExtra::default();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            credit_wait(&extra, Duration::from_millis(10), || -> () {
+                panic!("injected panic in a wait")
+            })
+        }));
+        // Reaching this line is the point: the scope joined its ticker.
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn set_on_drop_sets_its_flag_when_the_body_unwinds() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = SetOnDrop(&flag);
+            panic!("injected panic");
+        }));
+        assert!(r.is_err());
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }

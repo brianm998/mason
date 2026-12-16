@@ -6,6 +6,11 @@
 //! policy decide whether the owner must look first. A proposal is a task plus a row
 //! in the `proposals` table (the evidence, the route, the dedupe key); the rules are
 //! pure functions in `mason_core::proposal`, applied here.
+//!
+//! Trust is inherited: a filing from an agent whose task, or any task above it through
+//! `ProposalRow.filed_by`, has `Outside` trust becomes an `Outside` task, always proposed
+//! (whatever `[proposals]` says, `blocks_task` included), with source `outside` and the
+//! outside filing limits. Otherwise it is `OwnerAgent` as before (task 2414).
 
 use crate::config::ProjectCfg;
 use crate::daemon::{now_ms, Daemon};
@@ -248,6 +253,64 @@ pub fn file_for_owner(d: &Arc<Daemon>, f: &Filing) -> Result<Filed, String> {
     file_as(d, f, Filer::Owner)
 }
 
+/// How far up the filing chain [`inherited_trust`] looks.
+const TRUST_WALK_LIMIT: usize = 32;
+
+fn trust_rank(t: TrustSource) -> u8 {
+    match t {
+        TrustSource::Outside => 0,
+        TrustSource::OwnerAgent => 1,
+        TrustSource::Owner => 2,
+    }
+}
+
+/// The lowest trust (`Outside < OwnerAgent < Owner`) among `from` and every task above it,
+/// following `parent_of` (the filing task of a proposal). The walk is bounded and keeps a
+/// visited set, so a cycle or a very long chain ends it. `None` when `trust_of` knows no task.
+pub fn lowest_trust(
+    from: Option<TaskId>,
+    trust_of: impl Fn(TaskId) -> Option<TrustSource>,
+    parent_of: impl Fn(TaskId) -> Option<TaskId>,
+) -> Option<TrustSource> {
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = from;
+    let mut low: Option<TrustSource> = None;
+    for _ in 0..TRUST_WALK_LIMIT {
+        let Some(t) = cur else { break };
+        if !seen.insert(t) {
+            break;
+        }
+        if let Some(tr) = trust_of(t) {
+            if low.is_none_or(|l| trust_rank(tr) < trust_rank(l)) {
+                low = Some(tr);
+            }
+        }
+        cur = parent_of(t);
+    }
+    low
+}
+
+/// The trust a filing inherits from the task whose agent filed it and that task's ancestry
+/// (task 2414): the lowest trust met on the way up through `ProposalRow.filed_by`.
+pub fn inherited_trust(
+    d: &Daemon,
+    w: &mason_engine::World,
+    from: Option<TaskId>,
+) -> Option<TrustSource> {
+    lowest_trust(
+        from,
+        |t| w.tasks.get(&t).map(|t| t.trust),
+        |t| {
+            d.store
+                .proposal(t.0)
+                .ok()
+                .flatten()
+                .and_then(|r| r.filed_by)
+                .map(TaskId)
+        },
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filer {
     Agent,
@@ -415,6 +478,13 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
     } else {
         Severity::Normal
     };
+    // A filing from an agent whose task descends from outside text stays outside (task 2414).
+    let outside_from = if filer == Filer::Owner {
+        None
+    } else {
+        f.from_task
+            .filter(|_| inherited_trust(d, &w, f.from_task) == Some(TrustSource::Outside))
+    };
     let (mut disposition, severity_name, mut rule) = match f.estimate {
         Some((impact, cost)) => (
             cfg_here.policy.introspection.decide(impact, cost),
@@ -433,6 +503,11 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
     if all {
         disposition = Disposition::Proposed;
         rule = "review: always proposed".into();
+    }
+    if let Some(from) = outside_from {
+        // Never queued, whatever `[proposals]` says: the owner approves outside work.
+        disposition = Disposition::Proposed;
+        rule = format!("inherited outside trust from #{}", from.0);
     }
     let mut proposed = disposition == Disposition::Proposed;
     if tproj.self_cfg.is_some() {
@@ -465,7 +540,12 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
             crate::selfguard::check_filing_health(d, tid)
                 .map_err(|e| hold(d, f, &tproj.id, "health", e, now))?;
         } else {
-            if let Err(e) = crate::selfguard::check_filing_as(d, tid, TrustSource::OwnerAgent) {
+            let limit_trust = if outside_from.is_some() {
+                TrustSource::Outside
+            } else {
+                TrustSource::OwnerAgent
+            };
+            if let Err(e) = crate::selfguard::check_filing_as(d, tid, limit_trust) {
                 // A blocking filing the cap refuses waits for the owner instead of being held
                 // (#1721): it spends no limit, the rollback cooldown still refuses it, and the
                 // filer is retried when it lands (`resume_filers`).
@@ -487,6 +567,8 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
             priority: Priority::Normal,
             trust: if filer == Filer::Owner {
                 TrustSource::Owner
+            } else if outside_from.is_some() {
+                TrustSource::Outside
             } else {
                 TrustSource::OwnerAgent
             },
@@ -511,7 +593,12 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
         .put_proposal(&ProposalRow {
             task: task.0,
             project: tproj.id.clone(),
-            source: Source::Agent.name().into(),
+            source: if outside_from.is_some() {
+                Source::Outside.name()
+            } else {
+                Source::Agent.name()
+            }
+            .into(),
             severity: severity_name.into(),
             route: route.name().into(),
             filed_by: f.from_task.map(|t| t.0),
@@ -775,7 +862,11 @@ pub fn file_follow_up(d: &Arc<Daemon>, task: TaskId) -> Option<TaskId> {
             title: title.clone(),
             body: compose_body(&body, &format!("{file}: {change}"), Some(task)),
             priority: Priority::Normal,
-            trust: TrustSource::OwnerAgent,
+            trust: if inherited_trust(d, &w, Some(task)) == Some(TrustSource::Outside) {
+                TrustSource::Outside
+            } else {
+                TrustSource::OwnerAgent
+            },
             explored: true,
             proposed: true,
             blockers: vec![],
@@ -931,6 +1022,52 @@ pub fn tag(r: &ProposalRow) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn walk(from: u64, chain: &[(u64, TrustSource, Option<u64>)]) -> Option<TrustSource> {
+        lowest_trust(
+            Some(TaskId(from)),
+            |t| chain.iter().find(|c| c.0 == t.0).map(|c| c.1),
+            |t| {
+                chain
+                    .iter()
+                    .find(|c| c.0 == t.0)
+                    .and_then(|c| c.2)
+                    .map(TaskId)
+            },
+        )
+    }
+
+    #[test]
+    fn inherited_trust_is_the_lowest_in_the_chain() {
+        use TrustSource::*;
+        assert_eq!(walk(1, &[(1, Owner, None)]), Some(Owner));
+        let c = [
+            (1, Owner, None),
+            (2, OwnerAgent, Some(1)),
+            (3, OwnerAgent, Some(2)),
+        ];
+        assert_eq!(walk(3, &c), Some(OwnerAgent));
+        let c = [
+            (1, Outside, None),
+            (2, OwnerAgent, Some(1)),
+            (3, OwnerAgent, Some(2)),
+        ];
+        assert_eq!(walk(3, &c), Some(Outside));
+        assert_eq!(walk(9, &c), None);
+    }
+
+    #[test]
+    fn inherited_trust_walk_ends_on_a_cycle_and_at_the_depth_bound() {
+        use TrustSource::*;
+        let c = [(1, OwnerAgent, Some(2)), (2, Owner, Some(1))];
+        assert_eq!(walk(1, &c), Some(OwnerAgent));
+        // An outside task beyond the bound is not seen.
+        let mut long: Vec<(u64, TrustSource, Option<u64>)> =
+            (1..=40).map(|i| (i, OwnerAgent, Some(i + 1))).collect();
+        long.push((41, Outside, None));
+        assert_eq!(walk(1, &long), Some(OwnerAgent));
+        assert_eq!(walk(20, &long), Some(Outside));
+    }
 
     fn cfg(text: &str) -> Result<Cfg, String> {
         parse_cfg("p", &text.parse::<DocumentMut>().unwrap())

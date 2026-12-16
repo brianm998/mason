@@ -345,6 +345,55 @@ pub fn cancel(d: &Daemon, kind: &str) -> bool {
     building
 }
 
+// ---- the toolchain gap (#2836) ------------------------------------------------------------------
+
+fn proof_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("swift-proof.txt")
+}
+
+/// A green `swift-clients` run on a node: which node, which Swift, which commit. The newest one
+/// is kept, to explain a monitor build that fails here.
+pub fn record_proof(data_dir: &Path, node: &str, swift: &str, sha: &str) {
+    let _ = std::fs::write(proof_file(data_dir), format!("{node}\t{swift}\t{sha}\n"));
+}
+
+/// `(node, swift)` of the newest green `swift-clients` run on a node.
+pub fn read_proof(data_dir: &Path) -> Option<(String, String)> {
+    let t = std::fs::read_to_string(proof_file(data_dir)).ok()?;
+    let mut f = t.lines().next()?.split('\t');
+    Some((f.next()?.to_string(), f.next()?.to_string()))
+}
+
+/// The Swift version `swift` reports, from its `--version` lines.
+pub fn local_swift_version(swift: &str) -> Option<String> {
+    let o = Command::new(swift).arg("--version").output().ok()?;
+    let t = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    crate::node_serve::parse_swift_version(&t)
+}
+
+/// A failed local build's error with the compiler gap named in its first line, so the owner sees
+/// a toolchain difference and not broken code. Other errors are left as they are.
+pub fn name_gap(err: &str, local: Option<&str>, proof: Option<(String, String)>) -> String {
+    if !err.starts_with("swift build failed") {
+        return err.to_string();
+    }
+    let mut what = match local {
+        Some(l) => format!("this Mac has Swift {l}"),
+        None => "this Mac's Swift version is unknown".to_string(),
+    };
+    if let Some((node, sw)) = proof {
+        what = format!("develop's swift-clients passed on {node} (Swift {sw}); {what}");
+    }
+    match err.split_once('\n') {
+        Some((first, rest)) => format!("{first} ({what})\n{rest}"),
+        None => format!("{err} ({what})"),
+    }
+}
+
 fn swift_tool() -> String {
     std::env::var("MASON_MONITOR_SWIFT").unwrap_or_else(|_| {
         if Path::new("/usr/bin/swift").exists() {
@@ -480,6 +529,11 @@ pub fn start(
                     ..Default::default()
                 },
                 Err(e) => {
+                    let e = name_gap(
+                        &e,
+                        local_swift_version(&swift_tool()).as_deref(),
+                        read_proof(&d.cfg.data_dir),
+                    );
                     tracing::warn!(kind = kind.name, "monitor build failed: {e}");
                     MonitorState {
                         phase: "failed".into(),
@@ -497,6 +551,48 @@ pub fn start(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gap_is_named_when_a_node_proved_it() {
+        let e = name_gap(
+            "swift build failed:\nerror: x",
+            Some("6.1"),
+            Some(("marmot".into(), "6.4".into())),
+        );
+        let first = e.lines().next().unwrap();
+        assert!(
+            first.contains("marmot") && first.contains("Swift 6.4"),
+            "{e}"
+        );
+        assert!(first.contains("this Mac has Swift 6.1"), "{e}");
+        assert!(e.contains("error: x"));
+        assert_eq!(name_gap("cancelled", Some("6.1"), None), "cancelled");
+        assert!(name_gap("swift build failed", None, None).contains("unknown"));
+    }
+
+    #[test]
+    fn proof_round_trips() {
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(read_proof(t.path()), None);
+        record_proof(t.path(), "marmot", "6.4", "abc");
+        assert_eq!(read_proof(t.path()), Some(("marmot".into(), "6.4".into())));
+    }
+
+    #[test]
+    fn local_version_comes_from_the_fake_swift() {
+        let t = tempfile::tempdir().unwrap();
+        let sw = t.path().join("swift");
+        std::fs::write(
+            &sw,
+            "#!/bin/sh\necho 'Apple Swift version 6.1 (swiftlang-6.1)'\n",
+        )
+        .unwrap();
+        make_executable(&sw);
+        assert_eq!(
+            local_swift_version(sw.to_str().unwrap()).as_deref(),
+            Some("6.1")
+        );
+    }
 
     /// Make a file executable. These tests run `sh` scripts, so the whole module is
     /// `#[cfg(unix)]`; the helper keeps the permission call in one gated place.

@@ -313,6 +313,19 @@ struct SizesInner {
     got: BTreeMap<String, u64>,
 }
 
+/// Clears `measuring` when the measuring thread ends, however it ends.
+pub(crate) struct MeasuringGuard(pub(crate) Arc<Sizes>);
+
+impl Drop for MeasuringGuard {
+    fn drop(&mut self) {
+        self.0
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .measuring = false;
+    }
+}
+
 impl Sizes {
     /// The last measurement of each named group of directories. Starts a new one in the
     /// background when the last is older than `max_age` (or there is none).
@@ -329,6 +342,8 @@ impl Sizes {
             let spawned = std::thread::Builder::new()
                 .name("disk-sizes".into())
                 .spawn(move || {
+                    // `measuring` is cleared when this ends, also by a panic (#2926).
+                    let _clear = MeasuringGuard(me.clone());
                     let got: BTreeMap<String, u64> = groups
                         .into_iter()
                         .map(|(n, ps)| (n, ps.iter().map(|p| dir_size(p)).sum()))
@@ -336,7 +351,6 @@ impl Sizes {
                     let mut g = me.inner.lock().unwrap_or_else(|e| e.into_inner());
                     g.got = got;
                     g.at = Some(Instant::now());
-                    g.measuring = false;
                 });
             if spawned.is_err() {
                 g.measuring = false;
@@ -478,5 +492,23 @@ mod tests {
         std::os::unix::fs::symlink(t.path().join("x"), t.path().join("l")).unwrap();
         assert!(dir_size(&t.path().join("x")) >= 1000);
         assert!(dir_size(t.path()) < 2000 + 8192);
+    }
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_measurer_clears_measuring() {
+        let s = Arc::new(Sizes::default());
+        s.inner.lock().unwrap().measuring = true;
+        let s2 = s.clone();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _g = MeasuringGuard(s2);
+            panic!("injected measurer panic");
+        }));
+        assert!(r.is_err());
+        assert!(!s.inner.lock().unwrap_or_else(|e| e.into_inner()).measuring);
     }
 }

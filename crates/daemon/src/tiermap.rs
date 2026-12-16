@@ -217,4 +217,50 @@ mod tests {
             MapSource::ProjectFile
         );
     }
+
+    #[test]
+    fn diagnose_builtin_is_opus_at_medium_for_claude_and_the_cli_model_for_codex() {
+        let d = dir_with(None);
+        let e = effective(d.path(), Provider::Claude, "");
+        let (en, src) = diagnose_entry(&e, Provider::Claude, (None, None));
+        assert_eq!(
+            (en.model.as_deref(), en.effort.as_deref(), src),
+            (Some("opus"), Some("medium"), MapSource::Builtin)
+        );
+        let e = effective(d.path(), Provider::Codex, "");
+        let (en, _) = diagnose_entry(&e, Provider::Codex, (None, None));
+        assert_eq!((en.model, en.effort.as_deref()), (None, Some("medium")));
+    }
+
+    #[test]
+    fn diagnose_effort_comes_from_the_project_then_the_provider_file_then_the_builtin() {
+        let d = dir_with(Some((
+            "claude.toml",
+            "[diagnose]\nmodel = \"filemodel\"\neffort = \"high\"\n",
+        )));
+        let e = effective(d.path(), Provider::Claude, "");
+        assert!(e.problems.is_empty(), "{:?}", e.problems);
+        let (en, src) = diagnose_entry(&e, Provider::Claude, (None, None));
+        assert_eq!(
+            (en.model.as_deref(), en.effort.as_deref(), src),
+            (Some("filemodel"), Some("high"), MapSource::ProviderFile)
+        );
+        let (en, src) = diagnose_entry(&e, Provider::Claude, (None, Some("low".into())));
+        assert_eq!(
+            (en.model.as_deref(), en.effort.as_deref(), src),
+            (Some("filemodel"), Some("low"), MapSource::ProjectFile)
+        );
+    }
+
+    #[test]
+    fn diagnose_bad_effort_in_the_provider_file_is_reported_and_the_builtin_stays() {
+        let d = dir_with(Some(("claude.toml", "[diagnose]\neffort = \"ultra\"\n")));
+        let e = effective(d.path(), Provider::Claude, "");
+        assert!(e.problems[0].contains("`ultra`"), "{:?}", e.problems);
+        let (en, src) = diagnose_entry(&e, Provider::Claude, (None, None));
+        assert_eq!(
+            (en.model.as_deref(), en.effort.as_deref(), src),
+            (Some("opus"), Some("medium"), MapSource::Builtin)
+        );
+    }
 }

@@ -364,26 +364,41 @@ fn decl_entries(text: &str) -> Vec<String> {
     out
 }
 
-/// Did the declarations differ, and is it only whole new plain `mod x;` lines (no attribute)?
-fn decls_change(old: &str, new: &str) -> (bool, bool) {
+/// A plain private `use ...;` entry: no attribute line, no `pub`, no glob, not `as _`.
+fn is_plain_use(e: &str) -> bool {
+    !e.contains('\n')
+        && e.starts_with("use ")
+        && !e.contains("::*")
+        && !e.contains("*;")
+        && !e.contains(" as _")
+}
+
+/// Did the declarations differ, is it only whole new plain `mod x;` lines (no attribute), and is
+/// every added or removed entry a plain private `use` (decision 2636)?
+fn decls_change(old: &str, new: &str) -> (bool, bool, bool) {
     let (o, n) = (decl_entries(old), decl_entries(new));
     if o == n {
-        return (false, false);
+        return (false, false, false);
     }
     let mut left = n;
+    let mut removed: Vec<&String> = vec![];
     for e in &o {
         match left.iter().position(|x| x == e) {
             Some(i) => {
                 left.remove(i);
             }
-            None => return (true, false),
+            None => removed.push(e),
         }
+    }
+    let uses_only = removed.iter().all(|e| is_plain_use(e)) && left.iter().all(|e| is_plain_use(e));
+    if !removed.is_empty() {
+        return (true, false, uses_only);
     }
     let plain_mods = left.iter().all(|e| {
         let l = e.strip_prefix("pub ").unwrap_or(e);
         l.starts_with("mod ") && !e.contains('\n')
     });
-    (true, plain_mods)
+    (true, plain_mods, uses_only)
 }
 
 /// The `macro_rules!` definitions of `text` at the top level, by name, with their lines.
@@ -790,6 +805,9 @@ pub struct Change {
     pub decls: bool,
     /// Of `decls`: the only difference is whole new `mod x;` lines without attributes.
     pub mods_added_only: bool,
+    /// Of `decls`: every added, removed or changed entry is a plain private `use` (no `pub`, no
+    /// attribute, no glob, not `as _`), so the file's own tests are the pick (decision 2636).
+    pub uses_only: bool,
     /// Changed items the coverage map cannot follow (a `macro_rules!`), as `macro_rules! name`.
     pub unmodelled: Vec<String>,
     /// There was no old text: the file is new.
@@ -836,7 +854,7 @@ pub fn compare(old: Option<&str>, new: Option<&str>) -> Change {
         c.residue_items = Some(residue_change(o, n));
     }
     if let (Some(o), Some(n)) = (old, new) {
-        (c.decls, c.mods_added_only) = decls_change(o, n);
+        (c.decls, c.mods_added_only, c.uses_only) = decls_change(o, n);
         c.unmodelled = macros_changed(o, n);
     }
     if let Some(t) = new {
@@ -893,6 +911,26 @@ mod tests {
         // A comment or blank line is still nothing.
         let e = "// x\n\nuse a::b;\nmod x;\nfn f() {}\n";
         assert!(compare(Some(a), Some(e)).is_nothing());
+    }
+
+    #[test]
+    fn only_plain_private_use_changes_are_uses_only() {
+        let u = |a: &str, b: &str| compare(Some(a), Some(b));
+        let c = u("use a::X;\n", "use b::X;\n");
+        assert!(c.decls && c.uses_only);
+        for (a, b) in [
+            ("pub use a::X;\n", "pub use b::X;\n"),
+            ("use a::X;\n", "use a::*;\n"),
+            ("use a::X;\n", "use a::X as _;\n"),
+            ("use a::X;\n", "#[cfg(x)]\nuse a::X;\n"),
+            ("mod x;\n", "mod x;\nmod y;\n"),
+            ("use a::X;\n", "pub(crate) use a::X;\n"),
+        ] {
+            let c = u(a, b);
+            assert!(c.decls && !c.uses_only, "{a:?} -> {b:?}");
+        }
+        let c = u("use a::X;\n", "use b::X;\nmod y;\n");
+        assert!(c.decls && !c.uses_only);
     }
 
     #[test]
