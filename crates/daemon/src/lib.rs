@@ -236,6 +236,7 @@ pub mod skills;
 pub mod slowcapture;
 pub mod ssh_keys;
 pub mod stable_app;
+pub mod statcache;
 pub mod stall;
 pub mod statetools;
 pub mod stepcheck;
