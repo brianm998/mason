@@ -4,7 +4,7 @@
 # tasks. `mason status` prints the STUCK line with the disk figures and a task count (and --json
 # the same), `mason resources` names the disk for all three, `mason notify status` lists `disk`,
 # and a delivery is recorded off the monitor. With room the line and alert go and the tasks land.
-# The disk reading is injected through MASON_DISK_FILE; the real disk is never filled.
+# The disk reading is injected through the test config's disk_file; the real disk is never filled.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 

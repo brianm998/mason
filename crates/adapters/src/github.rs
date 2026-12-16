@@ -688,6 +688,32 @@ impl GitHostAdapter for GitHub {
         Ok(())
     }
 
+    fn post_commit_status(
+        &self,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<(), ApiError> {
+        // GitHub cuts a description at 140 characters.
+        let description: String = description.chars().take(140).collect();
+        self.send(Request::post(
+            &self.url(&format!("/statuses/{sha}")),
+            &Self::body(json!({"state": state, "context": context, "description": description})),
+        ))
+        .map(|_| ())
+        .map_err(|mut e| {
+            if e.kind == ErrorKind::Auth {
+                e.detail = format!(
+                    "{}: the token cannot write commit statuses (a classic token needs the \
+                     `repo:status` scope, a fine-grained one `Commit statuses: write`)",
+                    e.detail
+                );
+            }
+            e
+        })
+    }
+
     fn close_pr(&self, number: u64) -> Result<(), ApiError> {
         self.send(
             Request::post(
@@ -2631,12 +2657,13 @@ impl GitHub {
     }
 
     /// The runs in progress (`GET /actions/runs?status=in_progress`), as `(id, workflow name,
-    /// workflow file)`, with the ETag of the last look: `None` when GitHub answered 304.
+    /// workflow file, created_at)`, with the ETag of the last look: `None` when GitHub answered
+    /// 304.
     #[allow(clippy::type_complexity)]
     pub fn in_progress_runs(
         &self,
         etag: Option<&str>,
-    ) -> Result<Option<(Vec<(u64, String, String)>, Option<String>)>, ApiError> {
+    ) -> Result<Option<(Vec<(u64, String, String, String)>, Option<String>)>, ApiError> {
         self.runs_with_status("in_progress", etag)
     }
 
@@ -2646,7 +2673,7 @@ impl GitHub {
         &self,
         status: &str,
         etag: Option<&str>,
-    ) -> Result<Option<(Vec<(u64, String, String)>, Option<String>)>, ApiError> {
+    ) -> Result<Option<(Vec<(u64, String, String, String)>, Option<String>)>, ApiError> {
         let mut r = Request::get(&self.url(&format!("/actions/runs?status={status}&per_page=100")));
         if let Some(e) = etag {
             r = r.with("If-None-Match", e);
@@ -2670,6 +2697,7 @@ impl GitHub {
                     r["id"].as_u64()?,
                     r["name"].as_str().unwrap_or_default().to_string(),
                     r["path"].as_str().unwrap_or_default().to_string(),
+                    r["created_at"].as_str().unwrap_or_default().to_string(),
                 ))
             })
             .collect();

@@ -8,5 +8,5 @@ cd "$(dirname "$0")/../.."
 cargo test -q -p mason-daemon --test it -- landing_split_recheck::
 grep -q '"split-delta|' crates/daemon/src/landing.rs
 grep -q 'fn verify_split_delta' crates/daemon/src/landing.rs
-grep -q 'pub fn narrow_for_split_delta' crates/daemon/src/suites.rs
+grep -rq 'pub fn narrow_for_split_delta' crates/daemon/src/suites
 echo "s2312 OK"

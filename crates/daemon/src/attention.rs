@@ -1121,8 +1121,52 @@ pub fn known_red_max_of(project: &str) -> usize {
         .unwrap_or(mason_landing::config::DEFAULT_KNOWN_RED_MAX)
 }
 
-/// Unexpired base-red ledger entries per project name. An entry from before the ledger kept its
-/// project is placed by [`entry_project`]; one that cannot be placed counts for none.
+/// `ledger_rerun_grace` of each project as the last pass read it (ms).
+static KNOWN_RED_GRACE: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The default `ledger_rerun_grace`, in ms.
+const DEFAULT_RERUN_GRACE_MS: u64 = 2 * 3_600_000;
+
+/// `ledger_rerun_grace` of `project` as the last pass read it, in ms; 2 hours before the first.
+pub fn rerun_grace_ms(project: &str) -> u64 {
+    KNOWN_RED_GRACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(project)
+        .copied()
+        .unwrap_or(DEFAULT_RERUN_GRACE_MS)
+}
+
+/// When the landed fix of a base-red entry landed, if its re-run is still owed: the fix task is
+/// landed and no re-run has reopened the entry (#2978). `None` for any other entry.
+pub fn owed_landed_at(w: &mason_engine::World, r: &mason_store::LedgerRow) -> Option<u64> {
+    if r.source == "owner" || r.source == "flaky" {
+        return None;
+    }
+    let n = r.fix_task?;
+    let t = w.tasks.get(&TaskId(n))?;
+    (t.state == State::Landed && !r.note.starts_with(&crate::suites::reopened_note_of(n)))
+        .then_some(t.state_entered_at.0)
+}
+
+/// The project name a ledger entry counts for, if it can be placed.
+fn entry_project_name(
+    d: &Daemon,
+    w: &mason_engine::World,
+    r: &mason_store::LedgerRow,
+) -> Option<String> {
+    if r.project.is_empty() {
+        entry_project(d, w, r).and_then(|pid| d.projects().get(&pid).map(|p| p.id.clone()))
+    } else {
+        Some(r.project.clone())
+    }
+}
+
+/// Unexpired base-red ledger entries per project name that count toward `known_red_max`. An
+/// entry from before the ledger kept its project is placed by [`entry_project`]; one that cannot
+/// be placed counts for none. An entry whose fix landed more than `ledger_rerun_grace` ago and
+/// whose re-run is still owed does not count (#2978); a re-run that fails restores it.
 pub fn known_red_counts(
     d: &Daemon,
     w: &mason_engine::World,
@@ -1133,16 +1177,89 @@ pub fn known_red_counts(
         if r.source != "base" || r.expires_at <= now {
             continue;
         }
-        let name = if r.project.is_empty() {
-            entry_project(d, w, &r).and_then(|pid| d.projects().get(&pid).map(|p| p.id.clone()))
-        } else {
-            Some(r.project.clone())
-        };
-        if let Some(n) = name {
+        if let Some(n) = entry_project_name(d, w, &r) {
+            if owed_landed_at(w, &r).is_some_and(|at| now.saturating_sub(at) > rerun_grace_ms(&n)) {
+                continue;
+            }
             *out.entry(n).or_insert(0) += 1;
         }
     }
     out
+}
+
+/// Per project name: the counted entries whose landed fix still owes its re-run, and the same
+/// number past the grace (not counted).
+pub fn known_red_owed(
+    d: &Daemon,
+    w: &mason_engine::World,
+    now: u64,
+) -> std::collections::BTreeMap<String, (usize, usize)> {
+    let mut out: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+    for r in d.store.ledger().unwrap_or_default() {
+        if r.source != "base" || r.expires_at <= now {
+            continue;
+        }
+        let (Some(at), Some(n)) = (owed_landed_at(w, &r), entry_project_name(d, w, &r)) else {
+            continue;
+        };
+        let e = out.entry(n.clone()).or_default();
+        if now.saturating_sub(at) > rerun_grace_ms(&n) {
+            e.1 += 1;
+        } else {
+            e.0 += 1;
+        }
+    }
+    out
+}
+
+/// `mason quarantine rerun --project P` (#2978): start now the ledger re-runs that landed fixes of
+/// `project` still owe. Only the owner's identity may; the error is `(status, text)`.
+pub fn rerun_owed(d: &Arc<Daemon>, who: &str, project: &str) -> Result<Vec<u64>, (u16, String)> {
+    if !is_owner(d, who) {
+        return Err((
+            403,
+            format!("{who:?} is not the owner's identity; only the owner can start the ledger re-runs of landed fixes"),
+        ));
+    }
+    if project.is_empty() {
+        return Err((400, "name the `project`".into()));
+    }
+    Ok(crate::suites::rerun_owed_for(d, project))
+}
+
+/// Is the project frozen on known-red entries or on its base: a freeze row, or more counted
+/// entries than its ceiling (#2978)? Used to let its fixes past the in-flight cap and to rank
+/// the re-runs that would lift the freeze ahead of task checks.
+pub fn project_frozen(d: &Daemon, w: &mason_engine::World, project: &str, now: u64) -> bool {
+    if d.store
+        .freezes()
+        .unwrap_or_default()
+        .iter()
+        .any(|f| f.project == project)
+    {
+        return true;
+    }
+    known_red_counts(d, w, now)
+        .get(project)
+        .is_some_and(|n| *n > known_red_max_of(project))
+}
+
+/// Does a frozen `project` let task `t` past `max_in_flight`: it is the fix task of one of the
+/// project's unexpired base-red entries, or of its freeze?
+pub fn is_freeze_fix(d: &Daemon, w: &mason_engine::World, t: &Task, now: u64) -> bool {
+    let Some(name) = d.project(t.project).map(|p| p.id.clone()) else {
+        return false;
+    };
+    let fix_of_entry = d.store.ledger().unwrap_or_default().iter().any(|r| {
+        r.source == "base" && r.expires_at > now && r.project == name && r.fix_task == Some(t.id.0)
+    });
+    (fix_of_entry
+        || d.store
+            .freezes()
+            .unwrap_or_default()
+            .iter()
+            .any(|f| f.project == name && f.fix_task == Some(t.id.0)))
+        && project_frozen(d, w, &name, now)
 }
 
 /// Freeze landing for a project whose unexpired known-red entries exceed its `known_red_max`
@@ -1159,10 +1276,19 @@ pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&p.id);
         let max = if n > 0 || !cached {
-            let m = crate::landing::load_config(d, pid)
+            let cfg = crate::landing::load_config(d, pid).ok();
+            let m = cfg
+                .as_ref()
                 .map_or(mason_landing::config::DEFAULT_KNOWN_RED_MAX, |c| {
                     c.known_red_max
                 });
+            let g = cfg.as_ref().map_or(DEFAULT_RERUN_GRACE_MS, |c| {
+                c.ledger_rerun_grace.as_millis() as u64
+            });
+            KNOWN_RED_GRACE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p.id.clone(), g);
             KNOWN_RED_MAX
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1172,7 +1298,14 @@ pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
             known_red_max_of(&p.id)
         };
         if n > max {
-            let reason = format!("{n} known-red entries exceed known_red_max = {max}");
+            let waiting = known_red_owed(d, &w, now).get(&p.id).map_or(0, |o| o.0);
+            let reason = if waiting > 0 {
+                format!(
+                    "{n} known-red entries exceed known_red_max = {max} ({n} entries, {waiting} waiting on a re-run of a landed fix)"
+                )
+            } else {
+                format!("{n} known-red entries exceed known_red_max = {max}")
+            };
             let moving_fix = |w: &mason_engine::World| {
                 d.store
                     .ledger()
@@ -1282,7 +1415,7 @@ pub fn policy_hold_alert(
     ))
 }
 
-/// How long a launch may wait before it is called frozen. `MASON_LAUNCH_FROZEN_MS` overrides it.
+/// How long a launch may wait before it is called frozen. the test config key `launch_frozen_ms` overrides it.
 pub(crate) const LAUNCH_FROZEN_MS: u64 = 2 * 60 * 1000;
 
 /// The task a host id belongs to: ids start `t<task>r<run>`.
@@ -1746,7 +1879,10 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::agentbin::alerts(d));
     out.extend(crate::notices::alerts(d));
     out.extend(crate::testing_pause::alerts(d));
+    out.extend(crate::testing_pause_suggest::alerts(d));
+    out.extend(crate::ci_schedule::cut_off_alerts(d));
     out.extend(crate::command_schedule::alerts(d));
+    out.extend(crate::introspect::alerts(d));
     out.extend(silent_alerts(d));
     out.extend(crate::basecheck::filer_alerts(d));
     out.extend(bursts);

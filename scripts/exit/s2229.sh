@@ -14,7 +14,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q -p mason-daemon -p mason-pipeline --bins
+cargo build -q --features mason-daemon/test-config -p mason-daemon -p mason-pipeline --bins
 bin=target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }

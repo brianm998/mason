@@ -3,7 +3,10 @@ package mason.monitor.ui
 
 import mason.monitor.LandNowTarget
 import mason.monitor.MonitorModel
+import mason.monitor.askCloseWindow
 import mason.monitor.askLandNow
+import mason.monitor.canCloseWindow
+import mason.monitor.confirmCloseWindow
 import mason.monitor.canLandNow
 import mason.monitor.cancelLandNow
 import mason.monitor.confirmLandNow
@@ -137,6 +140,24 @@ class LandingItemsTest {
         m.isOwner = false
         assertFalse(m.canLandNow(offered(item(1, batch = 7))), "not the owner's device")
         assertFalse(m.canLandNow(batch(7, true, "land_now")))
+    }
+
+    @Test
+    fun closeWindowIsOfferedOnlyOnTheFirstWindowGroupWhereTheDeviceCanAct() {
+        val m = owner()
+        val first = mason.v1.PlannedGroup(ordinal = 1, tasks = listOf(1L, 2L, 3L), ends = "window", can_close_window = true)
+        val second = mason.v1.PlannedGroup(ordinal = 2, tasks = listOf(4L), ends = "end_of_queue")
+        assertTrue(m.canCloseWindow(first))
+        assertFalse(m.canCloseWindow(second))
+        val sent = mutableListOf<Command>()
+        m.sender = { c -> sent += c }
+        m.askCloseWindow("mason", 3)
+        assertTrue(sent.isEmpty(), "nothing is sent before the confirm")
+        assertTrue(m.closeWindowAsk!!.confirmText.contains("with their tests"))
+        m.confirmCloseWindow()
+        assertEquals(listOf("mason"), sent.map { it.close_window?.project })
+        m.isOwner = false
+        assertFalse(m.canCloseWindow(first), "not the owner's device")
     }
 
     @Test

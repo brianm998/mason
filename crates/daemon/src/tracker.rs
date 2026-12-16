@@ -438,9 +438,8 @@ pub fn state_line(d: &Daemon, pid: ProjectId) -> String {
 
 /// Start the polling thread if any project has a tracker.
 pub fn spawn(d: &Arc<Daemon>) {
-    if !d.projects().values().any(|p| p.services.tracker.is_some()) {
-        return;
-    }
+    // Always started: a project that gains a tracker by a reload is picked up on the next
+    // pass, and the loop is idle (one lock, one wait) while none has one.
     crate::bg::spawn_loop(d, "tracker", move |weak| {
         let Some(d) = weak.upgrade() else {
             return false;

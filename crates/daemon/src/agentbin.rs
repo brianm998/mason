@@ -23,7 +23,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 /// The binary a project's agent steps run: which key names it, and what it is run as.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +200,28 @@ struct Hold {
     why: String,
     /// Set when a launch failed: only a change to this file, or a reload, lifts the hold.
     failed_on: Option<Option<Seen>>,
+    /// A transient launch failure (EAGAIN, EMFILE, ETXTBSY, a missing working directory): the
+    /// hold lifts at this time and one launch probes.
+    retry_at: Option<Instant>,
+}
+
+/// How long a transient launch failure holds the project before one launch probes again.
+pub const TRANSIENT_HOLD: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Does the step host's account of a failed launch say the program itself cannot run (not
+/// found, not executable, wrong format)? Only these hold the project until the binary changes.
+pub fn permanent_launch_failure(said: &str) -> bool {
+    let s = said.to_lowercase();
+    [
+        "os error 2)",
+        "os error 13)",
+        "os error 8)",
+        "no such file",
+        "permission denied",
+        "exec format error",
+    ]
+    .iter()
+    .any(|m| s.contains(m))
 }
 
 /// The held projects of one daemon.
@@ -227,16 +249,22 @@ impl Holds {
                         Hold {
                             why,
                             failed_on: None,
+                            retry_at: None,
                         },
                     );
                 }
                 true
             }
             Ok(file) => {
-                let stays = held
+                let probing = held
                     .get(&pid)
-                    .and_then(|h| h.failed_on.as_ref())
-                    .is_some_and(|then| *then == seen(&file));
+                    .and_then(|h| h.retry_at)
+                    .is_some_and(|t| Instant::now() >= t);
+                let stays = !probing
+                    && held
+                        .get(&pid)
+                        .and_then(|h| h.failed_on.as_ref())
+                        .is_some_and(|then| *then == seen(&file));
                 if !stays {
                     held.remove(&pid);
                 }
@@ -306,12 +334,16 @@ pub fn could_not_start(end: &mason_adapters::runner::StepEnd) -> Option<&str> {
 pub fn launch_failed(d: &Daemon, pid: ProjectId, said: &str) {
     let Some(p) = d.project(pid) else { return };
     let on = resolve_for(p).ok().and_then(|f| seen(&f));
+    // The program is there and the failure is not about it (a missing working directory is
+    // ENOENT too): transient all the same.
+    let transient = !permanent_launch_failure(said) || on.is_some();
     tracing::warn!(project = %p.id, "the agent CLI failed to start, the project is held: {said}");
     d.agent_holds.lock().insert(
         pid,
         Hold {
             why: format!("a launch failed to start {said}"),
             failed_on: Some(on),
+            retry_at: transient.then(|| Instant::now() + TRANSIENT_HOLD),
         },
     );
     d.poke();
@@ -460,6 +492,23 @@ mod tests {
         let e = resolve(&broken, None, t.path()).unwrap_err();
         assert!(e.contains("/nonexistent/node"), "{e}");
         assert!(resolve(t.path(), None, t.path()).is_err(), "a directory");
+    }
+
+    #[test]
+    fn only_a_missing_or_unrunnable_program_is_a_permanent_launch_failure() {
+        assert!(permanent_launch_failure(
+            "\"/x/claude\": No such file or directory (os error 2)"
+        ));
+        assert!(permanent_launch_failure(
+            "x: Permission denied (os error 13)"
+        ));
+        assert!(!permanent_launch_failure(
+            "x: Resource temporarily unavailable (os error 35)"
+        ));
+        assert!(!permanent_launch_failure(
+            "x: Too many open files (os error 24)"
+        ));
+        assert!(!permanent_launch_failure("x: Text file busy (os error 26)"));
     }
 
     #[test]

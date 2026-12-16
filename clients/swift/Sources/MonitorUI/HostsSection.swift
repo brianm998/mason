@@ -22,8 +22,9 @@ struct HostsSection: View {
                         ForEach(hosts, id: \.name) { hostCard($0, inner: nil) }
                     }
                 } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: CGFloat(cardWidth)), spacing: theme.spacing, alignment: .top)],
-                              alignment: .leading, spacing: theme.spacing) {
+                    // Not lazy: a lazy grid keeps the row height it first measured, so a card that
+                    // grew (more runs, wrapped lines) was drawn over the section below (#2851).
+                    HostCardsLayout(minimum: CGFloat(cardWidth), spacing: theme.spacing) {
                         ForEach(hosts, id: \.name) {
                             hostCard($0, inner: LandingCards.innerWidth(cardWidth: cardWidth, padding: Double(theme.spacing)))
                         }
@@ -38,7 +39,21 @@ struct HostsSection: View {
         let cards = Hosts.cards(h)
         let size: TaskCardSize = inner.map { LandingCards.taskCardSize(innerWidth: $0) } ?? .m
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Text(Hosts.title(h)).font(theme.title())
+            HStack(alignment: .firstTextBaseline) {
+                Text(Hosts.title(h)).font(theme.title())
+                Spacer(minLength: theme.spacingSmall)
+                if let n = NodeRow.forHost(h, in: model.nodes) { nodeControls(n) }
+            }
+            if let n = NodeRow.forHost(h, in: model.nodes) {
+                if let w = n.lowerThanRunning {
+                    Text(w).font(theme.small()).foregroundStyle(theme.muted)
+                        .accessibilityIdentifier("nodes:\(n.id):lower-note")
+                }
+                if let saved = model.nodeNotices[n.name] {
+                    Text(saved).font(theme.small()).foregroundStyle(theme.muted)
+                        .accessibilityIdentifier("nodes:\(n.id):saved")
+                }
+            }
             if !h.status.isEmpty {
                 Text(h.status).font(theme.small()).foregroundStyle(theme.muted)
             }
@@ -74,7 +89,42 @@ struct HostsSection: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(theme.accent.opacity(0.06)))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
         .accessibilityElement(children: .contain)
+        .background(GeometryReader { g in
+            Color.clear.preference(key: HostCardFramesKey.self, value: [g.frame(in: .named(HostCardFramesKey.space))])
+        })
         .accessibilityIdentifier("hosts:\(h.kind):\(h.name)")
+    }
+
+    /// The card's upper-right corner for a node: jobs running out of the limit, and a menu that
+    /// changes the limit and the CPU and swap ceilings. This Mac and GitHub have none.
+    @ViewBuilder private func nodeControls(_ n: NodeRow) -> some View {
+        HStack(spacing: theme.spacingSmall) {
+            Text(n.jobsOfLimit).font(theme.small()).foregroundStyle(theme.muted)
+                .accessibilityIdentifier("nodes:\(n.id):jobs")
+            Menu {
+                if n.canSetJobs {
+                    Stepper("Takes up to \(n.maxJobs) jobs at once",
+                            onIncrement: { model.stepNodeMaxJobs(n.name, by: 1) },
+                            onDecrement: { model.stepNodeMaxJobs(n.name, by: -1) })
+                        .accessibilityIdentifier("nodes:\(n.id):max-jobs")
+                }
+                if n.canSetCeilings {
+                    Stepper("CPU ceiling for other work: \(n.maxOtherCpuPct)%",
+                            onIncrement: { model.setNodeCeiling(n.name, key: "max_other_cpu_pct", n.maxOtherCpuPct + 5) },
+                            onDecrement: { model.setNodeCeiling(n.name, key: "max_other_cpu_pct", n.maxOtherCpuPct - 5) })
+                        .accessibilityIdentifier("nodes:\(n.id):max-cpu")
+                    Stepper("Swap ceiling: \(n.maxSwapUsedGb) GB",
+                            onIncrement: { model.setNodeCeiling(n.name, key: "max_swap_used_gb", n.maxSwapUsedGb + 1) },
+                            onDecrement: { model.setNodeCeiling(n.name, key: "max_swap_used_gb", n.maxSwapUsedGb - 1) })
+                        .accessibilityIdentifier("nodes:\(n.id):max-swap")
+                }
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+            }
+            .fixedSize()
+            .accessibilityLabel("Limits for \(n.name)")
+            .accessibilityIdentifier("nodes:\(n.id):controls")
+        }
     }
 
     /// One run: what runs, its state and how long, and the GitHub run's link.
@@ -85,6 +135,58 @@ struct HostsSection: View {
             if let u = URL(string: r.url), Linkify.isWebURL(r.url) {
                 WebLink(title: "open on GitHub", url: u, font: theme.small())
             }
+        }
+    }
+}
+
+/// Each host card's frame in the `HostCardFramesKey.space` coordinate space (read by the layout tests).
+struct HostCardFramesKey: PreferenceKey {
+    static let space = "hostsSection"
+    static var defaultValue: [CGRect] { [] }
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
+}
+
+/// Cards in as many equal columns as fit `minimum` wide; every row is as tall as its tallest card
+/// and the whole layout reports that height, so nothing below it is covered.
+struct HostCardsLayout: Layout {
+    var minimum: CGFloat
+    var spacing: CGFloat
+
+    private func columns(_ width: CGFloat, count: Int) -> Int {
+        guard width.isFinite, width > 0 else { return 1 }
+        return max(1, min(count, Int((width + spacing) / (minimum + spacing))))
+    }
+
+    private func plan(_ proposal: ProposedViewSize, _ subviews: Subviews) -> (size: CGSize, rowHeights: [CGFloat], cell: CGFloat, cols: Int) {
+        let width = proposal.width ?? minimum
+        let cols = columns(width, count: subviews.count)
+        let cell = (width - spacing * CGFloat(cols - 1)) / CGFloat(cols)
+        var heights: [CGFloat] = []
+        var i = 0
+        while i < subviews.count {
+            let row = subviews[i..<min(i + cols, subviews.count)]
+            heights.append(row.map { $0.sizeThatFits(ProposedViewSize(width: cell, height: nil)).height }.max() ?? 0)
+            i += cols
+        }
+        let total = heights.reduce(0, +) + spacing * CGFloat(max(0, heights.count - 1))
+        return (CGSize(width: width, height: total), heights, cell, cols)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        plan(proposal, subviews).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let p = plan(ProposedViewSize(width: bounds.width, height: nil), subviews)
+        var y = bounds.minY
+        for (r, h) in p.rowHeights.enumerated() {
+            for c in 0..<p.cols {
+                let i = r * p.cols + c
+                guard i < subviews.count else { break }
+                subviews[i].place(at: CGPoint(x: bounds.minX + CGFloat(c) * (p.cell + spacing), y: y),
+                                  anchor: .topLeading, proposal: ProposedViewSize(width: p.cell, height: h))
+            }
+            y += h + spacing
         }
     }
 }

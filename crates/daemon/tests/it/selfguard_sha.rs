@@ -18,7 +18,7 @@ fn world(extra: &str) -> W {
     let extra = extra.to_string();
     world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
-        &move |_| format!("[self]\n{extra}"),
+        &move |_| format!("[self]\nreview = \"owner\"\n{extra}"),
         &[(GATE, "// the verdict\n")],
     )
 }

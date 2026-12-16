@@ -13,6 +13,13 @@
 #                                 `FAILED: scripts/exit/sNN.sh (over N s)`. 0 or unset: no limit.
 #   MASON_EXIT_FALLBACK=1         use the watcher even where timeout(1) exists (tests).
 #   MASON_EXIT_PLAN=1             print the scripts of the shard and exit.
+#   MASON_EXIT_SHARDS_FOR=SECONDS print how many shards keep each under SECONDS of weight
+#                                 (sum of the weights, divided, rounded up, then raised until the
+#                                 heaviest-first plan fits; at least 10, at most 40) and exit.
+#                                 ci.yml's `exit-plan` job uses it to size the matrix (#2898).
+#                                 Output: `MASON-EXIT-TIME sNNN <s>` per script run, and one
+#                                 `MASON-EXIT-PLAN sNNN ...` line first (the shard's scripts), so a
+#                                 cut-off job's log says which scripts never ran.
 #   MASON_EXIT_DIR, MASON_EXIT_WEIGHTS   other script directory / weights file (tests).
 #   MASON_EXIT_MEASURED           weights measured from finished runs (scripts/record-exit-weights.sh),
 #                                 same format; they override weights.txt. Default: weights.measured.txt
@@ -42,18 +49,34 @@ plan() {
     done
   fi
   [ ${#list[@]} -gt 0 ] || return 0
-  printf '%s\n' "${list[@]}" | awk -v si="$si" -v sn="$sn" -v wf="$weights" -v mf="$measured" -v dw="${MASON_EXIT_DEFAULT_WEIGHT:-60}" '
+  printf '%s\n' "${list[@]}" | awk -v target="${MASON_EXIT_SHARDS_FOR:-0}" -v si="$si" -v sn="$sn" -v wf="$weights" -v mf="$measured" -v dw="${MASON_EXIT_DEFAULT_WEIGHT:-60}" '
     BEGIN { while ((getline line < wf) > 0) { split(line, f, " "); if (f[1] ~ /^s[0-9]+$/ && f[2] ~ /^[0-9]+$/) w[f[1]] = f[2] + 0 }
       while ((getline line < mf) > 0) { split(line, f, " "); if (f[1] ~ /^s[0-9]+$/ && f[2] ~ /^[0-9]+$/) w[f[1]] = f[2] + 0 } }
     { n++; path[n] = $0; name = $0; sub(/.*\//, "", name); sub(/\.sh$/, "", name)
       wt[n] = (name in w) ? w[name] : dw + 0 }
     END {
-      for (k = 1; k <= sn; k++) tot[k] = 0
       # heaviest first; equal weights in name order (the input order)
       for (a = 1; a <= n; a++) idx[a] = a
       for (a = 2; a <= n; a++) { v = idx[a]; b = a - 1
         while (b >= 1 && wt[idx[b]] < wt[v]) { idx[b + 1] = idx[b]; b-- }
         idx[b + 1] = v }
+      if (target + 0 > 0) {
+        sum = 0; for (a = 1; a <= n; a++) sum += wt[a]
+        c = int(sum / target); if (c * target < sum) c++
+        if (c < 10) c = 10
+        if (c > 40) c = 40
+        for (;;) {
+          for (k = 1; k <= c; k++) tot[k] = 0
+          mx = 0
+          for (a = 1; a <= n; a++) { best = 1
+            for (k = 2; k <= c; k++) if (tot[k] < tot[best]) best = k
+            tot[best] += wt[idx[a]]; if (tot[best] > mx) mx = tot[best] }
+          if (mx <= target + 0 || c >= 40) break
+          c++
+        }
+        print c; exit
+      }
+      for (k = 1; k <= sn; k++) tot[k] = 0
       for (a = 1; a <= n; a++) { i = idx[a]; best = 1
         for (k = 2; k <= sn; k++) if (tot[k] < tot[best]) best = k
         tot[best] += wt[i]; owner[i] = best }
@@ -62,14 +85,20 @@ plan() {
 }
 
 if [ -n "${MASON_EXIT_PLAN:-}" ]; then plan; exit 0; fi
+if [ -n "${MASON_EXIT_SHARDS_FOR:-}" ]; then
+  case $MASON_EXIT_SHARDS_FOR in *[!0-9]*|0) echo "MASON_EXIT_SHARDS_FOR must be a whole number of seconds" >&2; exit 2 ;; esac
+  n=$(plan)
+  # No scripts at all: the floor.
+  echo "${n:-10}"; exit 0
+fi
 
 # A script's daemon must not act on what else this machine is doing, and a real
 # CPU reading would also replace the compile counts the scripts set up. A script
 # that drives the gate itself sets its own file.
-cpu=$(mktemp); echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
+cpu=$(mktemp); echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$cpu.cfg"; export MASON_TEST_CONFIG="$cpu.cfg"
 # A `cargo test` that runs no test fails its script (decision 2657): a shim first on PATH.
 shimdir=$(mktemp -d)
-trap 'rm -f "$cpu"; rm -rf "$shimdir"' EXIT
+trap 'rm -f "$cpu" "$cpu.cfg"; rm -rf "$shimdir"' EXIT
 real_cargo=$(command -v cargo)
 if [ -n "$real_cargo" ] && bash "$(dirname "$0")/cargo-only.sh" shim "$shimdir"; then
   export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
@@ -147,6 +176,8 @@ cause_of() {
 }
 
 fail=0; failed=""; causes=""
+# What this shard was to run, so the log of a job GitHub cuts off still says what never ran.
+echo "MASON-EXIT-PLAN $(plan | sed 's|.*/||; s|\.sh$||' | tr '\n' ' ')"
 while IFS= read -r -u 3 s; do
   [ -n "$s" ] || continue
   name=$(basename "$s" .sh)
@@ -155,6 +186,7 @@ while IFS= read -r -u 3 s; do
   log=$(mktemp)
   run_limited "$s" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}
   echo "$name: $((SECONDS - start)) s"
+  echo "MASON-EXIT-TIME $name $((SECONDS - start))"
   case $rc in
     0) ;;
     2) echo "FAILED: $s (over $limit s)" >&2; fail=1; failed="$failed $s (over $limit s)"

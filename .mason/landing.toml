@@ -23,7 +23,10 @@ window   = "10m"
 # lands green halves as they are found instead of re-verifying the survivors as a new round.
 # 2026-12-14, owner: 12 for a few hours while many queued tasks were red; back to 32 while the
 # queued tasks land on the fast track (lint and the build floor only).
-max_size = 32
+# 2026-12-16, owner: down to 4. The fast track ended but the size stayed at 32, so a batch of
+# 32 tasks whose own test steps were mostly skipped (#1626, 31 of 32) met its tests for the
+# first time at landing, went red, and needed about five split rounds to find the culprits.
+max_size = 4
 parallel = 1
 # At most this many unexpired known-red entries (tests red at the base, each with a fix task and a
 # 14-day expiry) before landing freezes and only fix tasks pass (#2387).
@@ -78,7 +81,9 @@ name   = "clients"
 # The Windows build (#2648) rides here: one `cargo check` on a Windows runner per batch, picked by
 # the impact map only when the union touches crates/ or a Cargo manifest. (The tier names landing
 # runs are fixed, see unrun_tier_problems.) A red goes down the same ladder.
-suites = ["swift-clients", "compose-clients", "windows-check"]
+# `swift-build` and `compose-build` (#2952) only compile, and stay on when a fast track skips every
+# test suite; the impact map picks them only for a union that touches clients/.
+suites = ["swift-clients", "compose-clients", "windows-check", "swift-build", "compose-build"]
 
 # The exit scripts the batch can have broken, once on the merged tree (s669).
 [[tier]]
@@ -115,6 +120,7 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_rows  = ["docs/exit-scripts/census.tsv"]
+generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
 # Resolver sessions of independent conflicts (disjoint files) run this many at once while a batch
 # forms (task 2818); each resolution is merged in queue order and redone in series if it no
 # longer applies.

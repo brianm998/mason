@@ -10,6 +10,9 @@ on:
       - "clients/swift/**"
       - ".github/workflows/ios.yml"
       - ".github/actions/ios-setup/**"
+  # The Release build runs nightly and on release paths (decision 2670).
+  schedule:
+    - cron: "17 3 * * *"
   push:
     branches: [develop]
     paths:
@@ -26,10 +29,31 @@ permissions:
 
 jobs:
   monitor-ios:
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Does the change touch a release path?
+        id: paths
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          from=""
+          [ "$EVENT" = pull_request ] && from="$BASE"
+          [ "$EVENT" = push ] && from="$BEFORE"
+          if [ -n "$from" ] && git cat-file -e "$from^{commit}" 2>/dev/null; then
+            echo "release=$(git diff --name-only "$from" HEAD | bash scripts/ios-release-paths.sh)" >> "$GITHUB_OUTPUT"
+          else
+            # No usable base (a new branch, a schedule): build it.
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: ./.github/actions/ios-setup
       # xcodebuild build only: no tests, no signing, nothing on a screen.
       - run: make ios
@@ -40,5 +64,7 @@ jobs:
         working-directory: clients/swift
       # A Release (-O, whole-module) build, unsigned: a Release-only compiler crash must show here,
       # not at the TestFlight archive.
-      - run: make ios-release
+      # Nightly (develop only) and when a release path changed (decision 2670).
+      - if: github.event_name == 'schedule' || steps.paths.outputs.release == 'true'
+        run: make ios-release
         working-directory: clients/swift

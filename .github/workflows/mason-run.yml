@@ -135,7 +135,18 @@ jobs:
             xcode-select -p >/dev/null 2>&1 || { echo "no Xcode is installed on this runner" >&2; exit 1; }
           fi
           xcodebuild -version
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+      # SwiftPM's build directory (#2896). Run branches only restore; mason-cache.yml's `warm-swift`
+      # saves it from develop. The key must match the one there.
+      - name: Restore SwiftPM build
+        if: runner.os == 'macOS' && contains(fromJSON(inputs.toolchains), 'swift')
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: clients/swift/.build
+          key: swiftpm-run-${{ runner.os }}-${{ hashFiles('clients/swift/Package.resolved') }}-${{ hashFiles('clients/swift/Package.swift', 'clients/swift/Sources/**', 'clients/swift/Tests/**') }}
+          restore-keys: |
+            swiftpm-run-${{ runner.os }}-${{ hashFiles('clients/swift/Package.resolved') }}-
+            swiftpm-run-${{ runner.os }}-
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: contains(fromJSON(inputs.toolchains), 'java')
         with: { distribution: temurin, java-version: "21" }
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
