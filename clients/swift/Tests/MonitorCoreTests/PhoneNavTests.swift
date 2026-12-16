@@ -96,7 +96,7 @@ final class PhoneNavTests: XCTestCase {
         }
         m.usage = u
         var home = HomeView()
-        home.sessionsLimit = 22
+        home.sessionsLimit = 4
         m.home = home
         m.stepProviderSessionLimit("second", by: 1)
         m.stepProviderSessionLimit("second", by: -1)

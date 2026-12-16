@@ -100,12 +100,16 @@ final class PhoneLayoutTests: XCTestCase {
     func testTheSessionTotalLineFitsEveryWidth() {
         let m = model()
         var home = HomeView()
-        home.sessionsUsed = 8
-        home.sessionsLimit = 32
+        home.sessionsUsed = 2
+        home.sessionsLimit = 4
         m.home = home
         for width in widths {
             XCTAssertLessThanOrEqual(needed(SessionTotalLine(model: m), width: width).width, width + 0.5)
         }
+        var sent: [Mason_V1_Command] = []
+        m.sender = { sent.append($0) }
+        m.stepProviderSessionLimit("claude", by: 1)
+        if case .setLimit(let l)? = sent.first?.body { XCTAssertEqual(l.resource, "llm:claude"); XCTAssertEqual(l.units, 1) } else { XCTFail() }
     }
 
     func testTheSidebarAndATaskRenderAtEverySize() throws {
