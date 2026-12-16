@@ -508,11 +508,16 @@ fn masons_own_impact_map_selects_suites_by_path() {
         d.testing.impact.select(&p, &all)
     };
     let one = |n: &str| Selection::Some(vec![n.to_string()]);
+    let two = |a: &str, b: &str| Selection::Some(vec![a.to_string(), b.to_string()]);
+    // A client change also runs `guards` (the repository's own checks).
     assert_eq!(
         pick(&["clients/swift/Sources/A.swift"]),
-        one("swift-clients")
+        two("swift-clients", "guards")
     );
-    assert_eq!(pick(&["clients/compose/core/B.kt"]), one("compose-clients"));
+    assert_eq!(
+        pick(&["clients/compose/core/B.kt"]),
+        two("compose-clients", "guards")
+    );
     assert_eq!(
         pick(&[
             "crates/daemon/src/a.rs",
@@ -520,12 +525,30 @@ fn masons_own_impact_map_selects_suites_by_path() {
             "rust-toolchain.toml"
         ]),
         Selection::Some(
-            ["cargo-workspace", "fmt", "clippy"]
-                .map(String::from)
-                .to_vec()
+            [
+                "cargo-workspace",
+                "fmt",
+                "clippy",
+                "guards",
+                "windows-check"
+            ]
+            .map(String::from)
+            .to_vec()
         )
     );
-    assert_eq!(pick(&["Cargo.lock"]), one("cargo-workspace"));
+    assert_eq!(
+        pick(&["Cargo.lock"]),
+        two("cargo-workspace", "windows-check")
+    );
+    // `windows-check` (#2648) runs in each task's test step for Rust and manifest changes, not
+    // for docs or clients.
+    let windows = |paths: &[&str]| match pick(paths) {
+        Selection::Some(v) => v.contains(&"windows-check".to_string()),
+        Selection::All => true,
+    };
+    assert!(windows(&["crates/store/src/lib.rs"]));
+    assert!(!windows(&["docs/x.md"]));
+    assert!(!windows(&["clients/swift/Sources/A.swift"]));
     // Shared client inputs run the three build suites; `exit-scripts` (s249) runs only for a
     // change under `scripts/exit/`.
     let three = Selection::Some(
@@ -551,9 +574,15 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert_eq!(
         pick(&["scripts/exit/s1.sh"]),
         Selection::Some(
-            ["cargo-workspace", "exit-scripts"]
-                .map(String::from)
-                .to_vec()
+            [
+                "cargo-workspace",
+                "exit-scripts",
+                "guards",
+                "exit-guards",
+                "exit-census"
+            ]
+            .map(String::from)
+            .to_vec()
         )
     );
     // `scripts/*.sh` maps to exit-scripts (s249), so the probe sits under no glob.
@@ -567,13 +596,20 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert!(picked(&["crates/daemon/src/a.rs"]));
     assert!(!picked(&["clients/swift/Sources/A.swift"]));
     assert!(!picked(&["docs/x.md"]));
-    // `[step.test] suites` lists seven. The binding is by level, though, so all ten unit-level
-    // suites are bound to run_check and the test step: `guards` and `exit-guards` run under
-    // run_check but are not in the step's list (s998, decision 0991). This follows the
+    // `[step.test] suites` lists all ten unit-level suites: `guards`, `exit-guards` and
+    // `exit-census` joined the step's list so a task's test step runs what its impact map
+    // selects (2026-12-15), as run_check already did (s998, decision 0991). This follows the
     // definition as written; a change to the bindings updates the number on purpose.
-    assert_eq!(all.len(), 7);
+    // `windows-check` is the eleventh: its `portability` level is bound to the test step only,
+    // so development does not run it (2026-12-15).
+    assert_eq!(all.len(), 11);
     assert_eq!(d.testing.bound(When::Development).len(), 10);
-    assert_eq!(d.testing.bound(When::TestStep).len(), 10);
+    assert_eq!(d.testing.bound(When::TestStep).len(), 11);
+    assert!(!d
+        .testing
+        .bound(When::Development)
+        .iter()
+        .any(|s| s.name == "windows-check"));
 }
 
 #[test]
@@ -923,4 +959,37 @@ fn selects_change_parses_and_rejects_other_values() {
         "parser = \"playwright\"\nselects = \"all\"",
     ));
     assert!(p.iter().any(|x| x.contains("must be")), "{p:?}");
+}
+
+// s2894: a regex suite's pass_regex must match a result line, not a blank one.
+#[test]
+fn a_pass_regex_that_matches_a_blank_line_is_refused() {
+    for rx in ["^$", r"^\s*$"] {
+        let text = format!(
+            "{BASE}\n[suite.rx]\ncommand = \"x\"\nparser = \"regex\"\npass_regex = '{rx}'\nmin_tests = 1\nlevel = \"x\"\n"
+        );
+        assert!(
+            problems(&text)
+                .iter()
+                .any(|m| m.contains("pass_regex matches a blank line; it must match a result line")),
+            "{rx}"
+        );
+    }
+    let text = format!(
+        "{BASE}\n[suite.rx]\ncommand = \"x\"\nparser = \"regex\"\npass_regex = '^\\s*(Finished) '\nmin_tests = 1\nlevel = \"x\"\n"
+    );
+    assert!(!problems(&text).iter().any(|m| m.contains("blank line")));
+}
+
+#[test]
+fn lints_pass_regex_judges_a_clean_run_green() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.mason/mason.toml"
+    ))
+    .unwrap();
+    let d = parse(&text).unwrap();
+    let suite = d.testing.suites.iter().find(|s| s.name == "lint").unwrap();
+    let r = mason_testing::parse::parse(ParserKind::Regex, "lint clean\n", suite).unwrap();
+    assert!(mason_testing::judge(&r, suite.min_tests, Some(0)).is_green());
 }

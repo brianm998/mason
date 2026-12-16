@@ -1030,7 +1030,7 @@ fn favor_local_spills_to_github_only_while_this_machine_is_full() {
     s.write_project(
         "scratch",
         "test -f hello.txt",
-        "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T832_TOKEN\"\nmode = \"favor-local\"\nspill_after = 1\n",
+        "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T832_TOKEN\"\nruns_on = \"macos-latest\"\nmode = \"favor-local\"\nspill_after = 1\n",
     );
     let d = s.start();
     let t = flagged(&d, "Favors this Mac");
@@ -1092,7 +1092,7 @@ fn favor_remote_runs_here_only_while_github_is_full_and_this_machine_has_room() 
     s.write_project(
         "scratch",
         "test -f hello.txt",
-        "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T833_TOKEN\"\nmode = \"favor-remote\"\nspill_after = 1\n",
+        "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_T833_TOKEN\"\nruns_on = \"macos-latest\"\nmode = \"favor-remote\"\nspill_after = 1\n",
     );
     let d = s.start();
     let t = flagged(&d, "Favors GitHub");

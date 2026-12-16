@@ -55,6 +55,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
     var taskDetail by mutableStateOf<TaskDetailView?>(null)
     var landing by mutableStateOf<LandingView?>(null)
+    /** The project to reveal once on entering Landing from its Home preview. */
+    var landingFocus by mutableStateOf<String?>(null)
+        private set
     /** The release trains of the current project (#1691); the sidebar block and the Releases page read it. */
     var releases by mutableStateOf<ReleasesView?>(null)
     /** The release build page's view (#1702), for the build the page shows. */
@@ -540,10 +543,21 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         val before = history.visit
         history = f(history, liveScroll)
         if (history.visit != before) liveScroll = history.restore
+        if (page != Page.Landing) landingFocus = null
         subscribe?.invoke()
     }
 
     fun go(p: Page) = navigate { h, s -> h.go(p, s) }
+
+    fun openLanding(project: String) {
+        landingFocus = project
+        go(Page.Landing)
+    }
+
+    fun consumeLandingFocus(project: String) {
+        if (landingFocus == project) landingFocus = null
+    }
+
     /** Whether [n] is a task this monitor has heard of (in the sidebar, or named by the open task's page). */
     fun isKnownTask(n: Long): Boolean = n in knownIds()
 
