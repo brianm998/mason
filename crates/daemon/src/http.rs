@@ -4688,16 +4688,31 @@ async fn debt_run(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
 
 async fn quarantine_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
-    let (rows, ledger, flaky) = d
+    let (rows, ledger, flaky, owed) = d
         .pool
         .run(move || {
             let now = now_ms();
+            let owed: std::collections::BTreeMap<(String, String), u64> = d2
+                .world()
+                .map(|w| {
+                    d2.store
+                        .ledger()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|r| {
+                            crate::attention::owed_landed_at(&w, r)
+                                .map(|at| ((r.suite.clone(), r.test.clone()), at))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             (
                 d2.store.quarantined(now).unwrap_or_default(),
                 d2.store.ledger().unwrap_or_default(),
                 d2.store
                     .flaky_since(now.saturating_sub(7 * 86_400_000))
                     .unwrap_or_default(),
+                owed,
             )
         })
         .await
@@ -4709,6 +4724,8 @@ async fn quarantine_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
         "ledger": ledger.iter().filter(|r| r.source != "owner").map(|r| json!({
             "suite": r.suite, "test": r.test, "source": r.source, "fix_task": r.fix_task,
             "first_base": r.first_base, "since": r.at, "last_seen_ms": r.last_seen_ms, "note": r.note,
+            "fix_landed": owed.contains_key(&(r.suite.clone(), r.test.clone())),
+            "fix_landed_at": owed.get(&(r.suite.clone(), r.test.clone())),
         })).collect::<Vec<_>>(),
         "candidates": candidates.iter().map(|(s, t)| json!({"suite": s, "test": t})).collect::<Vec<_>>(),
     })))
@@ -4746,6 +4763,25 @@ async fn quarantine_add(
         .map_err(pool_err)?
         .map_err(store_err)?;
     Ok(Json(json!({"ok": true})))
+}
+
+/// Start the ledger re-runs a project's landed fixes still owe, now (owner only, #2978).
+async fn quarantine_rerun(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = acting(&headers, b["as"].as_str());
+    let project = b["project"].as_str().unwrap_or_default().to_string();
+    let d2 = d.clone();
+    let started = d
+        .pool
+        .run(move || {
+            crate::attention::rerun_owed(&d2, &who, &project).map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"started": started})))
 }
 
 async fn quarantine_remove(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {
@@ -7878,6 +7914,7 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/debts/{id}/run", post(debt_run))
         .route("/quarantine", get(quarantine_list).post(quarantine_add))
         .route("/quarantine/remove", post(quarantine_remove))
+        .route("/quarantine/rerun", post(quarantine_rerun))
         .route("/resources/limit", post(resource_limit))
         .route("/resources/gate", post(resource_gate))
         .route("/leases", post(lease_open))

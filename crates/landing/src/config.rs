@@ -259,6 +259,10 @@ pub struct LandingConfig {
     /// project may carry. Over it landing freezes, and only fix tasks pass, until the count
     /// drops to it or below.
     pub known_red_max: usize,
+    /// `ledger_rerun_grace` (#2978): how long after a known-red entry's fix landed its re-run may
+    /// stay owed before the entry stops counting toward `known_red_max` (a failing re-run puts
+    /// it back at once). Default 2 hours.
+    pub ledger_rerun_grace: Duration,
     /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
@@ -323,6 +327,7 @@ impl Default for LandingConfig {
             narrow_past_red: false,
             llm_blame: false,
             known_red_max: DEFAULT_KNOWN_RED_MAX,
+            ledger_rerun_grace: Duration::from_secs(2 * 3600),
             verify: Verify::Before,
             predict_jobs: DEFAULT_PREDICT_JOBS,
             ignored: vec![],
@@ -431,6 +436,7 @@ pub const TOP: &[&str] = &[
     "narrow_past_red",
     "llm_blame",
     "known_red_max",
+    "ledger_rerun_grace",
     "verify",
     "plan",
 ];
@@ -511,6 +517,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "request_full_test" => match v.as_bool() {
                 Some(b) => c.request_full_test = b,
                 None => p.push("request_full_test: must be true or false".into()),
+            },
+            "ledger_rerun_grace" => match v.as_str().and_then(parse_duration) {
+                Some(d) => c.ledger_rerun_grace = d,
+                None => p.push("ledger_rerun_grace: must be a duration like \"2h\"".into()),
             },
             "known_red_max" => match v.as_integer() {
                 Some(n) if (1..=10_000).contains(&n) => c.known_red_max = n as usize,

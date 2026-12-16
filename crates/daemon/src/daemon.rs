@@ -1917,7 +1917,7 @@ impl Daemon {
             // for it to land (s398).
             .filter(|t| self.file_hold_with(w, t, &in_flight).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
-            .filter(|t| self.in_flight_hold(w, t.project).is_none())
+            .filter(|t| self.in_flight_hold_for(w, t).is_none())
             // (A usage window that will not last, or too much context parked on checks, is
             // an account's state for the proxy above, #1526.)
             .min_by_key(|t| self.queued_rank(t))

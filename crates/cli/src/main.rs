@@ -14,7 +14,7 @@
 //! mason logs <id> [--follow]
 //! mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
 //! mason debt list [--project P] | run <id> | waive <id> --reason R
-//! mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test>
+//! mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
 //! mason test parse <parser> <file> [--min N]
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
 //! mason task land-now <id> | force <id> [--reason R]
@@ -205,7 +205,7 @@ mason: command-line client for the MASON pipeline
                                       and the landing floor still build the change and run the tests it
                                       adds (new #[test] fns, new exit scripts); a red there still stops it
   mason debt list | run <id> | waive <id> --reason R   what was skipped and not yet proven; run one on the base branch, or write it off (owner)
-  mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test>
+  mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
   mason test parse <parser> <file> [--min N]   read a results file the way a suite would, and judge it
   mason prompts eval [--project P] [--step review|diagnose|explore] [--against REV] [--candidate REV]
                                       replay past read-only steps under the prompts of two revisions and grade both
@@ -4006,7 +4006,7 @@ fn main() {
                 }
                 for x in ledger {
                     println!(
-                        "{} :: {}   known red ({}), fix {}, since {}, last seen {}{}",
+                        "{} :: {}   known red ({}), fix {}, since {}, last seen {}{}{}",
                         x["suite"].as_str().unwrap_or("?"),
                         x["test"].as_str().unwrap_or("?"),
                         x["source"].as_str().unwrap_or("?"),
@@ -4018,7 +4018,12 @@ fn main() {
                         x["note"]
                             .as_str()
                             .filter(|n| !n.is_empty())
-                            .map_or(String::new(), |n| format!("   {n}"))
+                            .map_or(String::new(), |n| format!("   {n}")),
+                        if x["fix_landed"].as_bool().unwrap_or(false) {
+                            "   [fix landed, re-run owed]"
+                        } else {
+                            ""
+                        }
                     );
                 }
                 for x in list {
@@ -4057,6 +4062,18 @@ fn main() {
                     Some(&json!({"suite": suite, "test": test, "owner": owner, "days": days, "reason": reason})),
                 ));
                 println!("Quarantined {suite} :: {test} for {days} day(s), owned by {owner}");
+            }
+            Some("rerun") => {
+                let project = a
+                    .opt("--project")
+                    .unwrap_or_else(|| die("which project? --project P"));
+                finish(&a);
+                let r = or_die(d.call(
+                    "POST",
+                    "/quarantine/rerun",
+                    Some(&json!({"project": project})),
+                ));
+                println!("Started the re-runs of tasks {}", r["started"]);
             }
             Some("remove") => {
                 let suite = a.pos().unwrap_or_else(|| die("which suite?"));

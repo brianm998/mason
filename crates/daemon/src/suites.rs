@@ -9911,6 +9911,18 @@ fn cap_debt_shards(suites: &mut [Suite], debt_units: u32) {
 /// `[remote_runs] debt_units` when a project has no `[remote_runs]`.
 const DEFAULT_DEBT_UNITS: u32 = crate::sched::DEFAULT_DEBT_CAP_UNITS;
 
+/// The rank of a debt payment or ledger re-run: the debts band, behind all task work. While its
+/// project is frozen on the entries a re-run would lift (`frozen`), the landing band instead,
+/// ahead of task checks, oldest entry (`at`) first (#2978).
+pub fn debt_rank(frozen: bool, at: u64, id: u64) -> mason_scheduler::Rank {
+    let rank = mason_scheduler::Rank::new(false, 0, 0, at, id, false);
+    if frozen {
+        rank.landing()
+    } else {
+        rank.debt()
+    }
+}
+
 /// Hold what the definition's test step `uses` (`compile` and `test-suite` for MASON) while a
 /// debt runs, ranked in the debts band (behind all task work), so a payment queues like a
 /// test step and never runs beside a full set of them, nor ahead of any task (#835). Nothing to hold gives `Ok(None)`.
@@ -9925,6 +9937,7 @@ fn hold_for_debt(
     suite: Option<&Suite>,
     debt_units: u32,
     what: &str,
+    frozen: bool,
     goes_on: &dyn Fn() -> bool,
 ) -> Result<Option<crate::sched::Lease>, String> {
     let Some(step) = def
@@ -9980,12 +9993,17 @@ fn hold_for_debt(
         }
     }
     // The debts band: behind all task work, the landing band and every step, oldest first.
-    let rank = mason_scheduler::Rank::new(false, 0, 0, at, debt, false).debt();
+    let rank = debt_rank(frozen, at, debt);
+    let place = if frozen {
+        "ahead of task work: its project is frozen"
+    } else {
+        "behind task work"
+    };
     // Beside: the task may still hold a step's own request (a debt paid by hand).
     d.broker
         .acquire_beside(
             task,
-            &format!("{what} (behind task work)"),
+            &format!("{what} ({place})"),
             rank,
             needs,
             goes_on,
@@ -10587,6 +10605,7 @@ fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, St
         suites.first(),
         debt_units,
         &format!("debt #{debt}"),
+        false,
         &|| debt_wait_goes_on(d, debt),
     )?;
     if p.remote.is_some() {
@@ -11220,7 +11239,7 @@ static LEDGER_RERUNS: Mutex<Vec<(usize, u64, u64, bool)>> = Mutex::new(Vec::new(
 const LEDGER_RETRY_MS: u64 = 3_600_000;
 
 /// The note [`ledger_run`] leaves on an entry whose fix landed and whose test is still red.
-fn reopened_note_of(fix: u64) -> String {
+pub fn reopened_note_of(fix: u64) -> String {
     format!("task #{fix} landed but this test is still red")
 }
 
@@ -11287,6 +11306,25 @@ fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> bool {
             .retain(|r| !(r.0 == me && r.1 == task.0));
     }
     started
+}
+
+/// Start now the re-runs a landed fix of `project` still owes, running or tried within the hour
+/// or not (`mason quarantine rerun`, #2978). The fix tasks whose re-run was started.
+pub fn rerun_owed_for(d: &Arc<Daemon>, project: &str) -> Vec<u64> {
+    let Ok(w) = d.world() else { return vec![] };
+    let mut seen = std::collections::BTreeSet::new();
+    owed_reruns(d)
+        .into_iter()
+        .map(|(n, ..)| n)
+        .filter(|n| {
+            w.tasks
+                .get(&TaskId(*n))
+                .and_then(|t| d.project(t.project))
+                .is_some_and(|p| p.id == project)
+        })
+        .filter(|n| seen.insert(*n))
+        .filter(|n| start_ledger_rerun(d, TaskId(*n), true))
+        .collect()
 }
 
 /// Start every owed ledger re-run that is not running. Called from the sweep, so a daemon that
@@ -11639,16 +11677,27 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
             s.shards = s.shards.min(debt_units.max(1));
             s
         });
+    // While the project is frozen, a re-run that would lift it goes in the landing band, oldest
+    // entry first (#2978).
+    let frozen = d
+        .world()
+        .is_ok_and(|w| crate::attention::project_frozen(d, &w, &p.id, now_ms()));
+    let at = if frozen {
+        rows.iter().map(|r| r.at).min().unwrap_or_else(now_ms)
+    } else {
+        now_ms()
+    };
     let _lease = hold_for_debt(
         d,
         &def,
         &p.id,
         task,
         task.0,
-        now_ms(),
+        at,
         first.as_ref(),
         debt_units,
         &format!("debt ledger re-run for #{}", task.0),
+        frozen,
         &|| !d.is_shutting_down(),
     )?;
     // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).

@@ -132,6 +132,7 @@ mod force_binding;
 mod forced_whole_batch;
 mod foreign_instructions;
 mod forming_progress;
+mod freeze_self_lift;
 mod gates;
 mod gates_from_base;
 mod gha_hop;
