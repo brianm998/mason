@@ -7,7 +7,7 @@ use crate::support::*;
 use mason_adapter_api::contract::validate;
 use mason_adapter_api::http::Curl;
 use mason_adapters::github::{GitHub, TokenRef};
-use mason_daemon::cifiles::{self, RedJob, Site};
+use mason_daemon::cifiles::{self, RedJob, Site as CiSite};
 use mason_daemon::landing::{base_reading, env_build_reason, red_links};
 use serde_json::{json, Value};
 use std::process::{Child, Command};
@@ -54,8 +54,8 @@ impl Fake {
         std::fs::write(self.dir.path().join(name), bytes).unwrap();
     }
 
-    fn site(&self) -> Site {
-        cifiles::Site {
+    fn site(&self) -> CiSite {
+        CiSite {
             gh: GitHub::new(
                 Arc::new(Curl::default()),
                 &format!("http://127.0.0.1:{}", self.port),

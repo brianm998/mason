@@ -9,7 +9,7 @@ use mason_adapter_api::http::Curl;
 use mason_adapters::github::{GitHub, TokenRef};
 use mason_core::ci_watch::Rules;
 use mason_core::*;
-use mason_daemon::cifiles::{self, Site};
+use mason_daemon::cifiles::{self, Site as CiSite};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -70,8 +70,8 @@ impl Fake {
         )
     }
 
-    fn site(&self, file_max: u64, task_max: u64) -> Site {
-        cifiles::Site {
+    fn site(&self, file_max: u64, task_max: u64) -> CiSite {
+        CiSite {
             gh: self.gh(),
             file_max,
             task_max,
