@@ -357,7 +357,7 @@ pub fn narrowed_explained(
         limit_ms: b.as_millis() as u64,
         times: d
             .store
-            .test_medians(&project.id, &suite.name)
+            .test_medians(&project.id, &suite.name, None)
             .unwrap_or_default(),
         failed: Default::default(),
     });

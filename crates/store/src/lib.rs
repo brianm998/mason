@@ -2729,29 +2729,37 @@ impl Store {
     }
 
     /// Record how long each test of a finished run took (s634). The last [`TEST_TIME_RUNS`]
-    /// are kept per project, suite and test; `times` is `(test, ms)`.
+    /// are kept per project, suite, test and host (#2903), so runs on one host never push out
+    /// another's; `times` is `(test, ms)`. `host` is `github`, a node's id or `local`.
     pub fn record_test_times(
         &self,
         project: &str,
         suite: &str,
+        host: &str,
         times: &[(String, u64)],
         now_ms: u64,
     ) -> Result<(), StoreError> {
         if times.is_empty() {
             return Ok(());
         }
-        let (p, s, t) = (project.to_string(), suite.to_string(), times.to_vec());
+        let (p, s, t, h) = (
+            project.to_string(),
+            suite.to_string(),
+            times.to_vec(),
+            host.to_string(),
+        );
         self.write(move |c| {
             let mut ins = c.prepare(
-                "INSERT INTO test_times(project, suite, test, ms, at_ms) VALUES (?1,?2,?3,?4,?5)",
+                "INSERT INTO test_times(project, suite, test, ms, at_ms, host) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
             )?;
             for (name, ms) in &t {
-                ins.execute(params![p, s, name, *ms as i64, now_ms as i64])?;
+                ins.execute(params![p, s, name, *ms as i64, now_ms as i64, h])?;
             }
             c.execute(
                 "DELETE FROM test_times WHERE project = ?1 AND suite = ?2 AND rowid NOT IN \
                  (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER \
-                   (PARTITION BY test ORDER BY at_ms DESC, rowid DESC) AS n \
+                   (PARTITION BY test, host ORDER BY at_ms DESC, rowid DESC) AS n \
                    FROM test_times WHERE project = ?1 AND suite = ?2) WHERE n <= ?3)",
                 params![p, s, TEST_TIME_RUNS as i64],
             )?;
@@ -2928,26 +2936,50 @@ impl Store {
     }
 
     /// The median run time of each recorded test of a suite (#701): the weights a suite split
-    /// across runners is balanced by.
+    /// across runners is balanced by. `host` `None` takes every row; `Some(h)` takes the rows of
+    /// host `h` and, for a test with none, the rows recorded before hosts were kept (`''`).
     pub fn test_medians(
         &self,
         project: &str,
         suite: &str,
+        host: Option<&str>,
     ) -> Result<std::collections::BTreeMap<String, u64>, StoreError> {
-        let (p, s) = (project.to_string(), suite.to_string());
+        let (p, s, h) = (
+            project.to_string(),
+            suite.to_string(),
+            host.map(str::to_string),
+        );
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT test, ms FROM test_times WHERE project = ?1 AND suite = ?2 \
+                "SELECT test, host, ms FROM test_times WHERE project = ?1 AND suite = ?2 \
                  ORDER BY test, at_ms DESC",
             )?;
             let rows = st.query_map(params![p, s], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                ))
             })?;
-            let mut by: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
-            for (t, ms) in rows.filter_map(Result::ok) {
-                by.entry(t).or_default().push(ms);
+            // Per test: the times of the wanted host, and the times of unknown host.
+            type Pair = (Vec<u64>, Vec<u64>);
+            let mut by: std::collections::BTreeMap<String, Pair> = Default::default();
+            for (t, host, ms) in rows.filter_map(Result::ok) {
+                let e = by.entry(t).or_default();
+                match &h {
+                    None => e.0.push(ms),
+                    Some(w) if *w == host => e.0.push(ms),
+                    Some(_) if host.is_empty() => e.1.push(ms),
+                    Some(_) => {}
+                }
             }
-            Ok(by.into_iter().map(|(t, v)| (t, test_median(&v))).collect())
+            Ok(by
+                .into_iter()
+                .filter_map(|(t, (own, unknown))| {
+                    let v = if own.is_empty() { unknown } else { own };
+                    (!v.is_empty()).then(|| (t, test_median(&v)))
+                })
+                .collect())
         })
     }
 
@@ -2974,21 +3006,24 @@ impl Store {
         let p = project.map(str::to_string);
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT project, suite, test, ms FROM test_times \
-                 WHERE ?1 IS NULL OR project = ?1 ORDER BY project, suite, test, at_ms DESC",
+                "SELECT project, suite, test, host, ms FROM test_times \
+                 WHERE ?1 IS NULL OR project = ?1 \
+                 ORDER BY project, suite, test, host, at_ms DESC",
             )?;
             let rows = st.query_map(params![p], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?.max(0) as u64,
                 ))
             })?;
-            let mut by: std::collections::BTreeMap<(String, String, String), Vec<u64>> =
-                Default::default();
+            let mut by: std::collections::BTreeMap<SlowKey, Vec<u64>> = Default::default();
             for row in rows.filter_map(Result::ok) {
-                by.entry((row.0, row.1, row.2)).or_default().push(row.3);
+                by.entry((row.0, row.1, row.2, row.3))
+                    .or_default()
+                    .push(row.4);
             }
             Ok(rank_slowest(by, limit))
         })
@@ -8573,12 +8608,18 @@ pub struct LedgerRun {
 /// How many runs of a test its time is kept for (s634).
 pub const TEST_TIME_RUNS: usize = 10;
 
+/// `(project, suite, test, host)`: what [`rank_slowest`] groups times by.
+pub type SlowKey = (String, String, String, String);
+
 /// One entry of [`Store::slowest_tests`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlowTest {
     pub project: String,
     pub suite: String,
     pub test: String,
+    /// Where the time was measured: `github`, a node's id, `local`, or `""` (recorded before
+    /// hosts were kept).
+    pub host: String,
     pub median_ms: u64,
     pub runs: usize,
     pub suite_total_ms: u64,
@@ -8597,25 +8638,34 @@ pub fn test_median(times: &[u64]) -> u64 {
 
 /// Rank tests (each with its times, newest first) by median, longest first, ties by name.
 pub fn rank_slowest(
-    by: std::collections::BTreeMap<(String, String, String), Vec<u64>>,
+    by: std::collections::BTreeMap<SlowKey, Vec<u64>>,
     limit: usize,
 ) -> Vec<SlowTest> {
-    let mut totals: std::collections::BTreeMap<(String, String), u64> = Default::default();
+    // A suite's total counts each test once, at its slowest host.
+    let mut longest: std::collections::BTreeMap<(String, String, String), u64> = Default::default();
     let mut all: Vec<SlowTest> = by
         .into_iter()
-        .map(|((project, suite, test), t)| {
+        .map(|((project, suite, test, host), t)| {
             let median_ms = test_median(&t);
-            *totals.entry((project.clone(), suite.clone())).or_default() += median_ms;
+            let e = longest
+                .entry((project.clone(), suite.clone(), test.clone()))
+                .or_default();
+            *e = (*e).max(median_ms);
             SlowTest {
                 project,
                 suite,
                 test,
+                host,
                 median_ms,
                 runs: t.len().min(TEST_TIME_RUNS),
                 suite_total_ms: 0,
             }
         })
         .collect();
+    let mut totals: std::collections::BTreeMap<(String, String), u64> = Default::default();
+    for ((project, suite, _), ms) in longest {
+        *totals.entry((project, suite)).or_default() += ms;
+    }
     for t in &mut all {
         t.suite_total_ms = totals[&(t.project.clone(), t.suite.clone())];
     }
