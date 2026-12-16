@@ -554,6 +554,32 @@ pub fn landing_exit_scripts(own: &[String], red: &[String]) -> Vec<String> {
 /// The note a landing batch records for an exit suite that has no script to run.
 pub const LANDING_NO_EXIT: &str = "no exit scripts in the batch";
 
+/// Shards for an exit run of `scripts` scripts when the suite allows `max`: one per script, no
+/// more than `max`, and none for no script (decision 2753). A shard with no script still costs a
+/// job that prints nothing.
+pub(crate) fn exit_shards(max: u32, scripts: usize) -> u32 {
+    if scripts == 0 {
+        0
+    } else {
+        max.min(u32::try_from(scripts).unwrap_or(u32::MAX))
+    }
+}
+
+/// `suite` narrowed to the non-empty `list`: its command and shard command get `MASON_EXIT_ONLY`,
+/// its shards follow the list, and it is marked narrowed so it records no evidence.
+pub(crate) fn narrowed_exit_step(suite: &Suite, list: &[String]) -> Suite {
+    let mut s = suite.clone();
+    s.command = exit_only_paths_command(&suite.command, list);
+    s.shard_command = suite
+        .shard_command
+        .as_deref()
+        .map(|sc| exit_only_paths_command(sc, list));
+    s.shards = exit_shards(suite.shards, list.len());
+    s.min_tests = 1;
+    s.narrowed = true;
+    s
+}
+
 /// `suite` (an exit tier suite running the changed-exit-scripts runner) narrowed to `list`
 /// (decision 2200): its command and shard command get `MASON_EXIT_ONLY`. An empty list is `Err`
 /// with the note to record and runs nothing: an empty `MASON_EXIT_ONLY` must never mean "every
@@ -562,14 +588,7 @@ pub fn narrow_exit_for_landing(suite: &Suite, list: &[String]) -> Result<(Suite,
     if list.is_empty() {
         return Err(format!("{}: {BATCH_NOT_RUN}{LANDING_NO_EXIT}", suite.name));
     }
-    let mut s = suite.clone();
-    s.command = exit_only_paths_command(&suite.command, list);
-    s.shard_command = suite
-        .shard_command
-        .as_deref()
-        .map(|sc| exit_only_paths_command(sc, list));
-    s.min_tests = 1;
-    s.narrowed = true;
+    let s = narrowed_exit_step(suite, list);
     let note = format!(
         "{}: narrowed to the batch's own {} script(s); the nightly full run has the rest",
         suite.name,
@@ -621,14 +640,7 @@ pub(super) fn exit_own_step(
             suite.name
         )));
     }
-    let mut s = suite.clone();
-    s.command = exit_only_paths_command(&suite.command, &list);
-    s.shard_command = suite
-        .shard_command
-        .as_deref()
-        .map(|sc| exit_only_paths_command(sc, &list));
-    s.min_tests = 1;
-    s.narrowed = true;
+    let s = narrowed_exit_step(suite, &list);
     let ids: Vec<&str> = list
         .iter()
         .map(|p| p.rsplit('/').next().unwrap_or(p).trim_end_matches(".sh"))
@@ -2095,5 +2107,26 @@ mod landing_exit_tests {
             .starts_with("MASON_EXIT_ONLY='scripts/exit/s1.sh' "));
         assert!(s.narrowed);
         assert_eq!(s.min_tests, 1);
+    }
+
+    #[test]
+    fn exit_shards_follow_the_script_count() {
+        assert_eq!(exit_shards(4, 0), 0);
+        assert_eq!(exit_shards(4, 1), 1);
+        assert_eq!(exit_shards(4, 3), 3);
+        assert_eq!(exit_shards(4, 9), 4);
+    }
+
+    #[test]
+    fn narrowed_exit_suites_are_sized_to_the_list() {
+        let mut base = exit_suite();
+        base.shards = 4;
+        base.shard_command = Some("bash scripts/run-changed-exit-scripts.sh".into());
+        for (n, want) in [(1usize, 1u32), (3, 3), (9, 4)] {
+            let list: Vec<String> = (0..n).map(|i| format!("scripts/exit/s{i}.sh")).collect();
+            assert_eq!(narrow_exit_for_landing(&base, &list).unwrap().0.shards, want);
+            assert_eq!(narrowed_exit_step(&base, &list).shards, want);
+        }
+        assert!(narrow_exit_for_landing(&base, &[]).is_err());
     }
 }

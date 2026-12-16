@@ -14,6 +14,9 @@
 //! The parse is textual: no macros, no `Self { .. }` literals, structs only (not enum variants),
 //! and a struct whose header is outside the hunk is not seen. A miss is "no finding", never a
 //! wrong one, except that a name shared by two unrelated structs in different modules matches.
+//! One such case is told apart: an unqualified literal in a file that declares its own struct of
+//! that name builds the local struct (a local item shadows a glob import, and a named import of
+//! the same name would not compile), so it is not a site of a struct changed in another file.
 
 use crate::git;
 use crate::proc;
@@ -25,6 +28,8 @@ use std::path::Path;
 pub struct FieldChange {
     pub added: BTreeSet<String>,
     pub removed: BTreeSet<String>,
+    /// The files whose struct of this name changed.
+    pub defined_in: BTreeSet<String>,
 }
 
 /// A place that builds or destructures a struct with braces: `Name { .. }`.
@@ -39,6 +44,8 @@ pub struct Site {
     pub fields: BTreeSet<String>,
     /// The line is one the diff added.
     pub added: bool,
+    /// Unqualified, in a file that declares its own struct of this name: it builds that one.
+    pub local: bool,
 }
 
 /// What a diff changes, in the terms above.
@@ -316,6 +323,16 @@ const NOT_A_LITERAL: [&str; 9] = [
     "struct", "enum", "impl", "for", "trait", "union", "mod", "dyn", "where",
 ];
 
+/// The names of the structs `lines` declare (`struct Name`, any visibility or shape).
+fn declared_structs(lines: &[(usize, bool, &str)]) -> BTreeSet<String> {
+    lines
+        .iter()
+        .filter_map(|(_, _, l)| strip_vis(code(l).trim()).strip_prefix("struct "))
+        .map(|rest| leading_ident(rest.trim_start()).to_string())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
 /// Every `Name { .. }` in `lines` (`(line number, added, text)`), for the names in `only` (every
 /// capitalized name when `None`). Definitions, impl headers and return types are not sites.
 pub fn scan_literals(
@@ -330,6 +347,7 @@ pub fn scan_literals(
         text.push_str(code(l));
         text.push('\n');
     }
+    let declared = declared_structs(lines);
     let b = text.as_bytes();
     let mut out = vec![];
     let mut i = 0;
@@ -377,6 +395,7 @@ pub fn scan_literals(
             rest: has_rest(body),
             fields: body_fields(body),
             added,
+            local: declared.contains(name) && !before.ends_with("::"),
         });
         i = j;
     }
@@ -591,7 +610,11 @@ impl Symbols {
         let (os, ns) = (rust_structs(old), rust_structs(new_text));
         for (name, nf) in &ns {
             let Some(of) = os.get(name) else { continue };
+            if nf == of {
+                continue;
+            }
             let e = self.structs.entry(name.clone()).or_default();
+            e.defined_in.insert(path.to_string());
             e.added.extend(nf.difference(of).cloned());
             e.removed.extend(of.difference(nf).cloned());
         }
@@ -632,7 +655,7 @@ pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
     for (name, change) in &sym.structs {
         let hits: Vec<String> = sites
             .iter()
-            .filter(|s| &s.name == name && breaks(s, change))
+            .filter(|s| &s.name == name && !other_struct(s, change) && breaks(s, change))
             .map(|s| {
                 format!(
                     "`{}:{}` builds or destructures `{name}` exhaustively",
@@ -649,6 +672,11 @@ pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
         }
     }
     out
+}
+
+/// The site builds a struct of the same name declared in its own file, not the changed one.
+fn other_struct(site: &Site, change: &FieldChange) -> bool {
+    site.local && !change.defined_in.is_empty() && !change.defined_in.contains(&site.path)
 }
 
 /// Semantic overlaps of two waiting tasks, either way round.

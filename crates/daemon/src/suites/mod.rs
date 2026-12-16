@@ -577,6 +577,39 @@ pub fn kept_on_skip(d: &Daemon, task: TaskId, suite: &str) -> bool {
     def.testing.suite(suite).is_some_and(|s| s.keep_on_skip)
 }
 
+/// Whether `suite` of the task's definition is `compile_only`: it builds and runs no test, so a
+/// `tests:all` debt (fast track, testing pause, Express) does not skip it (#2952).
+pub fn suite_is_compile_only(d: &Daemon, task: TaskId, suite: &str) -> bool {
+    if suite.is_empty() {
+        return false;
+    }
+    let Ok(w) = d.world() else { return false };
+    let Some(t) = w.tasks.get(&task) else {
+        return false;
+    };
+    let def = d
+        .pinned_def(&t.def)
+        .filter(|_| !t.def.is_empty())
+        .unwrap_or_else(|| d.current_def(t.project));
+    def.testing.suite(suite).is_some_and(|s| s.compile_only)
+}
+
+/// The note of a fast-tracked batch (#2952): which compile-only checks of `suites` still ran, so
+/// it is clear what was and was not checked. `None` when none was picked.
+pub(crate) fn fast_track_note(def: &Definition, suites: &[String]) -> Option<String> {
+    let names: Vec<&str> = suites
+        .iter()
+        .filter(|n| def.testing.suite(n).is_some_and(|s| s.compile_only))
+        .map(String::as_str)
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "fast track: compile-only checks ran: {}; every test suite was skipped",
+            names.join(", ")
+        )
+    })
+}
+
 /// An open debt that skips this suite or its whole step (or all of the task's testing). A
 /// suite with `keep_on_skip` is skipped only by a debt that names it.
 pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64> {
@@ -586,6 +619,9 @@ pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64
     let mut mine = all.scopes.iter().filter(|x| x.1 == task.0).peekable();
     mine.peek()?;
     let kept = kept_on_skip(d, task, suite);
+    // A compile-only suite is kept against the all-tests debt only; a debt that names the suite
+    // or its step still skips it.
+    let keeps_all = suite_is_compile_only(d, task, suite);
     // A testing pause of scope `landing` skips the task's tests only while it is in landing;
     // its own test step still runs (#2811).
     let in_landing = || {
@@ -599,6 +635,7 @@ pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64
         x.2 == format!("suite:{suite}")
             || (!kept
                 && ((x.2 == ALL_TESTS
+                    && !keeps_all
                     && (!all
                         .reasons
                         .get(&x.0)
