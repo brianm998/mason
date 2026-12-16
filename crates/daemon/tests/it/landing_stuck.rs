@@ -8,7 +8,6 @@
 use crate::support;
 use mason_daemon::batch_progress as bp;
 use support::lw::*;
-use support::*;
 
 const TOML: &str =
     "window = \"2s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
