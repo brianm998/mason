@@ -515,6 +515,11 @@ impl Landing {
         self.lock().attention.remove(&(p, key.to_string()));
     }
 
+    /// Is an alert with this key standing for the project (#2659)?
+    pub fn alert_raised(&self, p: ProjectId, key: &str) -> bool {
+        self.lock().attention.contains_key(&(p, key.to_string()))
+    }
+
     /// `(key, kind, text)` of what is true now, for the alerts.
     pub fn attention(&self) -> Vec<(String, String, String)> {
         self.lock()
@@ -2645,8 +2650,19 @@ fn note_read(d: &Daemon, pid: ProjectId, unread: Option<&str>, after: Duration) 
     }
 }
 
+/// The recent batch outcomes of the project, oldest first (`true` went red), read from the
+/// store so a restart does not forget them (#3021).
+fn recent_outcomes(d: &Daemon, pid: ProjectId) -> Vec<bool> {
+    let Some(p) = d.project(pid) else {
+        return vec![];
+    };
+    d.store
+        .recent_batch_outcomes(&p.id, plan::RECENT_BATCHES as u32)
+        .unwrap_or_default()
+}
+
 /// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
-/// speculative batches that went red.
+/// batches that went red in their first round.
 fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
     // A testing pause (#2812) sets the size; landing.toml's value applies again when it ends.
     if cfg.mode != config::Mode::PrEach {
@@ -2654,15 +2670,30 @@ fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize 
             return p.batch_size as usize;
         }
     }
-    let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
     if cfg.mode == config::Mode::PrEach {
         1
-    } else if speculate > 0 {
-        let (_, recent) = d.landing.speculation(pid, speculate);
-        plan::batch_size(cfg.max_size, &recent)
     } else {
-        cfg.max_size
+        plan::batch_size(cfg.max_size, &recent_outcomes(d, pid))
     }
+}
+
+/// Why the batch size is what it is, when the red rate shrank it: "batch size 2 of 4: 10 of the
+/// last 20 batches went red".
+pub fn batch_size_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<String> {
+    if cfg.mode == config::Mode::PrEach {
+        return None;
+    }
+    let recent = recent_outcomes(d, pid);
+    let size = plan::batch_size(cfg.max_size, &recent);
+    if size >= cfg.max_size {
+        return None;
+    }
+    let red = recent.iter().filter(|r| **r).count();
+    Some(format!(
+        "batch size {size} of {}: {red} of the last {} batches went red",
+        cfg.max_size,
+        recent.len()
+    ))
 }
 
 /// The tasks `task` must not share a batch with, from conflicts that were resolved when a
@@ -4322,6 +4353,7 @@ impl Runner {
                     g.current.map(|c| c.0),
                     Some(
                         StepId::FindingCause
+                            | StepId::Fixing
                             | StepId::WaitingAhead
                             | StepId::Promoting
                             | StepId::PostLand
@@ -4695,7 +4727,10 @@ impl Runner {
             "promoting" => self.step(StepId::Promoting),
             "landed" => self.steps_landed(),
             // The fix-forward rung is inside the finding-cause step: its message stays.
-            "fixing" => self.say("batch: fixing forward"),
+            "fixing" => {
+                self.say("batch: fixing forward");
+                self.step(StepId::Fixing);
+            }
             _ => {}
         }
         let note = match &*self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -5010,6 +5045,14 @@ impl Runner {
                     note = format!("abandoned by the owner: {why}");
                     self.say(&format!(
                         "waiting to land again (batch #{batch_id} abandoned by the owner)"
+                    ));
+                } else if !self.land_now_split().is_empty() {
+                    // Land now on one member: it keeps its mark and lands alone (its suites
+                    // become its own debts); the rest are verified again without it.
+                    keep_now.extend(self.land_now_split().iter().map(|t| t.0));
+                    note = "Land now on a member by the owner: the batch stopped and its tasks are queued again; that task lands alone, the rest are verified in a smaller batch".to_string();
+                    self.say(&format!(
+                        "waiting to land again (batch #{batch_id} stopped: Land now on a member)"
                     ));
                 } else if self.forced() {
                     note = "a member was forced by the owner: the batch stopped and its tasks are queued again; the forced one lands alone".to_string();
@@ -5391,11 +5434,15 @@ impl Runner {
 
             tested = active.iter().map(|t| (t.id, t.head.clone())).collect();
             // -- verify the union once
-            let suites = if force {
+            let mut suites = if force {
                 vec![]
             } else {
                 self.suites_for(&def, &batch, &asm)
             };
+            // A testing pause's batch runs the regression set after the build floor (decision 2756).
+            if all_immune && !force && def.testing.suite("regression").is_some() {
+                suites.push("regression".to_string());
+            }
             let definition_impact = self.definition_impact(
                 &int_wt,
                 definition_selection::paths_between(&int_wt, &asm.base_tip, &asm.head),
@@ -5606,8 +5653,12 @@ impl Runner {
                 self.link
                     .failed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                if self.cfg.speculate > 0 && !force && !went_red {
-                    d.landing.note_outcome(self.pid, self.cfg.speculate, true);
+                if !force && !went_red {
+                    let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = d.store.set_batch_went_red(batch);
+                    if self.cfg.speculate > 0 {
+                        d.landing.note_outcome(self.pid, self.cfg.speculate, true);
+                    }
                 }
                 went_red = true;
             }
@@ -5881,7 +5932,7 @@ impl Runner {
                                         continue 'outer;
                                     }
                                     Settled::Base(why) => {
-                                        self.raise_base(&why, &vr, batch_id, &log_dir);
+                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                         break 'outer Err(why);
                                     }
                                     Settled::Inconclusive(why) => {
@@ -6282,7 +6333,7 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
-                                    self.raise_base(&why, &vr, batch_id, &log_dir);
+                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     break 'outer Err(why);
                                 }
                                 Settled::Inconclusive(why) => {
@@ -6652,7 +6703,7 @@ impl Runner {
                                             );
                                             continue 'outer;
                                         }
-                                        self.raise_base(&why, &vr, batch_id, &log_dir);
+                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                         break 'outer Err(why);
                                     }
                                     Ok(Some(false)) => {}
@@ -6678,6 +6729,11 @@ impl Runner {
                                     &def, &batch, &asm, &active, &suites, &vr, &log_dir, &prefix,
                                     batch_id,
                                 );
+                                // The fix attempt is over: back to finding the cause (a
+                                // new round enters its own steps).
+                                if repair.is_err() {
+                                    self.step(StepId::FindingCause);
+                                }
                                 let (outcome, detail) = match &repair {
                                     Ok(head) => ("fixed", head.as_str()),
                                     Err(failure) => failure.result(),
@@ -6992,7 +7048,7 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
-                                    self.raise_base(&why, &vr, batch_id, &log_dir);
+                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     break 'outer Err(why);
                                 }
                                 Settled::Inconclusive(why) => {
@@ -8797,7 +8853,11 @@ impl Runner {
             failed: BTreeSet::new(),
             notes: vec![format!(
                 "a member was forced by the owner: this batch stops and queues its tasks again; the forced one lands alone, the rest are verified in a new batch (tasks {:?})",
-                self.forced_members().iter().map(|t| t.0).collect::<Vec<_>>()
+                self.forced_members()
+                    .iter()
+                    .chain(self.land_now_split().iter())
+                    .map(|t| t.0)
+                    .collect::<Vec<_>>()
             )],
             failing: Default::default(),
             ..Default::default()
@@ -8810,7 +8870,23 @@ impl Runner {
     fn forced(&self) -> bool {
         // An abandoned batch stops the same way, whatever its kind.
         self.link.abandoned().is_some()
-            || (self.kind != "force" && !self.forced_members().is_empty())
+            || (self.kind != "force"
+                && (!self.forced_members().is_empty() || !self.land_now_split().is_empty()))
+    }
+
+    /// The members Land now takes out of this batch: marked while another member is not. The
+    /// batch stops at the next boundary and queues its tasks again; each marked one lands in
+    /// a batch of its own, and the rest are verified as a smaller batch.
+    fn land_now_split(&self) -> Vec<TaskId> {
+        if self.kind == "force" {
+            return vec![];
+        }
+        crate::suites::Members {
+            tasks: self.member_tasks.clone(),
+            project: self.project().id.clone(),
+            ..Default::default()
+        }
+        .land_now_split(&self.d)
     }
 
     fn verify(
@@ -10334,6 +10410,8 @@ impl Runner {
     fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
         let why = if self.link.abandoned().is_some() {
             "abandoned by the owner: requeue"
+        } else if !self.land_now_split().is_empty() {
+            "land now by the owner on one member: it lands alone, the rest are verified again"
         } else if self.forced() {
             "force by the owner: requeue for separate verification"
         } else {
@@ -12631,7 +12709,14 @@ impl Runner {
         }
     }
 
-    fn raise_base(&self, why: &str, vr: &crate::suites::OverRun, batch_id: u64, log_dir: &Path) {
+    fn raise_base(
+        &self,
+        why: &str,
+        vr: &crate::suites::OverRun,
+        batch_id: u64,
+        log_dir: &Path,
+        members: &[BatchTask],
+    ) {
         self.d.landing.raise(
             self.pid,
             "redbase",
@@ -12678,7 +12763,21 @@ impl Runner {
             &commit,
             &globs,
         );
-        self.freeze_base(&reason, &body, covering);
+        let ids: Vec<u64> = members.iter().map(|m| m.id).collect();
+        if !crate::base_red_once::record_confirmed(
+            &self.d,
+            self.pid,
+            &crate::base_red_once::Confirmed {
+                failing: &vr.failing,
+                members: &ids,
+                tip: &commit,
+                reason: &reason,
+                body: &body,
+                covering,
+            },
+        ) {
+            self.freeze_base(&reason, &body, covering);
+        }
         self.d.poke();
     }
 
