@@ -503,6 +503,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-testing-pause]
+description = "A Testing pause button on the landing queue (the running batch, each project's landing card, Home's landing queue; always in the card's menu for owners), where the daemon offers it: a dialog asks whether to pause testing for the project, with scope, which tasks (each with its count and important tasks), batch size and hours, and a required full test afterwards; while it is on, a banner on Home and the Landing page shows progress with End the testing pause (confirmed first)"
+swift = "done"
+compose = "todo"
+ios = "todo"
+android = "todo"
+platform_reason = "Owner-side landing control built on the Mac monitor first; the other clients follow in later tasks"
+android_reason = "The Android monitor has no testing pause dialog yet; a later task adds it"
+
 [feature.landing-close-window]
 description = "A Close window button on the Landing page's next planned group while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
 swift = "done"

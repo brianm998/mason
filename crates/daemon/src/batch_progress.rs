@@ -1663,7 +1663,6 @@ mod tests {
             node_waits: &[],
             broker_waits: &[],
             slot_wait: None,
-            broker_waits: &[],
             expected: &|_| Some(2057),
             whole: &|_| Some(6207),
             groups: &[],
