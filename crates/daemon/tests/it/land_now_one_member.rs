@@ -36,9 +36,10 @@ fn press(w: &W, path: &str) -> serde_json::Value {
     body
 }
 
+/// Did the task owe a suite after the merge? Any status: a debt may be paid by the time we look.
 fn owed(w: &W, t: TaskId) -> bool {
     w.d.store
-        .debts(Some(t.0), true)
+        .debts(Some(t.0), false)
         .unwrap()
         .iter()
         .any(|x| x.scope.starts_with("suite:") && x.deferred)
