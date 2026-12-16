@@ -40,7 +40,7 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
         // or a stale one left in a restored cache.
         let target_root = target.parent().unwrap();
         let ok = std::process::Command::new(cargo)
-            .args(["build", "-q", "-p", package, "--bin", name])
+            .args(bin_build_args(package, name))
             .arg("--target-dir")
             .arg(target_root)
             // The suite's runner gives this process RUSTC_BOOTSTRAP=1 for `--report-time`
@@ -55,6 +55,21 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
         report_phase(&format!("bin:{name}"), started.elapsed().as_millis());
     }
     target.join(name)
+}
+
+/// The `cargo` arguments that build `name` of `package` for [`bin`]. A daemon binary is built
+/// with the `test-config` feature, as the test build's own `masond` is: both land on the same
+/// `target/debug/masond`, and one built without it would read the machine's real CPU and disk
+/// for every daemon started after it, so the gates hold and the tests wait on them.
+pub fn bin_build_args(package: &str, name: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["build", "-q", "-p", package, "--bin", name]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if package == "mason-daemon" {
+        args.extend(["--features".to_string(), "test-config".to_string()]);
+    }
+    args
 }
 
 /// The phases a [`Scratch`] world reports, in the order `Scratch::new` runs them.
@@ -1612,6 +1627,23 @@ pub fn crash_sampled(key: &str) -> bool {
         );
     }
     yes
+}
+
+#[cfg(test)]
+mod bin_build_tests {
+    use super::bin_build_args;
+
+    #[test]
+    fn a_daemon_binary_is_built_with_the_test_config_and_others_without() {
+        let d = bin_build_args("mason-daemon", "masond");
+        assert!(d.windows(2).any(|w| w == ["--features", "test-config"]));
+        let a = bin_build_args("mason-adapters", "mason-mcp");
+        assert!(!a.iter().any(|x| x == "--features"));
+        assert_eq!(
+            a,
+            ["build", "-q", "-p", "mason-adapters", "--bin", "mason-mcp"]
+        );
+    }
 }
 
 #[cfg(test)]
