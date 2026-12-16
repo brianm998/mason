@@ -74,7 +74,7 @@ fn card(w: &W, t: TaskId) -> Option<String> {
     w.d.landing()
         .attention()
         .into_iter()
-        .find(|a| a.0 == key)
+        .find(|a| a.0.ends_with(&format!(":{key}")))
         .map(|a| a.2)
 }
 

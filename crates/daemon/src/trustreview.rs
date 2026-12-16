@@ -10,6 +10,7 @@
 //!
 //! Tests script the reply with [`script`]: while a script is set no session is started.
 
+use crate::contract_token::ServeSession;
 use crate::jobs::Ctx;
 use crate::protect::{Changed, Inspection};
 use mason_adapter_api::{SessionSpec, StepKind};
@@ -344,7 +345,7 @@ fn ask_session(
     let contract = crate::statetools::read_only_contract(StepKind::TrustReview, d);
     let key = format!("t{}r{}trust", c.task.0, c.run.0);
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .map_err(|_| "the contract socket could not be made".to_string())?;
     let mut spec = SessionSpec::new(StepKind::TrustReview, text, &c.wt);
     spec.model = review_model.map(String::from).or(mapped.model.clone());
