@@ -134,6 +134,38 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .map(|b| {
                     let (lines, warning, links, ci, shown_step, rounds) =
                         suites.remove(&b.id).unwrap_or_default();
+                    // The repair's live line or result, and the round's rungs (s2959).
+                    let (fix_line, rung_line, fix_results, rungs_json) = {
+                        let data = &d2.cfg.data_dir;
+                        let fixes = crate::fixvisible::results(data, b.id);
+                        let live = if b.finished_at.is_some() {
+                            None
+                        } else {
+                            let now = now_ms();
+                            crate::fixvisible::live(data, &format!("b{}", b.id), now).or_else(
+                                || crate::fixvisible::live(data, &format!("p{}", b.project), now),
+                            )
+                        };
+                        let splits: Vec<(u32, Vec<u64>)> = d2
+                            .store
+                            .batch_splits(b.id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|r| (r.round as u32, r.tasks))
+                            .collect();
+                        let rungs = crate::fixvisible::rungs(
+                            b.id,
+                            &crate::batch_suite::read(&d2.store, b.id),
+                            &fixes,
+                            &splits,
+                        );
+                        (
+                            crate::fixvisible::fix_line(live.as_ref(), &fixes),
+                            crate::fixvisible::rung_line(&rungs, &fixes),
+                            serde_json::to_value(&fixes).unwrap_or(Value::Null),
+                            serde_json::to_value(&rungs).unwrap_or(Value::Null),
+                        )
+                    };
                     // Land now pressed on a member of a live batch (#2536): shown from the click
                     // until the batch lands or gives the task back.
                     let land_now_at = if b.finished_at.is_none() {
@@ -198,6 +230,8 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "suites": lines,
                         "red_tests": red_tests,
                         "suite_runs": crate::batch_suite::read(&d2.store, b.id),
+                        "fix_line": fix_line, "rung_line": rung_line,
+                        "fix_results": fix_results, "rungs": rungs_json,
                         "splits": splits,
                         "warning": warning,
                         // What a promoting batch is doing about a moving base (#2183).
