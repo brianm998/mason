@@ -7500,6 +7500,7 @@ impl Runner {
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 r
             });
+            self.point("suites_finished");
             r.notes.splice(0..0, notes);
             self.heed_network(&r);
             if forced {
@@ -9501,12 +9502,34 @@ impl Runner {
                 crate::remote::Grant::attached(),
             ),
         };
+        // A batch reopened in its first verification keeps what a check of it finished before
+        // the restart, instead of running it again (#2992).
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let reopened = self.d.landing.lock().green_reuse.contains(&batch);
+        if let Some(o) = crate::hostedcheck::kept_result(d, spec, reopened) {
+            let text = format!(
+                "{}: result kept from before the restart (run {})",
+                spec.label, o.id
+            );
+            self.say(&format!("batch #{batch}: {text}"));
+            let note = format!("reopened batch: {text}");
+            let _ = self.d.store.append_batch_note(batch, &note);
+            let mut g = self.sub_notes.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.contains(&note) {
+                g.push(note);
+            }
+            drop(g);
+            drop(grant);
+            drop(lease);
+            return Ok(o);
+        }
         let out = crate::hostedcheck::run_observed(d, spec, None, &grant, &|message| {
             self.say(message);
             self.alive(crate::node_exec::poll_interval().as_secs().max(1));
         });
         drop(grant);
         drop(lease);
+        self.point("check_finished");
         out
     }
 
