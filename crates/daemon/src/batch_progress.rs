@@ -577,6 +577,8 @@ pub struct Inputs<'a> {
     pub node_waits: &'a [(String, String)],
     /// Why a member's request for a slot waits, if one does.
     pub slot_wait: Option<String>,
+    /// What the scheduler says of the batch's own waiting requests: `(label, words)` (#2770).
+    pub broker_waits: &'a [(String, String)],
     /// What a suite's run is expected to count: the whole suite's size when the batch runs it
     /// whole, the selection's when it runs narrowed, when one is known.
     pub expected: &'a dyn Fn(&str) -> Option<u64>,
@@ -1042,6 +1044,16 @@ pub fn assemble(i: &Inputs) -> Live {
                 .unwrap_or(&s.activity)
                 .to_string();
         }
+        // The scheduler's own words for a run still waiting in its queue: units wanted and
+        // free, holders, reservation and place in line (#2770).
+        if let Some((_, text)) = i
+            .broker_waits
+            .iter()
+            .find(|(label, _)| label.split_whitespace().any(|w| w.trim_matches('`') == run.id))
+        {
+            s.waiting = text.clone();
+            s.activity = format!("waiting: {text}");
+        }
         suites.push(s);
     }
     for (name, why) in i.node_waits {
@@ -1058,7 +1070,10 @@ pub fn assemble(i: &Inputs) -> Live {
     }
     let waiting = match i.node_waits.first() {
         Some((_, why)) => Some(why.clone()),
-        None if suites.is_empty() => i.slot_wait.clone(),
+        None if suites.is_empty() => i
+            .slot_wait
+            .clone()
+            .or_else(|| i.broker_waits.first().map(|(_, t)| t.clone())),
         None => None,
     };
     let reported = i
@@ -1121,6 +1136,7 @@ pub fn collect(
     let node_waits = crate::nodewait::waits_with_prefix(&prefix);
     let waits = d.broker.waits_snapshot();
     let slot_wait = members.iter().find_map(|t| waits.get(&TaskId(*t)).cloned());
+    let broker_waits = d.broker.batch_waits(batch);
     // The whole suite's size is the total of a whole run only; a narrowed run's is what landing
     // worked out for its selection (#2258). Both are read from the store, so a restart keeps
     // them. Building a view runs no git and no gate.
@@ -1149,6 +1165,7 @@ pub fn collect(
         remote: &remote,
         node_waits: &node_waits,
         slot_wait,
+        broker_waits: &broker_waits,
         expected: &expected,
         whole: &whole,
         groups: &groups,
@@ -1532,6 +1549,7 @@ mod tests {
             remote: &seen,
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],
@@ -1585,6 +1603,7 @@ mod tests {
             remote: &[],
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &[],
@@ -1604,6 +1623,7 @@ mod tests {
             remote: &[],
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(5354),
             whole: &|_| Some(5354),
             groups: &[],
@@ -1623,6 +1643,7 @@ mod tests {
             remote: &[],
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &[],
@@ -1664,6 +1685,7 @@ mod tests {
             remote: &[],
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &groups,
@@ -1820,6 +1842,7 @@ mod tests {
             remote: &[],
             node_waits: &[],
             slot_wait: Some("compile".into()),
+            broker_waits: &[],
             expected: &|_| Some(1100),
             whole: &|_| Some(1100),
             groups: &[],

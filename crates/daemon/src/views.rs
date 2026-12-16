@@ -2506,6 +2506,12 @@ impl<'a> Ctx<'a> {
         let mut current_step = current_step(&entries, &views, waiting);
         if let Some(cur) = current_step.as_mut().filter(|_| open) {
             note_step(cur, b.id, &info.suites);
+            // A step that plans no suites still says what its waiting run waits for (#2770).
+            if cur.waiting.is_empty() {
+                if let Some(w) = info.suites.iter().find(|s| !s.waiting.is_empty()) {
+                    cur.waiting = w.waiting.clone();
+                }
+            }
         }
         // The round limit is landing's, known while the batch runs.
         let round_limit = if open {
@@ -5120,6 +5126,7 @@ mod batch_state_tests {
             remote,
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(3635),
             whole: &|_| Some(3635),
             groups: &[],
@@ -5280,6 +5287,7 @@ mod batch_state_tests {
             remote: &[],
             node_waits: &[],
             slot_wait: Some("waiting for a compile slot".into()),
+            broker_waits: &[],
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],
