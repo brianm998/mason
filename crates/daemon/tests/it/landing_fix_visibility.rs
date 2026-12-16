@@ -12,7 +12,12 @@ use serde_json::{json, Value};
 fn detail(w: &crate::support::lw::W) -> BatchDetail {
     // The batch forms after the tasks are filed: nothing to show before it does.
     let Some(id) =
-        w.d.store.batches(Some("scratch"), 20).unwrap().into_iter().last().map(|b| b.id)
+        w.d.store
+            .batches(Some("scratch"), 20)
+            .unwrap()
+            .into_iter()
+            .last()
+            .map(|b| b.id)
     else {
         return BatchDetail::default();
     };
@@ -37,10 +42,12 @@ fn a_running_repair_session_shows_its_last_tool_call() {
     let dir = tempfile::tempdir().unwrap();
     let go = dir.path().join("go");
     let w = fixture(vec![session(&go)], "");
-    w.task("left half", &[("left", "1")]);
-    w.task("right half", &[("right", "2")]);
+    let a = w.task("left half", &[("left", "1")]);
+    let b = w.task("right half", &[("right", "2")]);
     wait_for("the session's progress line", 240, || {
-        detail(&w).fix_live.is_some_and(|l| l.last_tool.contains("access.rs"))
+        detail(&w)
+            .fix_live
+            .is_some_and(|l| l.last_tool.contains("access.rs"))
     });
     let d = detail(&w);
     let live = d.fix_live.unwrap();
@@ -50,7 +57,7 @@ fn a_running_repair_session_shows_its_last_tool_call() {
     let line = d.batch.unwrap().fix_line;
     assert!(line.contains("editing crates/core/src/access.rs"), "{line}");
     std::fs::write(&go, "").unwrap();
-    finished(&w);
+    finished(&w, &[a, b]);
     assert!(detail(&w).fix_live.is_none());
 }
 
@@ -70,9 +77,15 @@ fn a_finished_repair_keeps_its_outcome_commit_files_and_summary() {
     assert_eq!(r.outcome, "fixed");
     assert_eq!(r.commit.len(), 40, "{r:?}");
     assert_eq!(r.files, vec!["repair".to_string()]);
-    assert!(r.summary.starts_with("Removed the duplicate access rows"), "{r:?}");
+    assert!(
+        r.summary.starts_with("Removed the duplicate access rows"),
+        "{r:?}"
+    );
     let line = d.batch.unwrap().fix_line;
-    assert!(line.contains("fixed") && line.contains(&r.commit[..10]), "{line}");
+    assert!(
+        line.contains("fixed") && line.contains(&r.commit[..10]),
+        "{line}"
+    );
     assert!(line.contains("Removed the duplicate access rows"), "{line}");
 }
 
@@ -80,9 +93,9 @@ fn a_finished_repair_keeps_its_outcome_commit_files_and_summary() {
 fn a_round_lists_fix_forward_then_the_bisect_with_where_each_run_ran() {
     // The session says it is done but changes nothing, so the ladder goes on to the bisect.
     let w = fixture(vec![json!([{"say": "I found nothing to change."}])], "");
-    w.task("left half", &[("left", "1")]);
-    w.task("right half", &[("right", "2")]);
-    finished(&w);
+    let a = w.task("left half", &[("left", "1")]);
+    let b = w.task("right half", &[("right", "2")]);
+    finished(&w, &[a, b]);
     let d = detail(&w);
     let names: Vec<&str> = d.rungs.iter().map(|r| r.name.as_str()).collect();
     let fix = names.iter().position(|n| *n == "fix-forward");
