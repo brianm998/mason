@@ -2516,7 +2516,7 @@ impl<'a> Ctx<'a> {
         };
         let line = {
             let mut line = line;
-            let (_, fixes, live, rungs) = self.fix_view(&b);
+            let (_, fixes, live, rungs) = self.fix_view(b);
             line.fix_line = crate::fixvisible::fix_line(live.as_ref(), &fixes);
             line.rung_line = crate::fixvisible::rung_line(&rungs, &fixes);
             line
@@ -3028,7 +3028,7 @@ impl<'a> Ctx<'a> {
                 parallel: r.parallel,
             })
             .collect();
-        let (_, fix_results, fix_live, rungs) = self.fix_view(&b);
+        let (_, fix_results, fix_live, rungs) = self.fix_view(b);
         BatchDetail {
             fix_live,
             fix_results,
