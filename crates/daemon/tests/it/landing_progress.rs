@@ -110,7 +110,7 @@ fn five_planned_suites_two_held_for_a_node_read_suite_k_of_5_and_why_they_wait()
     for id in &ids {
         mason_daemon::nodewait::set_waiting(id, None);
     }
-    let p = c.progress.expect("a figure for the planned suites");
+    let p = c.progress.clone().expect("a figure for the planned suites");
     assert_eq!((p.total, p.unit.as_str()), (5, "suites"), "{c:?}");
     assert!(c.detail.starts_with("suite 1 of 5"), "{c:?}");
     assert_eq!(
@@ -182,7 +182,7 @@ fn a_red_batch_reports_its_rung_and_split_runs_never_past_the_bound() {
                 // Whenever a split run is named, it is within its bound.
                 if let Some((k, total)) = split_words(&c.detail) {
                     assert!(1 <= k && k <= total, "{c:?}");
-                    let p = c.progress.expect("a figure");
+                    let p = c.progress.clone().expect("a figure");
                     assert!(p.approximate && p.done <= p.total, "{c:?}");
                 }
             }
