@@ -1847,6 +1847,9 @@ mod tests {
             "CLAUDE.md",
             "crates/daemon/src/protect/timing.rs",
             "crates/daemon/src/suites/base_red.rs",
+            "crates/daemon/src/suites/mod.rs",
+            "crates/daemon/src/suites/judge.rs",
+            "crates/daemon/src/suites/judge/base_red.rs",
         ] {
             assert!(
                 protected_because(p, &[]).is_some(),

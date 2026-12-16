@@ -49,7 +49,8 @@ crates/daemon/src/repeatred.rs	1	existing before #2926; not audited: wrap in cat
 crates/daemon/src/second_stage.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/stable_app.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/stall.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/suites.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/suites/evidence.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/suites/run.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/targets.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/taskcache.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/thermal.rs	2	the sampler samples under catch_unwind and a stale reading counts as missing (#2926); the notices follower is not audited

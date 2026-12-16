@@ -18,7 +18,7 @@ use mason_store::{BaseProfile, BaseRedWait};
 use mason_testing::basered::{same_red, BaseSide};
 
 /// How a suite stands against its base.
-pub(super) enum Gate {
+pub(in crate::suites) enum Gate {
     /// The base is not red the same way: the task's red stands.
     NotBase,
     /// The base is green again: the base is folded in and the step runs again.
@@ -40,7 +40,7 @@ fn side(p: &BaseProfile) -> BaseSide {
 }
 
 /// What the build or the run says, without the header the step wrapped around it.
-pub(super) fn output_of(feedback: &str) -> &str {
+pub(in crate::suites) fn output_of(feedback: &str) -> &str {
     feedback
         .split_once("Last output:\n")
         .map_or(feedback, |(_, o)| o)
@@ -55,7 +55,7 @@ fn host_marker(wt: &Path) -> PathBuf {
 
 /// The id of the step host that still runs in the base worktree `wt`, if one does: the marker names
 /// it, its directory under `hosts_dir` holds a `host.kv`, and the checkout is there (#1962).
-pub(super) fn live_base_host(hosts_dir: &Path, wt: &Path) -> Option<String> {
+pub(in crate::suites) fn live_base_host(hosts_dir: &Path, wt: &Path) -> Option<String> {
     if !wt.is_dir() {
         return None;
     }
@@ -368,7 +368,7 @@ fn judged_same(
 /// Compare a red with the base. If the base is red the same way, wait for it to be fixed.
 /// `resume` is the wait a restarted daemon found recorded: no new filing, no new comparison.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn gate(
+pub(in crate::suites) fn gate(
     c: &Ctx,
     who: &Who,
     lock: &crate::daemon::RepoLock,
