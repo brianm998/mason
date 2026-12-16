@@ -67,6 +67,11 @@ HAND = {
     PREFIX + "IOS_SIGN_IDENTITY": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
     PREFIX + "IOS_PROFILE_SPECIFIER": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
     PREFIX + "IOS_BUNDLE_ID": ("build", "iOS bundle id set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
+    PREFIX + "OWNER_SECRET": ("trust", "a name the runenv credential filter must refuse to copy to a step; only a looks_secret assertion in runenv.rs mentions it; checked by hand", "keep"),
+    PREFIX + "GRADLE_HOME": ("path", "Gradle user home override for the compose suites, falling back to $HOME/.cache/mason-gradle (.mason/mason.toml); checked by hand", "keep"),
+    PREFIX + "SWIFT_SCRATCH": ("path", "swift scratch path override for the swift suites, falling back to a directory under $HOME/.cache/mason-swift (.mason/mason.toml); checked by hand", "keep"),
+    PREFIX + "TESTING_PAUSE_SUGGEST_QUEUE": ("test hook", "threshold override for the queue length that raises the testing-pause suggestion card (testing_pause_suggest.rs); checked by hand", "keep"),
+    PREFIX + "TESTING_PAUSE_SUGGEST_BATCH_S": ("test hook", "threshold override, in seconds, for the batch time that raises the testing-pause suggestion card (testing_pause_suggest.rs); checked by hand", "keep"),
 }
 HAND_PREFIX = {
     PREFIX + "CARGO_ONLY_": ("gate", "scripts/cargo-only.sh family; T2's manifest replaces cargo-only.sh; checked by hand", "retired by T2's plan"),
