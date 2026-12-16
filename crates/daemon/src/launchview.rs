@@ -116,7 +116,7 @@ pub fn would_launch(
         })
         .collect();
     let res = resolve(def, s, &d.overlay(pid), &runtime, task_overrides, now).ok()?;
-    let (agent, eff) = crate::jobs::session_agent_for(d, &project);
+    let (agent, eff) = crate::jobs::session_agent_for(d, project);
     let (shown, foreign) =
         crate::jobs::drop_foreign_model(&res, project.agent().provider, agent.provider);
     let mut l = tiers::launch(&shown, &eff.mapping, &agent.ladder);

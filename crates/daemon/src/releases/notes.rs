@@ -47,7 +47,7 @@ pub struct SessionAgent;
 impl NotesAgent for SessionAgent {
     fn write(&self, d: &Arc<Daemon>, project: ProjectId, prompt: &str) -> Result<String, String> {
         let p = d.project(project).ok_or("the project is gone")?;
-        let (_, eff) = crate::jobs::session_agent_for(d, &p);
+        let (_, eff) = crate::jobs::session_agent_for(d, p);
         let entry = eff.mapping.entry(
             mason_definition::tiers::Tier::Light,
             mason_definition::tiers::Level::default(),

@@ -1152,7 +1152,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
     };
     let project = project.clone();
     let wt = make_checkout(d, sid, &project);
-    let (agent, eff) = crate::jobs::session_agent_for(d, &project);
+    let (_, eff) = crate::jobs::session_agent_for(d, &project);
     let tier = if severe {
         mason_definition::tiers::Tier::Deep
     } else {
