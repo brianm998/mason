@@ -1113,8 +1113,8 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.settings-in-flight-cap]
 description = "Settings has a Work in progress section after Where runs go: a stepper for the project's in-flight cap (max_in_flight, 1 to 200) and a No cap switch, saved through POST /projects/{name}/settings, and a line with the tasks taking a slot now (not those landing or waiting for the owner) and the queued tasks the cap holds, from the settings answer's in_flight object. A queued task held by the cap links from its task page to this section (#2839)"
 swift = "done"
-compose = "todo"
-platform_reason = "Compose follows in its own task: the Swift monitor gets the section first"
+compose = "done"
+platform_reason = "Android has no Settings page yet (stage 469), so the section is on the desktop clients only"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
