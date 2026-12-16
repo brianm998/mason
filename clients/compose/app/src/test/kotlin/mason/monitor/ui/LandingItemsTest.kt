@@ -18,6 +18,7 @@ import mason.v1.TaskLanding
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -99,6 +100,19 @@ class LandingItemsTest {
         )
         assertEquals("1,212 tests", batchSuiteCount(node.copy(total = 0)))
         assertEquals("", batchSuiteCount(gh))
+    }
+
+    @Test
+    fun lintStepActivityDrawsAStepBar() {
+        val a = "step 6 of 7 (clippy), 120 of 253 crates"
+        assertEquals((5.0 + 120.0 / 253.0) / 7.0, batchStepFraction(a)!!, 1e-9)
+        assertEquals(6.0 / 7.0, batchStepFraction("step 7 of 7 (conformance)")!!, 1e-9)
+        assertNull(batchStepFraction("running"))
+        assertNull(batchStepFraction("group 2 of 2"))
+        val lint = mason.v1.BatchSuiteProgress(name = "lint", place = "marmot", activity = a)
+        val h = BatchLine(id = 5, running = true, phase_words = "running suites", suites = listOf(lint))
+        assertNotNull(batchStepBar(LandingBatchGroup(5, h, emptyList())))
+        assertNull(batchStepBar(LandingBatchGroup(5, h.copy(suites = listOf(lint.copy(activity = "running"))), emptyList())))
     }
 
     private fun owner(): MonitorModel {

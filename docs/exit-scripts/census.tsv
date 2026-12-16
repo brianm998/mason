@@ -1139,6 +1139,7 @@ s296.sh	e2e	-	Registered first with the running masond ;; Registered second with
 s2966.sh	e2e	-p mason-daemon --test it -- --exact doc_test_packages::doc_test_package_list_matches_the_sources ;; -p mason-daemon --test it -- --exact doc_test_packages::fence_rules_match_rustdoc	-	n	n	-	-
 s297.sh	cargo-manifest	-p mason-daemon --test it -- a_multi_select ;; -p mason-adapter-api --lib -- multi_select pick_many ;; -p mason-pipeline --bin mason -- a_list_of_options_is_one_answer	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s298.sh	dead	-	-	n	n	-	-
+s2981.sh	cargo+text	-p mason-daemon --lib batch_progress::	^Summary:  ;; lint step $k of 7:  ;; CARGO_TERM_PROGRESS_WHEN=always	n	n	-	mentions docs/stages
 s2985.sh	e2e	-	TestingPauseTests ;; MasonMonitorPackageTests.xctest ;; with 0 failures	n	n	-	-
 s299-real.sh	e2e	-	-	n	n	-	-
 s299.sh	e2e	-	$name ;; echo \ ;; device-sample/ios ;; device-sample/android	n	n	-	calls repo gate: bash scripts/check-spdx.sh
