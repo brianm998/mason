@@ -370,6 +370,8 @@ impl Daemon {
             cpu,
             &accounts,
         )?;
+        // The runner units kept for landing, before anything is adopted or granted.
+        broker.set_landing_units(landing_units_of(projects.values()));
         // Lease ids carry this boot's number, so a client of an earlier daemon can neither
         // release nor collide with a lease of this one (decision 2570).
         let epoch = next_lease_epoch(&cfg.data_dir.join("lease-epoch"))?;
@@ -857,6 +859,8 @@ impl Daemon {
             }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
         }
+        self.broker
+            .set_landing_units(landing_units_of(self.projects().values().copied()));
         self.poke();
         Ok(changed)
     }
@@ -898,6 +902,8 @@ impl Daemon {
         crate::ssh_keys::apply_registrations(&self.cfg.data_dir, self.projects().values().copied());
         crate::https_credentials::spawn_refresh(self);
         self.load_definition_of(pid, leaked);
+        self.broker
+            .set_landing_units(landing_units_of(self.projects().values().copied()));
         tracing::info!(project = name, "project registered while running");
         Ok((pid, true))
     }
@@ -2414,4 +2420,13 @@ fn next_lease_epoch(path: &std::path::Path) -> Result<u64, String> {
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(next)
+}
+
+/// The `gha` units kept for landing: the largest `[remote_runs] landing_units` of the projects
+/// that name a repository (the runner pool is account-wide), else the default.
+fn landing_units_of<'a>(projects: impl Iterator<Item = &'a ProjectCfg>) -> u32 {
+    projects
+        .filter_map(|p| p.services.remote.as_ref().map(|r| r.landing_units))
+        .max()
+        .unwrap_or(crate::sched::DEFAULT_LANDING_UNITS)
 }
