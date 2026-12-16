@@ -4,10 +4,10 @@
 # and no exit script still names one of them as a test target of its own.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+grep -Fxq 'mason_it_modules::it_modules!();' crates/daemon/tests/it/main.rs
 for m in base_red_group circling disk_history fetch_deadline landing_new_tests landing_skip; do
   [ ! -e "crates/daemon/tests/$m.rs" ] || { echo "FAIL: $m.rs is still a top-level target"; exit 1; }
-  [ -e "crates/daemon/tests/it/$m.rs" ] || { echo "FAIL: it/$m.rs is missing"; exit 1; }
-  grep -qx "mod $m;" crates/daemon/tests/it/main.rs || { echo "FAIL: it/main.rs lacks mod $m"; exit 1; }
+  [ -f "crates/daemon/tests/it/$m.rs" ] || { echo "FAIL: it/$m.rs is missing"; exit 1; }
   if grep -rn -- "--test $m\b" scripts .github .mason 2>/dev/null; then echo "FAIL: a script runs $m as its own target"; exit 1; fi
 done
 n=$(ls crates/daemon/tests/*.rs | wc -l | tr -d ' ')
