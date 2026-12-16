@@ -235,6 +235,27 @@ pub fn fallback(input: &Input) -> (Vec<Line>, String) {
     (lines, body)
 }
 
+/// The footer with `{version}`, `{build}` and `{tag}` filled in (task 2526).
+pub fn fill_footer(footer: &str, version: &str, build: u64, tag: &str) -> String {
+    footer
+        .replace("{version}", version)
+        .replace("{build}", &build.to_string())
+        .replace("{tag}", tag)
+        .trim_end()
+        .to_string()
+}
+
+/// The draft's body: the generated (or owner-edited) part, a blank line, then the filled
+/// footer. The footer is never part of the recorded notes, so it is added exactly once per
+/// write. With no footer the body is returned as it is.
+pub fn with_footer(body: &str, footer: Option<&str>) -> String {
+    match footer.map(str::trim).filter(|f| !f.is_empty()) {
+        None => body.to_string(),
+        Some(f) if body.trim().is_empty() => f.to_string(),
+        Some(f) => format!("{}\n\n{f}", body.trim_end()),
+    }
+}
+
 /// The monitor-only "new since build N" list: the text of every line that cites something that
 /// landed since that build.
 pub fn new_since(lines: &[Line], since_ids: &[String]) -> Vec<String> {
@@ -263,5 +284,19 @@ pub fn decide(build: u64, edited: bool, public: u64) -> Regen {
         Regen::Flag
     } else {
         Regen::Regenerate
+    }
+}
+
+#[cfg(test)]
+mod footer_tests {
+    use super::*;
+
+    #[test]
+    fn footer_is_filled_and_appended_once() {
+        let f = fill_footer("v{version} b{build} {tag}\n", "1.2.3", 7, "v1.2.3-7");
+        assert_eq!(f, "v1.2.3 b7 v1.2.3-7");
+        assert_eq!(with_footer("- a\n", Some(&f)), "- a\n\nv1.2.3 b7 v1.2.3-7");
+        assert_eq!(with_footer("", Some(&f)), f);
+        assert_eq!(with_footer("- a", None), "- a");
     }
 }

@@ -249,6 +249,37 @@ final class NotificationLevelTests: XCTestCase {
     }
 }
 
+/// An https remote's credentials banner has no SSH key picker; a GitHub one offers "Use SSH instead…", to owners.
+@MainActor
+final class GitCredentialsRowsTests: XCTestCase {
+    private func model(owner: Bool, label: String) -> MonitorModel {
+        let m = MonitorModel(preferences: MemoryPreferences())
+        m.connected = true
+        m.isOwner = owner
+        var b = Mason_V1_Banner()
+        b.kind = "git_credentials"
+        b.level = "action"
+        b.text = "p: the remote is http(s)"
+        b.actionLabel = label
+        var h = HeaderView()
+        h.banners = [b]
+        m.header = h
+        return m
+    }
+
+    func testGithubRemoteOffersUseSSHInsteadToTheOwnerOnly() {
+        XCTAssertEqual(model(owner: true, label: "Use SSH instead…").notificationRows().first?.button, "Use SSH instead…")
+        XCTAssertNil(model(owner: false, label: "Use SSH instead…").notificationRows().first?.button)
+        let texts = model(owner: true, label: "Use SSH instead…").visibleItems().flatMap(\.texts)
+        XCTAssertFalse(texts.contains("Choose SSH key…"))
+        XCTAssertTrue(texts.contains("Use SSH instead…"))
+    }
+
+    func testOtherRemotesHaveNoButton() {
+        XCTAssertNil(model(owner: true, label: "").notificationRows().first?.button)
+    }
+}
+
 /// s1789: an extension notice's banner has its own button.
 @MainActor
 final class NoticeActionRowsTests: XCTestCase {

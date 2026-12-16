@@ -135,3 +135,9 @@ UpgradeCode `3571d89e-2987-428c-a619-e8d01075c3a6`; never change it. Neither fil
 `SIGN_IDENTITY` ("Developer ID Application: ...") to sign with the hardened runtime, and
 notarization credentials (`NOTARY_PROFILE`, or `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`)
 to notarize and staple through `scripts/package/notarize.sh`. No entitlements are needed.
+
+## Download page
+
+The page at `site/` reads `release.json`, a copy of the latest release that the `pages` workflow
+makes at deploy. The workflow re-runs on every published release, so the copy follows each
+release. Only when the copy is missing does the page call the GitHub API from the browser.

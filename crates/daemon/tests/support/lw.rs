@@ -251,6 +251,17 @@ pub fn world_built_fast(landing_toml: &str, files: &[(&str, &str)], fast: bool) 
 
 /// `world_built_fast`, with `extra` appended to the project file (a `[remote_runs]` table).
 pub fn world_built_extra(landing_toml: &str, extra: &str, files: &[(&str, &str)], fast: bool) -> W {
+    world_built_tweaked(landing_toml, extra, files, fast, &|d| d)
+}
+
+/// `world_built_extra`, with `tweak` applied to the definition text before it is committed.
+pub fn world_built_tweaked(
+    landing_toml: &str,
+    extra: &str,
+    files: &[(&str, &str)],
+    fast: bool,
+    tweak: &dyn Fn(String) -> String,
+) -> W {
     let s = Scratch::new("true", json!({"steps": {}}));
     s.write_project("scratch", "true", extra);
     let mut definition = def().replacen(
@@ -277,6 +288,7 @@ pub fn world_built_extra(landing_toml: &str, extra: &str, files: &[(&str, &str)]
     definition.push_str(
         "\n[step.test]\ntype = \"test\"\ncategory = \"testing\"\nsuites = [\"alpha\", \"beta\"]\nuses = { compile = 1 }\nnext = \"land\"\non_red = \"develop\"\nmax_rounds = 3\n\n[resource.compile]\ncount = 1\n",
     );
+    let definition = tweak(definition);
     let mut all: Vec<(&str, &str)> = vec![
         (".mason/mason.toml", &definition),
         (".mason/landing.toml", landing_toml),

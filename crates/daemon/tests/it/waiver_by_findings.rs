@@ -12,7 +12,7 @@ use mason_daemon::selfguard;
 fn a_waiver_survives_moved_lines_and_refuses_a_further_removal() {
     let w = world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
-        &|_| "[self]\nholds = \"owner\"\n".to_string(),
+        &|_| "[self]\nholds = \"owner\"\nreview = \"owner\"\n".to_string(),
         &[("scripts/run.sh", "echo hi\n")],
     );
     let weak = concat!("echo hi\ncargo test |", "| true\n");

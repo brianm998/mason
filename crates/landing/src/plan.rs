@@ -74,7 +74,12 @@ pub struct Candidate {
     pub predicted_apart: BTreeSet<u64>,
     /// The lane it lands in.
     pub lane: Lane,
+    /// How many batches formed without it because it conflicted with a task they took (#2824).
+    pub passed_over: u32,
 }
+
+/// A task passed over this many times is taken first in the next batch (`max_passed_over`).
+pub const MAX_PASSED_OVER: u32 = 3;
 
 /// What a task (or batch) touches: the paths it changes and the suites those
 /// changes impact.
@@ -86,6 +91,17 @@ pub struct Footprint {
     pub tests: BTreeSet<String>,
     /// The lane of the task, or of the batch (its first task's).
     pub lane: Lane,
+    /// The `[resolve] sorted_lines` files the change touches. Two tasks changing one of these
+    /// are kept apart: the resolver only unions added lines.
+    pub lists: BTreeSet<String>,
+    /// The change removes most of a `sorted_lines` file (it replaces the list with a generated
+    /// root): no resolver can merge that with another task's additions, so it lands alone.
+    pub solo: bool,
+}
+
+/// Does a change that removed `removed` of a file's `base_lines` lines delete most of it?
+pub fn deletes_most(base_lines: usize, removed: usize) -> bool {
+    base_lines > 0 && removed * 2 > base_lines
 }
 
 /// File names so common that two tasks having one says nothing about their behaviour.
@@ -127,7 +143,16 @@ impl Footprint {
             suites: suites.into_iter().map(String::from).collect(),
             tests: BTreeSet::new(),
             lane: Lane::Rust,
+            lists: BTreeSet::new(),
+            solo: false,
         }
+    }
+
+    /// The same footprint touching these `sorted_lines` files, solo when `solo`.
+    pub fn with_lists<'a>(mut self, lists: impl IntoIterator<Item = &'a str>, solo: bool) -> Self {
+        self.lists = lists.into_iter().map(String::from).collect();
+        self.solo = solo;
+        self
     }
 
     /// The same footprint with these test names.
@@ -171,6 +196,8 @@ impl Footprint {
             } else {
                 Lane::Rust
             },
+            lists: self.lists.union(&other.lists).cloned().collect(),
+            solo: self.solo || other.solo,
         }
     }
 }
@@ -217,29 +244,92 @@ fn apart(a: &Candidate, b: &Candidate) -> bool {
         || a.predicted_apart.contains(&b.id)
         || b.predicted_apart.contains(&a.id)
         || a.footprint.same_behaviour(&b.footprint)
+        || a.footprint.solo
+        || b.footprint.solo
+        || !a.footprint.lists.is_disjoint(&b.footprint.lists)
 }
 
-/// The tasks of one batch: by rank then id, up to `max_size` (0 for no cap), skipping any task
-/// that must be apart from one already taken (it goes in a later batch, on top of this one).
-/// The first task is always taken, so the queue drains.
+/// The tasks of one batch (#2824): a large set with no conflict inside it that holds the first
+/// task, up to `max_size` (0 for no cap), one lane (the first task's). The first task is the
+/// top-ranked one, or one passed over [`MAX_PASSED_OVER`] times, so the queue drains and nothing
+/// starves. The rest: greedy by fewest conflicts among the candidates (ties by rank), then one
+/// improvement pass that swaps one task out when that lets two in.
 fn select(waiting: &[Candidate], max_size: usize) -> Vec<u64> {
     let mut v: Vec<&Candidate> = waiting.iter().collect();
     v.sort_by_key(|c| (c.rank, c.id));
-    let mut taken: Vec<&Candidate> = vec![];
-    for c in v {
-        if max_size > 0 && taken.len() >= max_size {
+    let Some(first) = v
+        .iter()
+        .find(|c| c.passed_over >= MAX_PASSED_OVER)
+        .or(v.first())
+        .copied()
+    else {
+        return vec![];
+    };
+    let cap = if max_size == 0 { usize::MAX } else { max_size };
+    let pool: Vec<&Candidate> = v
+        .iter()
+        .copied()
+        .filter(|c| c.id != first.id && c.lane == first.lane && !apart(first, c))
+        .collect();
+    let degree: Vec<usize> = pool
+        .iter()
+        .map(|c| pool.iter().filter(|o| o.id != c.id && apart(c, o)).count())
+        .collect();
+    let mut order: Vec<usize> = (0..pool.len()).collect();
+    order.sort_by_key(|&i| (degree[i], pool[i].rank, pool[i].id));
+    let mut chosen: Vec<usize> = vec![];
+    for i in order {
+        if 1 + chosen.len() >= cap {
             break;
         }
-        // One lane per batch: the first task's (#2736).
-        if taken.first().is_some_and(|t| t.lane != c.lane) {
-            continue;
+        if chosen.iter().all(|&j| !apart(pool[i], pool[j])) {
+            chosen.push(i);
         }
-        if taken.iter().any(|t| apart(t, c)) {
-            continue;
-        }
-        taken.push(c);
     }
+    // One improvement pass: drop one chosen task when two others fit in its place.
+    if 1 + chosen.len() < cap {
+        'swap: for pos in 0..chosen.len() {
+            let rest: Vec<usize> = chosen
+                .iter()
+                .enumerate()
+                .filter(|(p, _)| *p != pos)
+                .map(|(_, &j)| j)
+                .collect();
+            let free: Vec<usize> = (0..pool.len())
+                .filter(|i| !chosen.contains(i))
+                .filter(|&i| rest.iter().all(|&j| !apart(pool[i], pool[j])))
+                .collect();
+            for (x, &a) in free.iter().enumerate() {
+                for &b in &free[x + 1..] {
+                    if !apart(pool[a], pool[b]) {
+                        chosen = rest;
+                        chosen.push(a);
+                        chosen.push(b);
+                        break 'swap;
+                    }
+                }
+            }
+        }
+    }
+    let mut taken: Vec<&Candidate> = vec![first];
+    taken.extend(chosen.iter().map(|&i| pool[i]));
+    taken.sort_by_key(|c| (c.rank, c.id));
     taken.iter().map(|c| c.id).collect()
+}
+
+/// The waiting tasks a batch of `taken` passed over: left out of a batch of their lane because
+/// they conflict with a task it took (a task left out only for size or lane is not counted).
+pub fn passed_over_by(waiting: &[Candidate], taken: &[u64]) -> Vec<u64> {
+    let lane = waiting
+        .iter()
+        .find(|c| taken.contains(&c.id))
+        .map(|c| c.lane);
+    waiting
+        .iter()
+        .filter(|c| !taken.contains(&c.id) && Some(c.lane) == lane)
+        .filter(|c| waiting.iter().any(|t| taken.contains(&t.id) && apart(t, c)))
+        .map(|c| c.id)
+        .collect()
 }
 
 /// The tasks that wait for a batch of the other lane: for each, the first task ranked before it
@@ -558,6 +648,18 @@ pub fn bisect(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool) -> Bisect {
             }
             Bisect::Unclear
         }
+    }
+}
+
+/// The most runs of `red` that [`bisect`] makes over `n` tasks when exactly one of them is red
+/// alone (#2658). Each level asks the first half and then the second (two runs) and goes on
+/// with the larger half; a single task is asked once. Display only: the split search never reads
+/// it, and a red that needs several tasks can take more runs than this.
+pub fn bisect_bound(n: usize) -> usize {
+    match n {
+        0 => 0,
+        1 => 1,
+        _ => 2 + bisect_bound(n.div_ceil(2)),
     }
 }
 
@@ -1034,7 +1136,92 @@ mod tests {
             apart_from: BTreeSet::new(),
             predicted_apart: BTreeSet::new(),
             lane: Lane::Rust,
+            passed_over: 0,
         }
+    }
+
+    fn star(first: u64) -> Vec<Candidate> {
+        // Task 1 conflicts with 2-9; `first` ranks first.
+        (1..=9)
+            .map(|id| {
+                let mut c = cand(id, if id == first { 0 } else { id }, 0);
+                if id >= 2 {
+                    c.apart_from.insert(1);
+                }
+                c
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_star_graph_ranked_at_a_leaf_takes_every_leaf() {
+        assert_eq!(select(&star(2), 0), vec![2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn a_star_graph_ranked_at_the_centre_takes_the_centre_alone() {
+        assert_eq!(select(&star(1), 0), vec![1]);
+    }
+
+    #[test]
+    fn select_always_holds_the_top_ranked_task_and_keeps_max_size_and_lanes() {
+        let mut w = star(5);
+        assert!(select(&w, 3).contains(&5));
+        assert_eq!(select(&w, 3).len(), 3);
+        w[6].lane = Lane::Clients;
+        assert!(!select(&w, 0).contains(&7));
+    }
+
+    #[test]
+    fn a_task_passed_over_three_times_is_taken_first() {
+        let mut w = star(2);
+        w[0].passed_over = MAX_PASSED_OVER;
+        assert_eq!(select(&w, 0), vec![1]);
+        w[0].passed_over = MAX_PASSED_OVER - 1;
+        assert_eq!(select(&w, 0).len(), 8);
+        assert_eq!(passed_over_by(&w, &[2, 3]), vec![1]);
+    }
+
+    #[test]
+    fn one_swap_lets_two_in() {
+        // 1 first; 2 conflicts with 3 and 4; 3 and 4 do not conflict. Greedy by degree could
+        // take 2 only if it had the fewest conflicts; the result must hold 3 and 4.
+        let mut w: Vec<Candidate> = (1..=4).map(|i| cand(i, i, 0)).collect();
+        w[1].apart_from.extend([3, 4]);
+        assert_eq!(select(&w, 0), vec![1, 3, 4]);
+    }
+
+    fn listed(id: u64, files: &[&str], solo: bool) -> Candidate {
+        Candidate {
+            footprint: Footprint::new([], []).with_lists(files.iter().copied(), solo),
+            ..cand(id, id, 0)
+        }
+    }
+
+    #[test]
+    fn a_solo_task_forms_a_batch_of_its_own() {
+        assert!(deletes_most(10, 6) && !deletes_most(10, 5) && !deletes_most(0, 3));
+        let w = [
+            listed(1, &["a.rs"], false),
+            listed(2, &["b.rs"], true),
+            listed(3, &[], false),
+        ];
+        // The solo task is left out of a batch that has others, and takes none in.
+        assert_eq!(select(&w, 0), vec![1, 3]);
+        let mut first = [w[1].clone(), w[0].clone(), w[2].clone()];
+        first[0].rank = 0;
+        assert_eq!(select(&first, 0), vec![2]);
+        assert!(Footprint::default().union(&w[1].footprint).solo);
+    }
+
+    #[test]
+    fn tasks_touching_one_list_file_are_apart() {
+        let w = [
+            listed(1, &["lib.rs"], false),
+            listed(2, &["lib.rs"], false),
+            listed(3, &["main.rs"], false),
+        ];
+        assert_eq!(select(&w, 0), vec![1, 3]);
     }
 
     fn laned(id: u64, lane: Lane) -> Candidate {
@@ -1047,6 +1234,22 @@ mod tests {
             },
             ..cand(id, id, 0)
         }
+    }
+
+    #[test]
+    fn a_closed_window_forms_the_waiting_group_now() {
+        let w = [cand(1, 1, 100), cand(2, 2, 110), cand(3, 3, 120)];
+        let long = Duration::from_secs(600);
+        // Open: the group waits for the window to end.
+        assert!(matches!(
+            form_batch(&w, 130, long, 10, 1),
+            Formation::Wait(_)
+        ));
+        // Closed (a window of zero): the same members form at once.
+        assert_eq!(
+            form_batch(&w, 130, Duration::ZERO, 10, 1),
+            Formation::Form(vec![1, 2, 3])
+        );
     }
 
     #[test]
@@ -1167,6 +1370,7 @@ mod tests {
                 apart_from: BTreeSet::new(),
                 predicted_apart: BTreeSet::new(),
                 lane: Lane::Rust,
+                passed_over: 0,
             })
             .collect()
     }
@@ -1965,6 +2169,17 @@ mod tests {
             let bad = (bad % n) as u64;
             let ids: Vec<u64> = (0..n as u64).collect();
             prop_assert_eq!(bisect(&ids, &mut |s| s.contains(&bad)), Bisect::Culprit(bad));
+        }
+
+        // #2658: the runs of a bisect over one culprit never exceed the bound shown as "~K".
+        #[test]
+        fn bisect_never_runs_more_than_its_bound(n in 1usize..200, bad in 0usize..200) {
+            let bad = (bad % n) as u64;
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let mut runs = 0usize;
+            let found = bisect(&ids, &mut |s| { runs += 1; s.contains(&bad) });
+            prop_assert_eq!(found, Bisect::Culprit(bad));
+            prop_assert!(runs <= bisect_bound(n), "{} runs of a bound of {}", runs, bisect_bound(n));
         }
 
         // Whatever the history, the window stays between 1 and its cap and the batch

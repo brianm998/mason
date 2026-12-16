@@ -59,6 +59,10 @@ public struct NodeRow: Equatable, Sendable, Identifiable {
     public var dieC: Int?
     public var running = 0
     public var maxJobs = 0
+    /// The node's CPU ceiling for other work (`max_other_cpu_pct`, 1 to 100) and swap ceiling
+    /// (`max_swap_used_gb`, 0 to 100000; 0 = not checked), as the coordinator sends them. 0 = not told.
+    public var maxOtherCpuPct = 0
+    public var maxSwapUsedGb = -1
     /// Where this node's update to the coordinator's runtime stands: "up to date", "building for arm64",
     /// "installed; taking over now, 2 running jobs carry on", "failed (…)", "will update when it returns". Empty when unknown.
     public var update = ""
@@ -80,6 +84,25 @@ public struct NodeRow: Equatable, Sendable, Identifiable {
         let jobs = v["jobs"] as? [String: Any]
         running = (jobs?["running"] as? NSNumber)?.intValue ?? 0
         maxJobs = (jobs?["max"] as? NSNumber)?.intValue ?? 0
+        let settings = v["settings"] as? [String: Any]
+        maxOtherCpuPct = (settings?["max_other_cpu_pct"] as? NSNumber)?.intValue ?? 0
+        maxSwapUsedGb = (settings?["max_swap_used_gb"] as? NSNumber)?.intValue ?? -1
+    }
+
+    /// The ranges `daemon.toml` allows for the ceilings.
+    public static let cpuRange = 1...100
+    public static let swapRange = 0...100_000
+
+    /// Whether the card offers the ceilings: a paired node that sent its settings.
+    public var canSetCeilings: Bool { paired && maxOtherCpuPct > 0 }
+
+    /// "2 of 2": the jobs running out of the limit, for the card's corner.
+    public var jobsOfLimit: String { "\(running) of \(maxJobs)" }
+
+    /// A node's row for a host card, or `nil` for this Mac, GitHub and anything not paired.
+    public static func forHost(_ h: HostView, in s: NodesSnapshot?) -> NodeRow? {
+        guard h.kind == "node" else { return nil }
+        return s?.nodes.first { $0.name == h.name && $0.paired }
     }
 
     /// A paired node whose runtime is not the coordinator's and is not already on its way: the row
@@ -181,6 +204,21 @@ extension MonitorModel {
         raw("POST", "/nodes/settings", json: body, id: "node-max-jobs:\(name)")
     }
 
+    /// Change one of a node's ceilings (`POST /nodes/settings`): `max_other_cpu_pct` or `max_swap_used_gb`.
+    /// A value outside the range `daemon.toml` allows is not sent.
+    public func setNodeCeiling(_ name: String, key: String, _ n: Int) {
+        let range: ClosedRange<Int>
+        switch key {
+        case "max_other_cpu_pct": range = NodeRow.cpuRange
+        case "max_swap_used_gb": range = NodeRow.swapRange
+        default: return
+        }
+        guard range.contains(n) else { return }
+        let data = try? JSONSerialization.data(withJSONObject: ["name": name, key: n] as [String: Any], options: [.sortedKeys])
+        let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        raw("POST", "/nodes/settings", json: body, id: "node-setting:\(name)")
+    }
+
     /// One step of the control: `delta` jobs more or fewer than the node takes now.
     public func stepNodeMaxJobs(_ name: String, by delta: Int) {
         guard let row = nodes?.nodes.first(where: { $0.name == name }),
@@ -190,7 +228,7 @@ extension MonitorModel {
 
     /// What the daemon said to a change of a node's limit: the note of the reply, or its refusal.
     func nodeJobsAnswered(_ r: Mason_V1_CommandResult) {
-        let name = String(r.id.dropFirst("node-max-jobs:".count))
+        let name = String(r.id.drop(while: { $0 != ":" }).dropFirst())
         if r.ok {
             let v = (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any]
             let note = v?["note"] as? String

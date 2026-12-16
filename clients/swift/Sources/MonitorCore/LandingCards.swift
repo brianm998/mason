@@ -142,6 +142,8 @@ public enum LandingCards {
         public let size: String
         public let why: String
         public let starts: String
+        /// The daemon offers Close window on this group (the first, still in its window).
+        public let canCloseWindow: Bool
     }
 
     /// "Next batch" for the first group, "Then" for the rest.
@@ -156,7 +158,7 @@ public enum LandingCards {
                 heading: i == 0 ? "Next batch" : "Then", ordinal: g.ordinal, tasks: g.tasks,
                 size: "\(n) task\(n == 1 ? "" : "s")",
                 why: g.endsText.isEmpty ? g.ends : g.endsText,
-                starts: i == 0 ? g.starts : "")
+                starts: i == 0 ? g.starts : "", canCloseWindow: g.canCloseWindow)
         }
     }
 

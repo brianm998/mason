@@ -26,9 +26,9 @@ cleanup() {
 trap cleanup EXIT
 # The daemons here must not act on what else the machine is doing (run-exit-scripts.sh does the
 # same): on a busy runner the compile gate held a landing's re-test and step 4 timed out.
-[ -n "${MASON_CPU_FILE:-}" ] || { echo 0 > "$root/cpu"; export MASON_CPU_FILE="$root/cpu"; }
+[ -n "${MASON_TEST_CONFIG:-}" ] || { echo 0 > "$root/cpu"; printf 'cpu_file=%s\n' "$root/cpu" > "$root/test-config"; export MASON_TEST_CONFIG="$root/test-config"; }
 
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 echo "== 1. the Compose project builds and its tests pass"
 # The exit status is kept: a failing Gradle run fails this step, and names its failing testcases.

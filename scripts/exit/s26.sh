@@ -30,7 +30,7 @@ stop_daemon() {
 cleanup() { stop_daemon; rm -rf "$root"; }
 trap cleanup EXIT
 
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 fail() { echo "FAIL: $*" >&2; [ -f "${LOG:-/nonexistent}" ] && tail -20 "$LOG" >&2; exit 1; }
 git_id=(-c user.name=t -c user.email=t@t)
