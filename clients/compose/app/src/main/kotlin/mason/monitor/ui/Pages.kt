@@ -268,10 +268,7 @@ fun SessionStepper(model: MonitorModel) {
     val limit = model.home?.sessions_limit ?: 0
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
         modifier = Modifier.testTag("sessions")) {
-        Text("Sessions (all projects): $used of", style = theme.body())
-        Pill("−", modifier = Modifier.testTag("sessions:decrease")) { model.setSessionLimit(if (limit > 0) limit - 1 else 0) }
-        Text("$limit", style = theme.body(FontWeight.SemiBold))
-        Pill("+", modifier = Modifier.testTag("sessions:increase")) { model.setSessionLimit(limit + 1) }
+        NumberEntry(limit, 0..1000, "sessions", before = "Sessions (all projects): $used of") { model.setSessionLimit(it) }
     }
 }
 
@@ -285,10 +282,7 @@ fun RunnerLimitRows(model: MonitorModel, p: mason.v1.RunnerPool) {
     val theme = LocalTheme.current
     Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.testTag("runners:${p.name}")) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-            Text(RunnerLimit.head(p), style = theme.body())
-            Pill("−", enabled = RunnerLimit.canDecrease(p), modifier = Modifier.testTag("${p.name}:decrease")) { model.stepRunnerLimit(p.name, -1) }
-            Text("${p.limit}", style = theme.body(FontWeight.SemiBold))
-            Pill("+", enabled = RunnerLimit.canIncrease(p), modifier = Modifier.testTag("${p.name}:increase")) { model.stepRunnerLimit(p.name, 1) }
+            NumberEntry(p.limit.toInt(), 0..p.ceiling.toInt(), p.name, before = RunnerLimit.head(p)) { model.setRunnerLimit(p.name, it) }
         }
         Text(RunnerLimit.detail(p), style = theme.body(color = theme.muted))
         RunnerLimit.notes(p).forEach { Text(it, style = theme.body(color = theme.muted)) }
@@ -309,28 +303,18 @@ fun CompilationSection(model: MonitorModel, c: Compilation, open: (() -> Unit)? 
     Section("Compilation (all projects)", open = open) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
             modifier = Modifier.testTag("compile")) {
-            Text("Compiling: ${c.used} of at most", style = theme.body())
-            Pill("−", modifier = Modifier.testTag("compile:decrease")) { model.setCompileLimit(if (c.limit > 1) c.limit - 1 else 1) }
-            Text("${c.limit}", style = theme.body(FontWeight.SemiBold))
-            Pill("+", modifier = Modifier.testTag("compile:increase")) { model.setCompileLimit(c.limit + 1) }
+            NumberEntry(c.limit.toInt(), 1..10_000, "compile", before = "Compiling: ${c.used} of at most") { model.setCompileLimit(it) }
             Text(c.cpuLine, style = theme.body(color = theme.muted))
             c.policyLine?.let { Text(it, style = theme.body(color = theme.muted)) }
         }
         model.runnerPools.forEach { p -> RunnerLimitRows(model, p) }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
             modifier = Modifier.testTag("compile:cpu")) {
-            Text("Start another compile below", style = theme.body())
-            Pill("−", modifier = Modifier.testTag("compile:cpu:decrease")) { model.setCompileCpuGate(c.cpu_max_pct - 5) }
-            Text("${c.cpu_max_pct}% CPU", style = theme.body(FontWeight.SemiBold))
-            Pill("+", modifier = Modifier.testTag("compile:cpu:increase")) { model.setCompileCpuGate(c.cpu_max_pct + 5) }
+            NumberEntry(c.cpu_max_pct.toInt(), MonitorModel.CPU_GATE_MIN..MonitorModel.CPU_GATE_MAX, "compile:cpu", before = "Start another compile below", unit = "%", after = "CPU", step = 5) { model.setCompileCpuGate(it) }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
             modifier = Modifier.testTag("compile:settle")) {
-            Text("and wait", style = theme.body())
-            Pill("−", modifier = Modifier.testTag("compile:settle:decrease")) { model.setCompileSettle(c.settle_s - 5) }
-            Text("${c.settle_s} s", style = theme.body(FontWeight.SemiBold))
-            Pill("+", modifier = Modifier.testTag("compile:settle:increase")) { model.setCompileSettle(c.settle_s + 5) }
-            Text("after the last one started", style = theme.body())
+            NumberEntry(c.settle_s.toInt(), 0..MonitorModel.SETTLE_MAX, "compile:settle", before = "and wait", unit = " s", after = "after the last one started", step = 5) { model.setCompileSettle(it) }
         }
         model.lastResult?.let {
             Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("compile:refused"))
@@ -1047,7 +1031,8 @@ fun SettingsPage(model: MonitorModel) {
     val theme = LocalTheme.current
     Scrolling(model) {
         Text("Settings", style = theme.title())
-        model.settingsNotice?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("settings:notice")) }
+        // Always drawn, so a save clearing and then setting the notice never moves what is below.
+        Text(model.settingsNotice ?: " ", style = theme.body(color = theme.muted), modifier = Modifier.heightIn(min = 20.dp).testTag("settings:notice"))
         Section("Pipeline review") {
             val r = model.reviewSettings
             if (r == null) Text("Loading the pipeline review.", style = theme.body(color = theme.muted))
@@ -1065,8 +1050,8 @@ fun SettingsPage(model: MonitorModel) {
                 SettingsSnapshot.INTROSPECTION_KEYS.forEach { k ->
                     SettingChoice(k, "settings:introspection:$k", s.introspection[k] ?: "proposed") { model.changeProjectSetting(SettingsPayload.introspection(k, it)) }
                 }
-                SettingStepper("At most ${s.perTask} per task", s.perTask, 1, 50, "settings:per_task") { model.changeProjectSetting(SettingsPayload.cap("per_task", it)) }
-                SettingStepper("At most ${s.perDay} per day", s.perDay, 1, 500, "settings:per_day") { model.changeProjectSetting(SettingsPayload.cap("per_day", it)) }
+                NumberEntry(s.perTask, 1..50, "settings:per_task", before = "At most", after = "per task", answers = model.settingsAnswers) { model.changeProjectSetting(SettingsPayload.cap("per_task", it)) }
+                NumberEntry(s.perDay, 1..500, "settings:per_day", before = "At most", after = "per day", answers = model.settingsAnswers) { model.changeProjectSetting(SettingsPayload.cap("per_day", it)) }
             }
             Section("Recurring jobs") {
                 if (s.schedules.isEmpty()) Text("None. Add one to the project file.", style = theme.body(color = theme.muted))
@@ -1077,7 +1062,7 @@ fun SettingsPage(model: MonitorModel) {
                 if (t == null) {
                     Text("No tracker is configured for this project.", style = theme.body(color = theme.muted))
                 } else {
-                    SettingStepper("Look every ${t.intervalS} s", t.intervalS, 5, 3600, "settings:tracker:interval_s", step = 5) { model.changeProjectSetting(SettingsPayload.tracker("interval_s", it)) }
+                    NumberEntry(t.intervalS, 5..3600, "settings:tracker:interval_s", before = "Look every", unit = " s", step = 5, answers = model.settingsAnswers) { model.changeProjectSetting(SettingsPayload.tracker("interval_s", it)) }
                     SettingChoice("import as", "settings:tracker:import_as", t.importAs) { model.changeProjectSetting(SettingsPayload.tracker("import_as", it)) }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         androidx.compose.material3.Checkbox(
@@ -1163,7 +1148,7 @@ internal fun ReviewSectionBody(model: MonitorModel, review: ReviewSettings, chan
             ) { Text(label) }
         }
     }
-    SettingStepper(review.everyText, review.everyDays, 1, 30, "settings:review:every") { change(SettingsPayload.reviewEvery(it)) }
+    NumberEntry(review.everyDays, 1..30, "settings:review:every", before = "Every", after = if (review.everyDays == 1) "day" else "days", enabled = review.enabled, answers = model.settingsAnswers) { change(SettingsPayload.reviewEvery(it)) }
     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
         ReviewSettings.PRESETS.forEach { (name, days) ->
             androidx.compose.material3.TextButton(
@@ -1221,19 +1206,9 @@ internal fun SettingChoice(
     }
 }
 
-@Composable
-private fun SettingStepper(label: String, value: Int, min: Int, max: Int, tag: String, step: Int = 1, set: (Int) -> Unit) {
-    val theme = LocalTheme.current
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-        Text(label, style = theme.body())
-        androidx.compose.material3.TextButton(onClick = { set((value - step).coerceAtLeast(min)) }, modifier = Modifier.testTag("$tag:less")) { Text("-") }
-        androidx.compose.material3.TextButton(onClick = { set((value + step).coerceAtMost(max)) }, modifier = Modifier.testTag("$tag:more")) { Text("+") }
-    }
-}
-
 /** Work in progress (#2839): the project's in-flight cap and what it counts. */
 @Composable
-private fun InFlightBody(model: MonitorModel, f: SettingsSnapshot.InFlight?) {
+internal fun InFlightBody(model: MonitorModel, f: SettingsSnapshot.InFlight?) {
     val theme = LocalTheme.current
     if (f == null) {
         Text("This daemon does not report the in-flight cap.", style = theme.body(color = theme.muted))
@@ -1249,7 +1224,7 @@ private fun InFlightBody(model: MonitorModel, f: SettingsSnapshot.InFlight?) {
         Text("No cap", style = theme.body())
     }
     if (f.cap != null) {
-        SettingStepper("At most $n tasks in flight", n, 1, 200, "settings:in-flight:cap") { model.changeProjectSetting(SettingsPayload.inFlightCap(it)) }
+        NumberEntry(n, 1..200, "settings:in-flight:cap", before = "At most", after = "tasks in flight", answers = model.settingsAnswers) { model.changeProjectSetting(SettingsPayload.inFlightCap(it)) }
     }
     Text(f.line, style = theme.body(color = theme.muted), modifier = Modifier.testTag("settings:in-flight:line"))
 }

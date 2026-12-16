@@ -89,6 +89,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var settings by mutableStateOf<SettingsSnapshot?>(null)
     var notifySettings by mutableStateOf<NotifySettings?>(null)
     var settingsNotice by mutableStateOf<String?>(null)
+    /** Counts the answers to settings saves, so a control showing a pending number drops it when its save is refused. */
+    var settingsAnswers by mutableStateOf(0)
     /** The release settings sheet (the gear on a configured project, #1703) is showing. */
     var releaseSettingsOpen by mutableStateOf(false)
     /** The preview of the trigger change the sheet asked for (a unified diff), and the answer to a confirmed one. */
@@ -1876,6 +1878,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             if (r.id == "review" && r.ok) reviewSettings = ReviewSettings.parse(r.json)
             // The answer to a change is the review as it stands; a refusal asks for it again.
             if (r.id == "review-save") {
+                settingsAnswers++
                 if (r.ok) reviewSettings = ReviewSettings.parse(r.json) else raw("GET", "/review", id = "review")
             }
             if (r.id == "review-run" && r.ok) raw("GET", "/review", id = "review")
@@ -1894,6 +1897,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             }
             if (r.id in SETTINGS_RESULTS) {
                 settingsNotice = if (r.ok) SettingsPayload.done(r.id) else r.error
+                settingsAnswers++
                 if (r.ok && (r.id == "settings-save" || r.id == "notify-save")) loadSettings()
                 if (r.ok && r.id == "remote-save") raw("GET", "/remote", id = "remote")
             }
