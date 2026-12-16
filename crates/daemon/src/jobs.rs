@@ -2279,16 +2279,42 @@ fn run_shell_env(
     timeout: Duration,
     env: &[(String, String)],
 ) -> (bool, String) {
+    match run_group(cmd, cwd, timeout, env) {
+        Ok((ok, text, _)) => (ok, tail(&text, 40)),
+        Err(e) => (false, e),
+    }
+}
+
+/// Like [`run_shell`], but returns the whole capture (the last `TAIL_WINDOW` bytes) and
+/// reports a timeout as an error. The command runs in its own process group and the group is
+/// killed on timeout, so nothing it started outlives the call.
+pub fn run_shell_full(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Result<(bool, String), String> {
+    match run_group(cmd, cwd, timeout, env)? {
+        (_, _, true) => Err(format!("timed out after {}s", timeout.as_secs())),
+        (ok, text, false) => Ok((ok, text)),
+    }
+}
+
+/// Run `cmd` as a process group leader; kill the group at `timeout`. `(exited 0, output,
+/// timed out)`.
+fn run_group(
+    cmd: &str,
+    cwd: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Result<(bool, String, bool), String> {
     let out = tempfile_path();
     let file = match std::fs::File::create(&out) {
         Ok(f) => f,
-        Err(e) => return (false, format!("cannot capture output: {e}")),
+        Err(e) => return Err(format!("cannot capture output: {e}")),
     };
     let err = file.try_clone();
-    let mut command = match mason_platform::shell::shell_command(cmd) {
-        Ok(c) => c,
-        Err(e) => return (false, e),
-    };
+    let mut command = mason_platform::shell::shell_command(cmd)?;
     command
         .current_dir(cwd)
         .envs(env.iter().map(|(k, v)| (k, v)))
@@ -2297,9 +2323,11 @@ fn run_shell_env(
         .stderr(err.map_or_else(|_| Stdio::null(), Stdio::from));
     let child = mason_platform::process::spawn_group(&mut command);
     let Ok(mut child) = child else {
-        return (false, "could not start the command".into());
+        let _ = std::fs::remove_file(&out);
+        return Err("could not start the command".into());
     };
     let end = Instant::now() + timeout;
+    let mut timed_out = false;
     let ok = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st.success(),
@@ -2309,6 +2337,7 @@ fn run_shell_env(
                     mason_platform::process::Signal::Kill,
                 );
                 let _ = child.wait();
+                timed_out = true;
                 break false;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
@@ -2317,7 +2346,7 @@ fn run_shell_env(
     };
     let text = read_tail_lossy(&out).unwrap_or_default();
     let _ = std::fs::remove_file(&out);
-    (ok, tail(&text, 40))
+    Ok((ok, text, timed_out))
 }
 
 fn tempfile_path() -> PathBuf {
@@ -11078,6 +11107,45 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!left, "the command outlived its stopped run");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_shell_full_kills_the_whole_group_on_timeout() {
+        let dir = std::env::temp_dir().join(format!("mason-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = "sleep 1000 & echo $! > pidfile; wait";
+        let r = run_shell_full(cmd, &dir, Duration::from_secs(3), &[]);
+        assert!(r.is_err(), "{r:?}");
+        let pid: i32 = std::fs::read_to_string(dir.join("pidfile"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive =
+            |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let t0 = Instant::now();
+        while alive(pid) && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let left = alive(pid);
+        if left {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!left, "the background child outlived the timeout");
+    }
+
+    #[test]
+    fn run_shell_full_returns_the_whole_output() {
+        let dir = std::env::temp_dir();
+        let (ok, text) =
+            run_shell_full("seq 1 100; exit 3", &dir, Duration::from_secs(60), &[]).unwrap();
+        assert!(!ok);
+        assert_eq!(text.lines().count(), 100);
     }
 
     #[test]

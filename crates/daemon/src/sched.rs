@@ -2423,9 +2423,16 @@ impl Broker {
                     *locked = true;
                     false
                 } else {
-                    // Not yet locked is a grace period; locked once and now
-                    // free is the kernel saying the holder is gone.
-                    *locked || granted_at.is_none_or(|g| g.elapsed() > Duration::from_secs(5))
+                    // Locked once and now free is the kernel saying the holder is
+                    // gone. Not yet locked: with a known pid the client is gone only
+                    // when its process is (a stalled machine must not cost a healthy
+                    // client its grant); with no pid there is a grace period.
+                    *locked
+                        || if *pid > 0 {
+                            !mason_step_host::registry::pid_alive(*pid)
+                        } else {
+                            granted_at.is_none_or(|g| g.elapsed() > Duration::from_secs(5))
+                        }
                 }
             } else {
                 let _ = opened;
@@ -5996,10 +6003,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (b, first, second) = waiting_broker(dir.path());
         b.lease_set_task(first, TaskId(669));
-        b.lease_set_pid(first, 4242);
+        // A live client: an unlocked grant is judged by its pid, not a clock.
+        let pid = std::process::id();
+        b.lease_set_pid(first, pid);
         let closed = b.close_task_leases(TaskId(669));
         assert_eq!(closed.len(), 1);
-        assert!(closed[0].held && closed[0].pid == 4242 && closed[0].id == first);
+        assert!(closed[0].held && closed[0].pid == pid && closed[0].id == first);
         assert!(b.lease_holds(first));
         assert!(matches!(b.lease_poll(second), LeaseState::Waiting { .. }));
         // Once the command has been stopped the caller closes it, and the waiter is granted.
@@ -8130,6 +8139,43 @@ pub(crate) mod tests {
             "a retry is harmless"
         );
         assert!(lock(&b.st).ledger.holds(job));
+    }
+
+    /// Whether lease `id` still holds after a full pass, with its grant `long_ago` and the
+    /// marker never locked, when the client's pid is `pid`.
+    fn held_after_pass(pid: u32) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let b = compile_broker(dir.path(), 2);
+        let one = BTreeMap::from([("compile".to_string(), 1)]);
+        let id = b.lease_open("run", &one);
+        b.lease_set_pid(id, pid);
+        {
+            let mut st = lock(&b.st);
+            assert!(st.ledger.holds(id));
+            let far = Instant::now()
+                .checked_sub(Duration::from_secs(3600))
+                .unwrap_or_else(Instant::now);
+            if let Some(Meta::External { granted_at, .. }) = st.meta.get_mut(&id) {
+                *granted_at = Some(far);
+            }
+        }
+        drop(b.pass(lock(&b.st)));
+        let held = lock(&b.st).ledger.holds(id);
+        drop(b);
+        held
+    }
+
+    #[test]
+    fn an_unlocked_grant_is_judged_by_its_clients_pid() {
+        assert!(
+            held_after_pass(std::process::id()),
+            "a live client keeps its grant however long it takes to lock"
+        );
+        assert!(!held_after_pass(0), "no pid: the grace period applies");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        assert!(!held_after_pass(pid), "a dead client loses its grant");
     }
 }
 
