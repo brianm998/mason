@@ -3830,10 +3830,19 @@ fn run_on_base(
         if ran.stop != Stop::No {
             return None;
         }
+        // A run that was cut off (stalled, timed out, runner limit) or has no results file
+        // reached an unknown part of the suite: no answer, never cached as develop's truth.
+        if !base_run_usable(suite, &ran, &wt) {
+            return None;
+        }
         let j = judge_ran_with(suite, &ran, &wt, who.plugin_parser(suite).as_deref());
         // A base run that could not reach the network says nothing about the base.
         if network_failed_run(&ran, &j.output).is_some() {
             who.d.net.note(now_ms(), who.task.map_or(0, |t| t.0 .0));
+            return None;
+        }
+        // Tests that starved for a test world say nothing about the base either.
+        if !j.results.starved.is_empty() {
             return None;
         }
         let failed = j.results.failed_names();
@@ -3849,6 +3858,15 @@ fn run_on_base(
         git::remove_worktree(c_repo, &wt);
     }
     outcome
+}
+
+/// Whether a run at the base finished and left its results file (when the suite names one).
+fn base_run_usable(suite: &Suite, ran: &Ran, wt: &Path) -> bool {
+    run_finished(ran)
+        && suite
+            .results_file
+            .as_ref()
+            .is_none_or(|f| read_results(wt, f).is_ok())
 }
 
 /// What develop says of the tests that stayed red on the task's tree.
@@ -7990,9 +8008,43 @@ fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         &mut on_wait,
                     );
                 }
+                // Scripts that never started (`not run: out of time`) are unfinished, not red:
+                // run the suite again, which runs only those not yet run for this tree, while
+                // each pass reaches more of them (as landing does, #2492).
+                let mut left: Option<usize> = None;
+                let mut passes = 0;
+                while let SuiteRun::Product { failing, .. } = &ran {
+                    let before = unrun_only(failing);
+                    if before == 0
+                        || passes >= MAX_CONTINUE_PASSES
+                        || left.is_some_and(|l| before >= l)
+                    {
+                        break;
+                    }
+                    passes += 1;
+                    left = Some(before);
+                    let mut again = runner.clone();
+                    again.id_prefix.push_str(&format!("c{passes}"));
+                    ran = run_suite(
+                        &again,
+                        &c.project.path,
+                        &lock,
+                        &c.def,
+                        run_suite_def,
+                        &c.wt,
+                        &tree,
+                        &mut on_wait,
+                    );
+                }
                 ran
             }
         };
+        // Still unrun after the continue passes: no result (infrastructure), never a red round.
+        if let SuiteRun::Product { failing, .. } = &ran {
+            if unrun_only(failing) > 0 {
+                return c.fail_cause(FailCause::CheckNoResult, unrun_reason(&name, failing));
+            }
+        }
         let red = matches!(ran, SuiteRun::Product { .. });
         if runs_here && (first_ms.is_some() || red) {
             // The slot time not spent on the rest: its expected time, when that is known.
@@ -11916,6 +11968,26 @@ fn split_unrun_names(failing: &[String]) -> (Vec<String>, Vec<String>) {
         .partition(|n| crate::exhausted::ran(n))
 }
 
+/// How many entries a red suite lists, when every one of them never started (`not run: ...`);
+/// 0 when there is none, or when any entry did run and fail (a real red).
+fn unrun_only(failing: &[String]) -> usize {
+    let (_, not_run) = split_unrun_names(failing);
+    if not_run.len() == failing.len() {
+        not_run.len()
+    } else {
+        0
+    }
+}
+
+/// The reason of a step ended by scripts that never ran, even after the continue passes.
+fn unrun_reason(suite: &str, failing: &[String]) -> String {
+    format!(
+        "suite `{suite}` did not finish: {} script(s) never started ({}); no result, not a red round",
+        failing.len(),
+        failing.join(", ")
+    )
+}
+
 /// Where the whole log of a suite's cut-off run is kept for the rerun (decision 2463).
 pub fn cut_log_path(log_dir: &Path, id_prefix: &str, suite: &str) -> PathBuf {
     log_dir.join(format!("{id_prefix}-cut-{suite}.log"))
@@ -15276,5 +15348,54 @@ mod infra_no_result_tests {
     fn a_rerun_that_did_not_run_is_not_a_list_of_failures() {
         assert_ne!(Rerun::Infra("x".into()), Rerun::Ran(vec![]));
         assert_ne!(Rerun::Infra("x".into()), Rerun::Unclear);
+    }
+}
+
+#[cfg(test)]
+mod unfinished_base_run_tests {
+    use super::*;
+
+    fn ran(timed_out: bool, stalled: bool) -> Ran {
+        Ran {
+            code: 0,
+            signal: 0,
+            output: String::new(),
+            stop: Stop::No,
+            timed_out,
+            stalled: stalled.then(|| "stalled".to_string()),
+            ran_ms: None,
+            narrowed: false,
+            resumed: None,
+            ran_on: None,
+            step: None,
+        }
+    }
+
+    #[test]
+    fn a_stalled_or_timed_out_base_run_is_not_usable() {
+        let s = Suite::new("x", "x", mason_testing::ParserKind::Regex);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(base_run_usable(&s, &ran(false, false), dir.path()));
+        assert!(!base_run_usable(&s, &ran(true, false), dir.path()));
+        assert!(!base_run_usable(&s, &ran(false, true), dir.path()));
+    }
+
+    #[test]
+    fn a_base_run_without_its_results_file_is_not_usable() {
+        let mut s = Suite::new("x", "x", mason_testing::ParserKind::Regex);
+        s.results_file = Some("results.txt".into());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!base_run_usable(&s, &ran(false, false), dir.path()));
+        std::fs::write(dir.path().join("results.txt"), "PASS a\n").unwrap();
+        assert!(base_run_usable(&s, &ran(false, false), dir.path()));
+    }
+
+    #[test]
+    fn only_never_started_scripts_end_a_step_as_no_result() {
+        let n = "s5 (not run: out of time; run the check again to continue)".to_string();
+        assert_eq!(unrun_only(&[n.clone(), n.clone()]), 2);
+        assert_eq!(unrun_only(&[n.clone(), "a::b".to_string()]), 0);
+        assert_eq!(unrun_only(&[]), 0);
+        assert!(unrun_reason("exit-scripts", &[n]).contains("not a red round"));
     }
 }

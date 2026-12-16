@@ -185,7 +185,15 @@ fn profile(
             if ran.stop != Stop::No {
                 return None;
             }
+            // A cut-off run, a missing results file or starved tests are no verdict on the
+            // base: never stored, so a load problem is not taken for a red develop.
+            if !super::base_run_usable(suite, &ran, &wt) {
+                return None;
+            }
             let j = judge_ran(suite, &ran, &wt);
+            if !j.results.starved.is_empty() {
+                return None;
+            }
             let (vacuous, red) = match &j.verdict {
                 Verdict::Green => (false, false),
                 Verdict::Vacuous { .. } => (true, false),
@@ -456,10 +464,12 @@ pub(super) fn gate(
         if tip == seen {
             continue;
         }
-        seen = tip.clone();
+        // No profile (no device, a fetch error, an unfinished run): the tip is not marked seen,
+        // so the next poll tries it again.
         let Some(p) = profile(c, who, lock, suite, &tip) else {
             continue;
         };
+        seen = tip.clone();
         if side(&p).green() {
             end(waiting);
             let _ = d.store.clear_base_red(c.task.0);
