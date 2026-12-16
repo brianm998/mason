@@ -1137,6 +1137,39 @@ fn check_head_unmoved(c: &Ctx, head: &str) -> Option<Verdict> {
 
 /// The landing queue's clock, in seconds. It starts far from zero so that a task first
 /// submitted before this daemon started can have a `ready_at` before the daemon's start.
+/// The commit a lint tier ran clean on: every one of its suites ran to a pass (a skipped or
+/// stopped suite proves nothing) and the tier had suites at all (R9).
+fn lint_clean_sha(green: bool, clean: usize, total: usize, sha: Option<String>) -> Option<String> {
+    if green && total > 0 && clean == total {
+        sha
+    } else {
+        None
+    }
+}
+
+/// The statuses to post on `head` before it is pushed to the base. A status belongs to a sha,
+/// so it is posted only when the move is a fast-forward to the commit the tier ran on:
+/// `mason/lint` where the lint tier ran clean on `head`, `mason/windows-check` where that
+/// suite passed on it (R9).
+fn lint_status_plan(
+    head: &str,
+    fast_forward: bool,
+    lint_clean_at: Option<&str>,
+    windows_clean_at: Option<&str>,
+) -> Vec<&'static str> {
+    let mut out = vec![];
+    if !fast_forward || head.is_empty() {
+        return out;
+    }
+    if lint_clean_at == Some(head) {
+        out.push("mason/lint");
+    }
+    if windows_clean_at == Some(head) {
+        out.push("mason/windows-check");
+    }
+    out
+}
+
 fn landing_clock(d: &Daemon) -> u64 {
     const BIAS_S: u64 = 1 << 32;
     BIAS_S + d.started.elapsed().as_secs()
@@ -3514,6 +3547,8 @@ fn run_batch(
                     pin_cut: std::sync::atomic::AtomicBool::new(false),
                     lint_files: Mutex::new(vec![]),
                     lint_where: Mutex::new(String::new()),
+                    lint_clean_at: Mutex::new(None),
+                    windows_clean_at: Mutex::new(None),
                     lint_text: Mutex::new(String::new()),
                     host,
                     pr: Mutex::new(None),
@@ -3801,6 +3836,11 @@ struct Runner {
     /// The `file:line` places of the last red lint, as ` (at a.rs:1)`: a task parked for a
     /// lint red is told where to look.
     lint_where: Mutex<String>,
+    /// The commit the lint tier last ran clean on, every suite of it run to the end (R9): what
+    /// `mason/lint` may be posted for.
+    lint_clean_at: Mutex<Option<String>>,
+    /// The commit the `windows-check` suite last passed on in this batch's verification.
+    windows_clean_at: Mutex<Option<String>>,
     /// The whole output of the last red lint or build, for blaming a compile error by its cause.
     lint_text: Mutex<String>,
     host: Option<Arc<dyn GitHostAdapter>>,
@@ -4607,6 +4647,10 @@ impl Runner {
                 now.at_ms = crate::daemon::now_ms();
                 crate::batch_progress::set_promote(batch_id, now);
                 self.note(StepId::Promoting, "pushing", None);
+                // The commit pushed is the verified head itself: a fast-forward (R9).
+                if let Ok(head) = git::rev_parse(&int_wt, "HEAD") {
+                    self.post_landing_statuses(&head, true);
+                }
             }
             self.point(s)
         };
@@ -5210,6 +5254,14 @@ impl Runner {
                 ),
             };
             red_tests::record(&d.store, batch_id, &vr.test_report, TestRun::Round);
+            *self
+                .windows_clean_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = vr
+                .green
+                .then(|| vr.passed.contains_key("windows-check"))
+                .filter(|ran| *ran)
+                .and_then(|_| git::rev_parse(&int_wt, "HEAD").ok());
             if d.is_shutting_down() {
                 return;
             }
@@ -9010,6 +9062,8 @@ impl Runner {
             return out;
         };
         self.step(StepId::Lint);
+        *self.lint_clean_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut clean = 0usize;
         let members = self.members(def);
         for (k, name) in tier.suites.iter().enumerate() {
             self.suite_k_of_n(StepId::Lint, k + 1, tier.suites.len(), name);
@@ -9090,10 +9144,13 @@ impl Runner {
                     "{name}: not run to the end: {}",
                     o.stopped.unwrap_or_default()
                 )),
-                Ok(o) if o.passed => out.notes.push(format!(
-                    "{name}: clean ({ran_on}, {})",
-                    took(began.elapsed().as_secs())
-                )),
+                Ok(o) if o.passed => {
+                    clean += 1;
+                    out.notes.push(format!(
+                        "{name}: clean ({ran_on}, {})",
+                        took(began.elapsed().as_secs())
+                    ))
+                }
                 Ok(o) => {
                     out.green = false;
                     out.failed.insert(name.clone());
@@ -9118,7 +9175,43 @@ impl Runner {
                 }
             }
         }
+        *self.lint_clean_at.lock().unwrap_or_else(|e| e.into_inner()) = lint_clean_sha(
+            out.green,
+            clean,
+            tier.suites.len(),
+            git::rev_parse(wt, "HEAD").ok(),
+        );
         out
+    }
+
+    /// Post `mason/lint` (and `mason/windows-check`) as `success` on the commit about to be
+    /// pushed to the base, so the push's CI skips what this batch already ran (R9). Nothing is
+    /// posted unless a tier this batch ran itself on exactly that commit was green; a failed
+    /// post is logged and never stops the landing.
+    fn post_landing_statuses(&self, head: &str, fast_forward: bool) {
+        let Some(host) = &self.host else { return };
+        let lint = self
+            .lint_clean_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let windows = self
+            .windows_clean_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        for context in lint_status_plan(
+            head,
+            fast_forward,
+            lint.as_deref(),
+            windows.as_deref(),
+        ) {
+            let why = format!("batch #{batch}: this commit passed the landing {context} tier");
+            if let Err(e) = host.post_commit_status(head, context, "success", &why) {
+                tracing::warn!(batch, "could not post the {context} status on {head}: {}", e.detail);
+            }
+        }
     }
 
     /// The check after the base moved under a verified batch (P4): the lint tier and the build
@@ -15365,6 +15458,51 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lint_status_plan_posts_on_a_fast_forward_green_batch() {
+        let plan = super::lint_status_plan("aaa", true, Some("aaa"), None);
+        assert_eq!(plan, vec!["mason/lint"]);
+        // A lint that ran on an earlier commit (before a fold) is not this commit's.
+        assert!(super::lint_status_plan("bbb", true, Some("aaa"), None).is_empty());
+    }
+
+    #[test]
+    fn lint_status_plan_posts_nothing_on_a_merge_commit() {
+        assert!(super::lint_status_plan("aaa", false, Some("aaa"), Some("aaa")).is_empty());
+    }
+
+    #[test]
+    fn lint_status_plan_posts_nothing_on_a_red_lint() {
+        let sha = super::lint_clean_sha(false, 3, 3, Some("aaa".into()));
+        assert_eq!(sha, None);
+        assert!(super::lint_status_plan("aaa", true, sha.as_deref(), None).is_empty());
+    }
+
+    #[test]
+    fn lint_status_plan_posts_nothing_on_a_skipped_lint() {
+        // One of three suites was not run (forced, stopped): no verdict.
+        let sha = super::lint_clean_sha(true, 2, 3, Some("aaa".into()));
+        assert_eq!(sha, None);
+        // No lint tier at all.
+        assert_eq!(super::lint_clean_sha(true, 0, 0, Some("aaa".into())), None);
+        assert!(super::lint_status_plan("aaa", true, sha.as_deref(), None).is_empty());
+        assert_eq!(
+            super::lint_clean_sha(true, 3, 3, Some("aaa".into())).as_deref(),
+            Some("aaa")
+        );
+    }
+
+    #[test]
+    fn windows_check_status_only_when_that_suite_ran() {
+        let with = super::lint_status_plan("aaa", true, Some("aaa"), Some("aaa"));
+        assert_eq!(with, vec!["mason/lint", "mason/windows-check"]);
+        let without = super::lint_status_plan("aaa", true, Some("aaa"), None);
+        assert!(!without.contains(&"mason/windows-check"));
+        // Passed on another commit: not posted.
+        let other = super::lint_status_plan("aaa", true, Some("aaa"), Some("zzz"));
+        assert!(!other.contains(&"mason/windows-check"));
+    }
+
     use mason_landing::audit::Removal;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
