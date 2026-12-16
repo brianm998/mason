@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Disk space history (task 514) against a real `masond`: the free space of each volume is
-//! sampled from the file `MASON_DISK_FILE` names (one volume per line, `name gb_free gb_total`),
+//! sampled from the file the test config key `disk_file` names (one volume per line, `name gb_free gb_total`),
 //! served on `/disk/history` with each volume's name, and follows the file as it is rewritten.
 //! A project whose path is on a second volume adds that volume. The real disk is never read.
 
@@ -60,7 +60,7 @@ fn volumes_are_sampled_from_the_file_and_a_project_adds_one() {
     // The data dir is on no named volume, so on the first line's: `alpha`.
     std::fs::write(&file, "alpha 40 100\n").unwrap();
     let env = [
-        ("MASON_DISK_FILE", file.to_str().unwrap()),
+        ("TEST_CONFIG:disk_file", file.to_str().unwrap()),
         ("MASON_DISK_HISTORY_EVERY_MS", "50"),
     ];
     {

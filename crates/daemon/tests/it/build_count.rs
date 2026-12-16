@@ -64,6 +64,7 @@ fn a_checks_build_counts_its_compiling_lines_with_the_usual_total() {
         label: String::new(),
         place: None,
         global: false,
+        reuse_delivered: false,
     };
     let pr = CheckProgress {
         run,

@@ -49,6 +49,17 @@ pub struct SweepState {
     orphans_filed: HashSet<String>,
     /// Zombie children of this process and when each was first seen.
     zombies: std::collections::HashMap<u32, Instant>,
+    /// Canceled tasks whose branch was seen gone: not asked of git again (cleared on revive).
+    branch_gone: HashSet<TaskId>,
+}
+
+/// The expensive housekeeping (worktree scan, host archive, run refs) runs on every this-many
+/// passes; the missed-job and missed-admission checks run on each.
+const HOUSEKEEPING_EVERY: u64 = 5;
+
+/// Is this the pass that does the expensive housekeeping (the first, then every fifth)?
+fn housekeeping_pass(passes: u64) -> bool {
+    passes % HOUSEKEEPING_EVERY == 1
 }
 
 impl SweepState {
@@ -226,6 +237,13 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
         }
     }
 
+    // Branches remembered gone are forgotten once their task is no longer canceled.
+    st.branch_gone.retain(|id| {
+        w.tasks
+            .get(id)
+            .is_some_and(|t| t.state == State::Canceled && !t.cancel_keeps_branch)
+    });
+
     // 4. A cancelled task whose branch was to be deleted but is still there.
     for t in w
         .tasks
@@ -235,9 +253,14 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
         let Some(p) = d.project(t.project) else {
             continue;
         };
-        if git::branch_exists(&p.path, &p.branch(t.id.0))
-            && confirmed(&st, format!("branch:{}", t.id))
-        {
+        if st.branch_gone.contains(&t.id) {
+            continue;
+        }
+        if !git::branch_exists(&p.path, &p.branch(t.id.0)) {
+            st.branch_gone.insert(t.id);
+            continue;
+        }
+        if confirmed(&st, format!("branch:{}", t.id)) {
             d.record_bug(
                 "leftover_branch",
                 &format!(
@@ -257,12 +280,17 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
 
     // 4b2. Worktrees and build output nothing needs any more (s1145). Housekeeping: it files
     // nothing, and what it cannot remove it leaves for the next pass.
-    crate::worktrees::pass(d, crate::daemon::now_ms());
+    let housekeeping = housekeeping_pass(st.passes);
+    if housekeeping {
+        crate::worktrees::pass(d, crate::daemon::now_ms());
+    }
 
     // 4c. Host directories of closed step runs move out of the registry, old ones are deleted,
     // and the config directories of ended sessions go. Housekeeping: it files nothing, and a
     // failure is logged and retried next pass.
-    crate::hostarchive::pass(&d.cfg, &w, crate::daemon::now_ms());
+    if housekeeping {
+        crate::hostarchive::pass(&d.cfg, &w, crate::daemon::now_ms());
+    }
 
     // 4d. Overrides past their expiry are inert (reads ignore them) but the introspection
     // detector reports them, so delete them. Housekeeping: files nothing, retried next pass.
@@ -270,7 +298,9 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
 
     // 4e. Run refs left on a remote by a crash or a killed run: older than 24 h with no live run
     // record. Housekeeping: logs each deletion, files nothing, tried again later.
-    crate::remote::sweep_stale_refs(d);
+    if housekeeping {
+        crate::remote::sweep_stale_refs(d);
+    }
 
     // 4f. A test step whose only GitHub run was never polled: restart the step once (#2971).
     crate::never_polled::pass(d, &w, crate::daemon::now_ms());
@@ -296,8 +326,14 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_host_id, StopLog, STOP_WINDOW};
+    use super::{housekeeping_pass, parse_host_id, StopLog, STOP_WINDOW};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_expensive_housekeeping_runs_on_the_first_pass_and_every_fifth() {
+        let on: Vec<u64> = (1..=12).filter(|p| housekeeping_pass(*p)).collect();
+        assert_eq!(on, [1, 6, 11]);
+    }
 
     #[test]
     fn a_stop_request_is_recorded_reported_in_window_and_expires() {

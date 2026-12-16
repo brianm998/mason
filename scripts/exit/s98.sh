@@ -17,8 +17,9 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
+. scripts/lib/test-config.sh
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { set +e; echo "FAILED: $*" >&2; m task list >&2 2>&1; ls -R "$root/d/h" "$root/d/t" >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
@@ -84,7 +85,7 @@ step_timeout_s = 900
 FAKE_CLAUDE_SCRIPT = "$root/script.json"
 TOML
 # A grace period of 6 s instead of a day, and a sweep every 0.5 s.
-MASON_HOST_GRACE_MS=6000 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 500 --max-concurrent 4 --owner "$owner" 2>>"$root/masond.log" &
+MASON_TEST_CONFIG="$(test_config host_grace_ms=6000)" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 500 --max-concurrent 4 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 

@@ -407,6 +407,54 @@ fn the_owners_switch_is_a_file_that_keeps_its_comments_and_leaves_a_log() {
 }
 
 #[test]
+fn the_owner_sets_a_nodes_cpu_and_swap_ceilings_with_a_backup_and_a_bad_value_changes_nothing() {
+    let p = pair();
+    let (c, fp) = code(&p);
+    add(&p, &c, &fp, "b").unwrap();
+    let owner = p.a.cfg.owner_names[0].clone();
+    let toml = p.sa.config_dir.join("daemon.toml");
+    std::fs::write(&toml, "# mine\n[nodes]\nenabled = true\n").unwrap();
+    let before = std::fs::read_to_string(&toml).unwrap();
+    for (key, bad) in [
+        ("max_other_cpu_pct", json!(0)),
+        ("max_other_cpu_pct", json!(101)),
+        ("max_other_cpu_pct", json!("many")),
+        ("max_swap_used_gb", json!(-1)),
+        ("max_swap_used_gb", json!(100_001)),
+        ("max_swap_used_gb", json!(null)),
+    ] {
+        let (code, _) = nodes::set_node_setting(&p.a, "b", key, &bad, &owner).unwrap_err();
+        assert_eq!(code, 400, "{key} {bad}");
+    }
+    assert_eq!(
+        nodes::set_node_setting(&p.a, "b", "lease_s", &json!(20), &owner)
+            .unwrap_err()
+            .0,
+        400
+    );
+    assert_eq!(std::fs::read_to_string(&toml).unwrap(), before);
+    let r = nodes::set_node_setting(&p.a, "b", "max_other_cpu_pct", &json!(60), &owner).unwrap();
+    assert_eq!((r["now"].as_u64(), r["was"].as_u64()), (Some(60), Some(50)));
+    let r = nodes::set_node_setting(&p.a, "b", "max_swap_used_gb", &json!(8), &owner).unwrap();
+    assert_eq!((r["now"].as_u64(), r["was"].as_u64()), (Some(8), Some(4)));
+    let n = mason_daemon::config::load_nodes(&p.sa.config_dir).unwrap();
+    assert_eq!(n.per_node["b"].max_other_cpu_pct, Some(60));
+    assert_eq!(n.per_node["b"].max_swap_used_gb, Some(8));
+    assert!(std::fs::read_to_string(&toml).unwrap().contains("# mine"));
+    let baks = std::fs::read_dir(&p.sa.config_dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".bak")
+        })
+        .count();
+    assert_eq!(baks, 2);
+}
+
+#[test]
 fn the_owner_sets_a_nodes_max_jobs_in_daemon_toml_and_the_next_poll_carries_it() {
     let p = pair();
     let (c, fp) = code(&p);
@@ -882,6 +930,7 @@ fn a_check_from_run_check_goes_to_the_node_when_placement_says_so() {
         place: None,
         // A check no task owns follows the global switch.
         global: true,
+        reuse_delivered: false,
     };
     assert!(mason_daemon::hostedcheck::goes_remote(
         &p.a,
@@ -947,6 +996,7 @@ fn a_nodes_only_projects_check_waits_for_a_node_and_never_runs_here() {
         place: None,
         // The project's mode, not the global switch (which is local here).
         global: true,
+        reuse_delivered: false,
     };
     assert!(hostedcheck::goes_remote(&p.a, &spec));
     // It is a node run: it holds no slot of this machine, and no node unit while none has room.
@@ -1335,6 +1385,7 @@ fn a_cancelled_job_is_run_again_here_and_the_node_cleans_up() {
             label: String::new(),
             place: None,
             global: true,
+            reuse_delivered: false,
         };
         let b = p.b.clone();
         std::thread::scope(|sc| {
@@ -1444,6 +1495,7 @@ fn a_check_the_node_gives_back_runs_under_the_slot_its_task_holds() {
                 label: format!("#{t} check"),
                 place: None,
                 global: true,
+                reuse_delivered: false,
             };
             let (a, grant, finished) = (p.a.clone(), grant.clone(), finished.clone());
             checks.push(std::thread::spawn(move || {
@@ -2059,6 +2111,7 @@ fn a_check_in_flight_is_listed_under_its_host_until_it_ends() {
         label: String::new(),
         place: Some((Some(mason_core::TaskId(t)), named_suite("unit"))),
         global: false,
+        reuse_delivered: false,
     };
     std::thread::scope(|sc| {
         let h = sc.spawn(|| run_check(&p.a, &spec, &mason_daemon::remote::Grant::attached()));
@@ -3012,6 +3065,7 @@ fn check_spec(p: &Pair, id: &str, cmd: &str, logs: &Path) -> mason_daemon::hoste
         label: "#7 check".into(),
         place: None,
         global: true,
+        reuse_delivered: false,
     }
 }
 
@@ -3478,6 +3532,10 @@ fn a_node_without_origin_base_is_a_node_failure_and_node_sync_restores_it() {
 const SPILL_REMOTE_RUNS: &str =
     "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NODE_SPILL_TOKEN\"\n";
 
+/// Like `SPILL_REMOTE_RUNS`, but the runner is a Mac one: a Linux runner is never kept on a Mac
+/// host, and a `macos-latest` one is the only kind this Mac may stand in for.
+const SPILL_MAC_RUNS: &str = "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NODE_SPILL_TOKEN\"\nruns_on = \"macos-latest\"\n";
+
 /// A pair whose project also has `[remote_runs]`, with the node switched off so that placement
 /// at queue time finds no room and picks GitHub, the way it did for checks queued while the node
 /// was full.
@@ -3629,7 +3687,7 @@ fn a_suite_that_must_not_leave_this_mac_never_takes_a_nodes_unit_while_it_waits(
 fn a_check_the_node_gives_back_waits_for_a_node_when_the_project_may_not_run_it_here() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let p = working_pair(1);
-    p.sa.write_project("scratch", "true", SPILL_REMOTE_RUNS);
+    p.sa.write_project("scratch", "true", SPILL_MAC_RUNS);
     p.a.reload_registration("scratch").unwrap();
     std::fs::write(p.sa.repo.join("slow.sh"), "sleep 300\n").unwrap();
     mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
@@ -4019,6 +4077,7 @@ fn sharded_check(
         label: String::new(),
         place: Some((None, Box::new(suite.clone()))),
         global: true,
+        reuse_delivered: false,
     }
 }
 

@@ -120,6 +120,10 @@ extension MonitorModel {
             for b in h.banners where b.kind == "push_auth" {
                 out.append(Item(id: "action:push-auth:\(MonitorModel.pushAuthProject(b))", texts: ["Choose SSH key…"], order: 0))
             }
+            // An https remote without credentials has no key to choose; a GitHub one can switch to SSH.
+            for b in h.banners where b.kind == "git_credentials" && !b.actionLabel.isEmpty {
+                out.append(Item(id: "action:git-credentials:\(MonitorModel.pushAuthProject(b))", texts: [b.actionLabel], order: 0))
+            }
             // Issues the tracker has not imported: a count tile and a list, only while true.
             if !h.pendingIssues.isEmpty {
                 out.append(Item(id: "tile:not_imported", texts: [String(h.pendingIssues.count), "not imported"], order: h.counts.count))

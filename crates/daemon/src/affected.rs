@@ -224,9 +224,8 @@ fn dir_target(
         .any(|line| line.trim() == mason_modlist::GENERATED_MARKER)
     {
         let prefix = format!("{dir}/");
-        names = mason_modlist::test_modules_of(
-            files.iter().filter_map(|f| f.strip_prefix(&prefix)),
-        );
+        names =
+            mason_modlist::test_modules_of(files.iter().filter_map(|f| f.strip_prefix(&prefix)));
     } else {
         let mut prev_path = false;
         for line in main.lines() {
@@ -563,8 +562,8 @@ pub struct BinPick {
     /// Each picked test with the causes that picked it (empty when the binary runs whole or the
     /// map does not list its tests): what `mason check --explain` and the replay report.
     pub tests: Vec<(String, Vec<String>)>,
-    /// Set when the filter list was folded to module prefixes to fit: (prefixes, extra tests).
-    pub folded: Option<(usize, usize)>,
+    /// Set when the filter list is too long for one run and is split: the number of runs.
+    pub split: Option<usize>,
     /// Source files that most of the binary's tests open: their reads pick nothing.
     pub ambient: Vec<String>,
 }
@@ -602,8 +601,8 @@ impl BinPick {
                     } else {
                         format!(" ({})", causes.join("; "))
                     },
-                    match self.folded {
-                        Some((p, x)) => format!(", folded to {p} module prefixes, {x} extra tests"),
+                    match self.split {
+                        Some(n) => format!(", split into {n} runs"),
                         None => String::new(),
                     }
                 )
@@ -733,9 +732,18 @@ fn compress(names: &BTreeSet<String>, all: &BTreeSet<&str>) -> BTreeSet<String> 
             }
         }
     }
+    // A prefix is a substring filter: it must not match a test the list does not pick.
+    let unpicked: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|t| !names.iter().any(|n| picks(n, t)))
+        .collect();
     let whole: BTreeSet<&str> = by_mod
         .iter()
-        .filter(|(_, (picked, total))| *total > 1 && picked == total)
+        .filter(|(m, (picked, total))| {
+            let prefix = format!("{m}::");
+            *total > 1 && picked == total && !unpicked.iter().any(|t| t.contains(&prefix))
+        })
         .map(|(m, _)| *m)
         .collect();
     names
@@ -780,12 +788,14 @@ fn fold(
         .map(|c| {
             let extra = all
                 .iter()
-                .filter(|t| t.starts_with(c.as_str()) && !hit_set.contains(**t))
+                .filter(|t| picks(&c, t) && !hit_set.contains(**t))
                 .count();
             (extra, c.len(), c)
         })
         .collect();
     // Fewest extra tests first; among equals the shorter (higher-level) prefix saves more.
+    // A prefix that matches a test the list does not pick is never used.
+    ranked.retain(|(extra, _, _)| *extra == 0);
     ranked.sort();
     let mut cur = names.clone();
     let mut used: BTreeSet<String> = BTreeSet::new();
@@ -815,9 +825,34 @@ fn fold(
     (filter_chars(&cur) <= max).then_some((cur, used.len()))
 }
 
-/// The most characters of test filters one command carries; a longer list runs the binary whole
-/// (decision 1656: the command also travels in a run's description, which has a size limit).
+/// The most characters of test filters one command carries; a longer list is split into several
+/// commands (decision 1656: the command also travels in a run's description, which has a size
+/// limit).
 pub const MAX_FILTER_CHARS: usize = 12_000;
+
+/// The most commands one binary's filters are split into; a longer list runs the binary whole.
+pub const MAX_FILTER_RUNS: usize = 8;
+
+/// The filters in sorted order, cut into runs of at most `MAX_FILTER_CHARS` characters (a name
+/// longer than that gets a run of its own); each name is in exactly one run.
+fn split_filters(names: &BTreeSet<String>) -> Vec<Vec<&str>> {
+    let mut runs: Vec<Vec<&str>> = vec![];
+    let mut used = 0usize;
+    for n in names {
+        let w = n.len() + 1;
+        match runs.last_mut() {
+            Some(r) if used + w <= MAX_FILTER_CHARS => {
+                r.push(n);
+                used += w;
+            }
+            _ => {
+                runs.push(vec![n]);
+                used = w;
+            }
+        }
+    }
+    runs
+}
 
 /// Does libtest's filter `f` pick test `t`? A filter is a substring of the full name.
 fn picks(f: &str, t: &str) -> bool {
@@ -1471,7 +1506,7 @@ pub(crate) fn select_inner(
                     (t.to_string(), why)
                 })
                 .collect(),
-            folded: None,
+            split: None,
             ambient: a.ambient.iter().cloned().collect(),
         };
         let mut names = if filter_chars(&a.names) > MAX_FILTER_CHARS {
@@ -1481,16 +1516,15 @@ pub(crate) fn select_inner(
         };
         if filter_chars(&names) > MAX_FILTER_CHARS && !a.whole {
             if let Some((f, prefixes)) = fold(&names, &a.names, &all_tests, MAX_FILTER_CHARS) {
-                let extra = all_tests
-                    .iter()
-                    .filter(|t| f.iter().any(|n| picks(n, t)))
-                    .count()
-                    .saturating_sub(n_picked);
-                pick.folded = Some((prefixes, extra));
+                let _ = prefixes;
                 names = f;
             }
         }
-        let too_long = filter_chars(&names) > MAX_FILTER_CHARS;
+        let runs = split_filters(&names).len();
+        let too_long = runs > MAX_FILTER_RUNS;
+        if runs > 1 && !too_long {
+            pick.split = Some(runs);
+        }
         let every_one = budget.is_none() && !all_tests.is_empty() && n_picked == all_tests.len();
         if a.whole || too_long || every_one {
             match sel.strip_prefix("--bin ") {
@@ -1885,8 +1919,9 @@ pub fn render(groups: &BTreeMap<String, Group>) -> Vec<String> {
                     },
                 };
             if !whole && !filters.is_empty() {
-                let f: Vec<&str> = filters.iter().map(String::as_str).collect();
-                out.push(format!("-p {name} {sel} -- {}", f.join(" ")));
+                for chunk in split_filters(filters) {
+                    out.push(format!("-p {name} {sel} -- {}", chunk.join(" ")));
+                }
             }
         }
     }
@@ -3009,11 +3044,11 @@ mod tests {
     }
 
     #[test]
-    fn a_list_too_long_to_carry_runs_the_binary_whole() {
+    fn a_list_too_long_to_carry_is_split_into_runs() {
         let mut fx = Fx::new();
         let mut map = fx.map();
-        // 400 modules of 3 tests each, all of which ran `area`: nearly every test is picked,
-        // and the one that did not keeps the pick from being "all of it".
+        // 400 modules of 3 tests each, all of which ran `area`; the one that did not keeps the
+        // pick from being "all of it".
         let area: BTreeSet<String> =
             BTreeSet::from(["crates/leaf/src/shapes.rs::area".to_string()]);
         for m in 0..400 {
@@ -3033,13 +3068,120 @@ mod tests {
         );
         fx.edit("crates/leaf/src/shapes.rs", SHAPES_AREA_5);
         let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
-        // Compressed to 400 module prefixes (about 13 kB): still too long, so the library runs
-        // whole, and with it the one integration test that ran `area`.
+        // 400 module prefixes (about 13 kB): over the limit, so two runs, none whole.
+        let l: Vec<&String> = r
+            .iter()
+            .filter(|l| l.starts_with("-p leaf --lib -- "))
+            .collect();
+        assert_eq!(l.len(), 2, "{r:?}");
+        assert!(l.iter().all(|l| l.len() <= MAX_FILTER_CHARS + 20), "{r:?}");
+        assert!(!r.contains(&"-p leaf --lib".to_string()), "{r:?}");
+    }
+
+    #[test]
+    fn a_list_needing_more_than_the_most_runs_runs_the_binary_whole() {
+        let mut fx = Fx::new();
+        let mut map = fx.map();
+        let area: BTreeSet<String> =
+            BTreeSet::from(["crates/leaf/src/shapes.rs::area".to_string()]);
+        for m in 0..3500 {
+            for t in 0..3 {
+                map.insert_test(
+                    "leaf/lib",
+                    &format!("module_with_a_long_name_{m:04}::tests::case_{t}"),
+                    &area,
+                    &BTreeSet::new(),
+                );
+            }
+        }
+        map.insert_test("leaf/lib", "lonely::x", &BTreeSet::new(), &BTreeSet::new());
+        map.fn_hashes.insert(
+            "crates/leaf/src/shapes.rs::area".into(),
+            fn_hashes(&fx.base["crates/leaf/src/shapes.rs"])["area"],
+        );
+        fx.edit("crates/leaf/src/shapes.rs", SHAPES_AREA_5);
+        let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
         assert!(r.contains(&"-p leaf --lib --test own".to_string()), "{r:?}");
         assert!(
             !r.iter().any(|l| l.starts_with("-p leaf --lib -- ")),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn a_prefix_that_another_module_contains_is_not_used() {
+        let all: BTreeSet<&str> = ["crash::a", "crash::b", "landing_crash::a"]
+            .into_iter()
+            .collect();
+        let picked: BTreeSet<String> =
+            BTreeSet::from(["crash::a".to_string(), "crash::b".to_string()]);
+        assert_eq!(compress(&picked, &all), picked);
+        let tests: Vec<String> = (0..40)
+            .map(|i| format!("crash::sub::long_test_name_number_{i:03}"))
+            .chain(["landing_crash::sub::x".to_string()])
+            .collect();
+        let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
+        let picked: BTreeSet<String> = tests[..40].iter().cloned().collect();
+        // No prefix is free of the unpicked test, so folding cannot fit and nothing is emitted.
+        assert!(fold(&picked, &picked, &all, 100).is_none());
+    }
+
+    #[test]
+    fn a_prefix_nothing_else_contains_is_still_used() {
+        let tests: Vec<String> = (0..10)
+            .map(|i| format!("only_mod::t{i}"))
+            .chain(["other::x".to_string()])
+            .collect();
+        let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
+        let picked: BTreeSet<String> = tests[..10].iter().cloned().collect();
+        assert_eq!(
+            compress(&picked, &all),
+            BTreeSet::from(["only_mod::".to_string()])
+        );
+    }
+
+    fn filter_group(n: usize) -> BTreeMap<String, Group> {
+        let mut g = Group::default();
+        g.filters.insert(
+            "--lib".into(),
+            (0..n)
+                .map(|i| format!("m::{}{i:05}", "x".repeat(92)))
+                .collect(),
+        );
+        BTreeMap::from([("p".to_string(), g)])
+    }
+
+    #[test]
+    fn thirty_thousand_characters_render_as_three_lines_with_each_name_once() {
+        let g = filter_group(300); // 300 names of 100 characters, 101 with the separator
+        let r = render(&g);
+        assert_eq!(r.len(), 3, "{r:?}");
+        let mut seen = BTreeSet::new();
+        for l in &r {
+            let body = l.strip_prefix("-p p --lib -- ").unwrap();
+            assert!(body.len() <= MAX_FILTER_CHARS, "{}", body.len());
+            for n in body.split(' ') {
+                assert!(seen.insert(n.to_string()), "{n} twice");
+            }
+        }
+        assert_eq!(seen.len(), 300);
+        assert_eq!(selected_filters(&g).len(), 300);
+    }
+
+    #[test]
+    fn render_orders_a_split_binary_and_a_whole_one_as_before() {
+        let mut g = filter_group(300);
+        g.insert(
+            "a".to_string(),
+            Group {
+                lib: true,
+                ..Default::default()
+            },
+        );
+        let r = render(&g);
+        assert_eq!(r.len(), 4, "{r:?}");
+        assert_eq!(r[0], "-p a --lib");
+        assert!(r[1..].iter().all(|l| l.starts_with("-p p --lib -- ")));
     }
 
     #[test]
@@ -3643,14 +3785,16 @@ mod tests {
     }
 
     #[test]
-    fn a_long_pick_folds_to_module_prefixes_and_still_lists_every_picked_test() {
+    fn a_long_pick_folds_to_exact_prefixes_and_still_lists_every_picked_test() {
         let tests = synthetic(30, 4, 17);
         let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
+        // Every test of the first two submodules of each module.
         let picked: BTreeSet<String> = tests
             .iter()
-            .enumerate()
-            .filter(|(i, _)| i % 5 == 0)
-            .map(|(_, t)| t.clone())
+            .filter(|t| {
+                t.contains("::submodule_number_0::") || t.contains("::submodule_number_1::")
+            })
+            .cloned()
             .collect();
         assert!(picked.len() >= 400);
         assert!(filter_chars(&picked) > MAX_FILTER_CHARS);
@@ -3660,6 +3804,11 @@ mod tests {
         assert!(n > 0 && n < picked.len());
         for t in &picked {
             assert!(folded.iter().any(|f| picks(f, t)), "{t} lost");
+        }
+        for t in &all {
+            if folded.iter().any(|f| picks(f, t)) {
+                assert!(picked.contains(*t), "{t} over-matched");
+            }
         }
     }
 

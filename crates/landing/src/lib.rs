@@ -23,3 +23,4 @@ pub mod predict;
 pub mod proc;
 pub mod promote;
 pub mod resolve;
+pub mod semantic;

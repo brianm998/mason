@@ -59,13 +59,7 @@ fn start(d: &Arc<Daemon>, task: TaskId) {
     drop(w);
     // One session for one card.
     let mark = format!("triage:{}:{hash}", task.0);
-    if !d
-        .intro
-        .running
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(mark.clone())
-    {
+    if !crate::introspect::claim(d, &mark) {
         return;
     }
     let d = d.clone();

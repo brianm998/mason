@@ -285,22 +285,22 @@ pub struct HoldFacts {
 }
 
 /// Pure: the alert text when landing should be held instead of failed, else `None` (fail as
-/// today: not MASON's own project). Without a newer build the hold waits for one.
+/// today: not MASON's own project). MASON's own project is always held (#2852): without a
+/// newer build, or without a known running commit, the hold waits for one.
 pub fn config_hold(err: &str, f: &HoldFacts) -> Option<String> {
     if !f.is_self {
         return None;
     }
-    let running = f.running.as_deref()?;
-    let Some(newer) = f.newer.as_deref() else {
-        return Some(format!(
-            "landing is held: the running build {} cannot read the base's configuration ({err}); no newer build is known yet, waiting for an update",
-            &running[..running.len().min(8)]
-        ));
+    let running = f
+        .running
+        .as_deref()
+        .map_or(String::new(), |r| format!(" ({})", &r[..r.len().min(8)]));
+    let next = match f.newer.as_deref() {
+        Some(n) => format!("waiting for the urgent update to {}", &n[..n.len().min(8)]),
+        None => "no newer build is known yet, waiting for an update".to_string(),
     };
     Some(format!(
-        "landing is held: the running build {} cannot read the base's configuration ({err}); waiting for the urgent update to {}",
-        &running[..running.len().min(8)],
-        &newer[..newer.len().min(8)]
+        "the running build{running} cannot read the base's landing configuration ({err}); landing is held until a build that reads it is running; {next}"
     ))
 }
 
@@ -357,10 +357,21 @@ pub fn landing_hold(
             newer: newer.clone(),
         },
     )?;
-    if let (true, Some(newer)) = (first, newer) {
-        if let Ok(cfg) = UpdateCfg::load(&d.cfg.config_dir) {
-            found_newer(d, &cfg, &newer);
+    match (first, newer) {
+        (true, Some(newer)) => {
+            if let Ok(cfg) = UpdateCfg::load(&d.cfg.config_dir) {
+                found_newer(d, &cfg, &newer);
+            }
         }
+        (true, None) => {
+            // The update check has not seen the build that reads the file yet: look again at
+            // once instead of waiting for the next poll (#2852).
+            let d2 = d.clone();
+            std::thread::spawn(move || {
+                crate::update::check_once(&d2);
+            });
+        }
+        _ => {}
     }
     Some(text)
 }
@@ -475,7 +486,7 @@ pub fn merge(old: Option<&Pending>, new: Pending) -> Pending {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DecideInput {
     pub priority: Priority,
     pub now_ms: u64,
@@ -489,6 +500,36 @@ pub struct DecideInput {
     pub last_takeover_ms: Option<u64>,
     /// `min_gap_s` of `update.toml`: the least gap between planned takeovers.
     pub min_gap_s: u64,
+    /// The update is urgent because the running build refuses the base's landing file: landing
+    /// is held until it goes, so the gap after a takeover is not waited for (#2852).
+    pub config_refused: bool,
+    /// A testing pause (express) is open for MASON's own project (#2955).
+    pub express: bool,
+    /// This update was held while express was on: it goes only between batches.
+    pub held_by_express: bool,
+    /// The update's urgent reason blocks landing itself (see [`blocks_landing_reason`]).
+    pub blocks_landing: bool,
+}
+
+/// What the update status says while express holds an update.
+pub const EXPRESS_HELD: &str = "held: express on for mason until the queue is empty";
+
+/// Pure: does this urgent reason block landing itself (an unreadable landing configuration, a
+/// landing freeze fix)? Only those go during express (#2955).
+pub fn blocks_landing_reason(reason: &str) -> bool {
+    reason.contains("landing configuration") || reason.contains("landing freeze")
+}
+
+/// Pure: should the drain keep waiting past its cap? During express it waits for the batches
+/// in flight to land or be parked, not for a fixed time; the owner's Update now still goes.
+pub fn drain_waits_for_batches(express: bool, blocking: bool, owner_now: bool) -> bool {
+    express && blocking && !owner_now
+}
+
+/// Is a testing pause (express) open for MASON's own project?
+pub fn express_on(d: &Daemon) -> bool {
+    crate::proposals::self_project(d)
+        .is_some_and(|(pid, _)| crate::testing_pause::active(d, pid).is_some())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,6 +547,9 @@ pub enum Verdict {
 /// A planned update inside the gap since the last takeover waits for the gap's end, unless a
 /// takeover would interrupt nothing. `Some(wait)` is that wait.
 fn gap_wait(cfg: &AutoCfg, i: &DecideInput) -> Option<Verdict> {
+    if i.config_refused && i.priority == Priority::Urgent {
+        return None;
+    }
     let gap_s = if i.priority == Priority::Urgent {
         cfg.urgent_min_gap_s.unwrap_or(i.min_gap_s)
     } else {
@@ -539,6 +583,19 @@ fn in_settle(cfg: &AutoCfg, i: &DecideInput) -> bool {
 
 pub fn decide(cfg: &AutoCfg, i: &DecideInput) -> Verdict {
     if i.priority != Priority::None {
+        if i.express && !(i.priority == Priority::Urgent && i.blocks_landing) {
+            return Verdict::Wait {
+                for_what: EXPRESS_HELD.into(),
+                latest_ms: 0,
+            };
+        }
+        // Express ended: a held update goes in a gap between batches, never in the middle of one.
+        if i.held_by_express && i.cost.batches > 0 {
+            return Verdict::Wait {
+                for_what: "the batch in flight to land or be parked".into(),
+                latest_ms: 0,
+            };
+        }
         if let Some(w) = gap_wait(cfg, i) {
             return w;
         }
@@ -715,6 +772,8 @@ pub struct PlanState {
     pub draining: Option<(String, u64)>,
     /// Newer targets filed while a planned update was running, since the daemon started.
     pub replaced: u32,
+    /// The waiting update was held by express (#2955): it goes between batches.
+    pub express_held: bool,
 }
 
 const RETRY_AFTER_FAILURE_MS: u64 = 3_600_000;
@@ -1297,6 +1356,9 @@ pub fn tick(d: &Arc<Daemon>) {
     let minute = clock_minute(now);
     let (n, oldest) = d.broker.task_work(now);
     let cost = cost_now(d);
+    let express = express_on(d);
+    let held_by_express = p.express_held;
+    let blocks_landing = pending.reasons.iter().any(|r| blocks_landing_reason(r));
     let v = decide(
         &cfg.auto,
         &DecideInput {
@@ -1308,11 +1370,21 @@ pub fn tick(d: &Arc<Daemon>) {
             quiet: n == 0 && oldest < 3_600_000 && d.landing.busy_projects().is_empty(),
             last_takeover_ms: last_takeover_ms(d),
             min_gap_s: cfg.min_gap_s,
+            config_refused: pending.reasons.iter().any(|r| {
+                r.starts_with("the running build cannot read the base's landing configuration")
+            }),
+            express,
+            held_by_express,
+            blocks_landing,
         },
     );
+    if express && matches!(&v, Verdict::Wait { for_what, .. } if for_what == EXPRESS_HELD) {
+        p.express_held = true;
+    }
     match v {
         Verdict::Never => {
             p.pending = None;
+            p.express_held = false;
         }
         Verdict::Wait {
             for_what,
@@ -1332,6 +1404,7 @@ pub fn tick(d: &Arc<Daemon>) {
         Verdict::Go(why) => {
             p.running = Some(pending.target.clone());
             p.pending = None;
+            p.express_held = false;
             drop(p);
             tracing::info!(
                 "auto-update to {} goes now ({}): {why}",
@@ -1770,12 +1843,18 @@ mod tests {
         };
         let text = config_hold("unknown rung \"fix\"", &f).unwrap();
         assert!(text.contains("unknown rung \"fix\"") && text.contains("6d3b6553"));
+        // Without a known running commit the self project is held all the same (#2852).
         let h = HoldFacts {
             is_self: true,
             running: None,
             newer: None,
         };
-        assert_eq!(config_hold("x", &h), None);
+        let held = config_hold("unknown rung \"fix\"", &h).unwrap();
+        assert!(held.contains("unknown rung \"fix\""), "{held}");
+        assert!(
+            held.contains("landing is held until a build that reads it is running"),
+            "{held}"
+        );
         let g = HoldFacts {
             is_self: false,
             running: Some("6d3b6553".into()),
@@ -1805,6 +1884,7 @@ mod tests {
             quiet: false,
             last_takeover_ms: None,
             min_gap_s: 7200,
+            ..Default::default()
         }
     }
     fn check_without_call() -> Cost {

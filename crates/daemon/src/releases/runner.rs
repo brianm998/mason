@@ -65,6 +65,11 @@ pub trait Host: Send + Sync {
     }
     /// The first secret the train lists that is missing (#1694's check), as text.
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
+    /// A path the train needs at `sha` that is missing there (task 2526: the notes footer).
+    /// The default reads nothing.
+    fn file_missing(&self, _sha: &str, _path: &str) -> Result<bool, String> {
+        Ok(false)
+    }
     /// The version and build rules' answer for the train, from the facts of the repository.
     fn plan(&self, train: &Train, world: &World) -> Result<Plan, String>;
     /// The branch the train's bump commit goes to; `None` when it has none (`tag-only`).
@@ -690,7 +695,7 @@ impl Runner {
                         continue;
                     }
                     let res = match at {
-                        "releasable" => self.releasable(job),
+                        "releasable" => self.releasable(job, &r),
                         "gate" => self.gate(job, &r),
                         "version" => version_refusal
                             .as_ref()
@@ -748,7 +753,18 @@ impl Runner {
         }
     }
 
-    fn releasable(&self, job: &Job) -> Result<(), Stop> {
+    fn releasable(&self, job: &Job, r: &BuildRecord) -> Result<(), Stop> {
+        if let Some(path) = &job.train.notes_footer {
+            let missing = self
+                .host
+                .file_missing(&r.base_sha, path)
+                .map_err(|e| before(format!("cannot read the notes footer {path}: {e}")))?;
+            if missing {
+                return Err(before(format!(
+                    "the notes footer {path} is not in the base commit"
+                )));
+            }
+        }
         let secret = self
             .host
             .secret_missing(&job.train)

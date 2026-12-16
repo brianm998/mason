@@ -3,7 +3,12 @@
 //! #2424: docs/config/census.tsv has one row for every config field and every environment
 //! variable name in the tree. The scan is docs/config/config-census.py (one implementation, so
 //! Rust and Python cannot disagree). A missing stated reason is counted and printed here, not
-//! failed: turning that into a failure is the follow-up check's job (docs/config/plan.md).
+//! failed here.
+//!
+//! #2637: a name added after the census (not in docs/config/census-baseline.txt) must state a
+//! reason in its row, not `none found`; that is the rule "a new setting needs a reason a typed
+//! default cannot cover". The census and the baseline are PROTECTED, so a new row needs the
+//! owner's approval. The census has no date column: the baseline file is its date (2026-12-13).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -85,4 +90,142 @@ fn read_at_lists_each_file_once_and_never_a_line_number() {
             );
         }
     }
+}
+
+const NONE_FOUND: &str = "none found";
+
+/// (name, stated reason) of each census row, found by the header's column names. Pure.
+fn census_rows(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().ok_or("empty census")?.split('\t').collect();
+    let col = |n: &str| {
+        header
+            .iter()
+            .position(|h| *h == n)
+            .ok_or(format!("census has no `{n}` column"))
+    };
+    let (name, reason) = (col("name")?, col("stated reason")?);
+    lines
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            match (f.get(name), f.get(reason)) {
+                (Some(n), Some(r)) => Ok((n.to_string(), r.trim().to_string())),
+                _ => Err(format!("short census row: {l}")),
+            }
+        })
+        .collect()
+}
+
+/// The names in `names` that have no row. Pure.
+fn unlisted(names: &[String], rows: &[(String, String)]) -> Vec<String> {
+    let have: BTreeSet<&str> = rows.iter().map(|(n, _)| n.as_str()).collect();
+    names
+        .iter()
+        .filter(|n| !have.contains(n.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Rows added after the census (not in `baseline`) whose reason is empty or `none found`. Pure.
+fn reasonless_new(rows: &[(String, String)], baseline: &BTreeSet<String>) -> Vec<String> {
+    rows.iter()
+        .filter(|(n, r)| {
+            !baseline.contains(n) && (r.is_empty() || r.to_lowercase().starts_with(NONE_FOUND))
+        })
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+/// Names of a baseline file: one per line, `#` starts a comment line.
+fn baseline(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+fn fixture(extra: &str) -> String {
+    format!("{HEADER}\nOldCfg.a\tconfig\tx:1\ty\tz\tdisplay\tnone found\tkeep\n{extra}")
+}
+
+#[test]
+fn a_name_with_no_row_is_reported() {
+    let r = census_rows(&fixture("")).unwrap();
+    let names = vec!["OldCfg.a".to_string(), "NewCfg.b".to_string()];
+    assert_eq!(unlisted(&names, &r), ["NewCfg.b"]);
+    assert!(unlisted(&names[..1], &r).is_empty());
+}
+
+#[test]
+fn a_new_row_that_says_none_found_fails_and_one_with_a_reason_passes() {
+    let base = baseline("# c\nOldCfg.a\n");
+    let bad = census_rows(&fixture(
+        "NewCfg.b\tconfig\tx:2\ty\tz\tdisplay\tnone found\tkeep\n",
+    ))
+    .unwrap();
+    assert_eq!(reasonless_new(&bad, &base), ["NewCfg.b"]);
+    let empty = census_rows(&fixture("NewCfg.b\tconfig\tx:2\ty\tz\tdisplay\t\tkeep\n")).unwrap();
+    assert_eq!(reasonless_new(&empty, &base), ["NewCfg.b"]);
+    let good = census_rows(&fixture(
+        "NewCfg.b\tconfig\tx:2\ty\tz\tdisplay\tneeds a value no typed default can give\tkeep\n",
+    ))
+    .unwrap();
+    assert!(reasonless_new(&good, &base).is_empty());
+}
+
+#[test]
+fn a_census_without_the_expected_columns_is_an_error() {
+    assert!(census_rows("name\tkind\nA\tconfig\n").is_err());
+    assert!(census_rows("").is_err());
+}
+
+/// Security-relevant variables of P2, P4, R9 and R10 are still being settled (docs/config/plan.md
+/// section 3). They have census rows already; this test only names them so a removal shows up.
+#[test]
+fn gate_affecting_variables_have_rows_pending_p2_p4_r9_r10() {
+    let r = root();
+    let text = std::fs::read_to_string(r.join("docs/config/census.tsv")).unwrap();
+    let r = census_rows(&text).unwrap();
+    let pending: Vec<String> = [
+        "CPU_FILE",
+        "DISK_FILE",
+        "DISK_EVERY_MS",
+        "HOST_GRACE_MS",
+        "LAUNCH_FROZEN_MS",
+        "ADHOC_EXIT_START",
+        "TEST_MIN_WAIT_S",
+        "AS",
+        "TASK",
+        "GITHUB_TOKEN",
+        "TESTS_ALREADY_RAN",
+        "STEP",
+        "STEP_KIND",
+        "BASE",
+        "RUN_TOKEN",
+    ]
+    .iter()
+    .map(|s| format!("MASON_{s}"))
+    .chain(std::iter::once("RemoteCfg.test_env".to_owned()))
+    .collect();
+    assert!(
+        unlisted(&pending, &r).is_empty(),
+        "{:?}",
+        unlisted(&pending, &r)
+    );
+}
+
+#[test]
+fn a_name_added_after_the_census_states_a_reason() {
+    let r = root();
+    let text = std::fs::read_to_string(r.join("docs/config/census.tsv")).unwrap();
+    let all = census_rows(&text).unwrap();
+    let base =
+        baseline(&std::fs::read_to_string(r.join("docs/config/census-baseline.txt")).unwrap());
+    let bad = reasonless_new(&all, &base);
+    assert!(
+        bad.is_empty(),
+        "rows added after the census must state why a typed default cannot do (not `none found`): {bad:?}"
+    );
 }

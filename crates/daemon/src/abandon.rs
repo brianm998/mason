@@ -13,10 +13,7 @@ use std::time::{Duration, Instant};
 
 /// How long a command has to end on SIGTERM before it is killed.
 pub fn grace() -> Duration {
-    std::env::var("MASON_RUN_STOP_GRACE_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .map_or(Duration::from_secs(10), Duration::from_millis)
+    crate::testcfg::num("run_stop_grace_ms").map_or(Duration::from_secs(10), Duration::from_millis)
 }
 
 /// What to signal to stop the command `client` (a `mason run`) is running: the process groups

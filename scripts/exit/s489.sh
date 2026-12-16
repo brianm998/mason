@@ -8,5 +8,5 @@ d=docs/decisions/0482-prune-stale-objects.md
 for w in unpacked packed off; do
   grep -Eq "^\| $w +\| [0-9]+ " "$d" || { echo "s489: no measured row for $w"; exit 1; }
 done
-grep -q 'prune_task_objects' crates/daemon/src/suites.rs || { echo "s489: prune not called"; exit 1; }
+grep -rq 'prune_task_objects' crates/daemon/src/suites || { echo "s489: prune not called"; exit 1; }
 echo "s489: ok"

@@ -12,7 +12,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 fail() { echo "FAIL: $*" >&2; tail -20 "$root/masond.log" >&2; exit 1; }
 mkdir -p "$root/c/projects"

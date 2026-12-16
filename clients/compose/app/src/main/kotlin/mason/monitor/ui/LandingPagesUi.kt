@@ -9,7 +9,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -67,16 +66,20 @@ private fun BatchPage(model: MonitorModel, id: Long) {
         if (b.suites.isNotEmpty()) Section("Suites in flight") {
             b.suites.forEach { s ->
                 val counts = if (s.total > 0) " ${s.done} of ${s.total}" else ""
-                Text("${s.name} on ${s.place}: ${s.activity.ifEmpty { "starting" }}$counts", style = theme.body())
+                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${s.name} on ${s.place}: ${s.activity.ifEmpty { "starting" }}$counts", style = theme.body())
+                    GithubLinks.suite(s)?.let { GithubWebLink(it, "batch:suite:${s.name}") }
+                }
             }
         }
         b.ci?.let { ci ->
             Section("CI") {
-                val uri = LocalUriHandler.current
                 Text(batchCiText(ci), style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted))
-                batchCiUrl(ci)?.let { u -> Link("CI run") { runCatching { uri.openUri(u) } } }
+                GithubLinks.ci(ci)?.let { GithubWebLink(it, "batch:ci") }
             }
         }
+        val listed = GithubLinks.all(d.github_links).ifEmpty { GithubLinks.batch(b) }
+        if (listed.isNotEmpty()) Section("GitHub") { GithubLinkList(listed, "batch:github") }
         if (d.phases.isNotEmpty()) Section("Phases") {
             d.phases.forEach { Text("${it.phase}: ${if (it.duration_ms > 0) Format.duration(it.duration_ms) else "…"}", style = theme.body(color = theme.muted)) }
         }

@@ -25,6 +25,23 @@ class NotificationLevelsTest {
     }
 
     @Test
+    fun anHttpsCredentialsBannerHasNoKeyPickerAndOffersSshOnlyToTheOwnerForGithub() {
+        val github = Banner(kind = "git_credentials", level = "action", text = "p: the remote is http(s)", action_label = "Use SSH instead…")
+        val other = Banner(kind = "git_credentials", level = "action", text = "q: the remote is http(s)")
+        val m = MonitorModel(MemoryPreferences())
+        m.header = HeaderView(banners = listOf(github, other))
+        val texts = m.visibleItems().flatMap { it.texts }
+        assertFalse(texts.contains("Choose SSH key…"))
+        assertTrue(texts.contains("Use SSH instead…"))
+        assertEquals(1, m.visibleItems().count { it.id.startsWith("action:git-credentials:") })
+        m.isOwner = false
+        assertNull(m.gitCredentialsButton(github))
+        m.isOwner = true
+        assertEquals("Use SSH instead…", m.gitCredentialsButton(github))
+        assertNull(m.gitCredentialsButton(other))
+    }
+
+    @Test
     fun aStoppedTrackerBannerIsAnActionRowWithItsFullTextAndAnAddress() {
         val b = Banner(
             kind = "tracker", level = "action", text = "mason: the tracker poll stopped: Auth: token is not set",

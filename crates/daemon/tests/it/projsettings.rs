@@ -194,7 +194,7 @@ fn the_models_view_shows_a_real_model_and_where_it_came_from_for_each_agent_step
         .find(|s| s["step"] == "explore")
         .expect("explore row");
     assert_eq!(explore["model"]["value"], "haiku");
-    assert_eq!(m["grid"].as_array().unwrap().len(), 6);
+    assert_eq!(m["grid"].as_array().unwrap().len(), 9);
     assert!(m["diagnose"]["source"].is_string());
     assert!(m["escalation"]["model"].is_string());
 }

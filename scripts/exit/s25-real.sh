@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s25-real.XXXXXX); daemon=""
 trap '[ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null; rm -rf "$root"' EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 for t in xcrun adb; do
   command -v "$t" >/dev/null && echo "found $t: $(command -v "$t")" || echo "no $t on PATH (its devices will not be listed)"

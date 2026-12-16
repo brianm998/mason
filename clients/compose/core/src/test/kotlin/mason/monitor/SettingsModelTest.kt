@@ -23,6 +23,21 @@ class SettingsModelTest {
         assertEquals(SettingsSnapshot(), SettingsSnapshot.parse("not json"))
     }
 
+    @Test fun theInFlightObjectParses() {
+        val a = SettingsSnapshot.parse("""{"project":"web","in_flight":{"cap":5,"taking_slots":3,"held":2}}""").inFlight
+        assertEquals(SettingsSnapshot.InFlight(5, 3, 2), a)
+        assertEquals("3 in flight now (not counting tasks landing or waiting for you); 2 held by the cap", a?.line)
+        assertNull(SettingsSnapshot.parse("""{"project":"web","in_flight":{"cap":null,"taking_slots":1,"held":0}}""").inFlight?.cap)
+        assertNull(SettingsSnapshot.parse("""{"project":"web"}""").inFlight)
+    }
+
+    @Test fun theInFlightCapBodies() {
+        assertEquals(mapOf("set" to mapOf("max_in_flight" to 7.0)), Codec.json(SettingsPayload.inFlightCap(7)))
+        assertEquals("""{"set":{"max_in_flight":null}}""", SettingsPayload.inFlightCap(null))
+        assertTrue(SettingsPayload.isInFlightHold("Held: at the in-flight cap (5)"))
+        assertFalse(SettingsPayload.isInFlightHold("Waiting for compile slot"))
+    }
+
     @Test fun theNotificationRoutesParse() {
         val n = NotifySettings.parse("""{"error":null,"routing":[{"condition":"failed","rules":[{"channel":"monitor","after_s":0},{"channel":"sound","after_s":0}]},{"condition":"paused","rules":[{"channel":"monitor","after_s":0}]}],"channels":["monitor","sound","email"],"quiet":{"sound":"22:00-07:00"},"reminder_after_s":1800,"reminder_repeat_s":7200,"configured":{"email":false,"webhook":true}}""")
         assertEquals(2, n.routes.size)
