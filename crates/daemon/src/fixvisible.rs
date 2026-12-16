@@ -7,7 +7,6 @@
 
 use mason_adapter_api::AgentEvent;
 use mason_protocol::{BatchSuiteRun, FixLive, FixResult, RungDetail};
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const LIVE_DIR: &str = "landing-fix-live";
@@ -16,7 +15,7 @@ const RESULTS_FILE: &str = "landing-fix-results.jsonl";
 /// The most characters of a session's closing summary that are kept.
 pub const SUMMARY_MAX: usize = 600;
 
-#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Live {
     pub kind: String,
     pub started_ms: u64,
@@ -73,9 +72,12 @@ impl Tracker {
     }
 
     fn write(&self) {
-        if let Ok(text) = serde_json::to_string(&self.live) {
-            put(&self.path, &text);
-        }
+        let l = &self.live;
+        let v = serde_json::json!({
+            "kind": l.kind, "started_ms": l.started_ms, "turns": l.turns,
+            "last_tool": l.last_tool, "journal": l.journal,
+        });
+        put(&self.path, &v.to_string());
     }
 
     /// Note one event of the session. A turn is one message of the agent: a text or a tool call.
@@ -102,19 +104,22 @@ impl Tracker {
 }
 
 pub fn live(data: &Path, key: &str, now_ms: u64) -> Option<FixLive> {
-    let l: Live = serde_json::from_str(&std::fs::read_to_string(live_path(data, key)).ok()?).ok()?;
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(live_path(data, key)).ok()?).ok()?;
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let started_ms = v["started_ms"].as_u64().unwrap_or(0);
     Some(FixLive {
-        kind: l.kind,
-        started_ms: l.started_ms,
-        elapsed_ms: now_ms.saturating_sub(l.started_ms),
-        turns: l.turns,
-        last_tool: l.last_tool,
-        journal: l.journal,
+        kind: s("kind"),
+        started_ms,
+        elapsed_ms: now_ms.saturating_sub(started_ms),
+        turns: v["turns"].as_u64().unwrap_or(0) as u32,
+        last_tool: s("last_tool"),
+        journal: s("journal"),
     })
 }
 
 /// What one repair session left, before the ladder says how it ended.
-#[derive(Serialize, Deserialize, Default, Clone, Debug)]
+#[derive(Default, Clone, Debug)]
 pub struct Session {
     pub commit: String,
     pub files: Vec<String>,
@@ -127,17 +132,26 @@ pub fn clip_summary(text: &str) -> String {
 }
 
 pub fn keep_session(data: &Path, batch: u64, s: &Session) {
-    if let Ok(text) = serde_json::to_string(s) {
-        put(&data.join(SESSION_DIR).join(format!("{batch}.json")), &text);
-    }
+    let v = serde_json::json!({"commit": s.commit, "files": s.files, "summary": s.summary});
+    put(
+        &data.join(SESSION_DIR).join(format!("{batch}.json")),
+        &v.to_string(),
+    );
 }
 
 /// The session's leavings, once: the next attempt starts from nothing.
 pub fn take_session(data: &Path, batch: u64) -> Option<Session> {
     let path = data.join(SESSION_DIR).join(format!("{batch}.json"));
-    let s = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok();
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
     let _ = std::fs::remove_file(path);
-    s
+    Some(Session {
+        commit: v["commit"].as_str().unwrap_or("").to_string(),
+        files: v["files"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default(),
+        summary: v["summary"].as_str().unwrap_or("").to_string(),
+    })
 }
 
 /// Keep how an attempt ended, with what its session left (if it ran one).
