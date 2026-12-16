@@ -3940,6 +3940,7 @@ impl Runner {
                     g.current.map(|c| c.0),
                     Some(
                         StepId::FindingCause
+                            | StepId::Fixing
                             | StepId::WaitingAhead
                             | StepId::Promoting
                             | StepId::PostLand
@@ -4221,7 +4222,10 @@ impl Runner {
             "promoting" => self.step(StepId::Promoting),
             "landed" => self.steps_landed(),
             // The fix-forward rung is inside the finding-cause step: its message stays.
-            "fixing" => self.say("batch: fixing forward"),
+            "fixing" => {
+                self.say("batch: fixing forward");
+                self.step(StepId::Fixing);
+            }
             _ => {}
         }
         let note = match &*self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -6017,6 +6021,11 @@ impl Runner {
                                     &def, &batch, &asm, &active, &suites, &vr, &log_dir, &prefix,
                                     batch_id,
                                 );
+                                // The fix attempt is over: back to finding the cause (a
+                                // new round enters its own steps).
+                                if repair.is_err() {
+                                    self.step(StepId::FindingCause);
+                                }
                                 let (outcome, detail) = match &repair {
                                     Ok(head) => ("fixed", head.as_str()),
                                     Err(failure) => failure.result(),

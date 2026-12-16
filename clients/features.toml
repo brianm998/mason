@@ -444,6 +444,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-batch-steps]
+description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a click on a running batch's card, or on its line in Home's landing preview, opens the page"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "The Android phone app has no batch page yet; the Swift, iOS and Compose monitors draw the steps"
+android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+
 [feature.phone-compact-pages]
 description = "Landing, Landed, Health, Settings and the task graph have compact phone pages (one column, disclosure sections) instead of the wide pages"
 swift = "n/a"

@@ -1039,6 +1039,7 @@ struct ProjectLandingCard: View {
     }
 
     @ViewBuilder private func batch(_ b: Mason_V1_BatchLine) -> some View {
+        // A tap on the card's own background opens the batch page; controls inside keep theirs (#2988).
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             let color = batchSeverityColor(b.severity, theme)
             Text("Batch #\(b.id) · \(LandingCardText.batchSizeText(b))").font(theme.body(.semibold)).foregroundStyle(color)
@@ -1087,6 +1088,11 @@ struct ProjectLandingCard: View {
             }
             Button("Open batch") { model.go(.landingBatch(b.id)) }
                 .accessibilityIdentifier("landing-batch:\(b.id)")
+        }
+        .background {
+            Rectangle().fill(Color.clear).contentShape(Rectangle())
+                .onTapGesture { model.go(.landingBatch(b.id)) }
+                .accessibilityHidden(true)
         }
     }
 
