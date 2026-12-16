@@ -148,6 +148,10 @@ pub struct Facts {
     /// a GitHub run would overlay the base's workflows, so a check of the edited workflow would
     /// read the old copy. Such a run goes to a node (whose tree is the task's own) or waits.
     pub workflow_edit_unapproved: bool,
+    /// The OS of the machine a run kept here would use: [`crate::nodes::host_os`] in the daemon.
+    /// A Windows or Linux suite never runs on a machine of another OS. A field, not a call, so
+    /// the decision is the same whatever machine runs the tests.
+    pub host_os: crate::nodes::Os,
 }
 
 /// What a `build` or `unit` check weighs when it is placed: the host of the task's last check
@@ -503,6 +507,7 @@ impl Facts {
             coordinator_only: false,
             slow_notes: vec![],
             workflow_edit_unapproved: false,
+            host_os: crate::nodes::host_os(),
         }
     }
 
@@ -1081,7 +1086,7 @@ fn decide_here_or_off(f: &Facts) -> Place {
     if let Some(r) = f.suite_runs_on.as_deref().or(f.project_runs_on.as_deref()) {
         if let Some(os) = crate::nodes::os_of(r) {
             if os != crate::nodes::Os::Macos
-                && os != crate::nodes::host_os()
+                && os != f.host_os
                 && f.suite_github
                 && f.setup_failed.is_none()
             {
@@ -1688,6 +1693,7 @@ pub fn facts_for(
         coordinator_only: coordinator_only(d),
         slow_notes: vec![],
         workflow_edit_unapproved: task.is_some_and(|t| workflow_edit_unapproved(d, project, t)),
+        host_os: crate::nodes::host_os(),
     };
     let r = crate::nodes::rooms_with_notes(d, project, Some(suite));
     f.nodes = r.rooms;
@@ -2092,6 +2098,15 @@ pub fn config_view(d: &Daemon, project: &str) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// [`Facts::plain`] on a Linux host, the OS of its `ubuntu-latest` runner, so a run may stay
+    /// here whatever machine runs the test. The OS rule itself has its own tests below.
+    fn test_plain(global: Mode) -> Facts {
+        Facts {
+            host_os: crate::nodes::Os::Linux,
+            ..Facts::plain(global)
+        }
+    }
+
     fn load(held: Option<&str>, free: u32, waiting: u32, oldest_s: u64) -> LocalLoad {
         LocalLoad {
             held: held.map(String::from),
@@ -2110,7 +2125,7 @@ mod tests {
                 github_room,
                 spill_after_ms: 120_000,
             }),
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         }
     }
 
@@ -2123,7 +2138,7 @@ mod tests {
                 queue_max: 4,
                 spill_after_s: 120,
             }),
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         }
     }
 
@@ -2415,7 +2430,7 @@ mod tests {
     fn a_run_that_may_not_leave_stays_and_one_that_may_goes_off_machine() {
         let ok = || Facts {
             project_runs_on: Some("ubuntu-latest".into()),
-            ..Facts::plain(Mode::Remote)
+            ..test_plain(Mode::Remote)
         };
         assert_eq!(may_leave(&ok()).map(String::as_str), Ok("ubuntu-latest"));
         let rows: Vec<(&str, Facts, &str)> = vec![
@@ -2515,7 +2530,7 @@ mod tests {
         let node = |f: Facts| decide(&f);
         let with = |mode: Mode| Facts {
             nodes: vec![room("studio", 2, false, None)],
-            ..Facts::plain(mode)
+            ..test_plain(mode)
         };
         // `remote`: a node, with the project having a `[remote_runs]` or not.
         assert_eq!(node_name(&node(with(Mode::Remote))), Some("studio"));
@@ -2641,7 +2656,7 @@ mod tests {
             project: Some(mode),
             project_runs_on: None,
             nodes,
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         };
         let studio = || vec![room("studio", 2, false, None)];
         // `remote` with room: that node, marked so that a refusal waits instead of running here.
@@ -2710,7 +2725,7 @@ mod tests {
         // No mode of its own: the global switch alone never makes it wait.
         let p = decide(&Facts {
             project_runs_on: None,
-            ..Facts::plain(Mode::Remote)
+            ..test_plain(Mode::Remote)
         });
         assert_eq!(
             p.text(),
@@ -2769,9 +2784,49 @@ mod tests {
     }
 
     #[test]
+    fn a_linux_or_windows_suite_never_stays_on_a_host_of_another_os() {
+        use crate::nodes::Os;
+        // On a Mac, an ubuntu or windows suite goes to GitHub and says why.
+        for r in ["ubuntu-latest", "windows-2022"] {
+            let f = Facts {
+                host_os: Os::Macos,
+                suite_runs_on: Some(r.into()),
+                ..test_plain(Mode::Remote)
+            };
+            match decide(&f) {
+                Place::GitHub { runs_on, why, .. } => {
+                    assert_eq!(runs_on, r);
+                    assert!(why.contains("which this machine cannot give"), "{why}");
+                }
+                other => panic!("{r} on a Mac: {other:?}"),
+            }
+        }
+        // On a host of the suite's own OS the rule says nothing: the plain decision stands.
+        let f = Facts {
+            host_os: Os::Linux,
+            ..test_plain(Mode::Remote)
+        };
+        assert_eq!(decide(&f), gh("ubuntu-latest", Source::Global));
+        // A macOS suite is never moved by the rule, on a Mac or elsewhere.
+        for host in [Os::Macos, Os::Linux] {
+            let f = Facts {
+                host_os: host,
+                project_runs_on: Some("macos-latest".into()),
+                ..test_plain(Mode::Remote)
+            };
+            assert_eq!(decide(&f), gh("macos-latest", Source::Global), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn the_daemon_fills_the_host_os_from_the_machine() {
+        assert_eq!(Facts::plain(Mode::Remote).host_os, crate::nodes::host_os());
+    }
+
+    #[test]
     fn the_decision_table() {
-        let on = || Facts::plain(Mode::Remote);
-        let off = || Facts::plain(Mode::Local);
+        let on = || test_plain(Mode::Remote);
+        let off = || test_plain(Mode::Local);
         row("global on", on(), gh("ubuntu-latest", Source::Global));
         row(
             "global off",
@@ -2898,7 +2953,7 @@ mod tests {
                     let f = Facts {
                         task: *t,
                         project: *p,
-                        ..Facts::plain(g)
+                        ..test_plain(g)
                     };
                     let want = t.or(*p).unwrap_or(g);
                     let src = if t.is_some() {
@@ -2934,12 +2989,12 @@ mod tests {
     fn a_balanced_run_says_why_it_went_where_it_did() {
         let fr = Facts {
             task: Some(Mode::FavorRemote),
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         };
         assert!(decide(&fr).text().contains("favor-remote, GitHub had room"));
         let fl = Facts {
             task: Some(Mode::FavorLocal),
-            ..Facts::plain(Mode::Remote)
+            ..test_plain(Mode::Remote)
         };
         assert!(decide(&fl)
             .text()
@@ -3150,7 +3205,7 @@ mod tests {
                     ..LocalLoad::default()
                 },
             }),
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         }
     }
 
@@ -3242,7 +3297,7 @@ mod tests {
                                     queue_max: 4,
                                     spill_after_s: 1,
                                 }),
-                                ..Facts::plain(mode)
+                                ..test_plain(mode)
                             });
                             let p = decide(&f);
                             assert!(
@@ -3265,7 +3320,7 @@ mod tests {
         let f = coordinator(Facts {
             suite_remote: false,
             nodes: vec![room("marmot", 2, false, None)],
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         });
         assert!(
             matches!(decide(&f), Place::Node { ref name, .. } if name == "marmot"),
@@ -3275,7 +3330,7 @@ mod tests {
         // No node has room: it waits for one, it is not given to GitHub.
         let f = coordinator(Facts {
             suite_remote: false,
-            ..Facts::plain(Mode::Remote)
+            ..test_plain(Mode::Remote)
         });
         let p = decide(&f);
         assert!(p.waits_for_node(), "{p:?}");
@@ -3286,7 +3341,7 @@ mod tests {
         let f = coordinator(Facts {
             suite_remote: false,
             nodes: vec![room("marmot", 2, false, None)],
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         });
         let p = decide(&f);
         assert!(matches!(p, Place::Node { ref name, .. } if name == "marmot"));
@@ -3298,7 +3353,7 @@ mod tests {
 
         let f = coordinator(Facts {
             suite_remote: false,
-            ..Facts::plain(Mode::Remote)
+            ..test_plain(Mode::Remote)
         });
         let p = decide(&f);
         assert!(p.waits_for_node(), "{p:?}");
@@ -3307,7 +3362,7 @@ mod tests {
         let f = coordinator(Facts {
             suite_remote: true,
             nodes: vec![room("marmot", 2, false, None)],
-            ..Facts::plain(Mode::Remote)
+            ..test_plain(Mode::Remote)
         });
         assert!(
             !decide(&f).text().contains(OVERRIDDEN),
@@ -3324,7 +3379,7 @@ mod tests {
                     device,
                     exclusive,
                     nodes,
-                    ..Facts::plain(Mode::Remote)
+                    ..test_plain(Mode::Remote)
                 });
                 let p = decide(&f);
                 assert!(p.waits_for_node(), "{p:?}");
@@ -3343,14 +3398,14 @@ mod tests {
     fn a_coordinator_places_a_project_without_remote_runs_on_a_node_or_waits() {
         let f = coordinator(Facts {
             project_runs_on: None,
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         });
         let p = decide(&f);
         assert!(p.waits_for_node(), "{p:?}");
         let f = coordinator(Facts {
             project_runs_on: None,
             nodes: vec![room("marmot", 2, false, None)],
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         });
         assert!(matches!(decide(&f), Place::Node { .. }));
     }
@@ -3359,7 +3414,7 @@ mod tests {
     fn a_coordinator_ignores_a_local_pin_and_favor_remote_room_here() {
         let f = coordinator(Facts {
             task: Some(Mode::Local),
-            ..Facts::plain(Mode::Local)
+            ..test_plain(Mode::Local)
         });
         assert!(decide(&f).is_github());
         // GitHub is full and this machine has room: favor-remote would come back here.
@@ -3374,7 +3429,7 @@ mod tests {
     fn a_coordinator_says_why_a_run_waits() {
         let f = coordinator(Facts {
             exclusive: true,
-            ..Facts::plain(Mode::Remote)
+            ..test_plain(Mode::Remote)
         });
         let p = decide(&f);
         assert!(p.waits_for_node(), "{p:?}");
@@ -3386,12 +3441,12 @@ mod tests {
     fn without_the_switch_the_decision_is_what_it_was() {
         let f = Facts {
             task: Some(Mode::Local),
-            ..Facts::plain(Mode::Remote)
+            ..test_plain(Mode::Remote)
         };
         assert!(matches!(decide(&f), Place::Local { .. }));
         let f = Facts {
             suite_remote: false,
-            ..Facts::plain(Mode::Remote)
+            ..test_plain(Mode::Remote)
         };
         assert!(matches!(decide(&f), Place::Local { .. }));
     }

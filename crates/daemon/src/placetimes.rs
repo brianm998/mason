@@ -442,9 +442,12 @@ mod tests {
             &|_| node.clone(),
             150,
         );
+        // A Linux host, the OS of the plain facts' `ubuntu-latest` runner: the test is about
+        // node timings, not the OS rule, and gives the same answer on any machine.
         let f = crate::place::Facts {
             nodes: kept,
             slow_notes: said,
+            host_os: crate::nodes::Os::Linux,
             ..crate::place::Facts::plain(mode)
         };
         crate::place::decide(&f)
