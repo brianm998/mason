@@ -6505,6 +6505,41 @@ pub(crate) fn session_agent_in<'a>(
     (agent, eff)
 }
 
+/// Drop the model of `res` that names another provider's model (task 2961). A model from the
+/// definition, a step, the project or the overlay names a model of the project's preferred
+/// provider, so it goes when the step runs on another provider's account; an owner's (runtime
+/// or task) model goes when its name belongs to another provider's family. The mapping of the
+/// step's provider decides then. Returns the note for the launch row's `model_from`.
+pub(crate) fn drop_foreign_model(
+    res: &mason_definition::layers::Resolved,
+    preferred: Provider,
+    step: Provider,
+) -> (mason_definition::layers::Resolved, Option<String>) {
+    use mason_definition::layers::Source;
+    let Some(a) = &res.model else {
+        return (res.clone(), None);
+    };
+    let owner = matches!(a.source, Source::Runtime { .. } | Source::Task);
+    let family = mason_adapter_api::foreign_model(step.name(), &a.value);
+    let drop = if owner {
+        family.is_some()
+    } else {
+        preferred != step
+    };
+    if !drop {
+        return (res.clone(), None);
+    }
+    let names = family.unwrap_or_else(|| preferred.name());
+    let note = format!(
+        "{} names a {names} model; {} used its mapping",
+        a.value,
+        step.name()
+    );
+    let mut out = res.clone();
+    out.model = None;
+    (out, Some(note))
+}
+
 /// [`session_agent_for`] for a step's context.
 pub(crate) fn session_agent(c: &Ctx) -> (crate::config::AgentCfg, crate::tiermap::Effective) {
     session_agent_for(&c.d, &c.project)
@@ -7598,7 +7633,12 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     for p in &eff.problems {
         tracing::warn!(project = %c.project.id, "{p}");
     }
-    let mut launched = mason_definition::tiers::launch(&c.res, &eff.mapping, &agent.ladder);
+    let (res, foreign_note) = drop_foreign_model(&c.res, c.project.agent().provider, step_provider);
+    let mut launched = mason_definition::tiers::launch(&res, &eff.mapping, &agent.ladder);
+    if let Some(n) = foreign_note {
+        tracing::warn!(task = c.task.0, "{n}");
+        launched.model_from = n;
+    }
     if review_task {
         crate::review::pin_effort(&c.d, c.task, &c.step.name, &mut launched);
     }
@@ -7614,7 +7654,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // The account's own model and endpoint (task 1631): the model unless something
     // (a step, the project, the task) names one outright.
     if let Some(a) = c.d.accounts.iter().find(|a| a.name == c.project.account) {
-        if c.res.model.is_none() {
+        if res.model.is_none() {
             if let Some(m) = &a.model {
                 spec.model = Some(m.clone());
             } else if a.is_node_model() {
@@ -10233,6 +10273,65 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_definition_model_of_the_preferred_provider_is_dropped_on_another_providers_account() {
+        use mason_definition::layers::{Attr, Resolved, Source};
+        let res = Resolved {
+            model: Some(Attr {
+                value: "sonnet".into(),
+                source: Source::Project,
+            }),
+            ..Default::default()
+        };
+        let (out, note) = super::drop_foreign_model(
+            &res,
+            crate::config::Provider::Claude,
+            crate::config::Provider::Codex,
+        );
+        assert!(out.model.is_none());
+        assert_eq!(
+            note.as_deref(),
+            Some("sonnet names a claude model; codex used its mapping")
+        );
+        // On the preferred provider's own account it stays.
+        let (out, note) = super::drop_foreign_model(
+            &res,
+            crate::config::Provider::Claude,
+            crate::config::Provider::Claude,
+        );
+        assert_eq!(out.model.as_ref().map(|a| a.value.as_str()), Some("sonnet"));
+        assert!(note.is_none());
+    }
+
+    #[test]
+    fn an_owner_model_override_of_another_provider_is_dropped_with_a_note() {
+        use mason_definition::layers::{Attr, Resolved, Source};
+        let res = |m: &str| Resolved {
+            model: Some(Attr {
+                value: m.into(),
+                source: Source::Task,
+            }),
+            ..Default::default()
+        };
+        let (out, note) = super::drop_foreign_model(
+            &res("opus"),
+            crate::config::Provider::Codex,
+            crate::config::Provider::Codex,
+        );
+        assert!(out.model.is_none());
+        assert!(note.unwrap().contains("opus names a claude model"));
+        // The step provider's own name, or one in neither family, stays.
+        for m in ["gpt-5-codex", "my-local-model"] {
+            let (out, note) = super::drop_foreign_model(
+                &res(m),
+                crate::config::Provider::Claude,
+                crate::config::Provider::Codex,
+            );
+            assert_eq!(out.model.as_ref().map(|a| a.value.as_str()), Some(m));
+            assert!(note.is_none());
+        }
+    }
+
     use mason_core::{State, StepOutcome, StepRun, StepRunId, TaskId, Timestamp};
 
     #[test]
@@ -11664,7 +11763,7 @@ mod session_agent_tests {
         let p = project("cx");
         for text in [
             crate::diagnose::session_spec("t", &dir, &p, &eff, agent.provider).0,
-            crate::diagnose::repeat_session_spec("t", &dir, &p, &eff).0,
+            crate::diagnose::repeat_session_spec("t", &dir, &p, &eff, agent.provider).0,
         ] {
             let m = text.model.unwrap_or_default();
             assert!(!m.contains("opus") && !m.contains("sonnet"), "{m}");

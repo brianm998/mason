@@ -1128,6 +1128,21 @@ impl Drop for BaseCheckout<'_> {
     }
 }
 
+/// The project's model and effort keys name the preferred provider's models and efforts: on
+/// another provider's account they are dropped and that provider's own pair stands (task 2961).
+fn preferred_only(
+    project: &crate::config::ProjectCfg,
+    on: crate::config::Provider,
+    model: &Option<String>,
+    effort: &Option<String>,
+) -> (Option<String>, Option<String>) {
+    if project.agent().provider == on {
+        (model.clone(), effort.clone())
+    } else {
+        (None, None)
+    }
+}
+
 /// The session the diagnosis runs, with the model and effort the project, the provider file
 /// and the built-in table settle on, and the words that say what they were.
 pub fn session_spec(
@@ -1140,9 +1155,11 @@ pub fn session_spec(
     let (entry, from) = crate::tiermap::diagnose_entry(
         eff,
         provider,
-        (
-            project.diagnose_model.clone(),
-            project.diagnose_effort.clone(),
+        preferred_only(
+            project,
+            provider,
+            &project.diagnose_model,
+            &project.diagnose_effort,
         ),
     );
     spec_of(text, wt, entry, from)
@@ -1155,12 +1172,15 @@ pub fn repeat_session_spec(
     wt: &std::path::Path,
     project: &crate::config::ProjectCfg,
     eff: &crate::tiermap::Effective,
+    provider: crate::config::Provider,
 ) -> (SessionSpec, String) {
     let (entry, from) = crate::tiermap::repeat_entry(
         eff,
-        (
-            project.diagnose_repeat_model.clone(),
-            project.diagnose_repeat_effort.clone(),
+        preferred_only(
+            project,
+            provider,
+            &project.diagnose_repeat_model,
+            &project.diagnose_repeat_effort,
         ),
     );
     spec_of(text, wt, entry, from)
@@ -1959,6 +1979,40 @@ fn applied_alerts(d: &Daemon) -> Vec<(String, String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnose_model_is_the_preferred_providers_only() {
+        use crate::config::Provider;
+        let mut p =
+            crate::config::parse_project("p", "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n").unwrap();
+        p.diagnose_model = Some("opus".into());
+        p.diagnose_repeat_model = Some("opus".into());
+        let dir = std::env::temp_dir();
+        let wt = std::path::Path::new("/w");
+        let own = crate::tiermap::effective(&dir, Provider::Claude, "");
+        assert_eq!(
+            session_spec("t", wt, &p, &own, Provider::Claude)
+                .0
+                .model
+                .as_deref(),
+            Some("opus")
+        );
+        let other = crate::tiermap::effective(&dir, Provider::Codex, "");
+        assert_ne!(
+            session_spec("t", wt, &p, &other, Provider::Codex)
+                .0
+                .model
+                .as_deref(),
+            Some("opus")
+        );
+        assert_ne!(
+            repeat_session_spec("t", wt, &p, &other, Provider::Codex)
+                .0
+                .model
+                .as_deref(),
+            Some("opus")
+        );
+    }
+
     use mason_adapters::runner::FailReason;
 
     fn none_row(id: u64, args: &str) -> DiagnosisRow {

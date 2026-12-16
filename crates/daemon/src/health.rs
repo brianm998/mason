@@ -1152,8 +1152,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
     };
     let project = project.clone();
     let wt = make_checkout(d, sid, &project);
-    let agent = project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &project.overlay_text);
+    let (agent, eff) = crate::jobs::session_agent_for(d, &project);
     let tier = if severe {
         mason_definition::tiers::Tier::Deep
     } else {
