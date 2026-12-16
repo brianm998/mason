@@ -63,9 +63,16 @@ if has base.alone && [ ! -d x ]; then echo "error: the base alone is red another
 echo "lint clean"
 "#;
 
+/// The `alpha` suite's command: a green TAP run, so the batch tier passes and only the lint
+/// tier judges the batch (without it `sh checks.sh alpha` fails and the batch tier is red).
+const ALPHA: &str = "#!/bin/sh\necho \"1..1\"\necho \"ok 1 - alpha\"\n";
+
 fn project(size: usize, base: &[(&str, &str)]) -> W {
-    let mut files: Vec<(&str, &str)> =
-        vec![(".mason/mason.toml", DEFINITION), ("lintcheck.sh", LINT)];
+    let mut files: Vec<(&str, &str)> = vec![
+        (".mason/mason.toml", DEFINITION),
+        ("lintcheck.sh", LINT),
+        ("checks.sh", ALPHA),
+    ];
     files.extend_from_slice(base);
     world(&tiers(size), &files)
 }
