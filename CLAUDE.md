@@ -56,6 +56,7 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   scripts that ran and failed, and are not known red at the base, as yours. This is for a check
   or test step only: a landing batch whose runner ran out of time is held, not sent back, so a
   landing send-back never turns on a `not run` line and you do not resubmit unchanged for one.
+- A `cargo-workspace` red whose only named failures are marked "not yours" (base reds with a fix task), and that GitHub cut at its 3600 s runner limit, is not yours: change no code for it; resubmit unchanged and name the fix tasks it waits on.
 - `run_check` `build` and `unit` are cargo-only and select nothing for clients/swift or
   clients/compose: before `submit_change` on a client change, run `run_check` name `tests` with
   `changed: true` (it runs swift-clients/compose-clients on their node) and get it green.
