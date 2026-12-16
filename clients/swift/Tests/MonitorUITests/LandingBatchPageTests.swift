@@ -37,6 +37,7 @@ final class LandingBatchPageTests: XCTestCase {
         line.id = 42; line.running = true; line.tasks = [1]
         var card = Mason_V1_ProjectLanding()
         card.project = "mason"; card.batches = [line]
+        card.items = [.with { $0.task = 1; $0.key = "#1"; $0.project = "mason"; $0.status = "in_batch"; $0.batch = 42 }]
         let preview = LandingPreview(cards: [card])
         XCTAssertEqual(preview.projects.first?.batchIds, [42])
         let model = MonitorModel()
