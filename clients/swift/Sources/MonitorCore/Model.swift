@@ -51,6 +51,7 @@ public final class MonitorModel {
             sidebarRevision &+= 1
             updateLinkSidebar(sidebar)
             searchIndex = nil
+            resting.rebuild(from: sidebar)
         }
     }
     /// Bumped on every new sidebar, so derived layouts know when to be rebuilt.
@@ -156,9 +157,14 @@ public final class MonitorModel {
     /// A task's cells as its last sidebar view drew them, without reading the live entry (so a
     /// view that calls this is not redrawn by a progress message).
     public func restingCells(task id: UInt64) -> [ProgressCell] {
-        for sec in sidebar?.sections ?? [] { if let r = sec.rows.first(where: { $0.id == id }) { return r.progress } }
-        return []
+        resting.entry(id).cells
     }
+    /// The resting cells of one task as an observable of its own: a card that reads it is redrawn
+    /// only when this task's cells change, not on every sidebar push.
+    public func restingEntry(task id: UInt64) -> RestingCells { resting.entry(id) }
+    /// How many times the by-task dictionary was rebuilt (once per sidebar assignment).
+    public var restingRebuilds: Int { resting.rebuilds }
+    let resting = RestingStore()
     public var lastSeq: UInt64 {
         get { live.lastSeq }
         set { live.lastSeq = newValue }
