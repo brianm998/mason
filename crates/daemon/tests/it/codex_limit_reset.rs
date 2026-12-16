@@ -8,7 +8,6 @@
 #![cfg(unix)]
 
 use crate::support::*;
-use mason_core::*;
 use serde_json::json;
 
 /// `Mon D HH:MM` for the instant `secs`, in the host's local time (what codex prints).
