@@ -466,10 +466,9 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.github-links]
 description = "Every live GitHub run of a landing batch or a task has a clickable link: suites, CI (also while queued), PRs, and the runners page while a run waits for a runner unit; task cards carry a GitHub chip"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
-platform_reason = "The Compose task follows this Swift one (stage 2835)"
 android_reason = "Not in the Android phone app yet: it has no landing batch or task card screens for it"
 
 [feature.landing-batch-size]

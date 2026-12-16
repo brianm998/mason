@@ -442,6 +442,13 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
                 LinkedText(model, line, theme.small(color = theme.muted), Modifier.testTag("detail:wait-chain:$i"))
             }
         }
+        GithubLinks.all(r.active_github).takeIf { it.isNotEmpty() }?.let { live ->
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.testTag("detail:github")) {
+                Text("GitHub", style = theme.body(color = theme.muted))
+                GithubLinkList(live, "detail:github")
+            }
+        }
         if (r.issue != 0L || d.ci_links.isNotEmpty()) CiLinksLine(d.ci_links, r.issue, r.issue_url)
         ProviderServing.pageLine(r)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("detail:account")) }
         if (ctl.cpu) Text(cpuTaskLine(d.cpu_permille), style = theme.body(color = theme.muted), modifier = Modifier.testTag("cpu"))
@@ -606,15 +613,12 @@ fun LandingPage(model: MonitorModel) {
                         LandNowButton(model, LandNowTarget.Batch(b.id), model.canLandNow(b))
                     }
                     b.ci?.let { ci ->
-                        val uri = androidx.compose.ui.platform.LocalUriHandler.current
-                        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-                            Text(
-                                batchCiText(ci),
-                                style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted),
-                            )
-                            batchCiUrl(ci)?.let { u -> Link("CI run") { uri.openUri(u) } }
-                        }
+                        Text(
+                            batchCiText(ci),
+                            style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted),
+                        )
                     }
+                    BatchGithubLinks(b, "batch:github:${b.id}")
                 }
                 if (l.queue_idle_ms > 0) {
                     Text(
@@ -827,7 +831,10 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
         val layout = landingLayout(items, batches)
         layout.groups.forEach { grp ->
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), modifier = Modifier.testTag("batchheader:${grp.batch}")) {
-                LinkedText(model, batchHeaderText(grp), theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
+                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                    LinkedText(model, batchHeaderText(grp), theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
+                    grp.header?.let { GithubHeaderLink(it) }
+                }
                 grp.header?.let { LandNowButton(model, LandNowTarget.Batch(it.id), model.canLandNow(it)) }
             }
             val why = grp.header?.severity_reason.orEmpty()
