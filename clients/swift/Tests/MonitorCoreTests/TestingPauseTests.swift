@@ -109,9 +109,9 @@ final class TestingPauseTests: XCTestCase {
 
     func testSubscriptionAsksForOptionsOnlyWhileTheDialogIsOpen() {
         let m = MonitorModel()
-        XCTAssertFalse(Connection.subscribe(for: m).views.contains(.testingPauseOptions))
+        XCTAssertFalse(MonitorConnection.subscribe(for: m).views.contains(.testingPauseOptions))
         m.askTestingPause(project: "mason")
-        let s = Connection.subscribe(for: m)
+        let s = MonitorConnection.subscribe(for: m)
         XCTAssertTrue(s.views.contains(.testingPauseOptions))
         XCTAssertEqual(s.projects, ["mason"])
     }
