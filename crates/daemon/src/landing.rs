@@ -5677,6 +5677,60 @@ impl Runner {
                 if self.yield_now() {
                     yield_batch!('outer);
                 }
+                // A lint-only red whose files exactly one member touches (typically adds) is that
+                // member's: parked at once, before a repair is tried (#3007). Compile errors and
+                // files several members touch keep the order: fix first, then the lint blame.
+                if !floor
+                    && active.len() > 1
+                    && vr.failing.is_empty()
+                    && self.cfg.ladder.contains(&Rung::Fix)
+                    && self.lint_only_red(&vr.failed.iter().cloned().collect::<Vec<_>>())
+                {
+                    let files = self
+                        .lint_files
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let text = self
+                        .lint_text
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let mut sole: Option<u64> = None;
+                    let mut ok = !files.is_empty() && compile_errors(&text).is_empty();
+                    if ok {
+                        for f in &files {
+                            let owners = blame_by_files(std::slice::from_ref(f), &active, &self.fps);
+                            match (owners.as_slice(), sole) {
+                                ([o], None) => sole = Some(*o),
+                                ([o], Some(s)) if *o == s => {}
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let (true, Some(id)) = (ok, sole) {
+                        let ev = format!(
+                            "lint file {}: only task #{id} touches it",
+                            files.join(", ")
+                        );
+                        self.park(&mut parked, &mut active, &[id], batch_id, &vr);
+                        if let Some(p) = parked.last_mut() {
+                            p.reason.push_str(&format!("; evidence: {ev}"));
+                            p.feedback.push_str(&format!("\n\nWhy you: {ev}"));
+                        }
+                        let n = format!(
+                            "batch #{batch_id}: the lint red names only {}, which task #{id} alone touches; it is parked before any fix",
+                            files.join(", ")
+                        );
+                        self.say(&n);
+                        provisional.clear();
+                        note = n;
+                        continue 'outer;
+                    }
+                }
                 let mut env_checked = false;
                 let mut ladder: Vec<Option<Rung>> =
                     self.cfg.ladder.iter().copied().map(Some).collect();
