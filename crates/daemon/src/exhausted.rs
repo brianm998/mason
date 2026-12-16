@@ -549,6 +549,12 @@ fn check_at_base(
              Output tail:\n```\n{tail}\n```\n\nFiled by the test step's {by}.{guard}",
             guard = basecheck::client_guard_note(&format!("{scope} {t} {tail}"))
         );
+        // A pseudo-test (a broken build) has no test to add.
+        let body = if crate::baselift::is_pseudo(t) {
+            body
+        } else {
+            basecheck::with_regression_note(body)
+        };
         let matched = crate::baselift::is_pseudo(t)
             .then(|| build_entry_fix(c, scope, &base, &body))
             .flatten();

@@ -88,6 +88,18 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(branches.last?.label, "Pushing")
     }
 
+    func testHeldBackMemberIsNotStillVerifying() {
+        var b = Mason_V1_BatchLine(); b.tasks = [1, 2, 3]; b.heldBack = [1]; b.phase = "verifying"; b.splitRound = 1
+        let branches = LandingCards.splitBranches(b)
+        XCTAssertEqual(branches.map(\.kind), ["held", "verifying"])
+        XCTAssertEqual(branches.last?.tasks, [2, 3])
+    }
+
+    func testFirstRoundBatchWithNothingHeldHasNoBranches() {
+        var b = Mason_V1_BatchLine(); b.tasks = [1, 2]; b.phase = "verifying"; b.splitRound = 1
+        XCTAssertTrue(LandingCards.splitBranches(b).isEmpty)
+    }
+
     func testUnsplitBatchHasNoBranches() {
         var b = Mason_V1_BatchLine(); b.tasks = [1, 2]
         XCTAssertTrue(LandingCards.splitBranches(b).isEmpty)
@@ -122,6 +134,18 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertTrue(LandingCards.unplanned(c).isEmpty)
         c.planned = [g(1, [200], "x")]
         XCTAssertEqual(LandingCards.unplanned(c).map(\.task), [201, 202])
+    }
+
+    func testTheBatchFinishAndEachGroupsLandingTimeAreShown() {
+        var b = Mason_V1_BatchLine()
+        XCTAssertEqual(LandingCardText.etaText(b), "", "an older daemon sends none")
+        b.etaText = "lands ~07:25 if green, +~40 min per red round"
+        XCTAssertEqual(LandingCardText.etaText(b), "lands ~07:25 if green, +~40 min per red round")
+        XCTAssertEqual(LandingCardText.etaText(nil), "")
+        var c = card("p", queued: 1)
+        var g = Mason_V1_PlannedGroup(); g.ordinal = 1; g.tasks = [200]; g.endsText = "full at 1 tasks"; g.landsText = "lands ~09:10"
+        c.planned = [g]
+        XCTAssertEqual(LandingCards.plannedGroups(c)[0].why, "full at 1 tasks · lands ~09:10")
     }
 
     func testStubRoutesRoundTripThroughUrls() {

@@ -380,22 +380,48 @@ impl Members {
         self
     }
 
-    /// Why the batch is to stop waiting on its remaining verification because the owner
-    /// pressed Land now on a member while it ran, if it is. Unlike force, it keeps the
-    /// freeze: a frozen project's batch is stopped only when a member is the fix.
-    pub fn land_now(&self, d: &Daemon) -> Option<String> {
-        let t = self.tasks.iter().find(|t| {
-            d.store.landing_flag(t.0).ok().flatten().as_deref() == Some(LAND_NOW_RUNNING)
-        })?;
+    /// The members the owner pressed Land now on while their batch ran. Under a freeze only
+    /// the fix counts: the rest are held back whatever the mark.
+    fn land_now_marked(&self, d: &Daemon) -> Vec<TaskId> {
         let frozen = d
             .store
             .freezes()
             .ok()
             .and_then(|v| v.into_iter().find(|f| f.project == self.project));
-        if let Some(f) = frozen {
-            if !self.tasks.iter().any(|x| Some(x.0) == f.fix_task) {
-                return None;
-            }
+        self.tasks
+            .iter()
+            .filter(|t| {
+                d.store.landing_flag(t.0).ok().flatten().as_deref() == Some(LAND_NOW_RUNNING)
+            })
+            .filter(|t| frozen.as_ref().is_none_or(|f| f.fix_task == Some(t.0)))
+            .copied()
+            .collect()
+    }
+
+    /// The members Land now takes out of a batch of several: marked, while some other member is
+    /// not. Each lands in a batch of its own; the rest are verified again as a smaller batch.
+    /// The whole-batch form marks every member and takes none out.
+    pub fn land_now_split(&self, d: &Daemon) -> Vec<TaskId> {
+        if self.tasks.len() < 2 {
+            return vec![];
+        }
+        let marked = self.land_now_marked(d);
+        if marked.len() == self.tasks.len() {
+            return vec![];
+        }
+        marked
+    }
+
+    /// Why the batch is to stop waiting on its remaining verification because the owner
+    /// pressed Land now on every member while it ran (a batch of one, or the whole-batch
+    /// form), if it is. Unlike force, it keeps the freeze: a frozen project's batch is stopped
+    /// only when a member is the fix. Land now on one member of several does not stop the
+    /// others: see [`Members::land_now_split`].
+    pub fn land_now(&self, d: &Daemon) -> Option<String> {
+        let marked = self.land_now_marked(d);
+        let t = marked.first()?;
+        if !self.land_now_split(d).is_empty() {
+            return None;
         }
         Some(format!(
             "land now by the owner (task #{}): the remaining tests run after the merge",
@@ -415,6 +441,12 @@ impl Members {
     pub fn forced(&self, d: &Daemon) -> Option<String> {
         if let Some(why) = self.superseded.as_ref().and_then(|f| f()) {
             return Some(why);
+        }
+        if let Some(t) = self.land_now_split(d).first() {
+            return Some(format!(
+                "land now by the owner (task #{}): it lands alone, the others are verified again in a smaller batch",
+                t.0
+            ));
         }
         self.tasks
             .iter()

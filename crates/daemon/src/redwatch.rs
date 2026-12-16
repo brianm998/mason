@@ -474,6 +474,7 @@ fn file_once(d: &Arc<Daemon>, pid: mason_core::ProjectId, suite: &str, tip: &str
          it is red on develop and not those tasks' change.\n\nTasks that meet it are told \"red \
          on develop\" in their check results.\n\nFiled by the red-develop watch (#1023)."
     );
+    let body = crate::basecheck::with_regression_note(body);
     let _ = d.emit(EventKind::TaskFiled {
         project: pid,
         title: mason_testing::basered::title(suite, short(tip), &error),
@@ -582,6 +583,13 @@ pub fn pass_at(d: &Arc<Daemon>, now: u64) {
             let ok = fixed(&real, &failing);
             if !ok.is_empty() {
                 deliver(d, pid, &suite.name, &ok, (&base, &tip), None, now);
+            }
+        }
+        // A freeze a landing base check set lifts when its tests pass at this tip.
+        if let Some(pr) = d.project(pid) {
+            let names: Vec<String> = suites.iter().map(|s| s.name.clone()).collect();
+            if crate::base_red_once::lifted(&d.store, &pr.id, &tip, &names) {
+                d.landing.wake();
             }
         }
         // 3: the same unexplained failure in several tasks.
