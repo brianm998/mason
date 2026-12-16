@@ -40,6 +40,7 @@ HAND = {
     PREFIX + "TEST_MIN_WAIT_S": ("test hook", "minimum wait of a test step; checked by hand", "make test-only"),
     PREFIX + "TESTING_PAUSE_REMIND_S": ("test hook", "seconds between the spoken reminders of a testing pause, so an exit test need not wait 3 h (testing_pause.rs doc comment); checked by hand", "make test-only"),
     PREFIX + "WORLD_PHASES": ("test hook", "turns on the per-phase timing lines of the test world, for diagnosing a slow test (tests/support doc comment); checked by hand", "make test-only"),
+    PREFIX + "COVMAP_TEST_LIMIT_SECS": ("test hook", "lowers the per-test limit of a coverage-map run so an exit test can hit it quickly (covmap.rs doc comment); checked by hand", "make test-only"),
     PREFIX + "NODE_CLI": ("path", "names the CLI a node run uses, \"for tests\" (node_run.rs doc comment); checked by hand", "make test-only"),
     PREFIX + "NO_OPEN": ("test hook", "stops `init` opening the monitor; set by tests and an exit script only; checked by hand", "make test-only"),
     PREFIX + "GIT": ("path", "overrides the git program landing runs (git.rs doc comment); set by one test only; checked by hand", "make test-only"),
