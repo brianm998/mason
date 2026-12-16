@@ -5,6 +5,7 @@
 //! alone that is red with the same failure; otherwise the red is the batch's.
 
 use crate::support;
+use mason_core::TaskId;
 use mason_daemon::landing::{base_proof, BaseRun, RedShape};
 use std::collections::{BTreeMap, BTreeSet};
 use support::lw::*;
