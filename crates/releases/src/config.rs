@@ -61,6 +61,9 @@ pub struct Train {
     pub secrets: Vec<Secret>,
     pub assets: Assets,
     pub notes: NotesStyle,
+    /// `[train.notes] footer` (task 2526): a repository path whose Markdown is appended to
+    /// every draft's notes.
+    pub notes_footer: Option<String>,
     pub destinations: Vec<Destination>,
     /// The release-fix loop (`[train.fix]`); off unless the file turns it on.
     pub fix: FixConfig,
@@ -654,7 +657,7 @@ impl<'s> Cx<'s> {
         let provider = self.provider(t, f, span.clone(), &build);
         let secrets = self.secrets(t, f);
         let assets = self.assets(t, f);
-        let notes = self.notes(t, f);
+        let (notes, notes_footer) = self.notes(t, f);
         let destinations = self.destinations(t, f);
         let fix = self.fix(t, f);
         let drafts = self.drafts(t, f);
@@ -672,6 +675,7 @@ impl<'s> Cx<'s> {
             secrets,
             assets,
             notes,
+            notes_footer,
             destinations,
             fix,
             drafts,
@@ -1072,13 +1076,13 @@ impl<'s> Cx<'s> {
         a
     }
 
-    fn notes(&mut self, t: &dyn TableLike, f: &str) -> NotesStyle {
+    fn notes(&mut self, t: &dyn TableLike, f: &str) -> (NotesStyle, Option<String>) {
         let Some((s, _)) = self.sub(t, f, "notes") else {
-            return NotesStyle::default();
+            return (NotesStyle::default(), None);
         };
         let p = join(f, "notes");
-        self.unknown_keys(s, &p, &["style"]);
-        match self.string(s, &p, "style").as_deref() {
+        self.unknown_keys(s, &p, &["style", "footer"]);
+        let style = match self.string(s, &p, "style").as_deref() {
             None => NotesStyle::default(),
             Some("user-facing") => NotesStyle::UserFacing,
             Some("changelog") => NotesStyle::Changelog,
@@ -1090,7 +1094,21 @@ impl<'s> Cx<'s> {
                 );
                 NotesStyle::default()
             }
-        }
+        };
+        let footer = self.string(s, &p, "footer").and_then(|v| {
+            let v = v.trim().to_string();
+            if v.starts_with('/') || v.split('/').any(|c| c == "..") {
+                self.bad(
+                    Self::val_span(s, "footer"),
+                    &join(&p, "footer"),
+                    "must be a path inside the repository",
+                );
+                None
+            } else {
+                Some(v)
+            }
+        });
+        (style, footer)
     }
 
     fn fix(&mut self, t: &dyn TableLike, f: &str) -> FixConfig {
