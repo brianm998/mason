@@ -512,11 +512,19 @@ fn masons_own_impact_map_selects_suites_by_path() {
     // A client change also runs `guards` (the repository's own checks).
     assert_eq!(
         pick(&["clients/swift/Sources/A.swift"]),
-        two("swift-clients", "guards")
+        Selection::Some(
+            ["swift-clients", "ios-unit", "guards"]
+                .map(String::from)
+                .to_vec()
+        )
     );
     assert_eq!(
         pick(&["clients/compose/core/B.kt"]),
-        two("compose-clients", "guards")
+        Selection::Some(
+            ["compose-clients", "android-unit", "guards"]
+                .map(String::from)
+                .to_vec()
+        )
     );
     assert_eq!(
         pick(&[
@@ -549,12 +557,17 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert!(windows(&["crates/store/src/lib.rs"]));
     assert!(!windows(&["docs/x.md"]));
     assert!(!windows(&["clients/swift/Sources/A.swift"]));
-    // Shared client inputs run the three build suites; `exit-scripts` (s249) runs only for a
+    // Shared client inputs run the build suites (and android-unit); `exit-scripts` (s249) runs only for a
     // change under `scripts/exit/`.
     let three = Selection::Some(
-        ["cargo-workspace", "swift-clients", "compose-clients"]
-            .map(String::from)
-            .to_vec(),
+        [
+            "cargo-workspace",
+            "swift-clients",
+            "compose-clients",
+            "android-unit",
+        ]
+        .map(String::from)
+        .to_vec(),
     );
     // `clients/tokens.toml` also runs the conformance check that reads it.
     assert_eq!(
@@ -596,15 +609,15 @@ fn masons_own_impact_map_selects_suites_by_path() {
     assert!(picked(&["crates/daemon/src/a.rs"]));
     assert!(!picked(&["clients/swift/Sources/A.swift"]));
     assert!(!picked(&["docs/x.md"]));
-    // `[step.test] suites` lists all ten unit-level suites: `guards`, `exit-guards` and
+    // `[step.test] suites` lists all twelve unit-level suites: `guards`, `exit-guards` and
     // `exit-census` joined the step's list so a task's test step runs what its impact map
     // selects (2026-12-15), as run_check already did (s998, decision 0991). This follows the
     // definition as written; a change to the bindings updates the number on purpose.
-    // `windows-check` is the eleventh: its `portability` level is bound to the test step only,
+    // `windows-check` is the thirteenth: its `portability` level is bound to the test step only,
     // so development does not run it (2026-12-15).
-    assert_eq!(all.len(), 11);
-    assert_eq!(d.testing.bound(When::Development).len(), 10);
-    assert_eq!(d.testing.bound(When::TestStep).len(), 11);
+    assert_eq!(all.len(), 13);
+    assert_eq!(d.testing.bound(When::Development).len(), 12);
+    assert_eq!(d.testing.bound(When::TestStep).len(), 13);
     assert!(!d
         .testing
         .bound(When::Development)
