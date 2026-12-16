@@ -2297,6 +2297,8 @@ message BatchDetail {
   // #2657: every step entry of the batch, every round's, in the order they were entered.
   // Field 16, not 15: 15 is the resolver runs' field on develop (the task's own 15 collided).
   repeated BatchStep steps = 16;
+  // Why each suite ran whole or narrowed, where, and where its time went.
+  repeated BatchSuiteRun suite_runs = 17;
 }
 
 message ResolverRunDetail {
@@ -2307,6 +2309,22 @@ message ResolverRunDetail {
   uint64 ms = 4;
   // Resolved in parallel from the base alone, then merged in queue order.
   bool parallel = 5;
+}
+
+// One verification round of one suite, retained after the batch finishes.
+message BatchSuiteRun {
+  string suite = 1;
+  string round = 2;
+  string scope = 3;
+  string placed = 4;
+  repeated BatchSuiteSegment segments = 5;
+  string actual = 6;
+}
+
+message BatchSuiteSegment {
+  string phase = 1;
+  uint64 duration_ms = 2;
+  string host = 3;
 }
 
 message BatchMemberDetail {
