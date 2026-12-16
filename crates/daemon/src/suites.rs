@@ -4466,7 +4466,8 @@ fn run_suite_observed(
                 &d.store,
                 &who.id_prefix,
                 &suite.name,
-                j.results.executed(),
+                cwd,
+                &j.results,
             );
         }
         if let Some(report) = report.as_deref_mut() {
