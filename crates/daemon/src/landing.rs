@@ -2707,6 +2707,40 @@ fn predicted_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTre
         .unwrap_or_default()
 }
 
+/// File in a task directory: the semantic findings of the last send-back and the head they were for.
+const SEMANTIC_SENT_FILE: &str = "semantic-sent.json";
+
+/// Is `findings` the very set the last semantic send-back of `task` gave, for the same head?
+fn repeated_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) -> bool {
+    let Some(head) = head else { return false };
+    let Ok(text) = std::fs::read_to_string(d.task_dir(task).join(SEMANTIC_SENT_FILE)) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    v["head"].as_str() == Some(head)
+        && v["findings"].as_array().is_some_and(|a| {
+            a.iter().filter_map(|x| x.as_str()).eq(findings.iter().map(String::as_str))
+        })
+}
+
+/// Remember what a semantic send-back said, so a restart keeps it.
+fn record_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) {
+    let Some(head) = head else { return };
+    let v = serde_json::json!({ "head": head, "findings": findings });
+    let _ = std::fs::create_dir_all(d.task_dir(task));
+    let _ = std::fs::write(d.task_dir(task).join(SEMANTIC_SENT_FILE), v.to_string());
+}
+
+/// What the task's submission said about itself (`change.json`), if anything.
+fn submission_summary(dir: &std::path::Path) -> Option<String> {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("change.json")).ok()?).ok()?;
+    let s = v["summary"].as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
 /// What `task`'s change breaks in the base tip that no text conflict shows (#2926).
 fn semantic_base_of(d: &Daemon, pid: ProjectId, task: u64) -> Vec<String> {
     d.landing
@@ -3292,14 +3326,29 @@ fn form_and_start(
                 // batch tries it (#2926).
                 let broken = semantic_base_of(d, pid, w.task.0);
                 if !broken.is_empty() {
+                    let head = submitted_head(d, w.task).or_else(|| Some(w.head.clone()));
                     take(d, pid, w.task);
+                    if repeated_semantic(d, w.task, head.as_deref(), &broken) {
+                        let said = submission_summary(&d.task_dir(w.task));
+                        deliver(
+                            d,
+                            w.task,
+                            Verdict::Failed(format!(
+                                "the same semantic finding again with no change to the task: the finding may be false, the owner decides{}\n- {}",
+                                said.map(|s| format!(" (submission: {s})")).unwrap_or_default(),
+                                broken.join("\n- ")
+                            )),
+                        );
+                        continue;
+                    }
+                    record_semantic(d, w.task, head.as_deref(), &broken);
                     deliver(
                         d,
                         w.task,
                         Verdict::Conflict {
                             reason: format!("breaks code on the base: {}", broken[0]),
                             feedback: format!(
-                                "This change compiles alone but not with the base, which has moved:\n- {}\nUpdate those places, then submit again.",
+                                "This change compiles alone but not with the base, which has moved:\n- {}\nUpdate those places, then submit again. If you believe a finding is false, resubmit without changes and say why in the submission; the owner will see it.",
                                 broken.join("\n- ")
                             ),
                         },
