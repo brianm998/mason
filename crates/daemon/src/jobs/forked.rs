@@ -229,8 +229,9 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput) {
             parks: false,
             ..*input
         };
+        let guard = super::SetOnDrop(&a_done);
         let a = run_session(c, &input, &dir);
-        a_done.store(true, Ordering::SeqCst);
+        drop(guard);
         let a = a.map(|s| test(c, &dir, s));
         (a, b.join().ok().flatten())
     });

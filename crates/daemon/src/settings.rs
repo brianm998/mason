@@ -76,6 +76,12 @@ pub fn get_project_as(
     let mut v = get_project_legacy(d, name)?;
     let cat = crate::projsettings::catalogue(d, name, caller, &v)?;
     v["catalogue"] = cat;
+    if let Some(pid) = d.project_id_by_name(name) {
+        if let Ok(w) = d.world() {
+            let (cap, taking, held) = d.in_flight_counts(&w, pid);
+            v["in_flight"] = json!({"cap": cap, "taking_slots": taking, "held": held});
+        }
+    }
     Ok(v)
 }
 

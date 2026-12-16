@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 
 pub use codec::{
@@ -425,6 +425,31 @@ pub struct HeldBackRow {
     pub mates: String,
 }
 
+/// One entry of a batch into a landing step (`mason_core::landing_step`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchStepRow {
+    pub batch: u64,
+    /// The step's stable id: `forming`, `merging`, `lint`, ... `ended`.
+    pub step: String,
+    pub round: u64,
+    pub entered_at: u64,
+    /// `None` while the step is open.
+    pub left_at: Option<u64>,
+    /// `done`, `failed`, `interrupted`, `skipped`; for `ended`, how the batch ended.
+    pub outcome: String,
+}
+
+fn batch_step_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BatchStepRow> {
+    Ok(BatchStepRow {
+        batch: r.get::<_, i64>(0)? as u64,
+        step: r.get(1)?,
+        round: r.get::<_, i64>(2)? as u64,
+        entered_at: r.get::<_, i64>(3)? as u64,
+        left_at: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+        outcome: r.get(5)?,
+    })
+}
+
 /// What a batch in its first verification kept so a restarted daemon can reopen it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeRow {
@@ -566,6 +591,8 @@ pub struct TestingPause {
     pub tasks: Vec<u64>,
     pub ended_at: Option<u64>,
     pub end_reason: String,
+    /// The batch size landing forms at while the pause is on (#2812).
+    pub batch_size: u64,
 }
 
 impl TestingPause {
@@ -589,11 +616,12 @@ fn testing_pause_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TestingPause> {
         tasks: tasks.split(',').filter_map(|t| t.parse().ok()).collect(),
         ended_at: r.get::<_, Option<i64>>(9)?.map(|e| e as u64),
         end_reason: r.get(10)?,
+        batch_size: r.get::<_, i64>(11)?.max(1) as u64,
     })
 }
 
 const TESTING_PAUSE_COLS: &str = "id, project, started_by, reason, started_at, expires_at, scope, \
-     set_kind, tasks, ended_at, end_reason";
+     set_kind, tasks, ended_at, end_reason, batch_size";
 
 fn standing_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StandingApproval> {
     Ok(StandingApproval {
@@ -840,6 +868,80 @@ struct Shared {
     open_debts: Mutex<Option<(u64, Arc<OpenDebtSnapshot>)>>,
     /// How many times the table was read for it (a test's count).
     open_debt_reads: AtomicU64,
+    /// The world as of the last commit, published by the writer after each one. `world()`
+    /// reads it and never queues behind the writer.
+    published: RwLock<Option<Arc<World>>>,
+}
+
+impl Shared {
+    fn publish(&self, w: &Arc<World>) {
+        *self.published.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(w));
+    }
+}
+
+/// How many read connections the store keeps.
+const READERS: usize = 3;
+
+/// A small pool of read-only connections, so reads wait only when all of them are busy.
+struct ReaderPool {
+    free: Mutex<Vec<Connection>>,
+    cv: std::sync::Condvar,
+}
+
+struct ReaderGuard<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl std::ops::Deref for ReaderGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("connection held")
+    }
+}
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            self.pool
+                .free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(c);
+            self.pool.cv.notify_one();
+        }
+    }
+}
+
+impl ReaderPool {
+    fn open(path: &Path, n: usize) -> Result<ReaderPool, StoreError> {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            let c = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            c.pragma_update(None, "busy_timeout", 5000)?;
+            v.push(c);
+        }
+        Ok(ReaderPool {
+            free: Mutex::new(v),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn get(&self) -> ReaderGuard<'_> {
+        let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(c) = g.pop() {
+                return ReaderGuard {
+                    pool: self,
+                    conn: Some(c),
+                };
+            }
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 fn is_sqlite_full(e: &StoreError) -> bool {
@@ -852,7 +954,6 @@ fn is_sqlite_full(e: &StoreError) -> bool {
 
 enum Cmd {
     Append(Event, u64, Sender<Result<Appended, StoreError>>),
-    World(Sender<Arc<World>>),
     Rebuild(Sender<Result<Arc<World>, StoreError>>),
     Bug(u64, String, String, Sender<Result<(), StoreError>>),
     /// Run a write on the writer thread, so there is still only one writer.
@@ -864,7 +965,7 @@ pub struct Store {
     tx: Sender<Cmd>,
     /// Events the start-up reduced to build the world (the tail after a snapshot, or all).
     replayed: u64,
-    reader: Mutex<Connection>,
+    reader: ReaderPool,
     writer: Option<JoinHandle<()>>,
     path: PathBuf,
     shared: Arc<Shared>,
@@ -1360,14 +1461,12 @@ fn writer_run(
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Shutdown => break,
-            Cmd::World(reply) => {
-                let _ = reply.send(Arc::clone(&world));
-            }
             Cmd::Rebuild(reply) => {
                 shared.replays.fetch_add(1, Ordering::SeqCst);
                 let r = rebuild(&mut conn);
                 if let Ok(w) = &r {
                     world = Arc::clone(w);
+                    shared.publish(&world);
                 }
                 let _ = reply.send(r);
             }
@@ -1384,6 +1483,10 @@ fn writer_run(
             }
             Cmd::Append(ev, now_ms, reply) => {
                 let r = append_one(&mut conn, &mut world, &mut kinds, &ev);
+                // Published before the reply, so a caller whose append returned reads it.
+                if r.is_ok() {
+                    shared.publish(&world);
+                }
                 // After the commit, outside the append's transaction: a snapshot is a cache,
                 // so nothing it does can fail or undo the append.
                 if let Ok(a) = &r {
@@ -1534,11 +1637,8 @@ impl Store {
             }
         };
         let newest = snapshot_if_due(&conn, &world, last, newest, every);
-        let reader = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        reader.pragma_update(None, "busy_timeout", 5000)?;
+        let reader = ReaderPool::open(&path, READERS)?;
+        shared.publish(&world);
         let (tx, rx) = channel();
         let writer = std::thread::Builder::new()
             .name("mason-store-writer".into())
@@ -1550,7 +1650,7 @@ impl Store {
         Ok(Store {
             tx,
             replayed,
-            reader: Mutex::new(reader),
+            reader,
             writer: Some(writer),
             path,
             shared,
@@ -1639,13 +1739,13 @@ impl Store {
     /// Events with `seq > after`, oldest first. A client resumes from the
     /// last sequence number it saw.
     pub fn read_since(&self, after: u64, limit: usize) -> Result<Vec<StoredEvent>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         read_events(&conn, after, limit)
     }
 
     /// The `WaitStarted` and `WaitEnded` events at or after `at_ms`, oldest first.
     pub fn wait_events_since(&self, at_ms: u64) -> Result<Vec<Event>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         let mut st = conn.prepare(
             "SELECT at, kind, payload FROM events
              WHERE kind IN ('wait_started', 'wait_ended') AND at >= ?1 ORDER BY seq",
@@ -1670,7 +1770,7 @@ impl Store {
 
     /// The release outcome and visibility events at or after `at_ms`, oldest first.
     pub fn release_events_since(&self, at_ms: u64) -> Result<Vec<Event>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         let mut st = conn.prepare(
             "SELECT at, kind, payload FROM events
              WHERE kind IN ('release_outcome_recorded', 'release_visibility_changed')
@@ -1695,17 +1795,25 @@ impl Store {
     }
 
     pub fn last_seq(&self) -> Result<u64, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         last_seq(&conn)
     }
 
     /// The current in-memory world, as the writer sees it.
     pub fn world(&self) -> Result<Arc<World>, StoreError> {
-        let (rtx, rrx) = channel();
-        self.tx
-            .send(Cmd::World(rtx))
-            .map_err(|_| StoreError::WriterGone)?;
-        rrx.recv().map_err(|_| StoreError::WriterGone)
+        self.shared
+            .published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(StoreError::WriterGone)
+    }
+
+    /// Hold `n` read connections at once and run `f` (tests).
+    #[cfg(test)]
+    fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        let g = self.reader.get();
+        f(&g)
     }
 
     /// Rebuild every projection from the log.
@@ -1760,7 +1868,7 @@ impl Store {
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         f(&conn).map_err(StoreError::from)
     }
 
@@ -4745,6 +4853,149 @@ impl Store {
         })
     }
 
+    // ---- landing steps (#2657) ----
+
+    /// Enter a landing step. The caller ends the one before it with [`Store::end_batch_step`].
+    pub fn add_batch_step(
+        &self,
+        batch: u64,
+        step: &str,
+        round: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let s = step.to_string();
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO batch_steps(batch, step, round, entered_at) VALUES (?1,?2,?3,?4)",
+                params![batch as i64, s, round as i64, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// End the batch's open step (there is at most one) with `outcome`. Returns the step that
+    /// was open and its round.
+    pub fn end_batch_step(
+        &self,
+        batch: u64,
+        outcome: &str,
+        now_ms: u64,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let o = outcome.to_string();
+        self.write(move |c| {
+            let open: Option<(String, i64)> = c
+                .query_row(
+                    "SELECT step, round FROM batch_steps WHERE batch=?1 AND left_at IS NULL
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![batch as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            c.execute(
+                "UPDATE batch_steps SET left_at=?3, outcome=?2 WHERE batch=?1 AND left_at IS NULL",
+                params![batch as i64, o, now_ms as i64],
+            )?;
+            Ok(open.map(|(s, r)| (s, r as u64)))
+        })
+    }
+
+    /// Record which of the batch's optional steps do not apply: `skipped` entries replace any
+    /// earlier ones, so a later round decides again.
+    pub fn set_batch_plan(
+        &self,
+        batch: u64,
+        round: u64,
+        skipped: &[&str],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let sk: Vec<String> = skipped.iter().map(|s| s.to_string()).collect();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM batch_steps WHERE batch=?1 AND outcome='skipped'",
+                params![batch as i64],
+            )?;
+            for s in sk {
+                c.execute(
+                    "INSERT INTO batch_steps(batch, step, round, entered_at, left_at, outcome)
+                     VALUES (?1,?2,?3,?4,?4,'skipped')",
+                    params![batch as i64, s, round as i64, now_ms as i64],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Every step entry of one batch, in the order they were made.
+    pub fn batch_steps(&self, batch: u64) -> Result<Vec<BatchStepRow>, StoreError> {
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT batch, step, round, entered_at, left_at, outcome FROM batch_steps
+                 WHERE batch = ?1 ORDER BY rowid",
+            )?;
+            let rows = st.query_map(params![batch as i64], batch_step_row)?;
+            rows.collect()
+        })
+    }
+
+    /// Every step entry of the project's newest `limit` batches, oldest first within a batch.
+    pub fn project_batch_steps(
+        &self,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<BatchStepRow>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT batch, step, round, entered_at, left_at, outcome FROM batch_steps
+                 WHERE batch IN (SELECT id FROM batches WHERE project = ?1 ORDER BY id DESC LIMIT ?2)
+                 ORDER BY batch, rowid",
+            )?;
+            let rows = st.query_map(params![p, limit], batch_step_row)?;
+            rows.collect()
+        })
+    }
+
+    /// The batches with a step open: a batch in its post-land tier has a finished row but is
+    /// still live.
+    pub fn batches_with_open_step(&self) -> Result<Vec<u64>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT batch FROM batch_steps WHERE left_at IS NULL ORDER BY batch",
+            )?;
+            let rows = st.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+            rows.collect()
+        })
+    }
+
+    /// The daemon left these batches: end their open step as interrupted and, for a batch that
+    /// is not coming back, enter `ended` with `ending`.
+    fn close_steps_in(
+        c: &rusqlite::Connection,
+        batch: u64,
+        ending: Option<&str>,
+        now_ms: u64,
+    ) -> rusqlite::Result<()> {
+        c.execute(
+            "UPDATE batch_steps SET left_at=?2, outcome='interrupted' WHERE batch=?1 AND left_at IS NULL",
+            params![batch as i64, now_ms as i64],
+        )?;
+        if let Some(e) = ending {
+            let has: i64 = c.query_row(
+                "SELECT COUNT(*) FROM batch_steps WHERE batch=?1 AND step='ended'",
+                params![batch as i64],
+                |r| r.get(0),
+            )?;
+            if has == 0 {
+                c.execute(
+                    "INSERT INTO batch_steps(batch, step, round, entered_at, left_at, outcome)
+                     VALUES (?1,'ended',(SELECT COALESCE(MAX(round),0) FROM batch_steps WHERE batch=?1),?2,?2,?3)",
+                    params![batch as i64, now_ms as i64, e],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Newest first.
     pub fn batches(&self, project: Option<&str>, limit: u32) -> Result<Vec<BatchRow>, StoreError> {
         let p = project.map(String::from);
@@ -5069,6 +5320,9 @@ impl Store {
                  WHERE project=?1 AND finished_at IS NULL",
                 params![p, now_ms as i64],
             )?;
+            for id in &ids {
+                Self::close_steps_in(c, *id, Some("abandoned"), now_ms)?;
+            }
             Ok(ids)
         })
     }
@@ -5212,11 +5466,14 @@ impl Store {
     pub fn abandon_batch(&self, id: u64, note: &str, now_ms: u64) -> Result<(), StoreError> {
         let n = note.to_string();
         self.write(move |c| {
-            c.execute(
+            let n = c.execute(
                 "UPDATE batches SET phase='abandoned', note=?2, finished_at=?3 WHERE id=?1 AND finished_at IS NULL",
                 params![id as i64, n, now_ms as i64],
-            )
-            .map(|_| ())
+            )?;
+            if n > 0 {
+                Self::close_steps_in(c, id, Some("abandoned"), now_ms)?;
+            }
+            Ok(())
         })
     }
 
@@ -5869,6 +6126,7 @@ impl Store {
         scope: &str,
         set_kind: &str,
         tasks: &[u64],
+        batch_size: u64,
     ) -> Result<u64, StoreError> {
         let (w, r, s, k) = (
             who.to_string(),
@@ -5883,9 +6141,9 @@ impl Store {
             .join(",");
         self.write(move |c| {
             c.execute(
-                "INSERT INTO testing_pauses(project, started_by, reason, started_at, expires_at, scope, set_kind, tasks)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![project as i64, w, r, now_ms as i64, expires_at as i64, s, k, ids],
+                "INSERT INTO testing_pauses(project, started_by, reason, started_at, expires_at, scope, set_kind, tasks, batch_size)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![project as i64, w, r, now_ms as i64, expires_at as i64, s, k, ids, batch_size as i64],
             )?;
             Ok(c.last_insert_rowid() as u64)
         })
@@ -7464,6 +7722,61 @@ impl Store {
         })
     }
 
+    /// The cached trial merges of waiting tasks against `base_tip`: `(head_a, head_b, files)`.
+    pub fn conflict_predictions(
+        &self,
+        base_tip: &str,
+    ) -> Result<Vec<(String, String, Vec<String>)>, StoreError> {
+        let base_tip = base_tip.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT head_a, head_b, files FROM conflict_predictions WHERE base_tip = ?1",
+            )?;
+            let rows = st.query_map(params![base_tip], |r| {
+                let files: String = r.get(2)?;
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    files.split_terminator('\0').map(String::from).collect(),
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Save one pass in a single transaction, including clean trials.
+    pub fn put_conflict_predictions(
+        &self,
+        base_tip: &str,
+        entries: Vec<(String, String, Vec<String>)>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let tip = base_tip.to_string();
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            {
+                let mut insert = tx.prepare(
+                    "INSERT OR REPLACE INTO conflict_predictions (head_a, head_b, base_tip, files, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                for (a, b, files) in entries {
+                    insert.execute(params![a, b, tip, files.join("\0"), now_ms as i64])?;
+                }
+            }
+            tx.commit()
+        })
+    }
+
+    /// Forget predictions older than `before_ms`.
+    pub fn prune_conflict_predictions(&self, before_ms: u64) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM conflict_predictions WHERE at < ?1",
+                params![before_ms as i64],
+            )
+        })
+    }
+
     /// When (ms) a task's landing flag of `kind` was set.
     pub fn landing_flag_at(&self, task: u64, kind: &str) -> Result<Option<u64>, StoreError> {
         let k = kind.to_string();
@@ -8034,7 +8347,7 @@ impl Store {
 
     /// Bugs filed so far: `(at_ms, kind, detail)`, oldest first.
     pub fn bugs(&self) -> Result<Vec<(u64, String, String)>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         let mut st = conn.prepare("SELECT at, kind, detail FROM bugs ORDER BY id")?;
         let rows = st.query_map([], |r| {
             Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?))
@@ -8045,7 +8358,7 @@ impl Store {
 
     /// Bugs filed at or after `since_ms`: `(at_ms, kind, detail)`, oldest first.
     pub fn bugs_since(&self, since_ms: u64) -> Result<Vec<(u64, String, String)>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         let mut st =
             conn.prepare("SELECT at, kind, detail FROM bugs WHERE at >= ?1 ORDER BY id")?;
         let rows = st.query_map(params![since_ms as i64], |r| {
@@ -8057,7 +8370,7 @@ impl Store {
 
     /// The projection tables as sorted text lines, for tests and diagnostics.
     pub fn projection_dump(&self) -> Result<Vec<String>, StoreError> {
-        let conn = self.reader.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.reader.get();
         dump_db(&conn)
     }
 
@@ -8384,5 +8697,64 @@ mod diff_tests {
         let d = dump_diff(&want, &all, 5);
         assert!(d.contains("1000 differing"), "{d}");
         assert!(d.len() < 2000, "{}", d.len());
+    }
+}
+
+#[cfg(test)]
+mod published_world_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn open() -> (tempfile::TempDir, Store) {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path().join("store.db")).unwrap();
+        (d, s)
+    }
+
+    #[test]
+    fn world_returns_while_the_writer_is_blocked() {
+        let (_d, s) = open();
+        let held = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (h, r) = (Arc::clone(&held), Arc::clone(&release));
+        // Run on the writer thread from another thread: the write call waits for its result.
+        let s = Arc::new(s);
+        let s2 = Arc::clone(&s);
+        let t = std::thread::spawn(move || {
+            s2.write(move |_| {
+                h.wait();
+                r.wait();
+                Ok(())
+            })
+            .unwrap();
+        });
+        held.wait();
+        // The writer is inside the injected write: world() must not queue behind it.
+        let w = s.world().unwrap();
+        let _ = w.tasks.len();
+        release.wait();
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn two_readers_hold_a_connection_at_once() {
+        let (_d, s) = open();
+        let s = Arc::new(s);
+        let both = Arc::new(Barrier::new(2));
+        let ts: Vec<_> = (0..2)
+            .map(|_| {
+                let (s, b) = (Arc::clone(&s), Arc::clone(&both));
+                std::thread::spawn(move || {
+                    s.with_reader(|c| {
+                        // Reached only when both threads are inside a read at once.
+                        b.wait();
+                        last_seq(c).unwrap();
+                    })
+                })
+            })
+            .collect();
+        for t in ts {
+            t.join().unwrap();
+        }
     }
 }

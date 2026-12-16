@@ -17,6 +17,7 @@
 //! checked on the tracker poll with the clock the poll passes in.
 
 use crate::config::{RefineMode, TrackerCfg};
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
 use mason_adapter_api::{SessionSpec, StepKind};
@@ -1010,7 +1011,7 @@ fn run_session(
     let contract = ContractHandle::new(StepKind::Refine, Box::new(NoChecks));
     let key = format!("refine{}x{}", t.id.0, now_ms());
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .map_err(|e| format!("the contract socket could not be made: {e}"))?;
     let mut spec = SessionSpec::new(StepKind::Refine, prompt, wt);
     spec.model = mapped.model.or_else(|| agent.ladder.first().cloned());

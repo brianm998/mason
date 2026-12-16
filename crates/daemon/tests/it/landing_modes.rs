@@ -12,8 +12,18 @@ use std::time::Duration;
 use support::lw::*;
 use support::*;
 
+pub(crate) fn toml_sized(mode: &str, size: usize, more: &str) -> String {
+    format!("mode = \"{mode}\"\nwindow = \"30s\"\nmax_size = {size}\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n{more}")
+}
+
 fn toml(mode: &str, more: &str) -> String {
-    format!("mode = \"{mode}\"\nwindow = \"30s\"\nmax_size = 2\nmax_fold = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n{more}")
+    toml_sized(mode, 2, more)
+}
+
+/// For a test that files one task: a batch of exactly `max_size` forms at once, so the window
+/// is not waited out.
+pub(crate) fn toml_solo(mode: &str, more: &str) -> String {
+    toml_sized(mode, 1, more)
 }
 
 fn remote_branches(s: &Scratch) -> Vec<String> {
@@ -34,9 +44,17 @@ fn triggers(log: &Path) -> usize {
 // ---- direct-ci ------------------------------------------------------------------------------
 
 fn ci_world(mode: &str) -> (W, PathBuf) {
+    ci_world_in(&toml(mode, ""))
+}
+
+fn ci_world_solo(mode: &str) -> (W, PathBuf) {
+    ci_world_in(&toml_solo(mode, ""))
+}
+
+fn ci_world_in(landing: &str) -> (W, PathBuf) {
     let log = std::sync::Mutex::new(PathBuf::new());
     let w = world_with(
-        &toml(mode, ""),
+        landing,
         &|s| {
             let (sec, l) = ci_section(s);
             *log.lock().unwrap() = l;
@@ -205,7 +223,7 @@ fn direct_ci_batch_red_only_on_the_union_lands_the_first_and_tells_the_second() 
 
 #[test]
 fn direct_ci_folds_in_a_moved_base_and_runs_ci_again() {
-    let (w, log) = ci_world("direct-ci");
+    let (w, log) = ci_world_solo("direct-ci");
     let t = w.task("slow one", &[("x/a.txt", "1"), ("slow.ci", "x")]);
     wait_for("CI to start", 60, || triggers(&log) >= 1);
     // The base moves while CI runs.
@@ -223,7 +241,7 @@ fn local_head(w: &W, rev: &str) -> String {
 
 #[test]
 fn local_only_ci_leaves_the_base_to_the_owner_and_only_the_candidate_leaves() {
-    let (w, log) = ci_world("local-only-ci");
+    let (w, log) = ci_world_solo("local-only-ci");
     let before = sh(&w.s.origin, &["rev-parse", "main"]);
     let t = w.task("local", &[("x/a.txt", "1")]);
     wait_for("it to land", 90, || w.landed(t));
@@ -345,7 +363,9 @@ fn a_pr_wait_shows_the_hosts_checks_and_the_batch_phases_on_each_member() {
     for t in [a, b] {
         let p = seen(t).unwrap();
         assert_eq!(p.unit, "phases", "{p:?}");
-        assert_eq!(p.total.value, 4, "{p:?}");
+        // The total is the batch's own steps (forming, merging, what its suites plan,
+        // promoting), not a fixed four (#2657).
+        assert!(p.total.value >= 3, "{p:?}");
         // The message is whatever the batch said last: its phase, or (each poll of the host's
         // checks) the check that is running. Which one a read catches depends on timing.
         assert!(
@@ -600,8 +620,12 @@ fn plain_local_only_lands_on_the_local_base_and_leaves_the_push_to_the_owner() {
         &w.s.repo,
         &["worktree", "remove", "--force", tmp.to_str().unwrap()],
     );
+    // Two tasks, so the follow-up batch is full (`max_size = 2`) and forms at once.
     let next = w.task("later", &[("x/later.txt", "1")]);
-    wait_for("the next to land on top", 120, || w.landed(next));
+    let next2 = w.task("later too", &[("x/later2.txt", "1")]);
+    wait_for("the next to land on top", 120, || {
+        w.landed(next) && w.landed(next2)
+    });
     assert_eq!(sh(&w.s.repo, &["show", "main:owner.txt"]), "o");
     assert_eq!(sh(&w.s.repo, &["show", "main:x/later.txt"]), "1");
 }
