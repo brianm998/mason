@@ -14,8 +14,20 @@ public struct Announcement: Equatable, Sendable {
     public var sound: Bool
     public var speech: Bool
     public var soundFamily: String?
+    /// The `mason://` page the alert is about, and a short title for its bar row (empty from an
+    /// older daemon). A folded summary lists the parts it stood for.
+    public var target: String = ""
+    public var title: String = ""
+    public var parts: [SpokenPart] = []
+    /// The alert key behind it (`failed:12`), nil when it is not an alert's announcement.
+    public var alert: String?
 
-    public init(id: String, kind: String, sentence: String, sound: Bool = true, speech: Bool = true, soundFamily: String? = nil) {
+    public init(id: String, kind: String, sentence: String, sound: Bool = true, speech: Bool = true, soundFamily: String? = nil,
+                target: String = "", title: String = "", parts: [SpokenPart] = [], alert: String? = nil) {
+        self.target = target
+        self.title = title
+        self.parts = parts
+        self.alert = alert
         self.id = id
         self.kind = kind
         self.sentence = sentence
@@ -87,6 +99,26 @@ public let daemonDownAfter: TimeInterval = 15
 
 public let daemonDownSentence = "MASON has lost its daemon; check that mason D is running."
 
+public struct SpokenPart: Equatable, Sendable {
+    public var title: String
+    public var target: String
+    public init(title: String, target: String) { self.title = title; self.target = target }
+}
+
+/// What the notification bar shows for an announcement that was spoken or sounded (#2985).
+public struct SpokenRow: Equatable, Sendable {
+    /// `spoken:<announcement key>`.
+    public var key: String
+    public var kind: String
+    public var title: String
+    public var target: String
+    public var parts: [SpokenPart]
+    public var alert: String?
+    public var at: Date
+    /// It was only a sound, no speech.
+    public var soundOnly: Bool
+}
+
 @MainActor
 public final class Announcer {
     /// What makes the noise. The app replaces the silent default with a real one.
@@ -112,6 +144,10 @@ public final class Announcer {
     /// whether or not anything is muted.
     public private(set) var daemonDown = false
     private var lostSince: Date?
+    /// The bar rows for what was spoken, oldest first; a row stays until its alert clears.
+    public private(set) var spokenRows: [SpokenRow] = []
+    /// Called when `spokenRows` changes.
+    public var onSpokenChange: (() -> Void)?
     private var seen: Set<String> = []
     private var prefs: Preferences?
 
@@ -132,7 +168,27 @@ public final class Announcer {
         seen.insert(a.id)
         guard !isMuted(), settings.kinds.contains(a.kind) else { return }
         queue.append(a)
+        addSpokenRow(a)
         pump()
+    }
+
+    /// Every announcement that speaks or sounds also becomes a bar row that opens its target.
+    private func addSpokenRow(_ a: Announcement) {
+        guard a.speech || a.sound else { return }
+        let key = "spoken:\(a.id)"
+        guard !spokenRows.contains(where: { $0.key == key }) else { return }
+        spokenRows.append(SpokenRow(
+            key: key, kind: a.kind, title: a.title.isEmpty ? a.sentence : a.title,
+            target: a.target.isEmpty ? "mason://health" : a.target, parts: a.parts, alert: a.alert,
+            at: Date(), soundOnly: !a.speech))
+        onSpokenChange?()
+    }
+
+    /// The daemon's live alert keys: a row whose alert is no longer among them is gone.
+    func dropCleared(live: Set<String>) {
+        let before = spokenRows.count
+        spokenRows.removeAll { r in r.alert.map { !live.contains($0) } ?? false }
+        if spokenRows.count != before { onSpokenChange?() }
     }
 
     private func pump() {
@@ -187,6 +243,7 @@ public final class Announcer {
         isSpeaker = (v["speaker"] as? Bool) ?? false
         reachesWithoutMonitor = v["reaches_without_monitor"] as? Bool
         guard isSpeaker else { return }
+        if let live = v["live_alerts"] as? [String] { dropCleared(live: Set(live)) }
         for x in (v["announcements"] as? [[String: Any]]) ?? [] {
             let id = (x["key"] as? String) ?? String(describing: x["id"] ?? "")
             enqueue(Announcement(
@@ -195,7 +252,13 @@ public final class Announcer {
                 sentence: (x["sentence"] as? String) ?? "",
                 sound: (x["sound"] as? Bool) ?? true,
                 speech: (x["speech"] as? Bool) ?? true,
-                soundFamily: x["sound_name"] as? String
+                soundFamily: x["sound_name"] as? String,
+                target: (x["target"] as? String) ?? "",
+                title: (x["title"] as? String) ?? "",
+                parts: ((x["parts"] as? [[String: Any]]) ?? []).map {
+                    SpokenPart(title: ($0["title"] as? String) ?? "", target: ($0["target"] as? String) ?? "")
+                },
+                alert: x["alert"] as? String
             ))
         }
     }

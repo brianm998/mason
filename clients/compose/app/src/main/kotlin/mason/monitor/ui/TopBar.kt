@@ -44,6 +44,7 @@ import mason.monitor.TopBarProvider
 import mason.monitor.intakeCount
 import mason.monitor.NoticeAction
 import mason.monitor.NoticeText
+import mason.monitor.SpokenRow
 import kotlinx.coroutines.delay
 import androidx.compose.ui.text.style.TextOverflow
 
@@ -301,7 +302,7 @@ private fun ProjectFilter(model: MonitorModel) {
 @Composable
 private fun updateRow(
     model: MonitorModel, text: String, button: String?, id: String, theme: Theme, icon: String? = null,
-    sep: @Composable () -> Unit = {}, detail: String = "", daemonUpdate: Boolean = false, buttonEnabled: Boolean = true, action: () -> Unit,
+    sep: @Composable () -> Unit = {}, detail: String = "", daemonUpdate: Boolean = false, buttonEnabled: Boolean = true, spoken: Boolean = false, action: () -> Unit,
 ) {
     sep()
     val one = NoticeText.oneLine(text, detail)
@@ -310,6 +311,7 @@ private fun updateRow(
             .padding(horizontal = theme.spacingLarge, vertical = theme.spacing).testTag("$id-banner"),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (spoken) SpokenMarker(theme)
         BannerImage(icon, theme)
         Text(one.text, style = theme.body(FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).semantics { contentDescription = if (one.detail.isEmpty()) one.text else "${one.text}. ${one.detail}" })
@@ -463,13 +465,14 @@ fun BannersView(model: MonitorModel) {
                 }
             } else if (b.target.isNotEmpty()) {
                 // "Open it to look" (#1259): the button follows the banner's own address.
-                updateRow(model, b.text, "Open", "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {
+                updateRow(model, b.text, "Open", "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail, spoken = model.bannerSpoken(b)) {
                     model.open(b.target)
                 }
             } else {
                 banner(model, b.text, "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail)
             }
         }
+        model.spokenNotificationRows().forEach { SpokenRowView(model, it, theme, sep) }
         if (model.sshKeyProject != null) SshKeyDialog(model)
         // The steps chat of the Instructions dialog is drawn inside it, not as a dialog of its own.
         // The New Project window draws its own session's chat.
@@ -592,6 +595,44 @@ private fun PauseGroup(model: MonitorModel, theme: Theme, sep: @Composable () ->
                     }
                 }
             }
+        }
+    }
+}
+
+/** The small speaker before a spoken row's title: the alert was spoken or sounded (#2985). */
+@Composable
+private fun SpokenMarker(theme: Theme) {
+    Icon(
+        VolumeUpIcon, contentDescription = "Spoken alert", tint = theme.muted,
+        modifier = Modifier.padding(end = theme.spacing).size(18.dp).testTag("spoken-marker"),
+    )
+}
+
+/** A spoken alert that has no banner: its row opens its target, or lists the parts of a summary. */
+@Composable
+private fun SpokenRowView(model: MonitorModel, r: SpokenRow, theme: Theme, sep: @Composable () -> Unit) {
+    sep()
+    val one = NoticeText.oneLine(r.title, "")
+    var open by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth().background(theme.slow.copy(alpha = 0.18f))
+            .padding(horizontal = theme.spacingLarge, vertical = theme.spacing).testTag("${r.key}-banner"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        SpokenMarker(theme)
+        Text(one.text, style = theme.body(FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).testTag("${r.key}-text"))
+        if (r.parts.size > 1) {
+            Box {
+                Button(onClick = { open = true }, modifier = Modifier.testTag(r.key)) { Text("Open…") }
+                DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                    r.parts.forEachIndexed { i, p ->
+                        DropdownMenuItem(text = { Text(p.title) }, modifier = Modifier.testTag("${r.key}:part:$i"), onClick = { open = false; model.open(p.target) })
+                    }
+                }
+            }
+        } else {
+            Button(onClick = { model.open(r.target) }, modifier = Modifier.testTag(r.key)) { Text("Open") }
         }
     }
 }

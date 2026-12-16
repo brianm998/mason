@@ -596,6 +596,7 @@ struct BannersView: View {
 
     @ViewBuilder func textRow(_ row: NotificationRow) -> some View {
         HStack(spacing: theme.spacing) {
+            if row.spoken { spokenMarker }
             bannerImage(row.daemonKind.flatMap { BannerIcons.id(forDaemonKind: $0) } ?? row.icon)
             Text(row.text).font(theme.body(.medium)).lineLimit(1).truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -610,7 +611,15 @@ struct BannersView: View {
                 Button("Deny", role: .destructive) { model.denyPairRequest(id: id) }.accessibilityIdentifier("pair-request:\(id):deny")
                 Button("Mute 1 h") { model.mutePairRequests() }.accessibilityIdentifier("pair-request:\(id):mute")
             }
-            if let button = row.button {
+            if row.kind == .spoken, row.parts.count > 1 {
+                Menu("Open…") {
+                    ForEach(Array(row.parts.enumerated()), id: \.offset) { _, part in
+                        Button(part.title) { if let url = URL(string: part.target) { model.open(url: url) } }
+                    }
+                }
+                .fixedSize()
+                .accessibilityIdentifier(row.uiID + "-parts")
+            } else if let button = row.button {
                 let working = row.uiID.hasPrefix("notice:") && model.noticeWorking
                 Button(working ? "Working…" : button) { press(row) }.disabled(working).accessibilityIdentifier(row.uiID)
             }
@@ -662,7 +671,9 @@ struct BannersView: View {
         case .push: if let b { model.chooseSSHKey(project: MonitorModel.pushAuthProject(b)) }
         case .health: if let b { model.openOwnerSession(b.session) }
         default:
-            if row.kind == .banner, let b, MonitorModel.noticeActPath(b.action) != nil {
+            if row.kind == .spoken, let url = URL(string: row.spokenTarget) {
+                model.open(url: url)
+            } else if row.kind == .banner, let b, MonitorModel.noticeActPath(b.action) != nil {
                 model.actOnNotice(b.action)
             } else if row.kind == .banner, let b, !b.target.isEmpty, let url = URL(string: b.target) {
                 model.open(url: url)
@@ -713,6 +724,15 @@ struct BannersView: View {
                 .probe("collapse-pause:\(index)")
         }
         .accessibilityIdentifier("banner:\(index)")
+    }
+
+    /// The small speaker before a spoken row's title: the alert was spoken or sounded (#2985).
+    var spokenMarker: some View {
+        Image(systemName: "speaker.wave.2.fill")
+            .foregroundStyle(theme.muted)
+            .accessibilityLabel("Spoken alert")
+            .accessibilityIdentifier("spoken-marker")
+            .probe("spoken-marker")
     }
 
     /// The decorative image at the start of a banner; nothing for an unknown id.

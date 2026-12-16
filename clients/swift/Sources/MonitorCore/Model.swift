@@ -593,6 +593,7 @@ public final class MonitorModel {
         announcer = Announcer(sink: SilentSink(), isMuted: { box.value }, preferences: preferences)
         muteBox = box
         box.value = muted
+        announcer.onSpokenChange = { [weak self] in self?.announcerSettingsChanged() }
     }
 
     /// Lets the announcer read `muted` without holding the model.
