@@ -3,13 +3,18 @@
 use super::ci_schedule::{
     narrowing_world, narrowing_world_landing, narrowing_world_on, SUITES_SCHEDULE,
 };
-use crate::support::{lw, sh, wait_for};
+use crate::support::{describe_task, lw, sh, wait_for_reporting};
 use mason_core::TaskId;
 use mason_daemon::{batch_suite, place, placetimes, views::Ctx};
 use mason_protocol::BatchSuiteRun;
 
 fn landed(w: &lw::W, task: TaskId) -> BatchSuiteRun {
-    wait_for("batch to land", 120, || w.landed(task));
+    wait_for_reporting(
+        "batch to land",
+        120,
+        || w.landed(task),
+        || describe_task(&w.d, task),
+    );
     let batch =
         w.d.store
             .batches(Some("scratch"), 10)
