@@ -162,6 +162,12 @@ fn a_reviewer_that_fails_asks_the_owner_and_says_so() {
 fn a_weakening_finding_the_reviewer_approves_is_waived() {
     let w = world("");
     let _s = scripted(&w, |_| say("approve"));
+    // Landing deletes the task's branch, so the scan below reads the commit the gate judged
+    // (the hold's head) against the base as it was before the task.
+    let p =
+        w.d.project(w.d.project_id_by_name("scratch").unwrap())
+            .unwrap();
+    let base0 = mason_landing::git::rev_parse(&p.path, &p.base).unwrap();
     let t = w.task(
         "edit a verdict",
         &[(GATE, "// a change\n"), ("crates/x/tests/t.rs", WEAK)],
@@ -172,10 +178,8 @@ fn a_weakening_finding_the_reviewer_approves_is_waived() {
         .approved_by
         .as_deref()
         .is_some_and(|b| b.starts_with("reviewer:")));
-    let p = w.d.project(task_of(&w.d, t).project).unwrap();
-    let head = mason_landing::git::rev_parse(&p.path, &p.branch(t.0)).unwrap();
     let (found, _) =
-        mason_daemon::selfguard::submission_scan(&p.path, &p.base_ref(), &p.base, &head).unwrap();
+        mason_daemon::selfguard::submission_scan(&p.path, &base0, &base0, &h.head).unwrap();
     assert!(!found.is_empty());
     assert!(mason_daemon::selfguard::waiver_covers_findings(
         &w.d, t, &found
