@@ -1283,6 +1283,7 @@ pub enum Stop {
 
 /// SIGTERM, then up to `polls` looks (`tick` between them) for the exit, then SIGKILL.
 pub fn stop_child(child: &mut Child, polls: u32, tick: &mut dyn FnMut()) -> Stop {
+    #[cfg(unix)]
     let _ = nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(child.id() as i32),
         nix::sys::signal::Signal::SIGTERM,

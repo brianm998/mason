@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! #2861: the coverage job sees code that tests run in child processes. A scratch workspace has
 //! a helper binary and two tests that start it (as `support::bin` does under the job: from
