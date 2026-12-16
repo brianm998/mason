@@ -96,7 +96,11 @@ jobs:
       - run: cargo run -q -p mason-conformance -- features clients/features.toml
       - run: cargo run -q -p mason-conformance -- tokens --check
       - run: cargo run -q -p mason-conformance -- mascot --check
-      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny@0.22.1
+      - name: cargo deny check
+        run: cargo deny --log-level warn --manifest-path ./Cargo.toml --all-features check
 
   # The workspace builds for Windows (Windows port 1) and the step host and the adapters run
   # their tests there (Windows port 2: AF_UNIX sockets and Job Objects). The rest of the suites
@@ -168,14 +172,31 @@ jobs:
       # as many worlds as cores (one per libtest thread). The default, cores/4, is 2 on a
       # 4-vCPU runner and queued the other tests for a slot.
       - run: echo "MASON_TEST_WORLDS=$(getconf _NPROCESSORS_ONLN)" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --exclude mason-daemon
+      # The libtest output is kept (decision 2751): `shell: bash` runs with pipefail, so the pipe
+      # to tee keeps a red test red. The exit-scripts job answers the cargo lines of its scripts
+      # from the names that passed here.
+      - run: cargo test --workspace --exclude mason-daemon 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
+        shell: bash
         if: matrix.scope == 'rest'
       - run: bash scripts/check-daemon-shards.sh 3
         if: matrix.scope == 'daemon' && matrix.dshard == 1
       - run: |
           cargo test -p mason-daemon --no-run
-          cargo test -p mason-daemon -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3)
+          cargo test -p mason-daemon -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3) 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
+        shell: bash
         if: matrix.scope == 'daemon'
+      - run: |
+          touch "$RUNNER_TEMP/libtest.txt"
+          sed -n -E '/^test .+ \.\.\. (ok|FAILED|ignored)/p' "$RUNNER_TEMP/libtest.txt" > test-names.txt
+        shell: bash
+        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-names-${{ matrix.os }}-${{ matrix.scope }}-${{ matrix.dshard }}
+          path: test-names.txt
+          if-no-files-found: ignore
+          retention-days: 1
 
   # The macOS rows of `test` (#1655): their own job, so `max_macos_runners` caps them apart
   # from the Linux legs. On a dispatch they run only when `macos` is true.
@@ -207,14 +228,31 @@ jobs:
       # as many worlds as cores (one per libtest thread). The default, cores/4, is 2 on a
       # 4-vCPU runner and queued the other tests for a slot.
       - run: echo "MASON_TEST_WORLDS=$(getconf _NPROCESSORS_ONLN)" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --exclude mason-daemon
+      # The libtest output is kept (decision 2751): `shell: bash` runs with pipefail, so the pipe
+      # to tee keeps a red test red. The exit-scripts job answers the cargo lines of its scripts
+      # from the names that passed here.
+      - run: cargo test --workspace --exclude mason-daemon 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
+        shell: bash
         if: matrix.scope == 'rest'
       - run: bash scripts/check-daemon-shards.sh 3
         if: matrix.scope == 'daemon' && matrix.dshard == 1
       - run: |
           cargo test -p mason-daemon --no-run
-          cargo test -p mason-daemon -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3)
+          cargo test -p mason-daemon -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3) 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
+        shell: bash
         if: matrix.scope == 'daemon'
+      - run: |
+          touch "$RUNNER_TEMP/libtest.txt"
+          sed -n -E '/^test .+ \.\.\. (ok|FAILED|ignored)/p' "$RUNNER_TEMP/libtest.txt" > test-names.txt
+        shell: bash
+        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: test-names-${{ matrix.os }}-${{ matrix.scope }}-${{ matrix.dshard }}
+          path: test-names.txt
+          if-no-files-found: ignore
+          retention-days: 1
 
   # The exit scripts, in six shards per system, assigned by weight (scripts/exit/weights.txt).
   # On push the repetition scripts run MASON_EXIT_REPEAT=2 times instead of 10-20 (the
@@ -240,8 +278,10 @@ jobs:
           echo "exit scripts: $n shards"
 
   exit-scripts:
-    if: (github.event_name != 'push') && github.event.pull_request.user.login != 'dependabot[bot]'
-    needs: exit-plan
+    # Waits for the `test` job (decision 2751): its names answer the cargo lines of the scripts.
+    # A red or cancelled `test` still lets the shards run; a missing artifact leaves them whole.
+    if: ${{ !cancelled() && github.event_name != 'push' && github.event.pull_request.user.login != 'dependabot[bot]' && needs.exit-plan.result == 'success' }}
+    needs: [exit-plan, test]
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_runners || '256') }}
@@ -254,9 +294,24 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The Linux legs' passing test names, one file; none when an artifact is missing (the
+      # scripts then run whole).
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: test-names-ubuntu-latest-*
+          path: ${{ runner.temp }}/test-names
+      - id: names
+        run: |
+          d="$RUNNER_TEMP/test-names"
+          if [ -d "$d" ] && [ "$(find "$d" -name test-names.txt | wc -l)" -ge 4 ]; then
+            find "$d" -name test-names.txt -exec cat {} + > "$RUNNER_TEMP/cargo-run.log"
+            if [ -s "$RUNNER_TEMP/cargo-run.log" ]; then echo "log=$RUNNER_TEMP/cargo-run.log" >> "$GITHUB_OUTPUT"; fi
+          fi
+        shell: bash
       - run: bash scripts/run-exit-scripts.sh
         env:
           MASON_EXIT_SHARD: "${{ matrix.shard }}/${{ needs.exit-plan.outputs.count }}"
+          MASON_CARGO_RUN_LOG: "${{ steps.names.outputs.log }}"
           # The workspace suite has a job of its own (above); exit scripts skip re-running it.
           MASON_TESTS_ALREADY_RAN: "1"
           # The monitors have jobs of their own (below); these are the Rust jobs.

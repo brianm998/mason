@@ -1332,3 +1332,95 @@ fn a_person_s_exclusive_request_keeps_its_rules_beside_converted_ones() {
     assert_eq!(w.thawed_ms, Some(650));
     assert!(!w.thawed_compile);
 }
+
+/// Aging: three steps waited lift a normal request ahead of a fresh urgent one; without it the
+/// urgent one still wins (today's order).
+fn aging_world(step: Option<u64>) -> (Ledger, u64, u64) {
+    let mut l = Ledger::new();
+    l.set_capacity("suite", 1, Kind::Machine);
+    l.set_age_step(step);
+    let holder = l.submit(
+        Rank::new(false, 1, 2, 0, 1, false),
+        Needs::of(&[("suite", 1)]),
+        "#1",
+        0,
+    );
+    assert_eq!(l.schedule(0, None, None).grants, vec![holder]);
+    let normal = l.submit(
+        Rank::new(false, 1, 2, 1, 2, false),
+        Needs::of(&[("suite", 1)]),
+        "#2",
+        1_000,
+    );
+    let urgent = l.submit(
+        Rank::new(false, 1, 0, 9, 3, false),
+        Needs::of(&[("suite", 1)]),
+        "#3",
+        4_000,
+    );
+    l.release(holder);
+    (l, normal, urgent)
+}
+
+#[test]
+fn an_aged_normal_request_is_granted_before_a_fresh_urgent_one() {
+    let (mut l, normal, urgent) = aging_world(Some(1_000));
+    let p = l.schedule(4_000, None, None);
+    assert_eq!(
+        p.grants,
+        vec![normal],
+        "3 steps waited: normal ages to urgent and is older"
+    );
+    assert!(p.waits.contains_key(&urgent));
+}
+
+#[test]
+fn without_an_age_step_the_urgent_request_wins() {
+    let (mut l, normal, urgent) = aging_world(None);
+    let p = l.schedule(4_000, None, None);
+    assert_eq!(p.grants, vec![urgent]);
+    assert!(p.waits.contains_key(&normal));
+    assert!(p.waits[&normal].aged.is_none());
+}
+
+#[test]
+fn a_waiter_that_aged_says_so() {
+    let (mut l, normal, urgent) = aging_world(Some(1_000));
+    // One level earned (1 000 ms waited): urgent, which waited none, still goes first.
+    let p = l.schedule(2_000, None, None);
+    assert!(p.grants.contains(&urgent) && !p.grants.contains(&normal));
+    assert_eq!(p.waits[&normal].aged, Some((2, 1, 1_000)));
+    assert!(explain(&p.waits[&normal], 2_000).contains("aged from normal to high"));
+}
+
+#[test]
+fn interactive_runs_over_their_share_wait_while_pipeline_work_goes() {
+    let mut l = Ledger::new();
+    l.set_capacity("test-suite", 4, Kind::Machine);
+    l.set_interactive_share(Some(50));
+    let person = |id| Rank::new(true, 0, 2, id, id, false);
+    let task = |id| Rank::new(false, 1, 2, id, id, false);
+    let one = Needs::of(&[("test-suite", 1)]);
+    // Two interactive holders: the share (2 of 4) is taken. Two pipeline holders fill the rest.
+    let i1 = l.submit(person(1), one.clone(), "mason run a", 0);
+    let i2 = l.submit(person(2), one.clone(), "mason run b", 0);
+    assert_eq!(l.schedule(0, None, None).grants, vec![i1, i2]);
+    let t1 = l.submit(task(3), one.clone(), "#3", 1);
+    let t2 = l.submit(task(4), one.clone(), "#4", 1);
+    assert_eq!(l.schedule(1, None, None).grants, vec![t1, t2]);
+    // A unit comes free; an interactive request and a pipeline one wait for it.
+    l.release(t1);
+    let i3 = l.submit(person(5), one.clone(), "mason run c", 2);
+    let t3 = l.submit(task(6), one.clone(), "#6", 2);
+    let p = l.schedule(2, None, None);
+    assert_eq!(p.grants, vec![t3], "the person is ahead but over the share");
+    match &p.waits[&i3].cause {
+        WaitCause::InteractiveShare { held, limit, .. } => assert_eq!((*held, *limit), (2, 2)),
+        c => panic!("{c:?}"),
+    }
+    assert_eq!(p.waits[&i3].reason_code(), "interactive-share");
+    // With no pipeline request waiting, the person is not capped.
+    l.release(t2);
+    let p = l.schedule(3, None, None);
+    assert_eq!(p.grants, vec![i3]);
+}

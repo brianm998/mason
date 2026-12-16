@@ -32,6 +32,8 @@ pub struct Ledger {
     last_any_grant: Option<u64>,
     exclusive_max_wait_ms: Option<u64>,
     pool_reserve_max_ms: Option<u64>,
+    age_step_ms: Option<u64>,
+    interactive_share_pct: Option<u32>,
 }
 
 /// A wait the owner should hear about.
@@ -112,6 +114,17 @@ impl Ledger {
     /// How long a waiting runner request sets its units aside (#1960; `None`: without bound).
     pub fn set_pool_reserve_max(&mut self, ms: Option<u64>) {
         self.pool_reserve_max_ms = ms;
+    }
+
+    /// A waiting request's priority drops one level per this long waited (`None`: today's order).
+    pub fn set_age_step(&mut self, ms: Option<u64>) {
+        self.age_step_ms = ms.filter(|m| *m > 0);
+    }
+
+    /// The most percent of a machine resource's units interactive holders may take while
+    /// pipeline work waits for it (`None`: no cap).
+    pub fn set_interactive_share(&mut self, pct: Option<u32>) {
+        self.interactive_share_pct = pct;
     }
 
     pub fn set_exclusive_max_wait(&mut self, ms: Option<u64>) {
@@ -203,6 +216,7 @@ impl Ledger {
             label: label.to_string(),
             since: now,
             expected_ms: None,
+            interactive: false,
         });
         id
     }
@@ -265,6 +279,8 @@ impl Ledger {
                 heat_ceiling: self.heat_ceiling,
                 exclusive_max_wait: self.exclusive_max_wait_ms,
                 pool_reserve_max: self.pool_reserve_max_ms,
+                age_step: self.age_step_ms,
+                interactive_share_pct: self.interactive_share_pct,
             },
             &self.waiting,
         );
@@ -286,6 +302,7 @@ impl Ledger {
                     label: r.label,
                     since: now,
                     expected_ms: r.expected_ms,
+                    interactive: r.rank.interactive(),
                 });
             }
         }
@@ -331,6 +348,9 @@ impl Ledger {
                     (COMPILE.to_string(), false, self.last_grant.get(COMPILE))
                 }
                 WaitCause::Exclusive => ("exclusive".into(), false, self.last_any_grant.as_ref()),
+                WaitCause::InteractiveShare { resource, .. } => {
+                    (resource.clone(), false, self.last_grant.get(resource))
+                }
                 WaitCause::Memory { .. } | WaitCause::Thermal { .. } => {
                     ("machine".into(), false, self.last_any_grant.as_ref())
                 }
@@ -433,6 +453,8 @@ impl Ledger {
                 heat_ceiling: self.heat_ceiling,
                 exclusive_max_wait: self.exclusive_max_wait_ms,
                 pool_reserve_max: self.pool_reserve_max_ms,
+                age_step: self.age_step_ms,
+                interactive_share_pct: self.interactive_share_pct,
             },
             &self.waiting,
         )
