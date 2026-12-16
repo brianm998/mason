@@ -949,12 +949,22 @@ pub fn execute(
     // How long to leave the nodes alone after an attempt that gave nothing.
     let mut rest = Duration::ZERO;
     let mut since = std::time::Instant::now();
+    // When the first of the failures in a row happened.
+    let mut first_failed: Option<std::time::Instant> = None;
     loop {
         if let Some(why) = stop() {
             return Ok(Outcome::Stopped(why));
         }
         if d.is_shutting_down() {
             return Ok(Outcome::Stopped(StopWhy::Gone));
+        }
+        if !is_sent(dir, &spec.id) {
+            if let Some(why) = retries_over(failed, first_failed.map(|t| t.elapsed())) {
+                tracing::warn!(run = %spec.id, project = %spec.project, "giving up on the nodes: {why}");
+                return Err(Fail::Error(crate::remote::env_err(&format!(
+                    "no result (infrastructure): {why}"
+                ))));
+            }
         }
         // A job already sent is attached to whatever room the nodes say they have: it is the
         // one taking it up.
@@ -981,6 +991,7 @@ pub fn execute(
                     // Doubling, up to 64 polls.
                     rest = step * (1u32 << failed.min(6));
                     failed += 1;
+                    first_failed.get_or_insert_with(std::time::Instant::now);
                     since = std::time::Instant::now();
                 }
                 other => return other,
@@ -997,6 +1008,25 @@ pub fn execute(
         }
         std::thread::sleep(step);
     }
+}
+
+/// Environmental failures in a row after which [`execute`] stops trying the nodes.
+pub const MAX_ENV_FAILS: u32 = 8;
+
+/// Whether [`execute`] has tried enough: `failed` environmental failures in a row, the first one
+/// `since_first` ago. Says why, when it has. Pure.
+pub fn retries_over(failed: u32, since_first: Option<Duration>) -> Option<String> {
+    if failed >= MAX_ENV_FAILS {
+        return Some(format!("{failed} attempts in a row failed on the nodes"));
+    }
+    let waited = since_first?;
+    if crate::hostedcheck::no_runner_wait_over(waited) {
+        return Some(format!(
+            "no node gave a result in {} s",
+            waited.as_secs()
+        ));
+    }
+    None
 }
 
 /// The wait this run has put on its task while it waits in [`execute`] with no unit in the
@@ -1260,6 +1290,9 @@ pub fn follow(
                 }
                 // Tail what arrived, until nothing more does.
                 loop {
+                    if stop().is_some() || now_ms() > give_up {
+                        break;
+                    }
                     let l = block_on(client.request(
                         "GET",
                         &format!("/node/jobs/{id}/log?from={off}"),
@@ -1807,6 +1840,17 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_that_fails_every_job_ends_the_run_as_no_result() {
+        assert!(retries_over(MAX_ENV_FAILS - 1, Some(Duration::from_secs(60))).is_none());
+        assert!(retries_over(0, None).is_none());
+        assert!(retries_over(MAX_ENV_FAILS, Some(Duration::from_secs(60))).is_some());
+        // The deadline is the one a check waits for a runner.
+        let long = Duration::from_secs(2 * 60 * 60);
+        assert!(retries_over(1, Some(long - Duration::from_secs(1))).is_none());
+        assert!(retries_over(1, Some(long)).is_some());
+    }
 
     #[test]
     fn a_cut_off_node_job_that_names_no_test_is_no_result() {
