@@ -1389,6 +1389,32 @@ pub fn merge_main(args: &[String]) -> i32 {
     }
 }
 
+/// The run of shard `i` of `n`. Its environment names the shard and the commit only: the push
+/// takes its git credentials from the site (`rm::with_site_env`, then the daemon's global git
+/// config), the same path as the covmap job's, never from here.
+fn shard_spec(project: &str, tip: &str, i: usize, n: usize, node: bool) -> crate::remote::RunSpec {
+    let id = format!("exitcov-{}-{i}", &tip[..tip.len().min(12)]);
+    let env = vec![
+        ("MASON_EXITCOV_COMMIT".to_string(), tip.to_string()),
+        ("MASON_EXITCOV_SHARD".to_string(), format!("{i}/{n}")),
+        ("MASON_SKIP_SWIFT".to_string(), "1".to_string()),
+        ("MASON_SKIP_COMPOSE".to_string(), "1".to_string()),
+    ];
+    let mut spec = crate::remote::spec_for(
+        project,
+        &id,
+        None,
+        REMOTE_COMMAND,
+        REMOTE_LIMIT,
+        &env,
+        if node { "node" } else { "ubuntu-latest" },
+        "",
+    );
+    spec.suite = "exitcov".into();
+    spec.results_file = Some(result_name(i));
+    spec
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_shard(
     d: &std::sync::Arc<crate::daemon::Daemon>,
@@ -1403,29 +1429,7 @@ fn run_shard(
     stop: &(dyn Fn() -> Option<crate::remote::StopWhy> + Sync),
 ) -> Result<ExitMap, String> {
     use crate::remote as rm;
-    let id = format!("exitcov-{}-{i}", &tip[..tip.len().min(12)]);
-    let env = vec![
-        ("MASON_EXITCOV_COMMIT".to_string(), tip.to_string()),
-        ("MASON_EXITCOV_SHARD".to_string(), format!("{i}/{n}")),
-        ("MASON_SKIP_SWIFT".to_string(), "1".to_string()),
-        ("MASON_SKIP_COMPOSE".to_string(), "1".to_string()),
-    ];
-    let mut spec = rm::spec_for(
-        project,
-        &id,
-        None,
-        REMOTE_COMMAND,
-        REMOTE_LIMIT,
-        &env,
-        if node.is_some() {
-            "node"
-        } else {
-            "ubuntu-latest"
-        },
-        "",
-    );
-    spec.suite = "exitcov".into();
-    spec.results_file = Some(result_name(i));
+    let spec = shard_spec(project, tip, i, n, node.is_some());
     let _ = std::fs::remove_file(wt.join(result_name(i)));
     let log_dir = dir.join("remote");
     let out = match node {
@@ -1476,6 +1480,23 @@ fn run_shard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_push_uses_the_covmap_credentials() {
+        // The covmap job's spec carries only its commit; the exitcov shard's carries only its own
+        // MASON_* variables. Neither sets a git credential, so both pushes (`remote::push_once`,
+        // run in `site.cwd` by `git::run`) take them from `with_site_env` and the daemon's global
+        // git config alike.
+        let spec = shard_spec("p", "0123456789abcdef", 2, 8, false);
+        for (k, _) in &spec.env {
+            assert!(k.starts_with("MASON_EXITCOV_") || k.starts_with("MASON_SKIP_"), "{k}");
+        }
+        assert!(spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "MASON_EXITCOV_SHARD" && v == "2/8"));
+        assert_eq!(spec.suite, "exitcov");
+    }
 
     #[test]
     fn made_at_is_decoded_again_only_when_the_map_file_is_replaced() {
