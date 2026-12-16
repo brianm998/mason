@@ -1057,12 +1057,71 @@ pub fn task_footprint(
         }
         None => plan::Lane::Rust,
     };
+    let sorted_lines = d
+        .project_id_by_name(&project.id)
+        .and_then(|pid| load_config(d, pid).ok())
+        .map(|cfg| cfg.resolve.sorted_lines)
+        .unwrap_or_default();
+    let (lists, solo) = list_marks(&project.path, &project.base_ref(), head, &sorted_lines);
     Footprint {
         files: files.into_iter().collect(),
         suites: suites.into_iter().collect(),
         tests: test_names(&project.path, &project.base_ref(), head),
         lane,
+        lists,
+        solo,
     }
+}
+
+/// The `[resolve] sorted_lines` files the change `base...head` touches, and whether it removes
+/// most of one (it replaces the list with a generated root).
+fn list_marks(
+    repo: &std::path::Path,
+    base: &str,
+    head: &str,
+    sorted_lines: &[String],
+) -> (BTreeSet<String>, bool) {
+    if sorted_lines.is_empty() {
+        return (BTreeSet::new(), false);
+    }
+    let numstat = mason_landing::git::run(
+        repo,
+        &["diff", "--numstat", "--no-renames", &format!("{base}...{head}")],
+    )
+    .unwrap_or_default();
+    list_marks_in(&numstat, sorted_lines, &|f| {
+        mason_landing::git::run(repo, &["show", &format!("{base}:{f}")])
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    })
+}
+
+/// [`list_marks`] from the text of `git diff --numstat` and the base's line count per file.
+fn list_marks_in(
+    numstat: &str,
+    sorted_lines: &[String],
+    base_lines: &dyn Fn(&str) -> usize,
+) -> (BTreeSet<String>, bool) {
+    let mut lists = BTreeSet::new();
+    let mut solo = false;
+    for l in numstat.lines() {
+        let mut f = l.split('\t');
+        let (Some(_added), Some(removed), Some(path)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        if !sorted_lines
+            .iter()
+            .any(|g| mason_landing::jsonunion::glob_match(g, path))
+        {
+            continue;
+        }
+        lists.insert(path.to_string());
+        let removed: usize = removed.parse().unwrap_or(0);
+        if plan::deletes_most(base_lines(path), removed) {
+            solo = true;
+        }
+    }
+    (lists, solo)
 }
 
 /// Join the project's queue and wait for the verdict. `None`: the task left the
@@ -16080,6 +16139,22 @@ mod tests {
     fn a_cancelled_ci_run_is_no_verdict() {
         assert!(cancelled_summary("run was Cancelled"));
         assert!(!cancelled_summary("trd failed"));
+    }
+
+    #[test]
+    fn footprint_marks_a_list_file_and_a_deleted_one() {
+        let lists = vec!["crates/*/src/lib.rs".to_string()];
+        let numstat = "3\t0\tcrates/a/src/lib.rs\n1\t9\tcrates/b/src/lib.rs\n5\t5\tdocs/x.md\n";
+        let (l, solo) = list_marks_in(numstat, &lists, &|f| if f.contains("/b/") { 10 } else { 50 });
+        assert_eq!(l.len(), 2);
+        assert!(l.contains("crates/a/src/lib.rs") && l.contains("crates/b/src/lib.rs"));
+        assert!(solo, "9 of 10 lines removed");
+        // Only additions: marked, not solo.
+        let (l, solo) = list_marks_in("3\t0\tcrates/a/src/lib.rs\n", &lists, &|_| 50);
+        assert_eq!((l.len(), solo), (1, false));
+        // An empty configuration changes nothing.
+        let (l, solo) = list_marks_in(numstat, &[], &|_| 10);
+        assert!(l.is_empty() && !solo);
     }
 
     #[test]

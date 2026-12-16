@@ -280,6 +280,58 @@ pub fn generated_list(
     Some(generated.to_string())
 }
 
+/// Is this file a generated module root: it includes a file generated at build time
+/// (`include!(concat!(env!("OUT_DIR"), ...))`) or calls a macro named `*mods` / `*modules`
+/// (`daemon_mods!();`) instead of listing `mod x;` lines?
+pub fn generated_root(text: &str) -> bool {
+    text.lines().map(str::trim).any(|l| {
+        if l.starts_with("include!(concat!(env!(\"OUT_DIR\")") {
+            return true;
+        }
+        l.strip_suffix("!();").is_some_and(|name| {
+            !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && (name.ends_with("mods") || name.ends_with("modules"))
+        })
+    })
+}
+
+/// The name in a `mod x;` or `pub mod x;` line.
+pub fn module_name(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let t = t.strip_prefix("pub ").unwrap_or(t).trim_start();
+    let n = t.strip_prefix("mod ")?.strip_suffix(';')?.trim();
+    (!n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(n)
+}
+
+/// Has module `name` its file: `name.rs` or `name/mod.rs`? `has` answers for a path relative
+/// to the root's directory.
+pub fn module_file(name: &str, has: &dyn Fn(&str) -> bool) -> bool {
+    has(&format!("{name}.rs")) || has(&format!("{name}/mod.rs"))
+}
+
+/// A task replaced a sorted list with a generated root while the other side only added
+/// `mod x;` lines: the generated side wins when each added module has its file (`has`). `None`
+/// unless exactly one side is generated and every line the other side added is such a line.
+pub fn generated_side(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    has: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let (generated, other) = match (generated_root(ours), generated_root(theirs)) {
+        (true, false) => (ours, theirs),
+        (false, true) => (theirs, ours),
+        _ => return None,
+    };
+    let was: std::collections::HashSet<&str> = base.lines().collect();
+    other
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !was.contains(l))
+        .all(|l| module_name(l).is_some_and(|n| module_file(n, has)))
+        .then(|| generated.to_string())
+}
+
 fn stage(wt: &Path, n: u8, path: &str) -> Option<String> {
     let mut cmd = git::command_in(wt);
     cmd.args(["show", &format!(":{n}:{path}")]).current_dir(wt);
@@ -392,6 +444,37 @@ mod tests {
     use super::*;
 
     const H: &str = "script\tclass\n";
+
+    #[test]
+    fn generated_root_is_recognised() {
+        assert!(generated_root(
+            "include!(concat!(env!(\"OUT_DIR\"), \"/mods.rs\"));\n"
+        ));
+        assert!(generated_root("pub fn x() {}\ndaemon_mods!();\n"));
+        assert!(generated_root("it_modules!();\n"));
+        assert!(!generated_root("mod a;\nmod b;\n"));
+        assert!(!generated_root("println!();\n"));
+    }
+
+    #[test]
+    fn a_generated_root_takes_the_generated_side() {
+        let base = "mod a;\nmod b;\n";
+        let gen = "daemon_mods!();\n";
+        let added = "mod a;\nmod b;\nmod c;\n";
+        let has = |p: &str| p == "c.rs" || p == "d/mod.rs";
+        assert_eq!(generated_side(base, gen, added, &has).as_deref(), Some(gen));
+        assert_eq!(generated_side(base, added, gen, &has).as_deref(), Some(gen));
+        let dir = "mod a;\nmod b;\nmod d;\n";
+        assert_eq!(generated_side(base, gen, dir, &has).as_deref(), Some(gen));
+        // A module without a file, or any other added line, is refused.
+        let missing = "mod a;\nmod b;\nmod e;\n";
+        assert_eq!(generated_side(base, gen, missing, &has), None);
+        let other = "mod a;\nmod b;\nfn x() {}\n";
+        assert_eq!(generated_side(base, gen, other, &has), None);
+        // Neither or both generated: left to the resolvers.
+        assert_eq!(generated_side(base, added, base, &has), None);
+        assert_eq!(generated_side(base, gen, gen, &has), None);
+    }
 
     #[test]
     fn census_rows_from_two_branches_merge_under_one_header() {
