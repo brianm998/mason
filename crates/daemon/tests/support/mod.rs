@@ -1282,6 +1282,7 @@ pub enum Stop {
 }
 
 /// SIGTERM, then up to `polls` looks (`tick` between them) for the exit, then SIGKILL.
+#[cfg(unix)]
 pub fn stop_child(child: &mut Child, polls: u32, tick: &mut dyn FnMut()) -> Stop {
     let _ = nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(child.id() as i32),
@@ -1293,6 +1294,14 @@ pub fn stop_child(child: &mut Child, polls: u32, tick: &mut dyn FnMut()) -> Stop
         }
         tick();
     }
+    let _ = child.kill();
+    let _ = child.wait();
+    Stop::Killed
+}
+
+/// Windows has no SIGTERM: the child is killed at once.
+#[cfg(not(unix))]
+pub fn stop_child(child: &mut Child, _polls: u32, _tick: &mut dyn FnMut()) -> Stop {
     let _ = child.kill();
     let _ = child.wait();
     Stop::Killed

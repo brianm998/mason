@@ -6,6 +6,7 @@
 //! functions of the helper to both tests. Needs the `llvm-tools` component; without it the test
 //! says so and returns. `stop_child` is the path `Masond::drop` takes under `MASON_COVMAP`.
 
+#[cfg(unix)]
 use crate::support::{stop_child, Stop};
 use mason_daemon::covmap::{llvm_tools, CoverageMap};
 use std::io::{BufRead, BufReader};
@@ -153,6 +154,7 @@ fn job_maps_helper_binary_functions() {
     }
 }
 
+#[cfg(unix)]
 fn ignoring_sigterm() -> std::process::Child {
     let mut c = Command::new("sh")
         .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
@@ -168,6 +170,7 @@ fn ignoring_sigterm() -> std::process::Child {
 }
 
 #[test]
+#[cfg(unix)]
 fn stop_child_kills_only_after_the_polls() {
     let mut c = ignoring_sigterm();
     let mut ticks = 0u32;
@@ -178,6 +181,7 @@ fn stop_child_kills_only_after_the_polls() {
 }
 
 #[test]
+#[cfg(unix)]
 fn stop_child_lets_a_child_that_obeys_sigterm_exit() {
     let mut c = Command::new("sleep").arg("60").spawn().unwrap();
     // The default action ends it; the polls only wait for that.
