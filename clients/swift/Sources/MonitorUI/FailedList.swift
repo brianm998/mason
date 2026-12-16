@@ -25,15 +25,13 @@ struct FailedQuestions: View {
                     LinkedText(model: model, text: "Failed: \(a.failure)", color: theme.attention)
                         .accessibilityIdentifier("failed:failure:\(a.task.id)")
                 }
-                switch page {
-                case .card:
+                if page == .card {
                     if compact { PhoneDecisionEntry(model: model, task: a.task.id, card: a.card) }
                     else { DecisionCardView(model: model, task: a.task.id, card: a.card) }
-                case .diagnosing:
+                }
+                if page == .diagnosing {
                     Text("Diagnosing…").font(theme.body()).foregroundStyle(theme.attention)
                         .accessibilityIdentifier("failed:diagnosing:\(a.task.id)")
-                case .buttons:
-                    break
                 }
                 ActionButtons(model: model, row: a.task, hasApprovalView: false, failedPage: page, skipAllTesting: false)
             }
