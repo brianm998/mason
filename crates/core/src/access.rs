@@ -407,6 +407,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/quarantine", Read),
     ("POST", "/quarantine", OwnerOnly),
     ("POST", "/quarantine/remove", OwnerOnly),
+    ("POST", "/quarantine/rerun", OwnerOnly),
     ("POST", "/resources/limit", OwnerOnly),
     ("POST", "/resources/gate", OwnerOnly),
     ("POST", "/leases", AgentOk),
