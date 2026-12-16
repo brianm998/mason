@@ -6224,6 +6224,61 @@ impl Runner {
                                 );
                                 continue;
                             }
+                            let base_fix = !floor
+                                && d.store.freezes().ok().is_some_and(|v| {
+                                    v.iter().any(|f| {
+                                        f.project == self.project().id
+                                            && f.fix_task
+                                                .is_some_and(|t| active.iter().any(|a| a.id == t))
+                                    })
+                                });
+                            if base_fix {
+                                // The batch carries the freeze's own fix: its red is the
+                                // base's red, so judge it on the merged head, not the base.
+                                let r = self.run_alone(
+                                    &def,
+                                    &vr.failing,
+                                    &int_wt,
+                                    &log_dir,
+                                    &format!("b{batch_id}-r{rounds}-merged"),
+                                    false,
+                                    true,
+                                );
+                                red_tests::record(
+                                    &d.store,
+                                    batch_id,
+                                    &r.test_report,
+                                    TestRun::Rerun,
+                                );
+                                if let Some(e) = self.take_service_error() {
+                                    break 'outer Err(e);
+                                }
+                                if r.green {
+                                    note = "the base-fix task's red checks are green on the merged head"
+                                        .to_string();
+                                    vr.green = true;
+                                    resolved = true;
+                                    break;
+                                }
+                                // Still red: the fix did not fix it. That is the task's to
+                                // finish, so it goes back to its agent with the checks named;
+                                // the freeze already in force stays, and no new one is raised.
+                                let names = red_check_names(&vr);
+                                let why = format!(
+                                    "batch #{batch_id}: the base-fix task's merged result is still red on: {names}"
+                                );
+                                let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
+                                self.park(&mut parked, &mut active, &ids, batch_id, &vr);
+                                let n = parked.len();
+                                for p in &mut parked[n - ids.len()..] {
+                                    p.reason = why.clone();
+                                    p.feedback = format!(
+                                        "Your change is the fix for the base's red, but these checks are still red on the merged result (batch #{batch_id}): {names}\n{}",
+                                        vr.notes.join("\n")
+                                    );
+                                }
+                                break 'outer Err(why);
+                            }
                             if !floor {
                                 let at_base = self.fix_base_reading(
                                     &def, &vr, &batch, &asm, &log_dir, batch_id, rounds,
@@ -6247,7 +6302,7 @@ impl Runner {
                                             "the base's own CI run shows the failing jobs red"
                                                 .to_string()
                                         });
-                                        let why = format!("batch #{batch_id}: the failing checks are red on the base alone; evidence: {evidence}");
+                                        let why = base_red_why(batch_id, &vr, &evidence);
                                         self.raise_base(&why, &vr, batch_id, &log_dir);
                                         break 'outer Err(why);
                                     }
@@ -16209,6 +16264,54 @@ mod tests {
         let files = covered_files_of(&map, &["draws".to_string()]);
         assert_eq!(files, BTreeSet::from(["src/paint.rs".to_string()]));
         assert!(covered_files_of(&map, &["unknown".to_string()]).is_empty());
+    }
+}
+
+/// Why a batch red on the base alone failed: the failing checks by name, then the evidence.
+fn base_red_why(batch_id: u64, vr: &crate::suites::OverRun, evidence: &str) -> String {
+    format!(
+        "batch #{batch_id}: the failing checks are red on the base alone: {}; evidence: {evidence}",
+        red_check_names(vr)
+    )
+}
+
+/// The failing checks of a red run as `suite/test`, plus any failed suite with no named test.
+fn red_check_names(vr: &crate::suites::OverRun) -> String {
+    let mut v: Vec<String> = vr
+        .failing
+        .iter()
+        .flat_map(|(s, ts)| ts.iter().map(move |t| format!("{s}/{t}")))
+        .collect();
+    for s in &vr.failed {
+        if vr.failing.get(s).is_none_or(Vec::is_empty) {
+            v.push(s.clone());
+        }
+    }
+    v.join(", ")
+}
+
+/// s2891 (decision 2644): a red-on-base failure names its checks, so the owner can tell what to fix.
+#[cfg(test)]
+mod base_red_names_tests {
+    #[test]
+    fn a_red_on_base_failure_names_each_failing_check_and_keeps_the_evidence() {
+        let mut vr = crate::suites::OverRun::default();
+        vr.failed.insert("integration".to_string());
+        vr.failed.insert("lint".to_string());
+        vr.failing.insert(
+            "integration".to_string(),
+            vec!["known_red".to_string(), "other".to_string()],
+        );
+        let why = super::base_red_why(7, &vr, "run b7-r1-bis1");
+        assert!(why.starts_with("batch #7: the failing checks are red on the base alone"), "{why}");
+        assert!(why.contains("integration/known_red"), "{why}");
+        assert!(why.contains("integration/other"), "{why}");
+        assert!(why.contains("lint"), "{why}");
+        assert!(why.ends_with("evidence: run b7-r1-bis1"), "{why}");
+        assert_eq!(
+            super::red_check_names(&vr),
+            "integration/known_red, integration/other, lint"
+        );
     }
 }
 
