@@ -231,6 +231,16 @@ fn unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Seconds as text (`0.123`, `12`) to rounded milliseconds; `None` when it is not a finite,
+/// non-negative number.
+fn seconds_to_ms(t: &str) -> Option<u64> {
+    let secs: f64 = t.parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some((secs * 1000.0).round() as u64)
+}
+
 fn junit(text: &str) -> Vec<Case> {
     let mut out = vec![];
     let mut rest = text;
@@ -270,10 +280,15 @@ fn junit(text: &str) -> Vec<Case> {
         } else {
             Status::Pass
         };
+        let ms = if matches!(status, Status::Skip) {
+            None
+        } else {
+            attr(tag, "time").and_then(|t| seconds_to_ms(t.trim()))
+        };
         out.push(Case {
             name: full,
             status,
-            ms: None,
+            ms,
             credited: false,
         });
         rest = next;
@@ -339,11 +354,15 @@ fn xctest_re() -> Regex {
 fn xctest_line(r: &Regex, l: &str) -> Option<Case> {
     let c = r.captures(l.trim())?;
     let name = c[1].to_string();
-    Some(match &c[2] {
+    let mut case = match &c[2] {
         "passed" => Case::pass(name),
         "failed" => Case::fail(name, "failed"),
-        _ => Case::skip(name),
-    })
+        _ => return Some(Case::skip(name)),
+    };
+    static SECS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let secs = SECS.get_or_init(|| re(r"\(([^()\s]+) seconds?\)[.\s]*$"));
+    case.ms = secs.captures(l.trim()).and_then(|m| seconds_to_ms(&m[1]));
+    Some(case)
 }
 
 // ---- Swift Testing ---------------------------------------------------------
