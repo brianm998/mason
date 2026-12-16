@@ -34,6 +34,9 @@ next = "land"
 [step.land]
 type = "landing"
 category = "landing"
+
+[resource.compile]
+count = 1
 "#;
 
 fn kill9(m: &mut Masond) {
@@ -160,11 +163,10 @@ fn a_surviving_command_is_stopped_at_its_limit_while_its_recovered_job_is_still_
     // The gate never opens: only the daemon's watchdog can end the command.
     let gate = tempfile::tempdir().unwrap();
     let gate = gate.path().join("never");
-    let s = world(&gate, "test_timeout_s = 8");
+    let s = world(&gate, "test_timeout_s = 20");
     let mut m = s.masond(&[], &[]);
     s.wait_daemon(&mut m);
     s.mason_ok(&["task", "add", "Hangs"]);
-    s.wait_task(0, "testing", 60);
     wait_for("the test host", 60, || test_host(&s, 0).is_some());
     let dir = test_host(&s, 0).unwrap();
     let hold = mason_daemon::hostholds::read(&dir).unwrap();

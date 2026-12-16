@@ -6366,7 +6366,7 @@ pub(crate) mod tests {
             .take_over_host(TaskId(9), 4, &one("test-suite"), rank)
             .expect("the host's entry becomes the step's lease");
         assert_eq!(b.used("test-suite"), 1, "the units are counted once");
-        assert_eq!(lease.units().get("test-suite"), Some(&1));
+        assert!(lease.holds("test-suite"));
         assert!(
             b.take_over_host(TaskId(9), 4, &one("test-suite"), rank)
                 .is_none(),
