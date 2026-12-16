@@ -858,6 +858,11 @@ pub(super) fn run_remote(
         &site,
     );
     spec.tree_key = run_key_for(cwd, cmd);
+    // The task's own reds go in `run.json`, not in the runner's environment.
+    if let Some(at) = spec.env.iter().position(|(k, _)| k == rm::FIRST_TESTS_ENV) {
+        let (_, v) = spec.env.remove(at);
+        spec.first = v.lines().map(str::to_string).collect();
+    }
     // The whole command of a suite that has shards is split across runners (#701); a narrowed
     // run, a run without the known-red tests and the like are not the whole suite and run on one.
     let sharded = watch.and_then(|s| Some((s, rm::shard_command(s, cmd)?)));
@@ -2079,7 +2084,6 @@ pub fn run_alone(
         candidate: false,
         members: Members::default(),
         reuse: None,
-        fail_first: false,
         stop: None,
         own_files: vec![],
         cover: Cover::default(),
@@ -2335,173 +2339,6 @@ pub(super) fn lease(c: &Ctx, needs: Needs) -> bool {
     }
 }
 
-/// What the first phase of a suite's round runs.
-pub(super) struct FirstPhase {
-    /// The copy of the suite that runs only [`FirstPhase::names`].
-    pub(super) suite: Suite,
-    pub(super) names: Vec<String>,
-    /// These failed in this task since its last green step, so any red of this phase ends the
-    /// round: the narrowed pick after it may not run them.
-    pub(super) required: bool,
-}
-
-/// The first phase for `suite` as this round runs it (`groups`: its narrowed target groups),
-/// or `None` to run it in one go. The task's own `reds` run by name with the suite's `rerun`
-/// template, wherever they are. Without them, the `history` tests run within the pick: the
-/// pick's targets filtered to those names, or by name when the suite runs whole.
-pub(super) fn first_phase(
-    suite: &Suite,
-    groups: Option<&[String]>,
-    reds: &[String],
-    history: &std::collections::BTreeMap<String, u32>,
-    quarantined: &[String],
-) -> Option<FirstPhase> {
-    suite.rerun.as_ref()?;
-    let own: Vec<String> = reds
-        .iter()
-        .filter(|t| !quarantined.contains(t))
-        .cloned()
-        .collect();
-    let required = reds_fit_first_phase(&own);
-    let names = if required {
-        own
-    } else {
-        rank_by_risk(history, quarantined)
-    };
-    if names.is_empty() {
-        return None;
-    }
-    let command = match (groups, suite.dev_command.as_deref()) {
-        (Some(groups), Some(dc)) if !required => {
-            let exact: Vec<String> = names.iter().map(|n| quote(n)).collect();
-            let mut picked: Vec<String> = vec![];
-            for g in groups {
-                // The group's targets without its own module filter.
-                let cargo = g.split(" -- ").next().unwrap_or(g).trim_end();
-                let cargo = cargo.strip_suffix(" --").unwrap_or(cargo);
-                let g = format!("{cargo} -- --exact {}", exact.join(" "));
-                if !picked.contains(&g) {
-                    picked.push(g);
-                }
-            }
-            if picked.is_empty() {
-                return None;
-            }
-            crate::scope::expand(dc, &crate::scope::Narrow::Targets(picked), false)
-        }
-        // A narrowed pick this cannot filter: nothing outside the pick is run for history.
-        _ if !required && suite.narrowed => return None,
-        _ => rerun_command(suite, &names, false),
-    };
-    let mut s = suite.clone();
-    s.command = command;
-    s.build = None;
-    s.min_tests = 1;
-    // Part of the suite: it records no evidence, no suite green and no suite time.
-    s.narrowed = true;
-    s.skip = None;
-    s.shard_command = None;
-    s.dev_shard_command = None;
-    s.resume_after_loss = false;
-    Some(FirstPhase {
-        suite: s,
-        names,
-        required,
-    })
-}
-
-/// Whether the first phase's result is the round's: its red, or a skip, a lost task or no
-/// network. A green, a flake or an excused red goes on to the rest of the pick, and so does a
-/// run that matched no test.
-pub(super) fn first_phase_ends(r: &SuiteRun, required: bool) -> bool {
-    match r {
-        SuiteRun::Product { failing, red, .. } => {
-            !failing.is_empty() || (required && !matches!(red, Some((RedKind::Vacuous, _))))
-        }
-        SuiteRun::Done { outcome, .. } => {
-            matches!(outcome, SuiteOutcome::Skipped | SuiteOutcome::Reused)
-        }
-        SuiteRun::Network { .. } | SuiteRun::Gone => true,
-    }
-}
-
-/// A suite's round in its phases.
-pub(super) struct Phased {
-    pub(super) ran: SuiteRun,
-    /// The first phase's time, when there was one.
-    pub(super) first_ms: Option<u64>,
-    /// The round ended red in the first phase: the rest was not run.
-    pub(super) red_first: bool,
-    /// What a first phase that did not end the round said.
-    pub(super) notes: Vec<String>,
-}
-
-/// Run `first`, then the rest unless the first ended the round. `run` runs the suite copy it
-/// is given, or with `None` the round's whole pick.
-pub(super) fn run_phases(
-    first: Option<&FirstPhase>,
-    run: &mut dyn FnMut(Option<&Suite>) -> SuiteRun,
-) -> Phased {
-    let Some(f) = first else {
-        return Phased {
-            ran: run(None),
-            first_ms: None,
-            red_first: false,
-            notes: vec![],
-        };
-    };
-    let started = std::time::Instant::now();
-    let r = run(Some(&f.suite));
-    let first_ms = Some(started.elapsed().as_millis() as u64);
-    if first_phase_ends(&r, f.required) {
-        let mut red_first = false;
-        let ran = match r {
-            SuiteRun::Product {
-                feedback,
-                failing,
-                red,
-            } => {
-                red_first = true;
-                SuiteRun::Product {
-                    feedback: format!(
-                        "(fail-first phase: {} test(s) likely to fail ran first and this is their red; the rest of `{}` was not run)\n{feedback}",
-                        f.names.len(),
-                        f.suite.name
-                    ),
-                    failing,
-                    red,
-                }
-            }
-            other => other,
-        };
-        return Phased {
-            ran,
-            first_ms,
-            red_first,
-            notes: vec![],
-        };
-    }
-    let mut notes = vec![format!(
-        "{}: the fail-first phase of {} test(s) did not end the round",
-        f.suite.name,
-        f.names.len()
-    )];
-    if let SuiteRun::Done {
-        outcome: SuiteOutcome::Flaky | SuiteOutcome::Excused,
-        notes: n,
-        ..
-    } = r
-    {
-        notes.extend(n);
-    }
-    Phased {
-        ran: run(None),
-        first_ms,
-        red_first: false,
-        notes,
-    }
-}
-
 /// The exit-scripts suite to start beside the cargo suite, as it will run in this step (#1582), or
 /// `None` when it is left to its turn in the loop: not selected, already settled, carried from the
 /// last green step, not run in a step, narrowed to groups, built first, or already proven.
@@ -2535,7 +2372,7 @@ pub(super) fn exit_beside(
             return None;
         }
     }
-    let suite = match narrow_step(c, &suite, since, reds.get(name), false, None) {
+    let suite = match narrow_step(c, &suite, since, reds.get(name), None) {
         StepNarrow::Whole => suite,
         StepNarrow::Run(narrowed, _, None) => *narrowed,
         StepNarrow::Run(_, _, Some(_)) | StepNarrow::NotRun(_) => return None,
@@ -2862,7 +2699,6 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         candidate: false,
         members: Members::default(),
         reuse: None,
-        fail_first: false,
         stop: None,
         own_files: vec![],
         cover: Cover::default(),
@@ -3094,7 +2930,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         }
         // The last round before the task fails runs in one go, as every round did before
         // (s1462).
-        let fail_first = !sel.whole && suite.rerun.is_some() && !crate::exhausted::is_last_round(c);
+        let fail_first = !sel.whole && !crate::exhausted::is_last_round(c);
         let own_reds: &[String] = reds.get(&name).map_or(&[], Vec::as_slice);
         // Reds run by name first: they are not left to a reused target or the small lane.
         let reds_first = fail_first && reds_fit_first_phase(own_reds);
@@ -3110,7 +2946,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 .change()
                 .filter(|_| !paths.whole(&name))
                 .and(paths.paths.as_deref());
-            narrow_step(c, &suite, since.as_ref(), red_names, fail_first, ordinary)
+            narrow_step(c, &suite, since.as_ref(), red_names, ordinary)
         };
         let (suite, groups) = match pick {
             StepNarrow::Run(narrowed, note, groups) => {
@@ -3418,20 +3254,37 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             &suite
         };
         let runs_here = ran_beside.is_none() && reused_whole.is_none();
-        let first = (fail_first && runs_here && !proven(d, &tree, &name))
-            .then(|| {
-                let known: Vec<String> = crate::knownred::known_for(&d.store, &name)
-                    .into_iter()
-                    .map(|k| k.test)
-                    .collect();
-                let history = fail_history(&d.store, &name, now_ms());
-                first_phase(&suite, groups.as_deref(), own_reds, &history, &known)
-            })
-            .flatten();
+        // The task's own reds run first in each shard of the main run (decision 2752). The last
+        // round runs in one go, so the base check sees a complete run.
+        let first_names: Vec<String> = if fail_first && runs_here {
+            let known: Vec<String> = crate::knownred::known_for(&d.store, &name)
+                .into_iter()
+                .map(|k| k.test)
+                .collect();
+            first_list(own_reds, &known)
+        } else {
+            vec![]
+        };
+        let first_runner;
+        let main_runner = if first_names.is_empty() {
+            runner
+        } else {
+            let mut w = runner.clone();
+            w.env
+                .push((crate::remote::FIRST_TESTS_ENV.into(), first_names.join("\n")));
+            if crate::remote::shard_command(&suite, &suite.command).is_some() {
+                let note = format!(
+                    "{name}: fail-first: {} own red(s) run first in each shard",
+                    first_names.len()
+                );
+                details.push(note.clone());
+                notes.push(note);
+            }
+            first_runner = w;
+            &first_runner
+        };
         let round_started = std::time::Instant::now();
         let mut whole_again = false;
-        let mut first_ms = None;
-        let mut red_first = false;
         let ran = match ran_beside {
             Some(r) => r,
             None if reused_whole.is_some() => SuiteRun::Done {
@@ -3460,37 +3313,23 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 .flatten();
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let mut run_cargo = || {
-                    run_phases(first.as_ref(), &mut |part| {
-                        let own;
-                        let (as_who, part_suite) = match part {
-                            Some(p1) => {
-                                // Its own run ids, so neither phase takes the other's for its own.
-                                let mut w = who.clone();
-                                w.id_prefix.push('f');
-                                w.fail_first = true;
-                                own = w;
-                                (&own, p1)
-                            }
-                            None => (runner, run_suite_def),
-                        };
-                        run_suite(
-                            as_who,
-                            &c.project.path,
-                            &lock,
-                            &c.def,
-                            part_suite,
-                            &c.wt,
-                            &tree,
-                            &mut on_wait,
-                        )
-                    })
+                    run_suite(
+                        main_runner,
+                        &c.project.path,
+                        &lock,
+                        &c.def,
+                        run_suite_def,
+                        &c.wt,
+                        &tree,
+                        &mut on_wait,
+                    )
                 };
-                let phased = match beside {
+                let mut ran = match beside {
                     Some(es) => {
-                        let (phased, exit_run) = run_beside(
+                        let (ran, exit_run) = run_beside(
                             &stop,
                             run_cargo,
-                            |p| !matches!(p.ran, SuiteRun::Done { .. }),
+                            |p| !matches!(p, SuiteRun::Done { .. }),
                             || {
                                 let mut w = who.clone();
                                 w.stop = Some(stop.clone());
@@ -3498,15 +3337,10 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                             },
                         );
                         side.insert(es.name.clone(), exit_run);
-                        phased
+                        ran
                     }
                     None => run_cargo(),
                 };
-                first_ms = phased.first_ms;
-                red_first = phased.red_first;
-                details.extend(phased.notes.iter().cloned());
-                notes.extend(phased.notes);
-                let mut ran = phased.ran;
                 // A narrowed run that executed no tests (the pick was a base class, say) says
                 // nothing about the change: run the suite whole once instead of going red.
                 if suite.narrowed
@@ -3574,26 +3408,18 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             }
         }
         let red = matches!(ran, SuiteRun::Product { .. });
-        if runs_here && (first_ms.is_some() || red) {
-            // The slot time not spent on the rest: its expected time, when that is known.
-            let saved = match (red_first, groups.as_deref()) {
-                (false, _) => None,
-                (true, Some(g)) => d
-                    .store
-                    .target_medians(&c.project.id, &name)
-                    .ok()
-                    .and_then(|m| crate::targettimes::estimate_ms(g, &m)),
-                (true, None) => estimate(&who, &name, "run"),
-            };
+        if runs_here && red {
+            // The separate fail-first phase is gone (decision 2752): `phase1_ms` stays null so
+            // the report reads old and new rows alike.
             let _ = d.store.put_round_phase(&mason_store::RoundPhase {
                 project: c.project.id.clone(),
                 task: c.task.0,
                 suite: name.clone(),
                 round: c.run.0,
-                phase1_ms: first_ms,
-                red_first,
-                saved_ms: saved,
-                first_red_ms: red.then(|| round_started.elapsed().as_millis() as u64),
+                phase1_ms: None,
+                red_first: false,
+                saved_ms: None,
+                first_red_ms: Some(round_started.elapsed().as_millis() as u64),
                 at_ms: now_ms(),
             });
         }
@@ -4483,7 +4309,6 @@ pub(crate) fn run_over(
         candidate: false,
         members: members.clone(),
         reuse: None,
-        fail_first: false,
         stop: None,
         own_files: vec![],
         cover: Cover::default(),

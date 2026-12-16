@@ -576,6 +576,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_round_row_with_no_first_phase_time_still_reports() {
+        let row = |phase1_ms, red_first, first_red_ms| mason_store::RoundPhase {
+            project: "p".into(),
+            task: 1,
+            suite: "cargo".into(),
+            round: 1,
+            phase1_ms,
+            red_first,
+            saved_ms: None,
+            first_red_ms,
+            at_ms: 1,
+        };
+        // An old row (a first phase ended the round) and a new one (null `phase1_ms`).
+        let rows = [row(Some(5), true, Some(7)), row(None, false, Some(9))];
+        let v = fail_first(rows.iter());
+        assert_eq!(v[0]["rounds"], 2);
+        assert_eq!(v[0]["red_rounds"], 2);
+        assert_eq!(v[0]["red_in_first_phase"], 1);
+        assert_eq!(v[0]["mean_first_red_ms"], 8);
+    }
+
     fn filed(at: u64, p: u64) -> mason_core::Event {
         ev(
             at,

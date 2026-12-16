@@ -257,6 +257,10 @@ pub fn environmental(e: &str) -> Option<&str> {
     e.strip_prefix(ENV_MARK)
 }
 
+/// The environment variable that carries a suite run's first list (newline-separated test
+/// names) from the step to the point where its `RunSpec` is built; it is not sent as such.
+pub const FIRST_TESTS_ENV: &str = "MASON_FIRST_TESTS";
+
 /// What a run needs. Everything here comes from MASON's pinned definition and its own state,
 /// never from the task's tree.
 #[derive(Clone, Debug)]
@@ -282,6 +286,9 @@ pub struct RunSpec {
     pub only: Vec<u32>,
     /// Each shard's tests, indexed from 0, for the runner to take its own from `.mason/run.json`.
     pub shard_lists: Vec<Vec<String>>,
+    /// The task's own reds, which each shard runs before its other tests (`.mason/run.json`
+    /// `first`, read by scripts/test-shard.py). Empty: no test goes first.
+    pub first: Vec<String>,
     /// What a shard's runner runs instead of `command`.
     pub shard_command: Option<String>,
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
@@ -1061,6 +1068,7 @@ pub fn run_json(spec: &RunSpec) -> String {
         "shards": spec.shards.max(1),
         "matrix": spec.active(),
         "shard_lists": spec.shard_lists,
+        "first": spec.first,
         "shard_command": spec.shard_command,
     })
     .to_string()
@@ -6113,6 +6121,7 @@ pub fn spec_for(
         shards: 0,
         only: vec![],
         shard_lists: vec![],
+        first: vec![],
         shard_command: None,
         partial_lists: false,
         shards_wanted: 0,
@@ -6885,6 +6894,7 @@ mod tests {
             shards: 0,
             only: vec![],
             shard_lists: vec![],
+            first: vec![],
             shard_command: None,
             partial_lists: false,
             shards_wanted: 0,

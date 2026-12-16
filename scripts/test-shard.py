@@ -16,6 +16,12 @@ An executable that cannot list its tests (`harness = false`) runs whole, on the 
 name hashes to. Doc tests are listed and split the same way, with `cargo test --doc`; a command
 that selects targets (`--test x`, `--lib`) runs none, and `--doc` runs only them.
 
+`first` in `.mason/run.json` lists the task's own reds. For each executable, a shard first runs the
+names of `first` that are in its share (one invocation, `--exact`); when that fails it stops: no
+other executable and no doc test runs, `test-shard: stopped at a red from the first list` is printed
+and the exit status is 1. Names a shard does not own run on their own shard. With no `first`, the
+order is the listing's.
+
 The exit status is 0 only when every executable run passed. Leading NAME=value words of the cargo
 command are set in the environment of everything this runs. Each executable runs in its package's
 directory with CARGO_MANIFEST_DIR set, as cargo does; RUSTC_BOOTSTRAP=1 is set for it when the
@@ -332,6 +338,7 @@ def main():
     if not 1 <= shard <= shards:
         raise SystemExit(f"test-shard: shard {shard} is not one of 1..{shards} (set MASON_SHARD)")
     lists = [set(l) for l in lists]
+    first = set(plan.get("first") or [])
 
     penv, flags, filters, libtest = split_cargo(words)
     lt_flags, wanted, exact = split_libtest(libtest)
@@ -368,8 +375,30 @@ def main():
             mine = [n for n in cands if shard_of(lists, n, shards) == shard]
             if not mine:
                 continue
-            cmd = [item["exe"], "--exact"] + mine + (lt_flags if wanted else libtest)
             kept = len(mine)
+            head = [n for n in mine if n in first]
+            if head:
+                # The task's own reds run first, in one invocation; a red stops the shard.
+                mine = [n for n in mine if n not in first]
+                rc, out = run([item["exe"], "--exact"] + head + (lt_flags if wanted else libtest),
+                              item["dir"], e, exe_limit())
+                emit(f"     Running {item['src']} ({item['exe']})")
+                emit(out)
+                ran_exes += 1
+                kept_total += len(head)
+                if rc != 0:
+                    emit(f"error: test failed, to rerun pass `-p {item['pkg']} --test {item['name']}` (exit status {rc})"
+                         + (f" (timed out after {exe_limit():g} s)" if rc == 124 and exe_limit() else ""))
+                    failed.append(item["name"])
+                    print("test-shard: stopped at a red from the first list")
+                    print(f"test-shard: shard {shard} of {shards}: {ran_exes} executables, {kept_total} listed tests, "
+                          f"0 unmatched names, {len(failed)} failed: " + ", ".join(failed))
+                    sys.stdout.flush()
+                    return 1
+                if not mine:
+                    continue
+                kept = len(mine)
+            cmd = [item["exe"], "--exact"] + mine + (lt_flags if wanted else libtest)
         rc, out = run(cmd, item["dir"], e, exe_limit())
         emit(f"     Running {item['src']} ({item['exe']})")
         emit(out)

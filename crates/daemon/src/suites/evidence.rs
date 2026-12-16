@@ -1052,7 +1052,6 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         candidate: false,
         members: Members::default(),
         reuse: None,
-        fail_first: false,
         stop: Some(yield_flag.clone()),
         own_files: vec![],
         cover: Cover {
@@ -1711,47 +1710,6 @@ mod reuse_tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
-    #[test]
-    fn the_riskiest_tests_rank_first_without_known_reds_and_capped() {
-        let sight = |t: u64, test: &str| (t, "cargo".to_string(), test.to_string(), 1);
-        let row = |s: &str, test: &str| (s.to_string(), test.to_string(), 1);
-        let risk = fail_risk(
-            "cargo",
-            &[sight(1, "b"), sight(2, "b"), sight(1, "c"), sight(1, "q")],
-            &[row("cargo", "a"), row("other", "z")],
-            &[row("cargo", "c")],
-        );
-        assert_eq!(rank_by_risk(&risk, &strs(&["q"])), strs(&["b", "c", "a"]));
-        let many = (0..50).map(|i| (format!("t{i:02}"), 1)).collect();
-        assert_eq!(rank_by_risk(&many, &[]).len(), FAIL_FIRST_CAP);
-    }
-
-    #[test]
-    fn history_runs_first_within_the_pick_and_reds_by_name() {
-        let mut s = cargo_suite();
-        s.narrowed = true;
-        s.command = "cargo test -p a --lib".into();
-        let groups = strs(&["-p a --lib", "-p a --test it -- m::"]);
-        let history = [("m::fragile".to_string(), 2)].into_iter().collect();
-        let f = first_phase(&s, Some(&groups), &[], &history, &[]).unwrap();
-        assert!(!f.required);
-        assert_eq!(f.names, strs(&["m::fragile"]));
-        // Both targets of the pick, filtered to the name; the module filter is gone.
-        assert!(f.suite.command.contains("-p a --lib"));
-        assert!(f.suite.command.contains("-p a --test it "));
-        assert!(f.suite.command.contains("--exact 'm::fragile'"));
-        assert!(!f.suite.command.contains("m:: "));
-        assert!(f.suite.narrowed && f.suite.dev_shard_command.is_none());
-        // The task's own reds run with the rerun template, wherever they are.
-        let f = first_phase(&s, Some(&groups), &strs(&["x::red"]), &history, &[]).unwrap();
-        assert!(f.required);
-        assert_eq!(f.suite.command, "cargo test -- --exact 'x::red'");
-        // Nothing risky, or no rerun template: one run, as before.
-        assert!(first_phase(&s, Some(&groups), &[], &Default::default(), &[]).is_none());
-        s.rerun = None;
-        assert!(first_phase(&s, Some(&groups), &strs(&["x"]), &history, &[]).is_none());
-    }
-
     fn green() -> SuiteRun {
         SuiteRun::Done {
             outcome: SuiteOutcome::Proven,
@@ -1876,97 +1834,53 @@ mod reuse_tests {
         }
     }
 
-    /// Runs the phases with a fake runner: what ran, in order, and the outcome.
-    fn phases(required: bool, first: fn() -> SuiteRun) -> (Vec<String>, Phased) {
-        let s = cargo_suite();
-        let history = [("fragile".to_string(), 2)].into_iter().collect();
-        let reds = if required { strs(&["fragile"]) } else { vec![] };
-        let f = first_phase(&s, None, &reds, &history, &[]).unwrap();
-        let mut ran = vec![];
-        let p = run_phases(Some(&f), &mut |part| match part {
-            Some(p1) => {
-                ran.push(p1.command.clone());
-                first()
-            }
-            None => {
-                ran.push("rest".into());
-                green()
-            }
-        });
-        (ran, p)
+    #[test]
+    fn a_task_with_no_own_reds_has_no_first_list_and_with_reds_it_is_the_reds() {
+        assert!(first_list(&[], &[]).is_empty());
+        assert_eq!(first_list(&strs(&["a", "b"]), &[]), strs(&["a", "b"]));
+        // A known-red test is not run first; too many reds put nothing first.
+        assert_eq!(first_list(&strs(&["a", "b"]), &strs(&["a"])), strs(&["b"]));
+        let many: Vec<String> = (0..=FAIL_FIRST_CAP).map(|i| i.to_string()).collect();
+        assert!(first_list(&many, &[]).is_empty());
     }
 
     #[test]
-    fn a_red_in_the_first_phase_ends_the_round_before_the_rest() {
-        let (ran, p) = phases(false, || product(&["fragile"], None));
-        assert_eq!(ran, strs(&["cargo test -- --exact 'fragile'"]));
-        assert!(p.red_first);
-        match p.ran {
-            SuiteRun::Product {
-                feedback, failing, ..
-            } => {
-                assert!(feedback.contains("the log") && feedback.contains("fail-first"));
-                assert_eq!(failing, strs(&["fragile"]));
-            }
-            _ => panic!("not red"),
-        }
-        // A red of the task's own tests with no names (a hang, a build) ends it too.
-        let (ran, p) = phases(true, || product(&[], Some(RedKind::Nameless)));
-        assert_eq!(ran.len(), 1);
-        assert!(p.red_first);
+    fn the_first_list_goes_to_run_json_and_not_to_the_runners_environment() {
+        let mut spec = crate::remote::spec_for("p", "r1", None, "cargo test", Duration::from_secs(1), &[], "x", "");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&crate::remote::run_json(&spec)).unwrap()["first"],
+            serde_json::json!([])
+        );
+        spec.first = strs(&["a::b", "c"]);
+        let v: serde_json::Value = serde_json::from_str(&crate::remote::run_json(&spec)).unwrap();
+        assert_eq!(v["first"], serde_json::json!(["a::b", "c"]));
     }
 
     #[test]
-    fn anything_but_a_red_runs_the_whole_pick_after_the_first_phase() {
-        let flaky = || SuiteRun::Done {
-            outcome: SuiteOutcome::Flaky,
-            results: None,
-            notes: strs(&["flaked"]),
+    fn a_red_round_narrows_only_when_the_pick_holds_its_reds() {
+        let named = || {
+            let mut s = cargo_suite();
+            s.selected_tests = strs(&["m::x"]);
+            Some((s, "narrowed".to_string(), None))
         };
-        for first in [green as fn() -> SuiteRun, flaky] {
-            for required in [false, true] {
-                let (ran, p) = phases(required, first);
-                assert_eq!(ran.len(), 2);
-                assert_eq!(ran[1], "rest");
-                assert!(!p.red_first);
-            }
-        }
-        // A run that matched no test proves nothing either way: the pick runs.
-        let none = || product(&[], Some(RedKind::Vacuous));
-        assert_eq!(phases(true, none).0.len(), 2);
-        // A build that fails for history tests is left to the whole pick to report.
-        let build = || product(&[], Some(RedKind::Nameless));
-        assert_eq!(phases(false, build).0.len(), 2);
-        // With no first phase the pick runs once.
-        let mut ran = 0;
-        run_phases(None, &mut |part| {
-            assert!(part.is_none());
-            ran += 1;
-            green()
-        });
-        assert_eq!(ran, 1);
-    }
-
-    #[test]
-    fn a_red_round_narrows_only_when_its_reds_run_first() {
-        let pick = || Some((cargo_suite(), "narrowed".to_string(), None));
-        let reds = strs(&["x"]);
+        let reds = strs(&["m::x"]);
+        // The pick names the red: it stays narrowed.
         assert!(matches!(
-            package_step(Some(&reds), true, pick),
+            package_step(Some(&reds), named),
             StepNarrow::Run(..)
         ));
-        // No first phase (the last round, no rerun), reds with no names, or too many: whole.
-        let many: Vec<String> = (0..=FAIL_FIRST_CAP).map(|i| i.to_string()).collect();
-        for (r, first) in [(&reds, false), (&Vec::new(), true), (&many, true)] {
-            assert!(matches!(
-                package_step(Some(r), first, pick),
-                StepNarrow::Whole
-            ));
-        }
-        // A change that cannot be read runs whole.
-        for r in [Some(&reds), None] {
-            assert!(matches!(package_step(r, true, || None), StepNarrow::Whole));
-        }
+        // Reds outside the pick, a pick that names no tests, or reds with no names: whole.
+        let other = strs(&["z::y"]);
+        let unnamed = || Some((cargo_suite(), "narrowed".to_string(), None));
+        assert!(matches!(package_step(Some(&other), named), StepNarrow::Whole));
+        assert!(matches!(package_step(Some(&reds), unnamed), StepNarrow::Whole));
+        assert!(matches!(
+            package_step(Some(&Vec::new()), named),
+            StepNarrow::Whole
+        ));
+        // No reds: narrowed as before; a change that cannot be read runs whole.
+        assert!(matches!(package_step(None, unnamed), StepNarrow::Run(..)));
+        assert!(matches!(package_step(Some(&reds), || None), StepNarrow::Whole));
     }
 
     #[test]
