@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import MasonProtocol
+import MonitorCore
+import SwiftUI
+
+/// The Testing pause button of a project (#2815): owner devices only, and where the daemon offers
+/// it (`offer_testing_pause`) or, with `always`, whenever no pause is on. It opens the dialog.
+struct TestingPauseButton: View {
+    let model: MonitorModel
+    let project: String
+    var always = false
+
+    var body: some View {
+        if let c = model.landingCard(project), model.canTestingPause(c, always: always) {
+            Button("Testing pause") { model.askTestingPause(project: project) }
+                .accessibilityIdentifier("testing-pause:\(project)")
+                .help(c.offerReason.isEmpty ? "Land with only lint and build checks" : c.offerReason)
+        }
+    }
+}
+
+/// One banner per paused project, with End the testing pause (confirmed first, owner only).
+struct TestingPauseBanners: View {
+    let model: MonitorModel
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        ForEach(model.testingPauseBanners, id: \.project) { b in
+            TestingPauseBanner(text: b.text, project: b.project, canEnd: b.canEnd, end: { model.askEndTestingPause(project: b.project) })
+        }
+    }
+}
+
+/// The banner itself, a plain view so it can be drawn offscreen.
+struct TestingPauseBanner: View {
+    let text: String
+    let project: String
+    let canEnd: Bool
+    let end: () -> Void
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+            Text("\(project): \(text)").font(theme.body()).foregroundStyle(theme.attention)
+                .fixedSize(horizontal: false, vertical: true)
+            if canEnd {
+                Button("End the testing pause", action: end)
+                    .accessibilityIdentifier("testing-pause-end:\(project)")
+            }
+        }
+        .padding(theme.spacing)
+        .accessibilityIdentifier("testing-pause-banner:\(project)")
+    }
+}
+
+/// Presents the dialog and the end confirm once for a page.
+struct TestingPauseHost: ViewModifier {
+    let model: MonitorModel
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: Binding(get: { model.testingPauseAsk != nil }, set: { if !$0 { model.cancelTestingPause() } })) {
+                TestingPauseDialogView(
+                    dialog: Binding(get: { model.testingPauseAsk ?? TestingPauseDialog(project: "") }, set: { model.testingPauseAsk = $0 }),
+                    confirm: { model.confirmTestingPause() }, cancel: { model.cancelTestingPause() })
+            }
+            .alert(TestingPauseText.endConfirm, isPresented: Binding(get: { model.endTestingPauseAsk != nil }, set: { if !$0 { model.cancelEndTestingPause() } })) {
+                Button("End the testing pause") { model.confirmEndTestingPause() }
+                Button("Cancel", role: .cancel) { model.cancelEndTestingPause() }
+            }
+    }
+}
+
+extension View {
+    func testingPauseHost(_ model: MonitorModel) -> some View { modifier(TestingPauseHost(model: model)) }
+}
+
+/// The dialog: the question, the cost, the options and Confirm / Cancel. A plain view over the
+/// dialog model so it can be drawn offscreen.
+struct TestingPauseDialogView: View {
+    @Binding var dialog: TestingPauseDialog
+    let confirm: () -> Void
+    let cancel: () -> Void
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text(dialog.title).font(theme.title())
+            Text(dialog.cost).font(theme.body()).foregroundStyle(theme.attention)
+                .fixedSize(horizontal: false, vertical: true)
+            if let e = dialog.estimate { Text(e).font(theme.small()).foregroundStyle(theme.muted) }
+
+            Text("Scope").font(theme.body(.semibold))
+            Picker("Scope", selection: $dialog.scope) {
+                ForEach(TestingPauseDialog.scopes, id: \.key) { Text($0.label).tag($0.key) }
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            .accessibilityIdentifier("testing-pause:scope")
+            Text(dialog.scopeNote(dialog.scope)).font(theme.small()).foregroundStyle(theme.muted)
+
+            Text("Which tasks").font(theme.body(.semibold))
+            ForEach(TestingPauseDialog.sets, id: \.key) { s in
+                VStack(alignment: .leading, spacing: 2) {
+                    Button {
+                        dialog.setKind = s.key
+                    } label: {
+                        HStack {
+                            Image(systemName: dialog.setKind == s.key ? "largecircle.fill.circle" : "circle")
+                            Text(s.label)
+                            Text(dialog.summary(s.key)).foregroundStyle(theme.muted)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("testing-pause:set:\(s.key)")
+                    ForEach(dialog.importantLines(s.key), id: \.self) { line in
+                        Text(line).font(theme.small()).foregroundStyle(theme.muted).padding(.leading, 24)
+                    }
+                }
+            }
+
+            HStack {
+                Picker("Batch size", selection: $dialog.batchSize) {
+                    ForEach(TestingPauseDialog.batchChoices, id: \.self) { Text("\($0)").tag($0) }
+                }
+                Picker("At most", selection: $dialog.hours) {
+                    ForEach(dialog.hourChoices, id: \.self) { Text("\($0) h").tag($0) }
+                }
+            }
+            HStack {
+                Image(systemName: "checkmark.square.fill")
+                Text(TestingPauseDialog.fullTestLabel)
+                Text("(required)").foregroundStyle(theme.muted)
+            }
+            .font(theme.body())
+            .accessibilityIdentifier("testing-pause:full-test")
+
+            if let why = dialog.blocker { Text(why).font(theme.small()).foregroundStyle(theme.muted) }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: cancel).accessibilityIdentifier("testing-pause:cancel")
+                Button("Testing pause", action: confirm)
+                    .disabled(dialog.blocker != nil)
+                    .accessibilityIdentifier("testing-pause:confirm")
+            }
+        }
+        .padding(theme.spacingLarge)
+        .frame(minWidth: 420)
+    }
+}

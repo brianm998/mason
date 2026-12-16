@@ -291,6 +291,30 @@ impl CoverageMap {
         self.tests_where(bin, |e| e.reads.binary_search(&id).is_ok())
     }
 
+    /// The tests of `bin` that started a binary of any package in `pkgs` (`exec:<pkg>/<bin>`
+    /// reads).
+    pub fn tests_executing<'a>(
+        &'a self,
+        bin: &'a str,
+        pkgs: &BTreeSet<&str>,
+    ) -> BTreeSet<&'a str> {
+        let ids: BTreeSet<u32> = self
+            .syms
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.strip_prefix("exec:")
+                    .and_then(|r| r.split_once('/'))
+                    .is_some_and(|(p, _)| pkgs.contains(p))
+            })
+            .map(|(i, _)| i as u32)
+            .collect();
+        if ids.is_empty() {
+            return BTreeSet::new();
+        }
+        self.tests_where(bin, |e| e.reads.iter().any(|r| ids.contains(r)))
+    }
+
     /// Rust source files that most of `bin`'s tests open: shared setup (a harness, a spawned
     /// daemon, a fixture copy) reads them, not the tests' own bodies. More than half of at least
     /// [`AMBIENT_MIN_TESTS`] tests. A change to one is judged by its changed functions and
@@ -1023,6 +1047,34 @@ pub fn reads_from_strace(
     found
 }
 
+/// The workspace binaries a test started, from `strace -f -e trace=file` output: an `execve`
+/// of a path in `exes` (canonical executable path to `package/bin`) is kept as
+/// `exec:<package>/<bin>`. A failed call counts, as it does for opens.
+pub fn execs_from_strace(out: &str, exes: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for line in out.lines() {
+        let Some(open) = line.find("execve(") else {
+            continue;
+        };
+        if line[..open].contains('"') {
+            continue;
+        }
+        let args = &line[open + "execve(".len()..];
+        let Some(rest) = args.strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = rest.find('"') else { continue };
+        let path = &rest[..end];
+        let key = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string());
+        if let Some(name) = exes.get(&key).or_else(|| exes.get(path)) {
+            found.insert(format!("exec:{name}"));
+        }
+    }
+    found
+}
+
 /// A dependency-file path as a repository-relative path: relative names are taken from `cwd`,
 /// `.` and `..` are resolved lexically, and the repository root is stripped. `None` for a path
 /// outside the repository.
@@ -1377,6 +1429,28 @@ struct Built {
 
 /// Build with coverage and run every test of every binary, several at once and each alone; merge
 /// each test's profiles and read the functions it ran. Stops early (`go_on`) with a partial map.
+/// `changed` with an `exec:<pkg>/<bin>` token for every binary of a package that is, or depends
+/// on, a package with a changed source file: a test that started it does not carry over.
+pub fn with_changed_execs(changed: &BTreeSet<String>, pkgs: &[Pkg]) -> BTreeSet<String> {
+    let mut out = changed.clone();
+    for path in changed {
+        let Some(p) = crate::affected::owner(pkgs, path) else {
+            continue;
+        };
+        let rel = &path[p.dir.len() + 1..];
+        if !(rel.starts_with("src/") || rel == "build.rs") {
+            continue;
+        }
+        let fam = crate::affected::family(pkgs, &p.name);
+        for q in pkgs.iter().filter(|q| fam.contains(q.name.as_str())) {
+            for b in &q.bins {
+                out.insert(format!("exec:{}/{b}", q.name));
+            }
+        }
+    }
+    out
+}
+
 pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     let (profdata, cov) = llvm_tools().ok_or(JobError::NoLlvmTools)?;
     // The profiles carry the paths the compiler saw: use the canonical root throughout.
@@ -1410,6 +1484,24 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         .iter()
         .filter(|e| !e.is_test && e.kind == "bin")
         .collect();
+    // Executable path to `package/bin`, for the `exec:` reads, and the directory they sit in.
+    let mut exec_names: BTreeMap<String, String> = BTreeMap::new();
+    for e in &spawned {
+        let dir = Path::new(&e.manifest_dir)
+            .strip_prefix(&root)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(p) = pkgs.iter().find(|p| p.dir == dir) {
+            let canon = std::fs::canonicalize(&e.path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| e.path.clone());
+            exec_names.insert(canon, format!("{}/{}", p.name, e.name));
+        }
+    }
+    let bins_dir = spawned
+        .first()
+        .and_then(|e| Path::new(&e.path).parent())
+        .map(|d| d.to_string_lossy().into_owned());
     let mut bins: Vec<Built> = vec![];
     for e in exes.iter().filter(|e| {
         e.is_test
@@ -1516,11 +1608,12 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     let cur = Current::new(&read);
     // Entries the prior map still answers for are not run again (only shard 1 writes them).
     let listed: BTreeSet<String> = all.iter().cloned().collect();
+    let changed_x = with_changed_execs(j.changed, &pkgs);
     let carried = match j.prior {
-        Some(p) if j.shard.0 <= 1 => carry(&mut map, p, &listed, j.changed, &cur),
+        Some(p) if j.shard.0 <= 1 => carry(&mut map, p, &listed, &changed_x, &cur),
         Some(p) => {
             let mut scratch = CoverageMap::default();
-            carry(&mut scratch, p, &listed, j.changed, &cur)
+            carry(&mut scratch, p, &listed, &changed_x, &cur)
         }
         None => BTreeSet::new(),
     };
@@ -1554,9 +1647,17 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         } else {
             Command::new(exe)
         };
+        if let Some(d) = &bins_dir {
+            c.env("MASON_COVMAP_BINS", d);
+        }
         c.args([name, "--exact"])
             .current_dir(cwd)
             .env("LLVM_PROFILE_FILE", dir.join("p-%p-%m.profraw"))
+            // Helper binaries come from this job's instrumented build, and a spawned daemon is
+            // stopped so that it writes its profile (tests/support/mod.rs).
+            .env("RUSTFLAGS", flags)
+            .env("CARGO_TARGET_DIR", j.target_dir)
+            .env("MASON_COVMAP", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -1571,7 +1672,11 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         }
         let reads = if strace {
             std::fs::read_to_string(dir.join("strace.txt"))
-                .map(|t| reads_from_strace(&t, &root, cwd, &tracked, &dirs))
+                .map(|t| {
+                    let mut r = reads_from_strace(&t, &root, cwd, &tracked, &dirs);
+                    r.extend(execs_from_strace(&t, &exec_names));
+                    r
+                })
                 .unwrap_or_default()
         } else {
             BTreeSet::new()
@@ -3287,6 +3392,79 @@ mod tests {
         assert!(!should_refresh(Some(&m), late - 1, Some(900), 300));
         assert!(!should_refresh(Some(&m), late, None, 300));
         assert!(!should_refresh(None, late, Some(900), 300));
+    }
+
+    #[test]
+    fn execs_from_strace_keeps_workspace_binaries() {
+        let exes: BTreeMap<String, String> = [(
+            "/w/target/covmap/debug/mason".to_string(),
+            "mason-cli/mason".to_string(),
+        )]
+        .into();
+        let out = concat!(
+            "123 execve(\"/w/target/covmap/debug/mason\", [\"mason\"], 0x1 /* 3 vars */) = 0\n",
+            "123 execve(\"/usr/bin/git\", [\"git\"], 0x1 /* 3 vars */) = 0\n",
+            "124 execve(\"/w/target/covmap/debug/mason\", [\"mason\"], 0x1 /* 3 vars */) = -1 ENOENT (No such file)\n",
+            "125 openat(AT_FDCWD, \"/w/target/covmap/debug/mason\", O_RDONLY) = 3\n",
+        );
+        assert_eq!(
+            execs_from_strace(out, &exes),
+            set(&["exec:mason-cli/mason"])
+        );
+        let failed = "124 execve(\"/w/target/covmap/debug/mason\", [], 0x1) = -1 ENOENT (No such file)\n";
+        assert_eq!(
+            execs_from_strace(failed, &exes),
+            set(&["exec:mason-cli/mason"])
+        );
+        assert!(execs_from_strace("1 execve(\"/usr/bin/git\", [], 0x1) = 0\n", &exes).is_empty());
+    }
+
+    #[test]
+    fn exec_reads_round_trip() {
+        let mut m = map();
+        m.insert_test(
+            "c/it",
+            "t::spawns",
+            &set(&["crates/c/src/a.rs::run"]),
+            &set(&["exec:mason-cli/mason", "exec:mason-daemon/masond"]),
+        );
+        let back = CoverageMap::decode(&m.encode()).unwrap();
+        assert_eq!(back, m);
+        assert!(back
+            .reads_of("c/it/t::spawns")
+            .any(|r| r == "exec:mason-cli/mason"));
+        assert_eq!(FORMAT, 2);
+    }
+
+    #[test]
+    fn carry_drops_test_that_ran_changed_binary() {
+        let mut old = map();
+        old.insert_test(
+            "c/it",
+            "t::spawns",
+            &set(&["crates/c/src/a.rs::run"]),
+            &set(&["exec:c/tool"]),
+        );
+        let pkgs = vec![Pkg {
+            name: "c".into(),
+            dir: "crates/c".into(),
+            bins: vec!["tool".into()],
+            ..Default::default()
+        }];
+        let f = files();
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        let listed = set(&["c/it/t::spawns", "c/it/t::works"]);
+        // A source file of `c` changed that neither test's functions hold.
+        let changed = with_changed_execs(&set(&["crates/c/src/other.rs"]), &pkgs);
+        assert!(changed.contains("exec:c/tool"));
+        let mut m = CoverageMap::default();
+        let carried = carry(&mut m, &old, &listed, &changed, &cur);
+        assert!(!carried.contains("c/it/t::spawns"), "{carried:?}");
+        assert!(carried.contains("c/it/t::works"));
+        // A file outside `src/` adds no binary.
+        let none = with_changed_execs(&set(&["crates/c/tests/x.rs"]), &pkgs);
+        assert!(!none.contains("exec:c/tool"));
     }
 
     #[test]

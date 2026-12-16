@@ -296,6 +296,30 @@ def listing(out):
     return None
 
 
+IN_PLACE_MAX = 20  # more failing tests than this in one executable are not retried in place
+FAILED_LINE = re.compile(r"^test (.+) \.\.\. FAILED$", re.M)
+
+
+def failed_names(out):
+    """The tests libtest reported `FAILED` in `out`, once each, in order."""
+    return list(dict.fromkeys(FAILED_LINE.findall(out)))
+
+
+def rerun_in_place(item, names, flags, env, limit):
+    """Run the executable once more for just `names` (`--exact`, the same libtest flags, the same
+    directory and environment) and print one `test-shard: rerun in place: NAME: ok|FAILED` line per
+    name. The retry's own libtest lines are not printed: the suite's parser would read its `ok`
+    lines as results. A retry that timed out or never reported the test `ok` is a FAILED mark.
+    Returns how many names it marked."""
+    rc, out = run([item["exe"], "--exact"] + names + flags, item["dir"], env, limit)
+    still = set(failed_names(out))
+    for n in names:
+        ok = (rc != 124 and n not in still
+              and re.search(r"^test " + re.escape(n) + r" \.\.\. ok$", out, re.M) is not None)
+        emit(f"test-shard: rerun in place: {n}: " + ("ok" if ok else "FAILED"))
+    return len(names)
+
+
 def emit(text):
     sys.stdout.write(text + ("" if text.endswith("\n") or not text else "\n"))
     sys.stdout.flush()
@@ -354,7 +378,7 @@ def main():
     if not items and not doc_only:
         print("test-shard: no test executable found", file=sys.stderr)
         return 1
-    failed, ran_exes, kept_total = [], 0, 0
+    failed, ran_exes, kept_total, retried = [], 0, 0, 0
     for item in items:
         e = exe_env(item, env, libtest)
         rc, out = run([item["exe"], "--list"], item["dir"], e)
@@ -408,6 +432,12 @@ def main():
             emit(f"error: test failed, to rerun pass `-p {item['pkg']} --test {item['name']}` (exit status {rc})"
                  + (f" (timed out after {exe_limit():g} s)" if rc == 124 and exe_limit() else ""))
             failed.append(item["name"])
+            # A failed executable that listed its tests is run once more here, where it is built;
+            # the daemon reads the marks as its immediate rerun (decision 2754).
+            if rc != 124 and names is not None:
+                again = failed_names(out)
+                if 0 < len(again) <= IN_PLACE_MAX:
+                    retried += rerun_in_place(item, again, lt_flags if wanted else libtest, e, exe_limit())
     # Doc tests, with cargo's own run so the lines are cargo's.
     docs = None
     no_lib = False
@@ -455,6 +485,7 @@ def main():
         print(f"test-shard: name matched no test: {w}")
     print(f"test-shard: shard {shard} of {shards}: {ran_exes} executables, {kept_total} listed tests, "
           f"{len(unmatched)} unmatched names, "
+          + (f"{retried} rerun in place, " if retried else "") +
           f"{len(failed)} failed" + (": " + ", ".join(failed) if failed else ""))
     sys.stdout.flush()
     return 1 if failed else 0
