@@ -29,7 +29,7 @@ fn a_codex_limit_hold_carries_the_reset_from_the_message() {
         local_stamp(now_s + 86_400)
     );
     let limit = json!([{"result": {"is_error": true, "text": msg}}]);
-    let s = Scratch::new("true", json!({"steps": {"develop": [limit]}}));
+    let s = Scratch::new("true", json!({"steps": {"explore": [explore_turn()], "develop": [limit, develop_turn()]}}));
     s.write_project(
         "scratch",
         "true",
