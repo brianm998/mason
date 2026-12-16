@@ -89,6 +89,8 @@ pub struct Daemon {
     pub(crate) branch_files: Mutex<HashMap<TaskId, crate::file_hold::BranchFiles>>,
     /// The projects whose agent CLI cannot be started (see `agentbin`).
     pub(crate) agent_holds: crate::agentbin::Holds,
+    /// GitHub remotes switched by the owner, awaiting a successful SSH probe.
+    pub(crate) pending_ssh: Mutex<std::collections::HashSet<String>>,
     /// What the extensions' notices last said (see `notices`).
     pub(crate) notices: crate::notices::Notices,
     /// The known-red filers' storm brake and attention lines (task 2358).
@@ -440,6 +442,7 @@ impl Daemon {
             file_held: Mutex::default(),
             branch_files: Mutex::default(),
             agent_holds: Default::default(),
+            pending_ssh: Default::default(),
             notices: Default::default(),
             filer: Default::default(),
             parked: Mutex::default(),
@@ -852,17 +855,22 @@ impl Daemon {
                     self.landing().clear(pid, "tracker");
                 }
             }
-            if changed
-                .iter()
-                .any(|k| k == "ssh_command" || k == "credential_helper")
-            {
-                crate::ssh_keys::apply_registrations(
-                    &self.cfg.data_dir,
-                    self.projects().values().copied(),
-                );
-                crate::https_credentials::spawn_refresh(self);
-            }
             tracing::info!(project = name, changed = ?changed, "registration reloaded");
+        }
+        // The repository's own remote is not part of the registration, so the credential look
+        // is repeated for every reload, changed file or not.
+        if changed
+            .iter()
+            .any(|k| k == "ssh_command" || k == "credential_helper")
+        {
+            crate::ssh_keys::apply_registrations(
+                &self.cfg.data_dir,
+                self.projects().values().copied(),
+            );
+            crate::https_credentials::spawn_refresh(self);
+        } else if let Some(p) = self.project(pid) {
+            crate::ssh_keys::recheck_credentials(p);
+            crate::https_credentials::refresh_project(self, p);
         }
         self.broker
             .set_landing_units(landing_units_of(self.projects().values().copied()));

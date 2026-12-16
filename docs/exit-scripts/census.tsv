@@ -1069,6 +1069,7 @@ s2844.sh	cargo+text	-p mason-daemon --lib inherited_trust ;; -p mason-daemon --t
 s2846.sh	e2e	-	-	n	n	-	-
 s2847.sh	e2e	-	^Summary:  ;; Not verified ;; ^swift = "done"$	n	n	-	mentions docs/stages
 s2848.sh	text-lint	-	owner_action ;; needs-you:open-checklist: ;; ^compose = "done"	n	n	-	-
+s2849.sh	e2e	-p mason-daemon --lib -- git_credentials_tests ;; -p mason-daemon --test it -- git_credentials::	^Summary:  ;; git_credentials ;; ssh-remote	n	n	-	mentions docs/stages
 s2850.sh	e2e	-p mason-daemon --test it a_node_step_without_dir_and_expect ;; -p mason-adapter-api a_node_step_needs_dir_and_expect	-	n	n	-	-
 s2855.sh	e2e	-	type: application ;; SUPPORTED_PLATFORMS: iphonesimulator ;; target: MasonIOSTestHost ;; TEST_HOST: $(BUILT_PRODUCTS_DIR)/MasonIOSTestHost.app/MasonIOSTestHost ;; BUNDLE_LOADER: $(TEST_HOST) ;; ^final class IOSOnlyTests: ;; ^@MainActor$ ;; XCTAssertTrue(CommandPasteboard.copy("mason pair --now"))	n	n	-	-
 s2857.sh	cargo-manifest	-p mason-daemon --test it landing_suite_scope:: ;; -p mason-pipeline batch_lines	-	n	n	-	-

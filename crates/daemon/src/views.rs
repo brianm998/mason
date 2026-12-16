@@ -1290,12 +1290,31 @@ impl<'a> Ctx<'a> {
                 ..Default::default()
             });
         }
-        for (_, _, text) in crate::ssh_keys::alerts(self.d) {
-            banners.push(Banner {
-                kind: "push_auth".into(),
+        for (key, category, text) in crate::ssh_keys::alerts(self.d) {
+            let kind = crate::ssh_keys::banner_kind(&key, &category);
+            let mut b = Banner {
+                kind: kind.into(),
                 text,
                 ..Default::default()
-            });
+            };
+            // A GitHub https remote can be switched to SSH from the monitor.
+            if let Some(project) = key
+                .strip_prefix("git-credentials:")
+                .or_else(|| key.strip_prefix("push-auth:"))
+                .filter(|_| kind == "git_credentials")
+            {
+                if self.d.projects().values().any(|p| {
+                    p.id == project
+                        && p.remote
+                            .as_deref()
+                            .filter(|r| !r.contains([':', '/']))
+                            .and_then(|r| crate::ssh_keys::repo_remote_url(&p.path, r))
+                            .is_some_and(|u| crate::ssh_keys::ssh_remote_url(&u).is_some())
+                }) {
+                    b.action_label = "Use SSH instead…".into();
+                }
+            }
+            banners.push(b);
         }
         for (pid, p) in &self.d.projects() {
             if self.d.definition_error(*pid).is_some() {
@@ -3418,8 +3437,8 @@ fn one_line(b: &mut Banner) {
 /// so a new producer shows in the bar until it is classified.
 pub fn banner_level(kind: &str) -> &'static str {
     match kind {
-        "push_auth" | "pair_request" | "health" | "definition" | "credentials"
-        | "provider_budget" | "provider_hold" | "recovery_handoff" => "action",
+        "push_auth" | "git_credentials" | "pair_request" | "health" | "definition"
+        | "credentials" | "provider_budget" | "provider_hold" | "recovery_handoff" => "action",
         "provider_limit"
         | "provider_outage"
         | "provider_overage"
@@ -5229,6 +5248,7 @@ mod banner_level_tests {
     fn every_banner_kind_gets_its_level() {
         let table = [
             ("push_auth", "action"),
+            ("git_credentials", "action"),
             ("pair_request", "action"),
             ("health", "action"),
             ("definition", "action"),

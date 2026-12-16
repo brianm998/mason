@@ -1247,6 +1247,15 @@ public final class MonitorModel {
         String(b.text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
     }
 
+    /// Switch a GitHub https remote to its SSH form (the daemon derives the URL), then open the
+    /// key sheet.
+    public func useSSHInstead(project: String) {
+        var c = Mason_V1_Command()
+        c.id = "use-ssh:\(project)"
+        c.raw = .with { $0.method = "POST"; $0.path = "/projects/\(project)/ssh-remote" }
+        send(c)
+    }
+
     /// Open the key sheet for `project` and ask the daemon which keys it could use.
     public func chooseSSHKey(project: String) {
         sshKeyProject = project
@@ -2062,6 +2071,10 @@ public final class MonitorModel {
         }
         handleChat(result: r)
         handleInstructions(result: r)
+        if r.id.hasPrefix("use-ssh:") {
+            let project = String(r.id.dropFirst("use-ssh:".count))
+            if r.ok { chooseSSHKey(project: project) } else { sshKeyProject = project; sshKeyResult = r.error }
+        }
         if r.id.hasPrefix("ssh-keys:"), r.ok { sshKeys = SSHKeyList(json: r.json) }
         if r.id.hasPrefix("ssh-keys:"), !r.ok { sshKeyResult = r.error }
         if r.id.hasPrefix("ssh-key:") {

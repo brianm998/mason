@@ -93,6 +93,10 @@ fun MonitorModel.visibleItems(): List<Item> {
         h.banners.filter { it.kind == "push_auth" }.forEach { b ->
             out += Item("action:push-auth:${MonitorModel.pushAuthProject(b)}", listOf("Choose SSH key…"), order = 0)
         }
+        // An https remote without credentials has no key to choose; a GitHub one can switch to SSH.
+        h.banners.filter { it.kind == "git_credentials" && it.action_label.isNotEmpty() }.forEach { b ->
+            out += Item("action:git-credentials:${MonitorModel.pushAuthProject(b)}", listOf(b.action_label), order = 0)
+        }
         // Issues the tracker has not imported: a count tile and a list, only while true.
         if (h.pending_issues.isNotEmpty()) {
             out += Item("tile:not_imported", listOf(h.pending_issues.size.toString(), "not imported"), order = h.counts.size)
