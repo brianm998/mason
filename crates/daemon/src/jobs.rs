@@ -2403,6 +2403,10 @@ pub fn tail(text: &str, lines: usize) -> String {
 /// on stdout means skip exploring. Anything else, or any failure, means explore.
 /// Run `cmd` with `input` on stdin; its stdout if it succeeds within 30 s.
 pub fn run_filter(cmd: &str, input: &str) -> Option<String> {
+    run_filter_within(cmd, input, Duration::from_secs(30))
+}
+
+fn run_filter_within(cmd: &str, input: &str, limit: Duration) -> Option<String> {
     use std::io::{Read, Write};
     let mut child = mason_platform::shell::shell_command(cmd)
         .ok()?
@@ -2411,8 +2415,12 @@ pub fn run_filter(cmd: &str, input: &str) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // Written on its own thread: a filter that never reads must not hold us before the timeout.
     if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(input.as_bytes());
+        let data = input.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+        });
     }
     let (tx, rx) = std::sync::mpsc::channel();
     if let Some(mut so) = child.stdout.take() {
@@ -2422,7 +2430,7 @@ pub fn run_filter(cmd: &str, input: &str) -> Option<String> {
             let _ = tx.send(s);
         });
     }
-    let out = match rx.recv_timeout(Duration::from_secs(30)) {
+    let out = match rx.recv_timeout(limit) {
         Ok(s) => s,
         Err(_) => {
             let _ = child.kill();
@@ -2433,6 +2441,10 @@ pub fn run_filter(cmd: &str, input: &str) -> Option<String> {
 }
 
 pub fn classify(cmd: &str, body: &str) -> bool {
+    classify_within(cmd, body, Duration::from_secs(30))
+}
+
+fn classify_within(cmd: &str, body: &str, limit: Duration) -> bool {
     use std::io::{Read, Write};
     let Some(mut child) = mason_platform::shell::shell_command(cmd)
         .ok()
@@ -2446,8 +2458,12 @@ pub fn classify(cmd: &str, body: &str) -> bool {
     else {
         return false;
     };
+    // Written on its own thread: a filter that never reads must not hold us before the timeout.
     if let Some(mut sin) = child.stdin.take() {
-        let _ = sin.write_all(body.as_bytes());
+        let data = body.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+        });
     }
     let mut out = String::new();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2458,7 +2474,7 @@ pub fn classify(cmd: &str, body: &str) -> bool {
             let _ = tx.send(s);
         });
     }
-    match rx.recv_timeout(Duration::from_secs(30)) {
+    match rx.recv_timeout(limit) {
         Ok(s) => out = s,
         Err(_) => {
             let _ = child.kill();
@@ -10234,6 +10250,15 @@ pub fn cleanup(d: &Arc<Daemon>, task: TaskId, delete_branch: bool) {
 #[cfg(test)]
 mod tests {
     use mason_core::{State, StepOutcome, StepRun, StepRunId, TaskId, Timestamp};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_filter_that_never_reads_ends_at_the_timeout() {
+        let big = "x".repeat(8 << 20);
+        let lim = std::time::Duration::from_millis(500);
+        assert_eq!(super::run_filter_within("sleep 30", &big, lim), None);
+        assert!(!super::classify_within("sleep 30", &big, lim));
+    }
 
     #[test]
     fn a_fast_track_exit_check_names_only_the_scripts_the_change_adds() {

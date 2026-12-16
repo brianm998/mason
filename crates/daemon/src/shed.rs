@@ -356,15 +356,45 @@ pub fn tick(d: &Daemon, shed: &Shed, now: u64) {
     let (die, limited_ms, _) = d.broker.thermal_smc();
     // Read before taking the shed's lock: the broker's lock is never taken under it.
     let busy = d.broker.cpu_busy_pct();
-    let mut st = shed.lock();
-    // Once work is stopped the machine goes quiet; that must not end the hold by itself.
-    let loaded = crate::thermal::loaded(busy, !st.held.is_empty());
-    let hot = why_hot(die, limited_ms, loaded, d.broker.thermal_max_c());
-    let was = st.status.is_some();
+    // Phase 1, under the shed's lock: the decision. Nothing slow runs here.
+    let (decision, was, last) = {
+        let mut st = shed.lock();
+        // Once work is stopped the machine goes quiet; that must not end the hold by itself.
+        let loaded = crate::thermal::loaded(busy, !st.held.is_empty());
+        let hot = why_hot(die, limited_ms, loaded, d.broker.thermal_max_c());
+        let was = st.status.is_some();
+        let last = st.last.take();
+        ((st.decider.next(now, hot), hot), was, last)
+    };
+    // Phase 2, no lock: `ps`, the broker's lock-file probes, process start times.
     let procs = read_ps();
-    let last = st.last.take();
+    let mut plan: Vec<(Target, Vec<(u32, Option<String>)>)> = vec![];
+    if matches!(decision.0, Decision::Hold { .. }) {
+        let own = std::process::id();
+        for t in targets(d) {
+            // Only a tree making heat; one that mostly waits goes on.
+            let rate = last.as_ref().and_then(|(at, prev)| {
+                tree_permille(&procs, Some(prev), t.root, now.saturating_sub(*at))
+            });
+            if rate.is_none_or(|r| r < HEAVY_PERMILLE) {
+                continue;
+            }
+            let pids = to_stop(&procs, &t, own);
+            if pids.is_empty() {
+                continue;
+            }
+            let pids = pids
+                .into_iter()
+                .map(|p| (p, mason_step_host::registry::proc_start(p)))
+                .collect();
+            plan.push((t, pids));
+        }
+    }
+    // Phase 3, under the lock again: record and signal.
+    let mut st = shed.lock();
     st.last = Some((now, procs.iter().map(|p| (p.pid, p.cpu_ms)).collect()));
-    match st.decider.next(now, hot) {
+    let (decision, hot) = decision;
+    match decision {
         Decision::Idle => {}
         Decision::Hold { since } => {
             if st.status.is_none() {
@@ -376,27 +406,14 @@ pub fn tick(d: &Daemon, shed: &Shed, now: u64) {
                     why,
                 });
             }
-            let own = std::process::id();
-            for t in targets(d) {
-                // Only a tree making heat; one that mostly waits goes on.
-                let rate = last.as_ref().and_then(|(at, prev)| {
-                    tree_permille(&procs, Some(prev), t.root, now.saturating_sub(*at))
-                });
-                if rate.is_none_or(|r| r < HEAVY_PERMILLE) {
-                    continue;
-                }
-                let pids = to_stop(&procs, &t, own);
-                if pids.is_empty() {
-                    continue;
-                }
+            for (t, pids) in plan {
                 if let Some(dir) = &t.dir {
                     st.hosts.entry(dir.clone()).or_insert_with(|| HostHold {
                         since: now,
                         base: mason_step_host::registry::paused_ms(dir),
                     });
                 }
-                for pid in pids {
-                    let start = mason_step_host::registry::proc_start(pid);
+                for (pid, start) in pids {
                     if signal(pid, mason_platform::process::Signal::Stop) {
                         st.held.insert(pid, Held { start });
                     }

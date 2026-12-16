@@ -2308,7 +2308,15 @@ impl Broker {
         // start a second pass.
         st.last_pass = Some(Instant::now());
         st.pass_running = true;
-        self.refresh_disk(&mut st);
+        // Free space and free memory (`vm_stat`) are read below, with the lock released.
+        let want_disk = st.disk.as_ref().and_then(|cfg| {
+            let fresh = st.disk_read.is_some_and(|(at, _)| at.elapsed() < cfg.every);
+            (!fresh).then(|| (cfg.source.clone(), cfg.paths.clone(), cfg.floor_mb))
+        });
+        let want_mem = st.floor_mb.is_some()
+            && !st
+                .mem
+                .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1));
         let mut probes = Probes::default();
         let snap = st.ledger.snapshot();
         probes.holders = snap.holders.iter().map(|h| h.id).collect();
@@ -2358,7 +2366,19 @@ impl Broker {
             let v = self.locks.slots(&class, units);
             probes.slots.insert(class, v);
         }
+        let disk = want_disk.map(|(source, paths, floor_mb)| {
+            crate::disk::least_free_mb(&*source, &paths)
+                .map(|free_mb| DiskGate { free_mb, floor_mb })
+        });
+        let mem = want_mem.then(measure_free_memory_mb);
         let mut st = lock(&self.st);
+        if let Some(g) = disk {
+            st.disk_read = Some((Instant::now(), g));
+            st.ledger.set_disk(g);
+        }
+        if let Some(v) = mem {
+            st.mem = Some((Instant::now(), v));
+        }
         self.apply_pass(&mut st, Some(&probes));
         st.pass_running = false;
         st
@@ -4791,10 +4811,32 @@ impl Broker {
     /// Everything holding `compile` now, for the idle check: the lease, the task it
     /// is for, whether it is a person's command, and the process that took the slot.
     pub fn compile_holders(&self) -> Vec<CompileHolderInfo> {
-        let st = lock(&self.st);
-        let snap = st.ledger.snapshot();
-        let task_of: HashMap<u64, u64> = st.by_task.iter().map(|(t, id)| (*id, t.0)).collect();
-        let cap = snap.capacity.get(COMPILE).map_or(0, |c| c.units);
+        // Copied under the lock; the lock files are probed after it is released.
+        let (snap, task_of, interactive, cap) = {
+            let st = lock(&self.st);
+            let snap = st.ledger.snapshot();
+            let task_of: HashMap<u64, u64> =
+                st.by_task.iter().map(|(t, id)| (*id, t.0)).collect();
+            let interactive: std::collections::HashSet<u64> = snap
+                .holders
+                .iter()
+                .filter(|h| is_person(&st, h.id))
+                .map(|h| h.id)
+                .collect();
+            let cap = snap.capacity.get(COMPILE).map_or(0, |c| c.units);
+            (snap, task_of, interactive, cap)
+        };
+        #[cfg(test)]
+        {
+            let hook = self
+                .probe_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(h) = hook {
+                h();
+            }
+        }
         let pid_of: HashMap<u64, u32> = self
             .locks
             .slots(COMPILE, cap)
@@ -4810,7 +4852,7 @@ impl Broker {
                 lease: h.id,
                 label: h.label.clone(),
                 task: task_of.get(&h.id).copied(),
-                interactive: is_person(&st, h.id),
+                interactive: interactive.contains(&h.id),
                 pid: pid_of.get(&h.id).copied().unwrap_or(0),
             })
             .collect()
@@ -5023,6 +5065,11 @@ impl Broker {
         use serde_json::json;
         let mut st = lock(&self.st);
         st = self.pass(st);
+        // `ps` runs with the lock released: collect the pids under it, ask after.
+        let (mut abandoned, pids) = abandoned_collect(&st, &st.ledger.snapshot());
+        drop(st);
+        abandoned_resolve(&mut abandoned, pids);
+        let mut st = lock(&self.st);
         let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
         let now = crate::daemon::now_ms();
         let gate = self.cpu_gate(&mut st);
@@ -5034,7 +5081,6 @@ impl Broker {
             .map(|(t, id)| (*id, t.0))
             .chain(st.lease_tasks.iter().map(|(id, t)| (*id, t.0)))
             .collect();
-        let abandoned = abandoned_of(&st, &snap);
         let kind = |k: Kind| match k {
             Kind::Llm => "llm",
             Kind::Machine => "machine",
@@ -5166,7 +5212,10 @@ pub fn gha_kind(label: &str) -> &'static str {
 
 /// The waiting requests nobody is reading any more (s688), with why: the process that asked has
 /// lost its parent (it is now a child of pid 1), or the task's agent step has ended.
-fn abandoned_of(st: &State, snap: &mason_scheduler::Snapshot) -> HashMap<u64, &'static str> {
+fn abandoned_collect(
+    st: &State,
+    snap: &mason_scheduler::Snapshot,
+) -> (HashMap<u64, &'static str>, Vec<(u64, u32)>) {
     let mut out = HashMap::new();
     let mut pids = vec![];
     for r in &snap.waiting {
@@ -5188,13 +5237,19 @@ fn abandoned_of(st: &State, snap: &mason_scheduler::Snapshot) -> HashMap<u64, &'
             pids.push((r.id, *pid));
         }
     }
+    (out, pids)
+}
+
+/// The second half of [`abandoned_collect`]: one `ps`, which must not run under the broker lock.
+fn abandoned_resolve(out: &mut HashMap<u64, &'static str>, pids: Vec<(u64, u32)>) {
     if !pids.is_empty() {
         let list: Vec<String> = pids.iter().map(|(_, p)| p.to_string()).collect();
-        let text = std::process::Command::new("ps")
-            .args(["-o", "pid=,ppid=", "-p", &list.join(",")])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
+        let text = mason_landing::proc::output(
+            std::process::Command::new("ps").args(["-o", "pid=,ppid=", "-p", &list.join(",")]),
+            Duration::from_secs(10),
+        )
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
         let parents: HashMap<u32, u32> = text
             .lines()
             .filter_map(|l| {
@@ -5208,7 +5263,6 @@ fn abandoned_of(st: &State, snap: &mason_scheduler::Snapshot) -> HashMap<u64, &'
             }
         }
     }
-    out
 }
 
 /// Why a compile waits, as a code and a short phrase for the home page.
@@ -5660,6 +5714,50 @@ pub(crate) mod tests {
         for h in hs {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_blocked_compile_holders_probe_does_not_block_the_broker() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = broker_with_waiting(dir.path(), 0);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (g, e) = (gate.clone(), entered.clone());
+            *b.probe_hook.lock().unwrap() = Some(Arc::new(move || {
+                e.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (m, cv) = &*g;
+                let mut open = m.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }));
+        }
+        let b1 = b.clone();
+        let prober = std::thread::spawn(move || b1.compile_holders());
+        for _ in 0..6000 {
+            if entered.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+        let (tx, done) = std::sync::mpsc::channel();
+        let b2 = b.clone();
+        let reader = std::thread::spawn(move || {
+            let _ = b2.used("compile");
+            let _ = b2.compile_capacity();
+            let _ = tx.send(());
+        });
+        let ok = done.recv_timeout(Duration::from_secs(60)).is_ok();
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(ok, "the broker was blocked behind a compile_holders probe");
+        reader.join().unwrap();
+        prober.join().unwrap();
     }
 
     #[test]
