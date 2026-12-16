@@ -979,16 +979,55 @@ pub fn node_hop(d: &Arc<Daemon>, spec: &CheckSpec) -> Option<NodeHop> {
     if place.is_none() && !global {
         return None;
     }
+    let said: Mutex<Option<String>> = Mutex::new(None);
+    let label = spec.id_prefix.clone();
     Some(Arc::new(move || {
         let room = match &place {
             Some((task, suite)) => {
-                crate::place::node_room_for(&d, &project, task.map(|t| t.0), suite)
+                match crate::place::node_room_or_why(&d, &project, task.map(|t| t.0), suite)
+                    .and_then(|r| {
+                        // Units that requests already wait for are theirs: leaving the runner
+                        // line for one that is gone by the time it is asked for costs the check
+                        // its place there.
+                        let waiting = d.broker.waiting_for(&crate::nodes::resource(&r.nid));
+                        if crate::place::unspoken_for(r.free, waiting) {
+                            Ok(r)
+                        } else {
+                            Err(format!(
+                                "node {}: its {} free job(s) are asked for by {waiting} waiting request(s)",
+                                r.name, r.free
+                            ))
+                        }
+                    }) {
+                    Ok(r) => Some(r),
+                    Err(why) => {
+                        say_no_room(&said, &label, &why);
+                        None
+                    }
+                }
             }
             // A landing check no task or suite describes: only the project's own rules.
             None => crate::nodes::best_room(&d, &project, None),
         }?;
         Some(crate::remote::node_units_of(&room.nid))
     }))
+}
+
+/// Should a waiting check say why its look for a node found none? The first time, and again
+/// only when the reason changes. Pure.
+pub fn new_no_room_reason(said: &mut Option<String>, why: &str) -> bool {
+    if said.as_deref() == Some(why) {
+        return false;
+    }
+    *said = Some(why.to_string());
+    true
+}
+
+fn say_no_room(said: &Mutex<Option<String>>, check: &str, why: &str) {
+    let mut g = said.lock().unwrap_or_else(|e| e.into_inner());
+    if new_no_room_reason(&mut g, why) {
+        tracing::info!(%check, %why, "a check waiting for GitHub runner units found no node with room");
+    }
 }
 
 /// Does `spec` leave this machine, for GitHub or a node? Then it needs no local `compile` or
@@ -2365,6 +2404,41 @@ fn local_run(d: &Arc<Daemon>, spec: &CheckSpec, id: &str, since_ms: u64) -> crat
         host: crate::running::Host::Local,
         since_ms,
         url: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod no_room_said_tests {
+    use super::new_no_room_reason;
+
+    #[test]
+    fn a_waiting_check_says_why_once_and_again_only_when_the_reason_changes() {
+        let mut said = None;
+        assert!(new_no_room_reason(
+            &mut said,
+            "node off: marmot not taking work"
+        ));
+        assert!(!new_no_room_reason(
+            &mut said,
+            "node off: marmot not taking work"
+        ));
+        assert!(!new_no_room_reason(
+            &mut said,
+            "node off: marmot not taking work"
+        ));
+        assert!(new_no_room_reason(
+            &mut said,
+            "node full: every job slot is in use"
+        ));
+        assert!(!new_no_room_reason(
+            &mut said,
+            "node full: every job slot is in use"
+        ));
+        // Back to an earlier reason is a change too.
+        assert!(new_no_room_reason(
+            &mut said,
+            "node off: marmot not taking work"
+        ));
     }
 }
 
