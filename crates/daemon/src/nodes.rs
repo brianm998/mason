@@ -1867,11 +1867,14 @@ fn rooms_inner(
                 || d.broker
                     .limit(mason_scheduler::GHA)
                     .is_some_and(|l| l > 0 && d.broker.used(mason_scheduler::GHA) >= l);
-            let pool_wait = crate::placetimes::pool_wait_ms(
+            // The ended waits are old news when requests have waited for hours: count the
+            // oldest wait still open too.
+            let pool_wait = crate::placetimes::pool_wait_live_ms(
                 busy,
                 &d.store
                     .wait_history(project, mason_scheduler::GHA)
                     .unwrap_or_default(),
+                d.broker.oldest_gha_wait_ms(now_ms()),
             );
             let (kept, said) = crate::placetimes::without_slow_waiting(
                 rooms,

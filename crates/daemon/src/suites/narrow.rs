@@ -339,6 +339,18 @@ pub(crate) fn lists_partial(s: &Suite) -> bool {
             .is_some_and(|c| c.contains("test-shard.py"))
 }
 
+/// What the shards of a suite are balanced by: each test's median on GitHub (a node runs short
+/// tests about three times slower), else the one recorded before hosts were kept (#2903).
+pub(crate) fn shard_weights(
+    store: &mason_store::Store,
+    project: &str,
+    suite: &str,
+) -> std::collections::BTreeMap<String, u64> {
+    store
+        .test_medians(project, suite, Some(crate::placetimes::GITHUB))
+        .unwrap_or_default()
+}
+
 /// Which tests go to which shard, from the times and names this daemon has recorded for the
 /// suite (#701). Nothing recorded gives empty lists: every test then runs on its hash shard.
 pub(crate) fn shard_lists(
@@ -347,10 +359,7 @@ pub(crate) fn shard_lists(
     suite: &Suite,
     shards: u32,
 ) -> Vec<Vec<String>> {
-    let weights = d
-        .store
-        .test_medians(project, &suite.name)
-        .unwrap_or_default();
+    let weights = shard_weights(&d.store, project, &suite.name);
     let mut names: std::collections::BTreeSet<String> = weights.keys().cloned().collect();
     names.extend(d.store.passing_names(&suite.name).unwrap_or_default());
     // A test that was running far past its time at a cut-off has a shard of its own, so a real
@@ -1007,7 +1016,7 @@ pub(super) fn narrow_packages_for_step(
         times: c
             .d
             .store
-            .test_medians(&c.project.id, &suite.name)
+            .test_medians(&c.project.id, &suite.name, None)
             .unwrap_or_default(),
         failed: reds.into_iter().flatten().cloned().collect(),
     });
@@ -2165,5 +2174,31 @@ mod landing_exit_tests {
             assert_eq!(narrowed_exit_step(&base, &list).shards, want);
         }
         assert!(narrow_exit_for_landing(&base, &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod shard_weight_tests {
+    use super::shard_weights;
+
+    #[test]
+    fn shards_balance_on_github_times_not_a_nodes() {
+        let d = tempfile::tempdir().unwrap();
+        let store = mason_store::Store::open(d.path().join("s.db")).unwrap();
+        let t = |n: &str, ms: u64| vec![(n.to_string(), ms)];
+        for n in ["a", "b", "c", "d"] {
+            store
+                .record_test_times("p", "cargo", "github", &t(n, 100), 1)
+                .unwrap();
+        }
+        store
+            .record_test_times("p", "cargo", "marmot", &t("a", 300), 2)
+            .unwrap();
+        let w = shard_weights(&store, "p", "cargo");
+        assert_eq!(w.get("a"), Some(&100));
+        let names = w.keys().cloned().collect();
+        let lists = crate::shards::assign(&names, &w, 2);
+        assert_eq!(lists[0].len(), 2);
+        assert_eq!(lists[1].len(), 2);
     }
 }

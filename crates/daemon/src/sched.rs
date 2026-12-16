@@ -932,6 +932,9 @@ pub struct Broker {
     /// Wait explanation per waiting task, republished by every `pass`. Readers
     /// clone the `Arc` and never take `st`.
     waits_snap: std::sync::RwLock<Arc<BTreeMap<TaskId, String>>>,
+    /// The wait of every waiting request that names a landing batch's run (`b<N>-...` in its
+    /// label): `(label, words)`, written with `waits_snap` (#2770).
+    waits_batch: std::sync::RwLock<Arc<Vec<(String, String)>>>,
     /// The same waits as data, with the chain behind each, the leases that belong to no task
     /// and the queue-held summary (s527). Written with `waits_snap`, so the two agree.
     waits_view: std::sync::RwLock<Arc<crate::waitview::WaitsView>>,
@@ -1046,6 +1049,12 @@ impl Lease {
     /// Does the lease hold `resource` (a slot of this machine, say), as it was asked for?
     pub fn holds(&self, resource: &str) -> bool {
         self.amounts.get(resource).is_some_and(|n| *n > 0)
+    }
+
+    /// How many units of `resource` the lease holds (a node's, say, which [`Lease::units`] does
+    /// not list).
+    pub fn count_of(&self, resource: &str) -> u32 {
+        self.amounts.get(resource).copied().unwrap_or(0)
     }
 
     pub fn units(&self) -> BTreeMap<String, u32> {
@@ -1233,6 +1242,57 @@ pub enum LeaseState {
         locks_dir: PathBuf,
     },
     Gone,
+}
+
+/// The word of `label` that starts with `prefix` (a landing run's id), if any.
+fn batch_token<'a>(label: &'a str, prefix: &str) -> Option<&'a str> {
+    label
+        .split(|c: char| c.is_whitespace() || c == '`')
+        .find(|w| w.starts_with(prefix))
+}
+
+/// The words a landing batch's waiting line uses for one request (#2770): the units it wants and
+/// how many are free (`8 gha, 2 free`), or for a node `node marmot: 6 of 6 held`, then the
+/// scheduler's own explanation (holders, reservation, place in line, what is ahead).
+fn batch_waits_of(
+    snap: &mason_scheduler::Snapshot,
+    waits: &BTreeMap<u64, mason_scheduler::Wait>,
+    now: u64,
+) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for r in &snap.waiting {
+        let is_batch = r.label.split(|c: char| c.is_whitespace() || c == '`').any(|w| {
+            w.strip_prefix('b')
+                .is_some_and(|x| x.starts_with(|c: char| c.is_ascii_digit()) && x.contains('-'))
+        });
+        let Some(w) = waits.get(&r.id).filter(|_| is_batch) else {
+            continue;
+        };
+        let used = |res: &str| snap.used.get(res).copied().unwrap_or(0);
+        let limit = |res: &str| snap.capacity.get(res).map_or(0, |c| c.units);
+        let mut head = vec![];
+        for (res, n) in &r.needs.amounts {
+            if let Some(node) = res.strip_prefix("node:") {
+                head.push(format!(
+                    "node {node}: {} of {} held",
+                    used(res),
+                    limit(res)
+                ));
+            } else {
+                head.push(format!(
+                    "{n} {res}, {} free",
+                    limit(res).saturating_sub(used(res))
+                ));
+            }
+        }
+        let text = if head.is_empty() {
+            explain(w, now)
+        } else {
+            format!("{}; {}", head.join(", "), explain(w, now))
+        };
+        out.push((r.label.clone(), text));
+    }
+    out
 }
 
 /// Put a gate's effective value (the runtime one, else resources.toml's) into `State`.
@@ -1447,6 +1507,7 @@ impl Broker {
             locks,
             limits_file,
             waits_snap: Default::default(),
+            waits_batch: Default::default(),
             waits_view: Default::default(),
             waits_holders: Default::default(),
 
@@ -1833,6 +1894,25 @@ impl Broker {
                     .any(|k| mason_scheduler::is_gha_pool(k))
             })
             .count()
+    }
+
+    /// How long the oldest request still waiting for GitHub runner units has waited, in ms at
+    /// `now_ms`; 0 when none waits. Waits that have not ended are not in the store's history.
+    pub fn oldest_gha_wait_ms(&self, now_ms: u64) -> u64 {
+        let st = lock(&self.st);
+        st.ledger
+            .snapshot()
+            .waiting
+            .iter()
+            .filter(|r| {
+                r.needs
+                    .amounts
+                    .keys()
+                    .any(|k| mason_scheduler::is_gha_pool(k))
+            })
+            .map(|r| now_ms.saturating_sub(r.since))
+            .max()
+            .unwrap_or(0)
     }
 
     /// How many requests for GitHub runner units are task work: waiting, not a debt payment and
@@ -2579,6 +2659,8 @@ impl Broker {
             .filter_map(|(id, w)| by_id.get(id).map(|t| (*t, explain(w, now))))
             .collect();
         *self.waits_snap.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snap);
+        let batch_waits = batch_waits_of(&st.ledger.snapshot_at(now), &waits.waits, now);
+        *self.waits_batch.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(batch_waits);
         let view = Self::wait_view_of(st, &waits.waits, now);
         *self.waits_view.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(view);
         let mut depth: HashMap<String, u32> = HashMap::new();
@@ -2701,6 +2783,19 @@ impl Broker {
         if st.meta.contains_key(&id) && !origin.trim().is_empty() {
             st.origins.insert(id, origin.trim().to_string());
         }
+    }
+
+    /// What the scheduler says of the waiting requests that belong to batch `batch`'s runs
+    /// (those whose label names a run id starting `b<batch>-`), at most one pass old (#2770).
+    pub fn batch_waits(&self, batch: u64) -> Vec<(String, String)> {
+        let prefix = format!("b{batch}-");
+        self.waits_batch
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(l, _)| batch_token(l, &prefix).is_some())
+            .cloned()
+            .collect()
     }
 
     /// The published wait explanations (at most one pass old).
