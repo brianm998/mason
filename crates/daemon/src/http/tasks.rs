@@ -2438,6 +2438,28 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
         }
     }
     if in_batch {
+        // Land now is per task: with other members in the batch, this one leaves it and lands
+        // alone while the rest go on verifying.
+        if let Some(b) = open.iter().find(|b| mine(b)) {
+            let others: Vec<String> = b
+                .tasks
+                .split(',')
+                .filter_map(|x| x.trim().parse::<u64>().ok())
+                .filter(|t| *t != id)
+                .filter(|t| {
+                    d.store.landing_flag(*t).ok().flatten().as_deref()
+                        != Some(crate::suites::LAND_NOW_RUNNING)
+                })
+                .map(|t| format!("#{t}"))
+                .collect();
+            if !others.is_empty() {
+                return format!(
+                    "marked; taken out of batch #{} and landed alone; {} go on verifying; {tail}",
+                    b.id,
+                    others.join(", ")
+                );
+            }
+        }
         return format!(
             "marked; the running landing batch stops its remaining testing and lands; {tail}"
         );
