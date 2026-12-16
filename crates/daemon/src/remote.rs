@@ -4007,7 +4007,8 @@ impl Grant {
             .is_none_or(|g| g.pool_fits(units))
     }
     /// Ask for `units` again if the lease has given back runner units this run needs (jobs of an
-    /// earlier run finished, or a run waited again at its place). `false`: told to stop while it waited.
+    /// earlier run finished, or a run waited again at its place), or was never granted them (a
+    /// node's slot whose node gave the check back). `false`: told to stop while it waited.
     pub fn regain(
         &self,
         units: std::collections::BTreeMap<String, u32>,
@@ -4015,7 +4016,13 @@ impl Grant {
     ) -> bool {
         let released = {
             let g = self.lock();
-            g.given_up || g.giver.as_ref().is_some_and(|g| g.short_of(&units))
+            let holds = units
+                .iter()
+                .all(|(k, n)| g.held.get(k).copied().unwrap_or(0) >= *n);
+            g.given_up
+                || g.giver.as_ref().is_some_and(|gv| {
+                    gv.short_of(&units) || (!holds && gv.never_granted(&units))
+                })
         };
         !released || self.ask_again(units, stop)
     }
@@ -10702,6 +10709,34 @@ mod tests {
         // The grant owns the lease, and the new lease replaces it: a run that goes to GitHub
         // needs no slot of this machine.
         assert_eq!(b.used("compile"), 0);
+    }
+
+    /// A check whose lease was for a slot alone (a node's, here a local one) and never held a
+    /// runner unit goes on to GitHub when the slot's node gives it back: it asks the broker for
+    /// the units first, in line, and does not push holding none ahead of every waiter.
+    #[test]
+    fn a_lease_never_granted_runner_units_asks_for_them_before_its_run_goes_to_github() {
+        let bdir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(bdir.path(), 2, 1, 0);
+        let lease = b
+            .acquire(
+                mason_core::TaskId(1),
+                "#1 check",
+                mason_scheduler::Rank::new(false, 3, 0, 1, 1, false),
+                mason_scheduler::Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        let grant = Grant::of(lease);
+        assert!(!grant.give_runners(), "it holds no runner unit to give");
+        assert_eq!(b.used("gha"), 0);
+        assert!(grant.regain(units_of(1), &|| None));
+        assert_eq!(grant.units(), units_of(1));
+        assert_eq!(b.used("gha"), 1, "the run is counted before it is pushed");
+        // Holding them now, it does not ask a second time.
+        assert!(grant.regain(units_of(1), &|| None));
+        assert_eq!(b.used("gha"), 1);
     }
 
     /// A batch's lease goes on holding this machine's slots when its runner units are given back;

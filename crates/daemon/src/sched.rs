@@ -1121,6 +1121,17 @@ impl Giver {
         })
     }
 
+    /// Does a run of `units` need runner units its lease was never granted? A lease for a node's
+    /// slot or this machine's has none: a run that goes on to GitHub under it asks for them first,
+    /// in line, or it would take a runner ahead of every waiter (a landing included).
+    pub fn never_granted(&self, units: &BTreeMap<String, u32>) -> bool {
+        units.iter().any(|(k, n)| {
+            *n > 0
+                && mason_scheduler::is_gha_pool(k)
+                && self.granted.get(k).copied().unwrap_or(0) == 0
+        })
+    }
+
     /// The runner units the lease holds now.
     pub fn held(&self) -> BTreeMap<String, u32> {
         self.b.lease_units(self.id)
