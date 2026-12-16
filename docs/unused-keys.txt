@@ -45,3 +45,4 @@ plan: the default ([plan] predict_jobs = 4) is kept
 json_union: PENDING star's .mason/landing.toml line for its localisation catalogues (#1550)
 request_full_test: obsolete and ignored since 9a8728e29, still parsed so old project files load; MASON no longer sets it (#2388)
 narrow_past_red: obsolete and ignored since 9a8728e29, still parsed so old project files load; MASON no longer sets it (#2388)
+ledger_rerun_grace: optional tuning (#2978); the 2 h default is right for every project, none sets it
