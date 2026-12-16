@@ -18,7 +18,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 # The command line of a task's step calls itself that task's agent; here it is a person's.

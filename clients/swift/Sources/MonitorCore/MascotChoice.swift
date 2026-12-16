@@ -28,7 +28,7 @@ extension MonitorModel {
 
     /// True when a search is on and no section has a matching row.
     public var searchMatchesNothing: Bool {
-        search.isActive && (sidebar?.sections ?? []).allSatisfy { filteredRows($0).isEmpty }
+        search.isActive && filteredSections.values.allSatisfy { $0.isEmpty }
     }
 
     /// The state holding the most tasks among the active ones (history, landed and canceled,

@@ -451,6 +451,14 @@ impl FailCause {
         {
             return Some(FailCause::NoResult);
         }
+        if r.starts_with("the agent failed: the CLI was killed and gave no result") {
+            return Some(FailCause::NoResult);
+        }
+        if r.starts_with("the agent failed: ")
+            && (r.contains("stream ended without Finished") || r.contains("event stream lost"))
+        {
+            return Some(FailCause::HostLost);
+        }
         if r.contains(AGENT_UNREACHABLE) {
             return Some(FailCause::ApiUnreachable);
         }

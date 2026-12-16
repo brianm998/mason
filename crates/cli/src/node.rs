@@ -2,7 +2,7 @@
 
 //! `mason node ...`: the commands of running work on other Macs (`docs/nodes.md`). On the node:
 //! `pair-code`, `accept on|off`, `status`, `jobs`, `stop-jobs`, `coordinators [remove NAME]`.
-//! On the coordinator: `list`, `show`, `sync`, `add`, `remove`, `use on|off`, `set NAME max_jobs N`. Each is one call to the daemon of
+//! On the coordinator: `list`, `show`, `sync`, `add`, `remove`, `use on|off`, `set NAME KEY N`. Each is one call to the daemon of
 //! the data directory in use, so on a node that runs as another macOS user, run them as that
 //! user (`sudo -u masonnode mason node ...`, see docs/nodes.md).
 
@@ -10,7 +10,7 @@ use crate::client::Daemon;
 use crate::{die, finish, or_die, Args};
 use serde_json::{json, Value};
 
-pub const COMMANDS: &str = "node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]  (on a node)\n       node list | show NAME | sync NAME --project P [--base BRANCH] | add [NAME | --host H:PORT --fp FINGERPRINT] [--code C] [--name N] | remove NAME | use on|off | set NAME max_jobs N | update NAME|--all | export-runtime --arch ARCH --out DIR  (on the coordinator)";
+pub const COMMANDS: &str = "node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]  (on a node)\n       node list | show NAME | sync NAME --project P [--base BRANCH] | add [NAME | --host H:PORT --fp FINGERPRINT] [--code C] [--name N] | remove NAME | use on|off | set NAME KEY N | update NAME|--all | export-runtime --arch ARCH --out DIR  (on the coordinator)";
 
 /// The memory readings and leftovers of a node's status, as one line.
 fn memory_line(r: &serde_json::Value) -> String {
@@ -312,6 +312,14 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
                         line.push_str(&format!("  {}", memory_line(&n)));
                     }
                 }
+                if paired && n["settings"].is_object() {
+                    line.push_str(&format!(
+                        "  [max_jobs {}, max_other_cpu_pct {}, max_swap_used_gb {}]",
+                        n["settings"]["max_jobs"],
+                        n["settings"]["max_other_cpu_pct"],
+                        n["settings"]["max_swap_used_gb"]
+                    ));
+                }
                 println!("{line}");
             }
         }
@@ -458,20 +466,14 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
             );
         }
         "set" => {
-            let name = a
-                .pos()
-                .unwrap_or_else(|| die("mason node set NAME max_jobs N"));
-            let key = a
-                .pos()
-                .unwrap_or_else(|| die("mason node set NAME max_jobs N"));
-            if key != "max_jobs" {
+            let name = a.pos().unwrap_or_else(|| die("mason node set NAME KEY N"));
+            let key = a.pos().unwrap_or_else(|| die("mason node set NAME KEY N"));
+            if !["max_jobs", "max_other_cpu_pct", "max_swap_used_gb"].contains(&key.as_str()) {
                 die(&format!(
-                    "mason node set: only `max_jobs` can be set here, not {key:?}"
+                    "mason node set: only `max_jobs`, `max_other_cpu_pct` and `max_swap_used_gb` can be set here, not {key:?}"
                 ));
             }
-            let n = a
-                .pos()
-                .unwrap_or_else(|| die("mason node set NAME max_jobs N"));
+            let n = a.pos().unwrap_or_else(|| die("mason node set NAME KEY N"));
             finish(a);
             as_owner();
             // A word that is not a number goes on as it is: the daemon rejects it with the file's text.
@@ -479,14 +481,14 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
             let r = or_die(d.call(
                 "POST",
                 "/nodes/settings",
-                Some(&json!({"name": name, "max_jobs": v})),
+                Some(&json!({"name": name, key.as_str(): v})),
             ));
             if json_out {
                 return println!("{r:#}");
             }
             println!(
-                "[nodes.{name}] max_jobs = {} (was {}); {}",
-                r["max_jobs"],
+                "[nodes.{name}] {key} = {} (was {}); {}",
+                r["now"],
                 r["was"],
                 s(&r["note"])
             );

@@ -15,6 +15,7 @@ static NO_KNOWN: mason_landing::resolve::Resolvers = mason_landing::resolve::Res
     sorted_lines: Vec::new(),
     append_lines: Vec::new(),
     sorted_rows: Vec::new(),
+    generated_lists: Vec::new(),
 };
 
 fn sh(cwd: &Path, args: &[&str]) -> String {

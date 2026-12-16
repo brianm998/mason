@@ -201,3 +201,7 @@ To apply an edit to a registration file (`~/.config/mason/projects/<P>.toml`) do
 ## Debug info in dev and test builds
 
 The workspace `[profile.dev]` uses `debug = "line-tables-only"`, and dependencies get no debug info. Panics and backtraces still show file and line. To get full debug info back for a local debugging session, set `CARGO_PROFILE_DEV_DEBUG=2`. The `release` profile used by self-update is unchanged.
+
+## Code tiers
+
+`.mason/tiers.toml` says how critical each piece of code is, by what goes wrong if it breaks and nobody notices for a day. **C0 integrity**: durable state is lost or unverified code lands (the store, landing, verdicts, test selection, trust, self-update). **C1 flow**: work stalls or is misrouted, visibly (scheduler, placement, remote runs, providers). **C2 features**: owner-facing features that no verdict reads; a path no rule matches is C2. **C3 presentation**: views and text. Rules are `[[rule]]` tables with `tier`, `paths` (globs as in `protect.rs`, or `path::fn` for one function of a mixed file, `fn` may use `*`) and `reason`; the first matching rule wins and `path::fn` entries are checked first. Every protected path is C0. Only the owner edits the file (it is under `.mason/**`). Nothing reads it for a verdict, a selection or a placement yet: `mason tiers why <path[::fn]>` explains one decision, and a narrowed suite's report in `mason landing` adds a line "picked tests by tier: C0 12, C1 40, ..." (decision 2695).

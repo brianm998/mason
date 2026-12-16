@@ -76,6 +76,7 @@ data class PendingCommand(
             "pause", "pause_provider" -> "Pausing…" to "Paused"
             "resume", "resume_provider" -> "Resuming…" to "Resumed"
             "order_providers" -> "Saving order…" to "Order saved"
+            "close_window" -> "Closing window…" to "Window closed"
             "add_provider" -> "Adding…" to "Added"
             "remove_provider" -> "Removing…" to "Removed"
             "test_provider" -> "Testing…" to "Tested"
@@ -129,6 +130,7 @@ data class PendingCommand(
         /** The named target of a typed command that is not about one task; null for the task ones and anything untracked. */
         fun describeNamed(c: Command): NamedTarget? = when {
             c.add_task != null -> NamedTarget("add_task", "project", c.add_task!!.project)
+            c.close_window != null -> NamedTarget("close_window", "close_window", c.close_window!!.project)
             c.pause != null -> NamedTarget("pause", "work", c.pause!!.project)
             c.resume != null -> NamedTarget("resume", "work", c.resume!!.project)
             c.set_limit != null -> NamedTarget("set_limit", "limit", c.set_limit!!.resource)

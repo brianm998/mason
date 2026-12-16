@@ -1,0 +1,25 @@
+[
+ {
+  "method": "POST",
+  "url": "/statuses/abc123",
+  "response": {
+   "status": 201,
+   "headers": {},
+   "body": {
+    "state": "success",
+    "context": "mason/lint"
+   }
+  }
+ },
+ {
+  "method": "POST",
+  "url": "/statuses/def456",
+  "response": {
+   "status": 403,
+   "headers": {},
+   "body": {
+    "message": "Resource not accessible by personal access token"
+   }
+  }
+ }
+]

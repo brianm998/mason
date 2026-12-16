@@ -802,7 +802,7 @@ struct Gathered {
 /// A daemon whose CPU is injected is a test's: it never reads the machine's real heat, disk or
 /// signature.
 pub fn measures_machine(d: &Daemon) -> bool {
-    d.cfg.cpu.is_none() && std::env::var_os("MASON_CPU_FILE").is_none()
+    d.cfg.cpu.is_none() && crate::testcfg::path("cpu_file").is_none()
 }
 
 /// How long after a takeover that did not start the new runtime the node tries again.
