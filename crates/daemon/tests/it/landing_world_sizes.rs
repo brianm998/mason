@@ -7,7 +7,7 @@
 //! later edit that adds a task to a solo world fails here, at the string, instead of by
 //! waiting 30 s. Pure: it reads strings and source text, nothing runs.
 
-use crate::{diagnose_cause, landing, landing_cheap_ladder, landing_modes, support};
+use crate::{landing, landing_cheap_ladder, landing_modes, support};
 
 fn max_size(toml: &str) -> usize {
     toml.lines()
@@ -113,9 +113,16 @@ fn the_ladder_and_diagnosis_ci_worlds_size_their_batch_to_the_tasks_the_test_fil
         "a_ci_that_never_answers_blames_nobody_and_splits_nothing",
         &landing_cheap_ladder::ci_toml(2),
     );
+}
+
+// `diagnose_cause` is a Unix-only module (`#![cfg(unix)]`), so its world is checked on Unix only:
+// on Windows the import does not resolve and `windows-check` cannot build the test target.
+#[cfg(unix)]
+#[test]
+fn the_diagnosis_ci_world_sizes_its_batch_to_the_tasks_the_test_files() {
     check(
         include_str!("diagnose_cause.rs"),
         "a_ci_stuck_alert_starts_a_batch_diagnosis_while_the_batch_is_still_waiting",
-        diagnose_cause::STUCK_TOML,
+        crate::diagnose_cause::STUCK_TOML,
     );
 }

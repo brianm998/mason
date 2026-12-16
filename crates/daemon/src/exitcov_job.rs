@@ -877,6 +877,22 @@ pub fn select_main(args: &[String], default_data: &Path) -> i32 {
     }
 }
 
+static MADE_AT: std::sync::LazyLock<crate::statcache::StatCache<Option<u64>>> =
+    std::sync::LazyLock::new(crate::statcache::StatCache::new);
+
+/// The map file's `made_at`, decoded again only when the file is replaced (the map is 31 MB and
+/// the alert pass asks every 5 s while runs fail).
+fn made_at_of(cache: &crate::statcache::StatCache<Option<u64>>, file: &Path) -> Option<u64> {
+    cache
+        .get(file, |p| {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|t| ExitMap::decode(&t))
+                .map(|m| m.made_at)
+        })
+        .and_then(|v| *v)
+}
+
 /// The alert, if map runs keep failing: (key, kind, text).
 pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
     let dir = d.cfg.data_dir.join("exitcov");
@@ -884,10 +900,7 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
     if st.failures < ALERT_AFTER {
         return vec![];
     }
-    let made = std::fs::read_to_string(file_in(&dir))
-        .ok()
-        .and_then(|t| ExitMap::decode(&t))
-        .map(|m| m.made_at);
+    let made = made_at_of(&MADE_AT, &file_in(&dir));
     let age = match made {
         Some(t) => format!(
             "the map on disk is {} old",
@@ -1463,6 +1476,34 @@ fn run_shard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn made_at_is_decoded_again_only_when_the_map_file_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("exitcov-made-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("m.kv");
+        let write = |at: u64| {
+            let m = crate::exitcov::ExitMap {
+                commit: "abc".into(),
+                made_at: at,
+                ..Default::default()
+            };
+            let tmp = dir.join("m.kv.tmp");
+            std::fs::write(&tmp, m.encode()).unwrap();
+            std::fs::rename(&tmp, &f).unwrap();
+        };
+        let cache = crate::statcache::StatCache::new();
+        assert_eq!(made_at_of(&cache, &f), None);
+        write(500);
+        assert_eq!(made_at_of(&cache, &f), Some(500));
+        assert_eq!(made_at_of(&cache, &f), Some(500));
+        assert_eq!(cache.loads(), 1);
+        write(600);
+        assert_eq!(made_at_of(&cache, &f), Some(600));
+        assert_eq!(cache.loads(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn e(h: u64) -> Entry {
         Entry {
