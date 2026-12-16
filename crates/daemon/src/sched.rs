@@ -188,6 +188,13 @@ pub const DEFAULT_GHA_FULL_SHARE: u32 = 50;
 /// The name of the full-CI share in `mason resources limit` and limits.kv. It is not a pool.
 pub const GHA_FULL_SHARE: &str = "gha_full_share";
 
+/// Aging of waiting requests: seconds waited per priority level gained, `mason resources limit
+/// age_step_s N` (0: how long a request has waited does not count). It is not a pool.
+pub const AGE_STEP_S: &str = "age_step_s";
+/// The most percent of a machine resource's units that interactive runs may hold while pipeline
+/// work waits for it (0: no cap), `mason resources limit interactive_share N`. It is not a pool.
+pub const INTERACTIVE_SHARE: &str = "interactive_share";
+
 /// GitHub's macOS job limit for the free plan: a job on a `macos*` runner counts against this
 /// as well as against `gha_ceiling` (#819).
 pub const DEFAULT_GHA_MACOS_CEILING: u32 = 5;
@@ -1478,6 +1485,10 @@ impl Broker {
                             st.gha_full_share = n.min(100);
                             continue;
                         }
+                        if name == AGE_STEP_S || name == INTERACTIVE_SHARE {
+                            Self::apply_order_limit(&mut st, name, n);
+                            continue;
+                        }
                         // A saved `compile` count is the owner's word and replaces
                         // cpu.compile_jobs; the CPU and disk gates still apply.
                         let kind = kind_for(&st, name);
@@ -1544,6 +1555,16 @@ impl Broker {
         self.cv.notify_all();
     }
 
+    /// Set the queue-order limits of the ledger: `age_step_s` and `interactive_share` (0: off).
+    fn apply_order_limit(st: &mut State, name: &str, n: u32) {
+        if name == AGE_STEP_S {
+            st.ledger
+                .set_age_step((n > 0).then(|| u64::from(n) * 1000));
+        } else {
+            st.ledger.set_interactive_share((n > 0).then_some(n));
+        }
+    }
+
     /// Change a limit while things run. Lowering it takes nothing away: it only
     /// stops new grants until the count falls. Survives a restart.
     pub fn set_limit(&self, name: &str, units: u32) -> Result<(), String> {
@@ -1558,6 +1579,13 @@ impl Broker {
             st.gha_ceiling = units;
         } else if name == GHA_MACOS_CEILING {
             st.gha_macos_ceiling = units;
+        } else if name == AGE_STEP_S {
+            Self::apply_order_limit(&mut st, name, units);
+        } else if name == INTERACTIVE_SHARE {
+            if units > 100 {
+                return Err("`interactive_share` is a percent: 0 to 100".into());
+            }
+            Self::apply_order_limit(&mut st, name, units);
         } else if name == GHA_FULL_SHARE {
             if units > 100 {
                 return Err("`gha_full_share` is a percent: 0 to 100".into());
@@ -5497,6 +5525,7 @@ fn compile_reason(w: &mason_scheduler::Wait, now: u64, limit: u32) -> (&'static 
             "memory",
             format!("{free_mb} MB memory free, {floor_mb} MB needed"),
         ),
+        WaitCause::InteractiveShare { .. } => ("interactive-share", explain(w, now)),
         WaitCause::TooBig { .. } => ("too-big", explain(w, now)),
         WaitCause::Unknown { .. } => ("unknown", explain(w, now)),
     }
