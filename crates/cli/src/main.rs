@@ -3952,7 +3952,12 @@ fn main() {
                 }
                 // What looks wrong with it: a count past the whole suite, a split (#2258).
                 if let Some(w) = b["warning"].as_str().filter(|w| !w.is_empty()) {
-                    println!("    warning: {w}");
+                    // A step the batch is stuck in says so in its own words (#2659).
+                    if b["stuck_step"].as_str().is_some_and(|s| !s.is_empty()) {
+                        println!("    {w}");
+                    } else {
+                        println!("    warning: {w}");
+                    }
                 }
                 for line in batch_red_tests::lines(b) {
                     println!("    {line}");
@@ -6549,8 +6554,13 @@ fn landing_step_line(b: &Value) -> Option<String> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |t| t.as_millis() as u64);
+        // How long in the step, against its usual time (#2659).
+        let usual = b["step"]["typical_ms"]
+            .as_u64()
+            .filter(|t| *t > 0)
+            .map_or(String::new(), |t| format!(" (usually {} min)", t / 60_000));
         return Some(match since {
-            Some(at) => format!("{line}, {} min", now.saturating_sub(at) / 60_000),
+            Some(at) => format!("{line}, {} min{usual}", now.saturating_sub(at) / 60_000),
             None => line.to_string(),
         });
     }
@@ -7302,5 +7312,23 @@ mod landing_progress_tests {
             ]
         );
         assert!(landing_step_progress(&json!({"step": null})).is_empty());
+    }
+
+    /// #2659: the step line carries the usual time of the step.
+    #[test]
+    fn stuck_step_line_shows_the_time_in_the_step_against_its_usual_time() {
+        let b = json!({
+            "step_line": "step 2 of 9: merging (round 1)",
+            "step": {"entered_ms": 1, "typical_ms": 240_000},
+            "stuck_step": "merging",
+        });
+        let line = landing_step_line(&b).unwrap();
+        assert!(
+            line.starts_with("step 2 of 9: merging (round 1), "),
+            "{line}"
+        );
+        assert!(line.ends_with(" min (usually 4 min)"), "{line}");
+        let none = json!({"step_line": "step 2 of 9: merging", "step": {"entered_ms": 1}});
+        assert!(!landing_step_line(&none).unwrap().contains("usually"));
     }
 }

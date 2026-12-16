@@ -512,6 +512,11 @@ impl Landing {
         self.lock().attention.remove(&(p, key.to_string()));
     }
 
+    /// Is an alert with this key standing for the project (#2659)?
+    pub fn alert_raised(&self, p: ProjectId, key: &str) -> bool {
+        self.lock().attention.contains_key(&(p, key.to_string()))
+    }
+
     /// `(key, kind, text)` of what is true now, for the alerts.
     pub fn attention(&self) -> Vec<(String, String, String)> {
         self.lock()

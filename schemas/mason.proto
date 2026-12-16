@@ -2036,6 +2036,9 @@ message BatchLine {
   // it may take; 0 when not known. `split_round` is now 0 until a split search has started.
   uint32 verify_round = 26;
   uint32 round_limit = 27;
+  // #2659: the step id the batch is stuck in, when `severity` is "stuck" for a step (the reason
+  // names it); empty otherwise.
+  string stuck_step = 28;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2055,6 +2058,8 @@ message BatchCurrentStep {
   // and one line saying what it is doing now. Display only.
   optional BatchProgress progress = 8;
   string detail = 9;
+  // #2659: the median of the project's finished stays in this step, 0 with fewer than three.
+  uint64 typical_ms = 10;
 }
 
 // A progress figure: `done` of `total` `unit`s, `approximate` when the total is a guess ("~").

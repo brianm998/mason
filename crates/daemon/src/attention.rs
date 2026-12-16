@@ -1753,6 +1753,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(silent_alerts(d));
     out.extend(crate::basecheck::filer_alerts(d));
     out.extend(bursts);
+    crate::views::Ctx::new(d, &w).sweep_stuck();
     out.extend(d.landing().attention());
     out.extend(freeze_alerts(d, &w));
     out.extend(ceiling_alerts(d, &w));

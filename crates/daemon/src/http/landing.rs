@@ -86,6 +86,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 Value,
                 Option<mason_protocol::BatchCurrentStep>,
                 (u32, u32, u32),
+                String,
             );
             let mut suites: std::collections::HashMap<u64, Shown> = d2
                 .world()
@@ -120,6 +121,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                                     ci,
                                     b.current_step.clone(),
                                     (b.verify_round, b.round_limit, b.split_round),
+                                    b.stuck_step.clone(),
                                 ),
                             )
                         })
@@ -132,7 +134,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .unwrap_or_default()
                 .iter()
                 .map(|b| {
-                    let (lines, warning, links, ci, shown_step, rounds) =
+                    let (lines, warning, links, ci, shown_step, rounds, stuck_step) =
                         suites.remove(&b.id).unwrap_or_default();
                     // Land now pressed on a member of a live batch (#2536): shown from the click
                     // until the batch lands or gives the task back.
@@ -168,7 +170,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     let step = cur.map(|c| json!({
                         "id": c.id, "name": c.name, "index": c.index, "total": c.total,
                         "round": c.round, "entered_ms": c.entered_ms,
-                        "waiting": c.waiting, "detail": c.detail,
+                        "waiting": c.waiting, "detail": c.detail, "typical_ms": c.typical_ms,
                         "progress": c.progress.map(|p| json!({
                             "done": p.done, "total": p.total, "unit": p.unit,
                             "approximate": p.approximate,
@@ -190,6 +192,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         // Every live GitHub piece of the batch, each with a link (#2663).
                         "github_links": links,
                         "ci": ci,
+                        "stuck_step": stuck_step,
                         "step": step, "step_line": step_line, "steps": steps, "ended": ended,
                         "verify_round": rounds.0, "round_limit": rounds.1, "split_round": rounds.2,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
