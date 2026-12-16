@@ -46,7 +46,13 @@ public final class LiveState {
 public final class MonitorModel {
     // From the daemon.
     public var header: HeaderView? { didSet { prunePauseCollapse(); pruneDismissed() } }
-    public var sidebar: SidebarView? { didSet { sidebarRevision &+= 1; updateLinkSidebar(sidebar) } }
+    public var sidebar: SidebarView? {
+        didSet {
+            sidebarRevision &+= 1
+            updateLinkSidebar(sidebar)
+            searchIndex = nil
+        }
+    }
     /// Bumped on every new sidebar, so derived layouts know when to be rebuilt.
     @ObservationIgnored var sidebarRevision: UInt64 = 0
     /// Every link reader observes this snapshot, including on cache hits. Replace it only
@@ -918,8 +924,33 @@ public final class MonitorModel {
 
     // MARK: search
 
+    // Releases also bump sidebarRevision. Only replacing the sidebar invalidates its text.
+    @ObservationIgnored private var searchIndex: SidebarSearchIndex?
+    @ObservationIgnored private(set) var haystackBuilds = 0
+    var sidebarBodyBuilds: Int { searchIndex?.bodyBuilds ?? 0 }
+    @ObservationIgnored private(set) var sectionFilterPasses = 0
+
+    var filteredSections: [String: [TaskRow]] {
+        let sections = sidebar?.sections ?? []
+        let query = search
+        let index: SidebarSearchIndex
+        if let cached = searchIndex {
+            index = cached
+        } else {
+            index = SidebarSearchIndex(sections)
+            searchIndex = index
+            haystackBuilds += 1
+        }
+        if index.query != query {
+            index.filter(by: query) { sectionFilterPasses += 1 }
+        }
+        return index.results
+    }
+
     public func filteredRows(_ s: SidebarSection) -> [TaskRow] {
-        s.rows.filter { search.matches($0) }
+        guard search.isActive else { return s.rows }
+        // Section previews can also supply a standalone section.
+        return filteredSections[s.state] ?? s.rows.filter { search.matches($0) }
     }
 
     public func visibleCount(_ s: SidebarSection) -> Int {
