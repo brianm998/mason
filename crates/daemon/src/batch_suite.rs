@@ -5,6 +5,7 @@ use crate::{daemon::Daemon, place::Place, placetimes};
 use mason_protocol::{BatchSuiteRun, BatchSuiteSegment};
 use mason_definition::code_tiers::{Tier, Tiers};
 use mason_store::Store;
+use mason_landing::git;
 use std::path::Path;
 
 fn key(batch: u64) -> String {
@@ -217,8 +218,8 @@ pub fn tier_line(cwd: &Path, names: &[&str]) -> Option<String> {
     leaves.dedup();
     let mut defs: std::collections::HashMap<String, Vec<String>> = Default::default();
     for chunk in leaves.chunks(400) {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("-C").arg(cwd).args(["grep", "-n", "-F"]);
+        let mut cmd = git::command_in(cwd);
+        cmd.args(["grep", "-n", "-F"]);
         for n in chunk {
             cmd.arg("-e").arg(format!("fn {n}"));
         }

@@ -437,6 +437,8 @@ when = ["test_step"]
 "templates/**" = ["cargo-workspace", "guards"]
 ".mason/landing.toml" = []
 ".mason/smoke-tests.txt" = ["cargo-workspace"]
+# The tier manifest is read by the tier tests (`it` code_tiers) and `mason tiers why`.
+".mason/tiers.toml" = ["cargo-workspace"]
 # The seed rules (s1152) are read by the daemon's rules tests (include_str!).
 ".mason/rules/**" = ["cargo-workspace"]
 ".mason/serial-tests.txt" = ["cargo-workspace"]
