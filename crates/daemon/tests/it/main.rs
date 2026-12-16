@@ -193,6 +193,7 @@ mod landing_new_tests;
 mod landing_newer_config;
 mod landing_node_rank;
 mod landing_owner_stop;
+mod landing_progress;
 mod landing_red_tests;
 mod landing_rerun_binaries;
 mod landing_shard_width;

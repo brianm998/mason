@@ -561,6 +561,18 @@ pub fn bisect(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool) -> Bisect {
     }
 }
 
+/// The most runs of `red` that [`bisect`] makes over `n` tasks when exactly one of them is red
+/// alone (#2658). Each level asks the first half and then the second (two runs) and goes on
+/// with the larger half; a single task is asked once. Display only: the split search never reads
+/// it, and a red that needs several tasks can take more runs than this.
+pub fn bisect_bound(n: usize) -> usize {
+    match n {
+        0 => 0,
+        1 => 1,
+        _ => 2 + bisect_bound(n.div_ceil(2)),
+    }
+}
+
 /// What splitting a red batch found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pin {
@@ -1965,6 +1977,17 @@ mod tests {
             let bad = (bad % n) as u64;
             let ids: Vec<u64> = (0..n as u64).collect();
             prop_assert_eq!(bisect(&ids, &mut |s| s.contains(&bad)), Bisect::Culprit(bad));
+        }
+
+        // #2658: the runs of a bisect over one culprit never exceed the bound shown as "~K".
+        #[test]
+        fn bisect_never_runs_more_than_its_bound(n in 1usize..200, bad in 0usize..200) {
+            let bad = (bad % n) as u64;
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let mut runs = 0usize;
+            let found = bisect(&ids, &mut |s| { runs += 1; s.contains(&bad) });
+            prop_assert_eq!(found, Bisect::Culprit(bad));
+            prop_assert!(runs <= bisect_bound(n), "{} runs of a bound of {}", runs, bisect_bound(n));
         }
 
         // Whatever the history, the window stays between 1 and its cap and the batch

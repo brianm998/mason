@@ -2021,6 +2021,10 @@ message BatchLine {
   // steps, and once it has ended), and every step it plans or has entered, in order.
   optional BatchCurrentStep current_step = 24;
   repeated BatchStep steps = 25;
+  // #2658: the verification round the batch is in (1 from its first verify) and the most rounds
+  // it may take; 0 when not known. `split_round` is now 0 until a split search has started.
+  uint32 verify_round = 26;
+  uint32 round_limit = 27;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2036,6 +2040,18 @@ message BatchCurrentStep {
   uint64 entered_ms = 6;
   // What the step waits on right now ("a node", "CI queued"); empty when nothing.
   string waiting = 7;
+  // #2658: how far along the step is, where the daemon can know ("suite 2 of 5", "member 1 of 3"),
+  // and one line saying what it is doing now. Display only.
+  optional BatchProgress progress = 8;
+  string detail = 9;
+}
+
+// A progress figure: `done` of `total` `unit`s, `approximate` when the total is a guess ("~").
+message BatchProgress {
+  uint64 done = 1;
+  uint64 total = 2;
+  string unit = 3;
+  bool approximate = 4;
 }
 
 // One landing step of a batch.
@@ -2070,6 +2086,10 @@ message BatchSuiteProgress {
   // branch, or the runners page) and what that page is ("waiting for a runner unit (3/4)").
   string url = 7;
   string url_label = 8;
+  // #2658: the tier the suite belongs to: lint, floor, batch, clients, exit, fast or new; and
+  // what it waits for ("a node (marmot busy)") while it is queued, empty when it runs.
+  string tier = 9;
+  string waiting = 10;
 }
 
 // A task's standing within its batch: "verifying", "parked by blame", "landed", ...

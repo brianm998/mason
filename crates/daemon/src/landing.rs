@@ -3958,8 +3958,67 @@ impl Runner {
             let _ = self.d.store.add_batch_step(batch, id.id(), round, now);
             g.current = Some((id, round));
         }
+        crate::batch_progress::enter_note(batch, id.id());
         self.step_progress(batch, id);
         self.d.poke();
+    }
+
+    /// The batch is in step `id` now (a check that runs inside another step does not count).
+    fn in_step(&self, id: StepId) -> bool {
+        self.steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current
+            .is_some_and(|c| c.0 == id)
+    }
+
+    /// Say what the batch is doing in step `id` and how far along it is (#2658). Reporting only:
+    /// nothing reads it but the views.
+    fn note(&self, id: StepId, detail: &str, figure: Option<(u64, u64, &str, bool)>) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if batch != 0 && self.in_step(id) {
+            crate::batch_progress::set_note(batch, id.id(), detail, figure);
+            self.d.poke();
+        }
+    }
+
+    /// The suites a step is about to run, each with its tier, for "suite k of n" (#2658).
+    fn plan_step_suites(&self, id: StepId, names: &[String], tier: impl Fn(&str) -> String) {
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        if batch != 0 && self.in_step(id) {
+            let planned: Vec<(String, String)> =
+                names.iter().map(|n| (n.clone(), tier(n))).collect();
+            crate::batch_progress::plan_suites(batch, id.id(), &planned);
+        }
+    }
+
+    /// Suite `k` (1-based) of `n` in a step that runs its suites one after another (#2658).
+    fn suite_k_of_n(&self, id: StepId, k: usize, n: usize, name: &str) {
+        self.note(
+            id,
+            &format!("suite {k} of {n}: {name}"),
+            Some((k.saturating_sub(1) as u64, n as u64, "suites", false)),
+        );
+    }
+
+    /// The tier of a batch-tier suite: clients, exit or batch.
+    fn tier_name(&self, suite: &str) -> String {
+        if self
+            .cfg
+            .clients_suites()
+            .is_some_and(|t| t.contains(&suite.to_string()))
+        {
+            "clients"
+        } else if self
+            .cfg
+            .exit_suites()
+            .is_some_and(|t| t.contains(&suite.to_string()))
+        {
+            "exit"
+        } else {
+            "batch"
+        }
+        .into()
     }
 
     fn step_progress(&self, batch: u64, id: StepId) {
@@ -4034,6 +4093,12 @@ impl Runner {
         if let Some(j) = &c.jobs {
             self.say(&format!("checks: {}", jobs_summary(j)));
         }
+        // The step's own figure, for pages that show no CI of a PR-mode batch (#2658).
+        self.note(
+            StepId::Ci,
+            &format!("{} of {} PR checks finished", c.done, c.total),
+            Some((c.done, c.total, "checks", false)),
+        );
     }
 
     /// A CI's jobs, one sub-count per workflow (jobs finished of jobs listed, told apart by
@@ -4056,6 +4121,15 @@ impl Runner {
         }
         if sum.total > 0 {
             self.say(&format!("CI on {what}: {}", jobs_summary(&sum)));
+            self.note(
+                StepId::Ci,
+                &format!(
+                    "{} of {} CI jobs finished",
+                    sum.succeeded + sum.failed,
+                    sum.total
+                ),
+                Some((sum.succeeded + sum.failed, sum.total, "jobs", false)),
+            );
         }
     }
 
@@ -4136,12 +4210,25 @@ impl Runner {
         self.stack().and_then(|s| s.lost())
     }
 
+    /// "waiting for batch #N (step <name>)": the batch ahead and the step it is in (#2658).
+    fn ahead_words(&self, n: u64) -> String {
+        let step = self
+            .d
+            .store
+            .batch_steps(n)
+            .ok()
+            .map(|rows| step_entries(&rows))
+            .and_then(|e| mason_core::landing_step::current(&e).map(|c| c.step.name().to_string()));
+        crate::batch_progress::ahead_text(n, step.as_deref())
+    }
+
     /// What to build on: the merge commit of the nearest batch ahead that has not gone red,
     /// waiting for one that is assembling, or `None` for the base. Batches that went red or
     /// landed nothing are passed over for the one ahead of them.
     fn stack_target(&self) -> Option<Arc<Stack>> {
         let mut at = self.link.ahead();
         let mut beat = Instant::now();
+        let mut noted = false;
         let found = loop {
             let Some(l) = at.clone() else { break None };
             match l.tip() {
@@ -4158,9 +4245,12 @@ impl Runner {
                     if self.d.is_shutting_down() || self.d.landing.holds_batch_work(self.pid) {
                         break None;
                     }
-                    if beat.elapsed() >= Duration::from_secs(5) {
+                    if beat.elapsed() >= Duration::from_secs(5) || !noted {
                         self.alive(5);
                         beat = Instant::now();
+                        noted = true;
+                        let n = l.batch.load(std::sync::atomic::Ordering::SeqCst);
+                        self.note(StepId::Forming, &self.ahead_words(n), None);
                     }
                     std::thread::sleep(STACK_POLL);
                 }
@@ -4179,6 +4269,7 @@ impl Runner {
             "batch #{}: stacked on batch #{n}, waiting for it to land",
             self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
         ));
+        self.note(StepId::WaitingAhead, &self.ahead_words(n), None);
         let mut beat = Instant::now();
         loop {
             if self.d.is_shutting_down() || s.lost().is_some() {
@@ -4190,6 +4281,7 @@ impl Runner {
             if beat.elapsed() >= Duration::from_secs(5) {
                 self.alive(5);
                 beat = Instant::now();
+                self.note(StepId::WaitingAhead, &self.ahead_words(n), None);
             }
             std::thread::sleep(STACK_POLL);
         }
@@ -4396,12 +4488,25 @@ impl Runner {
             max_fold: self.cfg.max_fold,
             push_backoff: &d.cfg.network_backoff,
         };
+        let member_ids: Vec<u64> = tasks.iter().map(|(t, _)| t.0).collect();
         // Each merge and each resolver outcome is progress of the forming phase (task 2818).
         let forming_progress = |a: &mason_landing::batch::AsmProgress| {
             d.landing
                 .lock()
                 .forming
                 .insert(batch_id, (a.words(), now_ms()));
+            // The merging step's figure and line (#2658): reporting only.
+            let (done, total, detail) = crate::batch_progress::merging_note(
+                a,
+                &member_ids,
+                mason_landing::batch::resolver_deadline().as_secs() / 60,
+            );
+            crate::batch_progress::set_note(
+                batch_id,
+                StepId::Merging.id(),
+                &detail,
+                Some((done, total, "members", false)),
+            );
         };
         let lock = d.repo_lock(self.pid);
         let log_dir = d
@@ -4418,6 +4523,13 @@ impl Runner {
                 if let Ok(tip) = git::rev_parse(&p.path, &batch.base_ref()) {
                     *onto.lock().unwrap_or_else(|e| e.into_inner()) = tip;
                 }
+                // The push itself, whether or not the base moved (#2658): reporting only.
+                let mut now = crate::batch_progress::promote_of(batch_id)
+                    .unwrap_or_else(|| chase_start(crate::daemon::now_ms()));
+                now.step = "pushing".into();
+                now.at_ms = crate::daemon::now_ms();
+                crate::batch_progress::set_promote(batch_id, now);
+                self.note(StepId::Promoting, "pushing", None);
             }
             self.point(s)
         };
@@ -4537,6 +4649,7 @@ impl Runner {
             }
             rounds += 1;
             let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
+            crate::batch_progress::set_round_limit(batch_id, limit as u32);
             self.step_round
                 .store(rounds as u64, std::sync::atomic::Ordering::SeqCst);
             self.stopped
@@ -5420,6 +5533,21 @@ impl Runner {
                         }
                         continue;
                     };
+                    // Which rung of the ladder this is (#2658): reporting only.
+                    {
+                        let all = self.cfg.ladder.len() as u64;
+                        let at = self
+                            .cfg
+                            .ladder
+                            .iter()
+                            .position(|r| *r == rung)
+                            .map_or(0, |i| i as u64 + 1);
+                        self.note(
+                            StepId::FindingCause,
+                            &format!("rung {at} of {all}: {}", rung.name()),
+                            Some((at, all, "rungs", false)),
+                        );
+                    }
                     // A diagnosed product CI failure can be repaired, but the existing
                     // fallback ladder still stops before rerunning, blaming or bisecting it.
                     if self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
@@ -6738,6 +6866,16 @@ impl Runner {
                     batch_id,
                     chase.promote("re-checking", crate::daemon::now_ms()),
                 );
+                self.note(
+                    StepId::Promoting,
+                    &format!("re-checking (fold {} of {})", chase.fold, self.cfg.max_fold),
+                    Some((
+                        u64::from(chase.fold),
+                        u64::from(self.cfg.max_fold),
+                        "folds",
+                        false,
+                    )),
+                );
                 let ok = verify_moved(moved);
                 if ok {
                     crate::batch_progress::set_promote(
@@ -6748,6 +6886,7 @@ impl Runner {
                 ok
             };
             crate::batch_progress::set_promote(batch_id, chase_start(crate::daemon::now_ms()));
+            self.note(StepId::Promoting, "merging the base in", None);
             // A late press can arrive after the last suite or while waiting for promotion.
             if self.forced() || (force && self.forced_members().is_empty()) {
                 self.yielded
@@ -7376,6 +7515,7 @@ impl Runner {
         let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
         let reuse = base_excuses && narrowed.is_none();
         let def = narrowed.as_ref().unwrap_or(def);
+        self.plan_step_suites(StepId::Suites, &local, |n| self.tier_name(n));
         if local.is_empty() {
             let mut g = green();
             g.notes = notes;
@@ -8411,6 +8551,15 @@ impl Runner {
             with_replacements(step.suites.clone(), &impact),
         );
         let members = self.members(def);
+        let fast_n = names
+            .iter()
+            .filter(|n| {
+                def.testing
+                    .suite(n)
+                    .is_some_and(|s| s.fast_command.is_some())
+            })
+            .count();
+        let mut fast_k = 0;
         for name in &names {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
@@ -8428,6 +8577,8 @@ impl Runner {
             let Some(cmd) = suite.fast_command.clone() else {
                 continue;
             };
+            fast_k += 1;
+            self.suite_k_of_n(StepId::Fast, fast_k, fast_n, name);
             let spec = crate::hostedcheck::CheckSpec {
                 id_prefix: format!("{prefix}-fast-{name}"),
                 log_dir: log_dir.to_path_buf(),
@@ -8621,7 +8772,9 @@ impl Runner {
             ));
         }
         let members = self.members(def);
-        for (name, cmd, only) in runs {
+        let runs_n = runs.len();
+        for (k, (name, cmd, only)) in runs.into_iter().enumerate() {
+            self.suite_k_of_n(StepId::Fast, k + 1, runs_n, &name);
             let spec = crate::hostedcheck::CheckSpec {
                 id_prefix: format!("{prefix}-new-{name}"),
                 log_dir: log_dir.to_path_buf(),
@@ -8778,7 +8931,8 @@ impl Runner {
         };
         self.step(StepId::Lint);
         let members = self.members(def);
-        for name in &tier.suites {
+        for (k, name) in tier.suites.iter().enumerate() {
+            self.suite_k_of_n(StepId::Lint, k + 1, tier.suites.len(), name);
             let Some(suite) = def.testing.suite(name) else {
                 out.green = false;
                 out.failed.insert(name.clone());
@@ -9058,6 +9212,11 @@ impl Runner {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         let project_test = self.legacy_cmd(def).map(|c| c.test);
+        let build_n = names
+            .iter()
+            .filter(|n| def.testing.suite(n).is_some_and(|s| s.build.is_some()))
+            .count();
+        let mut build_k = 0;
         for name in names {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
@@ -9065,6 +9224,8 @@ impl Runner {
             if suite.build.is_none() {
                 continue;
             }
+            build_k += 1;
+            self.suite_k_of_n(StepId::Build, build_k, build_n, name);
             // Identical code never tests twice: a tree that passed the suite builds.
             if !tree.is_empty() && matches!(d.store.evidence(&tree, name), Ok(Some(_))) {
                 out.notes.push(format!(
@@ -11211,10 +11372,16 @@ impl Runner {
                 return Ok(PrEnd::ChangesRequested);
             }
             if st.checks == Checks::Pending {
+                self.note(
+                    StepId::Promoting,
+                    "waiting for the pull request's checks",
+                    None,
+                );
                 self.nap(poll);
                 continue;
             }
             if st.review == Review::Required {
+                self.note(StepId::Promoting, "waiting for review", None);
                 self.d.landing.raise(
                     self.pid,
                     &waiting,
@@ -11231,6 +11398,7 @@ impl Runner {
             }
             self.d.landing.clear(self.pid, &waiting);
             if queue {
+                self.note(StepId::Promoting, "in the host's merge queue", None);
                 if !queued {
                     self.ask("the merge queue", started, timeout, poll, || {
                         host.enqueue(open.number).map(Some)
@@ -11258,6 +11426,7 @@ impl Runner {
                 self.nap(poll);
                 continue;
             }
+            self.note(StepId::Promoting, "merging the pull request", None);
             match host.merge_pr(open.number, &last_head) {
                 Ok(()) => continue, // read Merged on the next look
                 Err(e) if e.permanent() => {
@@ -12252,9 +12421,26 @@ impl Runner {
         };
         let runs = std::cell::RefCell::new(runs);
         let tried = std::cell::Cell::new(0usize);
+        // "split run k of ~K" (#2658): K is `plan::bisect`'s bound for these candidates; a search that needs more runs raises it. Reporting only.
+        let split_k = std::cell::Cell::new(0u64);
+        let split_total = std::cell::Cell::new(plan::bisect_bound(ids.len()) as u64);
+        crate::batch_progress::mark_split(batch_id, split_total.get());
+        self.note(
+            StepId::FindingCause,
+            &format!("split search: ~{} runs", split_total.get()),
+            Some((0, split_total.get(), "split runs", true)),
+        );
         // Keep each run of the search for the batch's detail (#1568): a failed write changes
         // nothing about the search.
         let keep = |subset: &[u64], red: bool, why: String, report: Option<&red_tests::Report>| {
+            split_k.set(split_k.get() + 1);
+            split_total.set(split_total.get().max(split_k.get()));
+            crate::batch_progress::split_run(batch_id, split_k.get(), split_total.get());
+            self.note(
+                StepId::FindingCause,
+                &format!("split run {} of ~{}", split_k.get(), split_total.get()),
+                Some((split_k.get(), split_total.get(), "split runs", true)),
+            );
             if let Ok(index) =
                 self.d
                     .store
@@ -13126,7 +13312,24 @@ impl Runner {
         // The base moved since the half was verified: the same rule as at promotion, and the
         // red test(s) of the split run again on the folded tree (P4).
         let owed = std::cell::RefCell::new(BTreeSet::<String>::new());
+        // What the page shows of this promote, as at promotion (#2658): reporting only.
+        let mut chase = Chase {
+            prev: a.base_tip.clone(),
+            ..Default::default()
+        };
+        crate::batch_progress::set_promote(batch_id, chase_start(crate::daemon::now_ms()));
         let mut reverify = |moved: &[String]| -> bool {
+            let tip = git::rev_parse(&self.project().path, &batch.base_ref()).unwrap_or_default();
+            chase.note_move(
+                &self.project().path,
+                &tip,
+                moved.iter().any(|f| union_fp.files.contains(f)),
+                crate::daemon::now_ms(),
+            );
+            crate::batch_progress::set_promote(
+                batch_id,
+                chase.promote("re-checking", crate::daemon::now_ms()),
+            );
             if self.forced() {
                 // Red: the batch yields, nothing is landed unverified.
                 self.yielded
@@ -13170,6 +13373,11 @@ impl Runner {
                 if let Ok(tip) = git::rev_parse(&self.project().path, &batch.base_ref()) {
                     *onto.lock().unwrap_or_else(|e| e.into_inner()) = tip;
                 }
+                let mut now = crate::batch_progress::promote_of(batch_id)
+                    .unwrap_or_else(|| chase_start(crate::daemon::now_ms()));
+                now.step = "pushing".into();
+                now.at_ms = crate::daemon::now_ms();
+                crate::batch_progress::set_promote(batch_id, now);
             }
             self.point(s)
         };
@@ -13181,6 +13389,7 @@ impl Runner {
                 &point,
             )
         });
+        crate::batch_progress::clear_promote(batch_id);
         match fin {
             Ok(Ok(Finish::Promoted { commit, .. })) => {
                 self.defer_stopped(subset);
@@ -13482,6 +13691,7 @@ impl Runner {
             lift();
             return;
         }
+        self.plan_step_suites(StepId::PostLand, &suites, |_| "post-land".into());
         let Some(mut r) = self.run_at(def, &suites, &tip, log_dir, &label("")) else {
             return;
         };
@@ -13628,6 +13838,7 @@ impl Runner {
             return;
         }
         self.step(StepId::PostLand);
+        self.plan_step_suites(StepId::PostLand, &tier.suites, |_| "post-land".into());
         let wt = self
             .int_wt()
             .with_file_name(format!("{}-post{}", p.id, self.slot));
