@@ -106,8 +106,8 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
         while lastPasses < passCap {
             lastPasses += 1
             // A jump of many screens at once leaves the lazy stack without realised rows (seen in
-            // CI), so each pass moves at most one clip height towards the end.
-            let y = min(s.contentView.bounds.origin.y + s.contentView.bounds.height, maxOffset(s))
+            // CI), so each pass moves at most four clip heights towards the end.
+            let y = min(s.contentView.bounds.origin.y + 4 * s.contentView.bounds.height, maxOffset(s))
             s.contentView.scroll(to: NSPoint(x: 0, y: y))
             s.reflectScrolledClipView(s.contentView)
             draw(h)
