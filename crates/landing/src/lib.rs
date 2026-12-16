@@ -19,6 +19,7 @@ pub mod git;
 pub mod jsonunion;
 pub mod judge;
 pub mod plan;
+pub mod predict;
 pub mod proc;
 pub mod promote;
 pub mod resolve;

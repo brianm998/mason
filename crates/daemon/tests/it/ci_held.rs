@@ -118,7 +118,7 @@ fn a_redispatch_for_finished_runs_does_not_claim_the_trigger_was_dropped() {
 #[test]
 fn a_task_deferred_out_of_a_batch_says_it_waits_and_raises_no_quiet_badge() {
     let w = world(
-        "window = \"30s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        "window = \"30s\"\nmax_size = 3\n[plan]\npredict_jobs = 0\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
         &[],
     );
     let t3 = w.task("three", &[("shared.txt", "from three\n")]);

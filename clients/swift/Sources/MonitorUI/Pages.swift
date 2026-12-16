@@ -178,6 +178,8 @@ struct HomePage: View {
                         .accessibilityIdentifier("home:open-landing")
                 }
 
+                ActiveGithubLines(model: model)
+
                 VStack(alignment: .leading, spacing: theme.spacingSmall) {
                     PlacementControl(model: model, scope: .global)
                     if let p = model.home?.project, !p.isEmpty { PlacementControl(model: model, scope: .project(p)) }
@@ -521,12 +523,23 @@ struct TaskDetailPage: View {
                         if r.hasWait { WaitBadge(cause: r.wait.cause) }
                         LinkedText(model: model, text: OwnerAction.summaryText(r.whyWaiting, detail: d)).accessibilityIdentifier("detail:why-waiting")
                     }
+                    if SettingsPayload.isInFlightHold(r.whyWaiting) {
+                        TaskLink(title: "Change the in-flight cap in Settings", font: theme.small()) { model.go(.settings) }
+                            .accessibilityIdentifier("detail:in-flight-settings")
+                    }
                     if r.hasWait {
                         ForEach(Array(QueueWait.chain(r.wait, task: r.key).enumerated()), id: \.offset) { i, line in
                             LinkedText(model: model, text: line, font: theme.small(), color: theme.muted)
                                 .accessibilityIdentifier("detail:wait-chain:\(i)")
                         }
                     }
+                }
+                let live = GithubLinks.all(Array(r.activeGithub))
+                if !live.isEmpty {
+                    HStack(spacing: theme.spacingSmall) {
+                        Text("GitHub").font(theme.body()).foregroundStyle(theme.muted)
+                        GithubLinkList(links: live)
+                    }.accessibilityIdentifier("detail:github")
                 }
                 if r.issue != 0 || !d.ciLinks.isEmpty {
                     CiLinksLine(links: d.ciLinks, issue: r.issue, issueURL: r.issueURL)
@@ -1041,23 +1054,21 @@ struct ProjectLandingCard: View {
                 if !b.suites.isEmpty {
                     DisclosureGroup("Suites") {
                         VStack(alignment: .leading, spacing: 2) {
-                            ForEach(b.suites, id: \.name) { s in
-                                Text(LandingCardText.suite(s)).font(theme.small()).foregroundStyle(theme.muted)
-                            }
+                            ForEach(b.suites, id: \.name) { s in SuiteLine(suite: s) }
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .font(theme.small())
                 }
             } else {
-                ForEach(b.suites, id: \.name) { s in
-                    Text(LandingCardText.suite(s)).font(theme.small()).foregroundStyle(theme.muted)
-                }
+                ForEach(b.suites, id: \.name) { s in SuiteLine(suite: s) }
             }
             if b.hasCi {
                 HStack(spacing: theme.spacing) {
                     Text(batchCiText(b.ci)).font(theme.small()).foregroundStyle(batchCiFailed(b.ci) ? theme.attention : theme.muted)
-                    if let url = batchCiURL(b.ci) { WebLink(title: "CI run", url: url) }
+                    BatchGithubLinks(batch: b)
                 }
+            } else if GithubLinks.pullRequest(b) != nil {
+                BatchGithubLinks(batch: b)
             }
             LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
             let split = LandingCards.splitBranches(b)
@@ -1232,6 +1243,8 @@ struct HealthPage: View {
     /// Where the UI-thread numbers come from; tests inject fixed ones.
     var lateness: @MainActor () -> LatenessWindow = { MainThreadWatchdog.shared.recent() }
 
+    var lastStall: @MainActor () -> MainThreadStall? = { MainThreadWatchdog.shared.lastStall() }
+
     /// The same for stalls taken while the app was in the background.
     var backgroundLateness: @MainActor () -> LatenessWindow = { MainThreadWatchdog.shared.recentBackground() }
 
@@ -1272,6 +1285,9 @@ struct HealthPage: View {
                 TimelineView(.periodic(from: .now, by: 2)) { _ in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(Self.uiThreadLine(lateness())).font(theme.body())
+                        if let stall = lastStall() {
+                            StallReportRow(stall: stall, compact: compact)
+                        }
                         Text(Self.backgroundLine(backgroundLateness())).font(theme.small())
                     }
                 }

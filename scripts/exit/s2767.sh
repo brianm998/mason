@@ -6,6 +6,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 grep -q '^sorted_rows *= *\["docs/exit-scripts/census.tsv"\]' .mason/landing.toml \
   || { echo "FAIL: census.tsv not under sorted_rows"; exit 1; }
-cargo test -q -p mason-landing --test resolve -- census_rows_added_on_both_sides # guard-ok: fixed filter
-cargo test -q -p mason-landing --lib -- resolve::tests::census # guard-ok: fixed filter
+cargo test -q -p mason-landing --lib -- resolve::tests::the_same_census_key_keeps_one_row_the_tasks # guard-ok: fixed filter
+cargo test -q -p mason-landing --lib -- resolve::tests::census_rows_from_two_branches_merge_under_one_header # guard-ok: fixed filter
 echo "s2767 OK"

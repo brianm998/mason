@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The `windows-check` suite (#2648): defined in the landing tier with a Windows runner, and
-//! the impact map selects it for Rust and manifest changes but not for docs.
+//! The `windows-check` suite (#2648): run by each task's test step and the landing tier on a
+//! Windows runner, and the impact map selects it for Rust and manifest changes but not for docs.
 
 use std::path::PathBuf;
 
@@ -19,10 +19,24 @@ fn selects(doc: &toml_edit::DocumentMut, glob: &str) -> bool {
 }
 
 #[test]
-fn windows_check_is_a_landing_suite_on_windows() {
+fn windows_check_runs_in_each_test_step_and_in_landing_on_windows() {
     let d = read(".mason/mason.toml");
     let s = &d["suite"]["windows-check"];
-    assert_eq!(s["level"].as_str(), Some("landing"));
+    // Its own level, bound to the test step and not to development (2026-12-15).
+    let level = s["level"].as_str().unwrap();
+    assert_eq!(level, "portability");
+    let when: Vec<&str> = d["binding"][level]["when"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(when, ["test_step"]);
+    assert!(d["step"]["test"]["suites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str() == Some("windows-check")));
     assert!(s["runs_on"].as_str().unwrap().starts_with("windows"));
     assert!(s["command"]
         .as_str()
