@@ -286,7 +286,8 @@ pub(crate) fn signature_with(
     }
     parts.sort();
     parts.dedup();
-    if !detail.trim().is_empty() {
+    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !detail.is_empty() {
         parts.push(format!("[{detail}]"));
     }
     parts
