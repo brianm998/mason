@@ -2488,6 +2488,16 @@ fn predicted_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTre
         .unwrap_or_default()
 }
 
+/// What `task`'s change breaks in the base tip that no text conflict shows (#2926).
+fn semantic_base_of(d: &Daemon, pid: ProjectId, task: u64) -> Vec<String> {
+    d.landing
+        .lock()
+        .predict
+        .get(&pid)
+        .map(|p| p.semantic_base(task))
+        .unwrap_or_default()
+}
+
 /// Remember that a batch's assembly resolved conflicts in `resolved`: each such task stays apart
 /// from the tasks merged before it in that batch (`order`), so the pair is never one batch again.
 fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
@@ -2998,6 +3008,24 @@ fn form_and_start(
                 singles.push((w.clone(), "now".to_string()))
             }
             _ => {
+                // A change that breaks code already on the base goes back at once, before any
+                // batch tries it (#2926).
+                let broken = semantic_base_of(d, pid, w.task.0);
+                if !broken.is_empty() {
+                    take(d, pid, w.task);
+                    deliver(
+                        d,
+                        w.task,
+                        Verdict::Conflict {
+                            reason: format!("breaks code on the base: {}", broken[0]),
+                            feedback: format!(
+                                "This change compiles alone but not with the base, which has moved:\n- {}\nUpdate those places, then submit again.",
+                                broken.join("\n- ")
+                            ),
+                        },
+                    );
+                    continue;
+                }
                 // Frozen: only the fix passes.
                 if freeze
                     .as_ref()
