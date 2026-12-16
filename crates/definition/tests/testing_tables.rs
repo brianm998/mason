@@ -1020,3 +1020,64 @@ fn lints_pass_regex_judges_a_clean_run_green() {
     let r = mason_testing::parse::parse(ParserKind::Regex, "lint clean\n", suite).unwrap();
     assert!(mason_testing::judge(&r, suite.min_tests, Some(0)).is_green());
 }
+
+// #2950: a suite the impact map selects that no step lists, no landing tier runs and no named
+// check (`check = "build"`) answers to is never run: the map's pick is silently dropped.
+fn unrun_impact_suites(def_text: &str, landing_text: &str) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let def: toml_edit::DocumentMut = def_text.parse().unwrap();
+    let landing: toml_edit::DocumentMut = landing_text.parse().unwrap();
+    let strings = |item: Option<&toml_edit::Item>| -> Vec<String> {
+        item.and_then(|i| i.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut run: BTreeSet<String> = BTreeSet::new();
+    if let Some(steps) = def.get("step").and_then(|s| s.as_table()) {
+        for (_, step) in steps.iter() {
+            run.extend(strings(step.get("suites")));
+        }
+    }
+    if let Some(tiers) = landing.get("tier").and_then(|t| t.as_array_of_tables()) {
+        for tier in tiers.iter() {
+            run.extend(strings(tier.get("suites")));
+        }
+    }
+    if let Some(suites) = def.get("suite").and_then(|s| s.as_table()) {
+        for (name, s) in suites.iter() {
+            if s.get("check").is_some() {
+                run.insert(name.to_string());
+            }
+        }
+    }
+    let mut named: BTreeSet<String> = BTreeSet::new();
+    if let Some(imp) = def.get("impact").and_then(|i| i.as_table()) {
+        for (_, v) in imp.iter() {
+            named.extend(strings(if v.is_array() {
+                Some(v)
+            } else {
+                v.get("suites")
+            }));
+        }
+    }
+    named.into_iter().filter(|s| !run.contains(s)).collect()
+}
+
+#[test]
+fn every_impact_suite_is_run_by_a_step_a_landing_tier_or_a_named_check() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let def = std::fs::read_to_string(format!("{root}/.mason/mason.toml")).unwrap();
+    let landing = std::fs::read_to_string(format!("{root}/.mason/landing.toml")).unwrap();
+    assert_eq!(unrun_impact_suites(&def, &landing), Vec::<String>::new());
+}
+
+#[test]
+fn an_impact_suite_nothing_runs_is_named() {
+    let def = "[step.test]\nsuites = ['a']\n[suite.c]\ncheck = 'build'\n[impact]\n'x/**' = ['a', 'orphan', 'c']\n'y/**' = { suites = ['orphan2'], override = true }\n";
+    let landing = "[[tier]]\nname = 't'\nsuites = ['b']\n";
+    assert_eq!(unrun_impact_suites(def, landing), ["orphan", "orphan2"]);
+}
