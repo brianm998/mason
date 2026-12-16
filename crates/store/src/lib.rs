@@ -1051,14 +1051,6 @@ pub fn db_needs(
     Ok((v, kinds))
 }
 
-/// Fold the write-ahead log of the database at `path` into the file and truncate it, so the
-/// file alone holds everything (#2936). Run only while no other process writes it.
-pub fn checkpoint_file(path: impl AsRef<Path>) -> Result<(), StoreError> {
-    let conn = Connection::open(path.as_ref())?;
-    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-    Ok(())
-}
-
 /// The last event sequence number of the database at `path`, read-only (0: no events).
 pub fn db_last_seq(path: impl AsRef<Path>) -> Result<u64, StoreError> {
     let conn = Connection::open_with_flags(

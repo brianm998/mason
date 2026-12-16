@@ -187,8 +187,6 @@ fn host_socket_len(data_dir: &Path, id: &str) -> usize {
     data_dir.join("h").join(id).join("sock").as_os_str().len()
 }
 
-/// Whether step host sockets fit under `data_dir`: a failure when not even a short id
-/// does, a warning when a long one does not.
 /// Which volume `store.db` is on, and a note when it shares the data directory's external disk.
 fn check_store_volume(data_dir: &Path, config_dir: &Path, out: &mut Vec<Finding>) {
     let dir = match mason_daemon::config::load_store_dir(config_dir) {
@@ -212,6 +210,8 @@ fn check_store_volume(data_dir: &Path, config_dir: &Path, out: &mut Vec<Finding>
     }
 }
 
+/// Whether step host sockets fit under `data_dir`: a failure when not even a short id
+/// does, a warning when a long one does not.
 fn check_sockets(data_dir: &Path, out: &mut Vec<Finding>) {
     use mason_step_host::host::MAX_SOCK_PATH as MAX;
     let short = host_socket_len(data_dir, SHORT_HOST_ID);

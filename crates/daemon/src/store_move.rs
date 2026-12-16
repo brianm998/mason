@@ -18,6 +18,13 @@ pub enum Outcome {
     Moved(String),
 }
 
+/// Fold the write-ahead log into the file and truncate it, so the file alone holds everything.
+/// Run only while no other process writes the database (the daemon lock is held).
+fn checkpoint(path: &Path) -> rusqlite::Result<()> {
+    let conn = rusqlite::Connection::open(path)?;
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+}
+
 fn side(p: &Path, ext: &str) -> PathBuf {
     PathBuf::from(format!("{}{ext}", p.display()))
 }
@@ -48,7 +55,7 @@ pub fn ensure_moved(
         .map_err(|e| format!("cannot create {}: {e}", store_dir.display()))?;
     let want = mason_store::db_last_seq(&old).map_err(|e| format!("cannot read the store: {e}"))?;
     // After this the file holds everything; the -wal is empty.
-    mason_store::checkpoint_file(&old).map_err(|e| format!("cannot checkpoint the store: {e}"))?;
+    checkpoint(&old).map_err(|e| format!("cannot checkpoint the store: {e}"))?;
     let tmp = store_dir.join("store.db.moving");
     let _ = std::fs::remove_file(&tmp);
     let r = (|| -> Result<(), String> {
