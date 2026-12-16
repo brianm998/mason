@@ -26,7 +26,8 @@ final class FakeSink: SpeechSink {
     }
     func stop() { stopped += 1; pending.removeAll() }
     var voiceQueries = 0
-    func voices() -> [String] { voiceQueries += 1; return ["Samantha", "Daniel"] }
+    var voiceList: VoiceList<Int>?
+    func voices() -> [String] { voiceQueries += 1; return voiceList?.names ?? ["Samantha", "Daniel"] }
     /// The current sound or sentence ends.
     func finish() { let f = pending.removeFirst(); f() }
 }
@@ -54,6 +55,23 @@ final class SpeechTests: XCTestCase {
         a.enqueue(Announcement(id: "landed:1", kind: "landed", sentence: "It landed."))
         sink.finish()
         XCTAssertEqual(sink.log.last, "sound:Glass")
+    }
+
+    func testVoiceLookupAndPickerBeforeAndAfterBackgroundFetch() async {
+        let list = VoiceList<Int> {
+            XCTAssertFalse(Thread.isMainThread)
+            return [("Samantha", 1), ("Daniel", 2), ("Samantha", 3)]
+        }
+        let sink = FakeSink()
+        sink.voiceList = list
+        let a = announcer(sink)
+        // Publication is on this actor, so it cannot race the checks before the await.
+        XCTAssertNil(list.named("Samantha"))
+        XCTAssertEqual(a.availableVoices(), [])
+        await list.loading?.value
+        XCTAssertEqual(list.named("Samantha"), 1)
+        XCTAssertNil(list.named("unknown"))
+        XCTAssertEqual(a.availableVoices(), ["Daniel", "Samantha"])
     }
 
     func testTheVoiceListIsAskedOfTheSinkOnce() {

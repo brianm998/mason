@@ -16,7 +16,7 @@ cleanup() {
   rm -rf "$root" 2>/dev/null || true
 }
 trap cleanup EXIT
-cargo build -q -p mason-daemon -p mason-pipeline --bins
+cargo build -q --features mason-daemon/test-config -p mason-daemon -p mason-pipeline --bins
 bin=target/debug
 cdir="$root/c"; mkdir -p "$cdir/projects"
 printf '[nodes]\ncoordinator_only = true\n' > "$cdir/daemon.toml"

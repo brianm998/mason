@@ -23,8 +23,9 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
+. scripts/lib/test-config.sh
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { echo "FAILED: $*" >&2; m task show ${DEBUG_TASK:-0} >&2 2>&1 || true; m task list >&2 2>&1 || true; tail -20 "$root/masond.log" >&2 || true; exit 1; }
@@ -233,7 +234,7 @@ m task cancel $y >/dev/null
 
 echo "== 6. filing says so when the range of ad-hoc numbers is used up"
 stop_daemon
-MASON_ADHOC_EXIT_START=9999 start_daemon
+MASON_TEST_CONFIG="$(test_config adhoc_exit_start=9999)" start_daemon
 z=$(add "takes the last number" "z")
 end=$((SECONDS + 30)); until [ -n "$(num $z exit)" ]; do [ $SECONDS -lt $end ] || fail "no number for the task"; sleep 0.2; done
 [ "$(num $z exit)" = 9999 ] || fail "expected s9999, got $(num $z exit)"

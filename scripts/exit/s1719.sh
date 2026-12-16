@@ -12,7 +12,7 @@
 # Outcomes only, no timing assertions.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo build -q -p mason-daemon --bin masond
+cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond
 masond=$PWD/target/debug/masond
 tmp=$(mktemp -d /tmp/mason-s1719.XXXXXX)
 trap 'rm -rf "$tmp" "$tmp.map.kv"' EXIT

@@ -74,6 +74,10 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     /// Width of the column at the left that holds the priority band labels.
     public static let bandGutterWidth: CGFloat = 56
 
+    /// The board layout's gutter for group labels: the column at the left (horizontal), or the row above the strips (vertical).
+    public static let groupGutterWidth: CGFloat = 132
+    public static let groupHeaderHeight: CGFloat = 44
+
     /// The width of the column at the left of a vertical graph that holds the zone headings.
     public static let headingColumnWidth: CGFloat = 120
     /// The height of the row above a vertical graph that holds the band labels.
@@ -193,8 +197,11 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         for n in view.nodes { slots = max(slots, Int(n.slot) + 1); lanes = max(lanes, Int(n.lane) + 1) }
         for z in view.zones { slots = max(slots, Int(z.lastSlot) + 1) }
         for b in view.bands { lanes = max(lanes, Int(b.lastLane) + 1) }
+        for g in view.groups { lanes = max(lanes, Int(g.lastLane) + 1) }
+        let board = !view.groups.isEmpty && view.bands.isEmpty
         self.init(slotCount: slots, laneCount: lanes,
-                  gutter: view.bands.isEmpty ? 0 : (vertical ? Self.bandHeaderHeight : Self.bandGutterWidth),
+                  gutter: board ? (vertical ? Self.groupHeaderHeight : Self.groupGutterWidth)
+                                : view.bands.isEmpty ? 0 : (vertical ? Self.bandHeaderHeight : Self.bandGutterWidth),
                   landedCell: view.landedCount > 0, scale: scale, vertical: vertical, textZoom: textZoom, size: size)
     }
 
@@ -297,6 +304,22 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         }
         return CGRect(x: Self.margin, y: r.minY, width: gutter - Self.slotGap / 2, height: cardH)
     }
+
+    /// The label cell of a board group: like a band's, but as wide as the group gutter.
+    public func groupLabelRect(firstLane: Int, lastLane: Int? = nil) -> CGRect {
+        let a = cardRect(slot: 0, lane: firstLane)
+        let b = cardRect(slot: 0, lane: lastLane ?? firstLane)
+        if vertical {
+            return CGRect(x: a.minX, y: Self.margin, width: b.maxX - a.minX, height: gutter - Self.slotGap / 2)
+        }
+        return CGRect(x: Self.margin, y: a.minY, width: gutter - Self.slotGap / 2, height: b.maxY - a.minY)
+    }
+
+    /// Horizontal: the y of the separator above a group, the middle of the gap above its first lane.
+    public func groupSeparatorY(firstLane: Int) -> CGFloat { bandSeparatorY(firstLane: firstLane) }
+
+    /// Vertical: the x of the separator left of a group's columns.
+    public func groupSeparatorX(firstLane: Int) -> CGFloat { bandSeparatorX(firstLane: firstLane) }
 
     /// Horizontal: the y of the separator above a band, the middle of the gap above its first lane.
     public func bandSeparatorY(firstLane: Int) -> CGFloat { cardRect(slot: 0, lane: firstLane).minY - Self.laneGap / 2 }

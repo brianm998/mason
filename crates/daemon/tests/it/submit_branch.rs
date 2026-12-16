@@ -190,7 +190,7 @@ fn skipping_review_is_the_owners_alone() {
 
 #[test]
 fn under_holds_owner_a_branch_that_changes_a_workflow_waits_for_the_owner_and_then_runs_its_own() {
-    let w = world_open_with("[self]\nholds = \"owner\"\n");
+    let w = world_open_with("[self]\nholds = \"owner\"\nreview = \"owner\"\n");
     hand(
         &w.s,
         "fix/workflow",

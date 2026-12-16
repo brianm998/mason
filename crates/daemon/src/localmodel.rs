@@ -120,6 +120,19 @@ pub fn probe(endpoint: &str, server: ServerKind, model: &str) -> Result<(), Stri
     probe_within(endpoint, server, model, Duration::from_secs(5))
 }
 
+/// Connect to `hp` (`host:port`), trying each address once for at most `limit`.
+fn connect_within(hp: &str, limit: Duration) -> std::io::Result<std::net::TcpStream> {
+    use std::net::ToSocketAddrs;
+    let mut last = None;
+    for a in hp.to_socket_addrs()? {
+        match std::net::TcpStream::connect_timeout(&a, limit) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no address")))
+}
+
 /// [`probe`] with its own time limit.
 pub fn probe_within(
     endpoint: &str,
@@ -129,7 +142,10 @@ pub fn probe_within(
 ) -> Result<(), String> {
     let hp = host_port(endpoint).ok_or_else(|| format!("endpoint {endpoint:?} has no host"))?;
     let down = |e: String| format!("local model server at {hp} is not available: {e}");
-    let mut s = mason_adapter_api::netguard::connect(&hp).map_err(|e| down(e.to_string()))?;
+    // The guard's check first, then a connect that gives up within the limit (a bare connect
+    // waits about 75 s on an address that does not answer).
+    mason_adapter_api::netguard::check(&hp).map_err(|e| down(e.to_string()))?;
+    let mut s = connect_within(&hp, limit).map_err(|e| down(e.to_string()))?;
     let t = Some(limit);
     let _ = s.set_read_timeout(t);
     let _ = s.set_write_timeout(t);

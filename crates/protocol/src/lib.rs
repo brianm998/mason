@@ -142,7 +142,16 @@ mod tests {
                 round: 2,
                 entered_ms: 77,
                 waiting: "a node".into(),
+                progress: Some(BatchProgress {
+                    done: 2,
+                    total: 5,
+                    unit: "suites".into(),
+                    approximate: true,
+                }),
+                detail: "suite 3 of 5".into(),
             }),
+            verify_round: 2,
+            round_limit: 9,
             steps: vec![step("forming", "done", 1), step("lint", "skipped", 0)],
             ..Default::default()
         };

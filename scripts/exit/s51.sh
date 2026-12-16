@@ -32,7 +32,7 @@ if ! free_port "$DEFAULT"; then
   echo "FAILED: port $DEFAULT, masond's default, is held by another process (${who:-unknown}); stop it and run again. This test does not pick another port." >&2
   exit 1
 fi
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 ws=scripts/exit/fixtures/s51/wsclient.py
 owner=${USER:-owner}

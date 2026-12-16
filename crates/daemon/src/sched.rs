@@ -57,7 +57,9 @@ pub const EXCLUSIVE: &str = "exclusive";
 /// # Line order is fixed (#1273): priority, then when the task first started. `priority_first`
 /// # and `max_wait_s` are still read and ignored, so an older file loads.
 /// unblock_credit_s = 1800  # a task that queued tasks wait on ranks as if it started this much
-///                          # earlier (flat, whatever the number of dependents; 0: off)
+///                          # earlier (flat, whatever the number of dependents; 0: off).
+///                          # Running tasks' requests only: admission of a queued task
+///                          # orders by priority, then dependent count, then age
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceCfg {
@@ -644,6 +646,8 @@ enum Meta {
     /// with the kernel: there is no lock to find.
     Host {
         dir: PathBuf,
+        /// The step run the host's command belongs to, when its record says (#2399).
+        run: Option<u64>,
     },
     /// The GitHub runner units of a remote run that outlived the daemon that started it (#700).
     /// Counted as held until the run's record says it has ended (`record`), or the run's own
@@ -668,6 +672,12 @@ struct State {
     /// its cap: shown as waiting, not counted, until they fit or start (#2520).
     adopt_waiting: Vec<crate::remote::RemoteHold>,
     by_task: HashMap<TaskId, u64>,
+    /// Devices the command of an adopted host is on, locked again here by host directory
+    /// (#2399): nobody else is given one while the host's command runs.
+    host_devices: HashMap<PathBuf, Vec<mason_devices::lease::DeviceLease>>,
+    /// Adopted host entries a recovered step took over: its lease owns them now, and
+    /// releases them; the sweep for ended hosts leaves them alone.
+    host_owned: HashSet<u64>,
     /// The task a `mason run` lease was opened for, when it names one.
     lease_tasks: HashMap<u64, TaskId>,
     /// Requests that keep a lease their own caller holds from being released until they end
@@ -1111,6 +1121,17 @@ impl Giver {
         })
     }
 
+    /// Does a run of `units` need runner units its lease was never granted? A lease for a node's
+    /// slot or this machine's has none: a run that goes on to GitHub under it asks for them first,
+    /// in line, or it would take a runner ahead of every waiter (a landing included).
+    pub fn never_granted(&self, units: &BTreeMap<String, u32>) -> bool {
+        units.iter().any(|(k, n)| {
+            *n > 0
+                && mason_scheduler::is_gha_pool(k)
+                && self.granted.get(k).copied().unwrap_or(0) == 0
+        })
+    }
+
     /// The runner units the lease holds now.
     pub fn held(&self) -> BTreeMap<String, u32> {
         self.b.lease_units(self.id)
@@ -1363,6 +1384,8 @@ impl Broker {
                 taken_over: Vec::new(),
                 adopt_waiting: Vec::new(),
                 by_task: HashMap::new(),
+                host_devices: HashMap::new(),
+                host_owned: HashSet::new(),
                 fixed,
                 pools,
                 gha_ceiling: DEFAULT_GHA_CEILING,
@@ -2308,7 +2331,15 @@ impl Broker {
         // start a second pass.
         st.last_pass = Some(Instant::now());
         st.pass_running = true;
-        self.refresh_disk(&mut st);
+        // Free space and free memory (`vm_stat`) are read below, with the lock released.
+        let want_disk = st.disk.as_ref().and_then(|cfg| {
+            let fresh = st.disk_read.is_some_and(|(at, _)| at.elapsed() < cfg.every);
+            (!fresh).then(|| (cfg.source.clone(), cfg.paths.clone(), cfg.floor_mb))
+        });
+        let want_mem = st.floor_mb.is_some()
+            && st
+                .mem
+                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1));
         let mut probes = Probes::default();
         let snap = st.ledger.snapshot();
         probes.holders = snap.holders.iter().map(|h| h.id).collect();
@@ -2358,7 +2389,19 @@ impl Broker {
             let v = self.locks.slots(&class, units);
             probes.slots.insert(class, v);
         }
+        let disk = want_disk.map(|(source, paths, floor_mb)| {
+            crate::disk::least_free_mb(&*source, &paths)
+                .map(|free_mb| DiskGate { free_mb, floor_mb })
+        });
+        let mem = want_mem.then(measure_free_memory_mb);
         let mut st = lock(&self.st);
+        if let Some(g) = disk {
+            st.disk_read = Some((Instant::now(), g));
+            st.ledger.set_disk(g);
+        }
+        if let Some(v) = mem {
+            st.mem = Some((Instant::now(), v));
+        }
         self.apply_pass(&mut st, Some(&probes));
         st.pass_running = false;
         st
@@ -2413,9 +2456,16 @@ impl Broker {
                     *locked = true;
                     false
                 } else {
-                    // Not yet locked is a grace period; locked once and now
-                    // free is the kernel saying the holder is gone.
-                    *locked || granted_at.is_none_or(|g| g.elapsed() > Duration::from_secs(5))
+                    // Locked once and now free is the kernel saying the holder is
+                    // gone. Not yet locked: with a known pid the client is gone only
+                    // when its process is (a stalled machine must not cost a healthy
+                    // client its grant); with no pid there is a grace period.
+                    *locked
+                        || if *pid > 0 {
+                            !mason_step_host::registry::pid_alive(*pid)
+                        } else {
+                            granted_at.is_none_or(|g| g.elapsed() > Duration::from_secs(5))
+                        }
                 }
             } else {
                 let _ = opened;
@@ -2745,10 +2795,37 @@ impl Broker {
     /// the machine classes would look free. Each is released when its host's command ends.
     /// Only machine classes the broker knows are counted; the rest are not slots.
     pub fn adopt_hosts(&self, holds: &[crate::hostedcheck::HostHold]) {
+        self.adopt_hosts_with(holds, None);
+    }
+
+    /// [`Broker::adopt_hosts`], and with `leases` the devices each command is on are taken
+    /// again too, so that no other task is given one while it runs (#2399). Returns a line for
+    /// each device that could not be taken: someone else holds it, a conflict to be told.
+    pub fn adopt_hosts_with(
+        &self,
+        holds: &[crate::hostedcheck::HostHold],
+        leases: Option<&Arc<mason_devices::lease::Leases>>,
+    ) -> Vec<String> {
+        let mut conflicts = vec![];
         let mut st = lock(&self.st);
         let now = crate::daemon::now_ms();
         let caps = st.ledger.snapshot().capacity;
         for h in holds {
+            if let Some(leases) = leases {
+                for dev in &h.devices {
+                    match leases.try_take(dev, &format!("{} (from before the restart)", h.label)) {
+                        Some(l) => st.host_devices.entry(h.dir.clone()).or_default().push(l),
+                        None => {
+                            let line = format!(
+                                "device {dev} is in use by the command of {} and cannot be locked again: another process holds it",
+                                h.label
+                            );
+                            tracing::warn!(%line, "host conflict");
+                            conflicts.push(line);
+                        }
+                    }
+                }
+            }
             let amounts: BTreeMap<String, u32> = h
                 .uses
                 .iter()
@@ -2768,8 +2845,67 @@ impl Broker {
                 &format!("{} (from before the restart)", h.label),
                 now,
             );
-            st.meta.insert(id, Meta::Host { dir: h.dir.clone() });
+            st.meta.insert(
+                id,
+                Meta::Host {
+                    dir: h.dir.clone(),
+                    run: h.run,
+                },
+            );
         }
+        conflicts
+    }
+
+    /// The step run `run` of `task` asks for units that a host it started before the restart
+    /// still holds: hand it that adopted entry, with the same ledger id and the same units, as
+    /// its lease, instead of queueing a second request beside its own surviving command
+    /// (#2399). `None` when no running host of that run holds all of `needs` (or `needs` asks for
+    /// the whole machine): the step then asks as any other.
+    pub fn take_over_host(
+        self: &Arc<Self>,
+        task: TaskId,
+        run: u64,
+        needs: &Needs,
+        rank: Rank,
+    ) -> Option<Lease> {
+        use mason_step_host::registry::{status_of, HostState};
+        if needs.exclusive {
+            return None;
+        }
+        let mut st = lock(&self.st);
+        let id = st.meta.iter().find_map(|(id, m)| match m {
+            Meta::Host { dir, run: Some(r) }
+                if *r == run
+                    && !st.host_owned.contains(id)
+                    && matches!(status_of(dir), Ok(s) if s.state == HostState::Running) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })?;
+        let held = st.ledger.holder(id)?;
+        let covered = needs
+            .amounts
+            .iter()
+            .all(|(k, n)| held.needs.amounts.get(k).is_some_and(|h| h >= n));
+        if !covered {
+            return None;
+        }
+        let (amounts, label) = (held.needs.amounts.clone(), held.label.clone());
+        st.host_owned.insert(id);
+        st.by_task.insert(task, id);
+        Some(Lease {
+            b: self.clone(),
+            id,
+            task: Some(task),
+            held: None,
+            amounts,
+            rank,
+            asked_ms: crate::daemon::now_ms(),
+            label,
+            flex: false,
+            exclusive: false,
+        })
     }
 
     /// A debt payment's `gha` units count against the `gha-debt` cap too, as the lease that held
@@ -2997,6 +3133,96 @@ impl Broker {
             .collect()
     }
 
+    /// Cut each counted adopted run to `want(record)` runner jobs (at least 1) when it holds more:
+    /// GitHub finished the rest. An adopted run is booked at its jobs still out when it is
+    /// found, and no thread of ours gives a unit back as each later job ends, so without this
+    /// it held a finished job's runner until the whole run ended (on 2026-12-16 a run with 7 of
+    /// 8 jobs done held 8). Never grows a hold. Returns `(key, held, now)` for each one cut.
+    pub fn shrink_adopted_to(
+        &self,
+        want: &dyn Fn(&std::path::Path) -> Option<u32>,
+    ) -> Vec<(String, u32, u32)> {
+        let mut st = lock(&self.st);
+        let adopted: Vec<(u64, String, std::path::PathBuf)> = st
+            .meta
+            .iter()
+            .filter_map(|(id, m)| match m {
+                Meta::Remote { key, record } => Some((*id, key.clone(), record.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut out = vec![];
+        for (id, key, record) in adopted {
+            let Some(want) = want(&record).map(|n| n.max(1)) else {
+                continue;
+            };
+            let Some(h) = st.ledger.holder(id) else {
+                continue;
+            };
+            let held = h.needs.amounts.get(GHA).copied().unwrap_or(0);
+            if want >= held {
+                continue;
+            }
+            let cut = held - want;
+            // Every runner pool share the run holds moves with its jobs: one unit per job.
+            let give: BTreeMap<String, u32> = h
+                .needs
+                .amounts
+                .iter()
+                .filter(|(k, _)| {
+                    mason_scheduler::is_gha_pool(k)
+                        || k.as_str() == GHA_WORK
+                        || k.as_str() == mason_scheduler::GHA_DEBT
+                })
+                .map(|(k, n)| (k.clone(), (*n).min(cut)))
+                .collect();
+            st.ledger.shrink(id, &give);
+            out.push((key, held, want));
+        }
+        if !out.is_empty() {
+            st = self.pass(st);
+            drop(st);
+            self.cv.notify_all();
+        }
+        out
+    }
+
+    /// Release the adopted remote runs (counted or waiting) for which `release(key, record)` says
+    /// so, and return them: one run, one hold, and a run GitHub has finished holds nothing.
+    pub fn release_adopted_where(
+        &self,
+        release: &dyn Fn(&str, &std::path::Path) -> bool,
+    ) -> Vec<(String, std::path::PathBuf)> {
+        let mut st = lock(&self.st);
+        let ids: Vec<u64> = st
+            .meta
+            .iter()
+            .filter_map(|(id, m)| match m {
+                Meta::Remote { key, record } => release(key, record).then_some(*id),
+                _ => None,
+            })
+            .collect();
+        let mut out = vec![];
+        for id in ids {
+            st.ledger.release(id);
+            if let Some(Meta::Remote { key, record }) = st.meta.remove(&id) {
+                out.push((key, record));
+            }
+        }
+        let before = st.adopt_waiting.len();
+        st.adopt_waiting.retain(|h| {
+            let drop = release(&h.key, &h.record);
+            if drop {
+                out.push((h.key.clone(), h.record.clone()));
+            }
+            !drop
+        });
+        if !out.is_empty() || st.adopt_waiting.len() != before {
+            Self::promote_adopt_waiting(&mut st);
+        }
+        out
+    }
+
     /// The runs taken over by a newer check whose hold, record and ref the reaper still owes a
     /// verdict (#1253).
     pub fn taken_over_remote(&self) -> Vec<(String, std::path::PathBuf)> {
@@ -3076,10 +3302,11 @@ impl Broker {
             .meta
             .iter()
             .filter_map(|(id, m)| match m {
-                Meta::Host { dir } => (!matches!(
-                    status_of(dir),
-                    Ok(s) if s.state == HostState::Running
-                ))
+                Meta::Host { dir, .. } => (!st.host_owned.contains(id)
+                    && !matches!(
+                        status_of(dir),
+                        Ok(s) if s.state == HostState::Running
+                    ))
                 .then_some(*id),
                 _ => None,
             })
@@ -3088,7 +3315,29 @@ impl Broker {
             st.ledger.release(*id);
             st.meta.remove(id);
         }
-        !ended.is_empty()
+        // Devices of a host that ended are let go (a lease that took the host over lets go of
+        // its own when it is released).
+        let owned: HashSet<PathBuf> = st
+            .meta
+            .values()
+            .filter_map(|m| match m {
+                Meta::Host { dir, .. } => Some(dir.clone()),
+                _ => None,
+            })
+            .collect();
+        let gone: Vec<PathBuf> = st
+            .host_devices
+            .keys()
+            .filter(|d| {
+                !owned.contains(*d)
+                    && !matches!(status_of(d), Ok(s) if s.state == HostState::Running)
+            })
+            .cloned()
+            .collect();
+        for d in &gone {
+            st.host_devices.remove(d);
+        }
+        !ended.is_empty() || !gone.is_empty()
     }
 
     /// Record, for the length of one `on_wait` call, what the wait is for. The callback reads
@@ -3783,7 +4032,11 @@ impl Broker {
     fn release(&self, id: u64, task: Option<TaskId>) {
         let mut st = lock(&self.st);
         st.ledger.release(id);
-        st.meta.remove(&id);
+        if let Some(Meta::Host { dir, .. }) = st.meta.remove(&id) {
+            // A lease that took an adopted host over: its units and its devices go together.
+            st.host_devices.remove(&dir);
+        }
+        st.host_owned.remove(&id);
         st.hops.remove(&id);
         st.lease_tasks.remove(&id);
         st.self_waits.remove(&id);
@@ -4791,10 +5044,31 @@ impl Broker {
     /// Everything holding `compile` now, for the idle check: the lease, the task it
     /// is for, whether it is a person's command, and the process that took the slot.
     pub fn compile_holders(&self) -> Vec<CompileHolderInfo> {
-        let st = lock(&self.st);
-        let snap = st.ledger.snapshot();
-        let task_of: HashMap<u64, u64> = st.by_task.iter().map(|(t, id)| (*id, t.0)).collect();
-        let cap = snap.capacity.get(COMPILE).map_or(0, |c| c.units);
+        // Copied under the lock; the lock files are probed after it is released.
+        let (snap, task_of, interactive, cap) = {
+            let st = lock(&self.st);
+            let snap = st.ledger.snapshot();
+            let task_of: HashMap<u64, u64> = st.by_task.iter().map(|(t, id)| (*id, t.0)).collect();
+            let interactive: std::collections::HashSet<u64> = snap
+                .holders
+                .iter()
+                .filter(|h| is_person(&st, h.id))
+                .map(|h| h.id)
+                .collect();
+            let cap = snap.capacity.get(COMPILE).map_or(0, |c| c.units);
+            (snap, task_of, interactive, cap)
+        };
+        #[cfg(test)]
+        {
+            let hook = self
+                .probe_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(h) = hook {
+                h();
+            }
+        }
         let pid_of: HashMap<u64, u32> = self
             .locks
             .slots(COMPILE, cap)
@@ -4810,7 +5084,7 @@ impl Broker {
                 lease: h.id,
                 label: h.label.clone(),
                 task: task_of.get(&h.id).copied(),
-                interactive: is_person(&st, h.id),
+                interactive: interactive.contains(&h.id),
                 pid: pid_of.get(&h.id).copied().unwrap_or(0),
             })
             .collect()
@@ -5023,6 +5297,11 @@ impl Broker {
         use serde_json::json;
         let mut st = lock(&self.st);
         st = self.pass(st);
+        // `ps` runs with the lock released: collect the pids under it, ask after.
+        let (mut abandoned, pids) = abandoned_collect(&st, &st.ledger.snapshot());
+        drop(st);
+        abandoned_resolve(&mut abandoned, pids);
+        let mut st = lock(&self.st);
         let (floor, free) = (st.floor_mb, self.free_memory(&mut st));
         let now = crate::daemon::now_ms();
         let gate = self.cpu_gate(&mut st);
@@ -5034,7 +5313,6 @@ impl Broker {
             .map(|(t, id)| (*id, t.0))
             .chain(st.lease_tasks.iter().map(|(id, t)| (*id, t.0)))
             .collect();
-        let abandoned = abandoned_of(&st, &snap);
         let kind = |k: Kind| match k {
             Kind::Llm => "llm",
             Kind::Machine => "machine",
@@ -5166,7 +5444,10 @@ pub fn gha_kind(label: &str) -> &'static str {
 
 /// The waiting requests nobody is reading any more (s688), with why: the process that asked has
 /// lost its parent (it is now a child of pid 1), or the task's agent step has ended.
-fn abandoned_of(st: &State, snap: &mason_scheduler::Snapshot) -> HashMap<u64, &'static str> {
+fn abandoned_collect(
+    st: &State,
+    snap: &mason_scheduler::Snapshot,
+) -> (HashMap<u64, &'static str>, Vec<(u64, u32)>) {
     let mut out = HashMap::new();
     let mut pids = vec![];
     for r in &snap.waiting {
@@ -5188,13 +5469,19 @@ fn abandoned_of(st: &State, snap: &mason_scheduler::Snapshot) -> HashMap<u64, &'
             pids.push((r.id, *pid));
         }
     }
+    (out, pids)
+}
+
+/// The second half of [`abandoned_collect`]: one `ps`, which must not run under the broker lock.
+fn abandoned_resolve(out: &mut HashMap<u64, &'static str>, pids: Vec<(u64, u32)>) {
     if !pids.is_empty() {
         let list: Vec<String> = pids.iter().map(|(_, p)| p.to_string()).collect();
-        let text = std::process::Command::new("ps")
-            .args(["-o", "pid=,ppid=", "-p", &list.join(",")])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
+        let text = mason_landing::proc::output(
+            std::process::Command::new("ps").args(["-o", "pid=,ppid=", "-p", &list.join(",")]),
+            Duration::from_secs(10),
+        )
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
         let parents: HashMap<u32, u32> = text
             .lines()
             .filter_map(|l| {
@@ -5208,7 +5495,6 @@ fn abandoned_of(st: &State, snap: &mason_scheduler::Snapshot) -> HashMap<u64, &'
             }
         }
     }
-    out
 }
 
 /// Why a compile waits, as a code and a short phrase for the home page.
@@ -5663,6 +5949,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_blocked_compile_holders_probe_does_not_block_the_broker() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = broker_with_waiting(dir.path(), 0);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let (g, e) = (gate.clone(), entered.clone());
+            *b.probe_hook.lock().unwrap() = Some(Arc::new(move || {
+                e.store(true, std::sync::atomic::Ordering::SeqCst);
+                let (m, cv) = &*g;
+                let mut open = m.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            }));
+        }
+        let b1 = b.clone();
+        let prober = std::thread::spawn(move || b1.compile_holders());
+        for _ in 0..6000 {
+            if entered.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+        let (tx, done) = std::sync::mpsc::channel();
+        let b2 = b.clone();
+        let reader = std::thread::spawn(move || {
+            let _ = b2.used("compile");
+            let _ = b2.compile_capacity();
+            let _ = tx.send(());
+        });
+        let ok = done.recv_timeout(Duration::from_secs(60)).is_ok();
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert!(ok, "the broker was blocked behind a compile_holders probe");
+        reader.join().unwrap();
+        prober.join().unwrap();
+    }
+
+    #[test]
     fn readers_and_release_do_not_wait_for_a_blocked_lock_file_probe() {
         let dir = tempfile::tempdir().unwrap();
         let (b, held, rx, hs) = full_broker_with_waiters(dir.path(), 30);
@@ -5873,10 +6203,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (b, first, second) = waiting_broker(dir.path());
         b.lease_set_task(first, TaskId(669));
-        b.lease_set_pid(first, 4242);
+        // A live client: an unlocked grant is judged by its pid, not a clock.
+        let pid = std::process::id();
+        b.lease_set_pid(first, pid);
         let closed = b.close_task_leases(TaskId(669));
         assert_eq!(closed.len(), 1);
-        assert!(closed[0].held && closed[0].pid == 4242 && closed[0].id == first);
+        assert!(closed[0].held && closed[0].pid == pid && closed[0].id == first);
         assert!(b.lease_holds(first));
         assert!(matches!(b.lease_poll(second), LeaseState::Waiting { .. }));
         // Once the command has been stopped the caller closes it, and the waiter is granted.
@@ -6132,6 +6464,140 @@ pub(crate) mod tests {
         }
         .write(&hd)
         .unwrap();
+        let mut granted = false;
+        for _ in 0..2000 {
+            if matches!(b.lease_poll(second), LeaseState::Granted { .. }) {
+                granted = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(granted, "{}", b.snapshot());
+        assert_eq!(b.used("test-suite"), 1, "only the second holds it now");
+    }
+
+    fn host_broker(dir: &Path) -> Arc<Broker> {
+        let cfg = ResourceCfg {
+            machine: BTreeMap::from([("test-suite".to_string(), 1), ("compile".to_string(), 2)]),
+            ..Default::default()
+        };
+        Broker::new(
+            dir.join("locks"),
+            dir.join("limits.kv"),
+            &cfg,
+            2,
+            crate::cpu::FakeCpu::new(0),
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_adopted_host_keeps_its_device_from_every_other_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = host_broker(dir.path());
+        let leases = mason_devices::lease::Leases::new(dir.path().join("dev")).unwrap();
+        let hd = fake_host(dir.path(), "t9r4-test", "#9 test", "test-suite=1");
+        let hold = crate::hostholds::HostHold {
+            dir: hd,
+            label: "#9 test".into(),
+            uses: BTreeMap::from([("test-suite".to_string(), 1)]),
+            devices: vec!["emu-1".into()],
+            task: Some(9),
+            run: Some(4),
+            ..Default::default()
+        };
+        let conflicts = b.adopt_hosts_with(&[hold], Some(&leases));
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        assert!(leases.is_held("emu-1"), "the device is locked again");
+        assert!(leases.try_take("emu-1", "#10").is_none());
+        assert!(
+            leases.try_take("emu-2", "#10").is_some(),
+            "only that device"
+        );
+    }
+
+    #[test]
+    fn a_device_someone_else_holds_is_a_host_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = host_broker(dir.path());
+        let leases = mason_devices::lease::Leases::new(dir.path().join("dev")).unwrap();
+        let _other = leases.try_take("emu-1", "someone").unwrap();
+        let hd = fake_host(dir.path(), "t9r4-test", "#9 test", "test-suite=1");
+        let hold = crate::hostholds::HostHold {
+            dir: hd,
+            label: "#9 test".into(),
+            uses: BTreeMap::from([("test-suite".to_string(), 1)]),
+            devices: vec!["emu-1".into()],
+            ..Default::default()
+        };
+        let conflicts = b.adopt_hosts_with(&[hold], Some(&leases));
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(conflicts[0].contains("emu-1"));
+    }
+
+    #[test]
+    fn a_recovered_step_takes_over_its_hosts_units_and_releasing_frees_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = host_broker(dir.path());
+        let leases = mason_devices::lease::Leases::new(dir.path().join("dev")).unwrap();
+        let hd = fake_host(dir.path(), "t9r4-test", "#9 test", "test-suite=1");
+        let hold = crate::hostholds::HostHold {
+            dir: hd.clone(),
+            label: "#9 test".into(),
+            uses: BTreeMap::from([("test-suite".to_string(), 1)]),
+            devices: vec!["emu-1".into()],
+            task: Some(9),
+            run: Some(4),
+            ..Default::default()
+        };
+        b.adopt_hosts_with(&[hold], Some(&leases));
+        assert_eq!(b.used("test-suite"), 1);
+        let rank = Rank::new(false, 5, 2, 10, 1, false);
+        let one = |k: &str| Needs {
+            exclusive: false,
+            amounts: BTreeMap::from([(k.to_string(), 1)]),
+            flex: false,
+        };
+        // Another run's host, a class the host does not hold, and the whole machine: no.
+        assert!(b
+            .take_over_host(TaskId(9), 5, &one("test-suite"), rank)
+            .is_none());
+        assert!(b
+            .take_over_host(TaskId(9), 4, &one("compile"), rank)
+            .is_none());
+        let whole = Needs {
+            exclusive: true,
+            ..one("test-suite")
+        };
+        assert!(b.take_over_host(TaskId(9), 4, &whole, rank).is_none());
+        let lease = b
+            .take_over_host(TaskId(9), 4, &one("test-suite"), rank)
+            .expect("the host's entry becomes the step's lease");
+        assert_eq!(b.used("test-suite"), 1, "the units are counted once");
+        assert!(lease.holds("test-suite"));
+        assert!(
+            b.take_over_host(TaskId(9), 4, &one("test-suite"), rank)
+                .is_none(),
+            "taken over once"
+        );
+        // The host ends while the lease is held: nothing is given back behind its back.
+        mason_step_host::registry::ExitRecord {
+            code: 0,
+            signal: 0,
+            output_len: 0,
+            ended_ms: 2,
+        }
+        .write(&hd)
+        .unwrap();
+        let second = b.lease_open("second", &BTreeMap::from([("test-suite".to_string(), 1)]));
+        for _ in 0..20 {
+            assert!(matches!(b.lease_poll(second), LeaseState::Waiting { .. }));
+            assert_eq!(b.used("test-suite"), 1);
+        }
+        assert!(leases.is_held("emu-1"), "the lease still owns the device");
+        drop(lease);
+        assert!(!leases.is_held("emu-1"), "releasing frees the device");
         let mut granted = false;
         for _ in 0..2000 {
             if matches!(b.lease_poll(second), LeaseState::Granted { .. }) {
@@ -7873,6 +8339,43 @@ pub(crate) mod tests {
             "a retry is harmless"
         );
         assert!(lock(&b.st).ledger.holds(job));
+    }
+
+    /// Whether lease `id` still holds after a full pass, with its grant `long_ago` and the
+    /// marker never locked, when the client's pid is `pid`.
+    fn held_after_pass(pid: u32) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let b = compile_broker(dir.path(), 2);
+        let one = BTreeMap::from([("compile".to_string(), 1)]);
+        let id = b.lease_open("run", &one);
+        b.lease_set_pid(id, pid);
+        {
+            let mut st = lock(&b.st);
+            assert!(st.ledger.holds(id));
+            let far = Instant::now()
+                .checked_sub(Duration::from_secs(3600))
+                .unwrap_or_else(Instant::now);
+            if let Some(Meta::External { granted_at, .. }) = st.meta.get_mut(&id) {
+                *granted_at = Some(far);
+            }
+        }
+        drop(b.pass(lock(&b.st)));
+        let held = lock(&b.st).ledger.holds(id);
+        drop(b);
+        held
+    }
+
+    #[test]
+    fn an_unlocked_grant_is_judged_by_its_clients_pid() {
+        assert!(
+            held_after_pass(std::process::id()),
+            "a live client keeps its grant however long it takes to lock"
+        );
+        assert!(!held_after_pass(0), "no pid: the grace period applies");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        assert!(!held_after_pass(pid), "a dead client loses its grant");
     }
 }
 

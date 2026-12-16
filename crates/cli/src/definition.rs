@@ -241,6 +241,66 @@ pub fn dry(path: &Path, scenarios: Option<&Path>) -> i32 {
     }
 }
 
+/// Repository files outside `crates/` that the Rust source `src` (a path relative to the root)
+/// reads through `include_str!`/`include_bytes!` or a `CARGO_MANIFEST_DIR` join with a `../..`
+/// literal. Lines that build a throwaway repository (`d.path().join(..)`) are not reads of the
+/// repository and are skipped.
+#[cfg(test)]
+fn repo_reads(src: &str, text: &str) -> Vec<String> {
+    fn literal_after(s: &str) -> Option<&str> {
+        let a = s.find('"')? + 1;
+        let b = s[a..].find('"')?;
+        Some(&s[a..a + b])
+    }
+    fn resolve(base: &str, rel: &str) -> Option<String> {
+        let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
+        for c in rel.split('/') {
+            match c {
+                "" | "." => {}
+                ".." => {
+                    parts.pop()?;
+                }
+                c => parts.push(c),
+            }
+        }
+        Some(parts.join("/"))
+    }
+    let dir = src.rsplit_once('/').map_or("", |(d, _)| d);
+    let krate: String = src.split('/').take(2).collect::<Vec<_>>().join("/");
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.contains("d.path()") {
+            continue;
+        }
+        let (base, rest) = if let Some(i) = line
+            .find("include_str!(")
+            .or_else(|| line.find("include_bytes!("))
+        {
+            (dir, &line[i..])
+        } else if let Some(i) = line.find("CARGO_MANIFEST_DIR") {
+            (
+                krate.as_str(),
+                line[i + "CARGO_MANIFEST_DIR".len()..].trim_start_matches('"'),
+            )
+        } else {
+            continue;
+        };
+        let Some(lit) = literal_after(rest) else {
+            continue;
+        };
+        if let Some(p) = resolve(base, lit.trim_start_matches('/')) {
+            if !p.is_empty()
+                && !p.starts_with("crates/")
+                && !p.starts_with("..")
+                && lit.contains("..")
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,11 +343,20 @@ mod tests {
             ".cargo/config.toml",
             "scripts/spike/sccache-workspace.sh",
             "scripts/test-shard.py",
+            "scripts/rerun-failed.py",
+            "prompts/release-setup.md",
         ] {
             let sel = def.testing.impact.select(&[f.to_string()], &all);
             assert!(
                 matches!(sel, mason_testing::model::Selection::Some(_)),
                 "{f}"
+            );
+        }
+        for f in ["scripts/rerun-failed.py", "prompts/release-setup.md"] {
+            let sel = def.testing.impact.select(&[f.to_string()], &all);
+            assert!(
+                matches!(&sel, mason_testing::model::Selection::Some(v) if v.iter().any(|s| s == "cargo-workspace")),
+                "{f}: {sel:?}"
             );
         }
         let sel = def
@@ -311,6 +380,59 @@ mod tests {
             .collect();
         let r = unmapped_report(&real_definition().testing.impact, &files);
         assert!(r.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn every_file_a_cargo_test_reads_maps_to_cargo_workspace() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let Some(files) = tracked_files(&root) else {
+            return;
+        };
+        let def = real_definition();
+        let all: Vec<String> = ["cargo-workspace", "swift-clients"]
+            .map(String::from)
+            .to_vec();
+        // Until the coverage map's `inputs` (#2859) are available, this scan of the sources is
+        // the list of files the cargo tests read.
+        let mut bad = Vec::new();
+        for src in files.iter().filter(|f| f.ends_with(".rs")) {
+            let Ok(text) = std::fs::read_to_string(root.join(src)) else {
+                continue;
+            };
+            for path in repo_reads(src, &text) {
+                // Only tracked files count: `.mason/run.json` and the like are written at run time.
+                if !files.contains(&path) {
+                    continue;
+                }
+                match def.testing.impact.select(std::slice::from_ref(&path), &all) {
+                    mason_testing::model::Selection::All => {}
+                    mason_testing::model::Selection::Some(v) => {
+                        if !v.iter().any(|s| s == "cargo-workspace") {
+                            bad.push(format!("{path} (read by {src})"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "files cargo tests read, mapped without cargo-workspace: {bad:?}"
+        );
+    }
+
+    #[test]
+    fn the_scan_resolves_includes_and_manifest_joins_and_skips_throwaway_repos() {
+        let text = r#"
+const A: &str = include_str!("../../../x/y.toml");
+let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/z.sh");
+let q = d.path().join("../../scripts/not-a-read.sh");
+let t = include_str!("fixtures/own.txt");
+"#;
+        let got = repo_reads("crates/daemon/src/a.rs", text);
+        assert_eq!(
+            got,
+            vec!["x/y.toml".to_string(), "scripts/z.sh".to_string()]
+        );
     }
 
     #[test]

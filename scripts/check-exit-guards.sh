@@ -16,7 +16,7 @@ for f in scripts/exit/*.sh; do
   # must stay true: nothing but cargo test lines.
   if grep -qxF '# mason: cargo-only' "$f"; then
     why=$(bash scripts/cargo-only.sh problems "$f")
-    [ -z "$why" ] || { printf '%s: marked cargo-only but %s\n' "$f" "$why" >&2; fail=1; }
+    [ -z "$why" ] || { printf '%s: marked cargo-only but %s (remove the '"'"'# mason: cargo-only'"'"' line so the script runs whole; do not delete the other line)\n' "$f" "$why" >&2; fail=1; }
   fi
   code=$(grep -vE '^[[:space:]]*#' "$f" || true)
   while IFS= read -r hit; do

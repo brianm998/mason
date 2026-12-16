@@ -284,6 +284,13 @@ impl CodexAdapter {
         self
     }
 
+    /// The note for a model name this adapter drops because it belongs to another provider.
+    pub fn foreign_note(spec: &SessionSpec) -> Option<String> {
+        let m = spec.model.as_deref()?;
+        let owner = mason_adapter_api::foreign_model("codex", m)?;
+        Some(mason_adapter_api::foreign_model_note("codex", m, owner))
+    }
+
     pub fn build_command(
         &self,
         spec: &SessionSpec,
@@ -369,7 +376,10 @@ impl CodexAdapter {
             spec.tool_timeout.as_secs().max(1).to_string(),
         );
         if let Some(m) = &spec.model {
-            args.extend(["-m".into(), m.clone()]);
+            // A claude model name never reaches this CLI: it runs its default (task 2961).
+            if mason_adapter_api::foreign_model("codex", m).is_none() {
+                args.extend(["-m".into(), m.clone()]);
+            }
         }
         let stdin = match resume {
             Some((id, note)) => {
@@ -447,7 +457,11 @@ impl AgentAdapter for CodexAdapter {
         let cmd = self.build_command(&spec, None)?;
         let cmd = crate::sandbox::apply(cmd, self.sandbox.as_ref())?;
         let h = launch_process(self.host.as_ref(), cmd, &spec, Dialect::Codex)?;
-        Ok(EffortRetry::wrap(self, &spec, Again::Start, h))
+        let note = Self::foreign_note(&spec);
+        Ok(mason_adapter_api::Warned::wrap(
+            EffortRetry::wrap(self, &spec, Again::Start, h),
+            note,
+        ))
     }
 
     fn resume(
@@ -463,7 +477,11 @@ impl AgentAdapter for CodexAdapter {
             id: id.to_string(),
             note,
         };
-        Ok(EffortRetry::wrap(self, &spec, again, h))
+        let note = Self::foreign_note(&spec);
+        Ok(mason_adapter_api::Warned::wrap(
+            EffortRetry::wrap(self, &spec, again, h),
+            note,
+        ))
     }
 
     fn reattach(
@@ -1091,6 +1109,22 @@ mod tests {
             ("GITHUB_TOKEN".into(), "no".into()),
         ]);
         a
+    }
+
+    #[test]
+    fn a_claude_model_name_never_reaches_the_codex_cli() {
+        for m in ["opus", "sonnet", "haiku", "claude-opus-4-1"] {
+            let mut sp = spec(StepKind::Develop);
+            sp.model = Some(m.into());
+            let c = adapter().build_command(&sp, None).unwrap();
+            assert!(!c.args.iter().any(|a| a == "-m"), "{m}: {:?}", c.args);
+            let note = CodexAdapter::foreign_note(&sp).unwrap();
+            assert!(note.contains(m) && note.contains("claude"), "{note}");
+        }
+        let sp = spec(StepKind::Develop);
+        let c = adapter().build_command(&sp, None).unwrap();
+        assert!(c.args.join(" ").contains("-m gpt-5-codex"));
+        assert!(CodexAdapter::foreign_note(&sp).is_none());
     }
 
     #[test]
