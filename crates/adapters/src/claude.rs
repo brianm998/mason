@@ -567,6 +567,7 @@ pub fn reads_user_settings_only(step: StepKind) -> bool {
             | StepKind::Diagnose
             | StepKind::Validate
             | StepKind::Triage
+            | StepKind::TrustReview
             | StepKind::Critique
             | StepKind::Judge
             | StepKind::Challenge
@@ -2553,6 +2554,7 @@ mod tests {
             StepKind::Diagnose,
             StepKind::Validate,
             StepKind::Triage,
+            StepKind::TrustReview,
             StepKind::Critique,
             StepKind::Judge,
             StepKind::Challenge,
@@ -2708,6 +2710,7 @@ mod tests {
             StepKind::Chat,
             StepKind::Health,
             StepKind::Triage,
+            StepKind::TrustReview,
             StepKind::Critique,
             StepKind::Refine,
             StepKind::Judge,
