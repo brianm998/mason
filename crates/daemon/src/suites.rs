@@ -1740,8 +1740,12 @@ fn run_hosted_once(
             cwd: Some(cwd.to_path_buf()),
             // The run budget is this suite's own limit, the one the watcher below kills at, not
             // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
-            env: crate::jobs::with_run_budget(env, limit),
-            clear_env: false,
+            // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
+            env: crate::jobs::with_run_budget(
+                crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
+                limit,
+            ),
+            clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
