@@ -1818,6 +1818,12 @@ pub struct Status {
     pub build_where: Option<String>,
     /// How long the build took, once it has.
     pub build_secs: Option<u64>,
+    /// While a built update waits for landing batches: the commit it will take over to.
+    /// A newer request is built meanwhile and takes its place (#3033).
+    pub holding: Option<String>,
+    /// A replacement for the held update is being built (the phase is then `fetching`,
+    /// `building` or `testing`, and `target` is the replacement's).
+    pub replacing: bool,
 }
 
 /// What a takeover is waiting for.
@@ -1889,6 +1895,13 @@ fn fail(d: &Daemon, why: String) -> String {
 /// only to check) take over. Returns the commit it moved to (or would).
 /// A failure at any step leaves the running daemon exactly as it was.
 pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
+    run_as(d, req, None)
+}
+
+/// [`run`], or with `holding` the build of a replacement for the built update that waits for
+/// landing batches (#3033): the status keeps that wait, a failure is left to the caller (the
+/// held update goes ahead) and the take-over is the caller's.
+fn run_as(d: &Arc<Daemon>, req: &Request, holding: Option<&str>) -> Result<String, String> {
     crate::takeover_cost::set_kind(crate::takeover_cost::kind_of(
         req.planned,
         req.urgent,
@@ -1896,16 +1909,30 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
     ));
     {
         let mut s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(
-            s.phase.as_str(),
-            "fetching" | "building" | "testing" | "waiting for landing" | "taking over"
-        ) {
-            return Err("an update is already in progress".into());
+        if let Some(h) = holding {
+            s.phase = "fetching".into();
+            s.replacing = true;
+            s.holding = Some(h.to_string());
+            s.target = None;
+            s.error = None;
+            s.build_where = None;
+            s.build_secs = None;
+            s.log.push(format!(
+                "building a replacement for the waiting update to {}",
+                &h[..h.len().min(12)]
+            ));
+        } else {
+            if matches!(
+                s.phase.as_str(),
+                "fetching" | "building" | "testing" | "waiting for landing" | "taking over"
+            ) {
+                return Err("an update is already in progress".into());
+            }
+            *s = Status {
+                phase: "fetching".into(),
+                ..Default::default()
+            };
         }
-        *s = Status {
-            phase: "fetching".into(),
-            ..Default::default()
-        };
     }
     let go = || -> Result<String, String> {
         let cfg = UpdateCfg::load(&d.cfg.config_dir)?;
@@ -1946,6 +1973,13 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
             );
             if mv == Move::Same && !req.rollback {
                 return Err(format!("already running {target}"));
+            }
+            // The replacement is held to the waiting target too: no silent downgrade of it.
+            if let Some(h) = holding {
+                if h == target {
+                    return Err(format!("the waiting update already goes to {target}"));
+                }
+                check_move(&rt.mirror(), Some(h), &target, req.rollback, &rt.bad())?;
             }
             if req.auto && !req.planned && !req.check_only && !req.rollback {
                 // No commit message makes an update urgent (#2417): agent commits land in
@@ -2085,6 +2119,17 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
         if !req.rollback {
             rt.set_backup_for(&target, &backup);
         }
+        if holding.is_some() {
+            say(
+                d,
+                "testing",
+                &format!(
+                    "the replacement {target} passed its self-test; it takes over in place of the waiting update; backup {}",
+                    backup.display()
+                ),
+            );
+            return Ok(target);
+        }
         say(
             d,
             "taking over",
@@ -2097,6 +2142,8 @@ pub fn run(d: &Arc<Daemon>, req: &Request) -> Result<String, String> {
     };
     match go() {
         Ok(t) => Ok(t),
+        // A replacement that fails leaves the status to the wait it came from.
+        Err(e) if holding.is_some() => Err(e),
         Err(e) if e.starts_with(HELD) => {
             // Not a failure: the update waits for its window.
             d.update_status
@@ -3111,6 +3158,16 @@ pub fn drain_cap(d: &Daemon) -> Duration {
 
 /// [`drain`] with the cap given (zero: do not wait at all).
 pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
+    drain_loop(d, cap, None);
+}
+
+/// A built update `holding` waits for the landing batches; a newer request offered meanwhile
+/// ([`accept_replacement`]) is built beside the wait, and when it passes it is the update that
+/// takes over. Returns the commit to take over to: the replacement's, else `holding`.
+fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<String> {
+    let mut cur: Option<String> = held.map(String::from);
+    type Building = std::thread::JoinHandle<Result<String, String>>;
+    let mut building: Option<Building> = None;
     d.landing.set_draining(true);
     d.landing.set_batches_survive(true);
     d.landing.set_work_survives(true);
@@ -3135,6 +3192,70 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
     let mut grace_said: Option<String> = None;
     let mut window_at: Option<Instant> = None;
     loop {
+        if let Some(holding) = cur.clone() {
+            if building.as_ref().is_some_and(|h| h.is_finished()) {
+                let result = building
+                    .take()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("the build panicked".into())));
+                let newer = d
+                    .update_replace
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                match result {
+                    // Another request came in while this one built: only the latest is wanted.
+                    Some(_) if newer => {}
+                    Some(Ok(sha)) => {
+                        let mut st = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+                        st.log.push(format!(
+                            "the replacement to {} takes the place of the waiting update to {}",
+                            &sha[..sha.len().min(12)],
+                            &holding[..holding.len().min(12)]
+                        ));
+                        st.holding = Some(sha.clone());
+                        st.target = Some(sha.clone());
+                        st.replacing = false;
+                        drop(st);
+                        cur = Some(sha);
+                        said.clear();
+                    }
+                    Some(Err(why)) => {
+                        let mut st = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+                        let what = st
+                            .target
+                            .clone()
+                            .unwrap_or_else(|| "the requested commit".into());
+                        let msg = format!(
+                            "the replacement to {what} failed: {why}; the waiting update to {holding} goes ahead"
+                        );
+                        st.log.push(msg.clone());
+                        st.error = Some(msg.clone());
+                        st.target = Some(holding.clone());
+                        st.replacing = false;
+                        drop(st);
+                        Runtimes::new(&d.cfg.data_dir).leave_alert(&msg);
+                        tracing::warn!("{msg}");
+                        said.clear();
+                    }
+                    None => {}
+                }
+            }
+            if building.is_none() {
+                let next = d
+                    .update_replace
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(req) = next {
+                    let d2 = d.clone();
+                    let h = cur.clone().unwrap_or_default();
+                    building = std::thread::Builder::new()
+                        .name("update-replace".into())
+                        .spawn(move || run_as(&d2, &req, Some(&h)))
+                        .ok();
+                }
+            }
+        }
         // A landing batch, check or suite that ends before the drain would end anyway may start
         // (#1601). The window is read every few seconds: it costs a pass over the step history.
         if window_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
@@ -3149,9 +3270,25 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
         let checks = blocking_check_lines(d, since_ms);
         let blocking = blocking_batches(d, since_ms);
         if blocking.is_empty() && checks.is_empty() {
+            if building.is_some() {
+                // Nothing left to wait for but the replacement: it is the update that takes
+                // over, so it is waited for, unless the owner says Update now.
+                if d.update_now.swap(false, Ordering::SeqCst) {
+                    done(d);
+                    crate::takeover_cost::drain_end(false, true, &[]);
+                    say(
+                        d,
+                        "taking over",
+                        "the owner chose Update now while a replacement was building: taking over with the waiting update; the replacement is dropped",
+                    );
+                    return finish_drain(d, cur);
+                }
+                d.landing.wait_idle_once(Duration::from_secs(1));
+                continue;
+            }
             done(d);
             crate::takeover_cost::drain_end(false, false, &[]);
-            return;
+            return finish_drain(d, cur);
         }
         let lines: Vec<String> = blocking.iter().map(|b| batch_line(d, b)).collect();
         let all: Vec<String> = checks.iter().chain(&lines).cloned().collect();
@@ -3168,10 +3305,11 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
                 d,
                 "taking over",
                 &format!(
-                    "the owner chose Update now; taking over without waiting, which abandons: {abandons}"
+                    "the owner chose Update now; taking over without waiting, which abandons: {abandons}{}",
+                    if building.is_some() { "; the replacement being built is dropped" } else { "" }
                 ),
             );
-            return;
+            return finish_drain(d, cur);
         }
         // While express is on, a takeover waits for the batch in flight to land or be parked,
         // not for a fixed time (#2955). The owner's Update now was handled above.
@@ -3183,7 +3321,7 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             )
         {
             let text = format!("express is on: {}", wait_text(&checks, &lines));
-            if text != said {
+            if text != said && building.is_none() {
                 say(d, "waiting for landing", &text);
                 said = text;
             }
@@ -3201,7 +3339,7 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
                     left.as_secs(),
                     wait_text(&checks, &lines)
                 );
-                if grace_said.is_none() {
+                if grace_said.is_none() && building.is_none() {
                     grace_said = Some(promoting.join(", "));
                     d.update_status
                         .lock()
@@ -3230,10 +3368,10 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
                     cap.as_secs(),
                 ),
             );
-            return;
+            return finish_drain(d, cur);
         }
         let text = wait_text(&checks, &lines);
-        if text != said {
+        if text != said && building.is_none() {
             d.update_status
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -3243,6 +3381,95 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
         }
         d.landing.wait_idle_once(Duration::from_secs(1));
     }
+}
+
+/// The end of a wait with a held update: no replacement is pending or building any more.
+fn finish_drain(d: &Daemon, cur: Option<String>) -> Option<String> {
+    d.update_replace
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let mut st = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+    st.replacing = false;
+    st.holding = None;
+    cur
+}
+
+/// A request that arrives while an update is built and waiting for landing batches (or while
+/// its replacement builds) replaces it, instead of being refused (#3033). Pure part: only
+/// the phase decides. Returns the commit that was waiting.
+pub fn offer_replacement(
+    s: &Status,
+    slot: &mut Option<Request>,
+    req: Request,
+) -> Result<String, String> {
+    let holding = match &s.holding {
+        Some(h)
+            if s.phase == "waiting for landing"
+                || (s.replacing && matches!(s.phase.as_str(), "fetching" | "building" | "testing")) =>
+        {
+            h.clone()
+        }
+        _ => return Err("an update is already in progress".into()),
+    };
+    if req.check_only {
+        return Err("--check cannot replace a waiting update".into());
+    }
+    *slot = Some(req);
+    Ok(holding)
+}
+
+/// Whether an update is waiting for landing batches, or its replacement is being built:
+/// "Update now" applies to both.
+pub fn is_waiting(d: &Daemon) -> bool {
+    let s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+    s.phase == "waiting for landing" || (s.replacing && s.holding.is_some())
+}
+
+/// Whether a new request would replace a waiting update rather than be refused.
+pub fn is_replaceable(d: &Daemon) -> bool {
+    offer_replacement(
+        &d.update_status.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut None,
+        Request::default(),
+    )
+    .is_ok()
+}
+
+/// Offer `req` as the replacement of the update waiting for landing (#3033). The direction
+/// guard is applied against the waiting target as well as the running one (the latter when it
+/// is built); a refused request leaves the waiting update as it was. The answer says what
+/// happens.
+pub fn accept_replacement(d: &Daemon, req: Request) -> Result<String, String> {
+    let holding = {
+        let s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+        offer_replacement(&s, &mut None, req.clone())?
+    };
+    let cfg = UpdateCfg::load(&d.cfg.config_dir)?;
+    let channel = req.channel.clone().unwrap_or_else(|| cfg.channel.clone());
+    if channel != Channel::Release {
+        let rt = Runtimes::new(&d.cfg.data_dir);
+        fetch_locked(d, &cfg, &rt).map_err(|e| format!("{TRY_LATER}: {e}"))?;
+        let target = match &req.sha {
+            Some(s) => git::rev_parse(&rt.mirror(), s)
+                .map_err(|_| format!("{s} is not a commit in the source"))?,
+            None => resolve(&channel, &rt.mirror())?,
+        };
+        if target == holding {
+            return Err(format!("the waiting update already goes to {target}"));
+        }
+        check_move(&rt.mirror(), Some(&holding), &target, req.rollback, &rt.bad())?;
+    }
+    let mut slot = d.update_replace.lock().unwrap_or_else(|e| e.into_inner());
+    let s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+    let holding = offer_replacement(&s, &mut slot, req)?;
+    drop(s);
+    drop(slot);
+    d.poke();
+    Ok(format!(
+        "this replaces the waiting update to {}; it will take over in its place",
+        &holding[..holding.len().min(12)]
+    ))
 }
 
 /// The unfinished batches with their tasks and windows.
@@ -3312,7 +3539,7 @@ fn local_hhmm(_at: u64) -> Option<String> {
 /// update is waiting.
 pub fn update_now(d: &Daemon) -> Result<(), String> {
     let s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
-    if s.phase != "waiting for landing" {
+    if s.phase != "waiting for landing" && !(s.replacing && s.holding.is_some()) {
         return Err(format!(
             "no update is waiting for a landing batch (update: {})",
             s.phase
@@ -3324,13 +3551,31 @@ pub fn update_now(d: &Daemon) -> Result<(), String> {
     Ok(())
 }
 
+/// Wait for the landing batches with the built update to `sha` held, as [`drain_and_take_over`]
+/// does, and return the commit to take over to: `sha`, or the newest replacement that was built
+/// and tested meanwhile (#3033). Takes no action itself (a test cannot survive the exec).
+pub fn drain_for(d: &Arc<Daemon>, sha: &str, cap: Duration) -> String {
+    d.update_replace
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    {
+        let mut st = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+        st.holding = Some(sha.to_string());
+        st.replacing = false;
+    }
+    drain_loop(d, cap, Some(sha)).unwrap_or_else(|| sha.to_string())
+}
+
 /// [`take_over`] after waiting for the running landing batches (unless `now`). Only returns
 /// if the takeover failed; landing is then let go again.
 pub fn drain_and_take_over(d: &Arc<Daemon>, sha: &str, now: bool) -> String {
-    if !now {
-        drain(d);
-    }
-    let r = take_over(d, sha);
+    let sha = if now {
+        sha.to_string()
+    } else {
+        drain_for(d, sha, drain_cap(d))
+    };
+    let r = take_over(d, &sha);
     d.landing.set_draining(false);
     r
 }
@@ -4379,6 +4624,56 @@ mod tests {
             daemon_banner(&check(false), "a", &failed),
             (String::new(), false)
         );
+    }
+
+    #[test]
+    fn a_request_while_waiting_for_landing_is_kept_as_the_replacement() {
+        let mut held = waiting();
+        held.holding = Some("47d6e3e6aaaaaaaa".into());
+        let mut slot = None;
+        let first = Request {
+            sha: Some("b1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            offer_replacement(&held, &mut slot, first).unwrap(),
+            "47d6e3e6aaaaaaaa"
+        );
+        assert_eq!(slot.as_ref().unwrap().sha.as_deref(), Some("b1"));
+        // While the replacement builds, a newer one takes its place in the slot.
+        held.phase = "building".into();
+        held.replacing = true;
+        let newer = Request {
+            sha: Some("b2".into()),
+            ..Default::default()
+        };
+        offer_replacement(&held, &mut slot, newer).unwrap();
+        assert_eq!(slot.as_ref().unwrap().sha.as_deref(), Some("b2"));
+        // A check-only request is not a replacement and leaves the slot as it was.
+        let check = Request {
+            check_only: true,
+            ..Default::default()
+        };
+        assert!(offer_replacement(&held, &mut slot, check).is_err());
+        assert_eq!(slot.unwrap().sha.as_deref(), Some("b2"));
+    }
+
+    #[test]
+    fn a_request_while_building_is_still_refused() {
+        for phase in ["fetching", "building", "testing", "taking over"] {
+            let s = Status {
+                phase: phase.into(),
+                ..Default::default()
+            };
+            let mut slot = None;
+            let why = offer_replacement(&s, &mut slot, Request::default()).unwrap_err();
+            assert_eq!(why, "an update is already in progress", "{phase}");
+            assert!(slot.is_none(), "{phase}");
+        }
+        // Waiting without a built update held (nothing to replace) is refused as well.
+        let mut slot = None;
+        assert!(offer_replacement(&waiting(), &mut slot, Request::default()).is_err());
+        assert!(slot.is_none());
     }
 
     fn waiting() -> Status {
