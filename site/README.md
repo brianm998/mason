@@ -10,3 +10,8 @@ release instead of the GitHub API (Chrome needs `--allow-file-access-from-files`
 `&ua=<url-encoded user agent>` to pretend to be another browser.
 
 Tests: `bash scripts/tests/pick.sh` (node, else jsc). `assets/NOTICE.md` is the mascot art notice.
+
+Release data: the Pages workflow copies the latest release (tag, date, asset names, sizes and
+URLs) into `release.json` at deploy, using its own token, and it re-runs on every published
+release. `app.js` reads that copy first and calls the GitHub API from the browser only when the
+copy is missing. `release.json` is not committed (`site/.gitignore`).
