@@ -1023,6 +1023,30 @@ pub fn reads_from_strace(
     found
 }
 
+/// A dependency-file path as a repository-relative path: relative names are taken from `cwd`,
+/// `.` and `..` are resolved lexically, and the repository root is stripped. `None` for a path
+/// outside the repository.
+pub fn normalise_dep_path(root: &Path, cwd: &Path, raw: &str) -> Option<String> {
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    let rel = out.strip_prefix(root).ok()?;
+    Some(rel.to_string_lossy().into_owned())
+}
+
 /// The files a Makefile-style dependency file (`.d`, what `rustc --emit=dep-info` writes) lists
 /// after the first colon, with `\ ` for a space in a name.
 pub fn dep_info_files(text: &str) -> Vec<String> {
@@ -1465,13 +1489,15 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
             let inputs: BTreeSet<String> = dep_info_files(&dep)
                 .into_iter()
                 .filter_map(|f| {
-                    let p = Path::new(&f);
-                    let rel = p
-                        .strip_prefix(&root)
-                        .unwrap_or(p)
-                        .to_string_lossy()
-                        .into_owned();
-                    (tracked.contains(&rel) && !rel.ends_with(".rs")).then_some(rel)
+                    let rel = normalise_dep_path(&root, &b.cwd, &f)?;
+                    let own = b.cwd.strip_prefix(&root).ok().and_then(|d| d.to_str());
+                    // Rust of the binary's own package is followed by function; another
+                    // crate's `.rs` (an `include_str!` across crates) only by this input.
+                    let own_rs = rel.ends_with(".rs")
+                        && own.is_some_and(|d| {
+                            d.is_empty() || rel.strip_prefix(d).is_some_and(|r| r.starts_with('/'))
+                        });
+                    (tracked.contains(&rel) && !own_rs).then_some(rel)
                 })
                 .collect();
             if !inputs.is_empty() {
@@ -2886,6 +2912,34 @@ pub const AMBIENT_MIN_TESTS: usize = 10;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dep_paths_are_normalised_against_the_crate_directory() {
+        let root = Path::new("/r");
+        let cwd = Path::new("/r/crates/daemon");
+        assert_eq!(
+            normalise_dep_path(
+                root,
+                cwd,
+                "/r/crates/daemon/src/../../../.mason/rules/x.toml"
+            ),
+            Some(".mason/rules/x.toml".to_string())
+        );
+        assert_eq!(
+            normalise_dep_path(root, cwd, "src/../../../.mason/rules/x.toml"),
+            Some(".mason/rules/x.toml".to_string())
+        );
+        assert_eq!(normalise_dep_path(root, cwd, "/usr/lib/x.rs"), None);
+        assert_eq!(normalise_dep_path(root, cwd, "../../../../etc/x"), None);
+        assert_eq!(
+            normalise_dep_path(
+                root,
+                Path::new("/r/crates/core"),
+                "/r/crates/daemon/src/http.rs"
+            ),
+            Some("crates/daemon/src/http.rs".to_string())
+        );
+    }
+
     #[test]
     fn a_stale_estimate_is_worked_out_once_per_map_and_tip() {
         let memo: StaleMemo = std::sync::Mutex::new(Vec::new());

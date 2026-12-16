@@ -69,6 +69,9 @@ pub struct Candidate {
     pub footprint: Footprint,
     /// Tasks that must not share this one's batch (a merge of them needed a conflict resolved).
     pub apart_from: BTreeSet<u64>,
+    /// Tasks a trial merge predicted a conflict with (#2822): kept apart like `apart_from`, and
+    /// told apart from it so the views can say the conflict was predicted.
+    pub predicted_apart: BTreeSet<u64>,
     /// The lane it lands in.
     pub lane: Lane,
 }
@@ -211,6 +214,8 @@ pub fn form_batch(
 fn apart(a: &Candidate, b: &Candidate) -> bool {
     a.apart_from.contains(&b.id)
         || b.apart_from.contains(&a.id)
+        || a.predicted_apart.contains(&b.id)
+        || b.predicted_apart.contains(&a.id)
         || a.footprint.same_behaviour(&b.footprint)
 }
 
@@ -1027,6 +1032,7 @@ mod tests {
             ready_at,
             footprint: Footprint::default(),
             apart_from: BTreeSet::new(),
+            predicted_apart: BTreeSet::new(),
             lane: Lane::Rust,
         }
     }
@@ -1159,6 +1165,7 @@ mod tests {
                 ready_at: 100,
                 footprint: Footprint::default(),
                 apart_from: BTreeSet::new(),
+                predicted_apart: BTreeSet::new(),
                 lane: Lane::Rust,
             })
             .collect()
@@ -1299,6 +1306,18 @@ mod tests {
             .into_iter()
             .map(|g| g.tasks)
             .collect()
+    }
+
+    #[test]
+    fn tasks_a_trial_merge_predicted_to_conflict_never_share_a_batch() {
+        let mut b = with_fp(2, Footprint::new(["crates/b/x.rs"], []));
+        b.predicted_apart.insert(1);
+        let w = [
+            with_fp(1, Footprint::new(["crates/a/y.rs"], [])),
+            b,
+            with_fp(3, Footprint::new(["docs/z.md"], [])),
+        ];
+        assert_eq!(batches(&w), vec![vec![1, 3], vec![2]]);
     }
 
     #[test]
