@@ -172,7 +172,8 @@ struct HomePage: View {
                 }
 
                 section("Landing", theme: theme, open: { model.go(.landing) }) {
-                    HomeLandingPreview(model: model, compact: compact)
+                    TestingPauseBanners(model: model)
+                    HomeLandingPreview(model: model, compact: compact).testingPauseHost(model)
                     Button("Open landing queue ›") { model.go(.landing) }
                         .buttonStyle(.bordered)
                         .accessibilityIdentifier("home:open-landing")
@@ -748,16 +749,20 @@ struct LandingPage: View {
     var scrolls = true
 
     var body: some View {
-        if scrolls {
-            RestoringScroll(model: model, ready: model.landing != nil) { content }
-        } else {
-            content
+        Group {
+            if scrolls {
+                RestoringScroll(model: model, ready: model.landing != nil) { content }
+            } else {
+                content
+            }
         }
+        .testingPauseHost(model)
     }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text("Landing").font(theme.title()).padding([.horizontal, .top], theme.spacingLarge)
+            TestingPauseBanners(model: model).padding(.horizontal, theme.spacingLarge)
             if let l = model.landing {
                 if let d = LandingCards.drainLine(l) {
                     Text(d).font(theme.body()).foregroundStyle(theme.attention)
@@ -1017,6 +1022,7 @@ struct ProjectLandingCard: View {
             }
             ForEach(card.batches.filter { $0.running }, id: \.id) { b in batch(b) }
             planned
+            TestingPauseButton(model: model, project: card.project, always: true)
             Button("History") { model.go(.landingHistory(card.project)) }
                 .accessibilityIdentifier("landing-history:\(card.project)")
             if !card.debts.isEmpty {
@@ -1062,6 +1068,7 @@ struct ProjectLandingCard: View {
                 BatchGithubLinks(batch: b)
             }
             LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
+            TestingPauseButton(model: model, project: card.project)
             let split = LandingCards.splitBranches(b)
             if split.isEmpty {
                 ForEach(b.members, id: \.task) { m in

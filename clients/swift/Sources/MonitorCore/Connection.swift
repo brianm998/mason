@@ -262,6 +262,11 @@ public final class MonitorConnection {
         s.rowBodies = model.search.wantsRowBodies
         s.diskSpanMs = model.disk.span.ms
         s.session = model.ownerSessionDialog ?? 0
+        // The pause dialog asks for what it would cover, for its one project, only while it is open.
+        if let a = model.testingPauseAsk, model.visible {
+            s.views.append(.testingPauseOptions)
+            if model.project.isEmpty { s.projects = [a.project] }
+        }
         s.downloadsBy = model.downloadsBy
         s.downloadsOther = model.downloadsOther
         // Only the graph page asks for its chosen layout; Home's mini graph always takes `auto`.

@@ -1136,6 +1136,7 @@ s2956.sh	cargo+text	-p mason-daemon --test it -- express_update_hold::	^Summary:
 s296.sh	e2e	-	Registered first with the running masond ;; Registered second with the running masond ;; MASON landed this task.	y	n	-	-
 s297.sh	cargo-manifest	-p mason-daemon --test it -- a_multi_select ;; -p mason-adapter-api --lib -- multi_select pick_many ;; -p mason-pipeline --bin mason -- a_list_of_options_is_one_answer	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s298.sh	dead	-	-	n	n	-	-
+s2985.sh	e2e	-	TestingPauseTests ;; MasonMonitorPackageTests.xctest ;; with 0 failures	n	n	-	-
 s299-real.sh	e2e	-	-	n	n	-	-
 s299.sh	e2e	-	$name ;; echo \ ;; device-sample/ios ;; device-sample/android	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s303.sh	cargo-manifest	-p mason-devices ;; -p mason-daemon --lib -- a_name_glob_from_the_definition_never_leases_pipeline_slot_1	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only

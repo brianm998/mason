@@ -64,6 +64,7 @@ private struct HomeLandingProject: View {
             .buttonStyle(.plain)
             .touchTarget()
             .accessibilityIdentifier("home:landing-project:\(project.name)")
+            TestingPauseButton(model: model, project: project.name)
 
             ForEach(Array(project.githubHeaders.enumerated()), id: \.offset) { _, g in
                 GithubHeaderLink(first: g.first, rest: g.rest)
