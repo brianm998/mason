@@ -316,6 +316,9 @@ struct State {
     /// The head each task joined the queue with, kept until its verdict (what a force binds to
     /// once the task is in a running batch and no longer in `waiting`).
     heads: HashMap<TaskId, String>,
+    /// The head and findings of the last base-conflict verdict sent to each task, so the same
+    /// findings at the same head fail the task instead of sending it back again (#3036).
+    semantic_sent: HashMap<TaskId, (String, Vec<String>)>,
     /// Batches in a row each task was deferred for a conflict with its mates (#2783).
     deferrals: HashMap<TaskId, u32>,
     /// Milliseconds tasks waited with nothing running, per project.
@@ -3293,6 +3296,33 @@ fn form_and_start(
                 let broken = semantic_base_of(d, pid, w.task.0);
                 if !broken.is_empty() {
                     take(d, pid, w.task);
+                    let repeat = {
+                        let mut g = d.landing.lock();
+                        let prev = g.semantic_sent.get(&w.task).cloned();
+                        let again = mason_landing::semantic::unchanged_repeat(
+                            prev.as_ref().map(|(h, f)| (h.as_str(), f.as_slice())),
+                            &w.head,
+                            &broken,
+                        );
+                        if again {
+                            g.semantic_sent.remove(&w.task);
+                        } else {
+                            g.semantic_sent
+                                .insert(w.task, (w.head.clone(), broken.clone()));
+                        }
+                        again
+                    };
+                    if repeat {
+                        deliver(
+                            d,
+                            w.task,
+                            Verdict::Failed(format!(
+                                "breaks code on the base, and the develop round changed nothing: {}",
+                                broken[0]
+                            )),
+                        );
+                        continue;
+                    }
                     deliver(
                         d,
                         w.task,

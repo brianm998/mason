@@ -323,6 +323,138 @@ const NOT_A_LITERAL: [&str; 9] = [
     "struct", "enum", "impl", "for", "trait", "union", "mod", "dyn", "where",
 ];
 
+/// `before` without a trailing path (`a::b::`, `a::Map<K, V>::`), so what precedes the path shows.
+fn strip_path(before: &str) -> &str {
+    let mut t = before;
+    while let Some(r) = t.strip_suffix("::") {
+        let r = r.trim_end();
+        let r = if r.ends_with('>') {
+            let mut depth = 0i32;
+            let mut cut = None;
+            for (n, c) in r.char_indices().rev() {
+                match c {
+                    '>' => depth += 1,
+                    '<' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            cut = Some(n);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match cut {
+                Some(n) => &r[..n],
+                None => return t,
+            }
+        } else {
+            r
+        };
+        t = r.trim_end_matches(is_ident).trim_end();
+    }
+    t
+}
+
+/// Where the scan is in a string literal, carried from line to line.
+#[derive(Clone, Copy)]
+enum Str {
+    Code,
+    Plain,
+    /// A raw string with this many `#`.
+    Raw(usize),
+}
+
+/// `line` with the inside of string literals replaced by spaces (quotes kept), so a name and a
+/// brace in a message are not read as a literal. Char literals such as `'"'` are left alone.
+fn blank_strings(line: &str, st: &mut Str) -> String {
+    let cs: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        match *st {
+            Str::Code => {
+                if c == '"' {
+                    // A raw string starts with `r`, `br` and `#`s before the quote.
+                    let mut h = 0;
+                    let mut j = out.chars().count();
+                    let oc: Vec<char> = out.chars().collect();
+                    while j > 0 && oc[j - 1] == '#' {
+                        h += 1;
+                        j -= 1;
+                    }
+                    let raw = j > 0
+                        && oc[j - 1] == 'r'
+                        && (j == 1
+                            || !is_ident(oc[j - 2])
+                            || oc[j - 2] == 'b' && (j == 2 || !is_ident(oc[j - 3])));
+                    *st = if raw { Str::Raw(h) } else { Str::Plain };
+                    out.push('"');
+                } else if c == '\'' {
+                    // `'x'`, `'\n'`, `'"'` are chars; `'a` is a lifetime.
+                    let close = if cs.get(i + 1) == Some(&'\\') {
+                        cs[i + 2..]
+                            .iter()
+                            .position(|&x| x == '\'')
+                            .map(|p| i + 2 + p)
+                    } else if cs.get(i + 2) == Some(&'\'') {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                    match close {
+                        Some(e) => {
+                            out.extend(&cs[i..=e]);
+                            i = e;
+                        }
+                        None => out.push(c),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            Str::Plain => {
+                if c == '\\' {
+                    out.push(' ');
+                    if i + 1 < cs.len() {
+                        out.push(' ');
+                        i += 1;
+                    }
+                } else if c == '"' {
+                    *st = Str::Code;
+                    out.push('"');
+                } else {
+                    out.push(' ');
+                }
+            }
+            Str::Raw(h) => {
+                if c == '"'
+                    && cs[i + 1..].iter().take(h).filter(|&&x| x == '#').count() == h
+                    && i + h < cs.len()
+                {
+                    *st = Str::Code;
+                    out.push('"');
+                    for _ in 0..h {
+                        out.push('#');
+                    }
+                    i += h;
+                } else {
+                    out.push(' ');
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether the last base-conflict verdict for a task (`prev`: head and findings) is the same one
+/// again: the same head with the same findings, so a develop round changed nothing.
+pub fn unchanged_repeat(prev: Option<(&str, &[String])>, head: &str, now: &[String]) -> bool {
+    !now.is_empty() && prev.is_some_and(|(h, f)| h == head && f == now)
+}
+
 /// The names of the structs `lines` declare (`struct Name`, any visibility or shape).
 fn declared_structs(lines: &[(usize, bool, &str)]) -> BTreeSet<String> {
     lines
@@ -342,9 +474,10 @@ pub fn scan_literals(
 ) -> Vec<Site> {
     let mut text = String::new();
     let mut starts = vec![];
+    let mut st = Str::Code;
     for (_, _, l) in lines {
         starts.push(text.len());
-        text.push_str(code(l));
+        text.push_str(&blank_strings(code(l), &mut st));
         text.push('\n');
     }
     let declared = declared_structs(lines);
@@ -373,11 +506,12 @@ pub fn scan_literals(
             continue;
         }
         let before = text[..i].trim_end();
-        let prev_word = before
+        let head = strip_path(before);
+        let prev_word = head
             .rsplit(|c: char| !is_ident(c))
             .next()
             .unwrap_or_default();
-        if NOT_A_LITERAL.contains(&prev_word) || before.ends_with("->") || before.ends_with('>') {
+        if NOT_A_LITERAL.contains(&prev_word) || head.ends_with("->") || head.ends_with('>') {
             i = j;
             continue;
         }

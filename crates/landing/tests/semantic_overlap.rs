@@ -221,3 +221,42 @@ fn a_function_a_task_adds_is_not_a_parameter_change() {
     ));
     assert!(a.fns.is_empty());
 }
+
+#[test]
+fn a_return_type_with_a_path_is_not_a_site() {
+    let text = "fn f() -> a::b::S {\n    todo!()\n}\nfn g() -> a::Map<K, V>::S {\n}\nimpl Drop for a::b::S {\n}\n";
+    assert!(sites("b.rs", text, "S").is_empty());
+}
+
+#[test]
+fn a_path_qualified_literal_is_still_a_site() {
+    let text = "fn f() {\n    let x = a::b::S { f: 1 };\n}\n";
+    assert_eq!(sites("b.rs", text, "S").len(), 1);
+}
+
+#[test]
+fn a_struct_name_inside_a_string_literal_is_not_a_site() {
+    let text = "fn f() {\n    let m = format!(\"S {x} is\");\n    let r = r#\"S {x}\"#;\n    let q = '\"';\n    let k = \"a \\\" S {y}\";\n    let s = S { f: 1 };\n}\n";
+    let found = sites("b.rs", text, "S");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].line, 6);
+}
+
+#[test]
+fn a_string_across_lines_hides_its_names() {
+    let text = "fn f() {\n    let m = \"first\n S {x}\n\";\n    let s = S { f: 1 };\n}\n";
+    let found = sites("b.rs", text, "S");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].line, 5);
+}
+
+#[test]
+fn unchanged_repeat_is_the_same_head_with_the_same_findings() {
+    use mason_landing::semantic::unchanged_repeat;
+    let f = vec!["a".to_string()];
+    assert!(unchanged_repeat(Some(("h", &f)), "h", &f));
+    assert!(!unchanged_repeat(Some(("h", &f)), "g", &f));
+    assert!(!unchanged_repeat(Some(("h", &f)), "h", &["b".to_string()]));
+    assert!(!unchanged_repeat(None, "h", &f));
+    assert!(!unchanged_repeat(Some(("h", &[])), "h", &[]));
+}
