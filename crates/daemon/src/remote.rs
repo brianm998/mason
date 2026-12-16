@@ -10284,6 +10284,7 @@ mod tests {
     fn dispatched_record(dir: &Path, name: &str, shards: u32) -> PathBuf {
         let rec = dir.join("77").join(format!("{name}.remote"));
         State {
+            sha: "abc123".into(),
             dispatched: true,
             runs_on: "ubuntu-latest".into(),
             shards: (1..=shards).collect(),
