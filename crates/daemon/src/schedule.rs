@@ -168,7 +168,16 @@ pub const KINDS: [&str; 9] = [
 ];
 
 /// The keys a `kind = "release"` schedule takes.
-const RELEASE_KEYS: [&str; 6] = ["kind", "train", "at", "when_drained", "settle", "min_gap"];
+const RELEASE_KEYS: [&str; 8] = [
+    "kind",
+    "train",
+    "at",
+    "when_drained",
+    "settle",
+    "min_gap",
+    "every_days",
+    "enabled",
+];
 
 /// The keys a `kind = "command"` schedule takes.
 const COMMAND_KEYS: [&str; 10] = [
@@ -484,6 +493,21 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         .as_bool()
                         .ok_or_else(|| format!("{at} `when_drained` must be true or false"))?
                 }
+                "enabled" => {
+                    rel_keys.push(k);
+                    rel.settings.enabled = v
+                        .as_bool()
+                        .ok_or_else(|| format!("{at} `enabled` must be true or false"))?
+                }
+                "every_days" => {
+                    rel_keys.push(k);
+                    rel.settings.every_days = v
+                        .as_integer()
+                        .filter(|n| (1..=14).contains(n))
+                        .ok_or_else(|| {
+                            format!("{at} `every_days` must be a whole number from 1 to 14")
+                        })? as u32;
+                }
                 "settle" | "min_gap" => {
                     rel_keys.push(k);
                     let ms = mason_core::introspect::parse_every(&s()?)
@@ -538,9 +562,12 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                 return Err(format!("{at} `{k}` is not a key of kind = \"release\""));
             }
             rel.settings.nightly_at = ci.at;
-            if rel.settings.nightly_at.is_none() && !rel.settings.when_drained {
+            if rel.settings.enabled
+                && rel.settings.nightly_at.is_none()
+                && !rel.settings.when_drained
+            {
                 return Err(format!(
-                    "{at} is a release schedule and needs `at = \"02:30\"` or `when_drained = true`"
+                    "{at} is a release schedule and needs `at = \"02:30\"`, `when_drained = true` or `enabled = false`"
                 ));
             }
             // A daily row: the once-a-night stamp lives in its last run.
@@ -1119,9 +1146,22 @@ min_gap = "3h"
             "[schedule.x]\nkind = \"release\"\nat = \"01:00\"\nevery = \"1h\"\n",
             "[schedule.x]\nkind = \"release\"\nat = \"01:00\"\npublish = true\n",
             "[schedule.x]\nkind = \"base-health\"\nevery = \"daily\"\nwhen_drained = true\n",
+            "[schedule.x]\nkind = \"release\"\nat = \"01:00\"\nevery_days = 0\n",
+            "[schedule.x]\nkind = \"release\"\nat = \"01:00\"\nevery_days = 15\n",
+            "[schedule.x]\nkind = \"release\"\nenabled = \"no\"\n",
         ] {
             assert!(parse("p", &bad.parse().unwrap()).is_err(), "{bad}");
         }
+        let doc: DocumentMut = "[schedule.x]\nkind = \"release\"\nenabled = false\n"
+            .parse()
+            .unwrap();
+        let r = parse("p", &doc).unwrap()[0].release.clone().unwrap();
+        assert!(!r.settings.enabled);
+        let doc: DocumentMut = "[schedule.x]\nkind = \"release\"\nat = \"03:30\"\nevery_days = 2\n"
+            .parse()
+            .unwrap();
+        let r = parse("p", &doc).unwrap()[0].release.clone().unwrap();
+        assert!(r.settings.enabled && r.settings.every_days == 2);
     }
 
     #[test]

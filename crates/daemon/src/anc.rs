@@ -19,24 +19,89 @@ use std::sync::{Arc, Mutex};
 type Key = [u8; 20];
 
 /// How many tips keep their ancestor set (about a megabyte each in a repository of tens of
-/// thousands of commits).
-const KEEP: usize = 48;
+/// thousands of commits, so up to roughly 128 MB).
+const KEEP: usize = 128;
 
-/// Answers kept for ever (ancestry never changes), per (repo, ancestor, tip). Cleared whole
-/// when full: a sweep refills what it needs.
-const MEMO_MAX: usize = 200_000;
+/// Answers kept per generation (ancestry never changes), per (repo, ancestor, tip). When the
+/// current generation is full it becomes the old one and the old one is dropped, so a sweep
+/// over more pairs than one generation holds still finds most of what it asked last time
+/// (an old hit moves back to the current generation). An entry is about 64 bytes, so the two
+/// generations take at most about 40 MB.
+const MEMO_MAX: usize = 300_000;
 
 /// Most earlier tips tried as the base of a new tip's set before listing its whole history.
-const BASE_TRIES: usize = 6;
+const BASE_TRIES: usize = 3;
 
-type MemoKey = (PathBuf, Key, Key);
+/// Repository paths by small id, so a memo key is two commit names and a `u16`.
+static REPOS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn repo_id(repo: &Path) -> Option<u16> {
+    let mut r = REPOS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = r.iter().position(|p| p == repo) {
+        return Some(i as u16);
+    }
+    if r.len() >= u16::MAX as usize {
+        return None;
+    }
+    r.push(repo.to_path_buf());
+    Some((r.len() - 1) as u16)
+}
+
+type MemoKey = (u16, Key, Key);
+
+/// A map in two generations: lookups see both, inserts go to the current one.
+struct Gens<K, V> {
+    cur: HashMap<K, V>,
+    old: HashMap<K, V>,
+    max: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: Copy> Gens<K, V> {
+    fn new(max: usize) -> Self {
+        Gens {
+            cur: HashMap::new(),
+            old: HashMap::new(),
+            max,
+        }
+    }
+
+    fn get(&mut self, k: &K) -> Option<V> {
+        if let Some(v) = self.cur.get(k) {
+            return Some(*v);
+        }
+        let v = *self.old.get(k)?;
+        self.put(k.clone(), v);
+        Some(v)
+    }
+
+    fn put(&mut self, k: K, v: V) {
+        if self.cur.len() >= self.max {
+            self.old = std::mem::take(&mut self.cur);
+        }
+        self.cur.insert(k, v);
+    }
+}
 
 /// Answers that cannot change: `true` always; `false` only when the ancestor commit exists
 /// (a commit git lacks today may arrive later).
-static MEMO: Mutex<Option<HashMap<MemoKey, bool>>> = Mutex::new(None);
+static MEMO: Mutex<Option<Gens<MemoKey, bool>>> = Mutex::new(None);
 
 /// Commits known to exist, per repo, so a `false` answer about them can be kept.
-static EXISTS: Mutex<Option<HashSet<(PathBuf, Key)>>> = Mutex::new(None);
+static EXISTS: Mutex<Option<Gens<(u16, Key), ()>>> = Mutex::new(None);
+
+fn memo_get(k: &MemoKey) -> Option<bool> {
+    MEMO.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.get(k))
+}
+
+fn memo_put(k: MemoKey, v: bool) {
+    MEMO.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(|| Gens::new(MEMO_MAX))
+        .put(k, v);
+}
 
 // Git processes started here (read by tests); per thread, so tests running side by side do
 // not count each other's git.
@@ -82,40 +147,35 @@ pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
     let (Some(ka), Some(kb)) = (key(a), key(b)) else {
         return git_is_ancestor(repo, a, b);
     };
-    let mk = (repo.to_path_buf(), ka, kb);
-    if let Some(v) = MEMO
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&mk))
-    {
-        return *v;
+    let rid = repo_id(repo);
+    let mk = rid.map(|r| (r, ka, kb));
+    if let Some(v) = mk.as_ref().and_then(memo_get) {
+        return v;
     }
     let Some(set) = ancestors(repo, b) else {
         return git_is_ancestor(repo, a, b);
     };
     let ans = set.contains(&ka);
-    if ans || commit_exists(repo, a, ka) {
-        let mut m = MEMO.lock().unwrap_or_else(|e| e.into_inner());
-        let m = m.get_or_insert_with(HashMap::new);
-        if m.len() >= MEMO_MAX {
-            m.clear();
+    if let Some(mk) = mk {
+        if ans || commit_exists(repo, rid, a, ka) {
+            memo_put(mk, ans);
         }
-        m.insert(mk, ans);
     }
     ans
 }
 
 /// Whether `a` is a commit this repository has (kept once known).
-fn commit_exists(repo: &Path, a: &str, ka: Key) -> bool {
-    let id = (repo.to_path_buf(), ka);
-    if EXISTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|s| s.contains(&id))
-    {
-        return true;
+fn commit_exists(repo: &Path, rid: Option<u16>, a: &str, ka: Key) -> bool {
+    let id = rid.map(|r| (r, ka));
+    if let Some(id) = &id {
+        if EXISTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .is_some_and(|s| s.get(id).is_some())
+        {
+            return true;
+        }
     }
     let held = CACHE
         .lock()
@@ -125,12 +185,13 @@ fn commit_exists(repo: &Path, a: &str, ka: Key) -> bool {
     if !held && git_run(repo, &["cat-file", "-e", &format!("{a}^{{commit}}")]).is_err() {
         return false;
     }
-    let mut ex = EXISTS.lock().unwrap_or_else(|e| e.into_inner());
-    let ex = ex.get_or_insert_with(HashSet::new);
-    if ex.len() >= MEMO_MAX {
-        ex.clear();
+    if let Some(id) = id {
+        EXISTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| Gens::new(MEMO_MAX))
+            .put(id, ());
     }
-    ex.insert(id);
     true
 }
 
@@ -167,8 +228,26 @@ fn ancestors(repo: &Path, tip: &str) -> Option<Arc<HashSet<Key>>> {
     // The nearest earlier tip this one descends from: list just what is new. Otherwise list
     // the whole history.
     let mut base = None;
+    let rid = repo_id(repo);
+    let kt = key(&tip)?;
     for (old, old_set) in cands.into_iter().take(BASE_TRIES) {
-        if git_is_ancestor(repo, &old, &tip) {
+        // An answer already kept (both commits exist: `old` has a set, `tip` is being listed)
+        // saves the git call; a new one is kept for the next time.
+        let mk = rid.zip(key(&old)).map(|(r, ko)| (r, ko, kt));
+        let known = mk.as_ref().and_then(memo_get);
+        let yes = match known {
+            Some(v) => v,
+            None => {
+                let v = git_is_ancestor(repo, &old, &tip);
+                if let Some(mk) = mk {
+                    if v {
+                        memo_put(mk, true);
+                    }
+                }
+                v
+            }
+        };
+        if yes {
             base = Some((old, old_set));
             break;
         }
@@ -379,5 +458,68 @@ mod tests {
         assert_eq!(set.len(), 3);
         assert!(git_calls() > before);
         assert!(set.contains(&key(&a).unwrap()) && set.contains(&key(&b).unwrap()));
+    }
+
+    #[test]
+    fn two_generations_keep_the_recent_half_and_promote_old_hits() {
+        let mut g: Gens<u32, bool> = Gens::new(3);
+        for k in 0..3 {
+            g.put(k, true);
+        }
+        g.put(3, false); // 0..3 become the old generation
+        assert_eq!(g.get(&1), Some(true)); // old hit, promoted
+        assert_eq!(g.get(&3), Some(false));
+        assert_eq!(g.get(&9), None);
+        g.put(4, true);
+        g.put(5, true); // the current generation fills and rotates: 3, 1, 4 are now old
+        assert_eq!(g.get(&1), Some(true));
+        assert_eq!(g.get(&0), None, "two rotations later it is gone");
+    }
+
+    #[test]
+    fn a_second_pass_over_more_pairs_than_the_old_cap_starts_no_git() {
+        let t = repo();
+        // 520 commits in a line by fast-import (one git process).
+        let n = 520usize;
+        let mut stream = String::new();
+        for i in 0..n {
+            stream.push_str(&format!(
+                "commit refs/heads/main\nmark :{}\ncommitter t <t@t> {} +0000\ndata 1\nx\n",
+                i + 1,
+                i + 1
+            ));
+            if i > 0 {
+                stream.push_str(&format!("from :{i}\n"));
+            }
+            stream.push('\n');
+        }
+        let mut child = Command::new("git")
+            .current_dir(t.path())
+            .args(["fast-import", "--quiet"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), stream.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+        let shas: Vec<String> = g(t.path(), &["rev-list", "--reverse", "main"])
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(shas.len(), n);
+        assert!(n * n > 200_000);
+        let pass = |t: &Path| -> usize {
+            let mut yes = 0;
+            for tip in &shas {
+                for a in &shas {
+                    yes += usize::from(is_ancestor(t, a, tip));
+                }
+            }
+            yes
+        };
+        let first = pass(t.path());
+        assert_eq!(first, n * (n + 1) / 2);
+        let before = git_calls();
+        assert_eq!(pass(t.path()), first);
+        assert_eq!(git_calls(), before, "second pass started git");
     }
 }

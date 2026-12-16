@@ -6,9 +6,14 @@ import SwiftUI
 import AppKit
 #endif
 
-private struct ScrollMetrics: Equatable {
+struct ScrollMetrics: Equatable {
     var offset: CGFloat = 0
     var height: CGFloat = 0
+
+    func heightChange(from stored: CGFloat) -> CGFloat? {
+        let points = height.rounded()
+        return points == stored ? nil : points
+    }
 }
 
 #if canImport(AppKit)
@@ -54,6 +59,11 @@ private struct ScrollProbe: NSViewRepresentable {
         DispatchQueue.main.async { h.attach(v) }
     }
 }
+#else
+/// Only the delayed restore reads this. Updating it must not invalidate the page.
+private final class ScrollHandle {
+    var offset: CGFloat = 0
+}
 #endif
 
 private struct RestoreKey: Equatable { var ready: Bool; var tall: Bool }
@@ -75,10 +85,8 @@ struct RestoringScroll<Content: View>: View {
 
     @State private var target: Double
     @State private var settled: Bool
-    @State private var metrics = ScrollMetrics()
-    #if canImport(AppKit)
+    @State private var contentHeight: CGFloat = 0
     @State private var handle = ScrollHandle()
-    #endif
 
     private static var space: String { "mason.scroll" }
     private static var marker: String { "mason.scroll.restore" }
@@ -100,16 +108,20 @@ struct RestoringScroll<Content: View>: View {
                     .background(ScrollProbe(handle: handle))
                     #endif
                     .background(GeometryReader { g in
+                        #if canImport(AppKit)
+                        Color.clear.preference(key: ScrollMetricsKey.self, value: ScrollMetrics(height: g.size.height))
+                        #else
                         Color.clear.preference(
                             key: ScrollMetricsKey.self,
                             value: ScrollMetrics(offset: -g.frame(in: .named(Self.space)).minY, height: g.size.height))
+                        #endif
                     })
                     .overlay(alignment: .topLeading) {
                         if !settled {
                             // Where the page should open: scrolling to this marker, which sits
                             // `target` down the content (under a spacer), puts the top of the view there.
                             VStack(spacing: 0) {
-                                Color.clear.frame(width: 1, height: max(0, min(CGFloat(target), metrics.height - 1)))
+                                Color.clear.frame(width: 1, height: max(0, min(CGFloat(target), contentHeight - 1)))
                                 Color.clear.frame(width: 1, height: 1).id(Self.marker)
                             }
                         }
@@ -124,12 +136,13 @@ struct RestoringScroll<Content: View>: View {
             }
             #endif
             .onPreferenceChange(ScrollMetricsKey.self) { m in
-                metrics = m
+                if let height = m.heightChange(from: contentHeight) { contentHeight = height }
                 #if !canImport(AppKit)
+                handle.offset = m.offset
                 if settled || m.offset >= 1 { model.reportScroll(Double(m.offset)) }
                 #endif
             }
-            .task(id: RestoreKey(ready: ready, tall: metrics.height > CGFloat(target))) {
+            .task(id: RestoreKey(ready: ready, tall: contentHeight > CGFloat(target))) {
                 guard ready, !settled else { return }
                 // Let the content lay out, then put the page back unless the owner has scrolled.
                 try? await Task.sleep(nanoseconds: 60_000_000)
@@ -144,8 +157,8 @@ struct RestoringScroll<Content: View>: View {
                 if handle.offset < 1 { handle.scroll(to: CGFloat(target)) }
                 let reached = handle.maxOffset >= CGFloat(target) - 1 || handle.offset >= 1
                 #else
-                if metrics.offset < 1 { proxy.scrollTo(Self.marker, anchor: .top) }
-                let reached = metrics.height > CGFloat(target) || metrics.offset >= 1
+                if handle.offset < 1 { proxy.scrollTo(Self.marker, anchor: .top) }
+                let reached = contentHeight > CGFloat(target) || handle.offset >= 1
                 #endif
                 // Content still shorter than the target: data may yet arrive, so stay unsettled
                 // and restore again when it has grown.

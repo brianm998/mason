@@ -15,6 +15,7 @@
 //! code task, or an owner-action task, through the path `mason task add` uses and under selfguard's
 //! filing rules), `setup_progress` (the Releases card's progress) and the read-only state tools.
 
+use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{ContractHandle, NoChecks, SETUP_STEPS};
 use mason_adapter_api::StepKind;
@@ -243,7 +244,10 @@ pub fn contract(d: &Arc<Daemon>, id: u64, turns: u32) -> Option<ContractHandle> 
         }
     }));
     contract
-        .serve(&d.cfg.sockets_dir().join(format!("setup{id}x{turns}.sock")))
+        .serve_session(
+            d,
+            &d.cfg.sockets_dir().join(format!("setup{id}x{turns}.sock")),
+        )
         .ok()?;
     Some(contract)
 }

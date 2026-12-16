@@ -998,7 +998,7 @@ pub fn cut_off_cards(
 ) -> Vec<(String, String, String)> {
     let rows: Vec<&mason_store::FullTestRow> = rows
         .iter()
-        .filter(|r| r.finished_ms != 0 && !r.note.contains("cancelled"))
+        .filter(|r| r.finished_ms != 0 && !r.note.starts_with("cancelled"))
         .collect();
     let Some(last) = rows.first() else {
         return vec![];
