@@ -57,7 +57,9 @@ pub const EXCLUSIVE: &str = "exclusive";
 /// # Line order is fixed (#1273): priority, then when the task first started. `priority_first`
 /// # and `max_wait_s` are still read and ignored, so an older file loads.
 /// unblock_credit_s = 1800  # a task that queued tasks wait on ranks as if it started this much
-///                          # earlier (flat, whatever the number of dependents; 0: off)
+///                          # earlier (flat, whatever the number of dependents; 0: off).
+///                          # Running tasks' requests only: admission of a queued task
+///                          # orders by priority, then dependent count, then age
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceCfg {
