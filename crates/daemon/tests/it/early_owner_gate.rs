@@ -30,7 +30,7 @@ fn fixture() -> Fx {
     let cmd = format!("touch {p}/started; while [ ! -f {p}/go ]; do sleep 0.1; done");
     let w = world_full(
         "mode = \"direct\"\nwindow = \"0s\"\n",
-        &|_| "[self]\nholds = \"owner\"\n".to_string(),
+        &|_| "[self]\nholds = \"owner\"\nreview = \"owner\"\n".to_string(),
         &[(GATE, "// the verdict\n"), ("docs/notes.md", "notes\n")],
         &cmd,
         true,

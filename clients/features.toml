@@ -277,6 +277,15 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 platform_reason = "Owner decision pending (multi-machine nodes plan, phase 4): the Mac monitor comes first; the Compose desktop monitor gets it when the owner asks for it"
 
+[feature.home-node-limits]
+description = "A node's host card on Home carries, in its upper-right corner, the jobs running out of the limit ('2 of 2') and a menu that changes the limit and the CPU and swap ceilings; this Mac's and GitHub's cards have none"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+platform_reason = "Owner decision pending: the Mac monitor comes first; the Compose desktop monitor gets it when the owner asks for it"
+
 [feature.syspolicyd-gate]
 description = "Home's Compilation section and the Health page's CPU line show macOS's syspolicyd CPU use and the limit that holds further compiles ('syspolicyd 640% — holding compiles over 300%'); the daemon alerts when it has held compiles for 30 minutes"
 swift = "done"
@@ -466,10 +475,9 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.github-links]
 description = "Every live GitHub run of a landing batch or a task has a clickable link: suites, CI (also while queued), PRs, and the runners page while a run waits for a runner unit; task cards carry a GitHub chip"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
-platform_reason = "The Compose task follows this Swift one (stage 2835)"
 android_reason = "Not in the Android phone app yet: it has no landing batch or task card screens for it"
 
 [feature.landing-batch-size]
@@ -481,6 +489,13 @@ android = "done"
 
 [feature.landing-land-now]
 description = "A Land now button on each landing item and each running batch (Home's landing queue, the Landing page and the Landing stage view, which also has Land now for all: one land_now_batch per running batch, one land_now per other queued task), on owner devices where the daemon offers land_now: a one-line confirm, then the pending states; the batch lands past its remaining tests, which run on the base after the merge as debts"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
+[feature.landing-close-window]
+description = "A Close window button on the Landing page's next planned group while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -1008,6 +1023,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.https-remote-to-ssh]
+description = "A banner of kind git_credentials (an https remote with no working credential) has no 'Choose SSH key…'; when the daemon sets its action_label ('Use SSH instead…', GitHub https remotes only) the owner gets that button: it POSTs /projects/<p>/ssh-remote, which switches the remote to the scp form, then opens the key sheet"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+platform_reason = "The phone and iPad apps do not have the key sheet's owner actions on the notification bar yet"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
 [feature.mascot-state-illustration]
 description = "The task page shows the ticket's state as a 96 pt illustration (scaled with text zoom) left of the title block, chosen by the daemon's state and changing with it; the phone task screen shows it with the state name at the top; decorative, nothing for an unknown state"
 swift = "done"
@@ -1122,8 +1146,8 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.settings-in-flight-cap]
 description = "Settings has a Work in progress section after Where runs go: a stepper for the project's in-flight cap (max_in_flight, 1 to 200) and a No cap switch, saved through POST /projects/{name}/settings, and a line with the tasks taking a slot now (not those landing or waiting for the owner) and the queued tasks the cap holds, from the settings answer's in_flight object. A queued task held by the cap links from its task page to this section (#2839)"
 swift = "done"
-compose = "todo"
-platform_reason = "Compose follows in its own task: the Swift monitor gets the section first"
+compose = "done"
+platform_reason = "Android has no Settings page yet (stage 469), so the section is on the desktop clients only"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
@@ -1147,11 +1171,10 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.home-hosts]
 description = "Home's Hosts section: one card per host (this Mac, each node, GitHub) in the Landing page's project-card style, with its status line muted and a task card for each task running on it now (grouped by task, oldest run first; the card lists that task's runs there with their state and duration and an 'open on GitHub' link); a small plain card for a run no task owns; 'idle' for a host with none; cards stacked full width at size M on a phone. The task page has a 'Running on' line (#1156)"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
-platform_reason = "Swift monitor first (#1156 scopes the Compose client out); the Compose desktop monitor gets it when the owner asks for it"
 
 [feature.runner-limit]
 description = "Home's Compilation section shows the GitHub runner pools (gha, gha-macos): in use, the limit with minus and plus (kept between 0 and the account ceiling, sent as SetLimit), MASON's share and other workflows', the ceiling and the number waiting; at 0 it says no check goes to GitHub; a refusal shows the daemon's reason"
@@ -1292,6 +1315,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.task-graph-board]
+description = "Task graph board layout for large graphs: dependency clusters and per-project pools as labelled strips, and an Auto / Timeline / Board layout picker (Subscribe.graph_layout, TaskGraphView.groups)"
+swift = "done"
+ios = "done"
+compose = "todo"
+android = "todo"
+platform_reason = "The Compose desktop task (#2757) follows the Swift monitor's look"
+android_reason = "The Android task (#2758) follows the Compose desktop one"
+
 [feature.task-graph-card-fit]
 description = "Task graph cards: the project after the key on every card, fixed gaps between cards, padding under the bar, two-way scrolling with the controls always visible"
 swift = "done"
@@ -1351,9 +1383,9 @@ android_phone = "phone.agent-sessions"
 
 [feature.new-project-design]
 description = "The New Project start screen asks \"How do you want to start?\": Design it now and start building (the default) or Just create a skeleton. Design shows a large multi-line description editor (at least 12 lines, grows with the window, hint \"Describe the problem, how you want to solve it, and any open questions\", Start disabled while empty, Load from file… fills it from a text or Markdown file); skeleton has no description field. In design mode the right column has a Specification section (Draft / Ready for your review / Approved / Stuck; the checker's problems while a draft; the proposed STARTUP.md rendered as Markdown in a scrollable box with Approve spec; the agent's reason in the attention colour when stuck), Fall back to skeleton and Cancel project (each with a confirmation), Create says \"Approve the specification first\" until the spec is approved, and the Starter tasks section is hidden. After Create a Plan section shows \"Planning from STARTUP.md…\" with a link to the planning chat, then the filed tasks grouped by milestone with each task's state and \"Milestone 1: N of M landed\", or the failure reason with Retry planning"
-platform_reason = "Swift monitor first; the Compose desktop design mode is the Compose task that follows it. The phone and iPad apps have no New Project window"
+platform_reason = "The New Project window is a desktop window: the Swift monitor and the Compose desktop app have it. The phone and iPad apps have no New Project window"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "difference"
 ios_ipad = "ipad.agent-sessions"
 ios_iphone = "phone.agent-sessions"

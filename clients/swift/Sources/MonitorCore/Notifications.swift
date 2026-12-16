@@ -218,6 +218,11 @@ extension MonitorModel {
             case "push_auth":
                 rows.append(NotificationRow(key: key, kind: .push, uiID: "push-auth:\(Self.pushAuthProject(b))", text: b.text,
                     button: canAct ? "Choose SSH key…" : nil, icon: icon, daemonKind: b.kind, bannerIndex: i, collapsed: [], issue: nil, clientID: nil))
+            case "git_credentials":
+                // An https remote with no credentials: no SSH key helps it. A GitHub remote can
+                // be switched to SSH (the daemon sets the label only then); owner monitors only.
+                rows.append(NotificationRow(key: key, kind: .banner, uiID: "git-credentials:\(Self.pushAuthProject(b))", text: b.text,
+                    button: canAct && !b.actionLabel.isEmpty ? b.actionLabel : nil, icon: icon, daemonKind: b.kind, bannerIndex: i, collapsed: [], issue: nil, clientID: nil))
             case "health":
                 rows.append(NotificationRow(key: key, kind: .health, uiID: "health-session:\(b.session)", text: b.text,
                     button: "Open session", icon: icon, daemonKind: b.kind, bannerIndex: i, collapsed: [], issue: nil, clientID: nil))

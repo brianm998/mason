@@ -441,6 +441,12 @@ fun BannersView(model: MonitorModel) {
                 updateRow(model, b.text, if (model.canAct) "Choose SSH key…" else null, "push-auth:$project", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {
                     model.chooseSshKey(project)
                 }
+            } else if (b.kind == "git_credentials") {
+                // An https remote has no key to choose; a GitHub one can switch to SSH (owner only).
+                val project = MonitorModel.pushAuthProject(b)
+                updateRow(model, b.text, model.gitCredentialsButton(b), "git-credentials:$project", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {
+                    model.useSshInstead(project)
+                }
             } else if (b.kind == "health") {
                 // The pipeline's health session needs the owner: the button opens its dialog.
                 updateRow(model, b.text, "Open session", "health-session:${b.session}", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {

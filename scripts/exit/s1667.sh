@@ -25,7 +25,7 @@ for t in \
   out=$(cargo test -q -p mason-daemon --lib -- --exact "$t" 2>&1) || { echo "$out" >&2; echo "FAILED: $t" >&2; exit 1; }
   echo "$out" | grep -q '1 passed' || { echo "$out" >&2; echo "FAILED: $t did not run" >&2; exit 1; }
 done
-cargo build -q -p mason-daemon --bin masond
+cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond
 root=$(mktemp -d /tmp/mason-s1667.XXXXXX)
 trap 'rm -rf "$root"' EXIT
 target/debug/masond exitcov-request --data-dir "$root" | grep -q 'asked for an exit-script coverage map' || { echo "FAILED: no request was made" >&2; exit 1; }

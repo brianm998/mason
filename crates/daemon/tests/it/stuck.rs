@@ -74,8 +74,8 @@ fn a_full_disk_is_shown_in_status_resources_and_notify_and_clears_with_room() {
     let mut m = s.masond(
         &[],
         &[
-            ("MASON_DISK_FILE", disk.to_str().unwrap()),
-            ("MASON_DISK_EVERY_MS", "50"),
+            ("TEST_CONFIG:disk_file", disk.to_str().unwrap()),
+            ("TEST_CONFIG:disk_every_ms", "50"),
         ],
     );
     s.wait_daemon(&mut m);

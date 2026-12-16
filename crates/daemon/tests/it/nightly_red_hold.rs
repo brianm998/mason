@@ -55,7 +55,7 @@ fn queued(w: &W, priority: Priority) -> Task {
 fn a_red_nightly_holds_normal_tasks_and_a_green_one_releases_them() {
     let w = world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
-        &|_| "[self]\nholds = \"owner\"\n".to_string(),
+        &|_| "[self]\nholds = \"owner\"\nreview = \"owner\"\n".to_string(),
         &[("docs/notes.md", "notes\n")],
     );
     let now = mason_daemon::daemon::now_ms();
@@ -87,7 +87,7 @@ fn a_red_nightly_holds_normal_tasks_and_a_green_one_releases_them() {
 fn a_green_full_test_of_another_trigger_releases_a_red_nightly() {
     let w = world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
-        &|_| "[self]\nholds = \"owner\"\n".to_string(),
+        &|_| "[self]\nholds = \"owner\"\nreview = \"owner\"\n".to_string(),
         &[("docs/notes.md", "notes\n")],
     );
     let now = mason_daemon::daemon::now_ms();

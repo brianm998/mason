@@ -40,7 +40,7 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
         // or a stale one left in a restored cache.
         let target_root = target.parent().unwrap();
         let ok = std::process::Command::new(cargo)
-            .args(["build", "-q", "-p", package, "--bin", name])
+            .args(bin_build_args(package, name))
             .arg("--target-dir")
             .arg(target_root)
             // The suite's runner gives this process RUSTC_BOOTSTRAP=1 for `--report-time`
@@ -55,6 +55,21 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
         report_phase(&format!("bin:{name}"), started.elapsed().as_millis());
     }
     target.join(name)
+}
+
+/// The `cargo` arguments that build `name` of `package` for [`bin`]. A daemon binary is built
+/// with the `test-config` feature, as the test build's own `masond` is: both land on the same
+/// `target/debug/masond`, and one built without it would read the machine's real CPU and disk
+/// for every daemon started after it, so the gates hold and the tests wait on them.
+pub fn bin_build_args(package: &str, name: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["build", "-q", "-p", package, "--bin", name]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if package == "mason-daemon" {
+        args.extend(["--features".to_string(), "test-config".to_string()]);
+    }
+    args
 }
 
 /// The phases a [`Scratch`] world reports, in the order `Scratch::new` runs them.
@@ -1308,10 +1323,21 @@ impl Scratch {
         // Tests never read the machine's real load, and never run a sampler per daemon.
         let cpu = self.root.path().join("cpu-for-masond");
         let _ = std::fs::write(&cpu, "0\n");
-        cmd.env("MASON_CPU_FILE", &cpu);
         let disk = self.root.path().join("disk-for-masond");
         let _ = std::fs::write(&disk, "1000\n");
-        cmd.env("MASON_DISK_FILE", &disk);
+        // The daemon's gate readings come from the test config, a file the `test-config` build
+        // reads. A test overrides a key with an `env` entry named `TEST_CONFIG:<key>`.
+        let mut lines = format!("cpu_file={}\ndisk_file={}\n", cpu.display(), disk.display());
+        for (k, v) in env {
+            if let Some(key) = k.strip_prefix("TEST_CONFIG:") {
+                lines.push_str(&format!("{key}={v}\n"));
+            }
+        }
+        static CONFIGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = CONFIGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let config_file = self.root.path().join(format!("test-config-for-masond-{n}"));
+        let _ = std::fs::write(&config_file, lines);
+        cmd.env("MASON_TEST_CONFIG", &config_file);
         // See [`STEP_ENV`].
         for k in STEP_ENV {
             cmd.env_remove(k);
@@ -1601,6 +1627,23 @@ pub fn crash_sampled(key: &str) -> bool {
         );
     }
     yes
+}
+
+#[cfg(test)]
+mod bin_build_tests {
+    use super::bin_build_args;
+
+    #[test]
+    fn a_daemon_binary_is_built_with_the_test_config_and_others_without() {
+        let d = bin_build_args("mason-daemon", "masond");
+        assert!(d.windows(2).any(|w| w == ["--features", "test-config"]));
+        let a = bin_build_args("mason-adapters", "mason-mcp");
+        assert!(!a.iter().any(|x| x == "--features"));
+        assert_eq!(
+            a,
+            ["build", "-q", "-p", "mason-adapters", "--bin", "mason-mcp"]
+        );
+    }
 }
 
 #[cfg(test)]

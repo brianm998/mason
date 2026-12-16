@@ -135,6 +135,7 @@ pub fn event_kind(e: &AgentEvent) -> &'static str {
         AgentEvent::CacheTurn { .. } => "cache_turn",
         AgentEvent::Compacted { .. } => "compacted",
         AgentEvent::EffortRetry { .. } => "effort_retry",
+        AgentEvent::Warning(_) => "warning",
         AgentEvent::Finished(_) => "finished",
     }
 }

@@ -122,7 +122,7 @@ public struct SpokenRow: Equatable, Sendable {
 @MainActor
 public final class Announcer {
     /// What makes the noise. The app replaces the silent default with a real one.
-    public var sink: SpeechSink
+    public var sink: SpeechSink { didSet { voiceCache = nil } }
     public var settings: SpeechSettings { didSet { save() } }
     /// Mute is the user's; the announcer only obeys it. It silences sound and speech and nothing else.
     public var isMuted: () -> Bool
@@ -328,7 +328,8 @@ public final class Announcer {
     public func availableVoices() -> [String] {
         if let v = voiceCache { return v }
         let v = sink.voices()
-        voiceCache = v
+        // An empty list can mean the observable OS list is still loading.
+        if !v.isEmpty { voiceCache = v }
         return v
     }
     private var voiceCache: [String]?

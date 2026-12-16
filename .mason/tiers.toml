@@ -1,0 +1,538 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# MASON critical-path tiers (owner-edited; see docs/self-hosting.md and docs/decisions/2695-*.md).
+# A tier is what goes wrong if the code breaks and nobody notices for a day:
+#   C0 integrity: durable state is lost or unverified code lands (store, landing, verdicts, selection, trust, update).
+#   C1 flow: work stalls or is misrouted, visibly (scheduler, placement, remote, providers).
+#   C2 features: owner-facing features that no verdict reads. A path no rule matches is C2.
+#   C3 presentation: views and text; no decision reads it.
+# First matching rule wins; a `path::fn` entry (fn may use *) is checked before the file rules.
+# Nothing reads this file for a verdict; `mason tiers why <path[::fn]>` explains one decision.
+
+# function overrides inside C1 files (the submit gate lives in jobs.rs)
+[[rule]]
+tier = "C0"
+paths = ["crates/daemon/src/jobs.rs::change_validator", "crates/daemon/src/jobs.rs::submit_gated"]
+reason = "protected paths, weakening scan, markers, secrets on submit_change"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/daemon/src/jobs.rs::markers_refusal", "crates/daemon/src/jobs.rs::content_refusal"]
+reason = "same gate"
+
+
+# C3 carve-outs that sit inside C0/C1 areas
+[[rule]]
+tier = "C3"
+paths = ["crates/daemon/src/batch_red_tests.rs", "crates/daemon/src/github_links.rs", "crates/daemon/src/takeover_cost.rs"]
+reason = "docs: \"No landing verdict reads these\" / \"Display only\" / report"
+
+[[rule]]
+tier = "C3"
+paths = [
+  "crates/daemon/src/narrowing.rs",
+  "crates/daemon/src/checkcmd.rs",
+  "crates/cli/src/narrowing.rs",
+  "crates/cli/src/check.rs",
+]
+reason = "measuring and explaining selection, not selecting"
+
+[[rule]]
+tier = "C2"
+paths = ["crates/definition/src/edit.rs", "crates/definition/src/editor.rs", "crates/definition/src/dryrun.rs"]
+reason = "graphical editor and dry run; the owner reviews .mason edits (listed so the C0 globs below skip them)"
+
+
+# non-crate paths (the C0 line repeats globs already in PROTECTED)
+[[rule]]
+tier = "C0"
+paths = [
+  ".mason/**",
+  ".github/workflows/**",
+  "scripts/check-*.sh",
+  "scripts/gen-*.sh",
+  "scripts/*-suite.sh",
+  "scripts/*.py",
+  "scripts/run-*exit-scripts.sh",
+  "scripts/select-exit-scripts.sh",
+  "scripts/cargo-only.sh",
+  "scripts/rustdoc-bootstrap.sh",
+  "scripts/lib-target-dir.sh",
+  "scripts/daemon-shard.sh",
+]
+reason = "pipeline definition, landing rules, smoke set, CI and the suites' own commands decide what lands"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "scripts/exit/**",
+  "scripts/record-exit-weights.sh",
+  "scripts/lib/**",
+  "scripts/package/**",
+  "scripts/install.sh",
+  "scripts/release-version.sh",
+  ".github/actions/**",
+  "Cargo.toml",
+  "crates/*/Cargo.toml",
+  "**/build.rs",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  ".claude/**",
+  "CLAUDE.md",
+  "deny.toml",
+  "clients/features.toml",
+  "crates/daemon/tests/fixtures/**",
+]
+reason = "PROTECTED paths the draft leaves out: gates, build and trust files; owner-approved edits only"
+
+[[rule]]
+tier = "C1"
+paths = ["schemas/**"]
+reason = "daemon-client wire protocol; field 13 taken twice on 12-14 (#2663, #2768; see #2823); breaks the monitors, not develop"
+
+# C0: durable state
+[[rule]]
+tier = "C0"
+paths = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
+reason = "append-only history; PROTECTED; develop red 12-12 newer_schema (#2569)"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/store/src/lib.rs", "crates/store/src/codec.rs", "crates/store/src/snapshot.rs"]
+reason = "log write/replay/projections; codec red twice (#2078, #2106); snapshot hand fix 298a1df216"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/store/src/devices.rs", "crates/store/src/nodes.rs"]
+reason = "token hashes and node fingerprints"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/core/src/event.rs",
+  "crates/core/src/task.rs",
+  "crates/core/src/entities.rs",
+  "crates/core/src/ids.rs",
+]
+reason = "logged types; task.rs PROTECTED; E0063 literal breaks 12-14 (#2821, #2823)"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/engine/**"]
+reason = "the reducer: world + event -> world + effects (every_state_and_event_pair, #493)"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/daemon/src/daemon.rs", "crates/daemon/src/main.rs"]
+reason = "effects carried out exactly once across a crash (crash:: tests), masond start"
+
+
+# C0: what reaches develop
+[[rule]]
+tier = "C0"
+paths = ["crates/landing/**"]
+reason = "merge, resolvers, dropped-line audit, gate, promote, push; PROTECTED; mod-line resolver bug 3808856466"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/daemon/src/landing.rs", "crates/daemon/src/conflictagent.rs", "crates/daemon/src/markers.rs"]
+reason = "batching, red ladder, freeze; 21 hand pushes in 30 days"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/reopen.rs",
+  "crates/daemon/src/revert_blame.rs",
+  "crates/daemon/src/blamejudge.rs",
+  "crates/daemon/src/blamed_whole.rs",
+]
+reason = "reuse results after restart; revert or blame a landed batch"
+
+
+# C0: verdicts (what counts as green)
+[[rule]]
+tier = "C0"
+paths = ["crates/testing/**", "crates/daemon/src/suites.rs", "crates/daemon/src/suites/**"]
+reason = "PROTECTED; suites.rs 36 hand pushes, 9 fix merges in 30 days"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/knownred.rs",
+  "crates/daemon/src/baselift.rs",
+  "crates/daemon/src/basecheck.rs",
+  "crates/daemon/src/exhausted.rs",
+  "crates/core/src/red_base.rs",
+]
+reason = "excusing a red as the base's"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/autoquarantine.rs",
+  "crates/daemon/src/newtests.rs",
+  "crates/daemon/src/hangs.rs",
+  "crates/daemon/src/earlyred.rs",
+]
+reason = "quarantine, fast-track proof, hung = red"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/rerun.rs",
+  "crates/daemon/src/resume.rs",
+  "crates/daemon/src/cutrerun.rs",
+  "crates/daemon/src/shards.rs",
+  "crates/daemon/src/node_split.rs",
+  "crates/daemon/src/node_marked.rs",
+]
+reason = "which tests a partial or split run still owes"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/daemon/src/greenreuse.rs", "crates/daemon/src/cmdreuse.rs", "crates/daemon/src/reuse.rs"]
+reason = "reusing an earlier green for a tree"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/anc.rs",
+  "crates/daemon/src/whole_every.rs",
+  "crates/daemon/src/ci_schedule.rs",
+  "crates/core/src/full_test.rs",
+  "crates/core/src/ci_schedule.rs",
+]
+reason = "debts and the nightly backstop: C0 once tests are deferred to it"
+
+
+# C0: selection (not in PROTECTED today)
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/affected.rs",
+  "crates/daemon/src/covmap.rs",
+  "crates/daemon/src/covtext.rs",
+  "crates/daemon/src/scope.rs",
+  "crates/daemon/src/exitcov.rs",
+  "crates/daemon/src/definition_selection.rs",
+]
+reason = "decides what proves a change"
+
+
+# C0: gates and trust
+[[rule]]
+tier = "C0"
+paths = ["crates/definition/src/layers.rs", "crates/definition/src/validate.rs", "crates/definition/src/filing.rs"]
+reason = "PROTECTED"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/definition/src/parse.rs",
+  "crates/definition/src/testing_parse.rs",
+  "crates/definition/src/model.rs",
+  "crates/definition/src/graph.rs",
+  "crates/definition/src/builtin.rs",
+]
+reason = "the gates as parsed; a dropped key drops a suite"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/daemon/src/defs.rs", "crates/daemon/src/gates.rs"]
+reason = "gates and gate scripts come from the base commit, never the task branch"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/protect.rs",
+  "crates/daemon/src/protect/**",
+  "crates/daemon/src/selfguard.rs",
+  "crates/daemon/src/rules.rs",
+]
+reason = "PROTECTED self-change rules, write-time rules"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/attention.rs",
+  "crates/daemon/src/triage.rs",
+  "crates/daemon/src/triageguard.rs",
+  "crates/daemon/src/prompts.rs",
+]
+reason = "PROTECTED: who may answer, fencing outside text"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/daemon/src/contentscan.rs", "crates/daemon/src/redactfile.rs", "crates/core/src/redact.rs"]
+reason = "secrets in a change, in logs"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/principal.rs",
+  "crates/daemon/src/loopback.rs",
+  "crates/daemon/src/lan.rs",
+  "crates/daemon/src/node_pake.rs",
+  "crates/daemon/src/pair_request.rs",
+  "crates/core/src/access.rs",
+  "crates/core/src/pair_request.rs",
+]
+reason = "who is calling and what they may do"
+
+[[rule]]
+tier = "C0"
+paths = ["crates/adapter-api/src/contract.rs", "crates/adapter-api/src/netguard.rs", "crates/adapter-api/src/webhook.rs"]
+reason = "PROTECTED guards"
+
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/adapters/src/sandbox.rs",
+  "crates/adapters/src/egress.rs",
+  "crates/cli/src/guard.rs",
+  "crates/cli/src/hookbash.rs",
+]
+reason = "agent confinement and the git/bash guards"
+
+
+# C0: self-update
+[[rule]]
+tier = "C0"
+paths = [
+  "crates/daemon/src/update.rs",
+  "crates/daemon/src/selftest.rs",
+  "crates/daemon/src/release.rs",
+  "crates/daemon/src/node_runtime.rs",
+]
+reason = "PROTECTED update/rollback; selftest; signed runtimes"
+
+
+# C1: flow
+[[rule]]
+tier = "C0"
+paths = ["crates/scheduler/**", "crates/resources/**", "crates/daemon/src/sched.rs"]
+reason = "PROTECTED budgets; sched.rs 9 hand pushes; C0 because PROTECTED paths are C0"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/jobs.rs",
+  "crates/daemon/src/jobs/**",
+  "crates/daemon/src/hostedcheck.rs",
+  "crates/daemon/src/hostloss.rs",
+  "crates/daemon/src/hostarchive.rs",
+  "crates/daemon/src/sweep.rs",
+]
+reason = "step lifecycle; jobs.rs 17 and hostedcheck.rs 13 hand pushes"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/remote.rs",
+  "crates/daemon/src/place.rs",
+  "crates/daemon/src/placetimes.rs",
+  "crates/daemon/src/gha_hop.rs",
+  "crates/daemon/src/schedule_place.rs",
+  "crates/daemon/src/nodewait.rs",
+]
+reason = "placement; remote.rs 20 hand pushes, 13 fix merges"
+
+[[rule]]
+tier = "C1"
+paths = ["crates/daemon/src/node_*.rs", "crates/daemon/src/nodes.rs"]
+reason = "running work on marmot"
+
+[[rule]]
+tier = "C1"
+paths = ["crates/step-host/**", "crates/platform/**", "crates/daemon/src/crash.rs"]
+reason = "survive restarts; process groups (Windows breaks land here)"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/holds.rs",
+  "crates/daemon/src/pacing.rs",
+  "crates/daemon/src/inflight.rs",
+  "crates/daemon/src/file_hold.rs",
+  "crates/daemon/src/livework.rs",
+  "crates/daemon/src/drainfill.rs",
+  "crates/daemon/src/debtyield.rs",
+]
+reason = "admission and holds"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/cpu.rs",
+  "crates/daemon/src/disk.rs",
+  "crates/daemon/src/thermal.rs",
+  "crates/daemon/src/policyd.rs",
+  "crates/daemon/src/stall.rs",
+  "crates/daemon/src/shed.rs",
+  "crates/daemon/src/hung.rs",
+  "crates/daemon/src/watch.rs",
+  "crates/daemon/src/watchdog.rs",
+]
+reason = "machine gates"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/bg.rs",
+  "crates/daemon/src/pool.rs",
+  "crates/daemon/src/stopsig.rs",
+  "crates/daemon/src/fdlimit.rs",
+  "crates/daemon/src/reboot.rs",
+  "crates/daemon/src/abandon.rs",
+  "crates/daemon/src/agentwait.rs",
+  "crates/daemon/src/longwait.rs",
+  "crates/daemon/src/ownwait.rs",
+]
+reason = "loops and waits"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/recovery.rs",
+  "crates/daemon/src/autoretry.rs",
+  "crates/daemon/src/second_stage.rs",
+  "crates/daemon/src/repeatred.rs",
+  "crates/daemon/src/attempts.rs",
+  "crates/daemon/src/roundbudget.rs",
+  "crates/daemon/src/deadline.rs",
+  "crates/daemon/src/circling.rs",
+]
+reason = "retries and round limits"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/redwatch.rs",
+  "crates/daemon/src/fixsync.rs",
+  "crates/daemon/src/basefold.rs",
+  "crates/daemon/src/worktrees.rs",
+  "crates/daemon/src/taskcache.rs",
+  "crates/daemon/src/xcodecache.rs",
+]
+reason = "worktrees and base folding"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/update_plan.rs",
+  "crates/daemon/src/stable_app.rs",
+  "crates/daemon/src/exitcov_job.rs",
+  "crates/daemon/src/ci_watch.rs",
+  "crates/core/src/ci_watch.rs",
+  "crates/core/src/ci_stuck.rs",
+]
+reason = "when to update; map job; base CI watch"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/providers.rs",
+  "crates/daemon/src/proxy.rs",
+  "crates/daemon/src/usage.rs",
+  "crates/daemon/src/moves.rs",
+  "crates/daemon/src/availability.rs",
+  "crates/daemon/src/task_budget.rs",
+  "crates/daemon/src/llmpolicy.rs",
+  "crates/daemon/src/adapter_registry.rs",
+  "crates/daemon/src/agentbin.rs",
+  "crates/daemon/src/agentshim.rs",
+  "crates/daemon/src/tiermap.rs",
+]
+reason = "which account runs a session; token caps (#2169)"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/adapters/src/runner.rs",
+  "crates/adapters/src/hosted.rs",
+  "crates/adapters/src/github.rs",
+  "crates/adapter-api/src/github_budget.rs",
+  "crates/adapter-api/src/service.rs",
+  "crates/adapter-api/src/http.rs",
+]
+reason = "step runner; GitHub CI/PR adapter and API quota"
+
+[[rule]]
+tier = "C1"
+paths = [
+  "crates/daemon/src/config.rs",
+  "crates/daemon/src/http.rs",
+  "crates/daemon/src/lib.rs",
+  "crates/daemon/src/net.rs",
+  "crates/daemon/src/ssh_keys.rs",
+  "crates/daemon/src/services.rs",
+]
+reason = "config load, owner control API, module list (13 hand pushes, merge hotspot)"
+
+
+# C3: presentation
+[[rule]]
+tier = "C3"
+paths = [
+  "crates/daemon/src/views.rs",
+  "crates/daemon/src/*_view.rs",
+  "crates/daemon/src/waitview.rs",
+  "crates/daemon/src/launchview.rs",
+  "crates/daemon/src/batch_progress.rs",
+  "crates/daemon/src/batch_ci.rs",
+  "crates/daemon/src/batch_jobs.rs",
+]
+reason = "server-computed views"
+
+[[rule]]
+tier = "C3"
+paths = [
+  "crates/daemon/src/report.rs",
+  "crates/daemon/src/logfmt.rs",
+  "crates/daemon/src/localtime.rs",
+  "crates/daemon/src/buildfeed.rs",
+  "crates/daemon/src/shard_count.rs",
+  "crates/daemon/src/running.rs",
+  "crates/daemon/src/remote_runs.rs",
+  "crates/daemon/src/version.rs",
+]
+reason = "text and display counts"
+
+[[rule]]
+tier = "C3"
+paths = [
+  "crates/daemon/src/cputasks.rs",
+  "crates/daemon/src/cpuhistory.rs",
+  "crates/daemon/src/diskhistory.rs",
+  "crates/daemon/src/notices.rs",
+  "crates/daemon/src/task_badge.rs",
+  "crates/daemon/src/timings.rs",
+  "crates/daemon/src/diagslow.rs",
+  "crates/daemon/src/slowcapture.rs",
+]
+reason = "graphs, badges, slowdown reports"
+
+[[rule]]
+tier = "C3"
+paths = [
+  "crates/core/src/*_text.rs",
+  "crates/core/src/local_time.rs",
+  "crates/core/src/task_graph.rs",
+  "crates/core/src/task_badge.rs",
+  "crates/core/src/buildcount.rs",
+]
+reason = "words and layout"
+
+[[rule]]
+tier = "C3"
+paths = [
+  "crates/conformance/**",
+  "crates/telemetry/**",
+  "crates/cli/src/batch_ci.rs",
+  "crates/cli/src/batch_red_tests.rs",
+  "crates/cli/src/phases.rs",
+  "crates/cli/src/progress.rs",
+  "crates/cli/src/hosts.rs",
+  "crates/cli/src/owner_action.rs",
+]
+reason = "parity tooling, OTLP export, CLI display lines"

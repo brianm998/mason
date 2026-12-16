@@ -47,7 +47,7 @@ pub struct SessionAgent;
 impl NotesAgent for SessionAgent {
     fn write(&self, d: &Arc<Daemon>, project: ProjectId, prompt: &str) -> Result<String, String> {
         let p = d.project(project).ok_or("the project is gone")?;
-        let eff = crate::tiermap::effective(&d.cfg.config_dir, p.agent().provider, &p.overlay_text);
+        let (_, eff) = crate::jobs::session_agent_for(d, p);
         let entry = eff.mapping.entry(
             mason_definition::tiers::Tier::Light,
             mason_definition::tiers::Level::default(),
@@ -319,13 +319,28 @@ pub fn generate(d: &Arc<Daemon>, id: ReleaseId, force: bool) -> Result<Done, Ref
         baseline: f.input.baseline.clone().unwrap_or_default(),
     })
     .map_err(|e| Refusal::new(500, e.to_string()))?;
-    let warning = put_in_draft(d, &r, &body);
+    let full = rules::with_footer(&body, footer_of(d, &r)?.as_deref());
+    let warning = put_in_draft(d, &r, &full);
     Ok(Done {
         build: r.build,
         source: source.into(),
         body,
         warning,
     })
+}
+
+/// The train's footer for build `r`, read from the build's base commit and filled in.
+fn footer_of(d: &Arc<Daemon>, r: &BuildRecord) -> Result<Option<String>, Refusal> {
+    let p = d
+        .project(r.project)
+        .ok_or_else(|| Refusal::new(404, "the project is gone"))?;
+    let conf = config_of(p).map_err(Refusal::conflict)?;
+    let Some(path) = conf.train(&r.train).and_then(|t| t.notes_footer.clone()) else {
+        return Ok(None);
+    };
+    let text = mason_landing::git::run(&p.path, &["show", &format!("{}:{path}", r.base_sha)])
+        .map_err(|e| Refusal::conflict(format!("the notes footer {path} cannot be read: {e}")))?;
+    Ok(Some(rules::fill_footer(&text, &r.version, r.build, &r.tag)))
 }
 
 /// The body into the draft. `None` when it went in, or there was nothing to put.
@@ -449,7 +464,8 @@ pub fn edit(d: &Arc<Daemon>, id: ReleaseId, text: &str) -> Result<Done, Refusal>
         text: text.to_string(),
     })
     .map_err(|e| Refusal::new(500, e.to_string()))?;
-    let warning = put_in_draft(d, &r, text);
+    let full = rules::with_footer(text, footer_of(d, &r)?.as_deref());
+    let warning = put_in_draft(d, &r, &full);
     Ok(Done {
         build: r.build,
         source: "owner".into(),

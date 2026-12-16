@@ -392,6 +392,7 @@ fn probe(
             label: format!("red develop at {}", short(tip)),
             place: None,
             global: true,
+            reuse_delivered: false,
         };
         // Placed as any run is (the project's mode, through the one function that decides): a
         // run bound for GitHub waits in the broker for its runner units and is pushed once they
