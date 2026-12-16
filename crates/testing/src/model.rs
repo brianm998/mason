@@ -132,6 +132,9 @@ pub struct Suite {
     /// A skip of the task's step or of all its testing leaves this suite running; only a skip
     /// that names the suite skips it.
     pub keep_on_skip: bool,
+    /// The suite only builds or lints and runs no test (`compile_only`): a `tests:all` debt (the
+    /// fast track, a testing pause, Express) does not skip it, so what lands still compiles.
+    pub compile_only: bool,
     /// The command picks its own tests from the change (`selects = "change"`): a task's green run
     /// of it proves what it ran, not the suite, so it records no suite green and pays no debt.
     pub selects_by_change: bool,
@@ -294,6 +297,7 @@ impl Suite {
             isolate: vec![],
             narrow_packages: false,
             keep_on_skip: false,
+            compile_only: false,
             selects_by_change: false,
             whole_later: None,
             resume_after_loss: false,
