@@ -126,6 +126,10 @@ pub struct CiSpec {
     /// (`request_gap`, milliseconds; default [`crate::ci_schedule::REQUEST_GAP_MS`]). A started
     /// run, a cancelled one and the schedule's own timed run all count.
     pub request_gap_ms: u64,
+    /// The latest start of a due full test (`max_defer`, milliseconds): once it has been
+    /// deferred this long since its due time it starts anyway, with `max_runners` capped to the
+    /// full-CI share of the pool. `None`: a deferral may repeat without limit.
+    pub max_defer_ms: Option<u64>,
 }
 
 impl Default for CiSpec {
@@ -146,6 +150,7 @@ impl Default for CiSpec {
             max_runners: 6,
             max_macos_runners: None,
             request_gap_ms: crate::ci_schedule::REQUEST_GAP_MS,
+            max_defer_ms: None,
         }
     }
 }
@@ -432,6 +437,16 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         .ok_or_else(|| {
                             format!("{at} `request_gap` must be a duration of at least a minute, like \"6h\"")
                         })?;
+                }
+                "max_defer" => {
+                    ci_keys.push(k);
+                    ci.max_defer_ms = Some(
+                        mason_core::introspect::parse_every(&s()?)
+                            .filter(|ms| *ms >= 60_000)
+                            .ok_or_else(|| {
+                                format!("{at} `max_defer` must be a duration of at least a minute, like \"4h\"")
+                            })?,
+                    );
                 }
                 "max_runners" => {
                     ci_keys.push(k);
@@ -1290,6 +1305,30 @@ env = { CORPUS = "/mnt/nas" }
             .parse()
             .unwrap();
         assert!(parse("p", &bad).is_err());
+    }
+
+    #[test]
+    fn max_defer_is_read_on_a_ci_schedule_only() {
+        let head = "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\n";
+        let get = |extra: &str| {
+            let doc: DocumentMut = format!("{head}{extra}").parse().unwrap();
+            parse("p", &doc)
+        };
+        let ok = get("max_defer = \"4h\"\n").unwrap();
+        assert_eq!(ok[0].ci.clone().unwrap().max_defer_ms, Some(4 * 3_600_000));
+        assert_eq!(get("").unwrap()[0].ci.clone().unwrap().max_defer_ms, None);
+        assert!(get("max_defer = \"10s\"\n").is_err());
+        assert!(get("max_defer = \"never\"\n").is_err());
+        let suites: DocumentMut =
+            "[schedule.a]\nkind = \"suites\"\nat = \"01:00\"\nmax_defer = \"4h\"\n"
+                .parse()
+                .unwrap();
+        assert!(parse("p", &suites).is_err());
+        let cmd: DocumentMut =
+            "[schedule.a]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\nmax_defer = \"4h\"\n"
+                .parse()
+                .unwrap();
+        assert!(parse("p", &cmd).is_err());
     }
 
     #[test]
