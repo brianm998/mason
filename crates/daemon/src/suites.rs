@@ -3823,7 +3823,7 @@ fn run_on_base(
             None,
             who.thresholds(),
             who.env.clone(),
-            None,
+            base_run_place(who, suite),
             &who.cover,
         )
         .ok()?;
@@ -3849,6 +3849,20 @@ fn run_on_base(
         git::remove_worktree(c_repo, &wt);
     }
     outcome
+}
+
+/// Where a run of `suite` on the base goes: where the suite's own run goes (its `runs_on`, its
+/// `remote = false`, its device rules), never the project's default runner. With no place a
+/// base run of a Windows suite (`windows-check`) went to an Ubuntu runner, passed there, and
+/// the batch it was compared with was blamed for develop's own Windows break (batch #1619).
+fn base_run_place<'a>(who: &Who, suite: &'a Suite) -> Option<(Option<TaskId>, &'a Suite)> {
+    place_of_run(who.task.map(|(t, _)| t), suite)
+}
+
+/// The place of a run of `suite` owned by `task` (none for a landing batch or a debt): always
+/// the suite's own, never "no place", which sends the run to the project's default runner.
+fn place_of_run(task: Option<TaskId>, suite: &Suite) -> Option<(Option<TaskId>, &Suite)> {
+    Some((task, suite))
 }
 
 /// What develop says of the tests that stayed red on the task's tree.
@@ -8482,7 +8496,7 @@ fn run_new_tests_at_base(
             None,
             who.thresholds(),
             who.env.clone(),
-            None,
+            base_run_place(who, suite),
             &who.cover,
         )
         .ok()?;
@@ -13500,6 +13514,19 @@ mod reuse_tests {
         assert!(red_in_unit("tests::foo::bar", "foo"));
         assert!(red_in_unit("foo", "foo"));
         assert!(!red_in_unit("tests::baz", "foo"));
+    }
+
+    #[test]
+    fn a_base_run_is_placed_by_its_suite_so_a_windows_suite_is_not_read_on_ubuntu() {
+        // Batch #1619 (2026-12-15): the base run of `windows-check` was given no place, went to the
+        // default Ubuntu runner, read green, and the batch was blamed for develop's Windows break.
+        let mut suite = Suite::new("windows-check", "x", ParserKind::Regex);
+        suite.runs_on = Some("windows-2022".into());
+        for task in [None, Some(TaskId(7))] {
+            let (t, s) = place_of_run(task, &suite).expect("a base run always has a place");
+            assert_eq!(t, task);
+            assert_eq!(s.runs_on.as_deref(), Some("windows-2022"));
+        }
     }
 
     #[test]
