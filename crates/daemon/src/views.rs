@@ -5124,6 +5124,8 @@ mod batch_state_tests {
             .map(|run| {
                 let mut p = Progress::new(run, "land", ENTERED);
                 p.message = "batch: running suites".into();
+                // The landing record carries the batch's own counts (unit "phases").
+                p.unit = "phases".into();
                 p.updated_at_ms = updated;
                 if run <= 2 {
                     p.subs.push(SubProgress {
