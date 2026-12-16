@@ -3721,7 +3721,7 @@ public nonisolated struct Mason_V1_AttentionItem: @unchecked Sendable {
   public mutating func clearOwnerAction() {_uniqueStorage()._ownerAction = nil}
 
   /// For an item of `HomeView.failed`: the failure line, and whether a diagnosis session runs
-  /// now (then `card` is unset). Additive (#2986).
+  /// now (a card, when there is one, still wins on the page). Additive (#2986).
   public var failure: String {
     get {_storage._failure}
     set {_uniqueStorage()._failure = newValue}

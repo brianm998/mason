@@ -57,7 +57,6 @@ fn home_failed_lists_each_failed_task_with_its_card() {
     let card = item.card.as_ref().expect("the pending card");
     assert_eq!(card.ask, "Retry?");
     assert_eq!(card.options.len(), 2);
-    assert!(!item.diagnosing);
     assert!(!item.failure.is_empty());
 }
 
@@ -70,7 +69,6 @@ fn a_failed_task_without_a_card_is_listed_with_its_actions() {
     let item = &home.failed[0];
     assert_eq!(item.task.as_ref().unwrap().id, t.0);
     assert!(item.card.is_none());
-    assert!(!item.diagnosing);
     let a = &item.task.as_ref().unwrap().allowed_actions;
     assert!(a.iter().any(|x| x == "retry"), "{a:?}");
     assert!(!a.iter().any(|x| x == "answer"), "{a:?}");

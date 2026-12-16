@@ -2001,7 +2001,7 @@ impl<'a> Ctx<'a> {
                     let diagnosing = crate::diagnose::running(self.d, t.id.0).is_some();
                     AttentionItem {
                         task: Some(self.row(t)),
-                        card: if diagnosing { None } else { self.card(t) },
+                        card: self.card(t),
                         failure: t.failure.clone().unwrap_or_default(),
                         diagnosing,
                         ..Default::default()

@@ -1347,7 +1347,7 @@ message AttentionItem {
   // Set for an owner-action task that waits for steps only the owner can do. Additive.
   OwnerActionNeed owner_action = 4;
   // For an item of `HomeView.failed`: the failure line, and whether a diagnosis session runs
-  // now (then `card` is unset). Additive (#2986).
+  // now (a card, when there is one, still wins on the page). Additive (#2986).
   string failure = 5;
   bool diagnosing = 6;
 }
