@@ -4904,6 +4904,14 @@ impl Runner {
                     notes.push(why);
                 }
             }
+            if all_immune {
+                if let Some(why) = crate::suites::fast_track_note(&def, &suites) {
+                    let mut notes = self.sub_notes.lock().unwrap_or_else(|e| e.into_inner());
+                    if !notes.contains(&why) {
+                        notes.push(why);
+                    }
+                }
+            }
             self.plan_steps(&suites);
             self.record(
                 batch_id,

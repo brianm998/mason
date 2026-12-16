@@ -162,6 +162,8 @@ min_tests = 0
 level = "check"
 runs_on = "macos-latest"
 uses = { compile = 1 }
+# Also run by the landing `clients` tier, and kept on a fast track (#2952).
+compile_only = true
 
 [suite.swift-unit]
 check = "unit"
@@ -179,6 +181,8 @@ parser = "junit"
 min_tests = 0
 level = "check"
 uses = { compile = 1 }
+# Also run by the landing `clients` tier, and kept on a fast track (#2952).
+compile_only = true
 
 # The core module's tests, read from Gradle's JUnit XML as compose-clients reads them.
 [suite.compose-unit]
@@ -378,6 +382,8 @@ min_tests = 1
 # development. The landing tier still runs it once over the batch's union.
 level = "portability"
 runs_on = "windows-2022"
+# Builds and runs no test: a fast track (`tests:all` debt) does not skip it (#2952).
+compile_only = true
 
 # The exit scripts the batch's members add or edit, plus those red for a member in its last round,
 # run once over the merged tree (the `exit` tier of .mason/landing.toml, s669; decision 2200). The

@@ -78,7 +78,9 @@ name   = "clients"
 # The Windows build (#2648) rides here: one `cargo check` on a Windows runner per batch, picked by
 # the impact map only when the union touches crates/ or a Cargo manifest. (The tier names landing
 # runs are fixed, see unrun_tier_problems.) A red goes down the same ladder.
-suites = ["swift-clients", "compose-clients", "windows-check"]
+# `swift-build` and `compose-build` (#2952) only compile, and stay on when a fast track skips every
+# test suite; the impact map picks them only for a union that touches clients/.
+suites = ["swift-clients", "compose-clients", "windows-check", "swift-build", "compose-build"]
 
 # The exit scripts the batch can have broken, once on the merged tree (s669).
 [[tier]]
