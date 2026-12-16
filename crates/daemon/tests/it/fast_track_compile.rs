@@ -74,7 +74,7 @@ fn a_fast_tracked_batch_runs_the_compile_only_suite_and_skips_the_test_suite() {
     let t = w.task_with(
         "fast",
         &[("a/red.alpha", "x")],
-        |w, t| fast_track(w, t),
+        fast_track,
     );
     wait_for("it to land", 240, || w.landed(t));
     assert!(w.on_main("a/red.alpha"));
@@ -90,7 +90,7 @@ fn a_fast_tracked_batch_runs_the_compile_only_suite_and_skips_the_test_suite() {
 #[test]
 fn a_compile_red_in_a_fast_tracked_batch_sends_back_the_member_that_caused_it() {
     let w = world_compile();
-    let bad = w.task_with("bad", &[("a/red.beta", "x")], |w, t| fast_track(w, t));
+    let bad = w.task_with("bad", &[("a/red.beta", "x")], fast_track);
     wait_for("the culprit to go back", 240, || w.sent_back(bad).is_some());
     assert!(!w.landed(bad));
     assert!(!w.on_main("a/red.beta"));

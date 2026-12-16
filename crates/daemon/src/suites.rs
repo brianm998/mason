@@ -3191,7 +3191,7 @@ pub fn kept_on_skip(d: &Daemon, task: TaskId, suite: &str) -> bool {
 
 /// Whether `suite` of the task's definition is `compile_only`: it builds and runs no test, so a
 /// `tests:all` debt (fast track, testing pause, Express) does not skip it (#2952).
-pub fn compile_only(d: &Daemon, task: TaskId, suite: &str) -> bool {
+pub fn suite_is_compile_only(d: &Daemon, task: TaskId, suite: &str) -> bool {
     if suite.is_empty() {
         return false;
     }
@@ -3233,7 +3233,7 @@ pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64
     let kept = kept_on_skip(d, task, suite);
     // A compile-only suite is kept against the all-tests debt only; a debt that names the suite
     // or its step still skips it.
-    let compile_only = compile_only(d, task, suite);
+    let keeps_all = suite_is_compile_only(d, task, suite);
     // A testing pause of scope `landing` skips the task's tests only while it is in landing;
     // its own test step still runs (#2811).
     let in_landing = || {
@@ -3247,7 +3247,7 @@ pub fn skip_for(d: &Daemon, task: TaskId, suite: &str, step: &str) -> Option<u64
         x.2 == format!("suite:{suite}")
             || (!kept
                 && ((x.2 == ALL_TESTS
-                    && !compile_only
+                    && !keeps_all
                     && (!all
                         .reasons
                         .get(&x.0)
