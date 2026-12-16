@@ -1417,6 +1417,15 @@ impl Scratch {
         c
     }
 
+    /// Like `mason`, with extra environment applied after the defaults of `mason_cmd`.
+    pub fn mason_with_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let mut c = self.mason_cmd(args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().expect("mason runs")
+    }
+
     pub fn mason(&self, args: &[&str]) -> Output {
         self.mason_cmd(args).output().expect("mason runs")
     }
