@@ -733,7 +733,7 @@ pub fn narrowed_expected(
     }
     let counts = target_counts(store, project, suite);
     let names: Vec<String> = store
-        .test_medians(project, suite)
+        .test_medians(project, suite, None)
         .map(|m| m.into_keys().collect())
         .unwrap_or_default();
     crate::targettimes::expected_tests(groups, &counts, &names)
