@@ -226,13 +226,11 @@ fn carry(cache: &mut Cache, repo: &std::path::Path, old: &str, new: &str, live: 
     cache.carry(old, new, &touched, &|h| own[h].clone());
 }
 
+type SemanticResult = (Vec<(u64, u64, Vec<Finding>)>, BTreeMap<u64, Vec<Finding>>);
+
 /// Semantic overlaps (#2926): the symbols each waiting head changes against the base tip, the
 /// overlaps of each pair, and what each head breaks in a trial merge with the tip.
-fn semantic_pass(
-    repo: &std::path::Path,
-    tip: &str,
-    waiting: &[(u64, String)],
-) -> (Vec<(u64, u64, Vec<Finding>)>, BTreeMap<u64, Vec<Finding>>) {
+fn semantic_pass(repo: &std::path::Path, tip: &str, waiting: &[(u64, String)]) -> SemanticResult {
     let syms: Vec<_> = waiting
         .iter()
         .map(|(t, h)| (*t, h, semantic::symbols_of(repo, tip, h)))
