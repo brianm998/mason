@@ -15,7 +15,7 @@ use mason_core::TaskId;
 use mason_resources::{Held, Locks, Take, TakeError};
 use mason_scheduler::{
     explain, since, thermal_short, CpuGate, DiskGate, HeatCeiling, Kind, Ledger, Needs, PolicyGate,
-    Rank, StallGate, ThermalGate, ThermalHold, WaitCause, COMPILE, GHA, GHA_MACOS,
+    Rank, StallGate, ThermalGate, ThermalHold, WaitCause, COMPILE, GHA, GHA_MACOS, GHA_WORK,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -133,6 +133,10 @@ pub const TASK_RUN_WAITER_MIN_MS: u64 = 5 * 60 * 1000;
 
 /// The size of the `gha-debt` pool until a payment sets the project's `[remote_runs] debt_units`.
 pub const DEFAULT_DEBT_CAP_UNITS: u32 = 4;
+
+/// How many `gha` units are kept for landing until a project sets `[remote_runs] landing_units`:
+/// work other than a landing's never holds the last of them.
+pub const DEFAULT_LANDING_UNITS: u32 = 1;
 
 /// The default `order.pool_reserve_max_s`: ten minutes.
 pub const DEFAULT_POOL_RESERVE_MAX_S: u64 = 600;
@@ -691,6 +695,9 @@ struct State {
     gha_macos_ceiling: u32,
     /// Percent of the `gha` limit a scheduled full-CI run may start under (s1218).
     gha_full_share: u32,
+    /// The `gha` units only a landing's runs may hold (`[remote_runs] landing_units`); 0 keeps
+    /// none, and then no request asks for the `gha-work` pool.
+    landing_units: u32,
     /// Full-CI runs MASON dispatched and still follows: (schedule row, unit bound sent as
     /// `max_runners`, dispatched at ms). For `mason resources` (#2499).
     full_runs: Vec<(String, u32, u64)>,
@@ -950,7 +957,10 @@ pub struct CompileHolderInfo {
 /// Is `name` a resource of this machine (not an LLM session, a node's units or a GitHub runner
 /// pool)?
 fn is_local_slot(name: &str) -> bool {
-    !name.starts_with("llm:") && !name.starts_with("node:") && !mason_scheduler::is_gha_pool(name)
+    !name.starts_with("llm:")
+        && !name.starts_with("node:")
+        && !mason_scheduler::is_gha_pool(name)
+        && name != GHA_WORK
 }
 
 /// What a granted resource set looks like to the holder. Dropping it releases
@@ -1056,7 +1066,13 @@ pub struct Giver {
 impl Giver {
     /// Give back `give` units; the next in line is granted at once.
     pub fn shrink(&self, give: &BTreeMap<String, u32>) {
-        self.b.shrink(self.id, &self.with_debt_cap(give));
+        let mut give = self.with_debt_cap(give);
+        // Whatever the lease holds of the work pool goes back with its `gha` units, even if
+        // units were kept for landing when it asked and none are now.
+        if let (false, Some(n)) = (self.rank.is_landing(), give.get(GHA).copied()) {
+            give.insert(GHA_WORK.to_string(), n);
+        }
+        self.b.shrink(self.id, &give);
     }
 
     /// A debt payment holds its `gha` units against the `gha-debt` cap too (#821): units given
@@ -1352,6 +1368,7 @@ impl Broker {
                 gha_ceiling: DEFAULT_GHA_CEILING,
                 gha_macos_ceiling: DEFAULT_GHA_MACOS_CEILING,
                 gha_full_share: DEFAULT_GHA_FULL_SHARE,
+                landing_units: 0,
                 full_runs: Vec::new(),
                 other: OtherJobs::default(),
                 floor_mb: cfg.memory_floor_mb,
@@ -1544,6 +1561,9 @@ impl Broker {
         if name == GHA_CEILING || name == GHA_MACOS_CEILING || name == GHA || name == GHA_MACOS {
             Self::refresh_other(&mut st);
         }
+        if name == GHA {
+            Self::sync_work_pool(&mut st);
+        }
         let mut lines: BTreeMap<String, u32> = std::fs::read_to_string(&self.limits_file)
             .unwrap_or_default()
             .lines()
@@ -1559,6 +1579,56 @@ impl Broker {
         drop(st);
         self.cv.notify_all();
         Ok(())
+    }
+
+    /// Keep `units` of the `gha` pool for landing (`[remote_runs] landing_units`; 0 keeps none).
+    /// Work other than a landing's may then hold at most the rest of the pool. Lowering takes
+    /// nothing from a holder: it only stops new grants until the count falls.
+    pub fn set_landing_units(&self, units: u32) {
+        let mut st = lock(&self.st);
+        if st.landing_units == units {
+            return;
+        }
+        st.landing_units = units;
+        Self::sync_work_pool(&mut st);
+        st = self.pass(st);
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    /// The units kept for landing.
+    pub fn landing_units(&self) -> u32 {
+        lock(&self.st).landing_units
+    }
+
+    /// Make the `gha-work` pool the size of the `gha` pool less the units kept for landing, never
+    /// below 1. With none kept it is the whole pool, so work that was granted under a larger
+    /// reserve is never over it.
+    fn sync_work_pool(st: &mut State) {
+        let gha = st.ledger.capacity(GHA).map_or(0, |c| c.units);
+        let units = if st.landing_units == 0 {
+            gha
+        } else {
+            gha.saturating_sub(st.landing_units).max(1)
+        };
+        if st.ledger.capacity(GHA_WORK).map(|c| c.units) != Some(units) {
+            st.ledger.set_capacity(GHA_WORK, units, Kind::Pool);
+        }
+        st.pools.insert(GHA_WORK.to_string());
+    }
+
+    /// A request that is not a landing's, and asks for `gha` units, asks for as many from the
+    /// `gha-work` pool too (never more than the pool has: a request that big would never be
+    /// granted). A landing's asks for none, so the units kept for it are free to it.
+    fn add_work_share(st: &State, landing: bool, amounts: &mut BTreeMap<String, u32>) {
+        if st.landing_units == 0 || landing || amounts.contains_key(GHA_WORK) {
+            return;
+        }
+        let Some(g) = amounts.get(GHA).copied().filter(|g| *g > 0) else {
+            return;
+        };
+        let cap = st.ledger.capacity(GHA_WORK).map_or(g, |c| c.units);
+        amounts.insert(GHA_WORK.to_string(), g.min(cap));
     }
 
     /// Set what the account's other workflows have on GitHub's runners, running or queued
@@ -1678,6 +1748,7 @@ impl Broker {
             "other_queued": st.other.gha_queued,
             "other_label": st.other.label,
             "ceiling": st.gha_ceiling,
+            "landing_units": st.landing_units,
             "full_share_pct": st.gha_full_share,
             "full_runs": st.full_runs.iter().map(|(name, cap, at)| serde_json::json!({
                 "schedule": name,
@@ -2706,10 +2777,18 @@ impl Broker {
     /// when the first payment asks); it gets the default size here, and the payment sets the
     /// project's own when it asks. Adopted debts may together exceed the cap, being already out:
     /// no new payment is granted until they end.
-    fn count_against_debt_cap(st: &mut State, kind: &str, amounts: &mut BTreeMap<String, u32>) {
+    fn count_against_debt_cap(
+        st: &mut State,
+        kind: &str,
+        label: &str,
+        amounts: &mut BTreeMap<String, u32>,
+    ) {
         let Some(gha) = amounts.get(GHA).copied() else {
             return;
         };
+        // Work other than a landing's counts against the work pool as well; adopted work may
+        // together exceed it, being already out: no new request for it is granted until they end.
+        Self::add_work_share(st, kind == "batch" || label.starts_with("batch"), amounts);
         if kind != "debt" {
             return;
         }
@@ -2763,7 +2842,7 @@ impl Broker {
         if amounts.is_empty() {
             return;
         }
-        Self::count_against_debt_cap(st, &h.kind, &mut amounts);
+        Self::count_against_debt_cap(st, &h.kind, &h.label, &mut amounts);
         let id = st.ledger.adopt(
             Needs {
                 exclusive: false,
@@ -2841,7 +2920,7 @@ impl Broker {
         if amounts.is_empty() {
             return false;
         }
-        Self::count_against_debt_cap(&mut st, &h.kind, &mut amounts);
+        Self::count_against_debt_cap(&mut st, &h.kind, &h.label, &mut amounts);
         let id = st.ledger.adopt(
             Needs {
                 exclusive: false,
@@ -3346,9 +3425,9 @@ impl Broker {
             .into_iter()
             .find(|r| r.id == id)?;
         let mut needs = req.needs.clone();
-        needs
-            .amounts
-            .retain(|k, _| !mason_scheduler::is_gha_pool(k) && k != mason_scheduler::GHA_DEBT);
+        needs.amounts.retain(|k, _| {
+            !mason_scheduler::is_gha_pool(k) && k != mason_scheduler::GHA_DEBT && k != GHA_WORK
+        });
         needs.amounts.extend(units);
         needs.flex = false;
         if !st.ledger.retarget(id, needs) {
@@ -3380,6 +3459,7 @@ impl Broker {
         blocks: Option<u64>,
         hop: Option<HopTarget>,
     ) -> Result<Lease, Cancelled> {
+        let mut needs = needs;
         let (rank, asked_ms) = {
             match again {
                 Some((r, since)) => (r, since),
@@ -3396,6 +3476,7 @@ impl Broker {
         };
         let id = {
             let mut st = lock(&self.st);
+            Self::add_work_share(&st, rank.is_landing(), &mut needs.amounts);
             let id = st.ledger.submit(rank, needs.clone(), label, asked_ms);
             st.ledger.set_expected(id, expected_ms);
             st.meta.insert(id, Meta::Task);
@@ -7098,6 +7179,179 @@ pub(crate) mod tests {
         drop(b.pass(lock(&b.st)));
         assert!(held(&b, lint), "the landing lint takes the unit that freed");
         assert!(!held(&b, debt), "the debt payment waits");
+    }
+
+    /// A task's (not a landing's) request for `n` gha units, granted at once or `Err`.
+    fn try_work(b: &Arc<Broker>, t: u64, n: u32) -> Result<Lease, Cancelled> {
+        let rank = Rank::new(false, 3, 0, t, t, false);
+        b.try_acquire_beside(
+            TaskId(t),
+            &format!("#{t} check"),
+            rank,
+            Needs::of(&[("gha", n)]),
+        )
+    }
+
+    fn try_landing(b: &Arc<Broker>, t: u64, n: u32) -> Result<Lease, Cancelled> {
+        let rank = Rank::new(false, 3, 0, t, t, false).landing();
+        b.try_acquire_beside(
+            TaskId(t),
+            &format!("batch #{t}"),
+            rank,
+            Needs::of(&[("gha", n)]),
+        )
+    }
+
+    #[test]
+    fn work_never_holds_the_units_kept_for_landing_and_a_landing_run_takes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 4, 1, 0);
+        b.set_landing_units(1);
+        let w1 = try_work(&b, 1, 1).unwrap();
+        let w2 = try_work(&b, 2, 1).unwrap();
+        let w3 = try_work(&b, 3, 1).unwrap();
+        assert!(
+            try_work(&b, 4, 1).is_err(),
+            "the last unit is kept for landing"
+        );
+        assert_eq!(w1.units(), gha(1));
+        let landing = try_landing(&b, 5, 1).unwrap();
+        assert_eq!(landing.units(), gha(1), "a landing run asks for gha alone");
+        assert_eq!(lock(&b.st).ledger.snapshot().used.get("gha"), Some(&4));
+        drop((w2, w3));
+        // With work back to one unit, it may take up to its cap again.
+        let _again = try_work(&b, 6, 1).unwrap();
+        drop((w1, landing));
+    }
+
+    #[test]
+    fn with_no_units_kept_for_landing_work_takes_the_whole_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 4, 1, 0);
+        b.set_landing_units(0);
+        let held: Vec<Lease> = (1..=4).map(|t| try_work(&b, t, 1).unwrap()).collect();
+        assert!(try_work(&b, 5, 1).is_err(), "the pool is full");
+        assert!(
+            !lock(&b.st)
+                .ledger
+                .snapshot()
+                .holders
+                .iter()
+                .any(|h| h.needs.amounts.contains_key(GHA_WORK)),
+            "no request asks for the work pool"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn a_debt_counts_against_the_debt_cap_and_the_work_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 8, 1, 0);
+        b.set_landing_units(2);
+        b.set_pool_units(mason_scheduler::GHA_DEBT, 4);
+        let rank = Rank::new(false, 0, 0, 1, 1, false).debt();
+        let both = Needs::of(&[("gha", 3), (mason_scheduler::GHA_DEBT, 3)]);
+        let debt = b
+            .try_acquire_beside(TaskId(1), "debt #1", rank, both)
+            .unwrap();
+        let used = lock(&b.st).ledger.snapshot().used;
+        assert_eq!(used.get("gha"), Some(&3));
+        assert_eq!(used.get(mason_scheduler::GHA_DEBT), Some(&3));
+        assert_eq!(used.get(GHA_WORK), Some(&3));
+        // The work pool is 8 - 2 = 6: three more fit, a fourth does not.
+        let _w = try_work(&b, 2, 3).unwrap();
+        assert!(try_work(&b, 3, 1).is_err());
+        drop(debt);
+        assert!(try_work(&b, 3, 1).is_ok(), "the debt gave its share back");
+    }
+
+    #[test]
+    fn changing_the_gha_limit_resizes_the_work_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 4, 1, 0);
+        b.set_landing_units(1);
+        let cap = |b: &Broker| lock(&b.st).ledger.capacity(GHA_WORK).map(|c| c.units);
+        assert_eq!(cap(&b), Some(3));
+        b.set_limit("gha", 8).unwrap();
+        assert_eq!(cap(&b), Some(7));
+        b.set_limit("gha", 1).unwrap();
+        assert_eq!(cap(&b), Some(1), "never below one");
+        b.set_landing_units(0);
+        assert_eq!(cap(&b), Some(1), "none kept: the whole pool");
+        b.set_limit("gha", 6).unwrap();
+        b.set_landing_units(2);
+        assert_eq!(cap(&b), Some(4));
+    }
+
+    #[test]
+    fn adopted_work_above_the_work_pool_blocks_new_work_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 4, 1, 0);
+        b.set_landing_units(2);
+        let live = |name: &str| {
+            let record = dir.path().join(format!("{name}.remote"));
+            mason_step_host::registry::write_kv(
+                &record,
+                &[("sha", "abc".to_string()), ("collected", "0".to_string())],
+            )
+            .unwrap();
+            record
+        };
+        let hold = |name: &str, kind: &str, n: u32| crate::remote::RemoteHold {
+            key: name.into(),
+            label: name.into(),
+            units: gha(n),
+            record: live(name),
+            kind: kind.into(),
+            ..Default::default()
+        };
+        // The work pool is 2; adopted work of 3 is already out.
+        let check = hold("t5r1-check-x0", "check", 3);
+        b.adopt_remote(std::slice::from_ref(&check));
+        let held = b.lease_units_of_adopted(&check.record);
+        assert_eq!(held.get(GHA_WORK), Some(&2), "clamped to the pool");
+        assert!(try_work(&b, 1, 1).is_err(), "the work pool is full");
+        let landing = try_landing(&b, 2, 1).unwrap();
+        drop(landing);
+        let id = lock(&b.st)
+            .meta
+            .iter()
+            .find_map(|(id, m)| {
+                matches!(m, Meta::Remote { record, .. } if *record == check.record).then_some(*id)
+            })
+            .unwrap();
+        lock(&b.st).ledger.release(id);
+        drop(b.pass(lock(&b.st)));
+        assert!(
+            try_work(&b, 3, 1).is_ok(),
+            "granted once the adopted work ends"
+        );
+    }
+
+    #[test]
+    fn a_work_request_giving_units_back_and_asking_again_keeps_the_work_pool_straight() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 4, 1, 0);
+        b.set_landing_units(1);
+        let a = try_work(&b, 1, 3).unwrap();
+        let giver = a.giver();
+        giver.shrink(&gha(3));
+        assert!(!giver.is_held(), "the work share goes back with the units");
+        let _other = try_work(&b, 2, 3).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let g = giver.clone();
+        std::thread::spawn(move || {
+            let lease = g.ask_again(gha(1), &|| true, &mut |_| {}).unwrap();
+            let _ = tx.send(lease);
+        });
+        wait_for_waiting(&b, 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "the work pool is full: the rerun waits"
+        );
+        drop(_other);
+        let again = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(again.units(), gha(1));
     }
 
     /// A hold of `n` gha units whose record says GitHub has (or has not) picked the run up.
