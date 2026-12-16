@@ -254,6 +254,32 @@ data class TaskGraphGeometry(
     val canvasHeight: Double
         get() = if (vertical) slotOrigin + slotExtent + MARGIN else laneOrigin + laneExtent + MARGIN
 
+    /** How thick the pinned state-label strip is from the canvas edge: the heading column (vertical) or row, with the margin. */
+    val headingStripExtent: Double get() = MARGIN + (if (vertical) headingColumnWidth else headingBlockHeight)
+
+    /**
+     * How thick the pinned band-label strip is: the label row above the columns (vertical), with the
+     * margin. Zero in the horizontal layout, whose labels sit in the gap above each band's first lane
+     * and are pinned one by one, each with its own background.
+     */
+    val bandStripExtent: Double get() = if (vertical) MARGIN + BAND_LABEL_HEIGHT else 0.0
+
+    /**
+     * Where the pinned state labels' first cell sits in canvas coordinates when the graph is scrolled by
+     * ([scrollX], [scrollY]): MARGIN plus the scroll offset on the free axis (down for the heading column,
+     * sideways for the heading row), none on the other.
+     */
+    fun pinnedHeadingOrigin(scrollX: Double, scrollY: Double): GPoint =
+        if (vertical) GPoint(MARGIN, MARGIN + scrollY) else GPoint(MARGIN + scrollX, MARGIN)
+
+    /** The same for the band labels, which sit on the other edge: the free axis is the other one. */
+    fun pinnedBandLabelOrigin(scrollX: Double, scrollY: Double): GPoint =
+        if (vertical) GPoint(MARGIN + scrollX, MARGIN) else GPoint(MARGIN, MARGIN + scrollY)
+
+    /** How far a pinned layer's canvas-position cells move on screen: back by the scroll on the layer's free axis only. */
+    fun pinnedShift(scrollX: Double, scrollY: Double, headings: Boolean): GPoint =
+        if (headings == vertical) GPoint(0.0, -scrollY) else GPoint(-scrollX, 0.0)
+
     /** The heading cell of a zone: its slots' extent, in the heading row (the heading column when vertical). */
     fun zoneRect(first: Int, last: Int): GRect {
         val a = cardRect(first, 0)
