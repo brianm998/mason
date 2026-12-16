@@ -2022,6 +2022,14 @@ fn cancel(site: &Site, st: &State) -> bool {
         Some(id) => vec![ActionRun {
             id,
             branch: st.ref_name.clone(),
+            // The record says GitHub finished the run: it needs no cancel, and GitHub answers a
+            // cancel of it with 409 every time (a record stuck as `cancel_pending` asked every
+            // two minutes for hours, 2026-12-16).
+            status: if st.completed {
+                "completed".into()
+            } else {
+                String::new()
+            },
             ..Default::default()
         }],
         None if !st.dispatched && !st.cancel_pending => return true,
@@ -2041,11 +2049,20 @@ fn cancel(site: &Site, st: &State) -> bool {
     // A run GitHub already finished needs no cancel (and would refuse one).
     for r in mine.into_iter().filter(|r| r.status != "completed") {
         if let Err(e) = site.gh.cancel_own_run(r) {
+            if cancel_refused_as_over(&e.detail) {
+                continue;
+            }
             tracing::warn!(run = r.id, "could not cancel the run: {e}");
             all = false;
         }
     }
     all
+}
+
+/// Is a refused cancel GitHub's way of saying the run is already over ("Cannot cancel a workflow
+/// run that is completed")? Then there is nothing left to cancel. Pure.
+pub fn cancel_refused_as_over(detail: &str) -> bool {
+    detail.contains("HTTP 409") && detail.contains("run that is completed")
 }
 
 /// Stop following a run that is, or may be, out: cancel it, delete its ref and end its record.
@@ -4847,6 +4864,14 @@ pub fn reap_hold_etag(site: &Site, holds: &Path, record: &Path, etag: &mut Optio
         remove_hold(holds, &id);
         return true;
     }
+    // GitHub finished the run (the record says so), whatever its conclusion: the hold goes with
+    // no look, unless a live grant of this process still follows the run to collect it.
+    if st.completed && !grant_holds(&id) && !grant_holds_record(record) {
+        st.released = true;
+        delete_ref(site, &mut st, record);
+        remove_hold(holds, &id);
+        return true;
+    }
     let run = match st.run_id {
         Some(rid) => match site.gh.run_changed(rid, etag.as_deref()) {
             Ok(Some((r, e))) => {
@@ -5084,6 +5109,11 @@ pub fn look_at_run(site: &Site, record: &Path, written_ms: Option<u64>) -> Look 
     };
     if st.collected || st.released {
         return Look::Over("its record says collected or released".into());
+    }
+    // GitHub finished the run, whatever its conclusion: its runners are free, and no look is
+    // needed to know it.
+    if st.completed {
+        return Look::Over("its record says GitHub completed it".into());
     }
     let run = match st.run_id {
         Some(rid) => match site.gh.run_changed(rid, None) {
@@ -8602,6 +8632,60 @@ mod tests {
             Look::Over(_)
         ));
         assert!(matches!(no_site_look(None, now), Look::Over(_)));
+    }
+
+    #[test]
+    fn a_hold_whose_record_says_the_run_completed_is_freed_without_asking_github() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        // Every call to GitHub fails: the answer must come from the record.
+        let s = site(&r, FakeGh::new(&r, &zip, Mode::Status(500)), clock(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let (holds, rec) = adopted(&r, logs.path(), "c1");
+        let mut st = State::load(&rec).unwrap();
+        st.completed = true;
+        st.save(&rec);
+        assert!(matches!(look_at_run(&s, &rec, None), Look::Over(_)));
+        assert!(reap_hold(&s, &holds, &rec));
+        assert!(running_holds(&holds).is_empty());
+        let st = State::load(&rec).unwrap();
+        assert!(st.released && st.ref_deleted && st.completed);
+    }
+
+    #[test]
+    fn a_cancel_pending_record_of_a_completed_run_is_settled_without_a_cancel() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        // GitHub answers a cancel of the run with 409, as it does for a completed one.
+        *gh.cancel_409.lock().unwrap() = vec![4242];
+        let s = site(&r, gh.clone(), clock(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let (_, rec) = adopted(&r, logs.path(), "c2");
+        let mut st = State::load(&rec).unwrap();
+        st.completed = true;
+        st.cancel_pending = true;
+        st.save(&rec);
+        let said = settle_pending(&s, &rec, 0).expect("settled");
+        assert!(said.contains("cancelled"), "{said}");
+        assert!(gh.cancels.lock().unwrap().is_empty(), "no cancel was asked");
+        assert!(!rec.exists());
+        assert_eq!(refs(&r.bare), "");
+    }
+
+    #[test]
+    fn a_409_that_says_the_run_is_completed_is_not_a_failed_cancel() {
+        assert!(cancel_refused_as_over(
+            "Invalid: HTTP 409: Cannot cancel a workflow run that is completed."
+        ));
+        assert!(!cancel_refused_as_over(
+            "Invalid: HTTP 409: Cannot cancel a workflow run that has not been queued yet."
+        ));
+        assert!(!cancel_refused_as_over("HTTP 502: bad gateway"));
     }
 
     #[test]
