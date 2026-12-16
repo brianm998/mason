@@ -5,7 +5,7 @@ use super::ci_schedule::{
 };
 use crate::support::{describe_task, lw, sh, wait_for_reporting};
 use mason_core::TaskId;
-use mason_daemon::{batch_suite, place, placetimes, views::Ctx};
+use mason_daemon::{batch_suite, place, placetimes, selfguard, views::Ctx};
 use mason_protocol::BatchSuiteRun;
 
 fn landed(w: &lw::W, task: TaskId) -> BatchSuiteRun {
@@ -39,7 +39,12 @@ fn definition_then_one_crate_in_landing() {
     let def = sh(&w.s.repo, &["show", "origin/main:.mason/mason.toml"]);
     let edit = def.replace("whole\"", "whole changed\"");
     assert_ne!(edit, def);
-    let first = w.task("definition", &[(path, &edit)]);
+    // `.mason/mason.toml` is a protected file: the owner approves it in advance, so the
+    // landing does not wait for a person.
+    let first = w.task_with("definition", &[(path, &edit)], |w, t| {
+        let by = w.d.cfg.owner_names[0].clone();
+        selfguard::set_protected_approval(&w.d, t, true, &by).unwrap();
+    });
     let whole = landed(&w, first);
     let why = format!("whole: {path} changed (#{})", first.0);
     assert!(whole.scope.contains(&why), "{whole:?}");
