@@ -339,6 +339,18 @@ pub(crate) fn lists_partial(s: &Suite) -> bool {
             .is_some_and(|c| c.contains("test-shard.py"))
 }
 
+/// What the shards of a suite are balanced by: each test's median on GitHub (a node runs short
+/// tests about three times slower), else the one recorded before hosts were kept (#2903).
+pub(crate) fn shard_weights(
+    store: &mason_store::Store,
+    project: &str,
+    suite: &str,
+) -> std::collections::BTreeMap<String, u64> {
+    store
+        .test_medians(project, suite, Some(crate::placetimes::GITHUB))
+        .unwrap_or_default()
+}
+
 /// Which tests go to which shard, from the times and names this daemon has recorded for the
 /// suite (#701). Nothing recorded gives empty lists: every test then runs on its hash shard.
 pub(crate) fn shard_lists(
@@ -347,10 +359,7 @@ pub(crate) fn shard_lists(
     suite: &Suite,
     shards: u32,
 ) -> Vec<Vec<String>> {
-    let weights = d
-        .store
-        .test_medians(project, &suite.name)
-        .unwrap_or_default();
+    let weights = shard_weights(&d.store, project, &suite.name);
     let mut names: std::collections::BTreeSet<String> = weights.keys().cloned().collect();
     names.extend(d.store.passing_names(&suite.name).unwrap_or_default());
     // A test that was running far past its time at a cut-off has a shard of its own, so a real
@@ -554,6 +563,32 @@ pub fn landing_exit_scripts(own: &[String], red: &[String]) -> Vec<String> {
 /// The note a landing batch records for an exit suite that has no script to run.
 pub const LANDING_NO_EXIT: &str = "no exit scripts in the batch";
 
+/// Shards for an exit run of `scripts` scripts when the suite allows `max`: one per script, no
+/// more than `max`, and none for no script (decision 2753). A shard with no script still costs a
+/// job that prints nothing.
+pub(crate) fn exit_shards(max: u32, scripts: usize) -> u32 {
+    if scripts == 0 {
+        0
+    } else {
+        max.min(u32::try_from(scripts).unwrap_or(u32::MAX))
+    }
+}
+
+/// `suite` narrowed to the non-empty `list`: its command and shard command get `MASON_EXIT_ONLY`,
+/// its shards follow the list, and it is marked narrowed so it records no evidence.
+pub(crate) fn narrowed_exit_step(suite: &Suite, list: &[String]) -> Suite {
+    let mut s = suite.clone();
+    s.command = exit_only_paths_command(&suite.command, list);
+    s.shard_command = suite
+        .shard_command
+        .as_deref()
+        .map(|sc| exit_only_paths_command(sc, list));
+    s.shards = exit_shards(suite.shards, list.len());
+    s.min_tests = 1;
+    s.narrowed = true;
+    s
+}
+
 /// `suite` (an exit tier suite running the changed-exit-scripts runner) narrowed to `list`
 /// (decision 2200): its command and shard command get `MASON_EXIT_ONLY`. An empty list is `Err`
 /// with the note to record and runs nothing: an empty `MASON_EXIT_ONLY` must never mean "every
@@ -562,14 +597,7 @@ pub fn narrow_exit_for_landing(suite: &Suite, list: &[String]) -> Result<(Suite,
     if list.is_empty() {
         return Err(format!("{}: {BATCH_NOT_RUN}{LANDING_NO_EXIT}", suite.name));
     }
-    let mut s = suite.clone();
-    s.command = exit_only_paths_command(&suite.command, list);
-    s.shard_command = suite
-        .shard_command
-        .as_deref()
-        .map(|sc| exit_only_paths_command(sc, list));
-    s.min_tests = 1;
-    s.narrowed = true;
+    let s = narrowed_exit_step(suite, list);
     let note = format!(
         "{}: narrowed to the batch's own {} script(s); the nightly full run has the rest",
         suite.name,
@@ -621,14 +649,7 @@ pub(super) fn exit_own_step(
             suite.name
         )));
     }
-    let mut s = suite.clone();
-    s.command = exit_only_paths_command(&suite.command, &list);
-    s.shard_command = suite
-        .shard_command
-        .as_deref()
-        .map(|sc| exit_only_paths_command(sc, &list));
-    s.min_tests = 1;
-    s.narrowed = true;
+    let s = narrowed_exit_step(suite, &list);
     let ids: Vec<&str> = list
         .iter()
         .map(|p| p.rsplit('/').next().unwrap_or(p).trim_end_matches(".sh"))
@@ -995,7 +1016,7 @@ pub(super) fn narrow_packages_for_step(
         times: c
             .d
             .store
-            .test_medians(&c.project.id, &suite.name)
+            .test_medians(&c.project.id, &suite.name, None)
             .unwrap_or_default(),
         failed: reds.into_iter().flatten().cloned().collect(),
     });
@@ -2132,5 +2153,52 @@ mod landing_exit_tests {
             .starts_with("MASON_EXIT_ONLY='scripts/exit/s1.sh' "));
         assert!(s.narrowed);
         assert_eq!(s.min_tests, 1);
+    }
+
+    #[test]
+    fn exit_shards_follow_the_script_count() {
+        assert_eq!(exit_shards(4, 0), 0);
+        assert_eq!(exit_shards(4, 1), 1);
+        assert_eq!(exit_shards(4, 3), 3);
+        assert_eq!(exit_shards(4, 9), 4);
+    }
+
+    #[test]
+    fn narrowed_exit_suites_are_sized_to_the_list() {
+        let mut base = exit_suite();
+        base.shards = 4;
+        base.shard_command = Some("bash scripts/run-changed-exit-scripts.sh".into());
+        for (n, want) in [(1usize, 1u32), (3, 3), (9, 4)] {
+            let list: Vec<String> = (0..n).map(|i| format!("scripts/exit/s{i}.sh")).collect();
+            assert_eq!(narrow_exit_for_landing(&base, &list).unwrap().0.shards, want);
+            assert_eq!(narrowed_exit_step(&base, &list).shards, want);
+        }
+        assert!(narrow_exit_for_landing(&base, &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod shard_weight_tests {
+    use super::shard_weights;
+
+    #[test]
+    fn shards_balance_on_github_times_not_a_nodes() {
+        let d = tempfile::tempdir().unwrap();
+        let store = mason_store::Store::open(d.path().join("s.db")).unwrap();
+        let t = |n: &str, ms: u64| vec![(n.to_string(), ms)];
+        for n in ["a", "b", "c", "d"] {
+            store
+                .record_test_times("p", "cargo", "github", &t(n, 100), 1)
+                .unwrap();
+        }
+        store
+            .record_test_times("p", "cargo", "marmot", &t("a", 300), 2)
+            .unwrap();
+        let w = shard_weights(&store, "p", "cargo");
+        assert_eq!(w.get("a"), Some(&100));
+        let names = w.keys().cloned().collect();
+        let lists = crate::shards::assign(&names, &w, 2);
+        assert_eq!(lists[0].len(), 2);
+        assert_eq!(lists[1].len(), 2);
     }
 }

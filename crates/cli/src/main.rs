@@ -14,13 +14,14 @@
 //! mason logs <id> [--follow]
 //! mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
 //! mason debt list [--project P] | run <id> | waive <id> --reason R
-//! mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test>
+//! mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
 //! mason test parse <parser> <file> [--min N]
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason landing abandon <batch> --reason R
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
+//! mason express on [--project P] [--hours H] --reason R | off | status
 //! mason testing-pause start [--project P] [--scope landing|all] [--set waiting|waiting-and-testing|until-empty|list --tasks N,M] [--hours H] --reason R | status | end
 //! mason nightly-lift [--project P] --hours N --reason R | --off | status
 //! mason pause [--project P] [--mode all|claims|landing] --for 2h | mason resume [--project P] [--mode M] | mason pause list
@@ -128,6 +129,10 @@ mason: command-line client for the MASON pipeline
                                       step, is reviewed and lands like any task (--no-review: owner only)
   mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
                                       advance (holds = owner), or stop doing so
+  mason express on [--project P] [--hours H] --reason R | off | status
+                                      owner only: the queue-wide fast track (a testing pause of scope
+                                      landing, set until-empty): tasks reaching landing while it lasts
+                                      are fast-tracked too; it ends when the queue is empty
   mason testing-pause start [--project P] [--scope landing|all] [--set waiting|waiting-and-testing|until-empty|list]
                               [--tasks N,M] [--hours H] --reason R | status | end
                                       owner only: fast-track a set of the project's tasks through landing
@@ -208,7 +213,7 @@ mason: command-line client for the MASON pipeline
                                       and the landing floor still build the change and run the tests it
                                       adds (new #[test] fns, new exit scripts); a red there still stops it
   mason debt list | run <id> | waive <id> --reason R   what was skipped and not yet proven; run one on the base branch, or write it off (owner)
-  mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test>
+  mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
   mason test parse <parser> <file> [--min N]   read a results file the way a suite would, and judge it
   mason prompts eval [--project P] [--step review|diagnose|explore] [--against REV] [--candidate REV]
                                       replay past read-only steps under the prompts of two revisions and grade both
@@ -674,6 +679,7 @@ fn main() {
                 | "force"
                 | "answer"
                 | "testing-pause"
+                | "express"
                 | "nightly-lift"
                 | "abandon"
         )
@@ -2096,6 +2102,52 @@ fn main() {
                 return println!("{r:#}");
             }
             println!("{}", testing_pause_text(&project, &r));
+        }
+        "express" => {
+            let sub = a.pos().unwrap_or_else(|| die("express on | off | status"));
+            let project = project_of(&mut a);
+            let path = format!("/projects/{project}/testing-pause");
+            let r = match sub.as_str() {
+                "on" => {
+                    let hours: u64 = a
+                        .opt("--hours")
+                        .map(|v| {
+                            v.parse()
+                                .unwrap_or_else(|_| die("--hours is a number 1 to 24"))
+                        })
+                        .unwrap_or(24);
+                    let reason = a.opt("--reason").unwrap_or_default();
+                    finish(&a);
+                    act_as_owner();
+                    or_die(d.call(
+                        "POST",
+                        &path,
+                        Some(&json!({"scope": "landing", "set": "until_empty",
+                                     "hours": hours, "reason": reason})),
+                    ))
+                }
+                "status" => {
+                    finish(&a);
+                    or_die(d.call("GET", &path, None))
+                }
+                "off" => {
+                    finish(&a);
+                    act_as_owner();
+                    or_die(d.call("DELETE", &path, None))
+                }
+                other => die(&format!("unknown express command {other:?}\n\n{HELP}")),
+            };
+            if json_out {
+                return println!("{r:#}");
+            }
+            match r["line"].as_str() {
+                Some(l) if r["state"] == "on" => println!(
+                    "{project}: {l} (set {}, scope {})",
+                    r["set"].as_str().unwrap_or("?"),
+                    r["scope"].as_str().unwrap_or("?")
+                ),
+                _ => println!("{}", testing_pause_text(&project, &r)),
+            }
         }
         "nightly-lift" => {
             // Owner only: let queued tasks start while the full test is red (#2425).
@@ -3870,6 +3922,9 @@ fn main() {
                 for w in c["ignored"].as_array().into_iter().flatten() {
                     println!("  warning: {}", w.as_str().unwrap_or("?"));
                 }
+                if let Some(l) = p["express"].as_str() {
+                    println!("  {l}");
+                }
                 let queued = p["queued"].as_array().map_or(0, Vec::len);
                 let moving: Vec<String> = p["collecting_for"]
                     .as_array()
@@ -3953,6 +4008,12 @@ fn main() {
                 // What looks wrong with it: a count past the whole suite, a split (#2258).
                 if let Some(w) = b["warning"].as_str().filter(|w| !w.is_empty()) {
                     println!("    warning: {w}");
+                }
+                // The repair session live, or what it left, and the round's rungs (s2959).
+                for key in ["fix_line", "rung_line"] {
+                    if let Some(l) = b[key].as_str().filter(|l| !l.is_empty()) {
+                        println!("    {l}");
+                    }
                 }
                 for line in batch_red_tests::lines(b) {
                     println!("    {line}");
@@ -4088,7 +4149,7 @@ fn main() {
                 }
                 for x in ledger {
                     println!(
-                        "{} :: {}   known red ({}), fix {}, since {}, last seen {}{}",
+                        "{} :: {}   known red ({}), fix {}, since {}, last seen {}{}{}",
                         x["suite"].as_str().unwrap_or("?"),
                         x["test"].as_str().unwrap_or("?"),
                         x["source"].as_str().unwrap_or("?"),
@@ -4100,7 +4161,12 @@ fn main() {
                         x["note"]
                             .as_str()
                             .filter(|n| !n.is_empty())
-                            .map_or(String::new(), |n| format!("   {n}"))
+                            .map_or(String::new(), |n| format!("   {n}")),
+                        if x["fix_landed"].as_bool().unwrap_or(false) {
+                            "   [fix landed, re-run owed]"
+                        } else {
+                            ""
+                        }
                     );
                 }
                 for x in list {
@@ -4139,6 +4205,18 @@ fn main() {
                     Some(&json!({"suite": suite, "test": test, "owner": owner, "days": days, "reason": reason})),
                 ));
                 println!("Quarantined {suite} :: {test} for {days} day(s), owned by {owner}");
+            }
+            Some("rerun") => {
+                let project = a
+                    .opt("--project")
+                    .unwrap_or_else(|| die("which project? --project P"));
+                finish(&a);
+                let r = or_die(d.call(
+                    "POST",
+                    "/quarantine/rerun",
+                    Some(&json!({"project": project})),
+                ));
+                println!("Started the re-runs of tasks {}", r["started"]);
             }
             Some("remove") => {
                 let suite = a.pos().unwrap_or_else(|| die("which suite?"));
@@ -6107,11 +6185,15 @@ fn print_report(r: &serde_json::Value) {
         println!("slowest tests (median run time of the last runs, without the wait for a test world; share of the suite's tests):");
         for t in &slow {
             println!(
-                "  {:>8}  {:>5}%  {}::{}",
+                "  {:>8}  {:>5}%  {}::{}{}",
                 format!("{:.2}s", t["median_ms"].as_f64().unwrap_or(0.0) / 1000.0),
                 t["share_percent"],
                 t["suite"].as_str().unwrap_or(""),
-                t["test"].as_str().unwrap_or("")
+                t["test"].as_str().unwrap_or(""),
+                match t["host"].as_str().unwrap_or("") {
+                    "" => String::new(),
+                    h => format!("  [{h}]"),
+                }
             );
         }
     }

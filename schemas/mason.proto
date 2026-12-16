@@ -115,6 +115,9 @@ message Subscribe {
   // The task graph's layout: empty or `auto` (board above 20 cards), `timeline` or `board`.
   // Additive (#2755).
   string graph_layout = 14;
+  // The folds of the task graph the owner opened (`GraphFold.key`s). A fold not listed is closed;
+  // sending it again after a second click leaves it out. Additive (#2759).
+  repeated uint64 graph_expanded = 15;
 }
 
 message Ping {
@@ -1146,6 +1149,21 @@ message GraphNode {
   TaskRow row = 14;
   // The task's health badge, the same as `row.badge` (#2206). Additive.
   TaskBadge badge = 15;
+  // Set on a fold card: the card stands for these tasks (#2759). Its `id` is `fold.key`, `title`
+  // reads "6 queued · next #2111" or "+3 more". Additive.
+  GraphFold fold = 16;
+}
+
+// Tasks the board draws as one card until the owner opens them (#2759).
+message GraphFold {
+  // The first member's id; also the id of the fold's card.
+  uint64 key = 1;
+  // `stack` (a cluster of queued tasks) or `more` (the rest of a crowded pool cell).
+  string kind = 2;
+  // The folded tasks, the first being `key`.
+  repeated uint64 members = 3;
+  // The owner opened it: the members are cards and no fold card is drawn.
+  bool open = 4;
 }
 
 // One task a card depends on. A blocker outside the subscription's projects has only `id`,
@@ -1209,6 +1227,9 @@ message TaskGraphView {
   // Board layout only: the strips of lanes, one per dependency cluster and one per project's pool
   // of tasks with no edge. Empty in timeline layout. Additive (#2755).
   repeated GraphGroup groups = 9;
+  // Board layout only: every fold there could be, closed and open, so a client can offer to
+  // fold an open one again. Additive (#2759).
+  repeated GraphFold folds = 10;
 }
 
 // A strip of lanes in the board layout.
@@ -2036,6 +2057,10 @@ message BatchLine {
   // it may take; 0 when not known. `split_round` is now 0 until a split search has started.
   uint32 verify_round = 26;
   uint32 round_limit = 27;
+  // s2959: one line of the repair's live progress or result, and of the round's rungs.
+  // (Numbered after #2658's 26 and 27, which develop took first.)
+  string fix_line = 28;
+  string rung_line = 29;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2396,6 +2421,50 @@ message BatchDetail {
   repeated BatchStep steps = 16;
   // Why each suite ran whole or narrowed, where, and where its time went.
   repeated BatchSuiteRun suite_runs = 17;
+  // The repair or conflict-resolver session running now, and every one that ended (s2959).
+  optional FixLive fix_live = 18;
+  repeated FixResult fix_results = 19;
+  // Every rung of every round, in order, each with its runs and its verdict.
+  repeated RungDetail rungs = 20;
+}
+
+// The live progress of a repair or conflict-resolver session.
+message FixLive {
+  string kind = 1;
+  uint64 started_ms = 2;
+  uint64 elapsed_ms = 3;
+  uint32 turns = 4;
+  // "editing crates/core/src/access.rs", "running git diff".
+  string last_tool = 5;
+  // Where the step host's journal can be read for more.
+  string journal = 6;
+}
+
+// What a repair session left on the batch.
+message FixResult {
+  uint32 round = 1;
+  uint32 attempt = 2;
+  uint64 at_ms = 3;
+  // "fixed", "still red", "refused by gate", "timed out".
+  string outcome = 4;
+  string commit = 5;
+  repeated string files = 6;
+  // The first 600 characters of the closing summary.
+  string summary = 7;
+  string detail = 8;
+}
+
+// One rung of the red ladder in one round.
+message RungDetail {
+  uint32 round = 1;
+  // "rerun-failed", "fix-base", "fix-forward", "bisect".
+  string name = 2;
+  // Members of a bisect subset.
+  repeated uint64 members = 3;
+  repeated BatchSuiteRun runs = 4;
+  string verdict = 5;
+  // The run's own id prefix, e.g. b1619-r1-bis2.
+  string id = 6;
 }
 
 message ResolverRunDetail {
@@ -2416,6 +2485,11 @@ message BatchSuiteRun {
   string placed = 4;
   repeated BatchSuiteSegment segments = 5;
   string actual = 6;
+  // When the command began, "green" / "red" / "vacuous", and the runner label it ran on
+  // ("ubuntu-latest", "windows-2022", a node's name) (s2959).
+  uint64 started_ms = 7;
+  string result = 8;
+  string runner = 9;
 }
 
 message BatchSuiteSegment {

@@ -485,9 +485,35 @@ struct TempRef<'a> {
     name: String,
 }
 
+/// `id` as one component of a git ref name. A run id may hold what a ref name may not: the
+/// `~` of a `<suite>~ledger` re-run made `git update-ref` fail every time ("no node had room")
+/// and gave the suite back for good. Each such character becomes `-`; an id that is already
+/// valid is unchanged. Pure.
+pub(crate) fn ref_component(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    let mut last = '/';
+    for c in id.chars() {
+        let bad = c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '/')
+            || (c == '.' && (last == '.' || last == '/'))
+            || (c == '{' && last == '@');
+        let c = if bad { '-' } else { c };
+        out.push(c);
+        last = c;
+    }
+    if out.is_empty() {
+        out.push('-');
+    }
+    if out.ends_with('.') || out.ends_with(".lock") {
+        out.push('_');
+    }
+    out
+}
+
 impl<'a> TempRef<'a> {
     fn new(cwd: &'a Path, id: &str, sha: &str) -> Result<TempRef<'a>, String> {
-        let name = format!("refs/mason/node/{id}");
+        let name = format!("refs/mason/node/{}", ref_component(id));
         git(cwd, &["update-ref", &name, sha])?;
         Ok(TempRef { cwd, name })
     }
@@ -2141,6 +2167,51 @@ mod tests {
         assert!(node.bundles.borrow().is_empty());
         // No temporary ref is left behind.
         assert_eq!(git_text(t.path(), &["for-each-ref", "refs/mason/"]), None);
+    }
+
+    /// `git check-ref-format`'s answer for a ref built from `id`.
+    fn is_ref(id: &str) -> bool {
+        std::process::Command::new("git")
+            .args([
+                "check-ref-format",
+                &format!("refs/mason/node/{}", ref_component(id)),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn a_run_id_with_a_tilde_or_other_forbidden_characters_makes_a_valid_ref() {
+        // The id of a ledger re-run, from the log of 2026-12-16.
+        let id = "ledger2485-u1797383405327-test-gui~ledger";
+        assert_eq!(
+            ref_component(id),
+            "ledger2485-u1797383405327-test-gui-ledger"
+        );
+        assert!(is_ref(id));
+        for id in [
+            "a b",
+            "a^b",
+            "a:b",
+            "a?b",
+            "a*b",
+            "a[b",
+            "a\\b",
+            "a..b",
+            "a@{b",
+            ".hidden",
+            "ends.",
+            "x.lock",
+            "a/b",
+            "",
+            "t7r2-check-fmt0",
+        ] {
+            assert!(is_ref(id), "{id:?} -> {}", ref_component(id));
+        }
+        // A valid id is left as it is.
+        assert_eq!(ref_component("s2230-d"), "s2230-d");
+        assert_eq!(ref_component("s2230-e-base"), "s2230-e-base");
     }
 
     #[test]
