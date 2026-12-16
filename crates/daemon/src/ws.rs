@@ -65,6 +65,8 @@ struct Sub {
     timeline_span_ms: u64,
     /// The task graph's layout choice (empty: auto).
     graph_layout: String,
+    /// The task graph folds the owner opened.
+    graph_expanded: Vec<u64>,
     /// The monitor's selected projects, for the landing cards (empty: all).
     projects: Vec<String>,
     /// The owner chat session whose updates are pushed (0: none).
@@ -89,6 +91,7 @@ impl Default for Sub {
             downloads_other: false,
             timeline_span_ms: 0,
             graph_layout: String::new(),
+            graph_expanded: vec![],
             projects: vec![],
             session: 0,
             owner: false,
@@ -202,6 +205,7 @@ fn compute(d: &Daemon, sub: &Sub) -> (u64, Vec<View>) {
     ctx.downloads_other = sub.downloads_other;
     ctx.timeline_span_ms = sub.timeline_span_ms;
     ctx.graph_layout = sub.graph_layout.clone();
+    ctx.graph_expanded = sub.graph_expanded.clone();
     ctx.projects = sub.projects.clone();
     ctx.viewer_owner = sub.owner;
     let views = sub
@@ -386,6 +390,7 @@ async fn session(
                     downloads_other: sub.downloads_other,
                     timeline_span_ms: sub.timeline_span_ms,
                     graph_layout: sub.graph_layout.clone(),
+                    graph_expanded: sub.graph_expanded.clone(),
                     projects: sub.projects.clone(),
                     session: sub.session,
                     owner: sub.owner,
@@ -573,6 +578,7 @@ async fn session(
                             downloads_other: s.downloads_other,
                             timeline_span_ms: s.timeline_span_ms,
                             graph_layout: s.graph_layout,
+                            graph_expanded: s.graph_expanded,
                             projects: s.projects,
                             session: s.session,
                             owner: viewer_owner,
@@ -588,7 +594,8 @@ async fn session(
                                     && (old.downloads_by != sub.downloads_by
                                         || old.downloads_other != sub.downloads_other))
                                 || (*k == ViewKind::Timeline && old.timeline_span_ms != sub.timeline_span_ms)
-                                || (*k == ViewKind::TaskGraph && old.graph_layout != sub.graph_layout)
+                                || (*k == ViewKind::TaskGraph && (old.graph_layout != sub.graph_layout
+                                    || old.graph_expanded != sub.graph_expanded))
                                 || (*k == ViewKind::Editor && old.editor_step != sub.editor_step)
                                 || (*k == ViewKind::CpuHistory && old.cpu_span_ms != sub.cpu_span_ms)
                                 || (*k == ViewKind::DiskHistory && old.disk_span_ms != sub.disk_span_ms)
@@ -932,6 +939,7 @@ async fn push_views(d: &Arc<Daemon>, sock: &mut WebSocket, sub: &Sub, e: Encodin
             downloads_other: sub.downloads_other,
             timeline_span_ms: sub.timeline_span_ms,
             graph_layout: sub.graph_layout.clone(),
+            graph_expanded: sub.graph_expanded.clone(),
             projects: sub.projects.clone(),
             session: sub.session,
             owner: sub.owner,

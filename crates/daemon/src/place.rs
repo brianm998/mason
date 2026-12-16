@@ -1151,9 +1151,21 @@ pub fn node_room_for(
     task: Option<u64>,
     suite: &mason_testing::Suite,
 ) -> Option<NodeRoom> {
+    node_room_or_why(d, project, task, suite).ok()
+}
+
+/// [`node_room_for`] with the reason there is no room: what a waiting check says the first time
+/// it looks for a node and finds none (the stay rules, `prefer = "github"`, the run-time rule
+/// that left a node out, or what the nodes' own state says).
+pub fn node_room_or_why(
+    d: &Daemon,
+    project: &str,
+    task: Option<u64>,
+    suite: &mason_testing::Suite,
+) -> Result<NodeRoom, String> {
     let f = facts_for(d, project, task, suite);
-    if shared_stay(&f).is_some() {
-        return None;
+    if let Some(why) = shared_stay(&f) {
+        return Err(why);
     }
     // `prefer = "github"` holds for a waiting check as for a new run, where it has a GitHub to
     // wait for (#2029).
@@ -1165,9 +1177,42 @@ pub fn node_room_for(
         },
         f.project_runs_on.is_some(),
     ) {
-        return None;
+        return Err("`prefer = \"github\"` keeps a waiting check on GitHub".into());
     }
-    best_node(&f.nodes).cloned()
+    match best_node(&f.nodes) {
+        Some(n) => Ok(n.clone()),
+        None => {
+            let (enabled, allowed, cands) =
+                crate::nodes::candidates_for(d, project, &suite.name, &suite.command);
+            Err(no_room_text(
+                &f.slow_notes,
+                crate::nodewait::diagnose(enabled, allowed, &cands).map(|w| w.text()),
+            ))
+        }
+    }
+}
+
+/// Does a node with `free` units have one for a check that is not yet in its line, with
+/// `waiting` requests already queued for the node's units? Pure.
+pub fn unspoken_for(free: u32, waiting: u32) -> bool {
+    free > waiting
+}
+
+/// The reason no node has room for a waiting check: what left a node out for its run times
+/// (`notes`), and what the nodes themselves say (`diagnosis`; `None` when a node reports a free
+/// job, so something else left it out). Pure.
+pub fn no_room_text(notes: &[String], diagnosis: Option<String>) -> String {
+    let mut parts: Vec<String> = notes.to_vec();
+    match diagnosis {
+        Some(w) => parts.push(w),
+        None if parts.is_empty() => parts.push(
+            "a node reports a free job, but it is refused this suite or has no room by the \
+             broker's count"
+                .into(),
+        ),
+        None => {}
+    }
+    parts.join("; ")
 }
 
 /// The node a suite request that waits for GitHub runner units may move to now, or `None`
@@ -2094,6 +2139,41 @@ pub fn config_view(d: &Daemon, project: &str) -> Vec<Value> {
                    "text": p.text(), "from": p.from().label()})
         })
         .collect()
+}
+
+#[cfg(test)]
+mod no_room_text_tests {
+    use super::{no_room_text, unspoken_for};
+
+    #[test]
+    fn a_free_job_that_waiting_requests_will_take_is_not_room_for_another() {
+        assert!(unspoken_for(2, 1));
+        assert!(!unspoken_for(2, 2));
+        assert!(!unspoken_for(1, 3));
+        assert!(!unspoken_for(0, 0));
+    }
+
+    #[test]
+    fn the_reason_joins_the_run_time_notes_and_what_the_nodes_say() {
+        assert_eq!(
+            no_room_text(&[], Some("node full: every job slot is in use".into())),
+            "node full: every job slot is in use"
+        );
+        assert_eq!(
+            no_room_text(
+                &["clippy takes 3 min on marmot".into()],
+                Some("node full: every job slot is in use".into())
+            ),
+            "clippy takes 3 min on marmot; node full: every job slot is in use"
+        );
+        // A node with a free job, left out for its run times: the notes are the reason.
+        assert_eq!(
+            no_room_text(&["clippy takes 3 min on marmot".into()], None),
+            "clippy takes 3 min on marmot"
+        );
+        // A free job and no note: it still says something.
+        assert!(no_room_text(&[], None).contains("reports a free job"));
+    }
 }
 
 #[cfg(test)]

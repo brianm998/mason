@@ -115,6 +115,9 @@ message Subscribe {
   // The task graph's layout: empty or `auto` (board above 20 cards), `timeline` or `board`.
   // Additive (#2755).
   string graph_layout = 14;
+  // The folds of the task graph the owner opened (`GraphFold.key`s). A fold not listed is closed;
+  // sending it again after a second click leaves it out. Additive (#2759).
+  repeated uint64 graph_expanded = 15;
 }
 
 message Ping {
@@ -1160,6 +1163,21 @@ message GraphNode {
   TaskRow row = 14;
   // The task's health badge, the same as `row.badge` (#2206). Additive.
   TaskBadge badge = 15;
+  // Set on a fold card: the card stands for these tasks (#2759). Its `id` is `fold.key`, `title`
+  // reads "6 queued · next #2111" or "+3 more". Additive.
+  GraphFold fold = 16;
+}
+
+// Tasks the board draws as one card until the owner opens them (#2759).
+message GraphFold {
+  // The first member's id; also the id of the fold's card.
+  uint64 key = 1;
+  // `stack` (a cluster of queued tasks) or `more` (the rest of a crowded pool cell).
+  string kind = 2;
+  // The folded tasks, the first being `key`.
+  repeated uint64 members = 3;
+  // The owner opened it: the members are cards and no fold card is drawn.
+  bool open = 4;
 }
 
 // One task a card depends on. A blocker outside the subscription's projects has only `id`,
@@ -1223,6 +1241,9 @@ message TaskGraphView {
   // Board layout only: the strips of lanes, one per dependency cluster and one per project's pool
   // of tasks with no edge. Empty in timeline layout. Additive (#2755).
   repeated GraphGroup groups = 9;
+  // Board layout only: every fold there could be, closed and open, so a client can offer to
+  // fold an open one again. Additive (#2759).
+  repeated GraphFold folds = 10;
 }
 
 // A strip of lanes in the board layout.
