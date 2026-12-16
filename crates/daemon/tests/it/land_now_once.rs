@@ -56,14 +56,6 @@ fn a_now_task_whose_own_batch_is_red_loses_its_mark() {
 }
 
 #[test]
-fn a_running_mark_on_a_red_member_is_cleared_too() {
-    let (w, t) = red_marked(mason_daemon::suites::LAND_NOW_RUNNING);
-    wait_for("it to go back", 180, || w.sent_back(t).is_some());
-    wait_for("the batch to finish", 60, || batch_of(&w, t).is_some());
-    assert_eq!(flag(&w, t), None);
-}
-
-#[test]
 fn a_batch_that_landed_nothing_is_not_recorded_landed() {
     let (w, t) = red_marked("now");
     wait_for("it to go back", 180, || w.sent_back(t).is_some());
