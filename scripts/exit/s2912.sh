@@ -9,10 +9,6 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 grep -q 'graph.groups' "$page" || fail "TaskGraphPage.swift does not draw groups"
 grep -q 'graph:layout' "$page" || fail "TaskGraphPage.swift has no graph:layout control"
 grep -q 'graph:group:' "$page" || fail "TaskGraphPage.swift has no graph:group identifiers"
-python3 -I - <<'PY' || fail "features.toml lacks [feature.task-graph-board] with swift done"
-import sys, tomllib
-t = tomllib.load(open("clients/features.toml", "rb"))
-f = t["feature"]["task-graph-board"]
-sys.exit(0 if f.get("swift") == "done" else 1)
-PY
+awk '/^\[feature\.task-graph-board\]/{f=1;next} /^\[/{f=0} f&&/^swift = "done"/{ok=1} END{exit !ok}' clients/features.toml \
+  || fail "features.toml lacks [feature.task-graph-board] with swift done"
 echo "ok s2912"

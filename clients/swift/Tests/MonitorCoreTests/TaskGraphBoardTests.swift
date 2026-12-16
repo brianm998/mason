@@ -87,6 +87,7 @@ final class TaskGraphBoardTests: XCTestCase {
         XCTAssertEqual(TaskGraphGeometry(v).gutter, 0)
     }
 
+    @MainActor
     func testSubscribeSendsTheChosenLayoutOnlyFromTheGraphPage() {
         let m = MonitorModel()
         m.go(.graph)
