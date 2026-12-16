@@ -47,6 +47,8 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   run `run_check` name `tests` with `tests: ["sNNNN"]` and get it green before `submit_change`.
 - If you add an exit script: After adding `scripts/exit/sNNNN.sh`, run `python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv`
   and commit the census with the script (the `exit-census` suite fails a script without a row).
+- If you add an exit script: run `bash scripts/check-exit-guards.sh && bash scripts/check-exit-portability.sh` (shell only, allowed on this Mac)
+  before `submit_change`; the landing `lint` tier runs them and one red parks the whole batch.
 - If you add an exit script: Don't add a line to `scripts/exit/weights.txt` for a new exit script: unknown scripts weigh 60 and
   `record-exit-weights.sh` measures them; appending there makes batch-mates conflict.
 - An exit-scripts `FAIL sN (not run: out of time; ...)` is not a failure: run the check again to
