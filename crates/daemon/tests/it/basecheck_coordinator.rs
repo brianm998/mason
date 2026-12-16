@@ -30,6 +30,16 @@ fn start_node(s: &Scratch) -> GroupChild {
         "[node]\nserve = true\nport = 0\nbind = [\"127.0.0.1\"]\n",
     )
     .unwrap();
+    let test_config = s.root.path().join("test-config-for-node");
+    std::fs::write(
+        &test_config,
+        format!(
+            "cpu_file={}\ndisk_file={}\n",
+            s.root.path().join("cpu-for-masond").display(),
+            s.root.path().join("disk-for-masond").display()
+        ),
+    )
+    .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_masond"));
     let mut node = GroupChild::spawn(
         cmd.args([
@@ -50,8 +60,7 @@ fn start_node(s: &Scratch) -> GroupChild {
         .arg(bin("mason-adapters", "mason-mcp"))
         .env("MASON_NO_MDNS", "1")
         .env("MASON_NODE_ALLOW_UNSIGNED", "1")
-        .env("MASON_CPU_FILE", s.root.path().join("cpu-for-masond"))
-        .env("MASON_DISK_FILE", s.root.path().join("disk-for-masond"))
+        .env("MASON_TEST_CONFIG", &test_config)
         .stdout(Stdio::null())
         .stderr(log),
     )

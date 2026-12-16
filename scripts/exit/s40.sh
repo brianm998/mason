@@ -26,7 +26,7 @@ root=$(mktemp -d /tmp/mason-s40.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 
-cargo build -q -p mason-daemon -p mason-conformance
+cargo build -q --features mason-daemon/test-config -p mason-daemon -p mason-conformance
 bin=target/debug
 
 # Run cargo test; on a failure (or a run that prints no result) show everything it said.

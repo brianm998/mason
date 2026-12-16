@@ -58,63 +58,21 @@ pub struct CheckSpec {
     pub place: Option<(Option<mason_core::TaskId>, Box<mason_testing::Suite>)>,
     /// A landing check (#702): no task owns it, so it follows the global switch alone.
     pub global: bool,
+    /// An agent's `run_check` without `fresh`: a delivered run of the same tree and command
+    /// whose result is still on disk answers this call, and nothing is run (#2874). `false`
+    /// for everything else (release, landing, the test step).
+    pub reuse_delivered: bool,
 }
 
-/// What a step host's command holds of the machine, as recorded at its start.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostHold {
-    pub dir: PathBuf,
-    pub label: String,
-    pub uses: std::collections::BTreeMap<String, u32>,
-}
-
-const HOLDS_FILE: &str = "holds.kv";
+pub use crate::hostholds::{running_holds, HostHold};
 
 fn write_holds(dir: &Path, spec: &CheckSpec) {
-    if spec.holds.is_empty() {
-        return;
-    }
-    let uses = spec
-        .holds
-        .iter()
-        .map(|(k, n)| format!("{k}={n}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let _ = write_kv(
-        &dir.join(HOLDS_FILE),
-        &[("label", spec.label.replace('\n', " ")), ("uses", uses)],
-    );
-}
-
-/// Every step host under `hosts` whose command still runs and recorded slots it holds.
-/// A host whose command ended, or that was lost, holds nothing.
-pub fn running_holds(hosts: &Path) -> Vec<HostHold> {
-    use mason_step_host::registry::{HostState, Registry};
-    let Ok(all) = Registry::new(hosts).scan() else {
-        return vec![];
-    };
-    all.into_iter()
-        .filter(|h| h.state == HostState::Running)
-        .filter_map(|h| {
-            let kv = read_kv(&h.info.dir.join(HOLDS_FILE)).ok()?;
-            let uses = kv
-                .get("uses")?
-                .split(',')
-                .filter_map(|p| {
-                    let (k, n) = p.split_once('=')?;
-                    Some((k.to_string(), n.parse().ok()?))
-                })
-                .collect();
-            Some(HostHold {
-                dir: h.info.dir,
-                label: kv
-                    .get("label")
-                    .cloned()
-                    .unwrap_or_else(|| h.info.id.clone()),
-                uses,
-            })
-        })
-        .collect()
+    crate::hostholds::write(&HostHold {
+        dir: dir.to_path_buf(),
+        label: spec.label.clone(),
+        uses: spec.holds.clone(),
+        ..Default::default()
+    });
 }
 
 /// Where a check's live counts go: the develop step's run, as the sub-count `name`, from
@@ -221,6 +179,9 @@ pub struct CheckOutcome {
     /// For a run that carried a build and did not pass: which part ended it, "build" or
     /// "run", when the runner said. `None` otherwise.
     pub phase: Option<String>,
+    /// `Some(id)` when nothing was run: the result of the earlier, delivered run `id` of the
+    /// same tree and command is shown again (#2874).
+    pub reused: Option<String>,
 }
 
 type Shared = Result<CheckOutcome, String>;
@@ -458,7 +419,15 @@ pub fn answered(task: u64, run: u64) {
 /// this takes a new number, instead of attaching to this one's result. For a check that runs a
 /// suite again within one call (#1609).
 pub fn release(spec: &CheckSpec, id: &str) {
-    mark_delivered(spec, id, &run_key(spec));
+    // `released`: not reused by a later call either (#2874).
+    let _ = write_kv(
+        &record_path(spec, id),
+        &[
+            ("key", run_key(spec)),
+            ("delivered", "1".into()),
+            ("released", "1".into()),
+        ],
+    );
 }
 
 fn mark_delivered(spec: &CheckSpec, id: &str, key: &str) {
@@ -520,6 +489,80 @@ fn recorded_off_mac(d: &Arc<Daemon>, spec: &CheckSpec, id: &str) -> bool {
             || crate::remote::collected(&spec.log_dir, id, &spec.tree).is_some())
 }
 
+/// Runs whose kept result a reopened batch has already taken once in this process: a second
+/// call for the same step (a retry of a red result) runs the check.
+fn taken() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// The result of a run of `spec` that finished before a restart, for a landing batch reopened in
+/// its first round (#2992): a finished run of this id prefix (which carries the batch, round,
+/// tier and suite) over the same tree and command whose result is complete, a GitHub run that
+/// was collected or a local run with its exit record. A run cut off, not collected or over
+/// another tree is not one: `None`, and the caller runs the check. Each such run is taken once.
+pub fn kept_result(d: &Arc<Daemon>, spec: &CheckSpec, first_round: bool) -> Option<CheckOutcome> {
+    if !first_round {
+        return None;
+    }
+    let key = run_key(spec);
+    for n in 0u32.. {
+        let id = format!("{}{n}", spec.id_prefix);
+        let Ok(kv) = read_kv(&record_path(spec, &id)) else {
+            break;
+        };
+        let delivered = kv.get("delivered").map(String::as_str) == Some("1");
+        let live = inflight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&d.cfg.hosts_dir().join(&id));
+        if !delivered || live || kv.contains_key("superseded") {
+            continue;
+        }
+        let github = crate::remote::collected(&spec.log_dir, &id, &spec.tree);
+        let exit = read_kv(&spec.log_dir.join(format!("{id}.exit"))).ok();
+        let num = |k: &str| exit.as_ref().and_then(|e| e.get(k)?.parse::<i64>().ok());
+        let log = spec.log_dir.join(format!("{id}.log"));
+        let facts = crate::reopen::KeptRun {
+            key_match: kv.get("key") == Some(&key),
+            tree_match: true,
+            collected: github.is_some() || (exit.is_some() && log.exists()),
+            signal: github
+                .as_ref()
+                .map_or_else(|| num("signal").unwrap_or(1) != 0, |f| f.signal != 0),
+            timed_out: github.as_ref().is_some_and(|f| f.timed_out),
+            stopped: false,
+        };
+        if !crate::reopen::kept(&facts, first_round) {
+            continue;
+        }
+        if !taken()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(spec.log_dir.join(&id))
+        {
+            continue;
+        }
+        return Some(match github {
+            Some(f) => collected_outcome(spec, &id, f),
+            None => {
+                let full = std::fs::read_to_string(&log).unwrap_or_default();
+                CheckOutcome {
+                    passed: num("code") == Some(0),
+                    timed_out: false,
+                    output: crate::jobs::tail(&full, 40),
+                    full,
+                    id,
+                    stopped: None,
+                    phase: None,
+                    reused: None,
+                }
+            }
+        });
+    }
+    None
+}
+
 /// Run `spec` (or attach to, or take the result of, the run that already is it).
 /// Blocks until there is a result.
 pub fn run(d: &Arc<Daemon>, spec: &CheckSpec, grant: &crate::remote::Grant) -> Shared {
@@ -550,6 +593,7 @@ pub(crate) fn run_observed(
     // Earlier runs of this prefix on another tree that nobody here is collecting: a call
     // on a new tree means their results will never be asked for.
     let mut superseded: Vec<String> = vec![];
+    let mut reuse_of: Option<String> = None;
     let (id, slot, collector) = {
         let mut map = inflight().lock().unwrap_or_else(|e| e.into_inner());
         let mut n = 0u32;
@@ -572,7 +616,17 @@ pub(crate) fn run_observed(
                 Ok(kv) => {
                     let same = kv.get("key") == Some(&key);
                     let delivered = kv.get("delivered").map(String::as_str) == Some("1");
-                    if same && !delivered {
+                    let reusable = same
+                        && delivered
+                        && spec.reuse_delivered
+                        && !kv.contains_key("superseded")
+                        && !kv.contains_key("released")
+                        && !map.contains_key(&mapkey)
+                        && spec.log_dir.join(format!("{id}.log")).exists();
+                    if reusable {
+                        reuse_of = Some(id.clone());
+                    }
+                    if (same && !delivered) || reusable {
                         if let Some(slot) = map.get(&mapkey) {
                             break (id, slot.clone(), false);
                         }
@@ -650,7 +704,12 @@ pub(crate) fn run_observed(
         key: d.cfg.hosts_dir().join(&id),
         armed: true,
     };
-    let res = collect(d, spec, &id, progress, grant, waiting);
+    let mut res = collect(d, spec, &id, progress, grant, waiting);
+    if reuse_of.as_deref() == Some(id.as_str()) {
+        if let Ok(o) = &mut res {
+            o.reused = Some(id.clone());
+        }
+    }
     // A `favor-local` placement stood for this run only (#832).
     if let (Some((t, s)), Some(project)) = (
         spec.place.as_ref(),
@@ -1135,6 +1194,7 @@ fn remote_check(
                 id: id.to_string(),
                 stopped: note.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                 phase: None,
+                reused: None,
             }),
             Ok((Some(rm::Outcome::Done(f)), notes)) => {
                 if let Some((_, ps)) = &spec.place {
@@ -1172,6 +1232,7 @@ fn remote_check(
                     id: id.to_string(),
                     stopped: None,
                     phase: f.phase.clone(),
+                    reused: None,
                 })
             }
             Err(e) => Err(match rm::environmental(&e) {
@@ -1197,6 +1258,7 @@ fn collected_outcome(spec: &CheckSpec, id: &str, f: crate::remote::Finished) -> 
         id: id.to_string(),
         stopped: None,
         phase: f.phase,
+        reused: None,
     }
 }
 
@@ -1304,6 +1366,7 @@ fn node_check(
             id: id.to_string(),
             stopped: note.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             phase: None,
+            reused: None,
         }),
         // Cut off a second time with no test named: no result, never a failure (#2028).
         Ok(rm::Outcome::Done(f)) if crate::node_exec::is_no_result(f.timed_out, &f.output) => {
@@ -1331,6 +1394,7 @@ fn node_check(
                 id: id.to_string(),
                 stopped: None,
                 phase: f.phase.clone(),
+                reused: None,
             })
         }
     })
@@ -1809,6 +1873,7 @@ fn placement_interrupted(d: &Daemon, spec: &CheckSpec, id: &str) -> Option<Share
         id: id.to_string(),
         stopped: Some(note),
         phase: None,
+        reused: None,
     }))
 }
 
@@ -1950,7 +2015,7 @@ fn collect(
 /// outage (#2792).
 const NO_RUNNER_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 
-fn no_runner_wait_over(waited: Duration) -> bool {
+pub(crate) fn no_runner_wait_over(waited: Duration) -> bool {
     waited >= NO_RUNNER_WAIT
 }
 
@@ -2150,6 +2215,7 @@ fn collect_placed(
                             id: id.to_string(),
                             stopped: Some(note),
                             phase: None,
+                            reused: None,
                         }),
                         None => Err(e),
                     }
@@ -2180,8 +2246,15 @@ fn collect_placed(
                 },
             ],
             cwd: Some(spec.cwd.clone()),
-            env: crate::jobs::with_run_budget(env, spec.limit),
-            clear_env: false,
+            // Built from an allow-list: the daemon's own secrets stay out of the command (s2923).
+            env: crate::jobs::with_run_budget(
+                crate::runenv::from_process(
+                    &env,
+                    &crate::runenv::needs_of_suites(spec.place.iter().map(|(_, s)| &**s)),
+                ),
+                spec.limit,
+            ),
+            clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
             heartbeat: d.cfg.heartbeat,
@@ -2267,6 +2340,7 @@ fn collect_placed(
         id: id.to_string(),
         stopped,
         phase: None,
+        reused: None,
     })
 }
 
@@ -2391,6 +2465,7 @@ mod build_choice_tests {
                 (Some(mason_core::TaskId(1)), Box::new(s))
             }),
             global: false,
+            reuse_delivered: false,
         }
     }
 

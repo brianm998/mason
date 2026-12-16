@@ -436,8 +436,101 @@ pub enum AgentEvent {
         used: String,
         detail: String,
     },
+    /// A note from the adapter about how it launched the session, e.g. that it dropped a
+    /// model name belonging to another provider (task 2961).
+    Warning(String),
     /// Always the last event.
     Finished(Outcome),
+}
+
+/// The provider a model name belongs to, when it is not `provider`: `"claude"` or `"codex"`.
+/// `provider` is `"claude"`/`"claude-code"` or `"codex"`. A name in neither family (a local
+/// or node model, an account's own model) is `None`, as is a name of `provider` itself, so it
+/// passes unchanged (task 2961).
+pub fn foreign_model(provider: &str, model: &str) -> Option<&'static str> {
+    let m = model.trim().to_ascii_lowercase();
+    let claude = ["opus", "sonnet", "haiku"]
+        .iter()
+        .any(|a| m == *a || m.strip_prefix(a).is_some_and(|r| r.starts_with(['[', '-'])))
+        || m.starts_with("claude-");
+    let bytes = m.as_bytes();
+    let codex = m.starts_with("gpt-")
+        || m.starts_with("codex-")
+        || (bytes.len() >= 2 && bytes[0] == b'o' && bytes[1].is_ascii_digit());
+    let own = if provider.starts_with("claude") {
+        "claude"
+    } else if provider.starts_with("codex") {
+        "codex"
+    } else {
+        return None;
+    };
+    match (own, claude, codex) {
+        ("codex", true, _) => Some("claude"),
+        ("claude", _, true) => Some("codex"),
+        _ => None,
+    }
+}
+
+/// The words for a model name dropped at the adapter: "asked for opus, a claude model; codex
+/// ran its default".
+pub fn foreign_model_note(adapter: &str, model: &str, owner: &str) -> String {
+    format!("asked for {model}, a {owner} model; {adapter} ran its default")
+}
+
+/// A handle that delivers one [`AgentEvent::Warning`] before the inner handle's events.
+pub struct Warned {
+    pub inner: Box<dyn SessionHandle>,
+    pub first: Option<String>,
+}
+
+impl Warned {
+    /// `inner`, or `inner` preceded by the warning when there is one.
+    pub fn wrap(inner: Box<dyn SessionHandle>, note: Option<String>) -> Box<dyn SessionHandle> {
+        match note {
+            None => inner,
+            Some(n) => Box::new(Warned {
+                inner,
+                first: Some(n),
+            }),
+        }
+    }
+}
+
+impl SessionHandle for Warned {
+    fn session_id(&self) -> Option<SessionId> {
+        self.inner.session_id()
+    }
+    fn next_event(&mut self) -> Option<AgentEvent> {
+        if let Some(n) = self.first.take() {
+            return Some(AgentEvent::Warning(n));
+        }
+        self.inner.next_event()
+    }
+    fn canceller(&self) -> Canceller {
+        self.inner.canceller()
+    }
+    fn invocation_id(&self) -> Option<String> {
+        self.inner.invocation_id()
+    }
+}
+
+#[cfg(test)]
+mod foreign_model_tests {
+    use super::*;
+
+    #[test]
+    fn each_family_is_told_apart() {
+        for m in ["opus", "sonnet", "haiku", "claude-opus-4-1", "sonnet[1m]"] {
+            assert_eq!(foreign_model("codex", m), Some("claude"), "{m}");
+            assert_eq!(foreign_model("claude-code", m), None, "{m}");
+        }
+        for m in ["gpt-5-codex", "codex-mini", "o3"] {
+            assert_eq!(foreign_model("claude-code", m), Some("codex"), "{m}");
+            assert_eq!(foreign_model("codex", m), None, "{m}");
+        }
+        assert_eq!(foreign_model("codex", "qwen3-coder"), None);
+        assert_eq!(foreign_model("claude", "opal"), None);
+    }
 }
 
 /// One item of an agent's todo list.

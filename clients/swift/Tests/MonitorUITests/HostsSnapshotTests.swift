@@ -91,4 +91,77 @@ final class HostsSnapshotTests: XCTestCase {
         m.go(.task(r.task.id))
         XCTAssertEqual(m.page, .task(7))
     }
+
+    // MARK: Layout (#2851): the section's height follows its tallest card.
+
+    private static func github(tasks n: Int) -> String {
+        let runs = (1...max(n, 1)).map { i in
+            """
+            {"task": {"id": "\(100 + i)", "key": "mason #\(100 + i)", "title": "A task with a fairly long title number \(i)", "state": "testing"},
+             "kind": "check", "name": "cargo-workspace-with-a-long-name-\(i)", "host": "github:macos", "sinceMs": "61000",
+             "url": "https://github.com/o/r/actions/runs/\(i)"},
+            {"task": {"id": "\(100 + i)", "key": "mason #\(100 + i)", "title": "A task with a fairly long title number \(i)", "state": "testing"},
+             "kind": "check", "name": "swift-clients", "host": "github:macos", "sinceMs": "5000",
+             "url": "https://github.com/o/r/actions/runs/\(i + 50)"}
+            """
+        }.joined(separator: ",")
+        return #"{"status": "ok", "github": {"enabled": true}, "hosts": [{"kind": "github", "name": "GitHub", "status": "6 of 20 runners", "runs": [\#(n == 0 ? "" : runs)]}]}"#
+    }
+
+    private final class Frames { var section = CGRect.zero; var cards: [CGRect] = []; var below = CGRect.zero }
+
+    private struct NamedFramesKey: PreferenceKey {
+        static var defaultValue: [String: CGRect] { [:] }
+        static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+            value.merge(nextValue()) { $1 }
+        }
+    }
+
+    private func measure(_ m: MonitorModel, width: CGFloat = 400) -> Frames {
+        let f = Frames()
+        let space = HostCardFramesKey.space
+        let v = VStack(alignment: .leading, spacing: 0) {
+            HostsSection(model: m)
+                .background(GeometryReader { g in Color.clear.preference(key: NamedFramesKey.self, value: ["section": g.frame(in: .named(space))]) })
+            Text("Compilation (all projects)")
+                .background(GeometryReader { g in Color.clear.preference(key: NamedFramesKey.self, value: ["below": g.frame(in: .named(space))]) })
+        }
+        .coordinateSpace(name: space)
+        .onPreferenceChange(NamedFramesKey.self) { f.section = $0["section"] ?? .zero; f.below = $0["below"] ?? .zero }
+        .onPreferenceChange(HostCardFramesKey.self) { f.cards = $0 }
+        _ = render(v, name: "hosts-layout", width: width)
+        return f
+    }
+
+    private func assertContained(_ f: Frames, cards: Int, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(f.cards.count, cards, file: file, line: line)
+        for c in f.cards {
+            XCTAssertGreaterThanOrEqual(f.section.maxY + 0.5, c.maxY, file: file, line: line)
+        }
+        XCTAssertGreaterThanOrEqual(f.below.minY + 0.5, f.section.maxY, file: file, line: line)
+    }
+
+    func testSectionContainsThreeTaskCardsAndTheNextSectionStartsBelowIt() throws {
+        let m = MonitorModel()
+        m.home = try HomeView(jsonString: Self.github(tasks: 3))
+        assertContained(measure(m), cards: 1)
+    }
+
+    func testSectionContainsOneCardAndAnIdleHost() throws {
+        let m = MonitorModel()
+        m.home = try HomeView(jsonString: Self.github(tasks: 1))
+        assertContained(measure(m), cards: 1)
+        m.home = try HomeView(jsonString: Self.github(tasks: 0))
+        assertContained(measure(m), cards: 1)
+    }
+
+    func testSectionFollowsACardThatGrowsAfterFirstLayout() throws {
+        let m = MonitorModel()
+        m.home = try HomeView(jsonString: Self.github(tasks: 1))
+        let before = measure(m)
+        m.home = try HomeView(jsonString: Self.github(tasks: 3))
+        let after = measure(m)
+        assertContained(after, cards: 1)
+        XCTAssertGreaterThan(after.section.height, before.section.height)
+    }
 }

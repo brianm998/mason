@@ -145,15 +145,23 @@ fn prompt_text(
 }
 
 /// The model and effort of the session: the project's `validate_model` and `validate_effort`,
-/// else Sonnet at medium effort on the Claude provider.
-pub fn model_and_effort(p: &ProjectCfg) -> (Option<String>, Option<String>) {
-    let claude = p.agent().provider == crate::config::Provider::Claude;
+/// else Sonnet at medium effort, for a session that runs on `on`'s account. Both keys name the
+/// project's preferred provider's models, so on another provider's account they are dropped and
+/// that provider's own default stands (task 2961).
+pub fn model_and_effort(
+    p: &ProjectCfg,
+    on: crate::config::Provider,
+) -> (Option<String>, Option<String>) {
+    let mine = p.agent().provider == on;
+    let claude = on == crate::config::Provider::Claude;
     (
         p.validate_model
             .clone()
+            .filter(|_| mine)
             .or_else(|| claude.then(|| "sonnet".to_string())),
         p.validate_effort
             .clone()
+            .filter(|_| mine)
             .or_else(|| claude.then(|| "medium".to_string())),
     )
 }
@@ -221,7 +229,7 @@ pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
         return Outcome::Stands;
     }
     let mut spec = SessionSpec::new(StepKind::Validate, &text, &c.wt);
-    let (model, effort) = model_and_effort(&c.project);
+    let (model, effort) = model_and_effort(&c.project, crate::jobs::session_agent(c).0.provider);
     spec.model = model;
     spec.effort = effort;
     spec.env = c.project.agent_env.clone();
@@ -280,6 +288,21 @@ pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_validation_model_follows_the_account_the_step_runs_on() {
+        use crate::config::Provider;
+        let mut p =
+            crate::config::parse_project("p", "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n").unwrap();
+        // Preferred claude, step on a codex account: no `sonnet`, no claude default.
+        let (m, e) = model_and_effort(&p, Provider::Codex);
+        assert_eq!((m, e), (None, None));
+        p.validate_model = Some("opus".into());
+        p.validate_effort = Some("high".into());
+        assert_eq!(model_and_effort(&p, Provider::Codex), (None, None));
+        let (m, e) = model_and_effort(&p, Provider::Claude);
+        assert_eq!((m.as_deref(), e.as_deref()), (Some("opus"), Some("high")));
+    }
+
     use super::*;
 
     #[test]

@@ -33,7 +33,7 @@ fn an_appended_line_lands_and_an_edited_first_line_is_sent_back() {
 fn an_edit_to_a_gate_script_waits_for_the_owner_when_holds_is_owner() {
     let w = world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
-        &|_| "[self]\nholds = \"owner\"\n".to_string(),
+        &|_| "[self]\nholds = \"owner\"\nreview = \"owner\"\n".to_string(),
         &[("scripts/clippy-suite.sh", "echo real\n")],
     );
     let t = w.task(

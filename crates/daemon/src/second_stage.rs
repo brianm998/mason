@@ -215,8 +215,9 @@ fn run_session(d: &Arc<Daemon>, task: TaskId, run: StepRunId, failed_at: u64, si
     let steps = crate::jobs::task_step_names(d, task);
     let to = crate::recovery::default_to_step(&steps);
     let text = prompt(task.0, &title, &brief, &history_of(d, task.0), &steps);
-    let (_, eff) = crate::jobs::session_agent(&c);
-    let (diag, _) = crate::diagnose::repeat_session_spec(&text, &c.wt, &c.project, &eff);
+    let (agent, eff) = crate::jobs::session_agent(&c);
+    let (diag, _) =
+        crate::diagnose::repeat_session_spec(&text, &c.wt, &c.project, &eff, agent.provider);
     let mut spec = SessionSpec::new(StepKind::Develop, &text, &c.wt);
     spec.model = diag.model.clone();
     spec.effort = diag.effort.clone();

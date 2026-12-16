@@ -6,8 +6,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 grep -q '"/pair/request", post(crate::pair_request::request)' crates/daemon/src/lan.rs
-grep -q '"/pair/requests/{id}/allow"' crates/daemon/src/http.rs
-grep -q '"/pair/requests/{id}/deny"' crates/daemon/src/http.rs
+grep -q '"/pair/requests/{id}/allow"' crates/daemon/src/http/pairing.rs
+grep -q '"/pair/requests/{id}/deny"' crates/daemon/src/http/pairing.rs
 grep -q 'starts_with("/pair/requests")' crates/core/src/access.rs
 grep -q 'REQUEST_TTL_MS: u64 = 120_000' crates/core/src/pair_request.rs
 grep -q 'MAX_PENDING: usize = 5' crates/core/src/pair_request.rs

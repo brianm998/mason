@@ -1258,7 +1258,11 @@ fn a_superseded_red_already_named_by_an_open_task_is_not_filed_again() {
 #[test]
 fn the_red_fix_of_a_self_project_is_urgent_and_a_flake_is_not() {
     let s = Scratch::new("true", happy_script());
-    s.write_project("scratch", "true", "[self]\nholds = \"owner\"\n");
+    s.write_project(
+        "scratch",
+        "true",
+        "[self]\nholds = \"owner\"\nreview = \"owner\"\n",
+    );
     let d = s.start_with(|c| c.max_concurrent = 0);
     let pid = d.project_id_by_name("scratch").unwrap();
     open_row_of(&d, "tipsha", 1);

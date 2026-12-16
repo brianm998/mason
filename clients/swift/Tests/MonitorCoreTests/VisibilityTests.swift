@@ -56,6 +56,7 @@ extension MonitorCoreTests {
 
     func testSubscriptionNamesOnlyHeaderAndSidebarWhileHidden() async throws {
         let model = MonitorModel()
+        model.scheduleResubscribe = { $0() }
         let sockets = Box<[FakeSocket]>([])
         let c = connection(model, info: { DaemonInfo(port: 7423, pid: 1, startedMs: 10) }, sockets: sockets)
         c.start()

@@ -203,6 +203,7 @@ struct SectionHeader: View {
         let _ = { Self.realised.insert(section.state); Self.evaluations += 1 }()
         #endif
         let open = model.isExpanded(section)
+        let count = model.countText(section)
         HStack(spacing: 0) {
         Button { model.toggle(section) } label: {
             HStack(spacing: theme.spacingSmall) {
@@ -210,7 +211,7 @@ struct SectionHeader: View {
                 StateIcon(state: section.state)
                 Text(section.title).font(theme.body(.semibold)).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
-                Text(model.countText(section))
+                Text(count)
                     .font(theme.body(.semibold)).lineLimit(1).fixedSize().layoutPriority(1)
                     .foregroundStyle(section.state == "needs_attention" && section.count > 0 ? theme.attention : theme.muted)
             }
@@ -219,7 +220,7 @@ struct SectionHeader: View {
         }
         .buttonStyle(.plain).touchTarget()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(section.title), \(model.countText(section)), \(open ? "expanded" : "collapsed")")
+        .accessibilityLabel("\(section.title), \(count), \(open ? "expanded" : "collapsed")")
         .accessibilityIdentifier("section:\(section.state)")
         if let page = Page.sectionPage(section.state) {
             Button { model.go(page) } label: {

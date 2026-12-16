@@ -67,5 +67,45 @@ eq(r.status, "unavailable", "linux arm missing");
 r = P(d(UA.winEdge), { tag_name: "v1.2.3", assets: [] });
 eq(r.status, "unavailable", "empty assets");
 
+// Build tags: v0.1.0-7 is version 0.1.0, build 7; assets are named without the build.
+function pickName(ua, field, rel) { var x = P(d(ua), rel)[field]; return x ? x.name : null; }
+function a_build_tag_finds_the_assets_named_without_the_build() {
+  var f = FIXTURE_BUILD;
+  eq(P(d(UA.macSafari), f).version, "0.1.0", "build tag version");
+  eq(P(d(UA.macSafari), f).build, "7", "build tag build");
+  eq(pickName(UA.macSafari, "gui", f), "MASON-0.1.0-macos.dmg", "build mac gui");
+  eq(pickName(UA.macSafari, "cli", f), "mason-0.1.0-macos.pkg", "build mac cli");
+  eq(pickName(UA.winEdge, "gui", f), "MASON-Monitor-0.1.0-windows.msi", "build win gui");
+  eq(pickName(UA.winEdge, "cli", f), "mason-0.1.0-x86_64-windows-setup.msi", "build win cli");
+  eq(pickName(UA.linuxX64, "gui", f), "mason-monitor_0.1.0_amd64.deb", "build linux gui");
+  eq(pickName(UA.linuxX64, "cli", f), "mason_0.1.0_amd64.deb", "build linux x64 cli");
+  eq(pickName(UA.linuxArm, "cli", f), "mason_0.1.0_arm64.deb", "build linux arm cli");
+  eq(P(d(UA.linuxArm), f).extras[0].name, "mason-0.1.0-aarch64-unknown-linux-gnu.tar.gz", "build linux arm tar");
+  eq(P(d(UA.linuxX64), f).extras[0].name, "mason-0.1.0-x86_64-unknown-linux-gnu.tar.gz", "build linux x64 tar");
+  eq(P(d(UA.winEdge), f).extras[0].name, "mason-0.1.0-x86_64-pc-windows-msvc.zip", "build win zip");
+}
+function an_rc_tag_keeps_its_suffix() {
+  eq(P(d(UA.macSafari), { tag_name: "v0.2.0-rc1", assets: [] }).version, "0.2.0-rc1", "rc version");
+  eq(P(d(UA.macSafari), { tag_name: "v0.2.0-rc1", assets: [] }).build, "", "rc build");
+}
+function a_plain_tag_still_works() {
+  var r = P(d(UA.macSafari), FIXTURE);
+  eq(r.version, "1.2.3", "plain version"); eq(r.build, "", "plain build"); eq(r.status, "ok", "plain status");
+}
+function a_rate_limit_refusal_says_rate_limit_not_unreachable() {
+  var t = MasonPick.statusFor({ kind: "rate_limit", reset: 0 });
+  eq(/rate limit/.test(t), true, "rate limit text"); eq(/Could not reach/.test(t), false, "not unreachable");
+  eq(/resets at/.test(MasonPick.statusFor({ kind: "rate_limit", reset: 1765900000 })), true, "reset time shown");
+}
+function a_network_failure_says_could_not_reach() {
+  eq(/^Could not reach GitHub/.test(MasonPick.statusFor({ kind: "network" })), true, "network text");
+  eq(MasonPick.statusFor({ kind: "release", version: "0.1.0", build: "7" }), "Latest release: 0.1.0 (build 7)", "release line");
+}
+a_build_tag_finds_the_assets_named_without_the_build();
+an_rc_tag_keeps_its_suffix();
+a_plain_tag_still_works();
+a_rate_limit_refusal_says_rate_limit_not_unreachable();
+a_network_failure_says_could_not_reach();
+
 if (failures) { print(failures + " failure(s)"); throw new Error("pick tests failed"); }
 print("pick tests passed");

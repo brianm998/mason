@@ -118,6 +118,18 @@ pub fn decide(
                 short(&last.commit)
             ),
         ),
+        // An empty diff is an identical tree (a merge commit that changes no file): nothing
+        // differs, so nothing new is tested. `selects` alone reads an empty list as "select".
+        Some(files) if files.is_empty() => out(
+            false,
+            format!(
+                "the tip {} has the same tree as the fully tested {} ({} at {}); no file differs",
+                short(tip),
+                short(&last.commit),
+                last.verdict,
+                when(last.finished_ms)
+            ),
+        ),
         Some(files) if !selects(&files) => out(
             false,
             format!(
@@ -473,6 +485,29 @@ mod tests {
 
     fn when(_: u64) -> String {
         "01:00".into()
+    }
+
+    #[test]
+    fn a_different_commit_with_the_same_tree_is_not_started() {
+        let done = [row("abc123", NIGHTLY, 5, GREEN)];
+        // A merge commit: another id, no file differs (selects() alone would read [] as true).
+        let d = decide("def456", &done, &|_| files(&[]), &|_| true, &when);
+        assert!(!d.start, "{}", d.reason);
+        assert!(d.reason.contains("same tree"), "{}", d.reason);
+    }
+
+    #[test]
+    fn a_cut_off_run_does_not_stop_the_next_one() {
+        let cut = [
+            row("def456", NIGHTLY, 9, CUT_OFF),
+            row("abc123", NIGHTLY, 5, GREEN),
+        ];
+        // The cut-off run of the tip itself does not count as testing it ...
+        let d = decide("def456", &cut, &|_| files(&["a.rs"]), &selects, &when);
+        assert!(d.start, "{}", d.reason);
+        // ... and an identical tree is judged against the last counted run, not the cut-off one.
+        let d = decide("def456", &cut[..1], &|_| None, &selects, &when);
+        assert!(d.start, "{}", d.reason);
     }
 
     #[test]
