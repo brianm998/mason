@@ -163,13 +163,15 @@ impl Daemon {
             .map(|(pid, p)| {
                 let at_cap = self.in_flight_hold(w, pid).is_some();
                 let held = if at_cap {
+                    // One look-up of the in-flight branch files serves every queued task.
+                    let files = crate::file_hold::InFlightCache::default();
                     w.tasks
                         .values()
                         .filter(|t| {
                             t.project == pid
                                 && t.state == State::Queued
                                 && self.check_hold(w, t).is_none()
-                                && self.file_hold(w, t).is_none()
+                                && self.file_hold_with(w, t, &files).is_none()
                         })
                         .count()
                 } else {

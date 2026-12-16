@@ -3874,6 +3874,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "at": b.at, "finished_at": b.finished_at,
                         "suites": lines,
                         "red_tests": red_tests,
+                        "suite_runs": crate::batch_suite::read(&d2.store, b.id),
                         "splits": splits,
                         "warning": warning,
                         // What a promoting batch is doing about a moving base (#2183).

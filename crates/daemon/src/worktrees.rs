@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 const HOUR_MS: u64 = 3_600_000;
 
@@ -418,6 +419,165 @@ fn step_running(d: &Daemon, t: &Task, hosts: &HashSet<u64>) -> Option<String> {
     }
 }
 
+/// What the sweep keeps between passes so a pass with nothing new starts no git.
+#[derive(Default)]
+struct Kept {
+    /// (repo, branch tip, base tip) -> the branch's head is in the base. Commit ancestry never
+    /// changes, so an answer for two commit names never goes stale.
+    contained: HashMap<(PathBuf, String, String), bool>,
+    /// worktree -> what `dirty` said, with what it was said at.
+    dirty: HashMap<PathBuf, KeptDirty>,
+}
+
+struct KeptDirty {
+    index: SystemTime,
+    head: SystemTime,
+    tip: String,
+    at: Instant,
+    why: String,
+}
+
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+/// How long a "dirty" answer is trusted. Untracked files change neither the index nor HEAD,
+/// so a worktree that was cleaned by deleting them is looked at again after this long.
+const DIRTY_TRUST: Duration = Duration::from_secs(1800);
+
+/// Most entries of each kept table.
+const KEPT_MAX: usize = 4096;
+
+fn kept<T>(f: impl FnOnce(&mut Kept) -> T) -> T {
+    let mut g = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Kept::default))
+}
+
+/// Whether `refs/heads/<branch>` exists and is `Some(sha)`, read from the ref files without
+/// git: `Some(None)` when it is certainly absent, `None` when this cannot tell.
+fn branch_tip(repo: &Path, branch: &str) -> Option<Option<String>> {
+    let git = repo.join(".git");
+    if !git.is_dir() {
+        return None;
+    }
+    let full = format!("refs/heads/{branch}");
+    match std::fs::read_to_string(git.join(&full)) {
+        Ok(t) => {
+            let t = t.trim();
+            return (t.len() >= 40 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| Some(t.to_string()));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    match std::fs::read_to_string(git.join("packed-refs")) {
+        Ok(packed) => Some(
+            packed
+                .lines()
+                .filter(|l| !l.starts_with(['#', '^']))
+                .find_map(|l| l.split_once(' ').filter(|(_, r)| *r == full))
+                .map(|(sha, _)| sha.to_string()),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// Whether the task's branch exists and whether its head is in the base, as git says. Read
+/// from the ref files, and kept by the two commit names; anything unreadable asks git.
+fn branch_facts(repo: &Path, branch: &str, base_ref: &str, fresh: bool) -> (bool, bool) {
+    let ask = || {
+        let exists = git::branch_exists(repo, branch);
+        (exists, exists && git::is_ancestor(repo, branch, base_ref))
+    };
+    if fresh {
+        return ask();
+    }
+    let Some(tip) = branch_tip(repo, branch) else {
+        return ask();
+    };
+    let Some(tip) = tip else {
+        return (false, false);
+    };
+    let Some(base) = crate::file_hold::read_ref(repo, base_ref) else {
+        return (true, git::is_ancestor(repo, branch, base_ref));
+    };
+    let k = (repo.to_path_buf(), tip, base);
+    if let Some(v) = kept(|c| c.contained.get(&k).copied()) {
+        return (true, v);
+    }
+    let v = git::is_ancestor(repo, branch, base_ref);
+    kept(|c| {
+        if c.contained.len() >= KEPT_MAX {
+            c.contained.clear();
+        }
+        c.contained.insert(k, v);
+    });
+    (true, v)
+}
+
+/// `.git` of a linked worktree is a file naming its git directory.
+fn gitdir_of(wt: &Path) -> Option<PathBuf> {
+    let t = std::fs::read_to_string(wt.join(".git")).ok()?;
+    let d = Path::new(t.trim().strip_prefix("gitdir:")?.trim());
+    Some(if d.is_absolute() {
+        d.to_path_buf()
+    } else {
+        wt.join(d)
+    })
+}
+
+/// [`dirty`], with a "dirty" answer kept while the worktree's index, HEAD and the branch tip
+/// are as they were and it is younger than [`DIRTY_TRUST`]. A "clean" answer is never kept
+/// (a new untracked file would not show in either file), and `fresh` never uses the kept one,
+/// so nothing is removed on a stale reading.
+fn dirty_kept(repo: &Path, wt: &Path, branch: &str, fresh: bool) -> Option<String> {
+    let stamp = (|| {
+        let g = gitdir_of(wt)?;
+        let m = |f: &str| std::fs::metadata(g.join(f)).and_then(|m| m.modified()).ok();
+        let tip = branch_tip(repo, branch)??;
+        Some((m("index")?, m("HEAD")?, tip))
+    })();
+    if let (Some((index, head, tip)), false) = (&stamp, fresh) {
+        let hit = kept(|c| {
+            c.dirty
+                .get(wt)
+                .filter(|k| {
+                    k.index == *index
+                        && k.head == *head
+                        && k.tip == *tip
+                        && k.at.elapsed() < DIRTY_TRUST
+                })
+                .map(|k| k.why.clone())
+        });
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    let r = dirty(wt, branch);
+    if let (Some((index, head, tip)), Some(why)) = (stamp, &r) {
+        kept(|c| {
+            if c.dirty.len() >= KEPT_MAX {
+                c.dirty.clear();
+            }
+            c.dirty.insert(
+                wt.to_path_buf(),
+                KeptDirty {
+                    index,
+                    head,
+                    tip,
+                    at: Instant::now(),
+                    why: why.clone(),
+                },
+            );
+        });
+    }
+    r
+}
+
+/// Forget what was kept for worktrees that are gone.
+fn forget_gone() {
+    kept(|c| c.dirty.retain(|p, _| p.exists()));
+}
+
 /// What one look at all the worktrees shares.
 struct Look<'a> {
     d: &'a Daemon,
@@ -427,6 +587,8 @@ struct Look<'a> {
     /// List the build output of every task worktree, not only of those about to be trimmed.
     all_outputs: bool,
     now: u64,
+    /// Look again from git, ignoring what earlier passes kept (the check before removing).
+    fresh: bool,
 }
 
 /// The keep decision and, for an idle one, the build output decision for a task's worktree.
@@ -438,6 +600,7 @@ fn task_item(look: &Look, t: &Task, p: &ProjectCfg) -> Item {
         pressure,
         all_outputs,
         now,
+        fresh,
     } = *look;
     let path = p.worktree(&d.cfg, t.id.0);
     let used = in_use(d, w, t.id, hosts);
@@ -458,7 +621,7 @@ fn task_item(look: &Look, t: &Task, p: &ProjectCfg) -> Item {
     let mut skipped = None;
     if removable_state(t.state, t.cancel_keeps_branch) {
         let branch = p.branch(t.id.0);
-        let branch_exists = git::branch_exists(&p.path, &branch);
+        let (branch_exists, contained) = branch_facts(&p.path, &branch, &p.base_ref(), fresh);
         let rejected = t.state == State::Canceled
             && d.store
                 .hold(t.id.0)
@@ -473,12 +636,12 @@ fn task_item(look: &Look, t: &Task, p: &ProjectCfg) -> Item {
             restored_ms: read_ms(&marker(d, t.id, RESTORED_MARK)),
             in_use: used.clone(),
             branch_exists,
-            contained: branch_exists && git::is_ancestor(&p.path, &branch, &p.base_ref()),
+            contained,
             dirty: None,
         };
         // `git status` walks the whole checkout: only for one that would otherwise go.
         if matches!(removal(&f, &p.keep, now), Removal::Remove(_)) {
-            f.dirty = dirty(&path, &branch);
+            f.dirty = dirty_kept(&p.path, &path, &branch, fresh);
         }
         match removal(&f, &p.keep, now) {
             Removal::Remove(why) => action = Some(Action::Remove(why)),
@@ -661,6 +824,7 @@ pub fn plan(d: &Daemon, now: u64, all_outputs: bool) -> Vec<Item> {
         pressure: pressure(d),
         all_outputs,
         now,
+        fresh: false,
     };
     let mut out = vec![];
     for (pid, p) in &d.projects() {
@@ -692,6 +856,7 @@ pub fn plan(d: &Daemon, now: u64, all_outputs: bool) -> Vec<Item> {
             }
         }
     }
+    forget_gone();
     out.extend(landing_items(d, now));
     out.sort_by(|a, b| (a.idle_since_ms, &a.path).cmp(&(b.idle_since_ms, &b.path)));
     out
@@ -753,6 +918,7 @@ fn act(d: &Arc<Daemon>, item: &Item, now: u64) -> bool {
                 pressure: pressure(d),
                 all_outputs: false,
                 now,
+                fresh: true,
             };
             task_item(&look, t, p)
         }
@@ -1308,5 +1474,112 @@ mod panic_guard_tests {
         }));
         assert!(r.is_err());
         assert!(!s.lock().working);
+    }
+
+    fn g(dir: &Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    fn kept_contained(repo: &Path, a: &str, b: &str) -> Option<bool> {
+        let k = (repo.to_path_buf(), a.to_string(), b.to_string());
+        kept(|c| c.contained.get(&k).copied())
+    }
+
+    #[test]
+    fn kept_branch_facts_equal_git_and_follow_a_moved_tip() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        g(r, &["init", "-q", "-b", "main"]);
+        g(r, &["commit", "--allow-empty", "-qm", "a"]);
+        g(r, &["branch", "in-base"]);
+        g(r, &["branch", "side"]);
+        g(r, &["checkout", "-q", "side"]);
+        g(r, &["commit", "--allow-empty", "-qm", "s"]);
+        g(r, &["checkout", "-q", "main"]);
+        g(r, &["commit", "--allow-empty", "-qm", "b"]);
+        let same = |b: &str| {
+            let want = (
+                git::branch_exists(r, b),
+                git::branch_exists(r, b) && git::is_ancestor(r, b, "main"),
+            );
+            assert_eq!(branch_facts(r, b, "main", false), want, "{b}");
+            assert_eq!(branch_facts(r, b, "main", true), want, "{b} fresh");
+        };
+        for b in ["in-base", "side", "gone", "main"] {
+            same(b);
+            same(b); // from what was kept
+        }
+        let side = file_hold_tip(r, "side");
+        let main = file_hold_tip(r, "main");
+        assert_eq!(kept_contained(r, &side, &main), Some(false));
+        // Loose refs packed away read the same.
+        g(r, &["pack-refs", "--all", "--prune"]);
+        for b in ["in-base", "side", "gone", "main"] {
+            same(b);
+        }
+        // The branch tip moves into the base: a new key, a new answer.
+        g(r, &["merge", "-q", "--no-ff", "-m", "m", "side"]);
+        same("side");
+        assert_eq!(branch_facts(r, "side", "main", false), (true, true));
+        // The base moves on with the branch behind it.
+        g(r, &["commit", "--allow-empty", "-qm", "c"]);
+        same("side");
+        assert_eq!(branch_facts(r, "side", "main", false), (true, true));
+    }
+
+    fn file_hold_tip(r: &Path, b: &str) -> String {
+        crate::file_hold::read_ref(r, b).unwrap()
+    }
+
+    #[test]
+    fn a_kept_dirty_answer_follows_the_index_and_is_not_used_when_fresh() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("repo");
+        std::fs::create_dir(&r).unwrap();
+        g(&r, &["init", "-q", "-b", "main"]);
+        std::fs::write(r.join("f"), "1").unwrap();
+        g(&r, &["add", "f"]);
+        g(&r, &["commit", "-qm", "a"]);
+        let wt = t.path().join("wt");
+        g(
+            &r,
+            &["worktree", "add", "-q", "-b", "task", wt.to_str().unwrap()],
+        );
+        // Clean: never kept.
+        assert_eq!(dirty_kept(&r, &wt, "task", false), None);
+        assert!(kept(|c| !c.dirty.contains_key(&wt)));
+        // An untracked file: dirty, kept, and the same on the next look.
+        std::fs::write(wt.join("new"), "x").unwrap();
+        let first = dirty_kept(&r, &wt, "task", false);
+        assert_eq!(first.as_deref(), Some("uncommitted changes (1 paths)"));
+        assert_eq!(first, dirty(&wt, "task"));
+        assert!(kept(|c| c.dirty.contains_key(&wt)));
+        assert_eq!(dirty_kept(&r, &wt, "task", false), first);
+        // Deleting it leaves the kept answer (untracked files do not touch the index), but a
+        // fresh look, as before a removal, asks git.
+        std::fs::remove_file(wt.join("new")).unwrap();
+        assert_eq!(dirty_kept(&r, &wt, "task", true), None);
+        // Staging a file changes the index: looked at again.
+        std::fs::write(wt.join("f"), "2").unwrap();
+        g(&wt, &["add", "f"]);
+        assert_eq!(
+            dirty_kept(&r, &wt, "task", false),
+            Some("uncommitted changes (1 paths)".to_string())
+        );
+        g(&wt, &["commit", "-qm", "b"]);
+        assert_eq!(dirty_kept(&r, &wt, "task", false), None);
+        // A worktree that is gone is forgotten.
+        std::fs::write(wt.join("new"), "x").unwrap();
+        assert!(dirty_kept(&r, &wt, "task", false).is_some());
+        std::fs::remove_dir_all(&wt).unwrap();
+        forget_gone();
+        assert!(kept(|c| !c.dirty.contains_key(&wt)));
     }
 }
