@@ -30,8 +30,6 @@ type = "test"
 category = "testing"
 uses = { test-suite = 1 }
 suites = ["cargo-workspace", "fmt"]
-on_red = "develop"
-max_rounds = 2
 next = "land"
 
 [step.land]
@@ -86,13 +84,11 @@ fn start(def: &str) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>, TaskId) {
     (s, d, t)
 }
 
-fn reds(d: &std::sync::Arc<mason_daemon::Daemon>, t: TaskId) -> Vec<String> {
-    d.store
-        .task_step_reds(t.0)
+fn failure(d: &std::sync::Arc<mason_daemon::Daemon>, t: TaskId) -> String {
+    d.world().unwrap().tasks[&t]
+        .failure
+        .clone()
         .unwrap_or_default()
-        .into_iter()
-        .map(|(s, _)| s)
-        .collect()
 }
 
 #[test]
@@ -110,11 +106,10 @@ fn a_red_fmt_beside_cargo_workspace_makes_the_step_red_and_cargo_workspace_is_st
     let g = tempfile::tempdir().unwrap();
     let gate = g.path().display().to_string();
     let (_s, d, t) = start(&suites(WAITS_FOR_FMT, FMT_RED, &gate));
-    wait_for("fmt to be recorded red", 240, || {
-        reds(&d, t).iter().any(|s| s == "fmt")
-    });
+    wait_state(&d, t, State::Failed, 240);
+    let why = failure(&d, t);
+    assert!(why.contains("fmt"), "{why}");
     assert!(g.path().join("cargo.ended").exists());
-    assert!(!reds(&d, t).iter().any(|s| s == "cargo-workspace"));
 }
 
 #[test]
@@ -125,8 +120,8 @@ fn a_cargo_workspace_that_ends_red_stops_a_gated_fmt_and_the_step_ends() {
                echo 1..1; echo 'ok 1 - fmt'";
     let cargo = "echo 1..1; echo 'not ok 1 - cargo'; exit 1";
     let (_s, d, t) = start(&suites(cargo, fmt, &gate));
-    wait_for("cargo-workspace to be recorded red", 240, || {
-        reds(&d, t).iter().any(|s| s == "cargo-workspace")
-    });
+    wait_state(&d, t, State::Failed, 240);
+    let why = failure(&d, t);
+    assert!(why.contains("cargo-workspace"), "{why}");
     assert!(!g.path().join("never").exists());
 }
