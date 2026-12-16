@@ -346,6 +346,61 @@ fn matches(globs: &[String], f: &str) -> bool {
     globs.iter().any(|g| glob_match(g, f))
 }
 
+/// The module name of a `mod x;` or `pub mod x;` line.
+fn mod_name(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let t = t.strip_prefix("pub ").unwrap_or(t).trim_start();
+    let n = t.strip_prefix("mod ")?.strip_suffix(';')?.trim();
+    (!n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(n)
+}
+
+fn has_include(s: &str) -> bool {
+    s.lines().any(|l| l.trim().ends_with("!();"))
+}
+
+/// A module root one side turned into a generated include (`daemon_mods!();`) while the other
+/// side only added `mod`/`pub mod` lines: the include loads every module file on disk, so the
+/// generated side is the merge when each added line names an existing `<dir>/<name>.rs` or
+/// `<dir>/<name>/mod.rs` (`exists` takes a path relative to the repository root). `None` for
+/// any other change, or a file not named in `sorted_lines`.
+pub fn generated_root_side(
+    r: &Resolvers,
+    path: &str,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    if !matches(&r.sorted_lines, path) {
+        return None;
+    }
+    let (generated, other) = match (has_include(ours), has_include(theirs)) {
+        (true, false) => (ours, theirs),
+        (false, true) => (theirs, ours),
+        _ => return None,
+    };
+    let b = lines(base);
+    let o = lines(other);
+    if !b.iter().all(|l| o.contains(l)) {
+        return None;
+    }
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let at = |n: &str| {
+        if dir.is_empty() {
+            n.to_string()
+        } else {
+            format!("{dir}/{n}")
+        }
+    };
+    for l in o.iter().filter(|l| !b.contains(l)) {
+        let n = mod_name(l)?;
+        if !(exists(&at(&format!("{n}.rs"))) || exists(&at(&format!("{n}/mod.rs")))) {
+            return None;
+        }
+    }
+    Some(generated.to_string())
+}
+
 /// The merged text of one conflicted file, by the resolver that names it.
 pub fn merge_file(
     r: &Resolvers,
@@ -444,6 +499,58 @@ mod tests {
     use super::*;
 
     const H: &str = "script\tclass\n";
+
+    fn sl() -> Resolvers {
+        Resolvers {
+            sorted_lines: vec!["crates/daemon/src/lib.rs".into()],
+            ..Default::default()
+        }
+    }
+    const LIB: &str = "crates/daemon/src/lib.rs";
+    const BASE: &str = "mod a;\nmod b;\n";
+    const GEN: &str = "daemon_mods!();\n";
+
+    #[test]
+    fn generated_root_takes_the_include_side() {
+        let other = "mod a;\nmod b;\nmod fixagent;\npub mod d;\n";
+        let ex =
+            |p: &str| p == "crates/daemon/src/fixagent.rs" || p == "crates/daemon/src/d/mod.rs";
+        assert_eq!(
+            generated_root_side(&sl(), LIB, BASE, GEN, other, &ex),
+            Some(GEN.into())
+        );
+        assert_eq!(
+            generated_root_side(&sl(), LIB, BASE, other, GEN, &ex),
+            Some(GEN.into())
+        );
+    }
+
+    #[test]
+    fn generated_root_refuses_a_mod_without_a_file() {
+        let other = "mod a;\nmod b;\nmod missing;\n";
+        assert_eq!(
+            generated_root_side(&sl(), LIB, BASE, GEN, other, &|_| false),
+            None
+        );
+    }
+
+    #[test]
+    fn generated_root_refuses_other_edits() {
+        let all = |_: &str| true;
+        let extra = "mod a;\nmod b;\nfn x() {}\n";
+        assert_eq!(generated_root_side(&sl(), LIB, BASE, GEN, extra, &all), None);
+        let removed = "mod a;\nmod c;\n";
+        assert_eq!(generated_root_side(&sl(), LIB, BASE, GEN, removed, &all), None);
+    }
+
+    #[test]
+    fn generated_root_only_for_sorted_lines() {
+        let other = "mod a;\nmod b;\nmod c;\n";
+        assert_eq!(
+            generated_root(&Resolvers::default(), LIB, BASE, GEN, other, &|_| true),
+            None
+        );
+    }
 
     #[test]
     fn generated_root_is_recognised() {
