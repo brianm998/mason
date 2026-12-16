@@ -5385,6 +5385,13 @@ public nonisolated struct Mason_V1_BatchLine: @unchecked Sendable {
     set {_uniqueStorage()._steps = newValue}
   }
 
+  /// Members the batch held back (sent back or deferred at assembly); each also has its
+  /// standing in `members`. Empty from an older daemon.
+  public var heldBack: [UInt64] {
+    get {_storage._heldBack}
+    set {_uniqueStorage()._heldBack = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -16925,7 +16932,7 @@ nonisolated extension Mason_V1_NumberLine: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".BatchLine"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}project\0\u{1}phase\0\u{1}tasks\0\u{1}landed\0\u{1}parked\0\u{1}note\0\u{1}running\0\u{1}ci\0\u{3}allowed_actions\0\u{3}state_text\0\u{1}severity\0\u{3}severity_reason\0\u{3}phase_ms\0\u{3}typical_ms\0\u{3}split_round\0\u{1}remaining\0\u{1}members\0\u{3}phase_words\0\u{1}suites\0\u{3}last_progress_ms\0\u{3}github_links\0\u{3}pr_url\0\u{3}current_step\0\u{1}steps\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}project\0\u{1}phase\0\u{1}tasks\0\u{1}landed\0\u{1}parked\0\u{1}note\0\u{1}running\0\u{1}ci\0\u{3}allowed_actions\0\u{3}state_text\0\u{1}severity\0\u{3}severity_reason\0\u{3}phase_ms\0\u{3}typical_ms\0\u{3}split_round\0\u{1}remaining\0\u{1}members\0\u{3}phase_words\0\u{1}suites\0\u{3}last_progress_ms\0\u{3}github_links\0\u{3}pr_url\0\u{3}current_step\0\u{1}steps\0\u{3}held_back\0")
 
   fileprivate class _StorageClass {
     var _id: UInt64 = 0
@@ -16953,6 +16960,7 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
     var _prURL: String = String()
     var _currentStep: Mason_V1_BatchCurrentStep? = nil
     var _steps: [Mason_V1_BatchStep] = []
+    var _heldBack: [UInt64] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -16988,6 +16996,7 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
       _prURL = source._prURL
       _currentStep = source._currentStep
       _steps = source._steps
+      _heldBack = source._heldBack
     }
   }
 
@@ -17031,6 +17040,7 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
         case 23: try { try decoder.decodeSingularStringField(value: &_storage._prURL) }()
         case 24: try { try decoder.decodeSingularMessageField(value: &_storage._currentStep) }()
         case 25: try { try decoder.decodeRepeatedMessageField(value: &_storage._steps) }()
+        case 26: try { try decoder.decodeRepeatedUInt64Field(value: &_storage._heldBack) }()
         default: break
         }
       }
@@ -17118,6 +17128,9 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
       if !_storage._steps.isEmpty {
         try visitor.visitRepeatedMessageField(value: _storage._steps, fieldNumber: 25)
       }
+      if !_storage._heldBack.isEmpty {
+        try visitor.visitPackedUInt64Field(value: _storage._heldBack, fieldNumber: 26)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -17152,6 +17165,7 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
         if _storage._prURL != rhs_storage._prURL {return false}
         if _storage._currentStep != rhs_storage._currentStep {return false}
         if _storage._steps != rhs_storage._steps {return false}
+        if _storage._heldBack != rhs_storage._heldBack {return false}
         return true
       }
       if !storagesAreEqual {return false}
