@@ -173,6 +173,9 @@ struct Running {
     slot: usize,
     footprint: Footprint,
     link: Arc<Link>,
+    /// It went red and is being searched (rerun, fix, blame, split): it no longer holds its
+    /// lane, so the next batch may form beside it.
+    searching: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Where a running batch stands, for the batch stacked on it.
@@ -197,9 +200,6 @@ struct Link {
     tip: Mutex<Tip>,
     /// It went red once: nothing stacks on it again, whatever its reruns find.
     failed: std::sync::atomic::AtomicBool,
-    /// It went red and is being searched (rerun, fix, blame, split): it no longer holds its
-    /// lane, so the next batch may form beside it.
-    searching: std::sync::atomic::AtomicBool,
     /// The batch this one is (or was last) stacked on.
     ahead: Mutex<Option<Arc<Link>>>,
     /// The owner abandoned the batch (`POST /batches/{id}/abandon`), with this reason: its runs
@@ -218,10 +218,6 @@ impl Link {
 
     fn failed(&self) -> bool {
         self.failed.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn searching(&self) -> bool {
-        self.searching.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn ahead(&self) -> Option<Arc<Link>> {
@@ -708,6 +704,7 @@ impl Landing {
                 slot: 0,
                 footprint: Footprint::default(),
                 link: Arc::new(Link::default()),
+                searching: Default::default(),
             });
         }
     }
@@ -3401,7 +3398,10 @@ fn form_and_start(
                     .map(|v| {
                         let all: Vec<(Footprint, bool)> = v
                             .iter()
-                            .map(|r| (r.footprint.clone(), r.link.searching()))
+                            .map(|r| (
+                                r.footprint.clone(),
+                                r.searching.load(std::sync::atomic::Ordering::SeqCst),
+                            ))
                             .collect();
                         plan::holding_lane(&all)
                     })
@@ -3635,6 +3635,7 @@ fn start(
             slot,
             footprint: fp,
             link: link.clone(),
+            searching: Default::default(),
         });
         g.owed.extend(members.iter().map(|w| w.task));
         slot
@@ -3745,6 +3746,14 @@ fn run_batch(
                 .iter()
                 .map(|w| (w.task.0, w.footprint.clone()))
                 .collect();
+            let searching = d2
+                .landing
+                .lock()
+                .running
+                .get(&pid)
+                .and_then(|v| v.iter().find(|r| Arc::ptr_eq(&r.link, &link)))
+                .map(|r| r.searching.clone())
+                .unwrap_or_default();
             let p = d2.project(pid).expect("project exists");
             let built = (|| -> Result<_, String> {
                 Ok((crate::services::ci(p)?, crate::services::host(p)?))
@@ -3802,6 +3811,7 @@ fn run_batch(
                     offline: Mutex::new(None),
                     stopped: Default::default(),
                     link,
+                    searching,
                     stack: Mutex::new(None),
                 }
                 .run(tasks),
@@ -4107,6 +4117,8 @@ struct Runner {
     stopped: Arc<Mutex<BTreeSet<String>>>,
     /// This batch's side of the stack: what it tells the batches behind it.
     link: Arc<Link>,
+    /// Shared with the batch's [`Running`] entry: set once the batch goes red.
+    searching: Arc<std::sync::atomic::AtomicBool>,
     /// Set while the batch's tree is built on a batch that has not landed (task 1385).
     stack: Mutex<Option<Arc<Stack>>>,
 }
@@ -5532,11 +5544,8 @@ impl Runner {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             };
-            if !vr.green && !self.link.searching() {
+            if !vr.green && !self.searching.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 // Red: the batch leaves the line while it is searched, so the next one forms.
-                self.link
-                    .searching
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 d.landing.wake();
             }
             // -- a stacked batch's result waits for the batch ahead
