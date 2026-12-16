@@ -6124,11 +6124,15 @@ fn print_report(r: &serde_json::Value) {
         println!("slowest tests (median run time of the last runs, without the wait for a test world; share of the suite's tests):");
         for t in &slow {
             println!(
-                "  {:>8}  {:>5}%  {}::{}",
+                "  {:>8}  {:>5}%  {}::{}{}",
                 format!("{:.2}s", t["median_ms"].as_f64().unwrap_or(0.0) / 1000.0),
                 t["share_percent"],
                 t["suite"].as_str().unwrap_or(""),
-                t["test"].as_str().unwrap_or("")
+                t["test"].as_str().unwrap_or(""),
+                match t["host"].as_str().unwrap_or("") {
+                    "" => String::new(),
+                    h => format!("  [{h}]"),
+                }
             );
         }
     }
