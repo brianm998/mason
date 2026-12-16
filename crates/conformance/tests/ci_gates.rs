@@ -320,3 +320,50 @@ fn workflow_check_rejects_unquoted_colon_scalar() {
     assert!(!check_workflows(&[&bad]).status.success());
     assert!(check_workflows(&[&good]).status.success());
 }
+
+fn impact_line(text: &str, path: &str) -> String {
+    text.lines()
+        .find(|l| l.starts_with(&format!("\"{path}\" =")))
+        .unwrap_or_else(|| panic!("an impact line for {path}"))
+        .to_string()
+}
+
+#[test]
+fn features_toml_selects_only_client_conformance() {
+    // #2865: no Swift or Kotlin build or test reads clients/features.toml, so a change to it
+    // does not pay for the client test suites.
+    let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
+    let line = impact_line(&text, "clients/features.toml");
+    let rhs = line.split_once('=').unwrap().1.trim();
+    assert_eq!(rhs, "[\"client-conformance\"]", "{line}");
+}
+
+#[test]
+fn the_client_unit_suites_are_selected_by_their_paths() {
+    let text = std::fs::read_to_string(root().join(".mason/mason.toml")).unwrap();
+    for path in [
+        "clients/compose/android/**",
+        "clients/compose/core/**",
+        "clients/compose/*.kts",
+        "schemas/**",
+    ] {
+        assert!(
+            impact_line(&text, path).contains("\"android-unit\""),
+            "{path}"
+        );
+    }
+    for path in ["clients/swift/ios/**", "clients/swift/Sources/**"] {
+        assert!(impact_line(&text, path).contains("\"ios-unit\""), "{path}");
+    }
+    let features = impact_line(&text, "clients/features.toml");
+    assert!(!features.contains("android-unit") && !features.contains("ios-unit"));
+    let step = text.split("[step.test]").nth(1).unwrap();
+    let step = step.split("\n[suite.").next().unwrap();
+    assert!(step.contains("\"android-unit\"") && step.contains("\"ios-unit\""));
+    let android = text.split("[suite.android-unit]").nth(1).unwrap();
+    let android = android.split("\n[").next().unwrap();
+    assert!(android.contains("testDebugUnitTest") && android.contains("parser = \"junit\""));
+    let ios = text.split("[suite.ios-unit]").nth(1).unwrap();
+    let ios = ios.split("\n[").next().unwrap();
+    assert!(ios.contains("make ios-test") && ios.contains("parser = \"xctest\""));
+}

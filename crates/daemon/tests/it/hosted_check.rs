@@ -40,6 +40,7 @@ fn spec(
         label: String::new(),
         place: None,
         global: false,
+        reuse_delivered: false,
     }
 }
 

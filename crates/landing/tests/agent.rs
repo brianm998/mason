@@ -13,6 +13,7 @@ use std::sync::Mutex;
 static NO_KNOWN: mason_landing::resolve::Resolvers = mason_landing::resolve::Resolvers {
     migrations: Vec::new(),
     sorted_lines: Vec::new(),
+    generated_lists: Vec::new(),
     append_lines: Vec::new(),
     sorted_rows: Vec::new(),
 };

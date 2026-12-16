@@ -95,7 +95,7 @@ pub(crate) fn run_session(
     deadline: Duration,
     key: String,
 ) -> (End, Vec<String>) {
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, p.agent().provider, &p.overlay_text);
+    let (_, eff) = crate::jobs::session_agent_for(d, p);
     let entry = eff.mapping.entry(
         mason_definition::tiers::Tier::Light,
         mason_definition::tiers::Level::default(),

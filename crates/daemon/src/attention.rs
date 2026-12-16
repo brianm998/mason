@@ -1415,7 +1415,7 @@ pub fn policy_hold_alert(
     ))
 }
 
-/// How long a launch may wait before it is called frozen. `MASON_LAUNCH_FROZEN_MS` overrides it.
+/// How long a launch may wait before it is called frozen. the test config key `launch_frozen_ms` overrides it.
 pub(crate) const LAUNCH_FROZEN_MS: u64 = 2 * 60 * 1000;
 
 /// The task a host id belongs to: ids start `t<task>r<run>`.
@@ -1879,7 +1879,10 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::agentbin::alerts(d));
     out.extend(crate::notices::alerts(d));
     out.extend(crate::testing_pause::alerts(d));
+    out.extend(crate::testing_pause_suggest::alerts(d));
+    out.extend(crate::ci_schedule::cut_off_alerts(d));
     out.extend(crate::command_schedule::alerts(d));
+    out.extend(crate::introspect::alerts(d));
     out.extend(silent_alerts(d));
     out.extend(crate::basecheck::filer_alerts(d));
     out.extend(bursts);

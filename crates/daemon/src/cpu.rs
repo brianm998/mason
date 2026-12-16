@@ -73,7 +73,7 @@ impl CpuSource for FakeCpu {
     }
 }
 
-/// The percentage in a file, read each time (`MASON_CPU_FILE`: how the exit
+/// The percentage in a file, read each time (test config `cpu_file`: how the exit
 /// script drives the gate against a real daemon).
 #[derive(Debug)]
 pub struct FileCpu(pub PathBuf);

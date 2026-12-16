@@ -46,7 +46,13 @@ public final class LiveState {
 public final class MonitorModel {
     // From the daemon.
     public var header: HeaderView? { didSet { prunePauseCollapse(); pruneDismissed() } }
-    public var sidebar: SidebarView? { didSet { sidebarRevision &+= 1; updateLinkSidebar(sidebar) } }
+    public var sidebar: SidebarView? {
+        didSet {
+            sidebarRevision &+= 1
+            updateLinkSidebar(sidebar)
+            searchIndex = nil
+        }
+    }
     /// Bumped on every new sidebar, so derived layouts know when to be rebuilt.
     @ObservationIgnored var sidebarRevision: UInt64 = 0
     /// Every link reader observes this snapshot, including on cache hits. Replace it only
@@ -315,6 +321,8 @@ public final class MonitorModel {
     public var notificationDetailKey: String?
     /// The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm).
     public var landNowAsk: LandNowTarget?
+    /// The Close window the owner pressed and has not yet confirmed.
+    public var closeWindowAsk: CloseWindowAsk?
     /// The Release now dialog and the release-plan picker (#1701); nil when closed.
     public var releaseDialog: ReleaseDialogState?
     public var releasePlan: ReleasePlanState?
@@ -918,8 +926,33 @@ public final class MonitorModel {
 
     // MARK: search
 
+    // Releases also bump sidebarRevision. Only replacing the sidebar invalidates its text.
+    @ObservationIgnored private var searchIndex: SidebarSearchIndex?
+    @ObservationIgnored private(set) var haystackBuilds = 0
+    var sidebarBodyBuilds: Int { searchIndex?.bodyBuilds ?? 0 }
+    @ObservationIgnored private(set) var sectionFilterPasses = 0
+
+    var filteredSections: [String: [TaskRow]] {
+        let sections = sidebar?.sections ?? []
+        let query = search
+        let index: SidebarSearchIndex
+        if let cached = searchIndex {
+            index = cached
+        } else {
+            index = SidebarSearchIndex(sections)
+            searchIndex = index
+            haystackBuilds += 1
+        }
+        if index.query != query {
+            index.filter(by: query) { sectionFilterPasses += 1 }
+        }
+        return index.results
+    }
+
     public func filteredRows(_ s: SidebarSection) -> [TaskRow] {
-        s.rows.filter { search.matches($0) }
+        guard search.isActive else { return s.rows }
+        // Section previews can also supply a standalone section.
+        return filteredSections[s.state] ?? s.rows.filter { search.matches($0) }
     }
 
     public func visibleCount(_ s: SidebarSection) -> Int {
@@ -1000,6 +1033,8 @@ public final class MonitorModel {
     /// Land now for a whole running batch: every member lands past its remaining tests, which
     /// run on the base after the merge.
     public func landNowBatch(_ batch: UInt64) { command { $0.landNowBatch = .with { $0.batch = batch } } }
+    /// Stop waiting for the batch window: the next group forms now and lands with its tests.
+    public func closeWindow(_ project: String) { command { $0.closeWindow = .with { $0.project = project } } }
     public func force(_ task: UInt64) { command { $0.force = .with { $0.task = task } } }
     public func skipTest(_ task: UInt64, step: String) {
         command { $0.skip = .with { $0.task = task; $0.step = step } }
@@ -1161,15 +1196,15 @@ public final class MonitorModel {
     public func addTask(project: String, title: String, body: String) {
         command { $0.addTask = .with { $0.project = project; $0.title = title; $0.body = body } }
     }
-    public func setSessionLimit(_ units: UInt32) {
-        let name = usage?.providers.first?.name ?? "claude"
+    /// Sets one provider's own session limit (`llm:<name>`).
+    public func setProviderSessionLimit(_ name: String, _ units: UInt32) {
         command { $0.setLimit = .with { $0.resource = "llm:\(name)"; $0.units = units } }
     }
-    /// The session stepper's minus (`by: -1`) and plus (`by: 1`), the one rule for the Mac and the
-    /// phone: the limit moves by `delta` and never goes below 0.
-    public func stepSessionLimit(by delta: Int) {
-        let limit = Int(home?.sessionsLimit ?? 0)
-        setSessionLimit(UInt32(max(0, limit + delta)))
+    /// A provider card's minus (`by: -1`) and plus (`by: 1`), the one rule for the Mac and the
+    /// phone: that provider's own limit moves by `delta` and never goes below 0.
+    public func stepProviderSessionLimit(_ name: String, by delta: Int) {
+        let limit = Int(usage?.providers.first { $0.name == name }?.sessionsLimit ?? 0)
+        setProviderSessionLimit(name, UInt32(max(0, limit + delta)))
     }
     /// How many compiles may run at once (the daemon refuses 0).
     public func setCompileLimit(_ units: UInt32) {
@@ -1245,6 +1280,15 @@ public final class MonitorModel {
     /// The project a `push_auth` banner is about: its text starts "<project>: ".
     public static func pushAuthProject(_ b: Mason_V1_Banner) -> String {
         String(b.text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+    }
+
+    /// Switch a GitHub https remote to its SSH form (the daemon derives the URL), then open the
+    /// key sheet.
+    public func useSSHInstead(project: String) {
+        var c = Mason_V1_Command()
+        c.id = "use-ssh:\(project)"
+        c.raw = .with { $0.method = "POST"; $0.path = "/projects/\(project)/ssh-remote" }
+        send(c)
     }
 
     /// Open the key sheet for `project` and ask the daemon which keys it could use.
@@ -1487,6 +1531,12 @@ public final class MonitorModel {
     }
 
     /// Ask for the Settings page's data: the project's settings and the notification routes.
+    /// The Health page's two fetches: resources and introspection.
+    public func loadHealth() {
+        raw("GET", "/resources")
+        raw("GET", "/health")
+    }
+
     public func loadSettings() {
         let p = editorProject
         if !p.isEmpty { raw("GET", SettingsPayload.settingsPath(project: p), id: "settings") }
@@ -1774,9 +1824,21 @@ public final class MonitorModel {
         didSet {
             guard visible != oldValue else { return }
             if visible { publishHeld() }
-            subscribe?()
+            // The daemon resends every view whole for a changed subscription, so flips are debounced:
+            // only the last one in a burst resubscribes.
+            resubscribeGeneration += 1
+            let g = resubscribeGeneration
+            scheduleResubscribe { [weak self] in
+                guard let self, g == self.resubscribeGeneration else { return }
+                self.subscribe?()
+            }
         }
     }
+    /// Runs `fire` once, about a second later, on the main actor; tests replace it to drive the debounce.
+    @ObservationIgnored public var scheduleResubscribe: (@escaping @MainActor () -> Void) -> Void = { fire in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { MainActor.assumeIsolated { fire() } }
+    }
+    @ObservationIgnored private var resubscribeGeneration = 0
     @ObservationIgnored var heldHeader: HeaderView?
     @ObservationIgnored var heldSidebar: SidebarView? {
         didSet { if let heldSidebar { updateLinkSidebar(heldSidebar) } }
@@ -2062,6 +2124,10 @@ public final class MonitorModel {
         }
         handleChat(result: r)
         handleInstructions(result: r)
+        if r.id.hasPrefix("use-ssh:") {
+            let project = String(r.id.dropFirst("use-ssh:".count))
+            if r.ok { chooseSSHKey(project: project) } else { sshKeyProject = project; sshKeyResult = r.error }
+        }
         if r.id.hasPrefix("ssh-keys:"), r.ok { sshKeys = SSHKeyList(json: r.json) }
         if r.id.hasPrefix("ssh-keys:"), !r.ok { sshKeyResult = r.error }
         if r.id.hasPrefix("ssh-key:") {
@@ -2109,7 +2175,7 @@ public final class MonitorModel {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error
             if r.ok { raw("GET", "/review", id: "review") }
         }
-        if r.id.hasPrefix("node-max-jobs:") { nodeJobsAnswered(r) }
+        if r.id.hasPrefix("node-max-jobs:") || r.id.hasPrefix("node-setting:") { nodeJobsAnswered(r) }
         if r.id == "node-self", r.ok { nodeSelf = NodeSelf(json: r.json) }
         if r.id == "nodes", r.ok { nodes = NodesSnapshot(json: r.json) }
         if r.id == "node-accept" || r.id == "nodes-use" || r.id == "node-update" {

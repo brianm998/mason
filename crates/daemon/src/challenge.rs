@@ -373,8 +373,7 @@ pub fn run(
     tag: &str,
     text: &str,
 ) -> Challenge {
-    let agent = p.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &p.overlay_text);
+    let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let mapped = eff.mapping.entry(
         mason_definition::tiers::Tier::Light,
         mason_definition::tiers::Level::default(),

@@ -183,7 +183,8 @@ impl ProjectCfg {
 /// What the daemon remembers between ticks.
 #[derive(Default)]
 pub struct Runtime {
-    pub running: Mutex<BTreeSet<String>>,
+    /// The jobs running now, by name, with when each was claimed (ms).
+    pub running: Mutex<BTreeMap<String, u64>>,
     /// Tasks whose shadow routing comparison was logged (task 2102).
     pub(crate) shadow_seen: Mutex<BTreeSet<u64>>,
     /// The last cycle's summary, for the Health page.
@@ -302,23 +303,52 @@ pub fn tick(d: &Arc<Daemon>) {
     }
 }
 
-/// Run a claimed job on its own thread and release the claim when it ends.
+/// Run a claimed job on its own thread and release the claim when it ends, however it ends.
 fn spawn_job(d: &Arc<Daemon>, name: String, job: Job) {
     let d2 = d.clone();
+    let name2 = name.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("job-{name}"))
         .spawn(move || {
+            let _guard = crate::whole_every::ClaimGuard {
+                d: d2.clone(),
+                key: name2.clone(),
+            };
             let _caller = mason_adapter_api::github_budget::as_caller("schedule");
-            let _said = run_job(&d2, &name, &job);
-            d2.intro
-                .running
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&name);
+            guarded(&d2, &name2, || run_job(&d2, &name2, &job));
         });
     if spawned.is_err() {
         tracing::warn!("could not start a recurring job");
+        d.intro
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&name);
     }
+}
+
+/// Run `f`; a panic in it is recorded as the job's last status instead of unwinding.
+fn guarded(d: &Daemon, name: &str, f: impl FnOnce() -> String) {
+    let Some(said) = catch_job(name, f) else {
+        return;
+    };
+    if let Ok(Some(mut row)) = d.store.schedule(name) {
+        row.last_status = said;
+        row.last_run = now_ms();
+        let _ = d.store.put_schedule(&row);
+    }
+}
+
+/// `Some("the job panicked: <msg>")` when `f` panicked, logged as an error.
+fn catch_job(name: &str, f: impl FnOnce() -> String) -> Option<String> {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err()?;
+    let msg = payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown".into());
+    tracing::error!(job = name, %msg, "the job panicked");
+    Some(format!("the job panicked: {msg}"))
 }
 
 pub(crate) fn set_trigger(d: &Daemon, name: &str, trigger: &str) {
@@ -362,11 +392,66 @@ enum Job {
 }
 
 pub fn claim(d: &Daemon, name: &str) -> bool {
-    d.intro
+    let mut running = d.intro.running.lock().unwrap_or_else(|e| e.into_inner());
+    if running.contains_key(name) {
+        return false;
+    }
+    running.insert(name.to_string(), now_ms());
+    true
+}
+
+/// One alert for each job whose claim is older than three times its interval: a thread that
+/// never returned, or a claim nothing released.
+pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
+    let claims: Vec<(String, u64)> = d
+        .intro
         .running
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(name.to_string())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    stuck_claims(
+        &claims,
+        now_ms(),
+        d.cfg.introspect_interval.as_millis() as u64,
+        &|name| {
+            d.store
+                .schedule(name)
+                .ok()
+                .flatten()
+                .map(|r| r.every_ms)
+                .unwrap_or(0)
+        },
+    )
+}
+
+fn stuck_claims(
+    claims: &[(String, u64)],
+    now: u64,
+    cycle_ms: u64,
+    every_of: &dyn Fn(&str) -> u64,
+) -> Vec<(String, String, String)> {
+    claims
+        .iter()
+        .filter_map(|(name, at)| {
+            let every = match every_of(name) {
+                0 => cycle_ms,
+                e => e,
+            };
+            let age = now.saturating_sub(*at);
+            (every > 0 && age > every.saturating_mul(3)).then(|| {
+                (
+                    format!("job-stuck:{name}"),
+                    "notice".to_string(),
+                    format!(
+                        "The recurring job {name} has been running for {} h, over three times its interval; a restart of the daemon clears the claim.",
+                        age / 3_600_000
+                    ),
+                )
+            })
+        })
+        .collect()
 }
 
 fn run_job(d: &Arc<Daemon>, name: &str, job: &Job) -> String {
@@ -456,13 +541,11 @@ pub fn run_now_as(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(name.to_string(), (trigger.into(), force));
-    let said = run_job(d, name, &job);
-    d.intro
-        .running
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(name);
-    Ok(said)
+    let _claim = crate::whole_every::ClaimGuard {
+        d: d.clone(),
+        key: name.to_string(),
+    };
+    Ok(run_job(d, name, &job))
 }
 
 // ---- the recorded data -------------------------------------------------------------------
@@ -2146,6 +2229,33 @@ pub fn health(d: &Daemon) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_job_is_caught_and_named() {
+        assert_eq!(catch_job("j", || "fine".into()), None);
+        let said = catch_job("j", || panic!("boom {}", 1)).unwrap();
+        assert_eq!(said, "the job panicked: boom 1");
+        assert_eq!(
+            catch_job("j", || panic!("plain")).unwrap(),
+            "the job panicked: plain"
+        );
+    }
+
+    #[test]
+    fn a_claim_far_older_than_its_interval_is_one_alert() {
+        let hour = 3_600_000;
+        let claims = vec![
+            ("old".to_string(), 0),
+            ("fresh".to_string(), 9 * hour),
+            ("cycle".to_string(), 0),
+        ];
+        let every = |n: &str| if n == "cycle" { 0 } else { hour };
+        let a = stuck_claims(&claims, 10 * hour, 100 * hour, &every);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].0, "job-stuck:old");
+        let b = stuck_claims(&claims, 400 * hour, 100 * hour, &every);
+        assert_eq!(b.len(), 3, "{b:?}");
+    }
 
     fn cfg(text: &str) -> Result<Cfg, String> {
         parse_cfg("web", &text.parse::<DocumentMut>().unwrap())

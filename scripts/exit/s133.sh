@@ -17,15 +17,15 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { set +e; echo "FAILED: $*" >&2; m resources >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
 
 mkdir -p "$root/c" "$root/d"
 echo 100 > "$root/fallback"
-# MASON_CPU_FILE (the exit-script runner pins it) would replace both readers, so it is unset.
-env -u MASON_CPU_FILE MASON_CPU_TEST_PRIMARY_FILE="$root/no-such-file" MASON_CPU_TEST_FALLBACK_FILE="$root/fallback" \
+# The test config's cpu_file (the exit-script runner pins it) would replace both readers, so it is unset.
+env -u MASON_TEST_CONFIG MASON_CPU_TEST_PRIMARY_FILE="$root/no-such-file" MASON_CPU_TEST_FALLBACK_FILE="$root/fallback" \
   "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done

@@ -86,6 +86,17 @@ pub struct Footprint {
     pub tests: BTreeSet<String>,
     /// The lane of the task, or of the batch (its first task's).
     pub lane: Lane,
+    /// The `[resolve] sorted_lines` files the change touches. Two tasks changing one of these
+    /// are kept apart: the resolver only unions added lines.
+    pub lists: BTreeSet<String>,
+    /// The change removes most of a `sorted_lines` file (it replaces the list with a generated
+    /// root): no resolver can merge that with another task's additions, so it lands alone.
+    pub solo: bool,
+}
+
+/// Does a change that removed `removed` of a file's `base_lines` lines delete most of it?
+pub fn deletes_most(base_lines: usize, removed: usize) -> bool {
+    base_lines > 0 && removed * 2 > base_lines
 }
 
 /// File names so common that two tasks having one says nothing about their behaviour.
@@ -127,7 +138,16 @@ impl Footprint {
             suites: suites.into_iter().map(String::from).collect(),
             tests: BTreeSet::new(),
             lane: Lane::Rust,
+            lists: BTreeSet::new(),
+            solo: false,
         }
+    }
+
+    /// The same footprint touching these `sorted_lines` files, solo when `solo`.
+    pub fn with_lists<'a>(mut self, lists: impl IntoIterator<Item = &'a str>, solo: bool) -> Self {
+        self.lists = lists.into_iter().map(String::from).collect();
+        self.solo = solo;
+        self
     }
 
     /// The same footprint with these test names.
@@ -171,6 +191,8 @@ impl Footprint {
             } else {
                 Lane::Rust
             },
+            lists: self.lists.union(&other.lists).cloned().collect(),
+            solo: self.solo || other.solo,
         }
     }
 }
@@ -217,6 +239,9 @@ fn apart(a: &Candidate, b: &Candidate) -> bool {
         || a.predicted_apart.contains(&b.id)
         || b.predicted_apart.contains(&a.id)
         || a.footprint.same_behaviour(&b.footprint)
+        || a.footprint.solo
+        || b.footprint.solo
+        || !a.footprint.lists.is_disjoint(&b.footprint.lists)
 }
 
 /// The tasks of one batch: by rank then id, up to `max_size` (0 for no cap), skipping any task
@@ -558,6 +583,18 @@ pub fn bisect(ids: &[u64], red: &mut dyn FnMut(&[u64]) -> bool) -> Bisect {
             }
             Bisect::Unclear
         }
+    }
+}
+
+/// The most runs of `red` that [`bisect`] makes over `n` tasks when exactly one of them is red
+/// alone (#2658). Each level asks the first half and then the second (two runs) and goes on
+/// with the larger half; a single task is asked once. Display only: the split search never reads
+/// it, and a red that needs several tasks can take more runs than this.
+pub fn bisect_bound(n: usize) -> usize {
+    match n {
+        0 => 0,
+        1 => 1,
+        _ => 2 + bisect_bound(n.div_ceil(2)),
     }
 }
 
@@ -1037,6 +1074,39 @@ mod tests {
         }
     }
 
+    fn listed(id: u64, files: &[&str], solo: bool) -> Candidate {
+        Candidate {
+            footprint: Footprint::new([], []).with_lists(files.iter().copied(), solo),
+            ..cand(id, id, 0)
+        }
+    }
+
+    #[test]
+    fn a_solo_task_forms_a_batch_of_its_own() {
+        assert!(deletes_most(10, 6) && !deletes_most(10, 5) && !deletes_most(0, 3));
+        let w = [
+            listed(1, &["a.rs"], false),
+            listed(2, &["b.rs"], true),
+            listed(3, &[], false),
+        ];
+        // The solo task is left out of a batch that has others, and takes none in.
+        assert_eq!(select(&w, 0), vec![1, 3]);
+        let mut first = [w[1].clone(), w[0].clone(), w[2].clone()];
+        first[0].rank = 0;
+        assert_eq!(select(&first, 0), vec![2]);
+        assert!(Footprint::default().union(&w[1].footprint).solo);
+    }
+
+    #[test]
+    fn tasks_touching_one_list_file_are_apart() {
+        let w = [
+            listed(1, &["lib.rs"], false),
+            listed(2, &["lib.rs"], false),
+            listed(3, &["main.rs"], false),
+        ];
+        assert_eq!(select(&w, 0), vec![1, 3]);
+    }
+
     fn laned(id: u64, lane: Lane) -> Candidate {
         Candidate {
             lane,
@@ -1047,6 +1117,22 @@ mod tests {
             },
             ..cand(id, id, 0)
         }
+    }
+
+    #[test]
+    fn a_closed_window_forms_the_waiting_group_now() {
+        let w = [cand(1, 1, 100), cand(2, 2, 110), cand(3, 3, 120)];
+        let long = Duration::from_secs(600);
+        // Open: the group waits for the window to end.
+        assert!(matches!(
+            form_batch(&w, 130, long, 10, 1),
+            Formation::Wait(_)
+        ));
+        // Closed (a window of zero): the same members form at once.
+        assert_eq!(
+            form_batch(&w, 130, Duration::ZERO, 10, 1),
+            Formation::Form(vec![1, 2, 3])
+        );
     }
 
     #[test]
@@ -1965,6 +2051,17 @@ mod tests {
             let bad = (bad % n) as u64;
             let ids: Vec<u64> = (0..n as u64).collect();
             prop_assert_eq!(bisect(&ids, &mut |s| s.contains(&bad)), Bisect::Culprit(bad));
+        }
+
+        // #2658: the runs of a bisect over one culprit never exceed the bound shown as "~K".
+        #[test]
+        fn bisect_never_runs_more_than_its_bound(n in 1usize..200, bad in 0usize..200) {
+            let bad = (bad % n) as u64;
+            let ids: Vec<u64> = (0..n as u64).collect();
+            let mut runs = 0usize;
+            let found = bisect(&ids, &mut |s| { runs += 1; s.contains(&bad) });
+            prop_assert_eq!(found, Bisect::Culprit(bad));
+            prop_assert!(runs <= bisect_bound(n), "{} runs of a bound of {}", runs, bisect_bound(n));
         }
 
         // Whatever the history, the window stays between 1 and its cap and the batch

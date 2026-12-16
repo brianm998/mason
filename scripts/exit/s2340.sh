@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 grep -q 'mason lan doctor \[--json\]' crates/cli/src/main.rs
 grep -q '"/lan/doctor"' crates/cli/src/main.rs
-grep -q '"/lan/doctor", get(crate::lan_doctor::doctor)' crates/daemon/src/http.rs
+grep -q '"/lan/doctor", get(crate::lan_doctor::doctor)' crates/daemon/src/http/pairing.rs
 grep -q 'pub async fn doctor' crates/daemon/src/lan_doctor.rs
 grep -Fxq 'include!(concat!(env!("OUT_DIR"), "/daemon_mods.rs"));' crates/daemon/src/lib.rs
 grep -Fxq 'daemon_mods!();' crates/daemon/src/lib.rs
