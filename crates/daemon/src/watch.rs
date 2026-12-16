@@ -203,54 +203,69 @@ impl Watch {
         );
         let watched_log = log.clone();
         let thread = std::thread::spawn(move || {
-            let dir = d2.cfg.hosts_dir().join(&id);
-            let mut st = State::new(now_ms());
-            while !done2.load(Ordering::SeqCst) {
-                std::thread::park_timeout(d2.cfg.watch_tick);
-                if done2.load(Ordering::SeqCst) || d2.is_shutting_down() {
-                    return;
-                }
-                let root = match mason_step_host::registry::HostInfo::read(&dir) {
-                    Ok(i) if i.child_pid > 1 => i.child_pid,
-                    _ => continue,
-                };
-                let procs = read_ps();
-                let bytes = std::fs::metadata(&log).map_or(0, |m| m.len());
-                let now = now_ms();
-                let held = d2.shed.held_pids();
-                let mut waiting = d2.broker.waiting_pids();
-                waiting.extend(&held);
-                match tick(&mut st, &th, now, &procs, root, bytes, &waiting) {
-                    Some(Action::Cont(pids)) => {
-                        let n = unheld(pids, &held).iter().filter(|p| cont(**p)).count();
-                        if n > 0 {
-                            d2.stall_conts.fetch_add(1, Ordering::SeqCst);
-                            let text = format!(
+            // A panic is recorded and the watch starts over: a dead watcher never kills its hung
+            // step (#2926).
+            loop {
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let dir = d2.cfg.hosts_dir().join(&id);
+                    let mut st = State::new(now_ms());
+                    while !done2.load(Ordering::SeqCst) {
+                        std::thread::park_timeout(d2.cfg.watch_tick);
+                        if done2.load(Ordering::SeqCst) || d2.is_shutting_down() {
+                            return;
+                        }
+                        let root = match mason_step_host::registry::HostInfo::read(&dir) {
+                            Ok(i) if i.child_pid > 1 => i.child_pid,
+                            _ => continue,
+                        };
+                        let procs = read_ps();
+                        let bytes = std::fs::metadata(&log).map_or(0, |m| m.len());
+                        let now = now_ms();
+                        let held = d2.shed.held_pids();
+                        let mut waiting = d2.broker.waiting_pids();
+                        waiting.extend(&held);
+                        match tick(&mut st, &th, now, &procs, root, bytes, &waiting) {
+                            Some(Action::Cont(pids)) => {
+                                let n = unheld(pids, &held).iter().filter(|p| cont(**p)).count();
+                                if n > 0 {
+                                    d2.stall_conts.fetch_add(1, Ordering::SeqCst);
+                                    let text = format!(
                                 "no output or CPU for {}; sent SIGCONT to {n} stopped process(es)",
                                 mason_scheduler::since(now, now - st.silent_ms(now))
                             );
-                            tracing::warn!(host = %id, "{text}");
-                            note(text);
+                                    tracing::warn!(host = %id, "{text}");
+                                    note(text);
+                                }
+                            }
+                            Some(Action::Kill(silent)) => {
+                                let text = stalled_text(silent);
+                                tracing::warn!(host = %id, "{text}; stopping its tree");
+                                *stalled2.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(text.clone());
+                                d2.stall_kills.fetch_add(1, Ordering::SeqCst);
+                                note(text);
+                                d2.stop_log
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record(&id, std::time::Instant::now());
+                                mason_step_host::client::stop_or_reap(&dir, 1000, "daemon");
+                                return;
+                            }
+                            Some(Action::Spared) => {
+                                d2.stall_spared.fetch_add(1, Ordering::SeqCst);
+                            }
+                            None => {}
                         }
                     }
-                    Some(Action::Kill(silent)) => {
-                        let text = stalled_text(silent);
-                        tracing::warn!(host = %id, "{text}; stopping its tree");
-                        *stalled2.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
-                        d2.stall_kills.fetch_add(1, Ordering::SeqCst);
-                        note(text);
-                        d2.stop_log
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .record(&id, std::time::Instant::now());
-                        mason_step_host::client::stop_or_reap(&dir, 1000, "daemon");
-                        return;
-                    }
-                    Some(Action::Spared) => {
-                        d2.stall_spared.fetch_add(1, Ordering::SeqCst);
-                    }
-                    None => {}
+                }));
+                if attempt.is_ok() || done2.load(Ordering::SeqCst) || d2.is_shutting_down() {
+                    return;
                 }
+                d2.record_bug(
+                    "watch-panic",
+                    &format!("the stall watcher for {id} panicked; restarting it"),
+                );
+                std::thread::park_timeout(d2.cfg.watch_tick);
             }
         });
         Some(Watch {

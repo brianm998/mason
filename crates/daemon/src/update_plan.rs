@@ -285,12 +285,18 @@ pub struct HoldFacts {
 }
 
 /// Pure: the alert text when landing should be held instead of failed, else `None` (fail as
-/// today: not MASON's own project, or no newer build to wait for).
+/// today: not MASON's own project). Without a newer build the hold waits for one.
 pub fn config_hold(err: &str, f: &HoldFacts) -> Option<String> {
     if !f.is_self {
         return None;
     }
-    let (running, newer) = (f.running.as_deref()?, f.newer.as_deref()?);
+    let running = f.running.as_deref()?;
+    let Some(newer) = f.newer.as_deref() else {
+        return Some(format!(
+            "landing is held: the running build {} cannot read the base's configuration ({err}); no newer build is known yet, waiting for an update",
+            &running[..running.len().min(8)]
+        ));
+    };
     Some(format!(
         "landing is held: the running build {} cannot read the base's configuration ({err}); waiting for the urgent update to {}",
         &running[..running.len().min(8)],
@@ -337,16 +343,21 @@ pub fn landing_hold(
     if !is_self {
         return None;
     }
-    let (running, newer) = newer_daemon_build(d)?;
+    let found = newer_daemon_build(d);
+    let running = match &found {
+        Some((r, _)) => Some(r.clone()),
+        None => d.cfg.runtime_sha.clone(),
+    };
+    let newer = found.map(|(_, n)| n);
     let text = config_hold(
         err,
         &HoldFacts {
             is_self,
-            running: Some(running),
-            newer: Some(newer.clone()),
+            running,
+            newer: newer.clone(),
         },
     )?;
-    if first {
+    if let (true, Some(newer)) = (first, newer) {
         if let Ok(cfg) = UpdateCfg::load(&d.cfg.config_dir) {
             found_newer(d, &cfg, &newer);
         }
@@ -1330,7 +1341,7 @@ pub fn tick(d: &Arc<Daemon>) {
             let d2 = d.clone();
             let spawned = std::thread::Builder::new()
                 .name("update-auto".into())
-                .spawn(move || run_planned(&d2, pending));
+                .spawn(move || guard_update(&d2, "update-auto", || run_planned(&d2, pending)));
             if spawned.is_err() {
                 lock(&d.update_plan).running = None;
             }
@@ -1388,6 +1399,33 @@ fn run_planned(d: &Arc<Daemon>, cur: Pending) {
     p.failed = Some((target, now_ms()));
     p.running = None;
     p.draining = None;
+}
+
+/// Run an update thread's body so that a panic in it leaves nothing set (#2926): the phase
+/// is failed (later updates are accepted), the planner's `running` and `draining` are
+/// cleared, and the landing drain is lifted, which would otherwise hold every new batch.
+pub fn guard_update(d: &Arc<Daemon>, name: &str, body: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_ok() {
+        return;
+    }
+    d.record_bug(
+        "update-thread-panic",
+        &format!("the {name} thread panicked"),
+    );
+    {
+        let mut s = d.update_status.lock().unwrap_or_else(|e| e.into_inner());
+        s.phase = "failed".into();
+        s.error = Some(format!("the {name} thread panicked"));
+        s.log.push(format!("failed: the {name} thread panicked"));
+    }
+    crate::takeover_cost::abort();
+    {
+        let mut p = lock(&d.update_plan);
+        p.running = None;
+        p.draining = None;
+    }
+    d.landing.set_draining(false);
+    d.poke();
 }
 
 pub fn spawn_planner(d: &Arc<Daemon>) {
@@ -1724,13 +1762,20 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_config_with_no_newer_build_or_no_self_fails_as_before() {
+    fn a_refused_config_for_self_holds_without_a_newer_build() {
         let f = HoldFacts {
             is_self: true,
             running: Some("6d3b6553".into()),
             newer: None,
         };
-        assert_eq!(config_hold("x", &f), None);
+        let text = config_hold("unknown rung \"fix\"", &f).unwrap();
+        assert!(text.contains("unknown rung \"fix\"") && text.contains("6d3b6553"));
+        let h = HoldFacts {
+            is_self: true,
+            running: None,
+            newer: None,
+        };
+        assert_eq!(config_hold("x", &h), None);
         let g = HoldFacts {
             is_self: false,
             running: Some("6d3b6553".into()),

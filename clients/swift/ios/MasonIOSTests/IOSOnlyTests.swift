@@ -7,10 +7,8 @@ import XCTest
 
 @testable import MonitorUI
 
-private final class CopyResult: @unchecked Sendable { var ok = false }
-
 /// The `#if os(iOS)` / `!canImport(AppKit)` branches, run under UIKit (the Mac test targets only
-/// compile them). Host-less: nothing is launched and no window opens.
+/// compile them). A minimal simulator app hosts these tests without starting Mason.
 @MainActor
 final class IOSOnlyTests: XCTestCase {
     private func idiom(_ t: UITraitCollection) -> RootChoice.Idiom { t.userInterfaceIdiom == .pad ? .pad : .phone }
@@ -39,19 +37,10 @@ final class IOSOnlyTests: XCTestCase {
     }
 
     func testPasteboardCopierWritesTheSystemPasteboard() {
-        // Run the real write off the main thread under a timeout: a blocked pasteboard call fails
-        // here in seconds instead of holding the CI job to its limit. The value is not read back
-        // (reading `.string` can block on an unattended simulator); changeCount and hasStrings
-        // are enough to show the write reached the system pasteboard.
+        // Keep UIKit on the main actor. Xcode bounds the test even if the setter blocks.
+        // Check metadata only so the simulator never needs to grant paste access.
         let before = UIPasteboard.general.changeCount
-        let done = expectation(description: "copy returns")
-        let result = CopyResult()
-        DispatchQueue.global().async {
-            result.ok = CommandPasteboard.copy("mason pair --now")
-            done.fulfill()
-        }
-        wait(for: [done], timeout: 10)
-        XCTAssertTrue(result.ok)
+        XCTAssertTrue(CommandPasteboard.copy("mason pair --now"))
         XCTAssertGreaterThan(UIPasteboard.general.changeCount, before)
         XCTAssertTrue(UIPasteboard.general.hasStrings)
     }

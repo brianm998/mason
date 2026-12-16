@@ -118,6 +118,76 @@ mod tests {
         assert!(text.contains("\"seq\":\"7\""), "{text}");
     }
 
+    /// #2657: the landing steps on a batch line, a batch page and a landing task survive both
+    /// encodings, and a line without them reads as one with none.
+    #[test]
+    fn the_landing_step_fields_round_trip() {
+        use prost::Message;
+        let step = |id: &str, state: &str, round: u32| BatchStep {
+            id: id.into(),
+            name: id.into(),
+            state: state.into(),
+            entered_ms: 5,
+            left_ms: 9,
+            round,
+            outcome: "interrupted".into(),
+        };
+        let line = BatchLine {
+            id: 4,
+            current_step: Some(BatchCurrentStep {
+                id: "suites".into(),
+                name: "suites".into(),
+                index: 4,
+                total: 6,
+                round: 2,
+                entered_ms: 77,
+                waiting: "a node".into(),
+            }),
+            steps: vec![step("forming", "done", 1), step("lint", "skipped", 0)],
+            ..Default::default()
+        };
+        let detail = BatchDetail {
+            batch: Some(line.clone()),
+            steps: vec![step("merging", "done", 1), step("merging", "current", 2)],
+            ..Default::default()
+        };
+        let task = TaskLanding {
+            task: 3,
+            step_id: "queued".into(),
+            step_name: "queued".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            BatchLine::decode(line.encode_to_vec().as_slice()).unwrap(),
+            line
+        );
+        assert_eq!(
+            BatchDetail::decode(detail.encode_to_vec().as_slice()).unwrap(),
+            detail
+        );
+        assert_eq!(
+            TaskLanding::decode(task.encode_to_vec().as_slice()).unwrap(),
+            task
+        );
+        let json = serde_json::to_string(&detail).unwrap();
+        assert!(json.contains("\"currentStep\""), "{json}");
+        assert_eq!(serde_json::from_str::<BatchDetail>(&json).unwrap(), detail);
+        let json = serde_json::to_string(&task).unwrap();
+        assert!(json.contains("\"stepId\":\"queued\""), "{json}");
+        assert_eq!(serde_json::from_str::<TaskLanding>(&json).unwrap(), task);
+        // An older daemon's line has neither.
+        let old = BatchLine::decode(
+            BatchLine {
+                id: 1,
+                ..Default::default()
+            }
+            .encode_to_vec()
+            .as_slice(),
+        )
+        .unwrap();
+        assert!(old.current_step.is_none() && old.steps.is_empty());
+    }
+
     #[test]
     fn a_peer_ignores_fields_it_does_not_know() {
         // A newer server adds field 99 to Pong: an older client still reads it.

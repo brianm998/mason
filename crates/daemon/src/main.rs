@@ -200,6 +200,9 @@ fn main() {
             "--env-retry-ms" => {
                 cfg.env_retry = Duration::from_millis(val().parse().unwrap_or_else(|_| usage()))
             }
+            "--env-wait-ms" => {
+                cfg.env_wait = Duration::from_millis(val().parse().unwrap_or_else(|_| usage()))
+            }
             "--base-red-poll-ms" => {
                 cfg.base_red_poll = Duration::from_millis(val().parse().unwrap_or_else(|_| usage()))
             }

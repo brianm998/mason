@@ -8,6 +8,8 @@ use crate::plan::{
 use crate::rank::Rank;
 use std::collections::BTreeMap;
 
+const EPOCH_MASK: u64 = (1 << 21) - 1;
+
 /// Who holds what and who waits, with the capacities that bound them. The
 /// daemon keeps one of these behind a lock; every change goes through here so
 /// a lease is never lost or granted twice.
@@ -17,6 +19,7 @@ pub struct Ledger {
     holders: Vec<Holder>,
     waiting: Vec<Request>,
     next_id: u64,
+    epoch: u64,
     compile_gap_ms: Option<u64>,
     last_compile_start: Option<u64>,
     disk: Option<DiskGate>,
@@ -63,6 +66,27 @@ impl Ledger {
     pub fn new() -> Ledger {
         Ledger::default()
     }
+
+    /// Start this ledger's ids at `epoch << 32`, so an id says which daemon boot handed it
+    /// out. Ids stay below 2^53 (exact in a JSON number) because the epoch is cut to 21 bits.
+    /// Call it before the first `submit` or `adopt`.
+    pub fn set_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch & EPOCH_MASK;
+        self.next_id = self.epoch << 32;
+    }
+
+    /// The epoch this ledger hands ids out in.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The boot epoch an id carries (0 for a ledger that was never seeded).
+    pub fn epoch_of(id: u64) -> u64 {
+        id >> 32
+    }
+
+    /// The largest epoch an id can carry; the writer of the boot counter wraps at this.
+    pub const MAX_EPOCH: u64 = EPOCH_MASK;
 
     /// Set a limit. Lowering it never takes anything away from a holder: it
     /// only stops new grants until the count falls.
@@ -449,6 +473,26 @@ mod tests {
 
     fn rank(steps: u32, enq: u64, id: u64) -> Rank {
         Rank::new(false, steps, 2, enq, id, false)
+    }
+
+    #[test]
+    fn ids_carry_the_boot_epoch() {
+        let mut l = Ledger::new();
+        l.set_epoch(3);
+        l.set_capacity("compile", 1, Kind::Machine);
+        let a = l.submit(rank(1, 1, 1), Needs::of(&[("compile", 1)]), "#1", 0);
+        let b = l.adopt(Needs::of(&[("compile", 0)]), "adopted", 0);
+        let c = l.submit(rank(1, 2, 2), Needs::of(&[("compile", 1)]), "#2", 0);
+        for id in [a, b, c] {
+            assert_eq!(Ledger::epoch_of(id), 3);
+            assert!(id < 1 << 53, "ids stay exact in JSON");
+        }
+        assert!(a != b && b != c && a != c);
+        let mut other = Ledger::new();
+        other.set_epoch(4);
+        let d = other.submit(rank(1, 1, 1), Needs::of(&[("compile", 1)]), "#1", 0);
+        assert_eq!(Ledger::epoch_of(d), 4);
+        assert_ne!(d, a);
     }
 
     #[test]
