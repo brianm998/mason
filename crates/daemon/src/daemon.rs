@@ -1876,6 +1876,7 @@ impl Daemon {
     /// [`Daemon::next_admission`] and the account the provider proxy chose for it.
     pub fn admission(&self, w: &mason_engine::World) -> Option<(TaskId, String)> {
         let in_flight = crate::file_hold::InFlightCache::default();
+        let order = crate::blockers::QueueOrder::of(w);
         // Accounts are separate: a full one holds back only its own projects.
         let free: std::collections::HashMap<&str, u32> = self
             .accounts
@@ -1937,24 +1938,14 @@ impl Daemon {
             // for it to land (s398).
             .filter(|t| self.file_hold_with(w, t, &in_flight).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
-            .filter(|t| self.in_flight_hold(w, t.project).is_none())
+            .filter(|t| self.in_flight_hold_for(w, t).is_none())
             // (A usage window that will not last, or too much context parked on checks, is
             // an account's state for the proxy above, #1526.)
-            .min_by_key(|t| self.queued_rank(t))
+            // Priority, then most queued dependents, then age (`blockers::AdmissionKey`).
+            .min_by_key(|t| order.key(t))
             .map(|t| t.id)?;
         let account = chosen.borrow().get(&picked).cloned()?;
         Some((picked, account))
-    }
-
-    /// A queued task's rank, from where it would start. (The clarity check
-    /// is left out: it reads git, and ranking runs on every admission.)
-    pub(crate) fn queued_rank(&self, t: &Task) -> mason_scheduler::Rank {
-        let def = self.current_def(t.project);
-        let skip = def.explored_entry.is_some() && t.explored_counts() && !t.force_explore;
-        let start = def
-            .entry(skip)
-            .map_or_else(|| def.start.clone(), |s| s.name.clone());
-        self.rank_for(t, &def, &start)
     }
 
     /// What a `mason run` made on behalf of `task` is ranked by: the steps
@@ -1979,9 +1970,14 @@ impl Daemon {
         self.project(t.project).map(|p| p.id.clone())
     }
 
-    /// The wait line "starts 30 min early: #A, #B wait on it" for a task with the credit.
+    /// The wait line for a task others wait on: for a queued task, that it goes ahead of
+    /// same-priority tasks fewer wait on; for a running one with the credit, "starts 30 min
+    /// early: #A, #B wait on it".
     pub fn unblock_credit_line(&self, task: TaskId) -> Option<String> {
         let w = self.world().ok()?;
+        if w.tasks.get(&task)?.state == State::Queued {
+            return crate::blockers::dependents_line(&w, task);
+        }
         crate::blockers::credit_line(&w, task, self.unblock_credit_ms)
     }
 

@@ -419,7 +419,7 @@ impl Daemon {
         if let Some((n, limit)) = self.check_hold(w, t) {
             return Some((check_hold_sentence(n, limit), None));
         }
-        if let Some(cap) = self.in_flight_hold(w, t.project) {
+        if let Some(cap) = self.in_flight_hold_for(w, t) {
             return Some((crate::inflight::sentence(cap), None));
         }
         // No account the provider proxy may use is free, held or unpaced (task 1641).
@@ -429,7 +429,12 @@ impl Daemon {
                 return Some((crate::proxy::wait_sentence(&skipped), None));
             }
         }
-        let (other, file) = self.file_hold(w, t)?;
+        let Some((other, file)) = self.file_hold(w, t) else {
+            // Nothing holds it: say why it is not held by the cap (#2978).
+            return self
+                .admitted_past_cap(w, t)
+                .then(|| (crate::inflight::FREEZE_ADMIT.to_string(), None));
+        };
         let limit = self.project(t.project).map_or(0, |p| p.hold_back_secs);
         let left = self
             .file_held
