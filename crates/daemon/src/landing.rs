@@ -3736,6 +3736,7 @@ impl Drop for SlotGuard {
             // By link: a slot given back early may already be another batch's.
             r.retain(|x| !Arc::ptr_eq(&x.link, &self.link));
         }
+        drop(g);
         self.d.landing.wake();
         self.d.poke();
     }
