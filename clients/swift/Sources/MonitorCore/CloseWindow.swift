@@ -8,6 +8,11 @@ public struct CloseWindowAsk: Equatable, Sendable {
     public let project: String
     public let tasks: Int
 
+    public init(project: String, tasks: Int) {
+        self.project = project
+        self.tasks = tasks
+    }
+
     /// The one-line confirm shown before anything is sent. Unlike Land now, the group keeps its
     /// tests: nothing is skipped and no debt is left.
     public var confirmText: String {
