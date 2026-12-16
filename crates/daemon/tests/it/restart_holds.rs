@@ -10,7 +10,7 @@
 
 use crate::support;
 use mason_step_host::registry::{write_kv, ExitRecord, HostInfo};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use support::*;
 
