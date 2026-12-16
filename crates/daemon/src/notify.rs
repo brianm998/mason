@@ -92,6 +92,7 @@ pub(crate) fn sync_table(
     // The finished pipeline review's one line is an alert of its own for a day.
     let mut now = now.to_vec();
     now.extend(crate::review::alert(d, at));
+    now.extend(crate::newproject_ready::alerts(d));
     let now = now.as_slice();
     let commands = crate::attention::alert_commands(d);
     let held: Vec<(String, u64)> = d
@@ -749,6 +750,13 @@ fn subject_and_detail(d: &Daemon, key: &str, kind: &str, text: &str) -> (String,
             return (subject, detail);
         }
     }
+    if kind == "project_ready" {
+        // The first line says it all; the rest is for the monitor.
+        return (
+            text.lines().next().unwrap_or_default().to_string(),
+            String::new(),
+        );
+    }
     if kind == "disk" {
         // The spoken line says how many tasks the full disk is holding, not the whole alert.
         let n = d.broker.disk_held();
@@ -967,6 +975,7 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
             }
         }
     }
+    crate::testing_pause::speak(d, now);
     announce_landed(d, &settings, now);
     daemon_speech(d, &settings, now);
 }

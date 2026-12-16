@@ -1,23 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -30,13 +40,14 @@ import mason.v1.TaskLanding
 @Composable
 internal fun LandingCardRow(model: MonitorModel, cards: List<ProjectLanding>) {
     val theme = LocalTheme.current
+    val layout = remember(cards) { LandingCards.layout(cards) }
     Row(
         Modifier.horizontalScroll(rememberScrollState()).testTag("landing:cards"),
         horizontalArrangement = Arrangement.spacedBy(theme.spacingLarge),
         verticalAlignment = Alignment.Top,
     ) {
-        LandingCards.ordered(cards).forEach { LandingCard(model, it) }
-        val waiting = LandingCards.waiting(cards)
+        layout.cards.forEach { card -> key(card.project) { LandingCard(model, card) } }
+        val waiting = layout.waiting
         if (waiting.isNotEmpty()) {
             Column(
                 Modifier.width(LandingCards.defaultWidth(model.sidebarBase).dp).testTag("landing:waiting")
@@ -50,11 +61,21 @@ internal fun LandingCardRow(model: MonitorModel, cards: List<ProjectLanding>) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
     val theme = LocalTheme.current
     val density = LocalDensity.current
     val width = model.cardWidth(c.project)
+    val requester = remember { BringIntoViewRequester() }
+    var placed by remember { mutableStateOf(false) }
+    val focused = model.landingFocus == c.project
+    LaunchedEffect(focused, placed) {
+        if (focused && placed) {
+            requester.bringIntoView()
+            model.consumeLandingFocus(c.project)
+        }
+    }
     fun drag(left: Boolean) = { px: Float -> model.setCardWidth(c.project, LandingCards.dragged(model.cardWidth(c.project), px / density.density.toDouble(), left)) }
     val inner = LandingCards.innerWidth(width - 2 * LandingCards.EDGE_WIDTH, theme.spacingLarge.value.toDouble())
     Row(Modifier.width(width.dp).height(IntrinsicSize.Min).testTag("landing:card:${c.project}")) {
@@ -63,7 +84,8 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
             Modifier.weight(1f).background(theme.surface, RoundedCornerShape(theme.radius)).padding(theme.spacingLarge),
             verticalArrangement = Arrangement.spacedBy(theme.spacing),
         ) {
-            Text(c.project, style = theme.title())
+            Text(c.project, style = theme.title(), modifier = Modifier.bringIntoViewRequester(requester)
+                .onGloballyPositioned { placed = true })
             if (c.mode.isNotEmpty()) Text(c.mode, style = theme.small(color = theme.muted))
             LandingCards.drainHold(c)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain:${c.project}")) }
             c.freezes.forEach { f ->
@@ -134,12 +156,12 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
     }
 }
 
-/** The inner width of the project card a view sits in, in dp (null outside one: Home's list). */
+/** The inner width of the project card a view sits in, in dp (null for the flat Landing list). */
 internal val LocalLandingInnerWidth = compositionLocalOf<Double?> { null }
 
 /**
  * One task of the Landing page as a shared task card (#2223): fluid, at the project card's inner width, its
- * size from that width ([LandingCards.taskCardSize]) unless [size] is given (Home's list uses S). Its
+ * size from that width ([LandingCards.taskCardSize]) unless [size] is given (the flat Landing list uses S). Its
  * extras (standing, or place and why) and Land now sit in the accessory slot.
  */
 @Composable

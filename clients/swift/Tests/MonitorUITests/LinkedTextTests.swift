@@ -62,6 +62,15 @@ final class LinkedTextTests: XCTestCase {
         XCTAssertEqual(String(a.characters), "run #12 now")
     }
 
+    func testManyStyledLinksCoverExactlyTheOriginalRanges() {
+        let text = String(repeating: "🧑‍💻 café #12 and https://example.org/x, #5. ", count: 200)
+        let segments = Linkify.segments(text, isKnownTask: { _ in true })
+        let linked = LinkedText.link(AttributedString(text), segments, linkColor: .blue)
+        let expected = LinkedText.attributed(segments, linkColor: .blue)
+        XCTAssertEqual(links(linked).count, 600)
+        XCTAssertEqual(linked, expected)
+    }
+
     func testThePageRendersOffscreen() {
         let model = MonitorModel()
         model.connected = true
