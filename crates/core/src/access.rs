@@ -328,6 +328,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/health/check", OwnerOnly),
     ("GET", "/health/history", Read),
     ("POST", "/batches/{id}/land-now", OwnerOnly),
+    ("POST", "/batches/{id}/abandon", OwnerOnly),
     ("POST", "/tasks/{id}/{kind}", OwnerOnly),
     ("POST", "/account/hold", OwnerOnly),
     ("POST", "/account/release", OwnerOnly),
@@ -941,6 +942,7 @@ mod tests {
             ("POST", "/tasks/7/force", [true, false, true, false]),
             ("POST", "/tasks/7/skip", [true, false, true, false]),
             ("POST", "/batches/3/land-now", [true, false, true, false]),
+            ("POST", "/batches/3/abandon", [true, false, true, false]),
             ("POST", "/pair/codes", [true, false, false, false]),
             ("POST", "/nodes/add", [true, false, false, false]),
             (

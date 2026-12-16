@@ -199,6 +199,9 @@ struct Link {
     failed: std::sync::atomic::AtomicBool,
     /// The batch this one is (or was last) stacked on.
     ahead: Mutex<Option<Arc<Link>>>,
+    /// The owner abandoned the batch (`POST /batches/{id}/abandon`), with this reason: its runs
+    /// stop, nothing it found counts, and its members queue again without a mark against them.
+    abandoned: Mutex<Option<String>>,
 }
 
 impl Link {
@@ -216,6 +219,13 @@ impl Link {
 
     fn ahead(&self) -> Option<Arc<Link>> {
         self.ahead.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn abandoned(&self) -> Option<String> {
+        self.abandoned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn set_ahead(&self, a: Option<Arc<Link>>) {
@@ -559,6 +569,32 @@ impl Landing {
 
     pub(crate) fn offers(&self, p: ProjectId) -> Vec<crate::reopen::Offer> {
         self.lock().offers.get(&p).cloned().unwrap_or_default()
+    }
+
+    /// Tell the running batch `batch` of project `p` that the owner abandoned it. `false` when no
+    /// running batch has that id (nothing was running it: the caller ends the row itself).
+    pub(crate) fn abandon_running(&self, p: ProjectId, batch: u64, reason: &str) -> bool {
+        let g = self.lock();
+        let Some(r) = g.running.get(&p).and_then(|v| {
+            v.iter()
+                .find(|x| x.link.batch.load(std::sync::atomic::Ordering::SeqCst) == batch)
+        }) else {
+            return false;
+        };
+        *r.link.abandoned.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.to_string());
+        true
+    }
+
+    /// Take back an abandon mark set by [`Landing::abandon_running`] (the batch turned out to be
+    /// past the point where it can be stopped).
+    pub(crate) fn unabandon_running(&self, p: ProjectId, batch: u64) {
+        let g = self.lock();
+        if let Some(r) = g.running.get(&p).and_then(|v| {
+            v.iter()
+                .find(|x| x.link.batch.load(std::sync::atomic::Ordering::SeqCst) == batch)
+        }) {
+            *r.link.abandoned.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 
     pub(crate) fn remove_offer(&self, p: ProjectId, batch: u64) {
@@ -4508,7 +4544,12 @@ impl Runner {
                         deferred.push(t.id);
                     }
                 }
-                if self.forced() {
+                if let Some(why) = self.link.abandoned() {
+                    note = format!("abandoned by the owner: {why}");
+                    self.say(&format!(
+                        "waiting to land again (batch #{batch_id} abandoned by the owner)"
+                    ));
+                } else if self.forced() {
                     note = "a member was forced by the owner: the batch stopped and its tasks are queued again; the forced one lands alone".to_string();
                     self.say(&format!(
                         "waiting to land again (batch #{batch_id} stopped: a member was forced)"
@@ -6909,6 +6950,20 @@ impl Runner {
             outcome = Ok(());
         }
 
+        // The owner abandoned the batch: whatever the stopped runs showed, nobody is blamed and
+        // every member that has not landed queues again.
+        if self.link.abandoned().is_some() {
+            self.yielded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if outcome.is_err() {
+                for t in &active {
+                    if !deferred.contains(&t.id) && !landed.contains(&t.id) && !self.left(t.id) {
+                        deferred.push(t.id);
+                    }
+                }
+                outcome = Ok(());
+            }
+        }
         if outcome.is_err() && self.yielded.load(std::sync::atomic::Ordering::SeqCst) {
             for t in &active {
                 if !deferred.contains(&t.id) && !landed.contains(&t.id) && !self.left(t.id) {
@@ -6931,7 +6986,15 @@ impl Runner {
             d.landing.note_outcome(self.pid, self.cfg.speculate, false);
         }
         let yielded = self.yielded.load(std::sync::atomic::Ordering::SeqCst);
+        let abandoned = self.link.abandoned();
         let phase = match (&outcome, landed.is_empty(), parked.is_empty()) {
+            _ if abandoned.is_some()
+                && landed.is_empty()
+                && parked.is_empty()
+                && early_ids.is_empty() =>
+            {
+                "abandoned"
+            }
             _ if (yielded || held) && landed.is_empty() && parked.is_empty() => "yielded",
             // What landed early is on the base however the rest of the batch ended (#1396).
             _ if !early_ids.is_empty() => "landed",
@@ -6986,6 +7049,10 @@ impl Runner {
             final_note
         } else {
             format!("{final_note}; {}", sub_notes.join("; "))
+        };
+        let final_note = match (&abandoned, phase) {
+            (Some(why), "abandoned") => format!("abandoned by the owner: {why}"),
+            _ => final_note,
         };
         let final_note = if force && !landed.is_empty() {
             format!("force: landed without verification; {final_note}")
@@ -8016,9 +8083,13 @@ impl Runner {
         let mut m =
             crate::suites::Members::new(&self.member_tasks, def).in_project(&self.project().id);
         m.stopped = self.stopped.clone();
-        m.superseded = self
-            .stack()
-            .map(|s| Arc::new(move || s.lost()) as crate::hostedcheck::StopFn);
+        let stack = self.stack();
+        let link = self.link.clone();
+        m.superseded = Some(Arc::new(move || {
+            link.abandoned()
+                .map(|why| format!("abandoned by the owner: {why}"))
+                .or_else(|| stack.as_ref().and_then(|s| s.lost()))
+        }) as crate::hostedcheck::StopFn);
         m
     }
 
@@ -8079,7 +8150,9 @@ impl Runner {
     /// batch stops where it is and queues its members again, and the forced one then lands
     /// alone in a batch of its own (#2391).
     fn forced(&self) -> bool {
-        self.kind != "force" && !self.forced_members().is_empty()
+        // An abandoned batch stops the same way, whatever its kind.
+        self.link.abandoned().is_some()
+            || (self.kind != "force" && !self.forced_members().is_empty())
     }
 
     fn verify(
@@ -9513,7 +9586,9 @@ impl Runner {
     /// What a check's wait gives when the owner pressed Land now or Force on a member: the check
     /// was withdrawn before it ran (#2536), recorded as stopped like a run cut short.
     fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
-        let why = if self.forced() {
+        let why = if self.link.abandoned().is_some() {
+            "abandoned by the owner: requeue"
+        } else if self.forced() {
             "force by the owner: requeue for separate verification"
         } else {
             "land now by the owner: the remaining tests run after the merge"
