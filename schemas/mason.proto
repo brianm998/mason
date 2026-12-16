@@ -2074,6 +2074,12 @@ message BatchLine {
   // Members the batch held back (sent back or deferred at assembly); each also has its
   // standing in `members`. Empty from an older daemon. (31: develop took 28-30 first.)
   repeated uint64 held_back = 31;
+  // #3010: "lands ~07:25 if green, +~40 min per red round" (with the recent miss of such
+  // estimates), empty when not known or the batch has ended; `eta_green_ms` is the time left if
+  // every round from here is green and `eta_red_round_ms` what each red round adds (0: unknown). (32-34: develop took 28-31 first.)
+  string eta_text = 32;
+  uint64 eta_green_ms = 33;
+  uint64 eta_red_round_ms = 34;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2334,6 +2340,9 @@ message PlannedGroup {
   // True only for the first group while it waits out the window (`ordinal` 1 and `ends` is
   // "window"): the Close window command applies.
   bool can_close_window = 7;
+  // #3010: "lands ~07:25": when the group's tasks land, from the batch ahead and the recent
+  // batch length. Empty when not known.
+  string lands_text = 8;
 }
 
 // One batch of a project, in the history list.

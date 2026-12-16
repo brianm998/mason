@@ -169,6 +169,7 @@ object LandingCards {
         val tasks = g.tasks.joinToString(" ") { "#$it" }
         val parts = mutableListOf(if (first) "Next: $tasks" else "Then: $tasks")
         if (g.ends_text.isNotEmpty()) parts += g.ends_text
+        if (g.lands_text.isNotEmpty()) parts += g.lands_text
         if (first && g.starts.isNotEmpty()) parts += "starts ${g.starts}"
         return parts.joinToString(" · ")
     }

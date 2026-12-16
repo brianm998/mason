@@ -114,6 +114,15 @@ class LandingCardsTest {
     }
 
     @Test
+    fun aPlannedGroupShowsWhenItLandsAndABatchShowsItsFinish() {
+        val g = PlannedGroup(ordinal = 1, tasks = listOf(1L), ends_text = "full at 1 tasks", lands_text = "lands ~09:10")
+        assertEquals("Next: #1 · full at 1 tasks · lands ~09:10", LandingCards.plannedText(g, true))
+        val b = mason.v1.BatchLine(id = 7, eta_text = "lands ~07:25 if green, +~40 min per red round")
+        assertEquals("lands ~07:25 if green, +~40 min per red round", LandingPages.etaText(b))
+        assertEquals(null, LandingPages.etaText(mason.v1.BatchLine(id = 8)))
+    }
+
+    @Test
     fun debtLineAndRoutes() {
         assertEquals("1 unresolved debt", LandingCards.debtLine(1))
         assertEquals("3 unresolved debts", LandingCards.debtLine(3))
