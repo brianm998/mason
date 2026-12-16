@@ -30,6 +30,7 @@ needs: used by other projects' suites that hold a resource beyond the default
 fast_command: PENDING owner edit of .mason/mason.toml (skipped-batch fast unit tier, #500)
 ci_jobs: PENDING owner edit of .mason/mason.toml (CI job to suite mapping, s781)
 keep_on_skip: PENDING owner edit of .mason/mason.toml (#2062)
+compile_only: PENDING owner edit of .mason/mason.toml (windows-check, swift-build, compose-build; s2954 follow-up)
 #
 # Landing keys
 base: the base branch comes from the registration file; landing.toml may override it
