@@ -773,6 +773,34 @@ struct RunJobs {
     queued: u32,
     macos_running: u32,
     macos_queued: u32,
+    /// Queued for [`GHOST_AGE_S`] with no job: GitHub will never run it. Its jobs are not asked
+    /// for again.
+    ghost: bool,
+}
+
+/// What one of MASON's own runs has finished on the runners.
+#[derive(Clone, Debug, Default)]
+struct OwnRun {
+    etag: Option<String>,
+    /// When its jobs were read, ms.
+    read_ms: u64,
+    /// Jobs GitHub reports completed.
+    done: u32,
+    /// Queued for [`GHOST_AGE_S`] with no job: not asked about again.
+    ghost: bool,
+}
+
+/// A queued run with no job this old (seconds) is one GitHub will never run (run 47899956152,
+/// queued since 2026-12-07, can be neither cancelled nor deleted): it counts nothing and its
+/// jobs are not asked for again.
+pub const GHOST_AGE_S: u64 = 6 * 3600;
+
+/// Is a run a ghost: in the queued list (`list` 1), with no job, and created `GHOST_AGE_S` or
+/// more before `now_ms`? A run whose age is not known is not one. Pure.
+pub fn is_ghost_run(list: usize, created_at: &str, no_jobs: bool, now_ms: u64) -> bool {
+    list == 1
+        && no_jobs
+        && parse_iso(created_at).is_some_and(|c| now_ms / 1000 >= c.saturating_add(GHOST_AGE_S))
 }
 
 /// One repository's state: the ETag and runs of each list (`in_progress`, `queued`), and what
@@ -780,8 +808,11 @@ struct RunJobs {
 #[derive(Default)]
 struct RepoState {
     list_etag: [Option<String>; 2],
-    lists: [Vec<(u64, String, String)>; 2],
+    lists: [Vec<(u64, String, String, String)>; 2],
     runs: std::collections::BTreeMap<u64, RunJobs>,
+    /// MASON's own runs (its `[remote_runs]` workflow) in the lists: how many of each one's jobs
+    /// GitHub has finished, so an adopted hold gives those units back ([`shrink_adopted`]).
+    own_runs: std::collections::BTreeMap<u64, OwnRun>,
     /// Read in full at least once.
     read: bool,
     error: Option<String>,
@@ -795,6 +826,17 @@ struct RepoState {
 pub struct AccountJobs {
     repos: std::collections::BTreeMap<String, RepoState>,
     last: crate::sched::OtherJobs,
+}
+
+impl AccountJobs {
+    /// For each of MASON's own runs GitHub lists as in progress or queued, by run id, the jobs
+    /// it has finished.
+    pub fn own_done(&self) -> std::collections::BTreeMap<u64, u32> {
+        self.repos
+            .values()
+            .flat_map(|st| st.own_runs.iter().map(|(id, r)| (*id, r.done)))
+            .collect()
+    }
 }
 
 fn job_is_macos(j: &mason_adapters::github::ActionJob) -> bool {
@@ -880,23 +922,37 @@ impl AccountJobs {
                 changed = true;
             }
         }
+        let mut own_live: Vec<(u64, usize, String)> = vec![];
+        for (list, runs) in st.lists.iter().enumerate() {
+            for (id, _, path, created) in runs {
+                if own
+                    .iter()
+                    .any(|o| path.rsplit('/').next() == Some(o.as_str()))
+                {
+                    own_live.push((*id, list, created.clone()));
+                }
+            }
+        }
+        Self::poll_own(st, gh, &own_live, now_ms)?;
         if !changed {
             return Ok(());
         }
-        let mut live: std::collections::BTreeMap<u64, (String, usize)> = Default::default();
-        for (id, name, path) in st.lists.iter().flatten() {
-            if own
-                .iter()
-                .any(|o| path.rsplit('/').next() == Some(o.as_str()))
-            {
+        let mut live: std::collections::BTreeMap<u64, (String, usize, String)> =
+            Default::default();
+        for (id, name, _, created) in st.lists.iter().flatten() {
+            if own_live.iter().any(|(o, _, _)| o == id) {
                 continue;
             }
-            let list = st.lists[1].iter().any(|(i, _, _)| i == id) as usize;
-            live.insert(*id, (name.clone(), list));
+            let list = st.lists[1].iter().any(|(i, _, _, _)| i == id) as usize;
+            live.insert(*id, (name.clone(), list, created.clone()));
         }
         st.runs.retain(|id, _| live.contains_key(id));
-        for (id, (name, list)) in live {
+        for (id, (name, list, created)) in live {
             let run = st.runs.entry(id).or_default();
+            // A ghost stays one while it is queued: nothing more to read.
+            if run.ghost && list == 1 {
+                continue;
+            }
             // A run whose status in the lists is what it was when its jobs were read, and read
             // not long ago, is not asked about again.
             if run.read_ms > 0
@@ -919,6 +975,7 @@ impl AccountJobs {
                 name,
                 list,
                 read_ms: now_ms.max(1),
+                ghost: is_ghost_run(list, &created, jobs.is_empty(), now_ms),
                 ..Default::default()
             };
             for j in &jobs {
@@ -934,6 +991,37 @@ impl AccountJobs {
                     }
                     _ => {}
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the jobs of MASON's own runs in the lists: a run's finished jobs do not change the
+    /// lists, so each is asked again (with its ETag) once its last read is [`JOBS_AGAIN_MS`] old.
+    fn poll_own(
+        st: &mut RepoState,
+        gh: &GitHub,
+        live: &[(u64, usize, String)],
+        now_ms: u64,
+    ) -> Result<(), String> {
+        st.own_runs
+            .retain(|id, _| live.iter().any(|(l, _, _)| l == id));
+        for (id, list, created) in live {
+            let run = st.own_runs.entry(*id).or_default();
+            if run.ghost && *list == 1 {
+                continue;
+            }
+            if run.read_ms > 0 && now_ms.saturating_sub(run.read_ms) < JOBS_AGAIN_MS {
+                continue;
+            }
+            run.read_ms = now_ms.max(1);
+            if let Some((jobs, etag)) = gh
+                .remote_run_jobs_changed(*id, run.etag.as_deref())
+                .map_err(|e| e.to_string())?
+            {
+                run.etag = etag;
+                run.done = jobs.iter().filter(|j| j.status == "completed").count() as u32;
+                run.ghost = is_ghost_run(*list, created, jobs.is_empty(), now_ms);
             }
         }
         Ok(())
@@ -981,6 +1069,7 @@ pub fn spawn_other_workflows(d: &Arc<Daemon>) {
             .collect();
         d.broker
             .set_other_jobs(seen.poll(&sources, crate::daemon::now_ms()));
+        shrink_adopted(&d.broker, &seen.own_done());
         true
     });
 }
@@ -1964,6 +2053,14 @@ fn cancel(site: &Site, st: &State) -> bool {
         Some(id) => vec![ActionRun {
             id,
             branch: st.ref_name.clone(),
+            // The record says GitHub finished the run: it needs no cancel, and GitHub answers a
+            // cancel of it with 409 every time (a record stuck as `cancel_pending` asked every
+            // two minutes for hours, 2026-12-16).
+            status: if st.completed {
+                "completed".into()
+            } else {
+                String::new()
+            },
             ..Default::default()
         }],
         None if !st.dispatched && !st.cancel_pending => return true,
@@ -1983,11 +2080,20 @@ fn cancel(site: &Site, st: &State) -> bool {
     // A run GitHub already finished needs no cancel (and would refuse one).
     for r in mine.into_iter().filter(|r| r.status != "completed") {
         if let Err(e) = site.gh.cancel_own_run(r) {
+            if cancel_refused_as_over(&e.detail) {
+                continue;
+            }
             tracing::warn!(run = r.id, "could not cancel the run: {e}");
             all = false;
         }
     }
     all
+}
+
+/// Is a refused cancel GitHub's way of saying the run is already over ("Cannot cancel a workflow
+/// run that is completed")? Then there is nothing left to cancel. Pure.
+pub fn cancel_refused_as_over(detail: &str) -> bool {
+    detail.contains("HTTP 409") && detail.contains("run that is completed")
 }
 
 /// Stop following a run that is, or may be, out: cancel it, delete its ref and end its record.
@@ -4007,7 +4113,8 @@ impl Grant {
             .is_none_or(|g| g.pool_fits(units))
     }
     /// Ask for `units` again if the lease has given back runner units this run needs (jobs of an
-    /// earlier run finished, or a run waited again at its place). `false`: told to stop while it waited.
+    /// earlier run finished, or a run waited again at its place), or was never granted them (a
+    /// node's slot whose node gave the check back). `false`: told to stop while it waited.
     pub fn regain(
         &self,
         units: std::collections::BTreeMap<String, u32>,
@@ -4015,7 +4122,13 @@ impl Grant {
     ) -> bool {
         let released = {
             let g = self.lock();
-            g.given_up || g.giver.as_ref().is_some_and(|g| g.short_of(&units))
+            let holds = units
+                .iter()
+                .all(|(k, n)| g.held.get(k).copied().unwrap_or(0) >= *n);
+            g.given_up
+                || g.giver.as_ref().is_some_and(|gv| {
+                    gv.short_of(&units) || (!holds && gv.never_granted(&units))
+                })
         };
         !released || self.ask_again(units, stop)
     }
@@ -4322,6 +4435,33 @@ pub fn take_node_unit(
     d.broker
         .try_acquire_beside(who, label, rank, needs)
         .map_err(|_| "the node's unit was taken first".to_string())
+}
+
+/// Up to `want` more units of a node for a split check that runs several shards there at once:
+/// as many as the broker has free now, taken without waiting (one lease, or none). A shard is a
+/// job of the node, so a check that runs N of them holds N of its units, not one.
+pub fn take_node_units_up_to(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    resource: &str,
+    want: u32,
+    label: &str,
+) -> Option<crate::sched::Lease> {
+    let free = d
+        .broker
+        .limit(resource)
+        .map_or(0, |l| l.saturating_sub(d.broker.used(resource)));
+    let mut n = want.min(free);
+    while n > 0 {
+        let units = std::collections::BTreeMap::from([(resource.to_string(), n)]);
+        if let Ok(l) = take_node_unit(d, project, task, &units, label) {
+            return Some(l);
+        }
+        // Another request took some first: try for one fewer.
+        n -= 1;
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4755,6 +4895,14 @@ pub fn reap_hold_etag(site: &Site, holds: &Path, record: &Path, etag: &mut Optio
         remove_hold(holds, &id);
         return true;
     }
+    // GitHub finished the run (the record says so), whatever its conclusion: the hold goes with
+    // no look, unless a live grant of this process still follows the run to collect it.
+    if st.completed && !grant_holds(&id) && !grant_holds_record(record) {
+        st.released = true;
+        delete_ref(site, &mut st, record);
+        remove_hold(holds, &id);
+        return true;
+    }
     let run = match st.run_id {
         Some(rid) => match site.gh.run_changed(rid, etag.as_deref()) {
             Ok(Some((r, e))) => {
@@ -4992,6 +5140,11 @@ pub fn look_at_run(site: &Site, record: &Path, written_ms: Option<u64>) -> Look 
     };
     if st.collected || st.released {
         return Look::Over("its record says collected or released".into());
+    }
+    // GitHub finished the run, whatever its conclusion: its runners are free, and no look is
+    // needed to know it.
+    if st.completed {
+        return Look::Over("its record says GitHub completed it".into());
     }
     let run = match st.run_id {
         Some(rid) => match site.gh.run_changed(rid, None) {
@@ -5967,6 +6120,23 @@ fn adopt_out_run_in(b: &crate::sched::Broker, record: &Path, label: &str, why: &
         );
     }
     adopted
+}
+
+/// Give back the runner units of an adopted run's jobs that GitHub has finished: `done` is, by
+/// GitHub run id, the jobs each of MASON's own runs has finished ([`AccountJobs::own_done`]).
+/// The hold keeps one unit per job still out (shards less those done), and never grows.
+pub fn shrink_adopted(b: &crate::sched::Broker, done: &std::collections::BTreeMap<u64, u32>) {
+    if done.is_empty() {
+        return;
+    }
+    let cut = b.shrink_adopted_to(&|record| {
+        let st = State::load(record)?;
+        let n = *done.get(&st.run_id?)?;
+        Some((st.shards.len().max(1) as u32).saturating_sub(n))
+    });
+    for (key, held, now) in cut {
+        tracing::info!(%key, held, now, "an adopted run's finished jobs gave back their runner units");
+    }
 }
 
 /// The guard (#1957): every record under `roots` that is dispatched, not completed, with no
@@ -8464,6 +8634,60 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_whose_record_says_the_run_completed_is_freed_without_asking_github() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        // Every call to GitHub fails: the answer must come from the record.
+        let s = site(&r, FakeGh::new(&r, &zip, Mode::Status(500)), clock(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let (holds, rec) = adopted(&r, logs.path(), "c1");
+        let mut st = State::load(&rec).unwrap();
+        st.completed = true;
+        st.save(&rec);
+        assert!(matches!(look_at_run(&s, &rec, None), Look::Over(_)));
+        assert!(reap_hold(&s, &holds, &rec));
+        assert!(running_holds(&holds).is_empty());
+        let st = State::load(&rec).unwrap();
+        assert!(st.released && st.ref_deleted && st.completed);
+    }
+
+    #[test]
+    fn a_cancel_pending_record_of_a_completed_run_is_settled_without_a_cancel() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        // GitHub answers a cancel of the run with 409, as it does for a completed one.
+        *gh.cancel_409.lock().unwrap() = vec![4242];
+        let s = site(&r, gh.clone(), clock(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let (_, rec) = adopted(&r, logs.path(), "c2");
+        let mut st = State::load(&rec).unwrap();
+        st.completed = true;
+        st.cancel_pending = true;
+        st.save(&rec);
+        let said = settle_pending(&s, &rec, 0).expect("settled");
+        assert!(said.contains("cancelled"), "{said}");
+        assert!(gh.cancels.lock().unwrap().is_empty(), "no cancel was asked");
+        assert!(!rec.exists());
+        assert_eq!(refs(&r.bare), "");
+    }
+
+    #[test]
+    fn a_409_that_says_the_run_is_completed_is_not_a_failed_cancel() {
+        assert!(cancel_refused_as_over(
+            "Invalid: HTTP 409: Cannot cancel a workflow run that is completed."
+        ));
+        assert!(!cancel_refused_as_over(
+            "Invalid: HTTP 409: Cannot cancel a workflow run that has not been queued yet."
+        ));
+        assert!(!cancel_refused_as_over("HTTP 502: bad gateway"));
+    }
+
+    #[test]
     fn a_hold_whose_run_github_says_is_not_found_is_released() {
         token();
         let r = repo();
@@ -10402,6 +10626,7 @@ mod tests {
 
     fn dispatched_record(dir: &Path, name: &str, shards: u32) -> PathBuf {
         let rec = dir.join("77").join(format!("{name}.remote"));
+        std::fs::create_dir_all(rec.parent().unwrap()).unwrap();
         State {
             sha: "abc123".into(),
             dispatched: true,
@@ -10447,6 +10672,33 @@ mod tests {
         st.save(&rec);
         assert!(adopt_out_run_in(&b, &rec, "#77 check", "test"));
         assert_eq!(b.used("gha"), 2);
+    }
+
+    /// An adopted run is booked at its jobs still out when found; as GitHub finishes more of
+    /// them, the units of the finished ones go back, down to one, and the hold never grows.
+    #[test]
+    fn an_adopted_run_gives_back_the_units_of_jobs_github_has_finished() {
+        use crate::sched::tests::runner_broker;
+        let logs = tempfile::tempdir().unwrap();
+        let bdir = tempfile::tempdir().unwrap();
+        let b = runner_broker(bdir.path(), 10, 1, 0);
+        let rec = dispatched_record(logs.path(), "t77r1-check-w0", 8);
+        let mut st = State::load(&rec).unwrap();
+        st.run_id = Some(4242);
+        st.save(&rec);
+        assert!(adopt_out_run_in(&b, &rec, "#77 check", "test"));
+        assert_eq!(b.used("gha"), 8);
+        // Another run's count changes nothing.
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(99, 5)]));
+        assert_eq!(b.used("gha"), 8);
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 7)]));
+        assert_eq!(b.used("gha"), 1, "7 of 8 jobs done: one runner still in use");
+        assert_eq!(b.adopted_remote().len(), 1, "the run is still counted");
+        // A smaller count read later does not grow it, and every job done keeps one unit until
+        // the reconcile sees the run end.
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 2)]));
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 8)]));
+        assert_eq!(b.used("gha"), 1);
     }
 
     #[test]
@@ -10702,6 +10954,34 @@ mod tests {
         // The grant owns the lease, and the new lease replaces it: a run that goes to GitHub
         // needs no slot of this machine.
         assert_eq!(b.used("compile"), 0);
+    }
+
+    /// A check whose lease was for a slot alone (a node's, here a local one) and never held a
+    /// runner unit goes on to GitHub when the slot's node gives it back: it asks the broker for
+    /// the units first, in line, and does not push holding none ahead of every waiter.
+    #[test]
+    fn a_lease_never_granted_runner_units_asks_for_them_before_its_run_goes_to_github() {
+        let bdir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(bdir.path(), 2, 1, 0);
+        let lease = b
+            .acquire(
+                mason_core::TaskId(1),
+                "#1 check",
+                mason_scheduler::Rank::new(false, 3, 0, 1, 1, false),
+                mason_scheduler::Needs::of(&[("compile", 1)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        let grant = Grant::of(lease);
+        assert!(!grant.give_runners(), "it holds no runner unit to give");
+        assert_eq!(b.used("gha"), 0);
+        assert!(grant.regain(units_of(1), &|| None));
+        assert_eq!(grant.units(), units_of(1));
+        assert_eq!(b.used("gha"), 1, "the run is counted before it is pushed");
+        // Holding them now, it does not ask a second time.
+        assert!(grant.regain(units_of(1), &|| None));
+        assert_eq!(b.used("gha"), 1);
     }
 
     /// A batch's lease goes on holding this machine's slots when its runner units are given back;
@@ -11492,6 +11772,8 @@ mod tests {
         /// repo -> run id -> (workflow name, workflow file, jobs as (status, label))
         repos: Mutex<std::collections::BTreeMap<String, FakeRuns>>,
         log: Mutex<Vec<String>>,
+        /// Runs GitHub lists as queued that have no job: (repo, id, workflow file, created_at).
+        ghosts: Mutex<Vec<(String, u64, String, String)>>,
     }
 
     impl Http for FakeActions {
@@ -11531,13 +11813,22 @@ mod tests {
                     return status(304);
                 }
                 let want = q.split('&').next().unwrap();
-                let list: Vec<_> = runs
+                let mut list: Vec<_> = runs
                     .iter()
                     .filter(|(_, _, _, jobs)| jobs.iter().any(|(st, _)| st == want))
                     .map(|(id, name, path, _)| {
                         serde_json::json!({"id": id, "name": name, "path": path})
                     })
                     .collect();
+                if want == "queued" {
+                    for (g_repo, id, path, created) in self.ghosts.lock().unwrap().iter() {
+                        if *g_repo == repo {
+                            list.push(serde_json::json!({
+                                "id": id, "name": "mason-run", "path": path, "created_at": created
+                            }));
+                        }
+                    }
+                }
                 return ok(serde_json::json!({"workflow_runs": list}), Some(etag));
             }
             if let Some(id) = r.url.split("/actions/runs/").nth(1) {
@@ -11683,6 +11974,57 @@ mod tests {
                 .count(),
             6
         );
+    }
+
+    #[test]
+    fn a_queued_run_with_no_job_for_hours_is_a_ghost_and_not_asked_about_again() {
+        // Pure: only a queued run with no job, older than the bound, is one.
+        let now = parse_iso("2026-12-16T18:00:00Z").unwrap() * 1000;
+        assert!(is_ghost_run(1, "2026-12-07T10:00:00Z", true, now));
+        assert!(!is_ghost_run(1, "2026-12-16T17:00:00Z", true, now), "young");
+        assert!(!is_ghost_run(1, "2026-12-07T10:00:00Z", false, now), "has jobs");
+        assert!(!is_ghost_run(0, "2026-12-07T10:00:00Z", true, now), "running list");
+        assert!(!is_ghost_run(1, "", true, now), "age unknown");
+
+        // Through the poll: the ghost counts nothing, and its jobs are read once, not again.
+        let api = fake(vec![("o/r", vec![])]);
+        api.ghosts.lock().unwrap().push((
+            "o/r".into(),
+            47_899_956_152,
+            ".github/workflows/mason-run.yml".into(),
+            "2026-12-07T10:00:00Z".into(),
+        ));
+        let sources = [source(&api, "o/r", &["mason-run.yml"])];
+        let mut seen = AccountJobs::default();
+        let jobs_asked = |api: &Arc<FakeActions>| {
+            api.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|u| u.contains("/jobs"))
+                .count()
+        };
+        assert_eq!(seen.poll(&sources, now).gha(), 0);
+        assert_eq!(jobs_asked(&api), 1);
+        // The lists change (a new ETag) and long enough has passed: a ghost is not read again.
+        *api.etag.lock().unwrap() = "\"b\"".into();
+        assert_eq!(seen.poll(&sources, now + 10 * JOBS_AGAIN_MS).gha(), 0);
+        assert_eq!(jobs_asked(&api), 1, "the ghost's jobs are not asked again");
+
+        // A young one with no job yet is read again as any queued run is.
+        let api = fake(vec![("o/r", vec![])]);
+        api.ghosts.lock().unwrap().push((
+            "o/r".into(),
+            7,
+            ".github/workflows/mason-run.yml".into(),
+            "2026-12-16T17:59:00Z".into(),
+        ));
+        let sources = [source(&api, "o/r", &["mason-run.yml"])];
+        let mut seen = AccountJobs::default();
+        seen.poll(&sources, now);
+        *api.etag.lock().unwrap() = "\"b\"".into();
+        seen.poll(&sources, now + 2 * JOBS_AGAIN_MS);
+        assert_eq!(jobs_asked(&api), 2);
     }
 
     #[test]

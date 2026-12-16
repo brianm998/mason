@@ -11,7 +11,7 @@ use crate::daemon::{now_ms, Daemon};
 use mason_core::*;
 use mason_engine::World;
 use mason_store::{state_name, StoreError};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub enum Which {
@@ -66,6 +66,111 @@ pub fn queued_dependents(w: &World, id: TaskId) -> Vec<TaskId> {
         }
     }
     out.into_iter().collect()
+}
+
+/// How many queued tasks wait on each task, counted as [`queued_dependents`] counts them, for
+/// every queued task in one pass over the blockers (admission ranks every candidate, so one
+/// [`queued_dependents`] walk each would be quadratic in the queue). Tasks no queued task waits
+/// on are left out.
+pub fn queued_dependent_counts(w: &World) -> HashMap<TaskId, usize> {
+    let mut waiting_on: HashMap<TaskId, Vec<(TaskId, State)>> = HashMap::new();
+    for (tid, t) in &w.tasks {
+        for b in &t.blockers {
+            waiting_on.entry(*b).or_default().push((*tid, t.state));
+        }
+    }
+    let mut out = HashMap::new();
+    for (id, t) in &w.tasks {
+        if t.state != State::Queued {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        let mut n = 0;
+        let mut todo = vec![*id];
+        while let Some(cur) = todo.pop() {
+            for (tid, s) in waiting_on.get(&cur).map_or(&[][..], Vec::as_slice) {
+                if !seen.insert(*tid) {
+                    continue;
+                }
+                if *s == State::Queued {
+                    n += 1;
+                    todo.push(*tid);
+                } else if matches!(s, State::Proposed | State::Deferred) {
+                    todo.push(*tid);
+                }
+            }
+        }
+        if n > 0 {
+            out.insert(*id, n);
+        }
+    }
+    out
+}
+
+/// The order queued tasks are admitted in when a slot opens (under `max_in_flight` or for an LLM
+/// session), as a tuple compared field by field:
+///
+/// ```text
+/// (tracker priority, most queued dependents first, effective start, task id)
+/// ```
+///
+/// Priority comes first (urgent is 0). Among equal priorities, the task more queued tasks wait
+/// on (directly or through other waiting tasks, [`queued_dependents`]) goes first, whatever its
+/// age; then the earliest start (first admission, or filing for a task never admitted), then
+/// the lower id. Admission only: requests of tasks already running rank by
+/// `mason_scheduler::Rank`, where `[order] unblock_credit_s` still applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AdmissionKey {
+    priority: u8,
+    dependents: std::cmp::Reverse<usize>,
+    start: u64,
+    id: u64,
+}
+
+impl AdmissionKey {
+    pub fn new(t: &Task, dependents: usize) -> AdmissionKey {
+        AdmissionKey {
+            priority: t.priority as u8,
+            dependents: std::cmp::Reverse(dependents),
+            start: t.started_at.unwrap_or(t.enqueued_at).0,
+            id: t.id.0,
+        }
+    }
+
+    /// How many queued tasks wait on the task.
+    pub fn dependents(&self) -> usize {
+        self.dependents.0
+    }
+}
+
+/// [`AdmissionKey`]s for the queued tasks of one world, with the dependent counts taken once.
+pub struct QueueOrder(HashMap<TaskId, usize>);
+
+impl QueueOrder {
+    pub fn of(w: &World) -> QueueOrder {
+        QueueOrder(queued_dependent_counts(w))
+    }
+
+    pub fn key(&self, t: &Task) -> AdmissionKey {
+        AdmissionKey::new(t, self.0.get(&t.id).copied().unwrap_or(0))
+    }
+}
+
+/// The wait line for a queued task that others wait on: it goes ahead of queued tasks of its
+/// priority that fewer tasks wait on.
+pub fn dependents_line(w: &World, id: TaskId) -> Option<String> {
+    let deps = queued_dependents(w, id);
+    if deps.is_empty() {
+        return None;
+    }
+    let list = deps
+        .iter()
+        .map(|d| format!("#{}", d.0))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "starts ahead of same-priority tasks fewer wait on: {list} wait on it"
+    ))
 }
 
 /// The start a task ranks by: when it started, less `credit_ms` if queued tasks wait on it
@@ -584,6 +689,110 @@ mod credit_tests {
         } else {
             1
         }
+    }
+
+    fn with(mut t: Task, priority: Priority) -> Task {
+        t.priority = priority;
+        t
+    }
+
+    /// The queued candidates (ids below 10) in admission order.
+    fn admission_order(w: &World) -> Vec<u64> {
+        let order = QueueOrder::of(w);
+        let mut ids: Vec<&Task> = w.tasks.values().filter(|t| t.id.0 < 10).collect();
+        ids.sort_by_key(|t| order.key(t));
+        ids.iter().map(|t| t.id.0).collect()
+    }
+
+    fn world_of(tasks: Vec<Task>) -> World {
+        let mut w = World::new();
+        for t in tasks {
+            w.tasks.insert(t.id, t);
+        }
+        w
+    }
+
+    #[test]
+    fn admission_puts_priority_before_dependents() {
+        // 1: normal, oldest, two queued tasks wait on it; 2: high, youngest, none do.
+        let w = world_of(vec![
+            task(1, State::Queued, 0, &[]),
+            with(task(2, State::Queued, 50, &[]), Priority::High),
+            task(11, State::Queued, 1, &[1]),
+            task(12, State::Queued, 1, &[1]),
+        ]);
+        assert_eq!(admission_order(&w), [2, 1]);
+    }
+
+    #[test]
+    fn admission_puts_more_dependents_before_age() {
+        // 1: oldest, none wait on it; 2: one waits on it; 3: youngest, two wait on it (one of
+        // them through a proposed task). The credit's 30 minutes play no part.
+        let w = world_of(vec![
+            task(1, State::Queued, 0, &[]),
+            task(2, State::Queued, 120, &[]),
+            task(3, State::Queued, 240, &[]),
+            task(11, State::Queued, 1, &[2]),
+            task(12, State::Queued, 1, &[3]),
+            task(13, State::Proposed, 1, &[3]),
+            task(14, State::Queued, 1, &[13]),
+        ]);
+        assert_eq!(admission_order(&w), [3, 2, 1]);
+    }
+
+    #[test]
+    fn admission_breaks_a_tie_of_priority_and_dependents_by_age_then_id() {
+        let w = world_of(vec![
+            task(1, State::Queued, 30, &[]),
+            task(2, State::Queued, 10, &[]),
+            task(3, State::Queued, 30, &[]),
+            task(11, State::Queued, 1, &[1]),
+            task(12, State::Queued, 1, &[2]),
+            task(13, State::Queued, 1, &[3]),
+        ]);
+        assert_eq!(admission_order(&w), [2, 1, 3]);
+    }
+
+    #[test]
+    fn the_counts_taken_at_once_match_queued_dependents() {
+        // A chain through proposed and deferred tasks, a canceled branch, a cycle, and a
+        // dependent reached twice.
+        let w = world_of(vec![
+            task(1, State::Queued, 0, &[]),
+            task(2, State::Queued, 0, &[1]),
+            task(3, State::Proposed, 0, &[1]),
+            task(4, State::Queued, 0, &[3, 2]),
+            task(5, State::Deferred, 0, &[4]),
+            task(6, State::Queued, 0, &[5]),
+            task(7, State::Canceled, 0, &[1]),
+            task(8, State::Queued, 0, &[7]),
+            task(9, State::Queued, 0, &[9, 6]),
+            task(10, State::Testing, 0, &[]),
+            task(11, State::Queued, 0, &[10]),
+        ]);
+        let counts = queued_dependent_counts(&w);
+        for id in w.tasks.keys() {
+            let want = if w.tasks[id].state == State::Queued {
+                queued_dependents(&w, *id).len()
+            } else {
+                0
+            };
+            assert_eq!(counts.get(id).copied().unwrap_or(0), want, "task {}", id.0);
+        }
+        assert_eq!(counts.get(&TaskId(1)), Some(&4));
+    }
+
+    #[test]
+    fn a_queued_task_others_wait_on_says_why_it_goes_ahead() {
+        let w = world_of(vec![
+            task(1, State::Queued, 0, &[]),
+            task(2, State::Queued, 0, &[1]),
+        ]);
+        assert_eq!(
+            dependents_line(&w, TaskId(1)).as_deref(),
+            Some("starts ahead of same-priority tasks fewer wait on: #2 wait on it")
+        );
+        assert_eq!(dependents_line(&w, TaskId(2)), None);
     }
 
     #[test]

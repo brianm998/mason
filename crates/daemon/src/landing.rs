@@ -358,6 +358,9 @@ struct State {
     /// Per project, when the owner closed the batch window (ms): the next formation treats the
     /// window as elapsed, once. Not kept across a restart: the window then opens afresh.
     close_window: HashMap<ProjectId, u64>,
+    /// Per task, how many batches formed while it waited and was left out because of a conflict
+    /// (#2824): at the limit it is taken first.
+    passed_over: HashMap<u64, u32>,
     /// Projects whose last batch stopped for want of the network (#1185): when to look next
     /// whether a fetch of the base works. No batch starts until one does.
     offline: HashMap<ProjectId, Instant>,
@@ -2924,6 +2927,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             apart_from: apart_of(d, pid, w.task.0),
             predicted_apart: predicted_of(d, pid, w.task.0),
             lane: w.footprint.lane,
+            passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
         });
     }
     Some((normal, cfg))
@@ -3329,6 +3333,7 @@ fn form_and_start(
                     apart_from: apart_of(d, pid, w.task.0),
                     predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
+                    passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
                 });
             }
         }
@@ -3408,6 +3413,15 @@ fn form_and_start(
                 };
                 for w in &members {
                     take(d, pid, w.task);
+                }
+                {
+                    let mut g = d.landing.lock();
+                    for id in plan::passed_over_by(&normal, &ids) {
+                        *g.passed_over.entry(id).or_insert(0) += 1;
+                    }
+                    for id in &ids {
+                        g.passed_over.remove(id);
+                    }
                 }
                 normal.retain(|c| !ids.contains(&c.id));
                 if closing {
@@ -5380,6 +5394,14 @@ impl Runner {
                 let mut notes = self.sub_notes.lock().unwrap_or_else(|e| e.into_inner());
                 if !notes.contains(&why) {
                     notes.push(why);
+                }
+            }
+            if all_immune {
+                if let Some(why) = crate::suites::fast_track_note(&def, &suites) {
+                    let mut notes = self.sub_notes.lock().unwrap_or_else(|e| e.into_inner());
+                    if !notes.contains(&why) {
+                        notes.push(why);
+                    }
                 }
             }
             self.plan_steps(&suites);
@@ -16028,6 +16050,7 @@ mod tests {
             apart_from: Default::default(),
             predicted_apart: Default::default(),
             lane: plan::Lane::Rust,
+            passed_over: 0,
         };
         let first = c(1, &["a.rs"]);
         let mut predicted = c(2, &["b.rs"]);
@@ -16602,6 +16625,7 @@ mod tests {
             apart_from: Default::default(),
             predicted_apart: Default::default(),
             lane: Default::default(),
+            passed_over: 0,
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
