@@ -4009,6 +4009,12 @@ fn main() {
                 if let Some(w) = b["warning"].as_str().filter(|w| !w.is_empty()) {
                     println!("    warning: {w}");
                 }
+                // The repair session live, or what it left, and the round's rungs (s2959).
+                for key in ["fix_line", "rung_line"] {
+                    if let Some(l) = b[key].as_str().filter(|l| !l.is_empty()) {
+                        println!("    {l}");
+                    }
+                }
                 for line in batch_red_tests::lines(b) {
                     println!("    {line}");
                 }

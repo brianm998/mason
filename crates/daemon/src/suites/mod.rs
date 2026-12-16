@@ -1061,6 +1061,14 @@ fn run_suite_observed(
         if who.task.is_none() && suite.narrowed && run_finished(&ran) {
             crate::batch_suite::counted(&d.store, &who.id_prefix, &suite.name, cwd, &j.results);
         }
+        if who.task.is_none() {
+            let word = match &j.verdict {
+                Verdict::Green => "green",
+                Verdict::Red { .. } => "red",
+                _ => "vacuous",
+            };
+            crate::batch_suite::verdict(&d.store, &who.id_prefix, &suite.name, word);
+        }
         if let Some(report) = report.as_deref_mut() {
             report_passes(report, suite, &j.results);
         }
