@@ -94,7 +94,10 @@ fn node_placement_snapshots_busy_pool_and_history_before_the_run() {
     for _ in 0..10 {
         placetimes::record(d, "scratch", "cargo", "m", "marmot", 780_000, 0, false);
     }
+    // A Linux host, the OS of the plain facts' `ubuntu-latest` runner, so the placement is the
+    // same on any machine that runs the test.
     let mut facts = place::Facts::plain(place::Mode::Remote);
+    facts.host_os = mason_daemon::nodes::Os::Linux;
     facts.nodes.push(place::NodeRoom {
         nid: "m".into(),
         name: "marmot".into(),
