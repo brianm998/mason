@@ -4,9 +4,9 @@
 # s393, s396) all pass, run the way run-exit-scripts.sh runs them.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-if [ -z "${MASON_CPU_FILE:-}" ]; then
-  cpu=$(mktemp); echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
-  trap 'rm -f "$cpu"' EXIT
+if [ -z "${MASON_TEST_CONFIG:-}" ]; then
+  cpu=$(mktemp); echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$cpu.cfg"; export MASON_TEST_CONFIG="$cpu.cfg"
+  trap 'rm -f "$cpu" "$cpu.cfg"' EXIT
 fi
 for s in s09 s19 s40 s54 s130 s393 s396; do
   echo "== scripts/exit/$s.sh"

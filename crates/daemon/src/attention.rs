@@ -1282,7 +1282,7 @@ pub fn policy_hold_alert(
     ))
 }
 
-/// How long a launch may wait before it is called frozen. `MASON_LAUNCH_FROZEN_MS` overrides it.
+/// How long a launch may wait before it is called frozen. the test config key `launch_frozen_ms` overrides it.
 pub(crate) const LAUNCH_FROZEN_MS: u64 = 2 * 60 * 1000;
 
 /// The task a host id belongs to: ids start `t<task>r<run>`.

@@ -14,14 +14,15 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
+. scripts/lib/test-config.sh
 fail() { echo "FAILED: $*" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 # The command line of a task's step calls itself that task's agent; here it is a person's.
 unset MASON_TASK MASON_AS MASON_REASON
 
 mkdir -p "$root/c/projects" "$root/d"
-MASON_CPU_FILE="$root/cpu" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" \
+MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" \
   --heartbeat-ms 100 --sweep-ms 3600000 2>>"$root/masond.log" &
 daemon=$!
 until [ -s "$root/d/daemon.json" ]; do kill -0 "$daemon" || fail "masond exited"; sleep 0.1; done

@@ -5,7 +5,7 @@
 #     hits max_open: 5 issues, 3 imported, while the owner's own tasks are not counted.
 #  2. The owner files 12 tasks past max_open = 3 and all are accepted; at most the llm:claude
 #     limit (4 here) agent sessions run at once, and the rest wait their turn until all land.
-#  3. With one compile running and the CPU source above the threshold (MASON_CPU_FILE = 85), a
+#  3. With one compile running and the CPU source above the threshold (test config cpu_file = 85), a
 #     further compile waits with the reason "CPU 85% > 50%", `mason resources` shows the reading,
 #     and it runs when the file reads 20.
 set -euo pipefail
@@ -24,8 +24,9 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
+. scripts/lib/test-config.sh
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { set +e; echo "FAILED: $*" >&2; m task list >&2 2>&1; m resources >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
@@ -38,7 +39,7 @@ issue() {  # NUMBER AUTHOR LABEL-JSON
 }
 M='[{"name": "mason"}]'
 
-echo "== setup: a repository, the scripted agent, a fake GitHub, MASON_CPU_FILE = 5"
+echo "== setup: a repository, the scripted agent, a fake GitHub, test config cpu_file = 5"
 mkdir -p "$root/gh" "$root/c/projects"
 echo '[]' > "$root/gh/issues.json"; echo '{}' > "$root/gh/deps.json"
 "$bin/fake-github" "$root/gh" "$root/gh.port" 2>"$root/gh.log" &
@@ -79,7 +80,7 @@ import_as = "queued"
 TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token
 echo 5 > "$root/cpu"
-MASON_CPU_FILE="$root/cpu" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 4 --owner "$owner" 2>>"$root/masond.log" &
+MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --max-concurrent 4 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 m pause --mode claims --for 1h >/dev/null

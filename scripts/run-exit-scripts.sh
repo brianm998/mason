@@ -66,10 +66,10 @@ if [ -n "${MASON_EXIT_PLAN:-}" ]; then plan; exit 0; fi
 # A script's daemon must not act on what else this machine is doing, and a real
 # CPU reading would also replace the compile counts the scripts set up. A script
 # that drives the gate itself sets its own file.
-cpu=$(mktemp); echo 0 > "$cpu"; export MASON_CPU_FILE="$cpu"
+cpu=$(mktemp); echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$cpu.cfg"; export MASON_TEST_CONFIG="$cpu.cfg"
 # A `cargo test` that runs no test fails its script (decision 2657): a shim first on PATH.
 shimdir=$(mktemp -d)
-trap 'rm -f "$cpu"; rm -rf "$shimdir"' EXIT
+trap 'rm -f "$cpu" "$cpu.cfg"; rm -rf "$shimdir"' EXIT
 real_cargo=$(command -v cargo)
 if [ -n "$real_cargo" ] && bash "$(dirname "$0")/cargo-only.sh" shim "$shimdir"; then
   export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"

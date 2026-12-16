@@ -21,7 +21,7 @@ root=$(mktemp -d /tmp/mason-s24.XXXXXX); daemon=""
 export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 free() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }

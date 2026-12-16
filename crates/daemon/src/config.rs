@@ -35,18 +35,18 @@ pub struct DaemonConfig {
     pub force_ttl: Duration,
     /// How long after a step run closes (and its hosts exited) the sweep leaves its host
     /// directories in `h/` before moving them to `t/<task>/hosts/` (default a day;
-    /// `MASON_HOST_GRACE_MS` sets it for the exit script).
+    /// the test config key `host_grace_ms` sets it for the exit script).
     pub host_grace: Duration,
     /// How long a step host may sit launching before `launch-frozen` is raised.
     pub launch_frozen: Duration,
     /// How many days moved host directories are kept before they are deleted (default 90;
     /// 0 keeps them for ever). `retention_days` in `[daemon]` of `daemon.toml`.
     pub retention_days: u64,
-    /// Where CPU use is read for the compile gate. `None`: `MASON_CPU_FILE`, else the OS.
+    /// Where CPU use is read for the compile gate. `None`: the test config's `cpu_file`, else the OS.
     pub cpu: Option<std::sync::Arc<dyn crate::cpu::CpuSource>>,
-    /// Where free disk is read for the disk floor. `None`: `MASON_DISK_FILE`, else the OS.
+    /// Where free disk is read for the disk floor. `None`: the test config's `disk_file`, else the OS.
     pub disk: Option<std::sync::Arc<dyn crate::disk::DiskSource>>,
-    /// How often the volume is read (`MASON_DISK_EVERY_MS` sets it for the exit script).
+    /// How often the volume is read (the test config key `disk_every_ms` sets it for the exit script).
     pub disk_every: Duration,
     pub heartbeat: Duration,
     /// How often the stall watcher reads a silent tree (`--watch-tick-ms` sets it for tests).
@@ -174,7 +174,7 @@ pub struct DaemonConfig {
     /// How long a start must live to be called healthy (and not a crash).
     pub healthy_after: Duration,
     /// Where the stage and exit-script numbers of ad-hoc tasks start (above the planned
-    /// stages). Read from `MASON_ADHOC_EXIT_START`; default 40.
+    /// stages). Read from the test config key `adhoc_exit_start`; default 40.
     pub adhoc_exit_start: u32,
     /// How often the detector cycle runs (Part 14: daily).
     pub introspect_interval: Duration,
@@ -1758,17 +1758,12 @@ impl DaemonConfig {
             debt_red_backoff: Duration::from_secs(24 * 3600),
             debt_red_stop: 3,
             force_ttl: Duration::from_secs(24 * 3600),
-            host_grace: std::env::var("MASON_HOST_GRACE_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
+            host_grace: crate::testcfg::num("host_grace_ms")
                 .map_or(Duration::from_secs(24 * 3600), Duration::from_millis),
-            launch_frozen: std::env::var("MASON_LAUNCH_FROZEN_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map_or(
-                    Duration::from_millis(crate::attention::LAUNCH_FROZEN_MS),
-                    Duration::from_millis,
-                ),
+            launch_frozen: crate::testcfg::num("launch_frozen_ms").map_or(
+                Duration::from_millis(crate::attention::LAUNCH_FROZEN_MS),
+                Duration::from_millis,
+            ),
             retention_days: DEFAULT_RETENTION_DAYS,
             heartbeat: Duration::from_secs(1),
             watch_tick: Duration::from_secs(5),
@@ -1818,9 +1813,7 @@ impl DaemonConfig {
             runtime_sha: None,
             exec_args: vec![],
             healthy_after: Duration::from_secs(30),
-            adhoc_exit_start: std::env::var("MASON_ADHOC_EXIT_START")
-                .ok()
-                .and_then(|v| v.parse().ok())
+            adhoc_exit_start: crate::testcfg::num("adhoc_exit_start")
                 .filter(|n| (1..=crate::numbers::EXIT_CEILING).contains(n))
                 .unwrap_or(crate::numbers::DEFAULT_ADHOC_START),
             introspect_interval: Duration::from_secs(24 * 3600),
