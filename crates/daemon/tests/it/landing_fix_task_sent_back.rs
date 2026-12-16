@@ -17,11 +17,11 @@ fn a_fix_task_red_on_the_base_goes_back_with_the_log_and_raises_no_new_freeze() 
         "window = \"60s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n",
         &[("a/red.alpha", "1")],
     );
-    let fix = w.task_with("the fix", &[("a/fix.txt", "1")], |w, t| {
-        w.d.store
-            .set_freeze("scratch", "the base is red", Some(t.0), 1)
-            .unwrap();
-    });
+    // The batch window is 60 s, so the freeze is in force before the batch forms.
+    let fix = w.task("the fix", &[("a/fix.txt", "1")]);
+    w.d.store
+        .set_freeze("scratch", "the base is red", Some(fix.0), 1)
+        .unwrap();
     wait_for("the fix task to go back", 240, || {
         w.sent_back(fix).is_some()
     });
