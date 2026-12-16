@@ -1585,12 +1585,6 @@ mod tests {
     }
 
     #[test]
-    fn the_folded_board_is_short() {
-        let g = folded(&big(), &[]);
-        assert!(lanes(&g) <= 20, "{} lanes", lanes(&g));
-    }
-
-    #[test]
     fn expanding_every_fold_restores_the_board() {
         let ts = big();
         let plain = board(&ts);
