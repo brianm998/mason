@@ -4,7 +4,8 @@
 //! stops moving. Admission only asks for a free LLM session, and an agent parked on a check
 //! holds none, so without a cap new tasks keep starting while the runners are full and their
 //! checks compete with older tasks'. The cap is a work-in-progress limit, not an order: an
-//! urgent task is held by it like any other. The decisions are pure; the `Daemon` methods
+//! urgent task is held by it like any other, except the fix task of a frozen project's
+//! known-red entry, which is what lifts the freeze (#2978). The decisions are pure; the `Daemon` methods
 //! gather the facts.
 
 use crate::daemon::Daemon;
@@ -78,6 +79,9 @@ pub fn cap_alert_due(
         && r.free_text().is_some()
 }
 
+/// The sentence of a task the cap would hold but a freeze lets through.
+pub const FREEZE_ADMIT: &str = "admitted past the in-flight cap: fixes the freeze";
+
 /// The cap's sentence, as shown in place of a wait for a session.
 pub fn sentence(cap: u32) -> String {
     format!("Held: at the in-flight cap ({cap})")
@@ -123,6 +127,21 @@ impl Daemon {
             .filter(|t| t.project == project && takes_slot(t))
             .count();
         (n >= cap as usize).then_some(cap)
+    }
+
+    /// The cap's hold on task `t`: [`Self::in_flight_hold`], unless the project is frozen and `t`
+    /// is a fix task of the freeze (#2978).
+    pub fn in_flight_hold_for(&self, w: &World, t: &Task) -> Option<u32> {
+        let cap = self.in_flight_hold(w, t.project)?;
+        if crate::attention::is_freeze_fix(self, w, t, crate::daemon::now_ms()) {
+            return None;
+        }
+        Some(cap)
+    }
+
+    /// Does the cap hold `t` back only for want of the freeze exception it has?
+    pub fn admitted_past_cap(&self, w: &World, t: &Task) -> bool {
+        self.in_flight_hold(w, t.project).is_some() && self.in_flight_hold_for(w, t).is_none()
     }
 
     /// What a client shows beside the cap (#2839): the project's cap (`None` when unset or 0),
