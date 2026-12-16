@@ -105,6 +105,9 @@ pub struct DaemonConfig {
     /// How long a suite waits before trying again after an environmental
     /// failure (no device, the stack would not come up). Charged to no task.
     pub env_retry: Duration,
+    /// How long a suite or a build waits in all for an environmental failure to pass, then
+    /// ends as "no result (infrastructure)" (#2927).
+    pub env_wait: Duration,
     /// The waits between the tries of a landing's git call that met a network error (#1185).
     pub network_backoff: Vec<Duration>,
     /// How long before a suite that was red only because the network failed runs again.
@@ -1792,6 +1795,7 @@ impl DaemonConfig {
             speech_timeout: Duration::from_secs(30),
             attention_interval: Duration::from_secs(5),
             env_retry: Duration::from_secs(30),
+            env_wait: Duration::from_secs(2 * 3600),
             network_backoff: [10, 30, 90].map(Duration::from_secs).to_vec(),
             network_rerun: Duration::from_secs(30),
             network_probe: Duration::from_secs(15),

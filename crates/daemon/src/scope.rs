@@ -519,6 +519,7 @@ fn narrow_with_old(
         crate::affected::Pick::Some(g) => g,
         crate::affected::Pick::All { because } => return Err(because),
     };
+    let smoke_only = smoke && groups.is_empty();
     let selected = crate::affected::selected_filters(&groups);
     let mut raw = vec![];
     if smoke {
@@ -554,6 +555,9 @@ fn narrow_with_old(
     runs.extend(raw);
     if runs.is_empty() {
         return Err("no test target reads what changed".to_string());
+    }
+    if smoke_only {
+        notes.insert(0, "nothing reached its tests (smoke only)".into());
     }
     Ok((Narrow::Targets(runs), notes, deferred, bins, selected))
 }
