@@ -59,7 +59,7 @@ fn land_now_on_one_member_lands_it_alone_and_the_others_keep_verifying() {
     // The batch does not stop its suites: the other member keeps verifying, no debt is owed.
     assert!(m.land_now(&w.d).is_none());
     assert!(m.stop_running(&w.d, "integration").is_none());
-    assert_eq!(m.land_now_alone(&w.d), vec![a]);
+    assert_eq!(m.land_now_split(&w.d), vec![a]);
     assert!(w.d.store.debts(Some(b.0), true).unwrap().is_empty());
     // The batch's row is still the one the other member verifies in.
     let rows = w.d.store.batches(None, 100).unwrap();
@@ -80,7 +80,7 @@ fn land_now_on_every_member_stops_the_batch_as_before() {
     let m = members(a, b);
     assert!(m.land_now(&w.d).is_some());
     assert!(m.stop_running(&w.d, "integration").is_some());
-    assert!(m.land_now_alone(&w.d).is_empty());
+    assert!(m.land_now_split(&w.d).is_empty());
 }
 
 #[test]

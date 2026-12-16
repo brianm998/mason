@@ -197,7 +197,7 @@ fn push_runs_only_the_fast_jobs_and_the_full_matrix_is_dispatched() {
         "device-sample-android",
     ] {
         assert!(
-            job(&t, name).contains("if: github.event_name != 'push'"),
+            job(&t, name).contains("github.event_name != 'push'"),
             "{name} must not run on push"
         );
     }

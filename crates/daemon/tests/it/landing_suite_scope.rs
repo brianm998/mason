@@ -126,7 +126,7 @@ fn node_placement_snapshots_busy_pool_and_history_before_the_run() {
     assert!(r.placed.contains(&decision.text()), "{r:?}");
     assert!(r.placed.contains("GitHub runner pool full"), "{r:?}");
     assert!(
-        r.placed.contains("~13 min on marmot, median of 10"),
+        r.placed.contains("~13 min on marmot (p50-p90 13-13 min, 10 runs)"),
         "{r:?}"
     );
     assert_eq!(
