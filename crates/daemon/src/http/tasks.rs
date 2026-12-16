@@ -359,7 +359,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .debts(Some(t.id.0), false)
             .unwrap_or_default()
             .iter()
-            .map(debt_json)
+            .map(|x| debt_json(d, x))
             .collect::<Vec<_>>());
         v["self_hold"] = d.store.hold(t.id.0).ok().flatten().map_or(
             Value::Null,
