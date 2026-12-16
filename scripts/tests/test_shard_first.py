@@ -102,7 +102,8 @@ class FirstTest(unittest.TestCase):
     def test_a_red_outside_the_first_list_does_not_stop_the_shard(self):
         rc, out, ran = run_shard(["a3"], fail="a1")
         self.assertEqual(rc, 1)
-        self.assertEqual(ran, ["a3", "a1", "a2", "b1", "b2"])
+        # a1 fails and is run once more in place (decision 2754): the one repeat.
+        self.assertEqual(ran, ["a3", "a1", "a2", "a1", "b1", "b2"])
         self.assertNotIn("stopped at a red", out)
 
     def test_a_first_name_that_exists_nowhere_changes_nothing(self):

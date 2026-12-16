@@ -685,6 +685,20 @@ fn run_note(run: Option<&str>) -> String {
     }
 }
 
+/// What every fix task for a red test of develop says last (decision 2756): the test goes into the
+/// regression set, so a repeat of the break is caught before it lands.
+pub const REGRESSION_NOTE: &str =
+    "Add the test that failed to `.mason/regression-tests.txt` (under 10 s).";
+
+/// `body` ending in [`REGRESSION_NOTE`], once.
+pub fn with_regression_note(body: String) -> String {
+    if body.contains(REGRESSION_NOTE) {
+        body
+    } else {
+        format!("{body}\n\n{REGRESSION_NOTE}")
+    }
+}
+
 /// One fix for `tests`, which failed together at one base (s512): a task already open for
 /// any of them, or for their class at this base, or one new urgent task naming all of them.
 /// Tests of different classes are filed separately by the caller.
@@ -782,6 +796,7 @@ fn file_group(
         s.follows.map_or(String::new(), |n| format!("\n\nFollow-up to task #{n}, which landed while this test was still red.")),
         client_guard_note(&format!("{} {} {all}", s.step, s.cmd))
     );
+    let body = with_regression_note(body);
     let a = d
         .emit(EventKind::TaskFiled {
             project: s.project,
@@ -1834,6 +1849,15 @@ pub fn recorded(dir: &std::path::Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fix_ticket_body_asks_for_the_test_to_join_the_regression_set_once() {
+        let once = with_regression_note("`x` fails on abc.".to_string());
+        assert!(once.ends_with(
+            "Add the test that failed to `.mason/regression-tests.txt` (under 10 s)."
+        ));
+        assert_eq!(with_regression_note(once.clone()), once);
+    }
 
     #[test]
     fn an_uncontended_base_run_take_announces_nothing() {
