@@ -83,6 +83,19 @@ class LandingCardsTest {
     }
 
     @Test
+    fun aHeldBackMemberIsSentBackNotVerifying() {
+        val b = BatchLine(id = 9, phase = "verifying", split_round = 1, tasks = listOf(1L, 2L, 3L), held_back = listOf(1L))
+        val s = LandingCards.split(b)
+        assertEquals(listOf("Sent back", "Verifying (round 1)"), s.map { it.label })
+        assertEquals(listOf(2L, 3L), s[1].tasks)
+    }
+
+    @Test
+    fun aFirstRoundBatchWithNothingHeldIsNotSplit() {
+        assertTrue(LandingCards.split(BatchLine(id = 9, phase = "verifying", split_round = 1, tasks = listOf(1L, 2L))).isEmpty())
+    }
+
+    @Test
     fun aPromotingBatchListsItsRestAsPushing() {
         val b = BatchLine(id = 9, phase = "promoting", split_round = 2, tasks = listOf(1L, 2L, 3L), landed = listOf(1L))
         assertEquals(listOf("Landed", "Pushing"), LandingCards.split(b).map { it.label })

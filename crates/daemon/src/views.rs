@@ -2504,6 +2504,7 @@ impl<'a> Ctx<'a> {
             split_round: b.round as u32,
             remaining: info.state.remaining as u32,
             members: info.members,
+            held_back: info.held_back,
             phase_words: info.state.phase_words,
             suites: info.suites,
             last_progress_ms: info.last_progress_ms,
@@ -3796,6 +3797,8 @@ struct BatchInfo {
     phase_ms: u64,
     typical_ms: Option<u64>,
     members: Vec<BatchMember>,
+    /// The members the batch held back (sent back or deferred).
+    held_back: Vec<u64>,
     suites: Vec<mason_protocol::BatchSuiteProgress>,
     /// Milliseconds since the runs last reported; 0 when there is none to watch.
     last_progress_ms: u64,
@@ -3887,6 +3890,11 @@ fn describe_batch_with(
         phase_ms,
         typical_ms,
         members,
+        held_back: all
+            .iter()
+            .copied()
+            .filter(|t| held.iter().any(|r| r.task == *t))
+            .collect(),
         suites: live.map(|l| l.suites.clone()).unwrap_or_default(),
         last_progress_ms: live.map_or(0, |l| now.saturating_sub(l.last_progress_ms)),
     }
@@ -5219,6 +5227,35 @@ mod banner_level_tests {
             .unwrap()
             .starts_with("sent back"));
         assert_eq!(held_standing(&[row("deferred")], 8), None);
+    }
+
+    #[test]
+    fn a_held_back_member_is_listed_in_held_back() {
+        let b = mason_store::BatchRow {
+            id: 1,
+            project: "mason".into(),
+            phase: "verifying".into(),
+            tasks: "1,2".into(),
+            landed: String::new(),
+            parked: String::new(),
+            note: String::new(),
+            round: 1,
+            ..Default::default()
+        };
+        let held = [mason_store::HeldBackRow {
+            task: 1,
+            kind: "ejected".into(),
+            files: "crates/daemon/src/lib.rs".into(),
+            mates: String::new(),
+        }];
+        let h = PhaseHistory {
+            rows: vec![],
+            finished: Default::default(),
+        };
+        let info = describe_batch(&b, &h, None, false, &held, 0);
+        assert_eq!(info.held_back, vec![1]);
+        assert_eq!(info.members[0].standing, "sent back: crates/daemon/src/lib.rs");
+        assert_ne!(info.members[1].standing, info.members[0].standing);
     }
 
     #[test]

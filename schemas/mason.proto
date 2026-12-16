@@ -2025,6 +2025,9 @@ message BatchLine {
   // steps, and once it has ended), and every step it plans or has entered, in order.
   optional BatchCurrentStep current_step = 24;
   repeated BatchStep steps = 25;
+  // Members the batch held back (sent back or deferred at assembly); each also has its
+  // standing in `members`. Empty from an older daemon.
+  repeated uint64 held_back = 26;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
