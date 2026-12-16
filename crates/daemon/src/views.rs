@@ -283,6 +283,12 @@ pub(crate) fn owner_action_open(d: &Daemon, w: &World, t: &Task) -> Option<Owner
 }
 
 impl<'a> Ctx<'a> {
+    /// The same views as of `now` (a test drives the clock through this).
+    pub fn at(mut self, now: u64) -> Ctx<'a> {
+        self.now = now;
+        self
+    }
+
     pub fn new(d: &'a Daemon, w: &'a World) -> Ctx<'a> {
         let mut issues = std::collections::HashMap::new();
         for p in d.projects().values() {
@@ -2444,6 +2450,98 @@ impl<'a> Ctx<'a> {
         view
     }
 
+    /// What the current step of a batch waits on: the freeze, or CI that is queued or running.
+    fn step_waiting(&self, b: &mason_store::BatchRow) -> String {
+        if self
+            .d
+            .store
+            .freezes()
+            .unwrap_or_default()
+            .iter()
+            .any(|f| f.project == b.project)
+        {
+            "the freeze on landing".to_string()
+        } else {
+            self.d
+                .landing
+                .ci
+                .get(b.id)
+                .map(|c| crate::batch_ci::to_proto(&c))
+                .filter(|c| matches!(c.state.as_str(), "queued" | "running"))
+                .map(|c| format!("CI {}", c.state))
+                .unwrap_or_default()
+        }
+    }
+
+    /// "behind batch #N, step suites 3 of 5, 12 min" for a queued task behind batch `b`.
+    fn ahead_why(&self, b: &mason_store::BatchRow) -> Option<String> {
+        let entries =
+            crate::landing::step_entries(&self.d.store.batch_steps(b.id).unwrap_or_default());
+        let views = steps_view(&entries);
+        let mut cur = current_step(&entries, &views, String::new())?;
+        note_step(&mut cur, b.id, &[]);
+        Some(crate::landing_stuck::behind_text(
+            b.id,
+            &cur.id,
+            cur.progress.as_ref().map(|p| (p.done, p.total)),
+            self.now.saturating_sub(cur.entered_ms),
+        ))
+    }
+
+    /// Judge an open batch's current step ([`crate::landing_stuck`]): put its usual time on the
+    /// step and, when the step is stuck or warns, its reason on the batch's state.
+    fn judge_step(
+        &self,
+        b: &mason_store::BatchRow,
+        info: &mut BatchInfo,
+        cur: &mut BatchCurrentStep,
+        stuck_step: &mut String,
+    ) -> Option<crate::landing_stuck::Verdict> {
+        let runs: Vec<String> = info.suites.iter().map(crate::batch_progress::line).collect();
+        let a = crate::landing_stuck::assess(self.d, b, cur, &runs, info.limit_ms, self.now);
+        cur.typical_ms = a.typical_ms.unwrap_or(0);
+        let v = a.verdict?;
+        info.state.severity = if v.severity == "stuck" { "stuck" } else { "warn" };
+        info.state.reason = if info.state.reason.is_empty() {
+            v.reason.clone()
+        } else {
+            format!("{}; {}", v.reason, info.state.reason)
+        };
+        stuck_step.clone_from(&v.stuck_step);
+        Some(v)
+    }
+
+    /// Judge every open batch, oldest first so a stacked one sees the batch ahead, and raise,
+    /// log and clear the `landing-stuck` alerts (#2659).
+    pub fn sweep_stuck(&self) {
+        let mut open: Vec<_> = self
+            .d
+            .store
+            .batches(None, 200)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.finished_at.is_none())
+            .collect();
+        open.sort_by_key(|b| b.id);
+        let mut histories = std::collections::HashMap::new();
+        let in_flight = crate::running::runs(self.d, self.w);
+        let mut judged = vec![];
+        for b in &open {
+            let mut info = self.batch_info(b, &mut histories, &in_flight);
+            let entries =
+                crate::landing::step_entries(&self.d.store.batch_steps(b.id).unwrap_or_default());
+            let views = steps_view(&entries);
+            let Some(mut cur) = current_step(&entries, &views, self.step_waiting(b)) else {
+                continue;
+            };
+            note_step(&mut cur, b.id, &info.suites);
+            let mut stuck_step = String::new();
+            let v = self.judge_step(b, &mut info, &mut cur, &mut stuck_step);
+            judged.push((b.project.clone(), b.id, v));
+        }
+        crate::landing_stuck::sweep(self.d, &judged);
+    }
+
     /// One batch as the client draws it.
     fn batch_line(
         &self,
@@ -2488,25 +2586,7 @@ impl<'a> Ctx<'a> {
         let entries =
             crate::landing::step_entries(&self.d.store.batch_steps(b.id).unwrap_or_default());
         let views = steps_view(&entries);
-        let waiting = if self
-            .d
-            .store
-            .freezes()
-            .unwrap_or_default()
-            .iter()
-            .any(|f| f.project == b.project)
-        {
-            "the freeze on landing".to_string()
-        } else {
-            self.d
-                .landing
-                .ci
-                .get(b.id)
-                .map(|c| crate::batch_ci::to_proto(&c))
-                .filter(|c| matches!(c.state.as_str(), "queued" | "running"))
-                .map(|c| format!("CI {}", c.state))
-                .unwrap_or_default()
-        };
+        let waiting = self.step_waiting(b);
         let mut current_step = current_step(&entries, &views, waiting);
         if let Some(cur) = current_step.as_mut().filter(|_| open) {
             note_step(cur, b.id, &info.suites);
@@ -2516,6 +2596,13 @@ impl<'a> Ctx<'a> {
                     cur.waiting = w.waiting.clone();
                 }
             }
+        }
+        // Stuck is judged per step (#2659); the verdict replaces the phase's only when it
+        // has one. Display only.
+        let mut info = info;
+        let mut stuck_step = String::new();
+        if let Some(cur) = current_step.as_mut().filter(|_| open) {
+            self.judge_step(b, &mut info, cur, &mut stuck_step);
         }
         // The round limit is landing's, known while the batch runs.
         let round_limit = if open {
@@ -2550,6 +2637,7 @@ impl<'a> Ctx<'a> {
             split_round: if split_started { b.round as u32 } else { 0 },
             verify_round: b.round as u32,
             round_limit,
+            stuck_step,
             remaining: info.state.remaining as u32,
             members: info.members,
             phase_words: info.state.phase_words,
@@ -2721,11 +2809,14 @@ impl<'a> Ctx<'a> {
                     position,
                     why: with_update_hold(
                         queued_why_apart(
-                            queued_why(
-                                frozen,
-                                false,
-                                live.len(),
-                                cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
+                            crate::landing_stuck::with_batch_ahead(
+                                queued_why(
+                                    frozen,
+                                    false,
+                                    live.len(),
+                                    cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
+                                ),
+                                live.last().and_then(|b| self.ahead_why(b)),
                             ),
                             frozen.is_some(),
                             position,
@@ -3916,6 +4007,8 @@ struct BatchInfo {
     suites: Vec<mason_protocol::BatchSuiteProgress>,
     /// Milliseconds since the runs last reported; 0 when there is none to watch.
     last_progress_ms: u64,
+    /// The runs' own stale limit; 0 when there is none to watch.
+    limit_ms: u64,
 }
 
 /// Phases in which the batch's runs report progress, so their liveness says whether it is
@@ -4006,6 +4099,7 @@ fn describe_batch_with(
         members,
         suites: live.map(|l| l.suites.clone()).unwrap_or_default(),
         last_progress_ms: live.map_or(0, |l| now.saturating_sub(l.last_progress_ms)),
+        limit_ms: live.map_or(0, |l| l.limit_ms),
     }
 }
 
