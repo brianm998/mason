@@ -653,16 +653,12 @@ async fn abandon_batch(
             }
             let note = format!("abandoned by the owner: {reason}");
             // A restart must not reopen it, whatever happens before its thread ends.
-            if let Ok(Some(r)) = d2.store.batch_resume(id) {
-                let _ = d2.store.put_batch_resume(
-                    id,
-                    &row.project,
-                    &format!("{}abandoned by the owner", crate::reopen::SKIPPED),
-                    &r.base,
-                    r.slot,
-                    now_ms(),
-                );
-            }
+            crate::reopen::mark_not_to_reopen(
+                &d2.store,
+                id,
+                &row.project,
+                "abandoned by the owner",
+            );
             let tasks: Vec<u64> = row
                 .tasks
                 .split(',')
