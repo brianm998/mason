@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1596 exit test (decision 1586): an unscoped run_check starts exit-scripts before the cargo
 # suite has ended and reports both; a deferred script cargo does not answer runs after it and no
 # green is carried; a cancel stops both.

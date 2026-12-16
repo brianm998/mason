@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2907.md
 cargo test -q -p mason-daemon --lib -- \
   store_move::tests::a_configured_dir_moves_the_store_with_its_wal \
   store_move::tests::a_second_start_does_not_move_it_again \

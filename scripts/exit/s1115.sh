@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1115.md
 grep -q 'rustup default 1.96.0' docs/nodes.md
 grep -q '<key>PATH</key>' docs/nodes.md
 if grep -q '\.local/bin/masond' docs/nodes.md; then

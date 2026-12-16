@@ -1,0 +1,216 @@
+s1022 no cargo test line
+s1023 no cargo test line
+s1026 no cargo test line
+s1039 no cargo test line
+s1042 line is more than cargo test: grep -q 'prepared-r' crates/daemon/src/jobs.rs
+s1044 no cargo test line
+s1053 no cargo test line
+s1054 line is more than cargo test: grep -q 'Node {' crates/daemon/src/remote.rs
+s1055 line is more than cargo test: test -s docs/nodes.md
+s1056 line is more than cargo test: grep -q 'environment audit' docs/decisions/1047-multi-machine-nodes.md
+s1058 line is more than cargo test: grep -q 'Reaching the node' docs/nodes.md
+s1064 no cargo test line
+s1067 line is more than cargo test: bash scripts/exit/s965.sh
+s1068 no cargo test line
+s1073 no cargo test line
+s1081 no cargo test line
+s1086 no cargo test line
+s1099 no cargo test line
+s1100 no cargo test line
+s1102 no cargo test line
+s1104 no cargo test line
+s1106 line is more than cargo test: cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond
+s1112 no cargo test line
+s1113 no cargo test line
+s1114 no cargo test line
+s1115 line is more than cargo test: grep -q 'rustup default 1.96.0' docs/nodes.md
+s1144 no cargo test line
+s1145 no cargo test line
+s1156 no cargo test line
+s1163 no cargo test line
+s1172 no cargo test line
+s1177 line is more than cargo test: grep -q 'string context = 4;' schemas/mason.proto
+s1206 line is more than cargo test: grep -q 'self.recover_failed(failing);' crates/daemon/src/daemon.rs
+s1219 no cargo test line
+s1237 line is more than cargo test: grep -q 'o\["warnings"\]' clients/swift/Sources/MonitorCore/AddProject.swift
+s1239 line is more than cargo test: ! grep -rn 'os::unix\|from_mode' crates/onboard/src
+s1249 no cargo test line
+s1254 line is more than cargo test: grep -q 'node_waits' crates/cli/src/main.rs
+s1287 line is more than cargo test: test -f docs/decisions/1277-agent-cli-hold.md
+s1308 line is more than cargo test: test -f docs/decisions/1298-recovery-session-without-a-worktree.md
+s1343 line is more than cargo test: test -f docs/decisions/1333-triage-answers-first.md
+s1358 line is more than cargo test: tmp=$(mktemp -d)
+s1365 no cargo test line
+s1408 no cargo test line
+s1410 no cargo test line
+s1413 no cargo test line
+s1417 line is more than cargo test: bash scripts/check-pure.sh crates/telemetry/src
+s1418 no cargo test line
+s1467 no cargo test line
+s1484 no cargo test line
+s1562 line is more than cargo test: grep -n 'include-hidden-files: true' templates/github/mason-run.yml .github/workflows/mason-run.yml
+s1578 no cargo test line
+s1627 line is more than cargo test: cd "$(dirname "$0")/.."/..
+s1637 line is more than cargo test: root=$(mktemp -d /tmp/mason-s1637.XXXXXX)
+s1639 line is more than cargo test: root=$(mktemp -d /tmp/mason-s1639.XXXXXX)
+s1653 line is more than cargo test: out=$(cargo test -p mason-daemon --test it recovery:: 2>&1)
+s1656 line is more than cargo test: bash scripts/check-pure.sh crates/releases/src
+s1658 line is more than cargo test: ! grep -n 'fn publish' crates/adapter-api/src/release_provider.rs
+s1659 line is more than cargo test: root=$(mktemp -d /tmp/mason-s1659.XXXXXX)
+s1684 line is more than cargo test: ! grep -nE '"PATCH"|"draft": *false|\.method\("PATCH"\)' crates/adapters/src/github_release.rs
+s1752 line is more than cargo test: test -f docs/decisions/1742-extension-notices.md
+s1761 no cargo test line
+s1779 no cargo test line
+s1793 no cargo test line
+s1801 line is more than cargo test: grep -q 'MASON creates it; workflows only upload' docs/releases.md
+s1823 line is more than cargo test: root=$(mktemp -d /tmp/mason-s1823.XXXXXX)
+s2041 line is more than cargo test: bash scripts/check-spdx.sh >/dev/null
+s2047 line is more than cargo test: if grep -rnE 'make_latest.*true|"draft": *false|"PATCH"|Method::PATCH' \
+s2048 line is more than cargo test: grep -q 'Not verified' docs/stages/s2048.md
+s2050 no cargo test line
+s2051 line is more than cargo test: grep -q 'never a literal' docs/decisions/1826-announcements.md
+s2053 no cargo test line
+s2056 no cargo test line
+s2066 no cargo test line
+s2072 line is more than cargo test: grep -q 'Not verified' docs/stages/s2072.md
+s2073 no cargo test line
+s2074 no cargo test line
+s2075 no cargo test line
+s2082 no cargo test line
+s2083 line is more than cargo test: for g in no-repo tracked-hidden-other one-day build-assets; do
+s2085 line is more than cargo test: grep -q 'Not verified' docs/stages/s2085.md
+s2090 line is more than cargo test: python3 -I - <<'PY'
+s2104 no cargo test line
+s2105 no cargo test line
+s2108 no cargo test line
+s2112 line is more than cargo test: grep -q '^## Intake' docs/self-hosting.md
+s2126 line is more than cargo test: if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v swift >/dev/null; then
+s2130 no cargo test line
+s2134 line is more than cargo test: empty=$(mktemp -d)
+s2142 no cargo test line
+s2149 no cargo test line
+s2158 line is more than cargo test: f=docs/releases/pilots/reelvault.md
+s2161 no cargo test line
+s2162 no cargo test line
+s2166 no cargo test line
+s2172 line is more than cargo test: test -s schemas/golden/downloads/build-assets.json || { echo "FAIL: build-assets.json is missing or empty" >&2; exit 1; }
+s2176 no cargo test line
+s2177 no cargo test line
+s2181 no cargo test line
+s2189 no cargo test line
+s2191 line is more than cargo test: test -f docs/new-project.md
+s2192 no cargo test line
+s2194 no cargo test line
+s2195 no cargo test line
+s2196 no cargo test line
+s2198 line is more than cargo test: bash scripts/check-exit-guards.sh
+s2200 line is more than cargo test: test -f docs/unused-keys.txt
+s2203 no cargo test line
+s2207 line is more than cargo test: bash scripts/check-exit-guards.sh
+s2208 no cargo test line
+s2209 no cargo test line
+s2211 line is more than cargo test: bash scripts/check-exit-guards.sh
+s2214 no cargo test line
+s2215 no cargo test line
+s2216 no cargo test line
+s2217 no cargo test line
+s2219 no cargo test line
+s2221 no cargo test line
+s2226 no cargo test line
+s2228 line is more than cargo test: trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
+s2230 no cargo test line
+s2231 no cargo test line
+s2232 no cargo test line
+s2235 no cargo test line
+s2236 no cargo test line
+s2237 no cargo test line
+s2240 no cargo test line
+s2242 line is more than cargo test: trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
+s2243 no cargo test line
+s2245 no cargo test line
+s2247 no cargo test line
+s2248 no cargo test line
+s2252 no cargo test line
+s2262 no cargo test line
+s2263 line is more than cargo test: trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
+s2267 no cargo test line
+s2268 no cargo test line
+s2269 no cargo test line
+s2271 no cargo test line
+s2279 line is more than cargo test: grep -q 'fn a_landed_fix_puts_the_quarantine_on_probation' crates/daemon/tests/it/flaky_probation.rs
+s2281 no cargo test line
+s2282 no cargo test line
+s2283 no cargo test line
+s2284 no cargo test line
+s2290 line is more than cargo test: grep -q 'string kind = 4;' schemas/mason.proto
+s2291 line is more than cargo test: test -f .mason/release.toml
+s2292 no cargo test line
+s2293 no cargo test line
+s2304 no cargo test line
+s2313 no cargo test line
+s2315 no cargo test line
+s2319 no cargo test line
+s2331 line is more than cargo test: test -f docs/decisions/2106-dry-run-base-branch.md
+s2335 no cargo test line
+s2337 no cargo test line
+s2339 no cargo test line
+s2352 no cargo test line
+s2362 no cargo test line
+s2365 no cargo test line
+s2393 no cargo test line
+s2402 line is more than cargo test: if grep -q 'already hold these values' crates/daemon/src/releases/githost.rs; then
+s2408 no cargo test line
+s2411 no cargo test line
+s2427 line is more than cargo test: grep -q 'append_only = \["crates/store/migrations.lock"\]' .mason/landing.toml
+s2436 line is more than cargo test: grep -q 'DownloadsSummary downloads = 5;' schemas/mason.proto
+s2457 line is more than cargo test: test -f docs/decisions/2232-early-owner-gate.md
+s2490 no cargo test line
+s2513 no cargo test line
+s2514 no cargo test line
+s2523 no cargo test line
+s2537 no cargo test line
+s2542 line is more than cargo test: grep -q 'Not verified' docs/stages/s2542.md
+s2553 no cargo test line
+s2576 line is more than cargo test: bash scripts/check-exit-guards.sh
+s2589 no cargo test line
+s2603 no cargo test line
+s2606 no cargo test line
+s2613 no cargo test line
+s2615 no cargo test line
+s2623 line is more than cargo test: test -f docs/decisions/2398-clock-and-announce.md
+s2626 line is more than cargo test: python3 -I docs/config/config-census.py --self-test
+s2633 no cargo test line
+s2647 no cargo test line
+s2654 line is more than cargo test: grep -q '^\[suite.windows-check\]' .mason/mason.toml
+s2655 line is more than cargo test: grep -q 'docs/config/census' crates/daemon/src/protect.rs
+s2660 no cargo test line
+s2698 no cargo test line
+s2731 no cargo test line
+s2739 no cargo test line
+s2741 no cargo test line
+s2745 no cargo test line
+s2756 line is more than cargo test: grep -q '^message GraphGroup' schemas/mason.proto
+s2758 no cargo test line
+s2759 no cargo test line
+s2764 no cargo test line
+s2765 no cargo test line
+s2766 no cargo test line
+s2776 no cargo test line
+s2780 line is more than cargo test: [ -z "${MASON_TESTS_ALREADY_RAN:-}" ] || { echo "OK s2780"; exit 0; }
+s2809 line is more than cargo test: grep -q 'Not verified' docs/stages/s2809.md
+s2827 line is more than cargo test: grep -q 'Not verified' docs/stages/s2827.md
+s2842 no cargo test line
+s2847 no cargo test line
+s2849 line is more than cargo test: grep -q 'git_credentials' crates/daemon/src/views.rs
+s2907 no cargo test line
+s2911 no cargo test line
+s641 no cargo test line
+s752 no cargo test line
+s762 no cargo test line
+s781 no cargo test line
+s796 no cargo test line
+s802 no cargo test line
+s807 line is more than cargo test: cargo test -q -p mason-daemon --lib -- \
+s840 no cargo test line
+s885 no cargo test line
+s930 line is more than cargo test: bash scripts/exit/s799.sh

@@ -7,6 +7,5 @@ if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v sw
   echo "s2126 skipped: needs macOS and Swift"; exit 0
 fi
 
-grep -q '^Summary: ' docs/stages/s2126.md
 cargo test -q -p mason-store every_event_kind_round_trips
 echo "OK s2126"

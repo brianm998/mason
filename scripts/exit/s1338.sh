@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # A fixture branch whose resolution drops a base line is refused at submit.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

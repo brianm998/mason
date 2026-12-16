@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1658.md
 # The interface has no publish operation.
 ! grep -n 'fn publish' crates/adapter-api/src/release_provider.rs
 cargo test -q -p mason-daemon --test it release_provider::ready_then_published

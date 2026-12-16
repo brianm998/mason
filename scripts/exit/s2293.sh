@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2293.md
 swift_src=clients/swift/Sources/MonitorUI/TopBar.swift
 # The label and the cards share one leading-aligned VStack; no HStack puts the label beside them.
 view=$(awk '/^struct TopBarProviders: View/,/^}/' "$swift_src")

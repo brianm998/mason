@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1106.md
 cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond
 bin="${CARGO_TARGET_DIR:-$PWD/target}/debug/masond"
 

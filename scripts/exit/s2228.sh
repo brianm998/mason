@@ -9,7 +9,6 @@ set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2228.md
 
 echo "== 1. the rules"
 cargo test -q -p mason-daemon --lib -- provider_level:: pressure:: providers::

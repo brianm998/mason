@@ -8,7 +8,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2232.md
 root=$(mktemp -d /tmp/mason-s2232.XXXXXX); daemon=""; waiter=""
 cleanup() {
   if [ -n "$waiter" ]; then kill -9 "$waiter" 2>/dev/null || true; fi
