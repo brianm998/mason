@@ -2657,12 +2657,13 @@ impl GitHub {
     }
 
     /// The runs in progress (`GET /actions/runs?status=in_progress`), as `(id, workflow name,
-    /// workflow file)`, with the ETag of the last look: `None` when GitHub answered 304.
+    /// workflow file, created_at)`, with the ETag of the last look: `None` when GitHub answered
+    /// 304.
     #[allow(clippy::type_complexity)]
     pub fn in_progress_runs(
         &self,
         etag: Option<&str>,
-    ) -> Result<Option<(Vec<(u64, String, String)>, Option<String>)>, ApiError> {
+    ) -> Result<Option<(Vec<(u64, String, String, String)>, Option<String>)>, ApiError> {
         self.runs_with_status("in_progress", etag)
     }
 
@@ -2672,7 +2673,7 @@ impl GitHub {
         &self,
         status: &str,
         etag: Option<&str>,
-    ) -> Result<Option<(Vec<(u64, String, String)>, Option<String>)>, ApiError> {
+    ) -> Result<Option<(Vec<(u64, String, String, String)>, Option<String>)>, ApiError> {
         let mut r = Request::get(&self.url(&format!("/actions/runs?status={status}&per_page=100")));
         if let Some(e) = etag {
             r = r.with("If-None-Match", e);
@@ -2696,6 +2697,7 @@ impl GitHub {
                     r["id"].as_u64()?,
                     r["name"].as_str().unwrap_or_default().to_string(),
                     r["path"].as_str().unwrap_or_default().to_string(),
+                    r["created_at"].as_str().unwrap_or_default().to_string(),
                 ))
             })
             .collect();
