@@ -20,6 +20,7 @@
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
+//! mason express on [--project P] [--hours H] --reason R | off | status
 //! mason testing-pause start [--project P] [--scope landing|all] [--set waiting|waiting-and-testing|until-empty|list --tasks N,M] [--hours H] --reason R | status | end
 //! mason nightly-lift [--project P] --hours N --reason R | --off | status
 //! mason pause [--project P] [--mode all|claims|landing] --for 2h | mason resume [--project P] [--mode M] | mason pause list
@@ -126,6 +127,10 @@ mason: command-line client for the MASON pipeline
                                       step, is reviewed and lands like any task (--no-review: owner only)
   mason task approve-protected <id> [--off]   owner only: approve the task's protected file changes in
                                       advance (holds = owner), or stop doing so
+  mason express on [--project P] [--hours H] --reason R | off | status
+                                      owner only: the queue-wide fast track (a testing pause of scope
+                                      landing, set until-empty): tasks reaching landing while it lasts
+                                      are fast-tracked too; it ends when the queue is empty
   mason testing-pause start [--project P] [--scope landing|all] [--set waiting|waiting-and-testing|until-empty|list]
                               [--tasks N,M] [--hours H] --reason R | status | end
                                       owner only: fast-track a set of the project's tasks through landing
@@ -663,7 +668,14 @@ fn main() {
     let reads_own = a.rest.iter().any(|x| {
         matches!(
             x.as_str(),
-            "reject" | "skip" | "land-now" | "force" | "answer" | "testing-pause" | "nightly-lift"
+            "reject"
+                | "skip"
+                | "land-now"
+                | "force"
+                | "answer"
+                | "testing-pause"
+                | "express"
+                | "nightly-lift"
         )
     });
     if !reads_own {
@@ -2064,6 +2076,52 @@ fn main() {
                 return println!("{r:#}");
             }
             println!("{}", testing_pause_text(&project, &r));
+        }
+        "express" => {
+            let sub = a.pos().unwrap_or_else(|| die("express on | off | status"));
+            let project = project_of(&mut a);
+            let path = format!("/projects/{project}/testing-pause");
+            let r = match sub.as_str() {
+                "on" => {
+                    let hours: u64 = a
+                        .opt("--hours")
+                        .map(|v| {
+                            v.parse()
+                                .unwrap_or_else(|_| die("--hours is a number 1 to 24"))
+                        })
+                        .unwrap_or(24);
+                    let reason = a.opt("--reason").unwrap_or_default();
+                    finish(&a);
+                    act_as_owner();
+                    or_die(d.call(
+                        "POST",
+                        &path,
+                        Some(&json!({"scope": "landing", "set": "until_empty",
+                                     "hours": hours, "reason": reason})),
+                    ))
+                }
+                "status" => {
+                    finish(&a);
+                    or_die(d.call("GET", &path, None))
+                }
+                "off" => {
+                    finish(&a);
+                    act_as_owner();
+                    or_die(d.call("DELETE", &path, None))
+                }
+                other => die(&format!("unknown express command {other:?}\n\n{HELP}")),
+            };
+            if json_out {
+                return println!("{r:#}");
+            }
+            match r["line"].as_str() {
+                Some(l) if r["state"] == "on" => println!(
+                    "{project}: {l} (set {}, scope {})",
+                    r["set"].as_str().unwrap_or("?"),
+                    r["scope"].as_str().unwrap_or("?")
+                ),
+                _ => println!("{}", testing_pause_text(&project, &r)),
+            }
         }
         "nightly-lift" => {
             // Owner only: let queued tasks start while the full test is red (#2425).
@@ -3790,6 +3848,9 @@ fn main() {
                 );
                 for w in c["ignored"].as_array().into_iter().flatten() {
                     println!("  warning: {}", w.as_str().unwrap_or("?"));
+                }
+                if let Some(l) = p["express"].as_str() {
+                    println!("  {l}");
                 }
                 let queued = p["queued"].as_array().map_or(0, Vec::len);
                 let moving: Vec<String> = p["collecting_for"]

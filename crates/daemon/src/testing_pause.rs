@@ -583,6 +583,65 @@ pub fn on_enter(d: &Arc<Daemon>, pid: ProjectId, task: TaskId) {
     }
 }
 
+/// A task is starting its test step (#2954). An `until_empty` pause of scope `all` covers it
+/// as it covers tasks arriving in landing, so a queue-wide fast track needs no per-task skip.
+pub fn on_test(d: &Arc<Daemon>, pid: ProjectId, task: TaskId) {
+    let Some(p) = d.store.open_testing_pause(pid.0).ok().flatten() else {
+        return;
+    };
+    if p.set_kind != "until_empty" || p.scope != "all" || !p.live_at(now_ms()) {
+        return;
+    }
+    if p.tasks.contains(&task.0) {
+        return;
+    }
+    if ensure_debt(d, &p, task.0) {
+        let _ = d.store.testing_pause_add_task(p.id, task.0);
+    }
+}
+
+/// `mason express on`: the queue-wide fast track (#2954), a testing pause of scope `landing`
+/// and set `until_empty` with the batch overrides.
+pub fn express_on(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    hours: u64,
+    reason: &str,
+    who: &str,
+    now: u64,
+) -> Result<TestingPause, (u16, String)> {
+    start_sized(
+        d,
+        pid,
+        "landing",
+        "until_empty",
+        &[],
+        hours,
+        reason,
+        who,
+        now,
+        DEFAULT_BATCH,
+    )
+}
+
+/// The line the landing view and `mason landing` show while a pause is on: when it began, how
+/// many tasks it fast-tracks and when it ends.
+pub fn express_line(since: &str, tasks: usize, until: &str) -> String {
+    format!(
+        "express on since {since}, {tasks} tasks fast-tracked, ends when the queue is empty or at {until}"
+    )
+}
+
+/// The express line of a project with a live pause, for the landing view; `None` otherwise.
+pub fn express_text(d: &Daemon, pid: ProjectId) -> Option<String> {
+    let p = active(d, pid)?;
+    Some(express_line(
+        &clock_of(p.started_at),
+        p.tasks.len(),
+        &clock_of(p.expires_at),
+    ))
+}
+
 fn count(d: &Daemon, p: &TestingPause) -> (usize, usize) {
     let Ok(w) = d.world() else { return (0, 0) };
     let landed = p
@@ -635,6 +694,15 @@ pub fn status_json(d: &Arc<Daemon>, pid: ProjectId) -> Value {
                 "batch_size": p.batch_size,
                 "landed": landed,
                 "left": left,
+                "line": if on {
+                    Value::String(express_line(
+                        &clock_of(p.started_at),
+                        p.tasks.len(),
+                        &clock_of(p.expires_at),
+                    ))
+                } else {
+                    Value::Null
+                },
             })
         }
     }

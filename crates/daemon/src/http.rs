@@ -3777,6 +3777,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "queue_idle_ms": d2.landing().idle_ms(*pid),
                         "collecting_for": d2.landing().collecting(*pid),
                         "update_hold": d2.landing().holds_batch_work(*pid),
+                        "express": crate::testing_pause::express_text(&d2, *pid),
                     })
                 })
                 .collect();
