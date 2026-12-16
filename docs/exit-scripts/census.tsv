@@ -217,7 +217,6 @@ s1343.sh	e2e	-p mason-daemon --test it triage:: ;; -p mason-daemon --lib -- tria
 s1344.sh	cargo+text	-p mason-daemon --lib a_filtered_pick_splits_only_when_its_recorded_time_is_over_the_threshold ;; -p mason-daemon --lib the_upper_estimate_ignores_name_filters	^Summary:	n	n	-	mentions docs/stages
 s1345.sh	cargo-manifest	-p mason-daemon --test it crash_sample_tests	-	n	n	-	-
 s1346.sh	cargo+text	-p mason-daemon --lib roundbudget	^Summary:	n	n	-	mentions docs/stages
-s1348.sh	dead	-	-	n	n	-	mentions docs/stages
 s1349.sh	cargo+text	-p mason-daemon --bin masond -- max_runners the_dispatch_carries the_scheduled_full_test_is_shown ;; -p mason-conformance --test ci_gates	^      max_runners: ;; max-parallel:	n	n	-	calls repo gate: bash scripts/check-workflows.sh
 s1350.sh	e2e	-	-	n	n	-	-
 s1354.sh	cargo+text	-p mason-pipeline --bin mason definition::tests	^".mason/rules/\*\*" = \["cargo-workspace"\]	n	n	-	-
@@ -1172,7 +1171,6 @@ s41.sh	e2e	|| true)' ;; || true' ;; -p mason-daemon --lib protect 2>&1 | grep 't
 s415.sh	cargo-manifest	-p mason-landing --lib -- audit::tests ;; -p mason-landing --test audit	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s416.sh	cargo-manifest	-p mason-daemon --lib -- exhausted::tests ;; -p mason-daemon --test it -- a_test_red_in_three_tasks_but_green_at_the_base_is_not_made_known_red a_baseline_failure_is	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s417.sh	cargo-manifest	-p mason-adapter-api --lib -- deadline_extra_tests ;; -p mason-daemon --lib -- sched::tests::an_open_mason_run_wait_is_added_to_the_deadline_before_it_is_granted sched::tests ;; -p mason-daemon --lib -- jobs::tests::a_check_wait_is_credited_while_it_waits	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s418.sh	dead	-	-	n	n	-	-
 s42.sh	e2e	-	Stage A ;; Stage B ;; Stage C ;; "blocked_by":\[0\] ;; "blocks":\[2\] ;; cycle ;; held ;; not pulled back	y	n	-	-
 s422.sh	cargo-manifest	-p mason-scheduler --test properties -- short_work_runs_while_the_machine_drains_and_long_or_unknown_work_waits nothing_ ;; -p mason-daemon --test it suite_builds::	-	n	n	-	calls repo gate: cargo clippy -q -p mason-daemon --all-targets -- -D warnings
 s423.sh	cargo-manifest	-p mason-landing --test batch -- a_task_conflicting_with_the_base_is_ejected	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -1196,11 +1194,10 @@ s441.sh	cargo-manifest	-p mason-conformance --test ci_gates workspace_is_fmt_cle
 s446.sh	e2e	-	-	n	n	-	-
 s447.sh	e2e	-	-	n	n	-	-
 s448.sh	e2e	-	-	n	n	-	-
-s449.sh	cargo+text	-p mason-engine --test matrix ;; -p mason-store --lib ;; -p mason-daemon --test it protocol::	-	n	n	-	hand-checked
+s449.sh	cargo-manifest	-p mason-engine --test matrix ;; -p mason-store --lib ;; -p mason-daemon --test it protocol::	-	n	n	-	-
 s45.sh	e2e	-	"lines": 1 ;; 1 lines	y	n	-	-
 s450.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
 s451.sh	e2e	-	SPDX-License-Identifier ;; android:name="mason.sample.MainActivity" ;; android.intent.action.MAIN ;; android.intent.category.LAUNCHER	n	n	-	-
-s452.sh	e2e	-	-	n	n	-	-
 s453.sh	wrapper	-	-	n	n	-	-
 s455.sh	e2e	-	clients/swift/\*\* ;; cancel-in-progress: true ;; group: ios- ;; macos-15 ;; make ios	n	n	-	-
 s456.sh	e2e	-	remote snapshot received	y	n	-	-
@@ -1528,7 +1525,6 @@ s906.sh	cargo-manifest	-p mason-adapters --test github	-	n	n	cargo suite (cargo-
 s91.sh	e2e	-	REAL-FAILURE-TEXT-91	y	n	-	-
 s911.sh	cargo-manifest	-p mason-daemon --test it -- --exact fallback_lease::a_covered_fallback_runs_under_the_batchs_hold_beside_a_waiting_excl	-	n	n	-	-
 s912.sh	wrapper	-	^Summary:  ;; 0690 ;; 0707 ;; s714 ;; 0690 ;; 0672 ;; s697 ;; timeout-minutes: 30	n	n	-	mentions docs/stages
-s914.sh	e2e	-	-	n	n	-	-
 s918.sh	cargo+text	-p mason-core red_base || fail=1 ;; -p mason-daemon run_json || fail=1	-	n	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN; hand-checked
 s92.sh	e2e	-	-	y	n	-	-
 s924.sh	cargo-manifest	-p mason-daemon --lib -- --exact place::tests::room_needs_no_hold_and_a_free_unit_of_each_slot remote::tests::an_unpicke ;; -p mason-daemon --test it -- --exact fallback_lease::room_for_a_fallback_reads_the_broker_and_a_covered_run_is_not_block	-	n	n	-	-
