@@ -5368,6 +5368,9 @@ pub fn reap_unrecorded(
         if !r.branch.starts_with(&prefix) || recorded.contains(&r.branch) {
             continue;
         }
+        if refused_cancel().contains(&r.id) {
+            continue;
+        }
         let old = parse_iso(&r.created_at).is_some_and(|c| now_s.saturating_sub(c) >= grace_s);
         if !old {
             continue;
@@ -5381,10 +5384,27 @@ pub fn reap_unrecorded(
                 );
                 done.push(r.branch);
             }
+            // GitHub answers 409 for a run stuck in a state it can neither cancel nor run
+            // (queued with no jobs since 2026-12-07): asking again each sweep only costs calls.
+            Err(e) if e.detail.contains("HTTP 409") => {
+                tracing::warn!(
+                    run = r.id,
+                    ref_name = %r.branch,
+                    "GitHub refuses to cancel this untracked run ({e}); not asked again until masond restarts"
+                );
+                refused_cancel().insert(r.id);
+            }
             Err(e) => tracing::warn!(run = r.id, "could not cancel an untracked run: {e}"),
         }
     }
     done
+}
+
+/// Runs GitHub refused to cancel with 409: the backstop leaves them alone from then on.
+fn refused_cancel() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<u64>> {
+    static SET: Mutex<std::collections::BTreeSet<u64>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    SET.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The run records under `roots` (a run's `.remote` file), as [`live_run_refs`] finds them.
@@ -6853,6 +6873,8 @@ mod tests {
         status_runs: Mutex<Vec<serde_json::Value>>,
         /// Listing by status fails.
         list_fails: Mutex<bool>,
+        /// Cancelling these runs answers 409 (a run GitHub can neither cancel nor run).
+        cancel_409: Mutex<Vec<u64>>,
         /// The next this many artifact downloads answer Azure's 503 `ServerBusy` (#1541).
         download_fails: Mutex<u32>,
         /// The file names each download was written to.
@@ -6882,6 +6904,7 @@ mod tests {
                 dispatch_lost: Mutex::new(false),
                 status_runs: Mutex::new(vec![]),
                 list_fails: Mutex::new(false),
+                cancel_409: Mutex::new(vec![]),
                 download_fails: Mutex::new(0),
                 download_names: Mutex::new(vec![]),
             })
@@ -6956,6 +6979,13 @@ mod tests {
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(4242);
                 self.cancels.lock().unwrap().push(id);
+                if self.cancel_409.lock().unwrap().contains(&id) {
+                    return Ok(Response {
+                        status: 409,
+                        headers: vec![],
+                        body: "{\"message\":\"Cannot cancel a workflow run that has not been queued yet.\"}".into(),
+                    });
+                }
                 return Ok(Response {
                     status: 202,
                     headers: vec![],
@@ -8162,6 +8192,48 @@ mod tests {
         let gone = reap_unrecorded(&s, "proj", &recorded, now_s, 1800);
         assert_eq!(gone, vec!["mason/run/proj/cabc-orphan".to_string()]);
         assert_eq!(*gh.cancels.lock().unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn untracked_run_github_refuses_to_cancel_is_asked_about_once() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        let mut s = site(&r, gh.clone(), clock(), false);
+        s.owner_tag = "cstuck".into();
+        let now_s = parse_iso("2026-12-15T12:00:00Z").unwrap();
+        let old = "2026-12-07T19:18:11Z";
+        let run = |id: u64, branch: &str| {
+            serde_json::json!({"id": id, "status": "queued", "head_branch": branch,
+                "html_url": "", "created_at": old})
+        };
+        *gh.status_runs.lock().unwrap() = vec![
+            run(
+                47_899_956_152,
+                "mason/run/proj/cstuck-t1686r11120-check-fmt0-r1",
+            ),
+            run(47_899_956_153, "mason/run/proj/cstuck-orphan"),
+        ];
+        *gh.cancel_409.lock().unwrap() = vec![47_899_956_152];
+        let recorded = std::collections::HashSet::new();
+        // First sweep: both are asked; only the one GitHub accepts is cancelled.
+        let gone = reap_unrecorded(&s, "proj", &recorded, now_s, 1800);
+        assert_eq!(gone, vec!["mason/run/proj/cstuck-orphan".to_string()]);
+        assert_eq!(
+            *gh.cancels.lock().unwrap(),
+            vec![47_899_956_152, 47_899_956_153]
+        );
+        // Later sweeps leave the refused run alone.
+        *gh.status_runs.lock().unwrap() = vec![run(
+            47_899_956_152,
+            "mason/run/proj/cstuck-t1686r11120-check-fmt0-r1",
+        )];
+        gh.cancels.lock().unwrap().clear();
+        assert!(reap_unrecorded(&s, "proj", &recorded, now_s, 1800).is_empty());
+        assert!(reap_unrecorded(&s, "proj", &recorded, now_s, 1800).is_empty());
+        assert!(gh.cancels.lock().unwrap().is_empty());
     }
 
     #[test]
