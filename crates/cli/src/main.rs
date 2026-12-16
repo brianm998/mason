@@ -18,6 +18,7 @@
 //! mason test parse <parser> <file> [--min N]
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
 //! mason task land-now <id> | force <id> [--reason R]
+//! mason landing abandon <batch> --reason R
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
 //! mason testing-pause start [--project P] [--scope landing|all] [--set waiting|waiting-and-testing|until-empty|list --tasks N,M] [--hours H] --reason R | status | end
@@ -314,6 +315,7 @@ mason: command-line client for the MASON pipeline
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue
+  mason landing abandon <batch> --reason R   stop a running batch and queue its tasks again (owner only; no strike, debt or send-back)
   mason self                          MASON on its own repository: limits, and changes held for you
   mason proposals held [drop ID]     proposals a weekly cap refused, kept (seen N times)
   mason proposals [--open] [--json]   what agents noticed: source, severity, route, state
@@ -665,7 +667,14 @@ fn main() {
     let reads_own = a.rest.iter().any(|x| {
         matches!(
             x.as_str(),
-            "reject" | "skip" | "land-now" | "force" | "answer" | "testing-pause" | "nightly-lift"
+            "reject"
+                | "skip"
+                | "land-now"
+                | "force"
+                | "answer"
+                | "testing-pause"
+                | "nightly-lift"
+                | "abandon"
         )
     });
     if !reads_own {
@@ -3783,6 +3792,28 @@ fn main() {
                 return println!("{r:#}");
             }
             print!("{}", usage_text(&r));
+        }
+        "landing" if a.rest.first().map(String::as_str) == Some("abandon") => {
+            a.rest.remove(0);
+            let batch: u64 = a
+                .pos()
+                .and_then(|x| x.trim_start_matches('#').parse().ok())
+                .unwrap_or_else(|| die("usage: mason landing abandon <batch> --reason R"));
+            let reason = a.opt("--reason").unwrap_or_default();
+            if reason.trim().is_empty() {
+                die("usage: mason landing abandon <batch> --reason R (a reason is required)");
+            }
+            std::env::set_var("MASON_REASON", &reason);
+            finish(&a);
+            let r = or_die(d.call(
+                "POST",
+                &format!("/batches/{batch}/abandon"),
+                Some(&json!({"reason": reason})),
+            ));
+            if json_out {
+                return println!("{r:#}");
+            }
+            println!("{}", r["note"].as_str().unwrap_or("abandoned"));
         }
         "landing" => {
             finish(&a);

@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub(super) fn routes() -> Router<Arc<Daemon>> {
     Router::new()
         .route("/batches/{id}/land-now", post(land_now_batch))
+        .route("/batches/{id}/abandon", post(abandon_batch))
         .route("/landing", get(landing_status))
         .route("/debts", get(debts_list))
         .route("/debts/{id}/waive", post(debt_waive))
