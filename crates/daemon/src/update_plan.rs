@@ -285,22 +285,22 @@ pub struct HoldFacts {
 }
 
 /// Pure: the alert text when landing should be held instead of failed, else `None` (fail as
-/// today: not MASON's own project). Without a newer build the hold waits for one.
+/// today: not MASON's own project). MASON's own project is always held (#2852): without a
+/// newer build, or without a known running commit, the hold waits for one.
 pub fn config_hold(err: &str, f: &HoldFacts) -> Option<String> {
     if !f.is_self {
         return None;
     }
-    let running = f.running.as_deref()?;
-    let Some(newer) = f.newer.as_deref() else {
-        return Some(format!(
-            "landing is held: the running build {} cannot read the base's configuration ({err}); no newer build is known yet, waiting for an update",
-            &running[..running.len().min(8)]
-        ));
+    let running = f
+        .running
+        .as_deref()
+        .map_or(String::new(), |r| format!(" ({})", &r[..r.len().min(8)]));
+    let next = match f.newer.as_deref() {
+        Some(n) => format!("waiting for the urgent update to {}", &n[..n.len().min(8)]),
+        None => "no newer build is known yet, waiting for an update".to_string(),
     };
     Some(format!(
-        "landing is held: the running build {} cannot read the base's configuration ({err}); waiting for the urgent update to {}",
-        &running[..running.len().min(8)],
-        &newer[..newer.len().min(8)]
+        "the running build{running} cannot read the base's landing configuration ({err}); landing is held until a build that reads it is running; {next}"
     ))
 }
 
@@ -1790,12 +1790,18 @@ mod tests {
         };
         let text = config_hold("unknown rung \"fix\"", &f).unwrap();
         assert!(text.contains("unknown rung \"fix\"") && text.contains("6d3b6553"));
+        // Without a known running commit the self project is held all the same (#2852).
         let h = HoldFacts {
             is_self: true,
             running: None,
             newer: None,
         };
-        assert_eq!(config_hold("x", &h), None);
+        let held = config_hold("unknown rung \"fix\"", &h).unwrap();
+        assert!(held.contains("unknown rung \"fix\""), "{held}");
+        assert!(
+            held.contains("landing is held until a build that reads it is running"),
+            "{held}"
+        );
         let g = HoldFacts {
             is_self: false,
             running: Some("6d3b6553".into()),
