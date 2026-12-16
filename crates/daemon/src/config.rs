@@ -2604,6 +2604,9 @@ pub struct RemoteCfg {
     /// Debt payments hold at most this many `gha` units in all at once, and a debt of a sharded
     /// suite runs as at most this many shards (`[remote_runs] debt_units`, default 4).
     pub debt_units: u32,
+    /// `gha` units kept for landing's runs: other work never holds the last of them
+    /// (`[remote_runs] landing_units`, default 1; 0 keeps none).
+    pub landing_units: u32,
     /// `favor-remote` (#833): GitHub is overloaded when the account has more than this many
     /// jobs queued.
     pub remote_queue_max: u32,
@@ -3168,6 +3171,12 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             pickup_timeout_s: int(t, "pickup_timeout", 1200),
             spill_after_s: int(t, "spill_after", 120),
             debt_units: int(t, "debt_units", 4).max(1) as u32,
+            // 0 is allowed (it keeps none), which `int` never returns; a negative value clamps
+            // to it, and a value that is not a whole number is the default.
+            landing_units: t
+                .get("landing_units")
+                .and_then(|v| v.as_integer())
+                .map_or(1, |n| n.clamp(0, i64::from(u32::MAX)) as u32),
             remote_queue_max: int(t, "remote_queue_max", 4) as u32,
             fallback_local,
             mode,
@@ -4610,6 +4619,32 @@ mod tests {
             let e = parse_project("p", &format!("{base}[placement]\nmode={bad}\n")).unwrap_err();
             assert!(e.contains("`[placement] mode`"), "{e}");
         }
+    }
+
+    #[test]
+    fn landing_units_defaults_to_one_and_a_bad_value_does_not_make_it_negative() {
+        let head = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n[ci]\nkind=\"github-actions\"\nrepo=\"o/r\"\ntoken=\"env:T\"\n[remote_runs]\nkind=\"github-actions\"\n";
+        let units = |extra: &str| {
+            parse_project("p", &format!("{head}{extra}"))
+                .unwrap()
+                .services
+                .remote
+                .unwrap()
+                .landing_units
+        };
+        assert_eq!(units(""), 1, "the default keeps one unit");
+        assert_eq!(units("landing_units = 2\n"), 2);
+        assert_eq!(units("landing_units = 0\n"), 0, "0 turns it off");
+        assert_eq!(
+            units("landing_units = -3\n"),
+            0,
+            "a negative one clamps to off"
+        );
+        assert_eq!(
+            units("landing_units = \"two\"\n"),
+            1,
+            "not a number: the default"
+        );
     }
 
     #[test]
