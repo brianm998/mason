@@ -2213,3 +2213,31 @@ fn the_jobs_of_runs_that_are_all_over_are_listed_as_finished() {
     assert_eq!(detail[0].jobs.succeeded, 2);
     assert_eq!(detail[0].jobs.running + detail[0].jobs.queued, 0);
 }
+
+#[test]
+fn post_commit_status_posts_the_context_and_state_on_the_sha() {
+    let g = gh("post_status.json");
+    g.gh.post_commit_status(
+        "abc123",
+        "mason/lint",
+        "success",
+        "the batch's lint tier ran clean",
+    )
+    .unwrap();
+    let reqs = g.http.requests();
+    let posts: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.url.ends_with("/statuses/abc123"))
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let v: serde_json::Value = serde_json::from_str(posts[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(v["context"], "mason/lint");
+    assert_eq!(v["state"], "success");
+    assert_eq!(v["description"], "the batch's lint tier ran clean");
+    // A token without the scope is told what to grant.
+    let e =
+        g.gh.post_commit_status("def456", "mason/lint", "success", "x")
+            .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Auth);
+    assert!(e.detail.contains("repo:status"), "{}", e.detail);
+}

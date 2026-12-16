@@ -401,6 +401,20 @@ pub trait GitHostAdapter: Send + Sync {
             "this host cannot create repositories",
         ))
     }
+    /// Post a commit status (`state` is `success`, `failure`, `error` or `pending`) under
+    /// `context` on the commit `sha`. A host that has no statuses refuses (`Invalid`).
+    fn post_commit_status(
+        &self,
+        _sha: &str,
+        _context: &str,
+        _state: &str,
+        _description: &str,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this host has no commit statuses",
+        ))
+    }
     /// Whose token this is.
     fn whoami(&self) -> Result<Account, ApiError> {
         Err(ApiError::new(
