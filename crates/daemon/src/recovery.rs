@@ -307,15 +307,6 @@ pub fn on_stuck(d: &Arc<Daemon>, task: TaskId, cause: Cause) -> Decision {
     decision
 }
 
-/// Did a session look at the failure entered at `failed_at`? A row with verdict `none` is a
-/// session that found nothing: it is not a look (#2920).
-fn looked_at(diagnoses: &[mason_store::DiagnosisRow], failed_at: u64) -> bool {
-    failed_at != 0
-        && diagnoses
-            .iter()
-            .any(|r| r.failed_at == failed_at && r.verdict != "none")
-}
-
 fn decide(
     d: &Arc<Daemon>,
     task: TaskId,
@@ -355,9 +346,7 @@ fn decide(
             crate::diagnose::MAX_PER_TASK
         ));
     }
-    // A row with verdict `none` is a session that found nothing: it is not a look at the failure
-    // (#2920), so the task is handed off rather than left `Attached`.
-    if looked_at(&diagnoses, failed_at) {
+    if failed_at != 0 && diagnoses.iter().any(|r| r.failed_at == failed_at) {
         return Decision::Attached("a session has looked at this failure already".into());
     }
     let opts = crate::diagnose::Opts {
@@ -865,7 +854,8 @@ pub fn build_brief(
     });
     let entered = t.state_entered_at.0;
     drop(w);
-    let tails = crate::diagnose::failure_evidence(&d.cfg, task.0, &failure, 1, 12);
+    let dir = d.cfg.task_dir(task.0);
+    let tails = crate::diagnose::log_tails(&dir, 1, 12);
     let steps = crate::jobs::task_step_names(d, task);
     let mut tried: Vec<String> = vec![];
     for r in d.store.diagnoses(Some(task.0)).unwrap_or_default() {
@@ -1162,28 +1152,6 @@ mod tests {
         // Another failure's rows do not end it.
         let rows = vec![rrow(1, "session", 5), rrow(2, "handoff", 4)];
         assert!(!settled(&rows, &[], false, 5, "step_failed"));
-    }
-
-    fn drow(verdict: &str, failed_at: u64) -> mason_store::DiagnosisRow {
-        mason_store::DiagnosisRow {
-            id: 1,
-            task: 1,
-            at_ms: 1,
-            verdict: verdict.into(),
-            args: String::new(),
-            status: verdict.into(),
-            decided_ms: 0,
-            card: String::new(),
-            failed_at,
-        }
-    }
-
-    #[test]
-    fn a_none_cause_diagnosis_row_is_not_a_look_at_the_failure() {
-        // After a `none` row the task is handed off, not left attached (#2920).
-        assert!(!looked_at(&[drow("none", 5)], 5));
-        assert!(looked_at(&[drow("none", 5), drow("card", 5)], 5));
-        assert!(!looked_at(&[drow("card", 4)], 5));
     }
 
     #[test]
