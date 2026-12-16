@@ -74,7 +74,7 @@ internal fun NewProjectStartView(
             OutlinedTextField(
                 prompt, setPrompt,
                 placeholder = { Text(NewProjectWords.descriptionHint) },
-                modifier = Modifier.fillMaxWidth().weight(1f).heightIn(min = 12 * 24.dp).testTag("new-project-prompt"),
+                modifier = Modifier.fillMaxWidth().weight(1f).heightIn(min = 24.dp * 12).testTag("new-project-prompt"),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
                 Pill(NewProjectWords.loadFromFile, modifier = Modifier.testTag("new-project-load")) {
