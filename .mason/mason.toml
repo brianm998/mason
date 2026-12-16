@@ -50,7 +50,7 @@ count = 2
 type = "test"
 category = "testing"
 uses = { compile = 1, test-suite = 1 }
-suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census"]
+suites = ["cargo-workspace", "swift-clients", "compose-clients", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census", "windows-check"]
 max_rounds = 3
 on_red = "develop"
 next = "land"
@@ -361,8 +361,8 @@ level = "landing"
 # the Linux and macOS suites and broke CI/windows and the release's windows-package job after the push
 # (#1723, #2047, #2060, #2068, #2162, #2559, #2605, #2618, #2633). `cargo check` only, no tests, on a
 # native Windows runner: it sees MSVC-specific errors that a `x86_64-pc-windows-gnu` cross check on
-# ubuntu would not (decision 2429). Run by the landing `clients` tier (.mason/landing.toml) once per
-# batch, only when the impact map picks it. Not measured: the runner minutes of one run.
+# ubuntu would not (decision 2429). Run by each task's test step and by the landing `clients` tier
+# (.mason/landing.toml) once per batch, both only when the impact map picks it. Not measured: the runner minutes of one run.
 [suite.windows-check]
 command = "cargo check --workspace --all-targets"
 timeout = "40m"
@@ -372,8 +372,11 @@ parser = "regex"
 pass_regex = '^\s*(Finished) '
 fail_regex = '^error'
 min_tests = 1
-# No binding names this level, so only the landing tier runs it, as with `lint`.
-level = "landing"
+# Its own level, bound to the test step only (2026-12-15, owner): a task's test step (and its
+# run_check `tests`) runs it when the impact map picks it, so a Windows-only compile error goes back
+# to its own task instead of turning a landing batch red (b1619: #2418/#2420). Not bound to
+# development. The landing tier still runs it once over the batch's union.
+level = "portability"
 runs_on = "windows-2022"
 
 # The exit scripts the batch's members add or edit, plus those red for a member in its last round,
@@ -395,6 +398,10 @@ level = "landing"
 
 [binding.unit]
 when = ["development", "test_step"]
+
+# `windows-check` only: each task's test step, never the development binding.
+[binding.portability]
+when = ["test_step"]
 
 # Which suites a change needs. A path no line names runs everything. Docs-only changes still
 # select the cargo suite, which then runs only the smoke set per task (decisions 0173, 0539); the

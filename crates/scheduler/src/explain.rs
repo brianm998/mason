@@ -446,12 +446,16 @@ fn explain_cause(w: &Wait, now_ms: u64) -> String {
     };
     match &w.cause {
         WaitCause::Full { resource } | WaitCause::Behind { resource }
-            if crate::plan::is_gha_pool(resource) || resource == crate::plan::GHA_DEBT =>
+            if crate::plan::is_gha_pool(resource)
+                || resource == crate::plan::GHA_DEBT
+                || resource == crate::plan::GHA_WORK =>
         {
             let what = if resource == crate::plan::GHA_MACOS {
                 "a GitHub macOS runner"
             } else if resource == crate::plan::GHA_DEBT {
                 "a GitHub runner (debt payments are capped)"
+            } else if resource == crate::plan::GHA_WORK {
+                "a GitHub runner (the last ones are kept for landing)"
             } else {
                 "a GitHub runner"
             };

@@ -17,6 +17,8 @@ pub(crate) struct MemberDiff {
     pub id: u64,
     /// Every Rust file the diff touches, each with the lines it adds (without the `+`).
     pub files: BTreeMap<String, Vec<String>>,
+    /// Every file (of any kind) the diff creates: absent from the batch base.
+    pub added: Vec<String>,
 }
 
 /// A failing test and the file of the member's diff that defines it.
@@ -46,6 +48,23 @@ pub(crate) fn parse_diff(diff: &str) -> BTreeMap<String, Vec<String>> {
         } else if line.starts_with("--- ") {
         } else if let (Some(file), Some(added)) = (&current, line.strip_prefix('+')) {
             out.entry(file.clone()).or_default().push(added.to_string());
+        }
+    }
+    out
+}
+
+/// The paths a `git diff` creates (`--- /dev/null`), of any kind.
+pub(crate) fn added_files(diff: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut from_null = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git") {
+            from_null = false;
+        } else if let Some(old) = line.strip_prefix("--- ") {
+            from_null = old == "/dev/null";
+        } else if let (true, Some(path)) = (from_null, line.strip_prefix("+++ b/")) {
+            out.push(path.to_string());
+            from_null = false;
         }
     }
     out
@@ -133,6 +152,27 @@ pub(crate) fn attribute(
         }
         for test in tests {
             any = true;
+            // A new exit script (`s2817`, or `s2817 (over 900 s)`): its author is the one member
+            // whose diff creates `scripts/exit/<id>.sh`. The base has no such file, so no run at
+            // the base can say anything about it. Two members creating it: nobody is singled out.
+            let id = crate::suites::exit_id(test);
+            if crate::suites::is_script_id(id) {
+                let path = format!("scripts/exit/{id}.sh");
+                let authors: Vec<u64> = diffs
+                    .iter()
+                    .filter(|m| m.added.contains(&path))
+                    .map(|m| m.id)
+                    .collect();
+                let [author] = authors.as_slice() else {
+                    return None;
+                };
+                out.entry(*author).or_default().push(Authored {
+                    suite: suite.clone(),
+                    test: test.clone(),
+                    file: path,
+                });
+                continue;
+            }
             let segments: Vec<&str> = test.split("::").collect();
             let (name, path) = segments.split_last()?;
             // A name that is not a plain identifier is no libtest function (a doc test, a
@@ -195,6 +235,7 @@ mod tests {
         MemberDiff {
             id,
             files: diff(file, added),
+            ..Default::default()
         }
     }
 
@@ -315,6 +356,53 @@ diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
         }
         assert!(attribute(&BTreeMap::new(), &diffs, &none).is_none());
         assert!(attribute(&BTreeMap::from([("s".to_string(), vec![])]), &diffs, &none).is_none());
+    }
+
+    fn adds_script(id: u64, script: &str) -> MemberDiff {
+        let text = format!(
+            "diff --git a/scripts/exit/{script}.sh b/scripts/exit/{script}.sh\nnew file mode 100755\n--- /dev/null\n+++ b/scripts/exit/{script}.sh\n@@ -0,0 +1 @@\n+echo hi\n"
+        );
+        MemberDiff {
+            id,
+            added: added_files(&text),
+            ..Default::default()
+        }
+    }
+
+    fn script_red(names: &[&str]) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([(
+            "exit-scripts-landing".to_string(),
+            names.iter().map(|t| t.to_string()).collect(),
+        )])
+    }
+
+    #[test]
+    fn a_new_exit_script_is_the_members_who_creates_it() {
+        let diffs = [
+            adds_script(2420, "s2817"),
+            member(2881, FILE, &["fn x() {"]),
+        ];
+        let got = attribute(&script_red(&["s2817"]), &diffs, &none).unwrap();
+        assert_eq!(got.keys().copied().collect::<Vec<_>>(), [2420]);
+        assert_eq!(got[&2420][0].file, "scripts/exit/s2817.sh");
+        // The runner's longer name for the same script.
+        assert!(attribute(&script_red(&["s2817 (over 900 s)"]), &diffs, &none).is_some());
+    }
+
+    #[test]
+    fn an_exit_script_nobody_or_two_members_create_is_nobodys() {
+        let diffs = [adds_script(1, "s2817")];
+        assert!(attribute(&script_red(&["s2818"]), &diffs, &none).is_none());
+        let two = [adds_script(1, "s2817"), adds_script(2, "s2817")];
+        assert!(attribute(&script_red(&["s2817"]), &two, &none).is_none());
+    }
+
+    #[test]
+    fn only_created_files_count_as_added() {
+        let d = "diff --git a/a.sh b/a.sh\n--- a/a.sh\n+++ b/a.sh\n@@ -1 +1 @@\n+x\n\
+diff --git a/b.sh b/b.sh\nnew file mode 100644\n--- /dev/null\n+++ b/b.sh\n@@ -0,0 +1 @@\n+y\n\
+diff --git a/c.sh b/c.sh\n--- a/c.sh\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n";
+        assert_eq!(added_files(d), vec!["b.sh".to_string()]);
     }
 
     #[test]
