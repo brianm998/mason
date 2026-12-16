@@ -240,6 +240,35 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         return CGSize(width: slotOrigin + slotExtent + Self.margin, height: laneOrigin + laneExtent + Self.margin)
     }
 
+    /// How thick the pinned state-label strip is, measured from the canvas edge: the heading column
+    /// (vertical) or the heading row (horizontal), with the margin.
+    public var headingStripExtent: CGFloat {
+        Self.margin + (vertical ? headingColumnWidthScaled : headingBlockHeight)
+    }
+
+    /// How thick the pinned band-label strip is: the band label row (vertical) or the gutter
+    /// (horizontal), with the margin; zero when there are no bands.
+    public var bandStripExtent: CGFloat { gutter > 0 ? Self.margin + gutter : 0 }
+
+    /// Where the pinned state labels' first cell sits in the canvas' own coordinates when the graph
+    /// is scrolled by `scroll`: `margin`, plus the scroll offset on the free axis (down for the
+    /// heading column, sideways for the heading row) and none on the other.
+    public func pinnedHeadingOrigin(scroll: CGPoint) -> CGPoint {
+        vertical ? CGPoint(x: Self.margin, y: Self.margin + scroll.y) : CGPoint(x: Self.margin + scroll.x, y: Self.margin)
+    }
+
+    /// The same for the band labels, which sit on the other edge: the free axis is the other one.
+    public func pinnedBandLabelOrigin(scroll: CGPoint) -> CGPoint {
+        vertical ? CGPoint(x: Self.margin + scroll.x, y: Self.margin) : CGPoint(x: Self.margin, y: Self.margin + scroll.y)
+    }
+
+    /// How far a pinned layer's canvas-position cells move on screen to stay level: back by the scroll
+    /// offset on the layer's free axis, not at all on the other.
+    public func pinnedShift(scroll: CGPoint, headings: Bool) -> CGPoint {
+        let alongY = headings == vertical
+        return alongY ? CGPoint(x: 0, y: -scroll.y) : CGPoint(x: -scroll.x, y: 0)
+    }
+
     /// The heading cell of a zone: its slots' width in the heading row (horizontal), or its slots'
     /// height in the heading column (vertical).
     public func zoneRect(first: Int, last: Int) -> CGRect {

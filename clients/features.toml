@@ -1290,6 +1290,13 @@ ios = "done"
 compose = "done"
 android = "done"
 
+[feature.task-graph-pinned-headings]
+description = "Task graph: the state labels and the priority band labels stay pinned to the edge when the graph is scrolled, and follow it along their own length"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "done"
+
 [feature.task-card-sizes]
 description = "One shared task card with six sizes XS-XXL, larger sizes show more of the task; the task graph uses it"
 swift = "done"

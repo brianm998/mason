@@ -315,4 +315,105 @@ final class TaskGraphScaleSnapshotTests: XCTestCase {
             XCTAssertEqual(c.greenComponent, w.greenComponent, accuracy: 0.06)
         }
     }
+
+    // MARK: Pinned labels (task #2983). ImageRenderer cannot scroll, so the pinned layers are drawn
+    // directly at the offset the scroller would give them, in a fixed viewport.
+
+    private let viewport = CGSize(width: 360, height: 260)
+
+    private func withBands() -> TaskGraphView {
+        var v = fixture()
+        var b = Mason_V1_GraphBand(); b.priority = "high"; b.firstLane = 0; b.lastLane = 0; b.count = 4
+        var b2 = Mason_V1_GraphBand(); b2.priority = "low"; b2.firstLane = 1; b2.lastLane = 1; b2.count = 1
+        v.bands = [b, b2]; v.landedCount = 3
+        return v
+    }
+
+    private func pinned(_ v: TaskGraphView, vertical: Bool, scroll: CGPoint, size: TaskCardSize = .s) throws -> NSBitmapImageRep {
+        try XCTUnwrap(render(TaskGraphPinnedLayers(graph: v, size: size, vertical: vertical, scroll: scroll)
+            .frame(width: viewport.width, height: viewport.height, alignment: .topLeading)
+            .background(Color.white)))
+    }
+
+    /// Whether anything but the page background is drawn in `r` (on screen).
+    private func inked(_ rep: NSBitmapImageRep, _ r: CGRect) -> Bool {
+        let bg = expected(theme.background)
+        let clip = r.intersection(CGRect(origin: .zero, size: viewport))
+        guard !clip.isNull else { return false }
+        for x in stride(from: Int(clip.minX), to: Int(clip.maxX), by: 1) {
+            for y in stride(from: Int(clip.minY), to: Int(clip.maxY), by: 1)
+            where !close(rgb(rep, CGPoint(x: x, y: y)), bg, tol: 0.05) { return true }
+        }
+        return false
+    }
+
+    private func iconBox(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX, y: r.minY, width: TaskGraphGeometry.headingIconHeight, height: TaskGraphGeometry.headingIconHeight)
+    }
+
+    func testPinnedHeadingColumnStaysAtTheLeftWhenScrolledSideways() throws {
+        let v = fixture()
+        let g = TaskGraphGeometry(v, vertical: true)
+        let rep = try pinned(v, vertical: true, scroll: CGPoint(x: 500, y: 0))
+        XCTAssertTrue(inked(rep, iconBox(g.zoneRect(first: 0, last: 0))), "the queued heading is where it was")
+    }
+
+    func testPinnedHeadingColumnFollowsTheVerticalScroll() throws {
+        let v = fixture()
+        let g = TaskGraphGeometry(v, vertical: true)
+        let dev = g.zoneRect(first: 1, last: 2)
+        let rep = try pinned(v, vertical: true, scroll: CGPoint(x: 0, y: dev.minY))
+        XCTAssertTrue(inked(rep, iconBox(CGRect(x: dev.minX, y: 0, width: dev.width, height: dev.height))),
+                      "the developing heading is level with its zone, now at the top")
+    }
+
+    func testPinnedHeadingRowStaysAtTheTopWhenScrolledDown() throws {
+        let v = fixture()
+        let g = TaskGraphGeometry(v, vertical: false)
+        let rep = try pinned(v, vertical: false, scroll: CGPoint(x: 0, y: 400))
+        XCTAssertTrue(inked(rep, iconBox(g.zoneRect(first: 0, last: 0))), "the queued heading is where it was")
+    }
+
+    func testPinnedHeadingRowFollowsTheSidewaysScroll() throws {
+        let v = fixture()
+        let g = TaskGraphGeometry(v, vertical: false)
+        let dev = g.zoneRect(first: 1, last: 2)
+        let rep = try pinned(v, vertical: false, scroll: CGPoint(x: dev.minX, y: 0))
+        XCTAssertTrue(inked(rep, iconBox(CGRect(x: 0, y: dev.minY, width: dev.width, height: dev.height))),
+                      "the developing heading is above its zone, now at the left")
+    }
+
+    func testMiniGraphKeepsItsHeadingRowWhenScrolledSideways() throws {
+        let v = fixture()
+        let g = TaskGraphGeometry(v, vertical: false, textZoom: 1, size: TaskGraphMini.size)
+        let dev = g.zoneRect(first: 1, last: 2)
+        let rep = try pinned(v, vertical: false, scroll: CGPoint(x: dev.minX, y: 0), size: TaskGraphMini.size)
+        XCTAssertTrue(inked(rep, iconBox(CGRect(x: 0, y: dev.minY, width: dev.width, height: dev.height))))
+    }
+
+    func testPinnedBandLabelRowStaysAtTheTopWhenScrolledDown() throws {
+        let v = withBands()
+        let g = TaskGraphGeometry(v, vertical: true)
+        let rep = try pinned(v, vertical: true, scroll: CGPoint(x: 0, y: 300))
+        XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 0)), "the High label is still at the top")
+        XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 1)), "the Low label is still at the top")
+    }
+
+    func testPinnedBandLabelColumnStaysAtTheLeftWhenScrolledSideways() throws {
+        let v = withBands()
+        let g = TaskGraphGeometry(v, vertical: false)
+        let rep = try pinned(v, vertical: false, scroll: CGPoint(x: 400, y: 0))
+        XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 0)), "the High label is still at the left")
+        XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 1)), "the Low label is still at the left")
+    }
+
+    func testStateLabelsDrawAboveBandLabelsInTheCorner() throws {
+        let v = withBands()
+        let g = TaskGraphGeometry(v, vertical: true)
+        let z = g.zoneRect(first: 0, last: 0)
+        // Scrolled so the first heading's icon sits inside the band label row's height.
+        let rep = try pinned(v, vertical: true, scroll: CGPoint(x: 0, y: z.minY - 4))
+        XCTAssertTrue(inked(rep, iconBox(CGRect(x: z.minX, y: 4, width: z.width, height: z.height))),
+                      "the state label is not hidden by the band label row's background")
+    }
 }

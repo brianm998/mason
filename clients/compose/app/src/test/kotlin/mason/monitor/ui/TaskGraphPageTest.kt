@@ -30,6 +30,8 @@ import mason.v1.SidebarSection
 import mason.v1.SidebarView
 import mason.v1.TaskRow
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.doubleClick
 import mason.v1.GraphNode
 import mason.v1.GraphZone
@@ -318,5 +320,80 @@ class TaskGraphPageTest {
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, model = model) { model.go(Page.Task(it)) } } }
         onAllNodesWithTag("graph:zone")[1].performMouseInput { click() }
         assertEquals(Page.Home, model.page)
+    }
+
+    // Task #2983: the pinned layers drawn at the scroll offsets the page would give them.
+    private fun bandedView() = view().copy(
+        bands = listOf(mason.v1.GraphBand(priority = "high", first_lane = 0, count = 4), mason.v1.GraphBand(priority = "low", first_lane = 1, count = 1)),
+    )
+
+    private fun androidx.compose.ui.test.ComposeUiTest.pinned(
+        v: TaskGraphView, vertical: Boolean, scrollX: Double, scrollY: Double, size: TaskCardSize = TaskCardSize.S,
+    ): Float {
+        var density = 1f
+        setContent {
+            density = LocalDensity.current.density
+            CompositionLocalProvider(LocalTheme provides theme) {
+                Box(Modifier.size(360.dp, 260.dp)) { TaskGraphPinnedLayers(v, scrollX, scrollY, size, vertical) }
+            }
+        }
+        return density
+    }
+
+    private fun androidx.compose.ui.test.ComposeUiTest.bounds(tag: String) = onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+
+    @Test fun pinnedHeadingColumnStaysAtTheLeftWhenScrolledSideways() = runComposeUiTest {
+        val d = pinned(view(), true, 500.0, 120.0)
+        val r = TaskGraphGeometry.of(view(), 1.0, true).zoneRect(1, 2)
+        val b = bounds("graph:zone:1")
+        assertEquals(r.minX.toFloat() * d, b.left, 1f)
+        // It follows the vertical scroll.
+        assertEquals((r.minY - 120.0).toFloat() * d, b.top, 1f)
+    }
+
+    @Test fun pinnedHeadingRowStaysAtTheTopWhenScrolledDown() = runComposeUiTest {
+        val d = pinned(view(), false, 130.0, 400.0)
+        val r = TaskGraphGeometry.of(view(), 1.0, false).zoneRect(1, 2)
+        val b = bounds("graph:zone:1")
+        assertEquals(r.minY.toFloat() * d, b.top, 1f)
+        // It follows the sideways scroll.
+        assertEquals((r.minX - 130.0).toFloat() * d, b.left, 1f)
+    }
+
+    @Test fun miniGraphKeepsItsHeadingRowWhenScrolledSideways() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view().copy(nodes = view().nodes + (6..40).map { GraphNode(id = it.toLong(), key = "#$it", slot = it, lane = 0, status = "running") })
+        var density = 1f
+        setContent {
+            density = LocalDensity.current.density
+            CompositionLocalProvider(LocalTheme provides theme) { Box(Modifier.width(300.dp)) { MiniTaskGraph(model) } }
+        }
+        val strip = bounds("home:graph-strip")
+        onNodeWithTag("home:graph-strip").performTouchInput { swipeLeft() }
+        waitForIdle()
+        val g = TaskGraphGeometry.of(model.taskGraph!!, 1.0, false, theme.scale, TaskCardSize.XS)
+        val b = bounds("graph:zone:0")
+        assertEquals(strip.top + TaskGraphGeometry.MARGIN.toFloat() * density, b.top, 1f)
+        assertEquals(true, b.left >= strip.left - 1f && g.zoneRect(0, 0).minX >= 0.0)
+    }
+
+    @Test fun pinnedBandLabelRowStaysAtTheTopWhenScrolledDown() = runComposeUiTest {
+        val d = pinned(bandedView(), true, 60.0, 300.0)
+        val g = TaskGraphGeometry.of(bandedView(), 1.0, true)
+        val r = g.bandLabelRect(bandedView().bands[1])
+        val b = bounds("graph:band:low")
+        assertEquals(r.minY.toFloat() * d, b.top, 1f)
+        // It follows the sideways scroll.
+        assertEquals((r.minX - 60.0).toFloat() * d, b.left, 1f)
+    }
+
+    @Test fun pinnedBandLabelColumnStaysAtTheLeftWhenScrolledSideways() = runComposeUiTest {
+        val d = pinned(bandedView(), false, 400.0, 30.0)
+        val g = TaskGraphGeometry.of(bandedView(), 1.0, false)
+        val r = g.bandLabelRect(bandedView().bands[1])
+        val b = bounds("graph:band:low")
+        assertEquals(r.minX.toFloat() * d, b.left, 1f)
+        // It follows the vertical scroll.
+        assertEquals((r.minY - 30.0).toFloat() * d, b.top, 1f)
     }
 }
