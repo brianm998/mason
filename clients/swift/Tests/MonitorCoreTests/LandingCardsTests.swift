@@ -88,6 +88,18 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(branches.last?.label, "Pushing")
     }
 
+    func testHeldBackMemberIsNotStillVerifying() {
+        var b = Mason_V1_BatchLine(); b.tasks = [1, 2, 3]; b.heldBack = [1]; b.phase = "verifying"; b.splitRound = 1
+        let branches = LandingCards.splitBranches(b)
+        XCTAssertEqual(branches.map(\.kind), ["held", "verifying"])
+        XCTAssertEqual(branches.last?.tasks, [2, 3])
+    }
+
+    func testFirstRoundBatchWithNothingHeldHasNoBranches() {
+        var b = Mason_V1_BatchLine(); b.tasks = [1, 2]; b.phase = "verifying"; b.splitRound = 1
+        XCTAssertTrue(LandingCards.splitBranches(b).isEmpty)
+    }
+
     func testUnsplitBatchHasNoBranches() {
         var b = Mason_V1_BatchLine(); b.tasks = [1, 2]
         XCTAssertTrue(LandingCards.splitBranches(b).isEmpty)

@@ -2071,6 +2071,9 @@ message BatchLine {
   // #2659: the step id the batch is stuck in, when `severity` is "stuck" for a step (the reason
   // names it); empty otherwise.
   string stuck_step = 30;
+  // Members the batch held back (sent back or deferred at assembly); each also has its
+  // standing in `members`. Empty from an older daemon. (31: develop took 28-30 first.)
+  repeated uint64 held_back = 31;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".

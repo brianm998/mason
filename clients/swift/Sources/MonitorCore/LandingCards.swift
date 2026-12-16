@@ -175,19 +175,20 @@ public enum LandingCards {
     public struct SplitBranch: Equatable {
         public let label: String
         public let tasks: [UInt64]
-        /// "landed", "parked", "verifying" or "pushing".
+        /// "landed", "parked", "held", "verifying" or "pushing".
         public let kind: String
     }
 
     /// The halves of a batch that has split: what landed, what was parked, and what is still
     /// being verified (with the round). Empty for a batch that never split.
     public static func splitBranches(_ b: Mason_V1_BatchLine) -> [SplitBranch] {
-        guard b.splitRound > 0 || !b.landed.isEmpty || !b.parked.isEmpty else { return [] }
-        let done = Set(b.landed).union(b.parked)
+        guard b.splitRound > 1 || !b.landed.isEmpty || !b.parked.isEmpty || !b.heldBack.isEmpty else { return [] }
+        let done = Set(b.landed).union(b.parked).union(b.heldBack)
         let rest = b.tasks.filter { !done.contains($0) }
         var out: [SplitBranch] = []
         if !b.landed.isEmpty { out.append(SplitBranch(label: "Landed", tasks: b.landed, kind: "landed")) }
         if !b.parked.isEmpty { out.append(SplitBranch(label: "Parked", tasks: b.parked, kind: "parked")) }
+        if !b.heldBack.isEmpty { out.append(SplitBranch(label: "Sent back", tasks: b.heldBack, kind: "held")) }
         if !rest.isEmpty && b.phase == "promoting" {
             // Past verifying: the rest are being pushed, not verified again.
             out.append(SplitBranch(label: "Pushing", tasks: rest, kind: "pushing"))
