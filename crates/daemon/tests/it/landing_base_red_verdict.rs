@@ -18,8 +18,9 @@ fn tiers(size: usize) -> String {
     )
 }
 
-/// The project's lint suite as MASON's own has it: judged by a pass pattern (`^$`) that a clean
-/// run, which prints no blank line, never matches. The landing lint tier judges by exit status;
+/// The project's lint suite as MASON's own was: judged by a pass pattern that a clean run, which
+/// prints `lint clean`, never matches. (The pattern cannot be `^$`: a definition whose
+/// `pass_regex` matches a blank line is invalid, so no task could be pinned to it.) The landing lint tier judges by exit status;
 /// run again as a suite, a clean lint read "proved nothing" and was red.
 const DEFINITION: &str = r#"schema = 1
 start = "develop"
@@ -44,7 +45,7 @@ level = "unit"
 [suite.lint]
 command = "sh lintcheck.sh"
 parser = "regex"
-pass_regex = '^$'
+pass_regex = '^lint passed$'
 fail_regex = '^error'
 min_tests = 1
 level = "landing"
