@@ -583,7 +583,7 @@ pub fn on_enter(d: &Arc<Daemon>, pid: ProjectId, task: TaskId) {
     }
 }
 
-fn count(d: &Daemon, p: &TestingPause) -> (usize, usize) {
+pub(crate) fn count(d: &Daemon, p: &TestingPause) -> (usize, usize) {
     let Ok(w) = d.world() else { return (0, 0) };
     let landed = p
         .tasks

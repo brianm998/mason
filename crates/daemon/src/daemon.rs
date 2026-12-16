@@ -374,6 +374,8 @@ impl Daemon {
             cpu,
             &accounts,
         )?;
+        // The runner units kept for landing, before anything is adopted or granted.
+        broker.set_landing_units(landing_units_of(projects.values()));
         // Lease ids carry this boot's number, so a client of an earlier daemon can neither
         // release nor collide with a lease of this one (decision 2570).
         let epoch = next_lease_epoch(&cfg.data_dir.join("lease-epoch"))?;
@@ -867,6 +869,8 @@ impl Daemon {
             crate::ssh_keys::recheck_credentials(p);
             crate::https_credentials::refresh_project(self, p);
         }
+        self.broker
+            .set_landing_units(landing_units_of(self.projects().values().copied()));
         self.poke();
         Ok(changed)
     }
@@ -908,6 +912,8 @@ impl Daemon {
         crate::ssh_keys::apply_registrations(&self.cfg.data_dir, self.projects().values().copied());
         crate::https_credentials::spawn_refresh(self);
         self.load_definition_of(pid, leaked);
+        self.broker
+            .set_landing_units(landing_units_of(self.projects().values().copied()));
         tracing::info!(project = name, "project registered while running");
         Ok((pid, true))
     }
@@ -1863,6 +1869,7 @@ impl Daemon {
 
     /// [`Daemon::next_admission`] and the account the provider proxy chose for it.
     pub fn admission(&self, w: &mason_engine::World) -> Option<(TaskId, String)> {
+        let in_flight = crate::file_hold::InFlightCache::default();
         // Accounts are separate: a full one holds back only its own projects.
         let free: std::collections::HashMap<&str, u32> = self
             .accounts
@@ -1922,7 +1929,7 @@ impl Daemon {
             .filter(|t| self.check_hold(w, t).is_none())
             // A task that changes the same files as one in testing, review or landing waits
             // for it to land (s398).
-            .filter(|t| self.file_hold(w, t).is_none())
+            .filter(|t| self.file_hold_with(w, t, &in_flight).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
             .filter(|t| self.in_flight_hold(w, t.project).is_none())
             // (A usage window that will not last, or too much context parked on checks, is
@@ -2423,4 +2430,13 @@ fn next_lease_epoch(path: &std::path::Path) -> Result<u64, String> {
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(next)
+}
+
+/// The `gha` units kept for landing: the largest `[remote_runs] landing_units` of the projects
+/// that name a repository (the runner pool is account-wide), else the default.
+fn landing_units_of<'a>(projects: impl Iterator<Item = &'a ProjectCfg>) -> u32 {
+    projects
+        .filter_map(|p| p.services.remote.as_ref().map(|r| r.landing_units))
+        .max()
+        .unwrap_or(crate::sched::DEFAULT_LANDING_UNITS)
 }

@@ -112,6 +112,8 @@ pub struct Ctx<'a> {
     pub graph_layout: String,
     /// The monitor's selected projects for the landing cards (empty: all).
     pub projects: Vec<String>,
+    /// Whether the viewer is the owner: the landing card offers a testing pause only to them.
+    pub viewer_owner: bool,
     /// The same waits as data, with the queue-held summary (s527).
     wait_view: std::sync::Arc<crate::waitview::WaitsView>,
     /// Tasks the owner made immune to testing (an open `tests:all` debt), read once per build.
@@ -312,6 +314,7 @@ impl<'a> Ctx<'a> {
             timeline_span_ms: 0,
             graph_layout: String::new(),
             projects: vec![],
+            viewer_owner: false,
             wait_view: d.broker.wait_view(),
             run_on: d
                 .store
@@ -2292,6 +2295,17 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// The one project a view is about: the subscription's `project`, else the only selected one.
+    fn single_project(&self, project: &str) -> String {
+        if !project.is_empty() {
+            project.to_string()
+        } else if self.projects.len() == 1 {
+            self.projects[0].clone()
+        } else {
+            String::new()
+        }
+    }
+
     pub fn landing(&self, project: &str) -> LandingView {
         let in_scope = |p: &str| {
             (project.is_empty() || p == project)
@@ -2746,6 +2760,7 @@ impl<'a> Ctx<'a> {
                 .cloned()
                 .collect();
             c.drain_hold = self.drain_hold(pid, v.drain_since_ms);
+            crate::testing_pause_view::fill_card(self, pid, c);
             c.freezes = v
                 .freezes
                 .iter()
@@ -3000,6 +3015,7 @@ impl<'a> Ctx<'a> {
             phases: timings,
             splits: split_tree(&rows),
             red_tests,
+            suite_runs: crate::batch_suite::read(&self.d.store, id),
             waiting_on,
             waiting_ms,
             members: line
@@ -3289,6 +3305,9 @@ impl<'a> Ctx<'a> {
             ViewKind::Home => Body::Home(self.home(project)),
             ViewKind::TaskDetail => Body::TaskDetail(self.task_detail(task)?),
             ViewKind::Landing => Body::Landing(self.landing(project)),
+            ViewKind::TestingPauseOptions => Body::TestingPauseOptions(
+                crate::testing_pause_view::options(self, self.single_project(project)),
+            ),
             ViewKind::Usage => Body::Usage(self.usage()),
             ViewKind::Editor => Body::Editor(self.editor(project, step)),
             ViewKind::CpuHistory => Body::CpuHistory(self.d.cpu_history(

@@ -440,8 +440,8 @@ fn counts_of(shards: u32, granted: Option<u32>) -> Option<(u32, u32)> {
 }
 
 /// Record one phase of a suite in this test step's run (#1587): what the owner reads in
-/// `task show` to see where a long step went. Recording only; a run with no task (a debt run, a
-/// landing batch) records nothing, and so does a phase that ended before it began.
+/// `task show` to see where a long step went. Batches keep waits and reruns alongside their
+/// host-specific run segments.
 fn note_phase(
     who: &Who,
     suite: &str,
@@ -450,7 +450,19 @@ fn note_phase(
     end_ms: u64,
     runners: Option<(u32, u32)>,
 ) {
-    let Some((task, run)) = who.task else { return };
+    let Some((task, run)) = who.task else {
+        if matches!(phase, "wait" | "rerun") && end_ms >= start_ms {
+            crate::batch_suite::segment(
+                &who.d.store,
+                &who.id_prefix,
+                suite,
+                phase,
+                end_ms - start_ms,
+                None,
+            );
+        }
+        return;
+    };
     if end_ms < start_ms || (phase == "wait" && end_ms == start_ms) {
         return;
     }
@@ -698,6 +710,7 @@ fn run_hosted(
 ) -> Result<Ran, String> {
     run_hosted_resuming(
         d, project, id, cmd, cwd, limit, log_dir, check, run, watch, th, env, None, place, cover,
+        None,
     )
 }
 
@@ -721,6 +734,7 @@ fn run_hosted_resuming(
     resume: Option<&str>,
     place: Option<(Option<TaskId>, &Suite)>,
     cover: &Cover,
+    batch_round: Option<&str>,
 ) -> Result<Ran, String> {
     use crate::hostloss as hl;
     let covered = cover.covered;
@@ -731,7 +745,17 @@ fn run_hosted_resuming(
     // Held until this function returns, so for the whole local run.
     let mut fallback: Option<crate::sched::Lease> = None;
     // A node returns the same `Ran` GitHub does (`run_on_node`, the multi-machine plan).
-    let exec = crate::remote::executor_for(d, project, crate::remote::Kind::Suite, place);
+    let exec = crate::remote::executor_observed(
+        d,
+        project,
+        crate::remote::Kind::Suite,
+        place,
+        |decision| {
+            if let Some((round, suite)) = batch_round.zip(watch) {
+                crate::batch_suite::placed(d, project, round, &suite.name, decision);
+            }
+        },
+    );
     // Why a node cannot be sent the run at all (not a loss that a wait mends).
     let mut refused: Option<String> = None;
     if exec.is_off_machine() {
@@ -3799,7 +3823,7 @@ fn run_on_base(
             None,
             who.thresholds(),
             who.env.clone(),
-            None,
+            base_run_place(who, suite),
             &who.cover,
         )
         .ok()?;
@@ -3825,6 +3849,131 @@ fn run_on_base(
         git::remove_worktree(c_repo, &wt);
     }
     outcome
+}
+
+/// Where a run of `suite` on the base goes: where the suite's own run goes (its `runs_on`, its
+/// `remote = false`, its device rules), never the project's default runner. With no place a
+/// base run of a Windows suite (`windows-check`) went to an Ubuntu runner, passed there, and
+/// the batch it was compared with was blamed for develop's own Windows break (batch #1619).
+fn base_run_place<'a>(who: &Who, suite: &'a Suite) -> Option<(Option<TaskId>, &'a Suite)> {
+    place_of_run(who.task.map(|(t, _)| t), suite)
+}
+
+/// The place of a run of `suite` owned by `task` (none for a landing batch or a debt): always
+/// the suite's own, never "no place", which sends the run to the project's default runner.
+fn place_of_run(task: Option<TaskId>, suite: &Suite) -> Option<(Option<TaskId>, &Suite)> {
+    Some((task, suite))
+}
+
+/// Is there no `scripts/exit/<id>.sh` at `base`? A git error that is not "no such path" is no
+/// answer, so the script counts as present and keeps today's reading.
+pub fn script_absent_at(c_repo: &Path, base: &str, id: &str) -> bool {
+    match git::run(
+        c_repo,
+        &["cat-file", "-e", &format!("{base}:scripts/exit/{id}.sh")],
+    ) {
+        Ok(_) => false,
+        Err(e) => e.code == Some(128) && !e.timed_out,
+    }
+}
+
+/// The tests red at the base that the ledger and the quarantine hold, for every suite of the
+/// definition, and the tests this batch's own readings found red at the base.
+fn known_red_names(
+    d: &Daemon,
+    def: &Definition,
+    report: Option<&crate::batch_red_tests::Report>,
+) -> Vec<String> {
+    let mut names: Vec<String> = vec![];
+    for s in &def.testing.suites {
+        names.extend(
+            crate::knownred::known_for(&d.store, &s.name)
+                .into_iter()
+                .map(|k| k.test),
+        );
+        names.extend(
+            d.store
+                .ledger_base_reds(&s.name, now_ms())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(t, _)| t),
+        );
+    }
+    if let Some(r) = report {
+        names.extend(
+            r.reds
+                .iter()
+                .filter(|t| t.base == "red" && t.outcome == "excused")
+                .map(|t| t.name.clone()),
+        );
+    }
+    names
+}
+
+/// What [`judge_absent_scripts`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AbsentJudgement {
+    /// The failing scripts that are not at the base.
+    pub absent: Vec<String>,
+    /// Those of them whose only failures are red at the base.
+    pub excused: Vec<String>,
+    /// The excused ones as base readings `(script, its error here)`, to add to the base's.
+    pub base_add: Vec<(String, String)>,
+    /// What to tell the reader, or empty.
+    pub note: String,
+}
+
+/// The failing exit scripts of `persistent` that `is_absent` says the base does not have, and
+/// which of those fail only on tests that `known` holds red at the base. `base_failing` is what
+/// the base run read as failing: a script it read is not judged again here.
+pub fn judge_absent_scripts(
+    persistent: &[String],
+    quarantined: &[String],
+    base_failing: &[(String, String)],
+    errors: &[(String, String)],
+    output: &str,
+    is_absent: &dyn Fn(&str) -> bool,
+    known: &dyn Fn(&str) -> bool,
+) -> AbsentJudgement {
+    let mut out = AbsentJudgement::default();
+    for t in persistent {
+        let id = exit_id(t);
+        if !is_script_id(id)
+            || quarantined.contains(t)
+            || base_failing.iter().any(|(n, _)| n == t)
+            || !is_absent(id)
+        {
+            continue;
+        }
+        out.absent.push(t.clone());
+        let Some(named) = new_script_known_red(output, t, known) else {
+            continue;
+        };
+        out.note.push_str(&format!(
+            " {id} is new in this change; its only failure is {}, red at the base.",
+            named.join(", ")
+        ));
+        let e = errors
+            .iter()
+            .find(|(n, _)| n == t)
+            .map_or(String::new(), |(_, e)| e.clone());
+        out.base_add.push((t.clone(), e));
+        out.excused.push(t.clone());
+    }
+    out
+}
+
+/// A new exit script's judgement by its own output: the cargo tests its block names as failing,
+/// when it names some and `known` holds every one of them (they fail at the base too, so the
+/// script's red is the base's). `None` when it names none, or one is not known red.
+pub fn new_script_known_red(
+    output: &str,
+    script: &str,
+    known: &dyn Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    let block = crate::net::script_block(output, script).join("\n");
+    let named = crate::rerun::failing_names(&block);
+    (!named.is_empty() && named.iter().all(|n| known(n))).then_some(named)
 }
 
 /// What develop says of the tests that stayed red on the task's tree.
@@ -4183,6 +4332,7 @@ fn run_suite_observed(
             resume.as_deref(),
             who.place(suite),
             &who.cover,
+            who.task.is_none().then_some(&who.id_prefix),
         ) {
             Ok(r) => r,
             Err(e) if host_error(d.is_shutting_down(), &e) == HostErr::Gone => {
@@ -4250,6 +4400,16 @@ fn run_suite_observed(
                 .saturating_sub(ran.ran_ms.unwrap_or(end.saturating_sub(hosted_from)))
                 .max(hosted_from);
             note_phase(who, &suite.name, "wait", hosted_from, began, None);
+            if who.task.is_none() {
+                crate::batch_suite::segment(
+                    &d.store,
+                    &who.id_prefix,
+                    &suite.name,
+                    "run",
+                    end.saturating_sub(began),
+                    Some(ran.ran_on.as_deref().unwrap_or("ran on this Mac")),
+                );
+            }
             let phase = if who.fail_first { "fail-first" } else { "run" };
             note_phase(
                 who,
@@ -4284,6 +4444,14 @@ fn run_suite_observed(
             Stop::No => {}
         }
         let j = judge_ran_with(suite, &ran, cwd, who.plugin_parser(suite).as_deref());
+        if who.task.is_none() && suite.narrowed && run_finished(&ran) {
+            crate::batch_suite::counted(
+                &d.store,
+                &who.id_prefix,
+                &suite.name,
+                j.results.executed(),
+            );
+        }
         if let Some(report) = report.as_deref_mut() {
             report_passes(report, suite, &j.results);
         }
@@ -4673,6 +4841,36 @@ fn run_suite_observed(
                 };
                 let checked_base = base.is_some();
                 let base = merge_ledger_red(base, &ledger_red, &errors);
+                // A script the member adds does not exist at the base, so the base run cannot
+                // have run it: that is "absent", not green. What it fails on that is red at the
+                // base is not the member's.
+                let mut absent: Vec<String> = vec![];
+                let mut absent_excused: Vec<String> = vec![];
+                let mut absent_note = String::new();
+                let base = if who.trust_base && is_exit_runner(suite) {
+                    let known = known_red_names(d, def, report.as_deref());
+                    let judged = judge_absent_scripts(
+                        &persistent,
+                        &quarantined,
+                        base.as_deref().unwrap_or(&[]),
+                        &errors,
+                        &j.output,
+                        &|id| script_absent_at(c_repo, &tree.base, id),
+                        &|n| known.iter().any(|k| k == n),
+                    );
+                    absent = judged.absent;
+                    absent_excused = judged.excused;
+                    absent_note = judged.note;
+                    if judged.base_add.is_empty() {
+                        base
+                    } else {
+                        let mut b = base.unwrap_or_default();
+                        b.extend(judged.base_add);
+                        Some(b)
+                    }
+                } else {
+                    base
+                };
                 let class = classify(&Inputs {
                     failing: failures,
                     output: &j.output,
@@ -4699,6 +4897,12 @@ fn run_suite_observed(
                         .collect(),
                     _ => vec![],
                 };
+                // A script that is not at the base is no base red of its own: it is not ledgered,
+                // and no fix task is filed for it.
+                let known_red: Vec<String> = known_red
+                    .into_iter()
+                    .filter(|t| !absent_excused.contains(t))
+                    .collect();
                 if let Some(report) = report.as_deref_mut() {
                     for (name, error) in &errors {
                         if !crate::exhausted::ran(name) {
@@ -4724,6 +4928,11 @@ fn run_suite_observed(
                         } else if known_red.contains(name) {
                             test.base = "red".into();
                             test.outcome = "excused".into();
+                        } else if absent.contains(name) {
+                            test.base = "absent".into();
+                            if absent_excused.contains(name) {
+                                test.outcome = "excused".into();
+                            }
                         } else if checked_base
                             && persistent.contains(name)
                             && !quarantined.contains(name)
@@ -4750,6 +4959,7 @@ fn run_suite_observed(
                     ran.ran_on.as_deref(),
                     &errors,
                 );
+                let fixes = format!("{fixes}{absent_note}");
                 match class {
                     RedClass::Environmental { signature, advice } => {
                         env_down(who, def, suite, cwd, dev.as_ref());
@@ -5615,7 +5825,8 @@ pub fn run_alone(
             }
         }
         let id = format!("{id_prefix}-n-{name}");
-        match run_tests_alone(
+        let rerun_start = now_ms();
+        let result = run_tests_alone(
             who,
             &suite,
             wt,
@@ -5624,7 +5835,9 @@ pub fn run_alone(
             serial,
             None,
             Some(&mut out.test_report),
-        ) {
+        );
+        note_phase(who, name, "rerun", rerun_start, now_ms(), None);
+        match result {
             Some(still) if still.is_empty() => out.notes.push(format!(
                 "{name}: {} failing test(s) green on their own",
                 tests.len()
@@ -6427,9 +6640,19 @@ pub fn narrow_for_batch_plus(
     extra: &[String],
     medians: Option<&std::collections::BTreeMap<String, u64>>,
 ) -> Result<(Suite, String, Vec<String>), String> {
-    narrow_for_batch_paths(def, suite, wt, base, extra, medians, None)
+    narrow_for_batch_paths(
+        def,
+        suite,
+        wt,
+        base,
+        extra,
+        medians,
+        None,
+        &mut String::new(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn narrow_for_batch_paths(
     def: &Definition,
     suite: &Suite,
@@ -6438,6 +6661,7 @@ pub(crate) fn narrow_for_batch_paths(
     extra: &[String],
     medians: Option<&std::collections::BTreeMap<String, u64>>,
     ordinary_paths: Option<&[String]>,
+    explanation: &mut String,
 ) -> Result<(Suite, String, Vec<String>), String> {
     let dc = suite
         .dev_command
@@ -6472,14 +6696,20 @@ pub(crate) fn narrow_for_batch_paths(
     let own_only = extra.is_empty()
         && crate::scope::wants_tests(dc)
         && crate::scope::only_new_own_files_since(wt, Some(base), &paths);
-    let mut n = match crate::scope::narrow_for(
+    let mut n = match crate::scope::narrow_noted(
         wt,
         &paths,
         crate::scope::wants_tests(dc),
         !own_only,
         &named,
     ) {
-        Ok(n) => n,
+        Ok((n, notes)) => {
+            *explanation = notes
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| format!("{} changed file(s), {}", all.len(), n.describe()));
+            n
+        }
         Err(why) if own_only && why == "no test target reads what changed" => {
             return Err(format!(
                 "{BATCH_NOT_RUN}{}: only new stage/exit files and client paths changed; not run at landing; the nightly full test runs it",
@@ -8419,7 +8649,7 @@ fn run_new_tests_at_base(
             None,
             who.thresholds(),
             who.env.clone(),
-            None,
+            base_run_place(who, suite),
             &who.cover,
         )
         .ok()?;
@@ -12166,12 +12396,16 @@ pub(crate) fn run_over(
         let suite = left_out.as_ref().unwrap_or(suite);
         // A suite placed on GitHub queues for its own runner units, as the batch, and may move
         // to a node while it waits. One already green for this tree, or skipped, waits for none.
+        let wait_from = now_ms();
         let runners =
             if (!who.fresh && proven(d, &tree, name)) || members.stop_running(d, name).is_some() {
                 None
             } else {
                 cover.runner_lease(d, &p.id, def, suite, members, &format!("batch {id_prefix}"))
             };
+        if runners.is_some() {
+            note_phase(&who, name, "wait", wait_from, now_ms(), None);
+        }
         let runners = match runners {
             Some(Ok((lease, pool))) => {
                 who.cover = who.cover.clone().with_runner_pool(pool);
@@ -13433,6 +13667,19 @@ mod reuse_tests {
         assert!(red_in_unit("tests::foo::bar", "foo"));
         assert!(red_in_unit("foo", "foo"));
         assert!(!red_in_unit("tests::baz", "foo"));
+    }
+
+    #[test]
+    fn a_base_run_is_placed_by_its_suite_so_a_windows_suite_is_not_read_on_ubuntu() {
+        // Batch #1619 (2026-12-15): the base run of `windows-check` was given no place, went to the
+        // default Ubuntu runner, read green, and the batch was blamed for develop's Windows break.
+        let mut suite = Suite::new("windows-check", "x", ParserKind::Regex);
+        suite.runs_on = Some("windows-2022".into());
+        for task in [None, Some(TaskId(7))] {
+            let (t, s) = place_of_run(task, &suite).expect("a base run always has a place");
+            assert_eq!(t, task);
+            assert_eq!(s.runs_on.as_deref(), Some("windows-2022"));
+        }
     }
 
     #[test]

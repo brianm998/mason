@@ -77,6 +77,9 @@ enum ViewKind {
   // Each selected task's state history over `Subscribe.timeline_span_ms`, for the timeline page.
   // `Subscribe.project` and `Subscribe.projects` pick the tasks.
   TIMELINE = 15;
+  // What a testing pause would cover for one project, per set kind (#2814); `Subscribe.project`
+  // (or the only selected project) picks it. Asked for only while the pause dialog is open.
+  TESTING_PAUSE_OPTIONS = 16;
 }
 
 // Which views to keep sending. Replaces any earlier subscription.
@@ -527,6 +530,7 @@ message View {
     TaskGraphView task_graph = 13;
     LandedView landed = 14;
     TimelineView timeline = 15;
+    TestingPauseOptionsView testing_pause_options = 16;
   }
 }
 
@@ -2178,6 +2182,69 @@ message ProjectLanding {
   // "not forming: held for the masond update (since 18:48)" while the drain holds this
   // project's batches, whatever else holds it; empty otherwise.
   string drain_hold = 14;
+  // The project's testing pause: the open one, else the latest (#2814). Absent: none ever.
+  TestingPauseState testing_pause = 15;
+  // True when a Testing pause button should be offered: none is on, the viewer is the owner and
+  // the queue looks stuck. `offer_reason` names the threshold that tripped, in words.
+  bool offer_testing_pause = 16;
+  string offer_reason = 17;
+}
+
+// A project's testing pause as the landing card shows it (#2814).
+message TestingPauseState {
+  bool active = 1;
+  // "landing" | "all"
+  string scope = 2;
+  // "waiting" | "waiting_and_testing" | "until_empty" | "list"
+  string set_kind = 3;
+  uint32 set_size = 4;
+  uint32 landed = 5;
+  // Tasks of the set still in flight.
+  uint32 left = 6;
+  uint64 started_at = 7;
+  uint64 expires_at = 8;
+  // The project's `max_size` for a batch (0: no cap).
+  uint32 batch_size = 9;
+  string started_by = 10;
+  // Why it was started, and how it ended when it is not active.
+  string reason = 11;
+  string end_reason = 12;
+}
+
+// What the testing pause dialog shows for one project (#2814).
+message TestingPauseOptionsView {
+  string project = 1;
+  // One per set kind, in the order the dialog lists them.
+  repeated TestingPauseOption options = 2;
+  // The median time of the project's last landed batches in ms, and how many were measured
+  // (0: none, so the median is 0).
+  uint64 median_batch_ms = 3;
+  uint32 batches_measured = 4;
+  // The median time of recent batches that landed on the fast track (lint and the build floor
+  // only), in ms; 0 when none of the recent batches was one.
+  uint64 fast_track_batch_ms = 5;
+  uint32 fast_track_measured = 6;
+  // The most hours a pause may last.
+  uint32 max_hours = 7;
+  // True when a pause is already on: the dialog offers to end it instead.
+  bool active = 8;
+}
+
+message TestingPauseOption {
+  // "waiting" | "waiting_and_testing" | "until_empty" | "list"
+  string set_kind = 1;
+  // The tasks that set holds now (for "list": the tasks it may be picked from).
+  uint32 task_count = 2;
+  // The important ones among them: urgent or high priority, and fixes of a red at the base.
+  repeated ImportantTask important = 3;
+}
+
+message ImportantTask {
+  uint64 task = 1;
+  string key = 2;
+  string title = 3;
+  // "urgent" | "high" | "fixes a red at the base" (joined with ", " when several).
+  string why = 4;
 }
 
 // A group of queued tasks that would form one batch (#1568). Built by the same rules as the
@@ -2297,6 +2364,8 @@ message BatchDetail {
   // #2657: every step entry of the batch, every round's, in the order they were entered.
   // Field 16, not 15: 15 is the resolver runs' field on develop (the task's own 15 collided).
   repeated BatchStep steps = 16;
+  // Why each suite ran whole or narrowed, where, and where its time went.
+  repeated BatchSuiteRun suite_runs = 17;
 }
 
 message ResolverRunDetail {
@@ -2307,6 +2376,22 @@ message ResolverRunDetail {
   uint64 ms = 4;
   // Resolved in parallel from the base alone, then merged in queue order.
   bool parallel = 5;
+}
+
+// One verification round of one suite, retained after the batch finishes.
+message BatchSuiteRun {
+  string suite = 1;
+  string round = 2;
+  string scope = 3;
+  string placed = 4;
+  repeated BatchSuiteSegment segments = 5;
+  string actual = 6;
+}
+
+message BatchSuiteSegment {
+  string phase = 1;
+  uint64 duration_ms = 2;
+  string host = 3;
 }
 
 message BatchMemberDetail {
