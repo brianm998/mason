@@ -110,26 +110,24 @@ final class HostsSnapshotTests: XCTestCase {
 
     private final class Frames { var section = CGRect.zero; var cards: [CGRect] = []; var below = CGRect.zero }
 
-    private struct SectionKey: PreferenceKey {
-        static var defaultValue: CGRect { .zero }
-        static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
-    }
-    private struct BelowKey: PreferenceKey {
-        static var defaultValue: CGRect { .zero }
-        static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+    private struct NamedFramesKey: PreferenceKey {
+        static var defaultValue: [String: CGRect] { [:] }
+        static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+            value.merge(nextValue()) { $1 }
+        }
     }
 
     private func measure(_ m: MonitorModel, width: CGFloat = 400) -> Frames {
         let f = Frames()
+        let space = HostCardFramesKey.space
         let v = VStack(alignment: .leading, spacing: 0) {
             HostsSection(model: m)
-                .background(GeometryReader { g in Color.clear.preference(key: SectionKey.self, value: g.frame(in: .named(HostCardFramesKey.space))) })
+                .background(GeometryReader { g in Color.clear.preference(key: NamedFramesKey.self, value: ["section": g.frame(in: .named(space))]) })
             Text("Compilation (all projects)")
-                .background(GeometryReader { g in Color.clear.preference(key: BelowKey.self, value: g.frame(in: .named(HostCardFramesKey.space))) })
+                .background(GeometryReader { g in Color.clear.preference(key: NamedFramesKey.self, value: ["below": g.frame(in: .named(space))]) })
         }
-        .coordinateSpace(name: HostCardFramesKey.space)
-        .onPreferenceChange(SectionKey.self) { f.section = $0 }
-        .onPreferenceChange(BelowKey.self) { f.below = $0 }
+        .coordinateSpace(name: space)
+        .onPreferenceChange(NamedFramesKey.self) { f.section = $0["section"] ?? .zero; f.below = $0["below"] ?? .zero }
         .onPreferenceChange(HostCardFramesKey.self) { f.cards = $0 }
         _ = render(v, name: "hosts-layout", width: width)
         return f
