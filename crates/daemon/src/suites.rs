@@ -3865,6 +3865,117 @@ fn place_of_run(task: Option<TaskId>, suite: &Suite) -> Option<(Option<TaskId>, 
     Some((task, suite))
 }
 
+/// Is there no `scripts/exit/<id>.sh` at `base`? A git error that is not "no such path" is no
+/// answer, so the script counts as present and keeps today's reading.
+pub fn script_absent_at(c_repo: &Path, base: &str, id: &str) -> bool {
+    match git::run(
+        c_repo,
+        &["cat-file", "-e", &format!("{base}:scripts/exit/{id}.sh")],
+    ) {
+        Ok(_) => false,
+        Err(e) => e.code == Some(128) && !e.timed_out,
+    }
+}
+
+/// The tests red at the base that the ledger and the quarantine hold, for every suite of the
+/// definition, and the tests this batch's own readings found red at the base.
+fn known_red_names(
+    d: &Daemon,
+    def: &Definition,
+    report: Option<&crate::batch_red_tests::Report>,
+) -> Vec<String> {
+    let mut names: Vec<String> = vec![];
+    for s in &def.testing.suites {
+        names.extend(
+            crate::knownred::known_for(&d.store, &s.name)
+                .into_iter()
+                .map(|k| k.test),
+        );
+        names.extend(
+            d.store
+                .ledger_base_reds(&s.name, now_ms())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(t, _)| t),
+        );
+    }
+    if let Some(r) = report {
+        names.extend(
+            r.reds
+                .iter()
+                .filter(|t| t.base == "red" && t.outcome == "excused")
+                .map(|t| t.name.clone()),
+        );
+    }
+    names
+}
+
+/// What [`judge_absent_scripts`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AbsentJudgement {
+    /// The failing scripts that are not at the base.
+    pub absent: Vec<String>,
+    /// Those of them whose only failures are red at the base.
+    pub excused: Vec<String>,
+    /// The excused ones as base readings `(script, its error here)`, to add to the base's.
+    pub base_add: Vec<(String, String)>,
+    /// What to tell the reader, or empty.
+    pub note: String,
+}
+
+/// The failing exit scripts of `persistent` that `is_absent` says the base does not have, and
+/// which of those fail only on tests that `known` holds red at the base. `base_failing` is what
+/// the base run read as failing: a script it read is not judged again here.
+pub fn judge_absent_scripts(
+    persistent: &[String],
+    quarantined: &[String],
+    base_failing: &[(String, String)],
+    errors: &[(String, String)],
+    output: &str,
+    is_absent: &dyn Fn(&str) -> bool,
+    known: &dyn Fn(&str) -> bool,
+) -> AbsentJudgement {
+    let mut out = AbsentJudgement::default();
+    for t in persistent {
+        let id = exit_id(t);
+        if !is_script_id(id)
+            || quarantined.contains(t)
+            || base_failing.iter().any(|(n, _)| n == t)
+            || !is_absent(id)
+        {
+            continue;
+        }
+        out.absent.push(t.clone());
+        let Some(named) = new_script_known_red(output, t, known) else {
+            continue;
+        };
+        out.note.push_str(&format!(
+            " {id} is new in this change; its only failure is {}, red at the base.",
+            named.join(", ")
+        ));
+        let e = errors
+            .iter()
+            .find(|(n, _)| n == t)
+            .map_or(String::new(), |(_, e)| e.clone());
+        out.base_add.push((t.clone(), e));
+        out.excused.push(t.clone());
+    }
+    out
+}
+
+/// A new exit script's judgement by its own output: the cargo tests its block names as failing,
+/// when it names some and `known` holds every one of them (they fail at the base too, so the
+/// script's red is the base's). `None` when it names none, or one is not known red.
+pub fn new_script_known_red(
+    output: &str,
+    script: &str,
+    known: &dyn Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    let block = crate::net::script_block(output, script).join("\n");
+    let named = crate::rerun::failing_names(&block);
+    (!named.is_empty() && named.iter().all(|n| known(n))).then_some(named)
+}
+
 /// What develop says of the tests that stayed red on the task's tree.
 enum AtBase {
     /// The tests that failed there, each with its first error (empty: they all passed).
@@ -4730,6 +4841,36 @@ fn run_suite_observed(
                 };
                 let checked_base = base.is_some();
                 let base = merge_ledger_red(base, &ledger_red, &errors);
+                // A script the member adds does not exist at the base, so the base run cannot
+                // have run it: that is "absent", not green. What it fails on that is red at the
+                // base is not the member's.
+                let mut absent: Vec<String> = vec![];
+                let mut absent_excused: Vec<String> = vec![];
+                let mut absent_note = String::new();
+                let base = if who.trust_base && is_exit_runner(suite) {
+                    let known = known_red_names(d, def, report.as_deref());
+                    let judged = judge_absent_scripts(
+                        &persistent,
+                        &quarantined,
+                        base.as_deref().unwrap_or(&[]),
+                        &errors,
+                        &j.output,
+                        &|id| script_absent_at(c_repo, &tree.base, id),
+                        &|n| known.iter().any(|k| k == n),
+                    );
+                    absent = judged.absent;
+                    absent_excused = judged.excused;
+                    absent_note = judged.note;
+                    if judged.base_add.is_empty() {
+                        base
+                    } else {
+                        let mut b = base.unwrap_or_default();
+                        b.extend(judged.base_add);
+                        Some(b)
+                    }
+                } else {
+                    base
+                };
                 let class = classify(&Inputs {
                     failing: failures,
                     output: &j.output,
@@ -4756,6 +4897,12 @@ fn run_suite_observed(
                         .collect(),
                     _ => vec![],
                 };
+                // A script that is not at the base is no base red of its own: it is not ledgered,
+                // and no fix task is filed for it.
+                let known_red: Vec<String> = known_red
+                    .into_iter()
+                    .filter(|t| !absent_excused.contains(t))
+                    .collect();
                 if let Some(report) = report.as_deref_mut() {
                     for (name, error) in &errors {
                         if !crate::exhausted::ran(name) {
@@ -4781,6 +4928,11 @@ fn run_suite_observed(
                         } else if known_red.contains(name) {
                             test.base = "red".into();
                             test.outcome = "excused".into();
+                        } else if absent.contains(name) {
+                            test.base = "absent".into();
+                            if absent_excused.contains(name) {
+                                test.outcome = "excused".into();
+                            }
                         } else if checked_base
                             && persistent.contains(name)
                             && !quarantined.contains(name)
@@ -4807,6 +4959,7 @@ fn run_suite_observed(
                     ran.ran_on.as_deref(),
                     &errors,
                 );
+                let fixes = format!("{fixes}{absent_note}");
                 match class {
                     RedClass::Environmental { signature, advice } => {
                         env_down(who, def, suite, cwd, dev.as_ref());

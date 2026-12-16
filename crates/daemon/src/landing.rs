@@ -12785,6 +12785,7 @@ impl Runner {
             diffs.push(crate::blame_author::MemberDiff {
                 id: t.id,
                 files: crate::blame_author::parse_diff(&text),
+                added: crate::blame_author::added_files(&text),
             });
         }
         let unreadable = std::cell::Cell::new(false);
