@@ -81,8 +81,57 @@ pub fn batch_lines(batch: &Value) -> Vec<String> {
     let runs: Vec<mason_protocol::BatchSuiteRun> =
         serde_json::from_value(batch["suite_runs"].clone()).unwrap_or_default();
     let mut lines = vec![];
+    // What each repair left, in full (s2959).
+    let fixes: Vec<mason_protocol::FixResult> =
+        serde_json::from_value(batch["fix_results"].clone()).unwrap_or_default();
+    for f in &fixes {
+        lines.push(format!(
+            "repair round {} attempt {}: {} commit {} files [{}]",
+            f.round,
+            f.attempt,
+            f.outcome,
+            f.commit,
+            f.files.join(", ")
+        ));
+        if !f.summary.is_empty() {
+            lines.push(format!("  summary: {}", f.summary));
+        }
+    }
+    let rungs: Vec<mason_protocol::RungDetail> =
+        serde_json::from_value(batch["rungs"].clone()).unwrap_or_default();
+    for r in &rungs {
+        let members = if r.members.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " of {}",
+                r.members
+                    .iter()
+                    .map(|m| format!("#{m}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        lines.push(format!(
+            "round {} rung {}{members}: {}",
+            r.round, r.name, r.verdict
+        ));
+    }
     for run in runs {
-        lines.push(format!("{} ({}): {}", run.suite, run.round, run.actual));
+        let result = if run.result.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", run.result)
+        };
+        let runner = if run.runner.is_empty() {
+            String::new()
+        } else {
+            format!(" [runner {}]", run.runner)
+        };
+        lines.push(format!(
+            "{} ({}): {}{runner}{result}",
+            run.suite, run.round, run.actual
+        ));
         if !run.scope.is_empty() {
             lines.push(format!("  scope: {}", run.scope));
         }

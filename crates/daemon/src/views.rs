@@ -2497,6 +2497,15 @@ impl<'a> Ctx<'a> {
             pr_url,
             current_step,
             steps: step_lines(&views, &entries),
+            fix_line: String::new(),
+            rung_line: String::new(),
+        };
+        let line = {
+            let mut line = line;
+            let (_, fixes, live, rungs) = self.fix_view(&b);
+            line.fix_line = crate::fixvisible::fix_line(live.as_ref(), &fixes);
+            line.rung_line = crate::fixvisible::rung_line(&rungs, &fixes);
+            line
         };
         if open {
             crate::github_links::check_batch(&base, &line);
@@ -2905,6 +2914,39 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// What the owner sees of a batch's repair (s2959): the suite runs, the repair results, the
+    /// live session (a conflict resolver's is kept per project, so it shows on the project's open
+    /// batch) and every rung with its runs.
+    fn fix_view(
+        &self,
+        b: &mason_store::BatchRow,
+    ) -> (
+        Vec<BatchSuiteRun>,
+        Vec<FixResult>,
+        Option<FixLive>,
+        Vec<RungDetail>,
+    ) {
+        let data = &self.d.cfg.data_dir;
+        let runs = crate::batch_suite::read(&self.d.store, b.id);
+        let fixes = crate::fixvisible::results(data, b.id);
+        let live = if b.finished_at.is_some() {
+            None
+        } else {
+            crate::fixvisible::live(data, &format!("b{}", b.id), self.now)
+                .or_else(|| crate::fixvisible::live(data, &format!("p{}", b.project), self.now))
+        };
+        let splits: Vec<(u32, Vec<u64>)> = self
+            .d
+            .store
+            .batch_splits(b.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.round as u32, r.tasks))
+            .collect();
+        let rungs = crate::fixvisible::rungs(b.id, &runs, &fixes, &splits);
+        (runs, fixes, live, rungs)
+    }
+
     /// Everything known about one batch.
     pub fn batch_detail(&self, id: u64) -> BatchDetail {
         let Ok(Some(b)) = self.d.store.batch(id) else {
@@ -2971,7 +3013,11 @@ impl<'a> Ctx<'a> {
                 parallel: r.parallel,
             })
             .collect();
+        let (_, fix_results, fix_live, rungs) = self.fix_view(&b);
         BatchDetail {
+            fix_live,
+            fix_results,
+            rungs,
             resolver_runs,
             started_ms: b.at,
             finished_ms: b.finished_at.unwrap_or(0),
