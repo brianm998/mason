@@ -1666,6 +1666,7 @@ mod tests {
             expected: &|_| Some(2057),
             whole: &|_| Some(6207),
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         })
@@ -2099,7 +2100,7 @@ mod tests {
         let act = lint_activity(&lint_progress(&clippy_log()).unwrap());
         assert_eq!(act, "step 6 of 7 (clippy), 120 of 253 crates");
         let lint = vec![("b9-r1-lint-lint".to_string(), act.clone())];
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[],
             runs: &[run.clone()],
@@ -2116,7 +2117,7 @@ mod tests {
         assert_eq!(live.suites[0].activity, act);
         assert_eq!(count_text(&live.suites[0]), "");
         assert_eq!(line(&live.suites[0]), format!("lint on marmot, {act}"));
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: 0,
             records: &[],
             runs: &[run],
