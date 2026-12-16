@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Optional OS sandboxing for an agent CLI (Part 6): macOS `sandbox-exec` and
-//! Linux `bubblewrap`. Both let the agent read the machine as before but write
-//! only inside its worktree and MASON's state directory (and scratch space), so a
-//! runaway agent cannot change the owner's other files. The network stays on
+//! Linux `bubblewrap`. Both let the agent write only inside its worktree and
+//! MASON's state directory (and scratch space), so a runaway agent cannot change
+//! the owner's other files. Reading is open as before, except for the paths in
+//! [`SandboxPolicy::deny_read`] (the owner's credentials, MASON's data and
+//! configuration, other projects' checkouts: see [`default_deny`]) less the
+//! carve-outs in [`SandboxPolicy::allow_read`] (the step's own paths, see
+//! [`step_carve_outs`]). The lists are empty unless a caller fills them: nothing
+//! does yet, so today's sandbox is still write-only (s2923). The network stays on
 //! (the agent has to reach its provider) unless the project asks for the
 //! allowlist (s1413): then `sandbox-exec` lets the agent reach only MASON's
 //! loopback proxy ([`crate::egress`]) and the step contract's socket.
@@ -65,7 +70,7 @@ const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http
 /// Emptied, so that nothing goes around the proxy (a direct connection fails).
 const NO_PROXY_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SandboxPolicy {
     pub kind: SandboxKind,
     pub worktree: PathBuf,
@@ -74,6 +79,61 @@ pub struct SandboxPolicy {
     /// the home directory). Only paths that exist are bound.
     pub extra: Vec<PathBuf>,
     pub network: NetworkPolicy,
+    /// Paths (a tree each) the command may not read. Empty: the machine is readable.
+    pub deny_read: Vec<PathBuf>,
+    /// Paths inside a denied tree that may be read after all (the step's own).
+    pub allow_read: Vec<PathBuf>,
+}
+
+/// What a command must never read: the owner's credential stores, MASON's data and
+/// configuration directories and every other registered project's checkout.
+/// Pure: the caller names the directories.
+pub fn default_deny(
+    home: &Path,
+    data_dir: &Path,
+    config_dir: &Path,
+    other_checkouts: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = [
+        ".ssh",
+        ".config/gh",
+        ".aws",
+        ".gnupg",
+        "Library/Keychains",
+        ".netrc",
+        ".git-credentials",
+    ]
+    .iter()
+    .map(|r| home.join(r))
+    .collect();
+    v.push(data_dir.to_path_buf());
+    v.push(config_dir.to_path_buf());
+    v.extend(other_checkouts.iter().cloned());
+    v
+}
+
+/// What stays readable inside the denied trees: the step's own worktree, contract
+/// socket, session directory and task cache, the project's main `.git`, and the
+/// `mason` binary the hook guards run.
+pub fn step_carve_outs(
+    worktree: &Path,
+    socket: &Path,
+    session_dir: &Path,
+    task_cache: &Path,
+    main_git: &Path,
+    hook_bin: &Path,
+) -> Vec<PathBuf> {
+    [
+        worktree,
+        socket,
+        session_dir,
+        task_cache,
+        main_git,
+        hook_bin,
+    ]
+    .iter()
+    .map(|p| p.to_path_buf())
+    .collect()
 }
 
 /// Is the sandbox's binary on `PATH`?
@@ -97,6 +157,8 @@ impl SandboxPolicy {
             state_dir: canon(state_dir),
             extra: vec![],
             network: NetworkPolicy::Open,
+            deny_read: vec![],
+            allow_read: vec![],
         }
     }
 }
@@ -127,6 +189,13 @@ pub fn sandbox_exec_profile(p: &SandboxPolicy) -> Result<String, String> {
         s.push_str(&format!("  {}\n", sbpl(Path::new(scratch))?));
     }
     s.push_str(")\n");
+    // Later rules win: every denial first, then the carve-outs inside them.
+    for path in &p.deny_read {
+        s.push_str(&format!("(deny file-read* {})\n", sbpl(path)?));
+    }
+    for path in &p.allow_read {
+        s.push_str(&format!("(allow file-read* {})\n", sbpl(path)?));
+    }
     match &p.network {
         NetworkPolicy::Open => {}
         NetworkPolicy::Proxy { port, sockets } => {
@@ -166,6 +235,26 @@ pub fn bwrap_args(p: &SandboxPolicy) -> Vec<String> {
     ]
     .map(String::from)
     .to_vec();
+    // A denied directory is hidden under an empty tmpfs, a denied file under /dev/null; the
+    // carve-outs are then bound back, before the writable binds.
+    for d in p.deny_read.iter().filter(|d| d.exists()) {
+        if d.is_dir() {
+            a.extend(["--tmpfs".into(), d.display().to_string()]);
+        } else {
+            a.extend([
+                "--ro-bind".into(),
+                "/dev/null".into(),
+                d.display().to_string(),
+            ]);
+        }
+    }
+    for d in p.allow_read.iter().filter(|d| d.exists()) {
+        a.extend([
+            "--ro-bind".into(),
+            d.display().to_string(),
+            d.display().to_string(),
+        ]);
+    }
     let extra: Vec<String> = p
         .extra
         .iter()
@@ -181,20 +270,52 @@ pub fn bwrap_args(p: &SandboxPolicy) -> Vec<String> {
     a
 }
 
-/// `cmd` run under the sandbox. `SandboxKind::None` returns it unchanged. Under
-/// an allowlist its environment points at the proxy; a sandbox that cannot
-/// enforce the allowlist is an error.
-pub fn wrap(mut cmd: AgentCommand, p: &SandboxPolicy) -> Result<AgentCommand, String> {
+/// The sandbox's own argv, to be followed by the program; `None` for [`SandboxKind::None`].
+/// An allowlist the sandbox cannot enforce is an error.
+fn prefix(p: &SandboxPolicy) -> Result<Option<Vec<String>>, String> {
     match &p.network {
         NetworkPolicy::Open => {}
         NetworkPolicy::Unavailable(why) => return Err(why.clone()),
-        NetworkPolicy::Proxy { port, .. } => {
+        NetworkPolicy::Proxy { .. } => {
             if p.kind != SandboxKind::SandboxExec {
                 return Err(format!(
                     "`network = \"allowlist\"` is enforced only by sandbox-exec, not by {:?}",
                     p.kind
                 ));
             }
+        }
+    }
+    Ok(match p.kind {
+        SandboxKind::None => None,
+        SandboxKind::SandboxExec => Some(vec![
+            "sandbox-exec".to_string(),
+            "-p".to_string(),
+            sandbox_exec_profile(p)?,
+        ]),
+        SandboxKind::Bubblewrap => {
+            let mut v = vec!["bwrap".to_string()];
+            v.extend(bwrap_args(p));
+            Some(v)
+        }
+    })
+}
+
+/// `argv` run under the sandbox (the daemon's own commands: checks, suites, scripts).
+/// `SandboxKind::None` returns it unchanged.
+pub fn wrap_argv(argv: Vec<String>, p: &SandboxPolicy) -> Result<Vec<String>, String> {
+    let Some(mut v) = prefix(p)? else {
+        return Ok(argv);
+    };
+    v.extend(argv);
+    Ok(v)
+}
+
+/// `cmd` run under the sandbox. `SandboxKind::None` returns it unchanged. Under
+/// an allowlist its environment points at the proxy; a sandbox that cannot
+/// enforce the allowlist is an error.
+pub fn wrap(mut cmd: AgentCommand, p: &SandboxPolicy) -> Result<AgentCommand, String> {
+    if let NetworkPolicy::Proxy { port, .. } = &p.network {
+        if p.kind == SandboxKind::SandboxExec {
             cmd.env.retain(|(k, _)| {
                 !PROXY_VARS.contains(&k.as_str()) && !NO_PROXY_VARS.contains(&k.as_str())
             });
@@ -205,20 +326,17 @@ pub fn wrap(mut cmd: AgentCommand, p: &SandboxPolicy) -> Result<AgentCommand, St
                 .extend(NO_PROXY_VARS.map(|k| (k.to_string(), String::new())));
         }
     }
-    let program = cmd.program.display().to_string();
-    let (wrapper, mut args) = match p.kind {
-        SandboxKind::None => return Ok(cmd),
-        SandboxKind::SandboxExec => (
-            "sandbox-exec",
-            vec!["-p".to_string(), sandbox_exec_profile(p)?],
-        ),
-        SandboxKind::Bubblewrap => ("bwrap", bwrap_args(p)),
-    };
-    args.push(program);
-    args.extend(cmd.args.iter().cloned());
+    let mut argv = vec![cmd.program.display().to_string()];
+    argv.extend(cmd.args.iter().cloned());
+    let w = wrap_argv(argv, p)?;
+    if p.kind == SandboxKind::None {
+        return Ok(cmd);
+    }
+    let mut it = w.into_iter();
+    let program = PathBuf::from(it.next().unwrap_or_default());
     Ok(AgentCommand {
-        program: PathBuf::from(wrapper),
-        args,
+        program,
+        args: it.collect(),
         ..cmd
     })
 }

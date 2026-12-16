@@ -31,6 +31,9 @@ pub struct Resolvers {
     /// Tab-separated tables with a header line and rows sorted by their first column
     /// (`docs/exit-scripts/census.tsv`).
     pub sorted_rows: Vec<String>,
+    /// Module lists that a task may replace with a list generated from the directory
+    /// (`crates/daemon/src/lib.rs`): see [`generated_list`].
+    pub generated_lists: Vec<String>,
 }
 
 impl Resolvers {
@@ -39,6 +42,7 @@ impl Resolvers {
             && self.sorted_lines.is_empty()
             && self.append_lines.is_empty()
             && self.sorted_rows.is_empty()
+            && self.generated_lists.is_empty()
     }
 }
 
@@ -217,6 +221,117 @@ pub fn keeps_added(base: &str, ours: &str, theirs: &str, merged: &str) -> bool {
         .all(|l| have.contains(l))
 }
 
+/// The module name of a `mod x;` / `pub mod x;` line (not a comment), if it is one.
+fn mod_name(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if t.starts_with("//") {
+        return None;
+    }
+    let t = t.strip_prefix("pub ").unwrap_or(t);
+    let t = t.strip_prefix("pub(crate) ").unwrap_or(t);
+    let n = t.strip_prefix("mod ")?.strip_suffix(';')?.trim();
+    (!n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(n)
+}
+
+/// A list built from the directory: no module line of its own, and an `include!(` or a
+/// `name!();` call in its place.
+fn is_generated(text: &str) -> bool {
+    !text.lines().any(|l| mod_name(l).is_some())
+        && text.lines().any(|l| {
+            let t = l.trim();
+            !t.starts_with("//") && (t.contains("include!(") || t.ends_with("!();"))
+        })
+}
+
+/// Merge a hand-kept module list with a generated one: of `ours` and `theirs` exactly one is
+/// generated (see [`is_generated`]); the result is its text, provided the other side's changes
+/// since `base` are only added or removed `mod` lines (no attribute above one), every added
+/// module's file (`x.rs` or `x/mod.rs`, found by `exists`) is there, and every removed one's is
+/// not. `None` otherwise, and when both or neither side is generated.
+pub fn generated_list(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let (generated, list) = match (is_generated(ours), is_generated(theirs)) {
+        (true, false) => (ours, theirs),
+        (false, true) => (theirs, ours),
+        _ => return None,
+    };
+    let (b, l) = (lines(base), lines(list));
+    let has = |n: &str| exists(&format!("{n}.rs")) || exists(&format!("{n}/mod.rs"));
+    for (i, line) in l.iter().enumerate() {
+        if !b.contains(line) {
+            let n = mod_name(line)?;
+            if i > 0 && is_attr(l[i - 1]) || !has(n) {
+                return None;
+            }
+        }
+    }
+    for (i, line) in b.iter().enumerate() {
+        if !l.contains(line) {
+            let n = mod_name(line)?;
+            if i > 0 && is_attr(b[i - 1]) || has(n) {
+                return None;
+            }
+        }
+    }
+    Some(generated.to_string())
+}
+
+/// Is this file a generated module root: it includes a file generated at build time
+/// (`include!(concat!(env!("OUT_DIR"), ...))`) or calls a macro named `*mods` / `*modules`
+/// (`daemon_mods!();`) instead of listing `mod x;` lines?
+pub fn generated_root(text: &str) -> bool {
+    text.lines().map(str::trim).any(|l| {
+        if l.starts_with("include!(concat!(env!(\"OUT_DIR\")") {
+            return true;
+        }
+        l.strip_suffix("!();").is_some_and(|name| {
+            !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && (name.ends_with("mods") || name.ends_with("modules"))
+        })
+    })
+}
+
+/// The name in a `mod x;` or `pub mod x;` line.
+pub fn module_name(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let t = t.strip_prefix("pub ").unwrap_or(t).trim_start();
+    let n = t.strip_prefix("mod ")?.strip_suffix(';')?.trim();
+    (!n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(n)
+}
+
+/// Has module `name` its file: `name.rs` or `name/mod.rs`? `has` answers for a path relative
+/// to the root's directory.
+pub fn module_file(name: &str, has: &dyn Fn(&str) -> bool) -> bool {
+    has(&format!("{name}.rs")) || has(&format!("{name}/mod.rs"))
+}
+
+/// A task replaced a sorted list with a generated root while the other side only added
+/// `mod x;` lines: the generated side wins when each added module has its file (`has`). `None`
+/// unless exactly one side is generated and every line the other side added is such a line.
+pub fn generated_side(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    has: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let (generated, other) = match (generated_root(ours), generated_root(theirs)) {
+        (true, false) => (ours, theirs),
+        (false, true) => (theirs, ours),
+        _ => return None,
+    };
+    let was: std::collections::HashSet<&str> = base.lines().collect();
+    other
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !was.contains(l))
+        .all(|l| module_name(l).is_some_and(|n| module_file(n, has)))
+        .then(|| generated.to_string())
+}
+
 fn stage(wt: &Path, n: u8, path: &str) -> Option<String> {
     let mut cmd = git::command_in(wt);
     cmd.args(["show", &format!(":{n}:{path}")]).current_dir(wt);
@@ -231,6 +346,53 @@ fn matches(globs: &[String], f: &str) -> bool {
     globs.iter().any(|g| glob_match(g, f))
 }
 
+fn has_include(s: &str) -> bool {
+    s.lines().any(|l| l.trim().ends_with("!();"))
+}
+
+/// A module root one side turned into a generated include (`daemon_mods!();`) while the other
+/// side only added `mod`/`pub mod` lines: the include loads every module file on disk, so the
+/// generated side is the merge when each added line names an existing `<dir>/<name>.rs` or
+/// `<dir>/<name>/mod.rs` (`exists` takes a path relative to the repository root). `None` for
+/// any other change, or a file not named in `sorted_lines`.
+pub fn generated_root_side(
+    r: &Resolvers,
+    path: &str,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    if !matches(&r.sorted_lines, path) {
+        return None;
+    }
+    let (generated, other) = match (has_include(ours), has_include(theirs)) {
+        (true, false) => (ours, theirs),
+        (false, true) => (theirs, ours),
+        _ => return None,
+    };
+    let b = lines(base);
+    let o = lines(other);
+    if !b.iter().all(|l| o.contains(l)) {
+        return None;
+    }
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let at = |n: &str| {
+        if dir.is_empty() {
+            n.to_string()
+        } else {
+            format!("{dir}/{n}")
+        }
+    };
+    for l in o.iter().filter(|l| !b.contains(l)) {
+        let n = mod_name(l)?;
+        if !(exists(&at(&format!("{n}.rs"))) || exists(&at(&format!("{n}/mod.rs")))) {
+            return None;
+        }
+    }
+    Some(generated.to_string())
+}
+
 /// The merged text of one conflicted file, by the resolver that names it.
 pub fn merge_file(
     r: &Resolvers,
@@ -239,6 +401,7 @@ pub fn merge_file(
     ours: &str,
     theirs: &str,
     side: BaseSide,
+    exists: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     let (b_first, b_second) = match side {
         BaseSide::Ours => (ours, theirs),
@@ -247,6 +410,10 @@ pub fn merge_file(
     if matches(&r.sorted_rows, path) {
         // A row both sides changed keeps the task's: the other is regenerated, not lost.
         return sorted_rows(base, ours, theirs, side == BaseSide::Theirs);
+    }
+    if matches(&r.generated_lists, path) && (is_generated(ours) || is_generated(theirs)) {
+        // The existence check replaces `keeps_added`: the task's `mod` line is dropped on purpose.
+        return generated_list(base, ours, theirs, exists);
     }
     let merged = if matches(&r.migrations, path) || matches(&r.append_lines, path) {
         append_both(base, b_first, b_second)?
@@ -266,7 +433,9 @@ pub fn resolve_known(wt: &Path, r: &Resolvers, files: &str, side: BaseSide) -> V
         let done = (|| {
             let (ours, theirs) = (stage(wt, 2, f)?, stage(wt, 3, f)?);
             let base = stage(wt, 1, f).unwrap_or_default();
-            let m = merge_file(r, f, &base, &ours, &theirs, side)?;
+            let dir = wt.join(Path::new(f).parent().unwrap_or_else(|| Path::new("")));
+            let exists = |p: &str| dir.join(p).exists();
+            let m = merge_file(r, f, &base, &ours, &theirs, side, &exists)?;
             std::fs::write(wt.join(f), m).ok()?;
             git::run(wt, &["add", "--", f]).ok()
         })();
@@ -323,6 +492,102 @@ mod tests {
 
     const H: &str = "script\tclass\n";
 
+    fn sl() -> Resolvers {
+        Resolvers {
+            sorted_lines: vec!["crates/daemon/src/lib.rs".into()],
+            ..Default::default()
+        }
+    }
+    const LIB: &str = "crates/daemon/src/lib.rs";
+    const SIDE_BASE: &str = "mod a;\nmod b;\n";
+    const SIDE_GEN: &str = "daemon_mods!();\n";
+
+    #[test]
+    fn generated_root_takes_the_include_side() {
+        let other = "mod a;\nmod b;\nmod fixagent;\npub mod d;\n";
+        let ex =
+            |p: &str| p == "crates/daemon/src/fixagent.rs" || p == "crates/daemon/src/d/mod.rs";
+        assert_eq!(
+            generated_root_side(&sl(), LIB, SIDE_BASE, SIDE_GEN, other, &ex),
+            Some(SIDE_GEN.into())
+        );
+        assert_eq!(
+            generated_root_side(&sl(), LIB, SIDE_BASE, other, SIDE_GEN, &ex),
+            Some(SIDE_GEN.into())
+        );
+    }
+
+    #[test]
+    fn generated_root_refuses_a_mod_without_a_file() {
+        let other = "mod a;\nmod b;\nmod missing;\n";
+        assert_eq!(
+            generated_root_side(&sl(), LIB, SIDE_BASE, SIDE_GEN, other, &|_| false),
+            None
+        );
+    }
+
+    #[test]
+    fn generated_root_refuses_other_edits() {
+        let all = |_: &str| true;
+        let extra = "mod a;\nmod b;\nfn x() {}\n";
+        assert_eq!(
+            generated_root_side(&sl(), LIB, SIDE_BASE, SIDE_GEN, extra, &all),
+            None
+        );
+        let removed = "mod a;\nmod c;\n";
+        assert_eq!(
+            generated_root_side(&sl(), LIB, SIDE_BASE, SIDE_GEN, removed, &all),
+            None
+        );
+    }
+
+    #[test]
+    fn generated_root_only_for_sorted_lines() {
+        let other = "mod a;\nmod b;\nmod c;\n";
+        assert_eq!(
+            generated_root_side(
+                &Resolvers::default(),
+                LIB,
+                SIDE_BASE,
+                SIDE_GEN,
+                other,
+                &|_| true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn generated_root_is_recognised() {
+        assert!(generated_root(
+            "include!(concat!(env!(\"OUT_DIR\"), \"/mods.rs\"));\n"
+        ));
+        assert!(generated_root("pub fn x() {}\ndaemon_mods!();\n"));
+        assert!(generated_root("it_modules!();\n"));
+        assert!(!generated_root("mod a;\nmod b;\n"));
+        assert!(!generated_root("println!();\n"));
+    }
+
+    #[test]
+    fn a_generated_root_takes_the_generated_side() {
+        let base = "mod a;\nmod b;\n";
+        let gen = "daemon_mods!();\n";
+        let added = "mod a;\nmod b;\nmod c;\n";
+        let has = |p: &str| p == "c.rs" || p == "d/mod.rs";
+        assert_eq!(generated_side(base, gen, added, &has).as_deref(), Some(gen));
+        assert_eq!(generated_side(base, added, gen, &has).as_deref(), Some(gen));
+        let dir = "mod a;\nmod b;\nmod d;\n";
+        assert_eq!(generated_side(base, gen, dir, &has).as_deref(), Some(gen));
+        // A module without a file, or any other added line, is refused.
+        let missing = "mod a;\nmod b;\nmod e;\n";
+        assert_eq!(generated_side(base, gen, missing, &has), None);
+        let other = "mod a;\nmod b;\nfn x() {}\n";
+        assert_eq!(generated_side(base, gen, other, &has), None);
+        // Neither or both generated: left to the resolvers.
+        assert_eq!(generated_side(base, added, base, &has), None);
+        assert_eq!(generated_side(base, gen, gen, &has), None);
+    }
+
     #[test]
     fn census_rows_from_two_branches_merge_under_one_header() {
         let base = format!("{H}s1.sh\ta\ns9.sh\ta\n");
@@ -368,12 +633,18 @@ mod tests {
         };
         // Folding the base into the branch: stage 2 is the branch, stage 3 the base.
         assert_eq!(
-            merge_file(&r, "m.rs", base, branch, develop, BaseSide::Theirs).as_deref(),
+            merge_file(&r, "m.rs", base, branch, develop, BaseSide::Theirs, &|_| {
+                false
+            })
+            .as_deref(),
             Some(want)
         );
         // Merging the branch into the base: the other way round, the same result.
         assert_eq!(
-            merge_file(&r, "m.rs", base, develop, branch, BaseSide::Ours).as_deref(),
+            merge_file(&r, "m.rs", base, develop, branch, BaseSide::Ours, &|_| {
+                false
+            })
+            .as_deref(),
             Some(want)
         );
     }
@@ -392,6 +663,7 @@ mod tests {
             "# head\nh1\nh2\nmine\n",
             "# head\nh1\nh2\ndev\n",
             BaseSide::Theirs,
+            &|_| false,
         );
         assert_eq!(m.as_deref(), Some("# head\nh1\nh2\ndev\nmine\n"));
     }
@@ -476,11 +748,88 @@ mod tests {
         assert!(!keeps_added("a\n", "a\nx\n", "a\ny\n", "a\nx\n"));
     }
 
+    fn files(set: &'static [&'static str]) -> impl Fn(&str) -> bool {
+        move |p| set.contains(&p)
+    }
+
+    const BASE: &str = "mod a;\nmod d;\n\nfn f() {}\n";
+    const GEN: &str = "include!(concat!(env!(\"OUT_DIR\"), \"/m.rs\"));\nm!();\n\nfn f() {}\n";
+
+    #[test]
+    fn a_generated_list_replaces_a_task_added_mod_line() {
+        let task = "mod a;\nmod d;\nmod landing_fix_rung;\n\nfn f() {}\n";
+        let ex = files(&["landing_fix_rung.rs"]);
+        assert_eq!(generated_list(BASE, task, GEN, &ex).as_deref(), Some(GEN));
+        assert_eq!(generated_list(BASE, GEN, task, &ex).as_deref(), Some(GEN));
+        let pubb = "pub mod a;\npub mod d;\npub mod z;\n\nfn f() {}\n";
+        let pbase = "pub mod a;\npub mod d;\n\nfn f() {}\n";
+        assert_eq!(
+            generated_list(pbase, pubb, GEN, &files(&["z.rs"])).as_deref(),
+            Some(GEN)
+        );
+        assert_eq!(generated_list(BASE, task, GEN, &files(&[])), None);
+        assert_eq!(
+            generated_list(BASE, task, GEN, &files(&["landing_fix_rung/mod.rs"])).as_deref(),
+            Some(GEN)
+        );
+    }
+
+    #[test]
+    fn a_generated_list_checks_removed_modules_and_other_edits() {
+        let task = "mod a;\n\nfn f() {}\n";
+        assert_eq!(
+            generated_list(BASE, task, GEN, &files(&["a.rs"])).as_deref(),
+            Some(GEN)
+        );
+        assert_eq!(
+            generated_list(BASE, task, GEN, &files(&["a.rs", "d.rs"])),
+            None
+        );
+        let cfg = "mod a;\nmod d;\n#[cfg(unix)]\nmod x;\n\nfn f() {}\n";
+        assert_eq!(generated_list(BASE, cfg, GEN, &files(&["x.rs"])), None);
+        let other = "mod a;\nmod d;\n\nfn g() {}\n";
+        assert_eq!(generated_list(BASE, other, GEN, &files(&[])), None);
+        let gen2 = "m2!();\n";
+        assert_eq!(generated_list(BASE, GEN, gen2, &files(&[])), None);
+    }
+
+    #[test]
+    fn neither_side_generated_falls_back_to_the_sorted_lines() {
+        let r = Resolvers {
+            sorted_lines: vec!["lib.rs".into()],
+            generated_lists: vec!["lib.rs".into()],
+            ..Default::default()
+        };
+        let (b, o, t) = (
+            "mod a;\nmod d;\n",
+            "mod a;\nmod b;\nmod d;\n",
+            "mod a;\nmod c;\nmod d;\n",
+        );
+        assert_eq!(
+            merge_file(&r, "lib.rs", b, o, t, BaseSide::Ours, &|_| false),
+            Some("mod a;\nmod b;\nmod c;\nmod d;\n".into())
+        );
+        assert_eq!(
+            merge_file(
+                &r,
+                "lib.rs",
+                BASE,
+                GEN,
+                "mod a;\nmod q;\n\nfn f() {}\n",
+                BaseSide::Ours,
+                &|_| false
+            ),
+            None
+        );
+    }
+
     #[test]
     fn unnamed_files_are_not_resolved() {
         let r = Resolvers::default();
         assert_eq!(
-            merge_file(&r, "f", "a\n", "a\nx\n", "a\ny\n", BaseSide::Ours),
+            merge_file(&r, "f", "a\n", "a\nx\n", "a\ny\n", BaseSide::Ours, &|_| {
+                false
+            }),
             None
         );
     }

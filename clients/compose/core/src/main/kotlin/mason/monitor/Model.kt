@@ -276,6 +276,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm). */
     var landNowAsk by mutableStateOf<LandNowTarget?>(null)
+    /** The Close window the owner pressed and has not yet confirmed. */
+    var closeWindowAsk by mutableStateOf<CloseWindowAsk?>(null)
     /** The Release now dialog and the release-plan picker (#1701); null when closed. */
     var releaseDialog by mutableStateOf<ReleaseDialogState?>(null)
     var releasePlan by mutableStateOf<ReleasePlanState?>(null)
@@ -949,6 +951,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun exploreAnyway(task: Long) = send(Command(explore_anyway = TaskRef(task = task)))
     fun landNow(task: Long) = send(Command(land_now = TaskRef(task = task)))
     /** Land now for a whole running batch: every member lands past its remaining tests, which run on the base after the merge. */
+    /** Stop waiting for the batch window: the next group forms now and lands with its tests. */
+    fun closeWindow(project: String) = send(Command(close_window = ProjectRef(project = project)))
     fun landNowBatch(batch: Long) = send(Command(land_now_batch = BatchRef(batch = batch)))
     fun force(task: Long) = send(Command(force = TaskRef(task = task)))
     fun skipTest(task: Long, step: String) = send(Command(skip = Skip(task = task, step = step)))
@@ -1024,6 +1028,14 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 sessionNotice = OpenSession.copiedNotice(line)
             }
         }
+    }
+
+    /** The button of a `git_credentials` banner: the daemon's label when the remote can switch to SSH; owner only. */
+    fun gitCredentialsButton(b: Banner): String? = if (canAct && b.action_label.isNotEmpty()) b.action_label else null
+
+    /** Switch a GitHub https remote to its SSH form (the daemon derives the URL), then open the key sheet. */
+    fun useSshInstead(project: String) {
+        raw("POST", "/projects/$project/ssh-remote", id = "use-ssh:$project")
     }
 
     /** Open the key sheet for [project] and ask the daemon which keys it could use. */
@@ -1822,6 +1834,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             handleOwnerAction(r)
             handleInstructions(r)
             if (r.id.startsWith("release-")) handleReleases(r)
+            if (r.id.startsWith("use-ssh:")) {
+                val project = r.id.removePrefix("use-ssh:")
+                if (r.ok) chooseSshKey(project) else { sshKeyProject = project; sshKeyResult = r.error }
+            }
             if (r.id.startsWith("ssh-keys:")) { if (r.ok) sshKeys = SshKeyList.parse(r.json) else sshKeyResult = r.error }
             if (r.id.startsWith("ssh-key:")) {
                 sshKeyBusy = false

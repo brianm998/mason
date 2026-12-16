@@ -39,6 +39,10 @@ pub enum StepKind {
     /// step of the graph. It ends with `submit_triage`; the daemon's guard decides what an
     /// answer may be.
     Triage,
+    /// A read-only session on the strongest model that judges a change to a protected file
+    /// before the owner is asked (#2939). Not a step of the graph. It ends with
+    /// `submit_trust_review`.
+    TrustReview,
     /// A read-only session that scores a plan against the develop budget before develop starts
     /// (task 1382). Not a step of the graph. It ends with `submit_critique`.
     Critique,
@@ -124,8 +128,9 @@ pub const CHOICE_QUESTION_MAX: usize = 1000;
 pub const CHOICE_DETAIL_MAX: usize = 300;
 pub const SUGGESTION_MAX: usize = 500;
 
-pub const ALL_TOOLS: [&str; 40] = [
+pub const ALL_TOOLS: [&str; 41] = [
     "submit_blame",
+    "submit_trust_review",
     "submit_challenge",
     "submit_brief",
     "submit_critique",
@@ -178,6 +183,7 @@ impl StepKind {
             StepKind::Chat => "chat",
             StepKind::Health => "health",
             StepKind::Triage => "triage",
+            StepKind::TrustReview => "trust_review",
             StepKind::Critique => "critique",
             StepKind::Steps => "steps",
             StepKind::PipelineReview => "pipeline_review",
@@ -202,6 +208,7 @@ impl StepKind {
             StepKind::Chat,
             StepKind::Health,
             StepKind::Triage,
+            StepKind::TrustReview,
             StepKind::Critique,
             StepKind::Steps,
             StepKind::PipelineReview,
@@ -274,6 +281,7 @@ impl StepKind {
                 "batch_state",
                 "node_state",
             ],
+            StepKind::TrustReview => &["submit_trust_review", "report_progress"],
             StepKind::Critique => &["submit_critique", "report_progress"],
             StepKind::Steps => &["revise_steps", "offer_choices", "suggest_reply"],
             StepKind::PipelineReview => &["file_review_tickets", "offer_choices", "suggest_reply"],
@@ -334,6 +342,7 @@ impl StepKind {
             StepKind::Chat => &[],
             StepKind::Health => &["submit_health"],
             StepKind::Triage => &["submit_triage"],
+            StepKind::TrustReview => &["submit_trust_review"],
             StepKind::Critique => &["submit_critique"],
             StepKind::Steps => &[],
             StepKind::PipelineReview => &[],
@@ -788,6 +797,24 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
             }),
             &["estimated_minutes", "verdict"],
         ),
+        "submit_trust_review" => s(
+            "End your review of a change to MASON's protected files with one verdict. 'approve': \
+             the change does what the task says, weakens no gate, test, audit, trust rule or \
+             protection beyond what the task's stated purpose needs, every removed test is \
+             replaced or its code removed, and it widens nothing an agent may do without review. \
+             'object': it loosens security, approvals, the weakening scan or this reviewer, or \
+             silently disables a check, or does not do what the task says. 'unsure': you cannot \
+             tell; say so rather than guess. Give a plain-words `summary` of what the change does, \
+             each `concerns` entry as one line, and a `recommendation` for the owner. You may not \
+             change files.",
+            json!({
+                "verdict": {"type": "string", "enum": ["approve", "object", "unsure"]},
+                "summary": {"type": "string", "description": "What the change does, in plain words; up to 2000 characters"},
+                "concerns": {"type": "array", "maxItems": 10, "items": {"type": "string"}, "description": "What you object to or are unsure of, one line each; required for object and unsure"},
+                "recommendation": {"type": "string", "description": "What the owner should do, and why; up to 1000 characters"}
+            }),
+            &["verdict", "summary", "recommendation"],
+        ),
         "submit_blame" => s(
             "End your reading of a red landing batch with one answer. verdict 'same' or \
              'different': the base's red and the task's red have the same cause, or not. \
@@ -919,7 +946,9 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
         ),
         "run_check" => s(
             "Run a named check. Short checks return their result. A long check returns at once and \
-             tells you to end your turn; you will be resumed with the result.",
+             tells you to end your turn; you will be resumed with the result. An unchanged tree \
+             and command give the earlier result back; pass `fresh: true` to run again, for \
+             example to see whether a failure is a flake.",
             json!({
                 "name": {"type": "string", "description": "Check name: 'build' (compile the affected tests, clippy), 'unit' (the affected crates' unit tests) or 'tests' (the full check)"},
                 "tests": {"type": "array", "items": {"type": "string"},
@@ -932,6 +961,8 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "description": "Optional. Run only the packages your changes touch and what depends on them, on a suite that can."},
                 "full": {"type": "boolean",
                     "description": "Optional. Run everything, as the landing batch does. Rarely needed: the test step runs what your change affects. After a red run, an unscoped run_check re-runs only the tests that failed and the crates you changed."},
+                "fresh": {"type": "boolean",
+                    "description": "Optional. Run again even if this tree and command were already answered, for example to see whether a failure is a flake."},
                 "why": {"type": "string",
                     "description": "Optional. With full: true, say why everything is needed; it is logged with the check."},
                 "merge_base": {"type": "boolean",
@@ -2585,6 +2616,24 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
                 )),
             }
         }
+        "submit_trust_review" => {
+            text(a, "summary", 2000, &mut p);
+            text(a, "recommendation", 1000, &mut p);
+            let n = a.get("concerns").and_then(Value::as_array).map_or(0, |c| {
+                c.iter()
+                    .filter(|x| x.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    .count()
+            });
+            match a.get("verdict").and_then(Value::as_str) {
+                Some("approve") => {}
+                Some("object" | "unsure") => {
+                    if n == 0 {
+                        p.push("concerns: an objection or doubt names at least one".into());
+                    }
+                }
+                _ => p.push("verdict: required, approve, object or unsure".into()),
+            }
+        }
         "submit_blame" => {
             text(a, "reason", 2000, &mut p);
             match a.get("verdict").and_then(Value::as_str) {
@@ -2861,6 +2910,9 @@ pub fn validate_with(tool: &str, a: &Value, task_less: bool) -> Result<(), Vec<S
             if a.get("merge_base").is_some_and(|c| !c.is_boolean()) {
                 p.push("merge_base: must be true or false".into());
             }
+            if a.get("fresh").is_some_and(|c| !c.is_boolean()) {
+                p.push("fresh: must be true or false".into());
+            }
         }
         "report_progress" => {
             text(a, "message", 300, &mut p);
@@ -3010,6 +3062,9 @@ pub struct CheckScope {
     /// The call's id, made by `mason-mcp` and sent again unchanged when it replays the call
     /// after the controller went away (#1051). `None` from a client that sends none.
     pub call: Option<String>,
+    /// Run again even when the same tree and command were answered before (#2874). Not a
+    /// narrowing: `is_empty` ignores it.
+    pub fresh: bool,
 }
 
 impl CheckScope {
@@ -3029,6 +3084,7 @@ impl CheckScope {
             packages: list("packages"),
             changed: a.get("changed").and_then(Value::as_bool).unwrap_or(false),
             full: a.get("full").and_then(Value::as_bool).unwrap_or(false),
+            fresh: a.get("fresh").and_then(Value::as_bool).unwrap_or(false),
             merge_base: a
                 .get("merge_base")
                 .and_then(Value::as_bool)
@@ -4564,6 +4620,7 @@ mod tests {
                     StepKind::Chat,
                     StepKind::Health,
                     StepKind::Triage,
+                    StepKind::TrustReview,
                     StepKind::Critique,
                     StepKind::Steps,
                     StepKind::OwnerActionHelp,
@@ -5295,7 +5352,8 @@ mod tests {
                 merge_base: false,
                 suite: None,
                 why: None,
-                call: None
+                call: None,
+                fresh: false,
             }
         );
         // A diagnostic run names a suite and needs filters.
@@ -5987,5 +6045,22 @@ mod tests {
         assert_eq!(StepKind::from_name("challenge"), Some(StepKind::Challenge));
         let c = ContractHandle::new(StepKind::Challenge, Box::new(NoChecks));
         assert!(c.call("submit_challenge", &ok).ok);
+    }
+
+    #[test]
+    fn run_check_fresh_must_be_a_boolean_and_is_in_the_schema() {
+        let (desc, schema) = tool_spec("run_check").expect("run_check has a schema");
+        assert!(schema["properties"].get("fresh").is_some(), "{schema}");
+        assert!(desc.contains("fresh: true"), "{desc}");
+        let bad = validate("run_check", &json!({"name": "tests", "fresh": "yes"}))
+            .expect_err("a string is not a boolean");
+        assert!(
+            bad.iter()
+                .any(|m| m.contains("fresh: must be true or false")),
+            "{bad:?}"
+        );
+        assert!(validate("run_check", &json!({"name": "tests", "fresh": true})).is_ok());
+        assert!(CheckScope::from_args(&json!({"fresh": true})).fresh);
+        assert!(!CheckScope::from_args(&json!({})).fresh);
     }
 }

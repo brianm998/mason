@@ -173,14 +173,15 @@ fn run_split(
     limit: Duration,
 ) -> Result<bool, String> {
     let file = |p: &Path| std::fs::File::create(p).map_err(|e| e.to_string());
-    let child = std::process::Command::new("sh")
+    let mut command = std::process::Command::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .stdout(file(out)?)
-        .stderr(file(err)?)
-        .spawn()
+        .stderr(file(err)?);
+    let child = mason_platform::process::spawn_group(&mut command)
         .map_err(|e| format!("could not run the command: {e}"))?;
     crate::schedule::wait_limited(child, limit).map(|s| s.success())
 }

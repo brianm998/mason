@@ -14,7 +14,7 @@ cargo test -q -p mason-daemon --test it history_cap::
 root=$(mktemp -d /tmp/mason-s97.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 cdir="$root/c"; mkdir -p "$cdir/projects"

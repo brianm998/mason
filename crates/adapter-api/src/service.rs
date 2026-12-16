@@ -37,8 +37,8 @@ impl ApiError {
         }
     }
 
-    /// Will retrying change anything? A permanent error stops the poll and
-    /// raises attention at once, rather than retrying for a day.
+    /// Will retrying change anything? A permanent error raises attention at once and
+    /// the poll then retries only every `max_backoff_s`, rather than each interval or never.
     pub fn permanent(&self) -> bool {
         matches!(
             self.kind,
@@ -173,9 +173,10 @@ impl Poller {
         self.failures
     }
 
-    /// Is it time to ask? Never once stopped (until [`Poller::refresh`]).
+    /// Is it time to ask? A stopped poll asks again once per `max_backoff_s`: a transient
+    /// 401 after a reboot must not end the poll for good.
     pub fn due(&self, now: u64) -> bool {
-        self.stopped.is_none() && now >= self.next_at
+        now >= self.next_at
     }
 
     /// The owner opened the task: ask now, even if stopped (one try; a
@@ -189,17 +190,20 @@ impl Poller {
         match o {
             Observed::Changed { etag } => {
                 self.failures = 0;
+                self.stopped = None;
                 self.etag = etag;
                 self.next_at = now + self.interval_s;
                 PollEvent::Changed
             }
             Observed::Unchanged => {
                 self.failures = 0;
+                self.stopped = None;
                 self.next_at = now + self.interval_s;
                 PollEvent::Quiet
             }
             Observed::Failed(e) if e.permanent() => {
                 self.stopped = Some(e.to_string());
+                self.next_at = now + self.max_backoff_s;
                 PollEvent::Stopped { why: e.to_string() }
             }
             Observed::Failed(e) => {
@@ -399,6 +403,20 @@ pub trait GitHostAdapter: Send + Sync {
         Err(ApiError::new(
             ErrorKind::Invalid,
             "this host cannot create repositories",
+        ))
+    }
+    /// Post a commit status (`state` is `success`, `failure`, `error` or `pending`) under
+    /// `context` on the commit `sha`. A host that has no statuses refuses (`Invalid`).
+    fn post_commit_status(
+        &self,
+        _sha: &str,
+        _context: &str,
+        _state: &str,
+        _description: &str,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this host has no commit statuses",
         ))
     }
     /// Whose token this is.
@@ -890,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn a_permanent_error_stops_the_poll_at_once() {
+    fn a_permanent_error_raises_at_once_and_retries_every_max_backoff() {
         let mut p = Poller::new(60);
         assert!(p.due(0));
         let e = p.observe(
@@ -898,10 +916,8 @@ mod tests {
             Observed::Failed(ApiError::new(ErrorKind::NotFound, "gone")),
         );
         assert!(matches!(e, PollEvent::Stopped { .. }));
-        assert!(
-            !p.due(10_000_000),
-            "a stopped poll never asks again by itself"
-        );
+        assert!(!p.due(3599), "a stopped poll waits max_backoff");
+        assert!(p.due(3600), "... and then asks again by itself");
         assert_eq!(p.failures(), 0, "no retry was scheduled");
         // Opening the task asks once more; a permanent error stops it again.
         p.refresh();
@@ -913,6 +929,20 @@ mod tests {
             ),
             PollEvent::Stopped { .. }
         ));
+    }
+
+    #[test]
+    fn a_401_then_a_success_clears_the_stop_and_keeps_polling() {
+        let mut p = Poller::new(60);
+        p.observe(0, Observed::Failed(ApiError::new(ErrorKind::Auth, "401")));
+        assert!(p.stopped().is_some());
+        assert!(p.due(3600));
+        assert!(matches!(
+            p.observe(3600, Observed::Unchanged),
+            PollEvent::Quiet
+        ));
+        assert!(p.stopped().is_none());
+        assert!(!p.due(3659) && p.due(3660), "back on its own interval");
     }
 
     #[test]

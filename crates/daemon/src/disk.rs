@@ -2,7 +2,7 @@
 
 //! Free disk space, for the disk floor (s85). The scheduler is pure and is only handed a number;
 //! reading the volume happens here. Like the CPU reading it is injectable: tests and exit scripts
-//! never depend on the real disk (`MASON_DISK_FILE`).
+//! never depend on the real disk (test config `disk_file`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -155,7 +155,7 @@ impl DiskSource for FakeDisk {
     }
 }
 
-/// Gigabytes free (a decimal number) in a file, read each time (`MASON_DISK_FILE`: how the exit
+/// Gigabytes free (a decimal number) in a file, read each time (test config `disk_file`: how the exit
 /// script drives the floor against a real daemon). Or, for the history, one volume per line,
 /// `name gb_free gb_total`: a path is on the volume whose name is the last of its components to
 /// match one (else on the first line's), and `free_mb` is that volume's free space.

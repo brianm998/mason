@@ -97,20 +97,19 @@ final class PhoneLayoutTests: XCTestCase {
         }
     }
 
-    func testTheSessionStepperFitsAndSendsTheMacsCommand() {
+    func testTheSessionTotalLineFitsEveryWidth() {
         let m = model()
         var home = HomeView()
         home.sessionsUsed = 2
         home.sessionsLimit = 4
         m.home = home
         for width in widths {
-            XCTAssertLessThanOrEqual(needed(PhoneSessionStepper(model: m), width: width).width, width + 0.5)
+            XCTAssertLessThanOrEqual(needed(SessionTotalLine(model: m), width: width).width, width + 0.5)
         }
         var sent: [Mason_V1_Command] = []
         m.sender = { sent.append($0) }
-        // The phone's buttons call this; the Mac's call the same function.
-        m.stepSessionLimit(by: 1)
-        if case .setLimit(let l)? = sent.first?.body { XCTAssertEqual(l.units, 5) } else { XCTFail() }
+        m.stepProviderSessionLimit("claude", by: 1)
+        if case .setLimit(let l)? = sent.first?.body { XCTAssertEqual(l.resource, "llm:claude"); XCTAssertEqual(l.units, 1) } else { XCTFail() }
     }
 
     func testTheSidebarAndATaskRenderAtEverySize() throws {
@@ -136,8 +135,8 @@ final class PhoneLayoutTests: XCTestCase {
     func testThePhoneHeaderControlsFitEveryWidthInBothOrientations() {
         let m = model()
         for size in PhoneSnapshot.allSizes {
-            // The phone has no top bar (the pad's); its header control is the session stepper.
-            XCTAssertLessThanOrEqual(needed(PhoneSessionStepper(model: m), width: size.width).width, size.width + 0.5, "stepper at \(size.width)")
+            // The phone has no top bar (the pad's); its header line is the read-only session total.
+            XCTAssertLessThanOrEqual(needed(SessionTotalLine(model: m), width: size.width).width, size.width + 0.5, "stepper at \(size.width)")
         }
     }
 }

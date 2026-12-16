@@ -53,3 +53,19 @@ jobs:
       - name: Build the workspace's tests
         if: steps.lookup.outputs.cache-hit != 'true'
         run: cargo test --workspace --no-run --target-dir "$HOME/.cache/mason-target/$(basename "$PWD")"
+
+  # SwiftPM's build directory for the client suites (#2896): saved here so run branches, which only
+  # restore it, start from a warm `.build`.
+  warm-swift:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+      - name: Build the Swift package's tests
+        run: cd clients/swift && swift build --build-tests
+      - name: Save SwiftPM build
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: clients/swift/.build
+          key: swiftpm-run-${{ runner.os }}-${{ hashFiles('clients/swift/Package.resolved') }}-${{ hashFiles('clients/swift/Package.swift', 'clients/swift/Sources/**', 'clients/swift/Tests/**') }}

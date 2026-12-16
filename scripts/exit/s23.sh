@@ -21,7 +21,7 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 fakes="$PWD/scripts/exit/fixtures/s23/fakes.py"
 owner=${USER:-owner}

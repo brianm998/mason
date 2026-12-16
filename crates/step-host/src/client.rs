@@ -52,6 +52,9 @@ pub enum Event {
     Heartbeat { seq: u64, at_ms: u64 },
 }
 
+/// How long the handshake may wait for the host to read or answer.
+pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub struct HostClient {
     stream: UnixStream,
     pub version: u16,
@@ -64,6 +67,10 @@ impl HostClient {
     /// [`protocol::CURRENT`] normally).
     pub fn connect(sock: &Path, min: u16, max: u16, name: &str) -> Result<HostClient, ClientError> {
         let mut stream = UnixStream::connect(sock)?;
+        // A host that accepts but never answers (a stalled disk behind its lock) must not
+        // hold the caller for ever: the handshake has its own limit.
+        stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
+        stream.set_write_timeout(Some(HELLO_TIMEOUT))?;
         protocol::write_frame(
             &mut stream,
             &Frame::Hello {
@@ -77,12 +84,16 @@ impl HostClient {
                 version,
                 host_pid,
                 child_pid,
-            } => Ok(HostClient {
-                stream,
-                version,
-                host_pid,
-                child_pid,
-            }),
+            } => {
+                stream.set_read_timeout(None)?;
+                stream.set_write_timeout(None)?;
+                Ok(HostClient {
+                    stream,
+                    version,
+                    host_pid,
+                    child_pid,
+                })
+            }
             Frame::Reject { reason } => Err(ClientError::Rejected(reason)),
             f => Err(ClientError::Proto(ProtoError::Bad(format!(
                 "unexpected {f:?}"
@@ -343,5 +354,28 @@ pub fn collect_to_file_until(
                 collected: have - before,
             })
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod handshake_tests {
+    use super::*;
+
+    #[test]
+    fn a_host_that_accepts_but_never_answers_fails_connect() {
+        let dir = std::env::temp_dir().join(format!("sh-hello-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sock");
+        let listener = mason_platform::net::UnixListener::bind(&sock).unwrap();
+        let t = std::thread::spawn(move || {
+            // Accept and hold the connection open without a word.
+            let held = listener.accept().map(|(s, _)| s);
+            std::thread::sleep(HELLO_TIMEOUT + Duration::from_secs(1));
+            drop(held);
+        });
+        let r = HostClient::connect(&sock, protocol::PREVIOUS, protocol::CURRENT, "test");
+        assert!(r.is_err());
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

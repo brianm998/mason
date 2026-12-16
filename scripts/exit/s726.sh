@@ -4,4 +4,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 if grep -n '#\[ignore' crates/daemon/tests/landing_fast_tier.rs; then exit 1; fi
-grep -q 'PAY_CANCELLED' crates/daemon/src/suites.rs
+grep -rq 'PAY_CANCELLED' crates/daemon/src/suites

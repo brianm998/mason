@@ -221,7 +221,7 @@ pub fn unkept_or_moved(
             let elsewhere = others
                 .iter()
                 .any(|(f, set)| f != file && set.contains(line.trim()));
-            if !elsewhere {
+            if !elsewhere && !module_generated(file, line, read) {
                 out.push(Dropped {
                     file: file.clone(),
                     line: line.clone(),
@@ -230,6 +230,21 @@ pub fn unkept_or_moved(
         }
     }
     out
+}
+
+/// Is `line` a retired `mod x;` of a file that is now a generated root, with the module's file
+/// still in the result? Then the generator lists it and the line is not lost.
+fn module_generated(file: &str, line: &str, read: &dyn Fn(&str) -> Option<String>) -> bool {
+    let Some(name) = crate::resolve::module_name(line) else {
+        return false;
+    };
+    if !read(file).is_some_and(|t| crate::resolve::generated_root(&t)) {
+        return false;
+    }
+    let dir = Path::new(file).parent().unwrap_or(Path::new(""));
+    crate::resolve::module_file(name, &|p| {
+        read(&dir.join(p).to_string_lossy().replace('\\', "/")).is_some()
+    })
 }
 
 fn diff_text(repo: &Path, range: &str) -> Result<String, GitError> {
@@ -955,6 +970,29 @@ mod tests {
         let r = unkept(&base, &BTreeMap::new(), &del, &|_| Some(String::new()));
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].file, "g.rs");
+    }
+
+    #[test]
+    fn a_retired_module_line_in_a_generated_root_is_kept() {
+        let base = one("src/lib.rs", &["mod fixagent;", "pub mod nested;"]);
+        let result = |root: &'static str, files: &'static [&'static str]| {
+            move |f: &str| {
+                if f == "src/lib.rs" {
+                    Some(root.to_string())
+                } else if files.contains(&f) {
+                    Some(String::new())
+                } else {
+                    None
+                }
+            }
+        };
+        let n = |root, files| unkept(&base, &BTreeMap::new(), &[], &result(root, files)).len();
+        let files = &["src/fixagent.rs", "src/nested/mod.rs"];
+        assert_eq!(n("daemon_mods!();\n", files), 0);
+        // A hand-written root, or a missing file, still reports it.
+        assert_eq!(n("mod other;\n", files), 2);
+        assert_eq!(n("daemon_mods!();\n", &["src/fixagent.rs"]), 1);
+        assert_eq!(n("daemon_mods!();\n", &[]), 2);
     }
 
     #[test]

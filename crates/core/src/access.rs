@@ -142,7 +142,7 @@ pub enum Rule {
 use Rule::*;
 
 /// One row per `(method, route pattern)` of `http::api_router`, plus `/ws`. A test reads
-/// `http.rs` and fails on a route with no row or a row with no route.
+/// the HTTP router and its resource modules and fails on a route with no row or a row with no route.
 pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/status", Read),
     ("GET", "/agents", Read),
@@ -311,6 +311,8 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/newproject/{id}/spec", Read),
     ("POST", "/newproject/{id}/spec/approve", OwnerOnly),
     ("POST", "/newproject/{id}/fallback", OwnerOnly),
+    ("POST", "/newproject/{id}/plan/retry", OwnerOnly),
+    ("GET", "/projects/{name}/plan", Read),
     ("GET", "/newproject/{id}/steps", Read),
     ("GET", "/newproject/{id}/tasks", Read),
     ("POST", "/newproject/{id}/tasks/approve", OwnerOnly),
@@ -328,6 +330,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/health/check", OwnerOnly),
     ("GET", "/health/history", Read),
     ("POST", "/batches/{id}/land-now", OwnerOnly),
+    ("POST", "/batches/{id}/abandon", OwnerOnly),
     ("POST", "/tasks/{id}/{kind}", OwnerOnly),
     ("POST", "/account/hold", OwnerOnly),
     ("POST", "/account/release", OwnerOnly),
@@ -941,6 +944,7 @@ mod tests {
             ("POST", "/tasks/7/force", [true, false, true, false]),
             ("POST", "/tasks/7/skip", [true, false, true, false]),
             ("POST", "/batches/3/land-now", [true, false, true, false]),
+            ("POST", "/batches/3/abandon", [true, false, true, false]),
             ("POST", "/pair/codes", [true, false, false, false]),
             ("POST", "/nodes/add", [true, false, false, false]),
             (
@@ -1003,14 +1007,50 @@ mod tests {
         );
     }
 
-    /// Every `(method, path)` the router serves, read from its source.
-    fn routes_in_http_rs() -> Vec<(String, String)> {
-        let src = include_str!("../../daemon/src/http.rs");
-        let a = src.find("pub fn api_router").unwrap();
-        let b = src[a..].find("pub fn router").unwrap() + a;
-        let body = &src[a..b];
-        let mut out: Vec<(String, String)> = vec![("GET".into(), "/ws".into())];
-        let mut rest = body;
+    /// Every `(method, path)` the router serves, read from the assembled router's source.
+    fn routes_in_http() -> Vec<(String, String)> {
+        macro_rules! sources {
+            ($($name:literal),+ $(,)?) => {
+                [$(($name, include_str!(concat!("../../daemon/src/http/", $name, ".rs")))),+]
+            };
+        }
+
+        let modules = sources![
+            "admin",
+            "intake",
+            "landing",
+            "newproject",
+            "nodes",
+            "notifications",
+            "operations",
+            "pairing",
+            "projects",
+            "proposals",
+            "providers",
+            "releases",
+            "resources",
+            "sessions",
+            "status",
+            "tasks",
+            "update",
+        ];
+        let router = include_str!("../../daemon/src/http/mod.rs");
+        let mut out = Vec::new();
+        read_routes(router, &mut out);
+        for line in router.lines().map(str::trim) {
+            if let Some(merge) = line.strip_prefix(".merge(") {
+                let module = merge.strip_suffix("::routes())").expect("resource merge");
+                let (_, source) = modules
+                    .iter()
+                    .find(|(name, _)| *name == module)
+                    .unwrap_or_else(|| panic!("missing source for HTTP module {module}"));
+                read_routes(source, &mut out);
+            }
+        }
+        out
+    }
+
+    fn read_routes(mut rest: &str, out: &mut Vec<(String, String)>) {
         while let Some(i) = rest.find(".route(") {
             rest = &rest[i + ".route(".len()..];
             // The call's text: up to its matching close parenthesis.
@@ -1035,7 +1075,9 @@ mod tests {
             let path = call[q1 + 1..q2].to_string();
             let handlers = &call[q2 + 1..];
             let bytes = handlers.as_bytes();
-            for m in ["get", "post", "delete", "put", "patch"] {
+            for m in [
+                "get", "post", "delete", "put", "patch", "head", "options", "trace", "connect",
+            ] {
                 let needle = format!("{m}(");
                 let mut from = 0;
                 while let Some(j) = handlers[from..].find(&needle) {
@@ -1049,12 +1091,11 @@ mod tests {
             }
             rest = &rest[end..];
         }
-        out
     }
 
     #[test]
     fn every_route_has_exactly_one_row_and_no_row_is_stale() {
-        let routes = routes_in_http_rs();
+        let routes = routes_in_http();
         assert!(
             routes.len() > 200,
             "the parser found {} routes",

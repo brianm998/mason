@@ -126,6 +126,10 @@ pub struct CiSpec {
     /// (`request_gap`, milliseconds; default [`crate::ci_schedule::REQUEST_GAP_MS`]). A started
     /// run, a cancelled one and the schedule's own timed run all count.
     pub request_gap_ms: u64,
+    /// The latest start of a due full test (`max_defer`, milliseconds): once it has been
+    /// deferred this long since its due time it starts anyway, with `max_runners` capped to the
+    /// full-CI share of the pool. `None`: a deferral may repeat without limit.
+    pub max_defer_ms: Option<u64>,
 }
 
 impl Default for CiSpec {
@@ -146,6 +150,7 @@ impl Default for CiSpec {
             max_runners: 6,
             max_macos_runners: None,
             request_gap_ms: crate::ci_schedule::REQUEST_GAP_MS,
+            max_defer_ms: None,
         }
     }
 }
@@ -432,6 +437,16 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                         .ok_or_else(|| {
                             format!("{at} `request_gap` must be a duration of at least a minute, like \"6h\"")
                         })?;
+                }
+                "max_defer" => {
+                    ci_keys.push(k);
+                    ci.max_defer_ms = Some(
+                        mason_core::introspect::parse_every(&s()?)
+                            .filter(|ms| *ms >= 60_000)
+                            .ok_or_else(|| {
+                                format!("{at} `max_defer` must be a duration of at least a minute, like \"4h\"")
+                            })?,
+                    );
                 }
                 "max_runners" => {
                     ci_keys.push(k);
@@ -874,7 +889,18 @@ fn run_check(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, row: &mut Sched
                 crate::schedule_place::NodeRun::Failed(e) => Err(e),
             }
         }
-        _ => run_in(&wt, &cmd, spec.timeout),
+        _ => {
+            // The machine is shared with pipeline work: wait for the test step's units, at
+            // the lowest rank, and hold them until the command's group is gone.
+            let _lease = match local_lease(d, project, spec) {
+                Ok(l) => l,
+                Err(e) => {
+                    mason_landing::git::remove_worktree(&project.path, &wt);
+                    return e;
+                }
+            };
+            run_in(&wt, &cmd, spec.timeout)
+        }
     };
     let results = spec
         .results_file
@@ -934,6 +960,52 @@ fn run_check(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, row: &mut Sched
     )
 }
 
+/// The lease a local scheduled run holds: the test step's `uses` in the current definition, or
+/// one `test-suite` when it names none, at the lowest rank. `None` when the project is unknown or
+/// the definition has nothing to hold.
+fn local_lease(
+    d: &Arc<Daemon>,
+    project: &ProjectCfg,
+    spec: &Spec,
+) -> Result<Option<crate::sched::Lease>, String> {
+    let Some(pid) = d.project_id_by_name(&project.id) else {
+        return Ok(None);
+    };
+    let def = d.current_def(pid);
+    let mut uses = def
+        .steps
+        .iter()
+        .find(|s| s.category == State::Testing && !s.uses.is_empty())
+        .map(|s| s.uses.clone())
+        .unwrap_or_default();
+    if uses.is_empty() && def.resources.contains_key("test-suite") {
+        uses.insert("test-suite".into(), 1);
+    }
+    let needs = crate::sched::needs_of(&uses, None);
+    if !needs.exclusive && needs.amounts.is_empty() {
+        return Ok(None);
+    }
+    for name in needs.amounts.keys() {
+        if !name.starts_with("llm:") && !name.starts_with("device:") {
+            d.broker
+                .declare(name, def.resources.get(name).copied().unwrap_or(1));
+        }
+    }
+    let rank = mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false);
+    let alive = || !d.is_shutting_down();
+    d.broker
+        .acquire_beside(
+            TaskId(0),
+            &format!("schedule {}/{}", project.id, spec.name),
+            rank,
+            needs,
+            &alive,
+            &mut |_| {},
+        )
+        .map(Some)
+        .map_err(|_| "cancelled while waiting for its resources".to_string())
+}
+
 /// A clean checkout of the base branch for this schedule, set up as a task's would be. The
 /// caller removes it.
 pub(crate) fn checkout_base(
@@ -973,26 +1045,13 @@ pub(crate) fn tail(s: &str, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
-/// Run `sh -c cmd` in `dir`, killing it after `limit`. `(exited 0, stdout and stderr)`.
+/// Run `sh -c cmd` in `dir`, killing its whole process group after `limit`. `(exited 0, stdout
+/// and stderr)`.
 fn run_in(dir: &std::path::Path, cmd: &str, limit: Duration) -> Result<(bool, String), String> {
-    let out = dir.join(".mason-schedule-output.txt");
-    let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-    let child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(file.try_clone().map_err(|e| e.to_string())?)
-        .stderr(file)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let status = wait_limited(child, limit);
-    let text = crate::jobs::read_tail_lossy(&out).unwrap_or_default();
-    let _ = std::fs::remove_file(&out);
-    status.map(|s| (s.success(), text))
+    crate::jobs::run_shell_full(cmd, dir, limit, &[])
 }
 
-/// Wait for `child`, killing it after `limit`.
+/// Wait for `child`, killing it (and its process group, when it leads one) after `limit`.
 pub(crate) fn wait_limited(
     mut child: std::process::Child,
     limit: Duration,
@@ -1002,6 +1061,10 @@ pub(crate) fn wait_limited(
         match child.try_wait() {
             Ok(Some(s)) => return Ok(s),
             Ok(None) if start.elapsed() > limit => {
+                let _ = mason_platform::process::signal_group(
+                    child.id(),
+                    mason_platform::process::Signal::Kill,
+                );
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("timed out after {}s", limit.as_secs()));
@@ -1242,6 +1305,30 @@ env = { CORPUS = "/mnt/nas" }
             .parse()
             .unwrap();
         assert!(parse("p", &bad).is_err());
+    }
+
+    #[test]
+    fn max_defer_is_read_on_a_ci_schedule_only() {
+        let head = "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\n";
+        let get = |extra: &str| {
+            let doc: DocumentMut = format!("{head}{extra}").parse().unwrap();
+            parse("p", &doc)
+        };
+        let ok = get("max_defer = \"4h\"\n").unwrap();
+        assert_eq!(ok[0].ci.clone().unwrap().max_defer_ms, Some(4 * 3_600_000));
+        assert_eq!(get("").unwrap()[0].ci.clone().unwrap().max_defer_ms, None);
+        assert!(get("max_defer = \"10s\"\n").is_err());
+        assert!(get("max_defer = \"never\"\n").is_err());
+        let suites: DocumentMut =
+            "[schedule.a]\nkind = \"suites\"\nat = \"01:00\"\nmax_defer = \"4h\"\n"
+                .parse()
+                .unwrap();
+        assert!(parse("p", &suites).is_err());
+        let cmd: DocumentMut =
+            "[schedule.a]\nkind = \"command\"\ncommand = \"true\"\nevery = \"1h\"\nmax_defer = \"4h\"\n"
+                .parse()
+                .unwrap();
+        assert!(parse("p", &cmd).is_err());
     }
 
     #[test]

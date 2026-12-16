@@ -101,6 +101,242 @@ pub fn clear_promote(batch: u64) {
         .retain(|(b, _, _)| *b != batch);
 }
 
+/// What landing says about the step a batch is in (#2658): a line of detail, a figure it counts
+/// itself (members merged, split runs, CI jobs) and the suites it planned for the step. Display
+/// only: no verdict, order or slot decision reads it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StepNote {
+    /// The step's id this note is for; a note for a step the batch has left is not shown.
+    pub step: String,
+    pub detail: String,
+    /// `(done, total, unit, approximate)`.
+    pub figure: Option<(u64, u64, String, bool)>,
+    /// The suites the step runs, with their tier, in run order.
+    pub planned: Vec<(String, String)>,
+    /// Planned suites seen running at some time; one seen and gone has finished.
+    pub seen: std::collections::BTreeSet<String>,
+}
+
+static NOTES: std::sync::Mutex<Vec<(u64, StepNote)>> = std::sync::Mutex::new(Vec::new());
+
+fn with_note(batch: u64, step: &str, f: impl FnOnce(&mut StepNote)) {
+    let mut w = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match w.iter().position(|(b, _)| *b == batch) {
+        Some(i) => i,
+        None => {
+            w.push((batch, StepNote::default()));
+            let over = w.len().saturating_sub(64);
+            w.drain(..over);
+            w.len() - 1
+        }
+    };
+    let n = &mut w[at].1;
+    if n.step != step {
+        *n = StepNote {
+            step: step.to_string(),
+            ..Default::default()
+        };
+    }
+    f(n);
+}
+
+/// Say what batch `batch` is doing in step `step`: a line, and a figure when landing counts one.
+pub fn set_note(batch: u64, step: &str, detail: &str, figure: Option<(u64, u64, &str, bool)>) {
+    with_note(batch, step, |n| {
+        n.detail = detail.to_string();
+        n.figure = figure.map(|(d, t, u, a)| (d, t, u.to_string(), a));
+    });
+}
+
+/// Say the suites step `step` runs, with their tiers. A later call of the same step adds to them.
+pub fn plan_suites(batch: u64, step: &str, planned: &[(String, String)]) {
+    with_note(batch, step, |n| {
+        for p in planned {
+            if !n.planned.iter().any(|x| x.0 == p.0) {
+                n.planned.push(p.clone());
+            }
+        }
+    });
+}
+
+/// Batch `batch` entered step `step`: what was said of an earlier step goes.
+pub fn enter_note(batch: u64, step: &str) {
+    with_note(batch, step, |_| {});
+}
+
+/// Batch `batch`'s note, if landing wrote one.
+pub fn note_of(batch: u64) -> Option<StepNote> {
+    NOTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(b, _)| *b == batch)
+        .map(|(_, n)| n.clone())
+}
+
+/// The suites of the batch's planned step that now run (seen) and the ones among them that have
+/// finished: seen once and gone since.
+fn observe(batch: u64, live: &[BatchSuiteProgress]) {
+    let mut w = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, n)) = w.iter_mut().find(|(b, _)| *b == batch) {
+        for s in live {
+            if n.planned.iter().any(|p| p.0 == s.name) && s.waiting.is_empty() {
+                n.seen.insert(s.name.clone());
+            }
+        }
+    }
+}
+
+/// The figure and the waiting words of a step with planned suites, from what runs now: "suite 2
+/// of 5", the running suite's tests, and "2 of 5 suites waiting for a node (marmot busy)".
+pub fn suites_report(
+    note: &StepNote,
+    live: &[BatchSuiteProgress],
+) -> (mason_protocol::BatchProgress, String, String) {
+    let n = note.planned.len() as u64;
+    let finished = note
+        .planned
+        .iter()
+        .filter(|p| note.seen.contains(&p.0) && !live.iter().any(|s| s.name == p.0))
+        .count() as u64;
+    let running: Vec<&BatchSuiteProgress> = live
+        .iter()
+        .filter(|s| s.waiting.is_empty() && note.planned.iter().any(|p| p.0 == s.name))
+        .collect();
+    let waiting: Vec<&BatchSuiteProgress> = live
+        .iter()
+        .filter(|s| !s.waiting.is_empty() && note.planned.iter().any(|p| p.0 == s.name))
+        .collect();
+    let mut detail = format!("suite {} of {n}", (finished + 1).min(n));
+    if let Some(r) = running.first() {
+        detail.push_str(&format!(": {}", r.name));
+        let c = count_text(r);
+        if !c.is_empty() {
+            detail.push_str(&format!(", {c}"));
+        }
+    }
+    let wait = match waiting.first() {
+        Some(w) => format!("{} of {n} suites waiting for {}", waiting.len(), w.waiting),
+        None => String::new(),
+    };
+    (
+        mason_protocol::BatchProgress {
+            done: finished,
+            total: n,
+            unit: "suites".into(),
+            approximate: false,
+        },
+        detail,
+        wait,
+    )
+}
+
+/// The merging step's figure and line from the landing crate's assembly progress (#2658):
+/// "member 2 of 3 (#41)", or while a resolver works, "resolving conflicts in #41 (a.rs), up to
+/// 60 min". `ids` are the members in merge order.
+pub fn merging_note(
+    a: &mason_landing::batch::AsmProgress,
+    ids: &[u64],
+    resolver_minutes: u64,
+) -> (u64, u64, String) {
+    let (done, total) = (a.done as u64, a.total as u64);
+    let detail = match a.running.first() {
+        Some((task, files)) => {
+            let more = if a.running.len() > 1 {
+                format!(" and {} more", a.running.len() - 1)
+            } else {
+                String::new()
+            };
+            format!("resolving conflicts in #{task} ({files}){more}, up to {resolver_minutes} min")
+        }
+        None => {
+            let k = (done + 1).min(total.max(1));
+            match ids.get(done as usize) {
+                Some(id) => format!("member {k} of {total} (#{id})"),
+                None => format!("member {k} of {total}"),
+            }
+        }
+    };
+    (done, total, detail)
+}
+
+/// "waiting for batch #7 (step suites)": what a stacked batch waits on (#2658).
+pub fn ahead_text(ahead: u64, step: Option<&str>) -> String {
+    match step {
+        Some(name) => format!("waiting for batch #{ahead} (step {name})"),
+        None => format!("waiting for batch #{ahead}"),
+    }
+}
+
+/// What landing says of a batch's rounds (#2658).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rounds {
+    /// The most verification rounds the batch may take; 0 when not known.
+    pub limit: u32,
+    /// A split search has started.
+    pub split: bool,
+    /// Split runs finished of about this many, in the latest search.
+    pub split_done: u64,
+    pub split_total: u64,
+}
+
+static ROUNDS: std::sync::Mutex<Vec<(u64, Rounds)>> = std::sync::Mutex::new(Vec::new());
+
+fn with_rounds(batch: u64, f: impl FnOnce(&mut Rounds)) {
+    let mut w = ROUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match w.iter().position(|r| r.0 == batch) {
+        Some(i) => i,
+        None => {
+            w.push((batch, Rounds::default()));
+            let over = w.len().saturating_sub(64);
+            w.drain(..over);
+            w.len() - 1
+        }
+    };
+    f(&mut w[at].1);
+}
+
+/// The most verification rounds batch `batch` may take (#2658).
+pub fn set_round_limit(batch: u64, limit: u32) {
+    with_rounds(batch, |r| r.limit = limit);
+}
+
+/// A split search of batch `batch` has started, expecting about `total` runs.
+pub fn mark_split(batch: u64, total: u64) {
+    with_rounds(batch, |r| {
+        r.split = true;
+        r.split_done = 0;
+        r.split_total = total;
+    });
+}
+
+/// A split run of batch `batch` finished: `done` runs of about `total`.
+pub fn split_run(batch: u64, done: u64, total: u64) {
+    with_rounds(batch, |r| {
+        r.split_done = done;
+        r.split_total = total;
+    });
+}
+
+/// What landing says of batch `batch`'s rounds.
+pub fn rounds_of(batch: u64) -> Rounds {
+    ROUNDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|r| r.0 == batch)
+        .map(|r| r.1)
+        .unwrap_or_default()
+}
+
+pub fn round_limit(batch: u64) -> u32 {
+    rounds_of(batch).limit
+}
+
+pub fn split_started(batch: u64) -> bool {
+    rounds_of(batch).split
+}
+
 /// The promote state last written on each batch's members' records ([`promote_tick`]).
 static APPLIED: std::sync::Mutex<Vec<(u64, Promote)>> = std::sync::Mutex::new(Vec::new());
 
@@ -662,9 +898,11 @@ pub fn github_activity(jobs: &[Job], waiting_for_unit: bool) -> String {
 /// build segment. The id itself when it has none.
 pub fn suite_of(id: &str) -> String {
     let stem = id.strip_suffix("-host1").unwrap_or(id);
+    // The floor's local rerun after a fallback from the node (`-floor-<suite>-here`).
+    let stem = stem.strip_suffix("-here").unwrap_or(stem);
     let parts: Vec<&str> = stem.split('-').collect();
     let marker = |s: &str| {
-        matches!(s, "lint" | "fast" | "new")
+        matches!(s, "lint" | "floor" | "fast" | "new")
             || s == "u"
             || is_build(s)
             || s.strip_prefix('u')
@@ -674,6 +912,24 @@ pub fn suite_of(id: &str) -> String {
         Some(i) if i + 1 < parts.len() => parts[i + 1..].join("-"),
         _ => id.to_string(),
     }
+}
+
+/// The tier a run id names: `lint`, `floor`, `fast` or `new` from its marker, else `batch` (the
+/// batch tier's `u` runs; [`Live`] refines it to `clients` or `exit` from what landing planned).
+pub fn tier_of(id: &str) -> &'static str {
+    let stem = id.strip_suffix("-host1").unwrap_or(id);
+    let parts: Vec<&str> = stem.split('-').collect();
+    for p in parts.iter().skip(1) {
+        match *p {
+            "lint" => return "lint",
+            "floor" => return "floor",
+            "fast" => return "fast",
+            "new" => return "new",
+            "u" => return "batch",
+            _ => {}
+        }
+    }
+    "batch"
 }
 
 /// `b3` or `b3n1`: the segment of a build's id (the batch's own `b12` is segment 0).
@@ -711,6 +967,7 @@ pub fn assemble(i: &Inputs) -> Live {
         let mut s = BatchSuiteProgress {
             name,
             place,
+            tier: tier_of(&run.id).into(),
             ..Default::default()
         };
         if matches!(run.host, Host::GitHub(_)) {
@@ -778,16 +1035,25 @@ pub fn assemble(i: &Inputs) -> Live {
                 }
             }
         }
+        if matches!(run.host, Host::GitHub(_)) && s.activity.starts_with("waiting for a runner") {
+            s.waiting = s
+                .activity
+                .strip_prefix("waiting for ")
+                .unwrap_or(&s.activity)
+                .to_string();
+        }
         suites.push(s);
     }
     for (name, why) in i.node_waits {
-        if !suites.iter().any(|s| &s.name == name) {
-            suites.push(BatchSuiteProgress {
+        match suites.iter_mut().find(|s| &s.name == name) {
+            Some(s) => s.waiting = format!("a node ({why})"),
+            None => suites.push(BatchSuiteProgress {
                 name: name.clone(),
                 place: "a node".into(),
                 activity: format!("waiting: {why}"),
+                waiting: format!("a node ({why})"),
                 ..Default::default()
-            });
+            }),
         }
     }
     let waiting = match i.node_waits.first() {
@@ -889,6 +1155,15 @@ pub fn collect(
         web_base: &crate::github_links::base_for(d, project),
         pool: crate::github_links::pool_of(d, remote.iter().any(|r| r.waiting)),
     });
+    observe(batch, &live.suites);
+    // A planned suite's tier is the project's, where the run id does not name one (#2658).
+    if let Some(n) = note_of(batch) {
+        for s in live.suites.iter_mut().filter(|s| s.tier == "batch") {
+            if let Some(p) = n.planned.iter().find(|p| p.0 == s.name) {
+                s.tier = p.1.clone();
+            }
+        }
+    }
     if let Some(p) = promote {
         // Each move of the base restarts the quiet clock: the batch is working on it.
         live.last_progress_ms = live.last_progress_ms.max(p.at_ms);
@@ -1415,6 +1690,109 @@ mod tests {
         }
         assert!(building("b12-r1-0-b0-unit"));
         assert!(!building("b12-r1-0-u-unit"));
+    }
+
+    /// #2658: every tier's run id names its suite and its tier.
+    #[test]
+    fn every_tiers_run_id_names_its_suite_and_its_tier() {
+        for (id, suite, tier) in [
+            ("b12-r1-lint-clippy", "clippy", "lint"),
+            ("b12-r1-floor-cargo-workspace", "cargo-workspace", "floor"),
+            (
+                "b12-r1-floor-cargo-workspace-here",
+                "cargo-workspace",
+                "floor",
+            ),
+            ("b12-r1-0-u-cargo-workspace", "cargo-workspace", "batch"),
+            ("b12-r2x-3-u1732-swift", "swift", "batch"),
+            ("b12-r1-fast-unit", "unit", "fast"),
+            ("b12-r1-new-unit", "unit", "new"),
+            ("b12-r1-floor-unit-host1", "unit", "floor"),
+        ] {
+            assert_eq!(suite_of(id), suite, "{id}");
+            assert_eq!(tier_of(id), tier, "{id}");
+        }
+    }
+
+    #[test]
+    fn suites_report_counts_finished_running_and_waiting_suites() {
+        let planned: Vec<(String, String)> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|n| (n.to_string(), "batch".to_string()))
+            .collect();
+        let note = StepNote {
+            step: "suites".into(),
+            planned,
+            seen: ["a"].iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let live = vec![
+            BatchSuiteProgress {
+                name: "b".into(),
+                done: 12,
+                total: 40,
+                total_expected: true,
+                ..Default::default()
+            },
+            BatchSuiteProgress {
+                name: "c".into(),
+                waiting: "a node (marmot busy)".into(),
+                ..Default::default()
+            },
+            BatchSuiteProgress {
+                name: "d".into(),
+                waiting: "a node (marmot busy)".into(),
+                ..Default::default()
+            },
+        ];
+        let (p, detail, wait) = suites_report(&note, &live);
+        assert_eq!((p.done, p.total, p.unit.as_str()), (1, 5, "suites"));
+        assert_eq!(detail, "suite 2 of 5: b, 12 of ~40 tests");
+        assert_eq!(wait, "2 of 5 suites waiting for a node (marmot busy)");
+    }
+
+    #[test]
+    fn the_merging_note_names_the_member_and_then_the_resolver() {
+        let mut a = mason_landing::batch::AsmProgress {
+            total: 3,
+            done: 1,
+            ..Default::default()
+        };
+        let (done, total, detail) = merging_note(&a, &[7, 8, 9], 60);
+        assert_eq!((done, total), (1, 3));
+        assert_eq!(detail, "member 2 of 3 (#8)");
+        a.conflicts = 1;
+        a.running = vec![(8, "src/lib.rs".into())];
+        let (_, _, detail) = merging_note(&a, &[7, 8, 9], 60);
+        assert_eq!(
+            detail,
+            "resolving conflicts in #8 (src/lib.rs), up to 60 min"
+        );
+    }
+
+    #[test]
+    fn a_stacked_batch_names_the_batch_ahead_and_its_step() {
+        assert_eq!(
+            ahead_text(7, Some("suites")),
+            "waiting for batch #7 (step suites)"
+        );
+        assert_eq!(ahead_text(7, None), "waiting for batch #7");
+    }
+
+    #[test]
+    fn a_note_belongs_to_its_step_and_a_new_step_clears_it() {
+        let b = 990_201;
+        set_note(
+            b,
+            "merging",
+            "member 1 of 2",
+            Some((0, 2, "members", false)),
+        );
+        assert_eq!(note_of(b).unwrap().detail, "member 1 of 2");
+        enter_note(b, "suites");
+        let n = note_of(b).unwrap();
+        assert_eq!((n.step.as_str(), n.detail.as_str()), ("suites", ""));
+        assert!(n.figure.is_none());
     }
 
     #[test]

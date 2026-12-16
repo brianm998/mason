@@ -86,22 +86,29 @@ final class PhoneNavTests: XCTestCase {
         XCTAssertNil(PhoneLayout.tileTarget(state: "developing", rows: [4], connected: false))
     }
 
-    func testTheSessionStepperSendsWhatTheMacSends() {
+    func testAProviderStepperStepsThatProvidersOwnLimit() {
         let m = MonitorModel()
         var sent: [Mason_V1_Command] = []
         m.sender = { sent.append($0) }
+        var u = UsageView()
+        u.providers = [("first", 12), ("second", 10)].map { n, l in
+            var p = Mason_V1_ProviderStatus(); p.name = n; p.sessionsLimit = UInt32(l); return p
+        }
+        m.usage = u
         var home = HomeView()
         home.sessionsLimit = 4
         m.home = home
-        m.stepSessionLimit(by: 1)
-        m.stepSessionLimit(by: -1)
-        home.sessionsLimit = 0
-        m.home = home
-        m.stepSessionLimit(by: -1)
+        m.stepProviderSessionLimit("second", by: 1)
+        m.stepProviderSessionLimit("second", by: -1)
+        u.providers[1].sessionsLimit = 0
+        m.usage = u
+        m.stepProviderSessionLimit("second", by: -1)
         XCTAssertEqual(sent.count, 3)
         let units: [UInt32] = sent.compactMap { if case .setLimit(let l)? = $0.body { return l.units } else { return nil } }
-        XCTAssertEqual(units, [5, 3, 0])
-        if case .setLimit(let l)? = sent[0].body { XCTAssertEqual(l.resource, "llm:claude") } else { XCTFail() }
+        XCTAssertEqual(units, [11, 9, 0], "its own limit, never the total, never below 0")
+        for c in sent {
+            if case .setLimit(let l)? = c.body { XCTAssertEqual(l.resource, "llm:second") } else { XCTFail() }
+        }
     }
 }
 

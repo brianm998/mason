@@ -40,8 +40,8 @@
     var res = MasonPick.pickAssets(platform, rel);
     $("phone").hidden = res.status !== "unsupported" || (platform.os !== "ios" && platform.os !== "android");
     $("main").hidden = res.status === "none" || !$("phone").hidden;
-    if (res.status === "none") { $("status").textContent = "There is no MASON release yet."; return; }
-    $("status").textContent = "Latest release: " + res.version;
+    if (res.status === "none") { $("status").textContent = MasonPick.statusFor({ kind: "none" }); return; }
+    $("status").textContent = MasonPick.statusFor({ kind: "release", version: res.version, build: res.build });
     if (!$("phone").hidden) return;
     var archNote = platform.os === "linux" && platform.arch !== "unknown" ? " (" + platform.arch + ")" : "";
     $("detected").textContent = res.status === "unsupported"
@@ -62,10 +62,26 @@
     if ($("picker").querySelector('option[value="' + key + '"]')) $("picker").value = key;
   }
 
+  // Live API, only when the copy made at deploy is missing. Rejects with {kind: ...} for
+  // MasonPick.statusFor.
+  function fetchApi() {
+    return fetch(API, { headers: { Accept: "application/vnd.github+json" } }).then(function (r) {
+      if (r.status === 404) return null;
+      if (r.status === 403 || r.status === 429) {
+        var reset = parseInt(r.headers.get("X-RateLimit-Reset") || "", 10);
+        throw { kind: "rate_limit", reset: isNaN(reset) ? 0 : reset };
+      }
+      if (!r.ok) throw { kind: "network" };
+      return r.json();
+    }, function () { throw { kind: "network" }; });
+  }
+
   function load() {
     var fixture = params.get("release");
-    if (!fixture) return fetch(API, { headers: { Accept: "application/vnd.github+json" } })
-      .then(function (r) { if (r.status === 404) return null; if (!r.ok) throw new Error(r.status); return r.json(); });
+    if (!fixture) return fetch("release.json", { cache: "no-cache" })
+      .then(function (r) { if (!r.ok) throw new Error("no copy"); return r.json(); })
+      .then(function (j) { if (!j || !j.tag_name) throw new Error("bad copy"); return j; })
+      .catch(function () { return fetchApi(); });
     if (/\.js$/.test(fixture)) return new Promise(function (ok, bad) {
       var s = document.createElement("script"); s.src = fixture;
       s.onload = function () { ok(window.MASON_FIXTURE_RELEASE || null); }; s.onerror = bad;
@@ -81,12 +97,14 @@
     var p = uad && uad.getHighEntropyValues && !params.get("ua")
       ? uad.getHighEntropyValues(["architecture"]).then(function (h) { base.architecture = h.architecture; return base; }, function () { return base; })
       : Promise.resolve(base);
-    Promise.all([p, load().catch(function () { return undefined; })]).then(function (r) {
+    Promise.all([p, load().catch(function (e) { return { failed: e && e.kind ? e : { kind: "network" } }; })]).then(function (r) {
       var platform = MasonPick.detectPlatform(ua, r[0]);
       var rel = r[1];
-      if (rel === undefined) {
-        $("status").innerHTML = "";
-        $("status").appendChild(document.createTextNode("Could not reach GitHub. Use the "));
+      if (rel && rel.failed) {
+        // statusFor ends in "Use the releases page."; turn those words into a link.
+        var text = MasonPick.statusFor(rel.failed), tail = "releases page.";
+        $("status").textContent = "";
+        $("status").appendChild(document.createTextNode(text.slice(0, text.length - tail.length)));
         var a = el("a", "", "releases page"); a.href = "https://github.com/brianm998/mason/releases/latest";
         $("status").appendChild(a); $("status").appendChild(document.createTextNode("."));
         return;

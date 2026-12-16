@@ -3,7 +3,7 @@
 # s1336 exit test (#1281): exit scripts marked `# mason: cargo-only` are answered from the cargo
 # suite's run. The mark holds on every script that has it, a marked script the cargo run passed
 # prints `PASS sNNN (from cargo-workspace)` without running, one that is not listed or has other
-# logic runs whole, and the daemon passes the results on (unit tests in suites.rs).
+# logic runs whole, and the daemon passes the results on (unit tests in suites/).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 bash scripts/check-exit-guards.sh
