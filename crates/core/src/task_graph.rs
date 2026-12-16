@@ -93,6 +93,39 @@ pub struct Node {
     pub priority: Priority,
     pub status: Status,
     pub text: String,
+    /// Set on a fold card (#2759): the card stands for the fold's members.
+    pub fold: Option<Fold>,
+}
+
+/// Which kind of fold (#2759).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldKind {
+    /// A cluster whose tasks are all queued and not urgent, as one stack card.
+    Stack,
+    /// The cards of a pool cell past the first `POOL_SHOWN`, as a "+N more" card.
+    More,
+}
+
+impl FoldKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            FoldKind::Stack => "stack",
+            FoldKind::More => "more",
+        }
+    }
+}
+
+/// A fold: tasks drawn as one card until the owner opens it. `key` is the id of the first member
+/// (queue order for a stack, cell order for "more"); no card has a folded member's id, so the key
+/// is also the id of the fold's card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fold {
+    pub key: TaskId,
+    pub kind: FoldKind,
+    /// In card order, the first being `key`.
+    pub members: Vec<TaskId>,
+    /// Opened by the owner: the members are cards and no fold card is drawn.
+    pub open: bool,
 }
 
 /// What an edge stands for.
@@ -221,6 +254,10 @@ impl LayoutChoice {
 pub const BOARD_MIN_TASKS: usize = 20;
 /// Most rows of a pool strip in one zone.
 const POOL_ROWS: u32 = 6;
+/// A pool cell with more cards than this folds (#2759) ...
+pub const POOL_FOLD_OVER: usize = 6;
+/// ... into this many cards and a "+N more" card.
+pub const POOL_SHOWN: usize = 5;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Graph {
@@ -232,6 +269,8 @@ pub struct Graph {
     pub layout: Layout,
     /// Board layout only: the lane strips. Empty in timeline layout.
     pub groups: Vec<Group>,
+    /// Board layout only: every fold there could be, open or closed (#2759).
+    pub folds: Vec<Fold>,
     /// Failed tasks left out by the window and the cap.
     pub hidden_history: u32,
     /// Tasks of the selected projects that landed within the window.
@@ -289,6 +328,19 @@ pub fn layout_mode(
     now_ms: u64,
     window_ms: u64,
     choice: LayoutChoice,
+) -> Graph {
+    layout_folded(tasks, projects, now_ms, window_ms, choice, None)
+}
+
+/// `layout_mode` with folds (#2759) in the board layout. `expanded` lists the keys of the folds
+/// the owner opened; `None` leaves the board unfolded, as #2755 placed it.
+pub fn layout_folded(
+    tasks: &[GraphTask],
+    projects: &[String],
+    now_ms: u64,
+    window_ms: u64,
+    choice: LayoutChoice,
+    expanded: Option<&[TaskId]>,
 ) -> Graph {
     let by_id: BTreeMap<TaskId, &GraphTask> = tasks.iter().map(|t| (t.id, t)).collect();
     let selected = |t: &GraphTask| projects.is_empty() || projects.contains(&t.project);
@@ -392,8 +444,9 @@ pub fn layout_mode(
         bands,
         zones,
         groups,
+        folds,
     } = if board {
-        place_board(&order, &pairs, &holds)
+        place_board(&order, &pairs, &holds, expanded)
     } else {
         place_timeline(&order, &slot, &pairs)
     };
@@ -408,8 +461,16 @@ pub fn layout_mode(
             })
             .copied()
     };
+    // A task inside a closed fold has no card; its edges end at the fold's card.
+    let mut folded: BTreeMap<TaskId, TaskId> = BTreeMap::new();
+    for f in folds.iter().filter(|f| !f.open) {
+        for m in &f.members {
+            folded.insert(*m, f.key);
+        }
+    }
     let mut nodes: Vec<Node> = order
         .iter()
+        .filter(|t| !folded.contains_key(&t.id))
         .map(|t| {
             let fb = failed_blocker(t);
             let live = !matches!(t.state, State::Landed | State::Canceled);
@@ -447,9 +508,39 @@ pub fn layout_mode(
                 priority: t.priority,
                 status,
                 text,
+                fold: None,
             }
         })
         .collect();
+    for f in folds.iter().filter(|f| !f.open) {
+        let first = by_id[&f.key];
+        let n = f.members.len();
+        let (title, state, priority) = match f.kind {
+            FoldKind::Stack => (
+                format!("{n} queued · next #{}", f.key.0),
+                State::Queued,
+                f.members
+                    .iter()
+                    .map(|m| by_id[m].priority)
+                    .min_by_key(|p| *p as u8)
+                    .unwrap_or(first.priority),
+            ),
+            FoldKind::More => (format!("+{n} more"), first.state, first.priority),
+        };
+        nodes.push(Node {
+            id: f.key,
+            project: first.project.clone(),
+            title: title.clone(),
+            state,
+            step: String::new(),
+            slot: slot[&f.key],
+            lane: lane_of[&f.key],
+            priority,
+            status: Status::Waiting,
+            text: title,
+            fold: Some(f.clone()),
+        });
+    }
 
     // Hold edges come after the groups and lanes are set: a hold never moves a card.
     let mut kinds: Vec<(TaskId, TaskId, EdgeKind)> = pairs
@@ -463,7 +554,18 @@ pub fn layout_mode(
             }
         }
     }
+    let mut seen: BTreeSet<(TaskId, TaskId, bool)> = BTreeSet::new();
     let edges = kinds
+        .iter()
+        .map(|(a, b, kind)| {
+            (
+                *folded.get(a).unwrap_or(a),
+                *folded.get(b).unwrap_or(b),
+                *kind,
+            )
+        })
+        .filter(|(a, b, kind)| a != b && seen.insert((*a, *b, *kind == EdgeKind::Hold)))
+        .collect::<Vec<_>>()
         .iter()
         .map(|(a, b, kind)| {
             let (sa, sb) = (slot[a], slot[b]);
@@ -497,6 +599,7 @@ pub fn layout_mode(
             Layout::Timeline
         },
         groups,
+        folds,
         hidden_history,
         landed_count,
     }
@@ -509,6 +612,7 @@ struct Placed {
     bands: Vec<Band>,
     zones: Vec<Zone>,
     groups: Vec<Group>,
+    folds: Vec<Fold>,
 }
 
 /// The timeline layout: one slot per card, lanes by priority band and dependency group.
@@ -618,6 +722,7 @@ fn place_timeline(
         bands,
         zones,
         groups: vec![],
+        folds: vec![],
     }
 }
 /// The board layout (#2755): columns are zones, cards share slots, each dependency cluster gets
@@ -626,6 +731,7 @@ fn place_board(
     order: &[&GraphTask],
     pairs: &[(TaskId, TaskId)],
     holds: &[(TaskId, TaskId)],
+    expanded: Option<&[TaskId]>,
 ) -> Placed {
     let by_id: BTreeMap<TaskId, &GraphTask> = order.iter().map(|t| (t.id, *t)).collect();
     let edges: Vec<(TaskId, TaskId)> = pairs.iter().chain(holds.iter()).copied().collect();
@@ -705,18 +811,79 @@ fn place_board(
         v.sort_by_key(|id| cell_key(by_id[id]));
     }
 
+    // Folds (#2759), only when the caller asks for them.
+    let mut folds: Vec<Fold> = vec![];
+    let mut folded_cluster = vec![false; clusters.len()];
+    // Per project and zone: how many of the cell's first cards are shown (the rest fold).
+    let mut cell_fold: BTreeMap<(String, usize), usize> = BTreeMap::new();
+    if let Some(open) = expanded {
+        let is_open = |k: TaskId| open.contains(&k);
+        for (ci, c) in clusters.iter().enumerate() {
+            let all_queued = c.iter().all(|id| {
+                let t = by_id[id];
+                t.state == State::Queued && !t.attention && t.priority != Priority::Urgent
+            });
+            if !all_queued {
+                continue;
+            }
+            let mut members = c.clone();
+            members.sort_by_key(|id| (by_id[id].order, *id));
+            let key = members[0];
+            let open = is_open(key);
+            folded_cluster[ci] = !open;
+            folds.push(Fold {
+                key,
+                kind: FoldKind::Stack,
+                members,
+                open,
+            });
+        }
+        for (project, ids) in &pool {
+            let mut per_zone: [Vec<TaskId>; 7] = Default::default();
+            for id in ids {
+                per_zone[zone(*id)].push(*id);
+            }
+            for (z, zs) in per_zone.iter().enumerate() {
+                if zs.len() <= POOL_FOLD_OVER {
+                    continue;
+                }
+                let members = zs[POOL_SHOWN..].to_vec();
+                let key = members[0];
+                let open = is_open(key);
+                if !open {
+                    cell_fold.insert((project.clone(), z), POOL_SHOWN);
+                }
+                folds.push(Fold {
+                    key,
+                    kind: FoldKind::More,
+                    members,
+                    open,
+                });
+            }
+        }
+    }
+
     // Zone widths.
     let mut width = [0u32; 7];
-    for c in &clusters {
+    for (ci, c) in clusters.iter().enumerate() {
+        if folded_cluster[ci] {
+            width[0] = width[0].max(1);
+            continue;
+        }
         for id in c {
             let z = zone(*id);
             width[z] = width[z].max(level[id] + 1);
         }
     }
-    for v in pool.values() {
+    for (project, v) in &pool {
         let mut per = [0u32; 7];
         for id in v {
             per[zone(*id)] += 1;
+        }
+        for (z, n) in per.iter_mut().enumerate() {
+            if cell_fold.contains_key(&(project.clone(), z)) {
+                *n = POOL_SHOWN as u32 + 1;
+            }
         }
         for z in 0..7 {
             width[z] = width[z].max(per[z].div_ceil(POOL_ROWS));
@@ -741,6 +908,25 @@ fn place_board(
         (top, std::cmp::Reverse(far), c.iter().min().copied())
     });
     for c in &clusters {
+        if let Some(f) = folds
+            .iter()
+            .find(|f| !f.open && f.kind == FoldKind::Stack && c.contains(&f.key))
+        {
+            slot.insert(f.key, first[0] + width[0] - 1);
+            lane_of.insert(f.key, next_lane);
+            let low = c.iter().min().map_or(0, |i| i.0);
+            let projects: BTreeSet<String> = c.iter().map(|id| by_id[id].project.clone()).collect();
+            groups.push(Group {
+                label: format!("#{low} · {}", c.len()),
+                first_lane: next_lane,
+                last_lane: next_lane,
+                count: c.len() as u32,
+                projects: projects.into_iter().collect(),
+                kind: GroupKind::Cluster,
+            });
+            next_lane += 1;
+            continue;
+        }
         let mut cells: BTreeMap<(usize, u32), Vec<TaskId>> = BTreeMap::new();
         for id in c {
             cells.entry((zone(*id), level[id])).or_default().push(*id);
@@ -778,9 +964,14 @@ fn place_board(
             if zs.is_empty() {
                 continue;
             }
-            let rows = (zs.len() as u32).div_ceil(width[z]);
+            // A folded cell shows its first cards and the fold's card, which takes the key.
+            let shown: Vec<TaskId> = match cell_fold.get(&(project.clone(), z)) {
+                Some(n) => zs[..*n].iter().copied().chain([zs[*n]]).collect(),
+                None => zs.clone(),
+            };
+            let rows = (shown.len() as u32).div_ceil(width[z]);
             height = height.max(rows);
-            for (i, id) in zs.iter().enumerate() {
+            for (i, id) in shown.iter().enumerate() {
                 let i = i as u32;
                 slot.insert(*id, first[z] + i / rows);
                 lane_of.insert(*id, next_lane + i % rows);
@@ -816,6 +1007,7 @@ fn place_board(
         bands: vec![],
         zones,
         groups,
+        folds,
     }
 }
 
@@ -1337,6 +1529,116 @@ mod tests {
 
     fn board(ts: &[GraphTask]) -> Graph {
         layout_mode(ts, &[], NOW, WINDOW_MS, LayoutChoice::Board)
+    }
+
+    fn folded(ts: &[GraphTask], open: &[TaskId]) -> Graph {
+        layout_folded(ts, &[], NOW, WINDOW_MS, LayoutChoice::Board, Some(open))
+    }
+
+    fn lanes(g: &Graph) -> u32 {
+        g.groups.last().map_or(0, |x| x.last_lane + 1)
+    }
+
+    /// The tasks a graph accounts for: cards plus members of closed folds.
+    fn accounted(g: &Graph) -> Vec<TaskId> {
+        let mut v: Vec<TaskId> = vec![];
+        for n in &g.nodes {
+            match &n.fold {
+                Some(f) => v.extend(f.members.iter().copied()),
+                None => v.push(n.id),
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn folding_shrinks_the_board_and_every_task_is_a_card_or_in_one_fold() {
+        let ts = big();
+        let plain = board(&ts);
+        let g = folded(&ts, &[]);
+        assert!(!g.folds.is_empty());
+        assert!(
+            lanes(&g) < lanes(&plain),
+            "{} vs {}",
+            lanes(&g),
+            lanes(&plain)
+        );
+        let mut acc = accounted(&g);
+        acc.sort();
+        let mut want: Vec<TaskId> = plain.nodes.iter().map(|n| n.id).collect();
+        want.sort();
+        assert_eq!(acc, want);
+        // A fold card is no real task and no two cards share a cell.
+        for n in g.nodes.iter().filter(|n| n.fold.is_some()) {
+            let f = n.fold.as_ref().unwrap();
+            assert_eq!(f.key, n.id);
+            assert!(f.members.len() >= 2 || f.kind == FoldKind::More);
+            assert!(!f.open);
+        }
+        let cells: BTreeSet<(u32, u32)> = g.nodes.iter().map(|n| (n.slot, n.lane)).collect();
+        assert_eq!(cells.len(), g.nodes.len());
+        // Every edge ends at a card.
+        for e in &g.edges {
+            assert!(g.nodes.iter().any(|n| n.id == e.from));
+            assert!(g.nodes.iter().any(|n| n.id == e.to));
+        }
+    }
+
+    #[test]
+    fn the_folded_board_is_short() {
+        let g = folded(&big(), &[]);
+        assert!(lanes(&g) <= 20, "{} lanes", lanes(&g));
+    }
+
+    #[test]
+    fn expanding_every_fold_restores_the_board() {
+        let ts = big();
+        let plain = board(&ts);
+        let keys: Vec<TaskId> = folded(&ts, &[]).folds.iter().map(|f| f.key).collect();
+        let g = folded(&ts, &keys);
+        assert!(g.folds.iter().all(|f| f.open));
+        assert!(g.nodes.iter().all(|n| n.fold.is_none()));
+        let pos = |g: &Graph| -> Vec<(TaskId, u32, u32)> {
+            g.nodes.iter().map(|n| (n.id, n.slot, n.lane)).collect()
+        };
+        assert_eq!(pos(&g), pos(&plain));
+        assert_eq!(g.edges, plain.edges);
+        // None asked: no folds at all.
+        assert!(plain.folds.is_empty());
+    }
+
+    #[test]
+    fn a_queued_cluster_folds_into_a_stack_unless_urgent() {
+        let mut a = t(1, State::Queued);
+        a.order = 9;
+        let mut b = t(2, State::Queued);
+        b.order = 3;
+        b.blockers = vec![TaskId(1)];
+        let g = folded(&[a.clone(), b.clone()], &[]);
+        assert_eq!(g.nodes.len(), 1);
+        let n = &g.nodes[0];
+        assert_eq!(n.title, "2 queued · next #2");
+        assert_eq!(n.fold.as_ref().unwrap().kind, FoldKind::Stack);
+        assert!(g.edges.is_empty());
+        a.priority = Priority::Urgent;
+        let g = folded(&[a, b], &[]);
+        assert_eq!(g.nodes.len(), 2);
+        assert!(g.folds.is_empty());
+    }
+
+    #[test]
+    fn a_pool_cell_over_six_shows_five_and_a_more_card() {
+        let ts: Vec<GraphTask> = (1..=8).map(|i| t(i, State::Queued)).collect();
+        let g = folded(&ts, &[]);
+        assert_eq!(g.nodes.len(), 6);
+        let more = g.nodes.iter().find(|n| n.fold.is_some()).unwrap();
+        assert_eq!(more.title, "+3 more");
+        let key = more.id;
+        let open = folded(&ts, &[key]);
+        assert_eq!(open.nodes.len(), 8);
+        assert!(open.folds[0].open);
+        // Six cards do not fold.
+        assert!(folded(&ts[..6], &[]).folds.is_empty());
     }
 
     #[test]
