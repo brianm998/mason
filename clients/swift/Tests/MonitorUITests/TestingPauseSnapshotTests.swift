@@ -31,6 +31,6 @@ final class TestingPauseSnapshotTests: XCTestCase {
         XCTAssertNotNil(loading)
         XCTAssertNotNil(loaded)
         XCTAssertNotEqual(loading, loaded, "the counts did not change the dialog")
-        XCTAssertNotNil(render(TestingPauseBanner(text: "Testing paused: 31 of 84 landed", project: "mason", canEnd: true, end: {})))
+        XCTAssertNotNil(render(TestingPauseBanner(text: "Testing paused: 31 of 84 landed", project: "mason", canEnd: true, end: {}).frame(width: 600, height: 80)))
     }
 }
