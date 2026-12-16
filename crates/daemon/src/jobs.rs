@@ -8250,8 +8250,17 @@ fn settle_holds(
             return None;
         }
         c.d.provider_waits.end(c.task.0);
-        rec.write(c, "resume", spec);
-        report = runner.resume(report, hold_note(), spec.clone(), contract);
+        // No session id (an auth or credits failure printed only to stderr): there is nothing
+        // to resume, so the step starts fresh, as `settle_all` does.
+        if report.session_id.is_none() {
+            record_usage(c, spec, &report);
+            rec.write(c, "launch", spec);
+            contract.clear_pending();
+            report = runner.run(spec.clone(), contract);
+        } else {
+            rec.write(c, "resume", spec);
+            report = runner.resume(report, hold_note(), spec.clone(), contract);
+        }
     }
     crate::holds::session_ended(&c.d, &c.project.account, c.task.0, false);
     Some(report)
@@ -8321,6 +8330,35 @@ const MAX_SIGNALED_RETRIES: usize = 3;
 fn cli_was_signaled(detail: &str) -> bool {
     detail.contains("the CLI exited with status 143 and no result")
         || detail.contains("the CLI exited with status 137 and no result")
+        || detail.contains("the CLI was killed and gave no result")
+}
+
+/// The failure cause of an agent crash, from its detail. A killed or silent CLI and a lost
+/// event stream are not the code's: they end as "no result" or a lost host, which are retried
+/// (the 2026-12-15 audit: an unknown never ends as a red charged to the change).
+fn crash_cause(detail: &str) -> FailCause {
+    if detail.contains(mason_core::AGENT_UNREACHABLE) {
+        FailCause::ApiUnreachable
+    } else if (detail.starts_with("the CLI exited with status") && detail.contains("and no result"))
+        || detail.starts_with("the CLI was killed and gave no result")
+    {
+        FailCause::NoResult
+    } else if detail.contains("stream ended without Finished") || detail.contains("event stream lost") {
+        FailCause::HostLost
+    } else {
+        FailCause::AgentError
+    }
+}
+
+/// The prompt of a fresh session that carries on after the conversation outgrew the context.
+fn overflow_brief(prompt: &str, changed: &str) -> String {
+    format!(
+        "{prompt}\n\n## Continuing in a new session\n\nYour earlier session grew past the \
+         model's context window, so this session carries on from here with an empty \
+         conversation. Everything you committed is in the worktree.\n\nWhat was changed (`git \
+         log` and `git status` of the worktree):\n{changed}\n\nCarry on: finish what is \
+         left, keeping your reads short, and submit when the change is complete."
+    )
 }
 
 /// Holds, then lost hosts, until the step has an end that is neither. A lost host
@@ -8354,6 +8392,7 @@ fn settle_all(
     let mut report = settle_holds(c, runner, first, spec, contract, rec)?;
     let mut resumed = false;
     let mut fresh_after_gone = false;
+    let mut overflowed = false;
     let mut silent = false;
     let mut signaled_retries = 0usize;
     // How long this step run has waited for its API to be reachable, in all (#1257).
@@ -8465,6 +8504,20 @@ fn settle_all(
                 if resumed && !fresh_after_gone && transcript_gone(detail) =>
             {
                 fresh_after_gone = true;
+                true
+            }
+            StepEnd::Failed(FailReason::Crash { detail })
+                if !overflowed && detail.starts_with(mason_adapters::claude::CONTEXT_OVERFLOW) =>
+            {
+                // The conversation is too long to go on: a new session with a brief, once.
+                overflowed = true;
+                let changed = git::run(
+                    &c.wt,
+                    &["log", "--oneline", &format!("{}..HEAD", c.project.base_ref())],
+                )
+                .unwrap_or_default()
+                    + &git::run(&c.wt, &["status", "--short"]).unwrap_or_default();
+                brief = Some(overflow_brief(&spec.prompt, &changed));
                 true
             }
             StepEnd::Failed(FailReason::Crash { detail })
@@ -8843,13 +8896,7 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                     (r, FailCause::Timeout { queue_pct: pct })
                 }
                 FailReason::Crash { detail } => {
-                    let cause = if detail.contains(mason_core::AGENT_UNREACHABLE) {
-                        FailCause::ApiUnreachable
-                    } else if detail.starts_with("the CLI exited with status") && detail.contains("and no result") {
-                        FailCause::NoResult
-                    } else {
-                        FailCause::AgentError
-                    };
+                    let cause = crash_cause(&detail);
                     (format!("the agent failed: {detail}"), cause)
                 }
                 // Restarted until it could not be (see `settle_all`); the text names the losses.
@@ -11119,7 +11166,27 @@ mod tests {
 
 #[cfg(test)]
 mod signaled_tests {
-    use super::cli_was_signaled;
+    use super::{cli_was_signaled, crash_cause, overflow_brief};
+    use mason_core::FailCause;
+
+    #[test]
+    fn transient_agent_failures_are_outside_causes_and_retried() {
+        let killed = "the CLI was killed and gave no result; stderr: ";
+        assert!(cli_was_signaled(killed));
+        assert_eq!(crash_cause(killed), FailCause::NoResult);
+        assert_eq!(crash_cause("stream ended without Finished"), FailCause::HostLost);
+        assert_eq!(crash_cause("event stream lost"), FailCause::HostLost);
+        assert_eq!(crash_cause("bad request"), FailCause::AgentError);
+        for c in [FailCause::NoResult, FailCause::HostLost] {
+            assert_eq!(c.class(), mason_core::FailClass::Outside);
+        }
+    }
+
+    #[test]
+    fn the_overflow_brief_keeps_the_prompt_and_the_changes() {
+        let b = overflow_brief("PROMPT", "abc commit");
+        assert!(b.starts_with("PROMPT") && b.contains("abc commit"));
+    }
 
     #[test]
     fn a_sigterm_exit_is_signaled_and_a_plain_failure_is_not() {
