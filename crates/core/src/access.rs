@@ -245,7 +245,11 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
         OwnerOnly,
     ),
     ("DELETE", "/projects/{name}/testing-pause", OwnerOnly),
-    ("POST", "/projects/{name}/testing-pause/suggestion", OwnerOnly),
+    (
+        "POST",
+        "/projects/{name}/testing-pause/suggestion",
+        OwnerOnly,
+    ),
     ("POST", "/projects/{name}/ssh-remote", OwnerOnly),
     (
         "POST",
