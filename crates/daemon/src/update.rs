@@ -3407,8 +3407,14 @@ mod tests {
     #[test]
     fn the_clock_reads_the_same_as_date_does() {
         for at in [0u64, 86_399, 1_700_000_000, 1_765_800_000, 1_782_000_123] {
-            let out = Command::new("/bin/date")
-                .args(["-r", &at.to_string(), "+%H:%M"])
+            let when = if cfg!(target_os = "macos") {
+                at.to_string()
+            } else {
+                format!("@{at}")
+            };
+            let flag = if cfg!(target_os = "macos") { "-r" } else { "-d" };
+            let out = Command::new("date")
+                .args([flag, &when, "+%H:%M"])
                 .output()
                 .expect("date runs");
             let want = String::from_utf8_lossy(&out.stdout).trim().to_string();
