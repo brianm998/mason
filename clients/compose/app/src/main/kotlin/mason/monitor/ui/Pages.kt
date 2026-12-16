@@ -830,6 +830,7 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
                 LinkedText(model, batchHeaderText(grp), theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
                 grp.header?.let { LandNowButton(model, LandNowTarget.Batch(it.id), model.canLandNow(it)) }
             }
+            batchStepBar(grp)?.let { StepBar(it, theme) }
             val why = grp.header?.severity_reason.orEmpty()
             if (why.isNotEmpty() && grp.header?.severity != "ok") {
                 Text(why, style = theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
@@ -971,6 +972,39 @@ fun batchSuiteCount(s: mason.v1.BatchSuiteProgress): String {
     if (s.done == 0L) return ""
     if (s.total == 0L) return "${grouped(s.done)} tests"
     return "${grouped(s.done)} of ${if (s.total_expected) "~" else ""}${grouped(s.total)} tests"
+}
+
+private val stepOf = Regex("^step (\\d+) of (\\d+)")
+private val cratesOf = Regex(", (\\d+) of (\\d+) crates")
+
+/**
+ * How far a suite's "step K of N (name)" activity has got, 0..1: the steps before K are done, and
+ * "A of B crates" says how much of step K is. Null for any other activity ("running").
+ */
+fun batchStepFraction(activity: String): Double? {
+    val m = stepOf.find(activity) ?: return null
+    val k = m.groupValues[1].toDouble()
+    val n = m.groupValues[2].toDouble()
+    if (n <= 0.0 || k < 1.0 || k > n) return null
+    val u = cratesOf.find(activity)
+    val inner = if (u != null && u.groupValues[2].toDouble() > 0.0) {
+        minOf(u.groupValues[1].toDouble() / u.groupValues[2].toDouble(), 1.0)
+    } else 0.0
+    return (k - 1 + inner) / n
+}
+
+/** The step bar of a batch's first suite that reports a step; null when none does. */
+fun batchStepBar(g: LandingBatchGroup): Double? =
+    g.header?.suites?.firstNotNullOfOrNull { batchStepFraction(it.activity) }
+
+/** A thin bar filled to [fraction]. */
+@Composable
+internal fun StepBar(fraction: Double, theme: Theme) {
+    Box(
+        Modifier.fillMaxWidth().height(3.dp).background(theme.muted.copy(alpha = 0.25f)).testTag("suitestepbar"),
+    ) {
+        Box(Modifier.fillMaxWidth(fraction.toFloat().coerceIn(0f, 1f)).height(3.dp).background(theme.text))
+    }
 }
 
 /** Stuck is the attention colour, a warning the slow (amber) one, else the normal text. */

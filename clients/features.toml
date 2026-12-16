@@ -463,6 +463,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.landing-lint-step-bar]
+description = "A landing batch's lint run shows which of its seven checks is running and, for clippy, how many crates are built (\"step 6 of 7 (clippy), 120 of 253 crates\"); where a suite's activity reads \"step K of N\" a thin bar is drawn for K/N, with the crate fraction inside the step"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+platform_reason = "Phone apps follow the desktop monitors"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
 [feature.github-links]
 description = "Every live GitHub run of a landing batch or a task has a clickable link: suites, CI (also while queued), PRs, and the runners page while a run waits for a runner unit; task cards carry a GitHub chip"
 swift = "done"

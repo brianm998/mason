@@ -338,7 +338,12 @@ uses = { compile = 1 }
 # lint errors and five unformatted files landed in two days because neither the batch's tests nor
 # the rebuild of a skipped batch ran them (s521).
 [suite.lint]
-command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml && echo "lint clean"'''
+# Each check is announced by `lint step K of 7: name`, so the monitors can say how far the lint
+# has got (display only: crates/daemon/src/batch_progress.rs reads the markers, and neither the
+# markers nor cargo's progress lines match pass_regex or fail_regex). Clippy writes its
+# `Building [=>] N/M: crate` lines without a terminal. The conformance run is not `-q`, so its
+# build shows in the log and the run does not look stalled.
+command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && cargo fmt --all -- --check && echo "lint step 6 of 7: clippy" && CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings && echo "lint step 7 of 7: conformance" && cargo run -p mason-conformance -- features clients/features.toml && echo "lint clean"'''
 parser = "regex"
 # Every check above prints nothing when clean, so the command ends with one result line.
 # '^$' would match no line of a clean run (see windows-check) and judge it vacuous.

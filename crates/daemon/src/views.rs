@@ -4993,6 +4993,7 @@ mod batch_state_tests {
             expected: &|_| Some(3635),
             whole: &|_| Some(3635),
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         })
@@ -5153,6 +5154,7 @@ mod batch_state_tests {
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         });
