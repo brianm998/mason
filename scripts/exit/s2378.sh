@@ -11,7 +11,9 @@ for t in a_known_name_goes_to_cargo an_exit_script_id_is_never_a_cargo_filter \
     grep -q "fn $t()" "$f" || { echo "missing unit test $t"; exit 1; }
 done
 grep -q 'filtercheck::resolve' crates/daemon/src/jobs.rs
-grep -q '^pub mod filtercheck;' crates/daemon/src/lib.rs
-grep -q '^mod check_filters;' crates/daemon/tests/it/main.rs
+test -f crates/daemon/src/filtercheck.rs
+grep -Fxq 'include!(concat!(env!("OUT_DIR"), "/daemon_mods.rs"));' crates/daemon/src/lib.rs
+grep -Fxq 'daemon_mods!();' crates/daemon/src/lib.rs
+grep -Fxq 'mason_it_modules::it_modules!();' crates/daemon/tests/it/main.rs
 grep -q 'fn a_filter_that_names_no_test_never_starts_the_filtered_run()' crates/daemon/tests/it/check_filters.rs
 echo "s2378 ok"
