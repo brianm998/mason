@@ -4991,6 +4991,20 @@ impl Runner {
                     self.say(&format!(
                         "waiting to land again (batch #{batch_id} abandoned by the owner)"
                     ));
+                } else if !self.land_now_alone().is_empty() {
+                    let alone: Vec<String> = self
+                        .land_now_alone()
+                        .iter()
+                        .map(|t| format!("#{}", t.0))
+                        .collect();
+                    note = format!(
+                        "taken out of batch #{batch_id} and landed alone: {}; the others go on verifying in a new batch",
+                        alone.join(", ")
+                    );
+                    self.say(&format!(
+                        "waiting to land again (batch #{batch_id}: Land now took {} out)",
+                        alone.join(", ")
+                    ));
                 } else if self.forced() {
                     note = "a member was forced by the owner: the batch stopped and its tasks are queued again; the forced one lands alone".to_string();
                     self.say(&format!(
@@ -7723,6 +7737,12 @@ impl Runner {
         // -- the verdicts
         let was_ok = outcome.is_ok();
         let all_ids: Vec<u64> = ids.clone();
+        // A member Land now took out of the batch keeps its mark and lands alone next.
+        for id in all_ids.iter().filter(|i| deferred.contains(i)) {
+            if self.land_now_alone().iter().any(|t| t.0 == *id) && !keep_now.contains(id) {
+                keep_now.push(*id);
+            }
+        }
         // Land now is for this batch: a task it did not land goes back to the ordinary queue.
         for id in all_ids
             .iter()
@@ -8790,7 +8810,19 @@ impl Runner {
     fn forced(&self) -> bool {
         // An abandoned batch stops the same way, whatever its kind.
         self.link.abandoned().is_some()
-            || (self.kind != "force" && !self.forced_members().is_empty())
+            || (self.kind != "force"
+                && (!self.forced_members().is_empty() || !self.land_now_alone().is_empty()))
+    }
+
+    /// The members Land now was pressed on while the batch's other members did not get it: each
+    /// leaves the batch and lands alone, the rest keep verifying in a batch without it.
+    fn land_now_alone(&self) -> Vec<TaskId> {
+        crate::suites::Members {
+            tasks: self.member_tasks.clone(),
+            project: self.project().id.clone(),
+            ..Default::default()
+        }
+        .land_now_alone(&self.d)
     }
 
     fn verify(

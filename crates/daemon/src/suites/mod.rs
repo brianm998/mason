@@ -384,23 +384,56 @@ impl Members {
     /// pressed Land now on a member while it ran, if it is. Unlike force, it keeps the
     /// freeze: a frozen project's batch is stopped only when a member is the fix.
     pub fn land_now(&self, d: &Daemon) -> Option<String> {
-        let t = self.tasks.iter().find(|t| {
-            d.store.landing_flag(t.0).ok().flatten().as_deref() == Some(LAND_NOW_RUNNING)
-        })?;
-        let frozen = d
-            .store
-            .freezes()
-            .ok()
-            .and_then(|v| v.into_iter().find(|f| f.project == self.project));
-        if let Some(f) = frozen {
-            if !self.tasks.iter().any(|x| Some(x.0) == f.fix_task) {
-                return None;
-            }
+        let flagged = self.land_now_flagged(d);
+        // Land now is per task: the batch stops its suites only when every member carries it.
+        if flagged.is_empty() || flagged.len() < self.tasks.len() {
+            return None;
+        }
+        let t = flagged[0];
+        if !self.freeze_allows(d, &flagged) {
+            return None;
         }
         Some(format!(
             "land now by the owner (task #{}): the remaining tests run after the merge",
             t.0
         ))
+    }
+
+    /// The members that carry the Land now flag, in batch order.
+    fn land_now_flagged(&self, d: &Daemon) -> Vec<TaskId> {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                d.store.landing_flag(t.0).ok().flatten().as_deref() == Some(LAND_NOW_RUNNING)
+            })
+            .copied()
+            .collect()
+    }
+
+    /// A frozen project's batch is stopped only when a member is the freeze's fix.
+    fn freeze_allows(&self, d: &Daemon, flagged: &[TaskId]) -> bool {
+        let frozen = d
+            .store
+            .freezes()
+            .ok()
+            .and_then(|v| v.into_iter().find(|f| f.project == self.project));
+        match frozen {
+            Some(f) => flagged.iter().any(|x| Some(x.0) == f.fix_task),
+            None => true,
+        }
+    }
+
+    /// The members the owner pressed Land now on while the others of the batch did not get it:
+    /// they leave the batch and land alone; the rest is verified in a batch without them.
+    pub fn land_now_alone(&self, d: &Daemon) -> Vec<TaskId> {
+        let flagged = self.land_now_flagged(d);
+        if flagged.is_empty() || flagged.len() >= self.tasks.len() {
+            return vec![];
+        }
+        if !self.freeze_allows(d, &flagged) {
+            return vec![];
+        }
+        flagged
     }
 
     /// Remember that Land now stopped `scope`.
