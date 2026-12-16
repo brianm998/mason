@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Files each Dependabot pull request as an issue labelled `mason`, so MASON's tracker imports it
+# as a proposed task (the project's work is tasks, not pull requests). The task makes the same
+# change on its own branch, where MASON's checks and landing test it; once it lands, Dependabot
+# closes its pull request as up to date. CI runs nothing on these pull requests (ci.yml).
+#
+# pull_request_target runs this file from develop, never the pull request's code, and nothing is
+# checked out. Titles and bodies reach the shell only through env, never through ${{ }}.
+name: dependabot-issues
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+  # Files issues for the open Dependabot pull requests that have none yet.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependabot-issues
+  cancel-in-progress: false
+
+jobs:
+  file:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      ONE_PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: File an issue per Dependabot pull request
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh label create mason --color 0e8a16 \
+            --description "Imported by MASON as a task" 2>/dev/null || true
+          if [ -n "${ONE_PR:-}" ]; then
+            prs="$ONE_PR"
+          else
+            prs=$(gh pr list --author app/dependabot --state open --limit 100 --json number --jq '.[].number')
+          fi
+          for n in $prs; do
+            marker="(Dependabot PR #$n)"
+            if gh issue list --state all --search "\"$marker\" in:title" --limit 5 \
+                --json title --jq '.[].title' | grep -qF "$marker"; then
+              echo "#$n: already filed"
+              continue
+            fi
+            title=$(gh pr view "$n" --json title --jq .title)
+            url=$(gh pr view "$n" --json url --jq .url)
+            files=$(gh pr view "$n" --json files --jq '.files[].path | "- " + .')
+            body_file=$(mktemp)
+            cat > "$body_file" <<BODY
+          Dependabot opened $url.
+
+          Make the same change on this task's branch: take the diff with \`gh pr diff $n\`
+          and apply it. Every action stays pinned by full commit SHA with its version in a
+          trailing comment (\`scripts/check-action-pins.sh\`). Read the action's release notes
+          between the two versions for breaking changes to the inputs or behaviour the
+          workflows use, and adjust them.
+
+          Files it changes:
+          $files
+
+          CI does not run on Dependabot pull requests; MASON's checks and landing test the
+          change. Once it lands, Dependabot closes $url as up to date.
+          BODY
+            gh issue create --title "$title $marker" --body-file "$body_file" --label mason
+            echo "#$n: filed"
+          done
