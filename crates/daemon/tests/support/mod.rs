@@ -29,8 +29,12 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
     static BUILT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     // The coverage job builds every binary once, instrumented, and names where they are: a
     // nested build here would compile an uninstrumented copy whose counters reach no profile.
+    // A binary the job did not build (no test of its package needs it) is built as usual.
     if let Some(dir) = std::env::var_os("MASON_COVMAP_BINS") {
-        return PathBuf::from(dir).join(name);
+        let exe = PathBuf::from(dir).join(name);
+        if exe.exists() {
+            return exe;
+        }
     }
     let exe = std::env::current_exe().unwrap();
     let target = exe.parent().unwrap().parent().unwrap();
