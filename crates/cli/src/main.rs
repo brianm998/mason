@@ -76,6 +76,7 @@ mod resources;
 mod service;
 mod submit;
 mod testing;
+mod tiers;
 
 use client::{CallError, Daemon};
 use serde_json::{json, Value};
@@ -270,6 +271,7 @@ mason: command-line client for the MASON pipeline
                                       MASON agent session destructive git and rm commands are refused
   mason hook guard                    that refusal alone; MASON registers it for every Claude agent it starts
   mason hook skill --policy <file>    refuse a skill that is not the project's or the owner's; registered the same way
+  mason tiers why <path[::fn]>   which code tier a path is in and the rule that decided it
   mason definition check [FILE] [--project P]
                                       validate a definition (default .mason/mason.toml) and dry-run it;
                                       --project also knows P's approved plugin step types
@@ -700,6 +702,23 @@ fn main() {
         match a.pos().as_deref() {
             Some("filing") => print!("{}", mason_definition::filing::HELP),
             _ => println!("{HELP}"),
+        }
+        return;
+    }
+
+    if cmd == "tiers" {
+        let sub = a.pos().unwrap_or_default();
+        if sub != "why" {
+            die("tiers what? why <path[::fn]>");
+        }
+        let target = a
+            .pos()
+            .unwrap_or_else(|| die("tiers why what? give a path or path::fn"));
+        finish(&a);
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        match tiers::why(&root, &target) {
+            Ok(text) => println!("{text}"),
+            Err(e) => die(&e),
         }
         return;
     }
