@@ -2,12 +2,35 @@
 
 import Foundation
 
+/// The layout picker's values; the raw value is what `Subscribe.graph_layout` carries.
+public enum TaskGraphLayoutChoice: String, CaseIterable, Sendable {
+    case auto, timeline, board
+
+    public var title: String { rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
+}
+
 /// Task #2145: the task graph page's card size and orientation, kept in the preferences.
 extension MonitorModel {
     public enum GraphKeys {
         /// The older card scale; read until the card size is first changed.
         public static let scale = "taskGraph.scale"
         public static let vertical = "taskGraph.vertical"
+        /// The layout choice (#2756): `auto`, `timeline` or `board`.
+        public static let layout = "taskGraph.layout"
+    }
+
+    /// The layout the page asks the daemon for; `auto` when none was kept or the value is unknown.
+    public var taskGraphLayout: TaskGraphLayoutChoice {
+        _ = prefsRevision
+        return TaskGraphLayoutChoice(rawValue: prefs.string(GraphKeys.layout) ?? "") ?? .auto
+    }
+
+    /// Keeps the choice and sends the subscription again, so the daemon lays the graph out anew.
+    public func setTaskGraphLayout(_ choice: TaskGraphLayoutChoice) {
+        guard choice != taskGraphLayout else { return }
+        prefs.setString(choice.rawValue, for: GraphKeys.layout)
+        prefsRevision &+= 1
+        subscribe?()
     }
 
     /// The graph's card size (S when none was kept; an old `taskGraph.scale` maps to the nearest size).

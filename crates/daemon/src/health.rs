@@ -147,10 +147,10 @@ mod signature_tests {
 }
 
 /// The CPU percentage and where it came from: the configured source, else the
-/// `MASON_CPU_FILE` test file, else the load average.
+/// test config `cpu_file`, else the load average.
 fn load_reading(
     cpu: Option<&dyn CpuSource>,
-    cpu_file: Option<std::ffi::OsString>,
+    cpu_file: Option<std::path::PathBuf>,
 ) -> (Option<u32>, Option<&'static str>) {
     match (cpu, cpu_file) {
         (Some(c), _) => {
@@ -158,7 +158,7 @@ fn load_reading(
             (p, Some(s))
         }
         (None, Some(f)) => {
-            let p = crate::cpu::FileCpu(f.into()).busy_pct();
+            let p = crate::cpu::FileCpu(f).busy_pct();
             (p, p.map(|_| "file"))
         }
         (None, None) => {
@@ -519,7 +519,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         .as_ref()
         .is_some_and(|c| c.source() == "assumed-busy");
     (x.load_pct, x.load_source) =
-        load_reading(d.cfg.cpu.as_deref(), std::env::var_os("MASON_CPU_FILE"));
+        load_reading(d.cfg.cpu.as_deref(), crate::testcfg::path("cpu_file"));
     x.load_assumed = x.load_assumed || x.load_source == Some("assumed-busy");
     x.mem_free_mb = crate::sched::measure_free_memory_mb();
     x.stall_ms = disk_probe_ms(d);
@@ -1152,8 +1152,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
     };
     let project = project.clone();
     let wt = make_checkout(d, sid, &project);
-    let agent = project.agent();
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, agent.provider, &project.overlay_text);
+    let (_, eff) = crate::jobs::session_agent_for(d, &project);
     let tier = if severe {
         mason_definition::tiers::Tier::Deep
     } else {
@@ -2032,7 +2031,7 @@ mod load_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("cpu");
         std::fs::write(&f, "37\n").unwrap();
-        assert_eq!(load_reading(None, Some(f.into())), (Some(37), Some("file")));
+        assert_eq!(load_reading(None, Some(f)), (Some(37), Some("file")));
         std::fs::remove_dir_all(&dir).ok();
     }
 

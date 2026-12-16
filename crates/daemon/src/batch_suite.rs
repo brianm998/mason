@@ -2,8 +2,11 @@
 
 //! Historical suite observations. Only the batch views consume these records.
 use crate::{daemon::Daemon, place::Place, placetimes};
+use mason_definition::code_tiers::{Tier, Tiers};
+use mason_landing::git;
 use mason_protocol::{BatchSuiteRun, BatchSuiteSegment};
 use mason_store::Store;
+use std::path::Path;
 
 fn key(batch: u64) -> String {
     format!("batch_suite:{batch}")
@@ -159,8 +162,126 @@ pub fn segment(
     });
 }
 
-pub(crate) fn counted(store: &Store, round: &str, suite: &str, count: usize) {
+pub(crate) fn counted(
+    store: &Store,
+    round: &str,
+    suite: &str,
+    cwd: &Path,
+    results: &mason_testing::results::Results,
+) {
+    let count = results.executed();
+    let names: Vec<&str> = results
+        .cases
+        .iter()
+        .filter(|c| c.status != mason_testing::results::Status::Skip && !c.credited)
+        .map(|c| c.name.as_str())
+        .collect();
+    let line = tier_line(cwd, &names);
     edit(store, round, suite, move |r| {
         r.scope = r.scope.replacen("(? of ~", &format!("({count} of ~"), 1);
+        if let Some(line) = line {
+            add_line(r, &line);
+        }
     });
+}
+
+/// Puts `line` after the scope line (and replaces an earlier one: a rerun counts again).
+fn add_line(r: &mut BatchSuiteRun, line: &str) {
+    let first = r.scope.lines().next().unwrap_or("").to_string();
+    r.scope = if first.is_empty() {
+        line.to_string()
+    } else {
+        format!("{first}\n{line}")
+    };
+}
+
+/// Reporting only (decision 2695): sets the tier line of a round. No selection, placement or
+/// verdict reads it.
+pub fn picked_tiers(store: &Store, round: &str, suite: &str, line: String) {
+    edit(store, round, suite, move |r| add_line(r, &line));
+}
+
+/// "picked tests by tier: C0 12, C1 40, C2 300, C3 5, unknown 3": the tier of the file that
+/// defines each test, by `.mason/tiers.toml` in `cwd`. `None` when there is no such file.
+/// A test's file is found by its last path segment (`git grep` for `fn name`); when several
+/// files define that name the module segments of the test pick among them, and a name that
+/// stays ambiguous between tiers, or is not found, counts as unknown.
+pub fn tier_line(cwd: &Path, names: &[&str]) -> Option<String> {
+    let text = std::fs::read_to_string(cwd.join(".mason/tiers.toml")).ok()?;
+    let tiers = Tiers::parse(&text).ok()?;
+    let mut leaves: Vec<&str> = names
+        .iter()
+        .map(|n| n.rsplit("::").next().unwrap_or(n))
+        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .collect();
+    leaves.sort_unstable();
+    leaves.dedup();
+    let mut defs: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for chunk in leaves.chunks(400) {
+        let mut cmd = git::command_in(cwd);
+        cmd.args(["grep", "-n", "-F"]);
+        for n in chunk {
+            cmd.arg("-e").arg(format!("fn {n}"));
+        }
+        cmd.args(["--", "*.rs"]);
+        let Ok(out) = cmd.output() else { continue };
+        for l in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = l.splitn(3, ':');
+            let (Some(file), Some(_), Some(text)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Some((_, after)) = text.split_once("fn ") else {
+                continue;
+            };
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let files = defs.entry(name).or_default();
+            if !files.iter().any(|f| f == file) {
+                files.push(file.to_string());
+            }
+        }
+    }
+    let mut counts = [0usize; 5];
+    for name in names {
+        let mut segs: Vec<&str> = name.split("::").collect();
+        let leaf = segs.pop().unwrap_or("");
+        let mut files: Vec<&String> = defs
+            .get(leaf)
+            .map(|v| v.iter().collect())
+            .unwrap_or_default();
+        if files.len() > 1 {
+            let by_module: Vec<&String> = files
+                .iter()
+                .copied()
+                .filter(|f| {
+                    let stem = f.rsplit('/').next().unwrap_or(f).trim_end_matches(".rs");
+                    segs.contains(&stem)
+                })
+                .collect();
+            if !by_module.is_empty() {
+                files = by_module;
+            }
+        }
+        let mut tier: Option<Tier> = None;
+        let mut mixed = false;
+        for f in &files {
+            let t = tiers.tier_of(f, None).0;
+            match tier {
+                None => tier = Some(t),
+                Some(u) if u != t => mixed = true,
+                _ => {}
+            }
+        }
+        match tier {
+            Some(t) if !mixed => counts[t as usize] += 1,
+            _ => counts[4] += 1,
+        }
+    }
+    Some(format!(
+        "picked tests by tier: C0 {}, C1 {}, C2 {}, C3 {}, unknown {}",
+        counts[0], counts[1], counts[2], counts[3], counts[4]
+    ))
 }

@@ -17,7 +17,7 @@ kill_hosts() {
 }
 cleanup() { stop_daemon; kill_hosts; rm -rf "$root"; }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 cdir="$root/c"; mkdir -p "$cdir/projects"

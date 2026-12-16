@@ -257,6 +257,10 @@ impl Host for GitHost {
         self.judge.secret_missing(train)
     }
 
+    fn file_missing(&self, sha: &str, path: &str) -> Result<bool, String> {
+        Ok(git::run(self.dir(), &["cat-file", "-e", &format!("{sha}:{path}")]).is_err())
+    }
+
     fn plan(&self, train: &Train, world: &World) -> Result<Plan, String> {
         let facts = gather(world, self.project, &self.repo, train, (self.now_ms)())?;
         Ok(plan(train, &facts))

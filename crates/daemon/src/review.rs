@@ -259,17 +259,46 @@ pub fn set(d: &Daemon, change: &Value, who: &str) -> Result<(), (u16, String)> {
 /// The model and effort the review session runs on: what the settings name, over the
 /// provider's built-in diagnosis pair (`opus` at `medium` for Claude).
 pub fn model_and_effort(d: &Daemon, s: &Settings) -> Entry {
-    use mason_definition::tiers::{builtin_diagnose, resolve_diagnose};
     let own = crate::proposals::self_project(d);
-    let provider = own.map_or(crate::config::Provider::Claude, |(_, p)| p.agent().provider);
-    let text = own.map_or("", |(_, p)| p.overlay_text.as_str());
-    let eff = crate::tiermap::effective(&d.cfg.config_dir, provider, text);
+    let Some((_, p)) = own else {
+        return entry_for(
+            &d.cfg.config_dir,
+            crate::config::Provider::Claude,
+            crate::config::Provider::Claude,
+            "",
+            s,
+        );
+    };
+    // The review runs on the project's routed account, which may be another provider's.
+    let on = crate::jobs::session_agent_for(d, p).0.provider;
+    entry_for(
+        &d.cfg.config_dir,
+        p.agent().provider,
+        on,
+        &p.overlay_text,
+        s,
+    )
+}
+
+/// The pair for a review that runs on `provider`'s account. The settings name a model of the
+/// project's `preferred` provider, so on another provider's account they are not used and the
+/// account provider's built-in pair stands (task 2961).
+pub(crate) fn entry_for(
+    config_dir: &std::path::Path,
+    preferred: crate::config::Provider,
+    provider: crate::config::Provider,
+    overlay_text: &str,
+    s: &Settings,
+) -> Entry {
+    use mason_definition::tiers::{builtin_diagnose, resolve_diagnose};
+    let eff = crate::tiermap::effective(config_dir, provider, overlay_text);
+    let mine = preferred == provider;
     resolve_diagnose(
         builtin_diagnose(crate::tiermap::name(provider), &eff.mapping),
         None,
         Entry {
-            model: s.model.clone(),
-            effort: s.effort.clone(),
+            model: s.model.clone().filter(|_| mine),
+            effort: s.effort.clone().filter(|_| mine),
         },
     )
     .0
@@ -1328,6 +1357,23 @@ pub fn validator(wt: PathBuf) -> mason_adapter_api::contract::Validator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_review_model_follows_the_account_the_review_runs_on() {
+        use crate::config::Provider;
+        let dir = std::env::temp_dir();
+        let s = Settings {
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            ..Settings::default()
+        };
+        let own = entry_for(&dir, Provider::Claude, Provider::Claude, "", &s);
+        assert_eq!(own.model.as_deref(), Some("opus"));
+        assert_eq!(own.effort.as_deref(), Some("high"));
+        let other = entry_for(&dir, Provider::Claude, Provider::Codex, "", &s);
+        assert_ne!(other.model.as_deref(), Some("opus"));
+        assert_ne!(other.effort.as_deref(), Some("high"));
+    }
 
     #[test]
     fn a_settings_file_is_read_whole_or_not_at_all() {

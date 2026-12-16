@@ -14,8 +14,9 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --workspace --bins
+cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
+. scripts/lib/test-config.sh
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { echo "FAILED: $*" >&2; tail -30 "$root/masond.log" >&2 || true; exit 1; }
@@ -87,7 +88,7 @@ remote = "origin"
 test = "false"
 TOML
 echo 0 > "$root/cpu"
-MASON_CPU_FILE="$root/cpu" \
+MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" \
   "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 end=$((SECONDS + 120))

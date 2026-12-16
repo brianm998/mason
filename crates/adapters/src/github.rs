@@ -688,6 +688,32 @@ impl GitHostAdapter for GitHub {
         Ok(())
     }
 
+    fn post_commit_status(
+        &self,
+        sha: &str,
+        context: &str,
+        state: &str,
+        description: &str,
+    ) -> Result<(), ApiError> {
+        // GitHub cuts a description at 140 characters.
+        let description: String = description.chars().take(140).collect();
+        self.send(Request::post(
+            &self.url(&format!("/statuses/{sha}")),
+            &Self::body(json!({"state": state, "context": context, "description": description})),
+        ))
+        .map(|_| ())
+        .map_err(|mut e| {
+            if e.kind == ErrorKind::Auth {
+                e.detail = format!(
+                    "{}: the token cannot write commit statuses (a classic token needs the \
+                     `repo:status` scope, a fine-grained one `Commit statuses: write`)",
+                    e.detail
+                );
+            }
+            e
+        })
+    }
+
     fn close_pr(&self, number: u64) -> Result<(), ApiError> {
         self.send(
             Request::post(

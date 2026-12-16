@@ -168,6 +168,9 @@ fn with_two_runners_free_a_four_way_split_starts_two_and_the_others_follow() {
     let s = Scratch::new("true", serde_json::json!({"steps": {}}));
     s.write_project("scratch", "true", "");
     let d = s.start();
+    // These leases are not a landing's; keep no gha units for landing (a248e3244e), or the
+    // second one waits on the gha-work pool forever. The split is what is checked here.
+    d.broker.set_landing_units(0);
     d.broker.set_limit("gha", 18).unwrap();
     // No units kept for landing ([remote_runs] landing_units): this test is about how a split
     // run's units are granted and asked for again, and a kept unit would leave the work pool short.

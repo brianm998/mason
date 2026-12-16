@@ -23,7 +23,10 @@ window   = "10m"
 # lands green halves as they are found instead of re-verifying the survivors as a new round.
 # 2026-12-14, owner: 12 for a few hours while many queued tasks were red; back to 32 while the
 # queued tasks land on the fast track (lint and the build floor only).
-max_size = 32
+# 2026-12-16, owner: down to 4. The fast track ended but the size stayed at 32, so a batch of
+# 32 tasks whose own test steps were mostly skipped (#1626, 31 of 32) met its tests for the
+# first time at landing, went red, and needed about five split rounds to find the culprits.
+max_size = 4
 parallel = 1
 # At most this many unexpired known-red entries (tests red at the base, each with a fix task and a
 # 14-day expiry) before landing freezes and only fix tasks pass (#2387).
@@ -117,6 +120,7 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_rows  = ["docs/exit-scripts/census.tsv"]
+generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
 # Resolver sessions of independent conflicts (disjoint files) run this many at once while a batch
 # forms (task 2818); each resolution is merged in queue order and redone in series if it no
 # longer applies.

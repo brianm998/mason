@@ -242,7 +242,7 @@ pub(crate) fn approved_head(d: &Daemon, task: u64, head: &str) -> bool {
         h.head == head
             && h.approved_by
                 .as_deref()
-                .is_some_and(|by| by != crate::submit::REVIEWED)
+                .is_some_and(|by| !crate::submit::is_reviewed_by(by))
             && !h.reasons.starts_with(crate::selfguard::RESOLUTION_HOLD)
     })
 }

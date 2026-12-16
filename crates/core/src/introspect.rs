@@ -688,7 +688,7 @@ fn pointer(rule: &str) -> &'static str {
         "no_result" => "crates/daemon/src/jobs.rs",
         "wait_share" => "crates/daemon/src/sched.rs",
         "landing_idle" => "crates/daemon/src/landing.rs",
-        "force_skips" => "crates/daemon/src/suites.rs",
+        "force_skips" => "crates/daemon/src/suites/mod.rs",
         "slowdown" => "crates/daemon/src/timings.rs",
         "tool_error" => "crates/daemon/src/toolerrors.rs",
         _ => "crates/daemon/src/sweep.rs",

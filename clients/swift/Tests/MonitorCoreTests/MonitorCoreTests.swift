@@ -655,7 +655,7 @@ final class MonitorCoreTests: XCTestCase {
         m.identity = "brian"
         m.cancel(4)
         m.answer(task: 2, "1", cardHash: "abc")
-        m.setSessionLimit(3)
+        m.setProviderSessionLimit("claude", 3)
         m.skipTest(5, step: "test")
         XCTAssertEqual(sent.count, 4)
         XCTAssertTrue(sent.allSatisfy { $0.actor == "brian" }, "every command says who sent it")
