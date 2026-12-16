@@ -137,6 +137,13 @@ private fun KeyLine(c: TaskCardContent) {
         Text(c.key, style = theme.small(FontWeight.SemiBold, theme.background), maxLines = 1)
         Text(c.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false).testTag("graph:card:${c.id}:project"))
+        // A chip has its own click, so it opens GitHub and not the task page.
+        val uri = LocalUriHandler.current
+        for (g in c.github.take(3)) {
+            Text(g.title, style = theme.small(FontWeight.SemiBold, theme.background).copy(textDecoration = TextDecoration.Underline), maxLines = 1, softWrap = false,
+                modifier = Modifier.clickable { runCatching { uri.openUri(g.url) } }.semantics { contentDescription = "GitHub ${g.title}" }
+                    .testTag("card:${c.id}:github:${g.kind}"))
+        }
     }
 }
 

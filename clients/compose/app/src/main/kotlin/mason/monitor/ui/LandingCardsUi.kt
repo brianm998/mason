@@ -107,12 +107,14 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                 val color = batchSeverityColor(cur.severity, theme)
                 Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
                     Text(batchHeaderText(group), style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.weight(1f, fill = false))
+                    GithubHeaderLink(cur, "landing:github")
                     LandNowButton(model, LandNowTarget.Batch(cur.id), model.canLandNow(cur))
                 }
                 if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
                 cur.ci?.let { ci ->
                     Text(batchCiText(ci), style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted))
                 }
+                GithubLinks.batch(cur).takeIf { it.isNotEmpty() }?.let { GithubLinkList(it, "landing:github-list") }
                 val split = LandingCards.split(cur)
                 if (split.isEmpty()) {
                     LandingCards.members(c, cur).forEach { LandingTaskCard(model, it) }
