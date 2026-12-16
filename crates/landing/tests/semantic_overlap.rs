@@ -52,13 +52,13 @@ fn a_field_added_to_a_struct_breaks_an_exhaustive_destructure_in_the_base() {
         sym.structs["Task"].added,
         ["approved_text".to_string()].into()
     );
-    let base = "fn f(t: Task) {\n    let Task { id, title } = t;\n}\n";
+    let base = "use mason_core::task::Task;\nfn f(t: Task) {\n    let Task { id, title } = t;\n}\n";
     let found = against_sites(&sym, &sites("crates/store/src/snapshot.rs", base, "Task"));
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].kind, Kind::Literal);
     let m = found[0].message();
     assert!(m.contains("adds `approved_text` to `Task`"), "{m}");
-    assert!(m.contains("crates/store/src/snapshot.rs:2"), "{m}");
+    assert!(m.contains("crates/store/src/snapshot.rs:3"), "{m}");
 }
 
 #[test]
@@ -130,13 +130,13 @@ fn a_literal_a_task_adds_collides_with_a_field_another_task_adds() {
     let b = Symbols::from_diff(&diff(
         "crates/daemon/src/diagcause.rs",
         "fn f() {\n}\n",
-        "fn f() {\n    let t = Task {\n        id: 1,\n        title: s,\n    };\n}\n",
+        "use mason_core::task::Task;\nfn f() {\n    let t = Task {\n        id: 1,\n        title: s,\n    };\n}\n",
     ));
     let found = between(&a, &b);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0]
         .message()
-        .contains("crates/daemon/src/diagcause.rs:2"));
+        .contains("crates/daemon/src/diagcause.rs:3"));
     assert_eq!(between(&b, &a), found);
 }
 
@@ -220,4 +220,49 @@ fn a_function_a_task_adds_is_not_a_parameter_change() {
         "fn x() {\n}\nfn y(a: u8) {\n}\n",
     ));
     assert!(a.fns.is_empty());
+}
+
+const CAND_OLD: &str = "pub struct Candidate {\n    pub id: u64,\n}\n";
+const CAND_NEW: &str = "pub struct Candidate {\n    pub id: u64,\n    pub passed_over: u32,\n}\n";
+
+#[test]
+fn a_struct_of_the_same_name_in_another_crate_is_not_a_site() {
+    let sym = Symbols::from_diff(&diff("crates/landing/src/plan.rs", CAND_OLD, CAND_NEW));
+    let bare = "fn f() {\n    Candidate { id: 1 };\n}\n";
+    assert!(against_sites(
+        &sym,
+        &sites("crates/daemon/src/update.rs", bare, "Candidate")
+    )
+    .is_empty());
+    let own =
+        "pub struct Candidate {\n    pub id: u64,\n}\nfn f() {\n    Candidate { id: 1 };\n}\n";
+    assert!(against_sites(&sym, &sites("crates/core/src/deps.rs", own, "Candidate")).is_empty());
+}
+
+#[test]
+fn a_literal_reaching_the_struct_through_its_crate_is_found_but_advisory() {
+    let sym = Symbols::from_diff(&diff("crates/landing/src/plan.rs", CAND_OLD, CAND_NEW));
+    let imported = "use mason_landing::plan::Candidate;\nfn f() {\n    Candidate { id: 1 };\n}\n";
+    let found = against_sites(
+        &sym,
+        &sites("crates/daemon/src/a.rs", imported, "Candidate"),
+    );
+    assert_eq!(found.len(), 1);
+    assert!(found[0].advisory && !found[0].blocks());
+    let qualified = "fn f() {\n    mason_landing::plan::Candidate { id: 1 };\n}\n";
+    assert_eq!(
+        against_sites(
+            &sym,
+            &sites("crates/daemon/src/b.rs", qualified, "Candidate")
+        )
+        .len(),
+        1
+    );
+    let same = "fn f() {\n    Candidate { id: 1 };\n}\n";
+    let found = against_sites(
+        &sym,
+        &sites("crates/landing/src/landing.rs", same, "Candidate"),
+    );
+    assert_eq!(found.len(), 1);
+    assert!(found[0].blocks());
 }

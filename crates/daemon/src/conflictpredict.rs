@@ -60,7 +60,7 @@ impl Predict {
     pub fn semantic_base(&self, task: u64) -> Vec<String> {
         self.sem_base
             .get(&task)
-            .map(|v| v.iter().map(Finding::message).collect())
+            .map(|v| v.iter().filter(|f| f.blocks()).map(Finding::message).collect())
             .unwrap_or_default()
     }
 

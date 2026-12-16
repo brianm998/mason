@@ -46,6 +46,9 @@ pub struct Site {
     pub added: bool,
     /// Unqualified, in a file that declares its own struct of this name: it builds that one.
     pub local: bool,
+    /// The first segment of every path the name is reached by in this file: `mason_core` for
+    /// `use mason_core::task::Task;` or `mason_core::task::Task {`.
+    pub roots: BTreeSet<String>,
 }
 
 /// What a diff changes, in the terms above.
@@ -95,9 +98,16 @@ pub struct Finding {
     pub summary: String,
     /// The places that break: `path:line` with what is there.
     pub evidence: Vec<String>,
+    /// Every hit is outside the changed struct's own crate: worth showing, not a send-back.
+    pub advisory: bool,
 }
 
 impl Finding {
+    /// The finding sends a task back.
+    pub fn blocks(&self) -> bool {
+        !self.advisory
+    }
+
     /// One line for the task and the views.
     pub fn message(&self) -> String {
         if self.evidence.is_empty() {
@@ -396,10 +406,73 @@ pub fn scan_literals(
             fields: body_fields(body),
             added,
             local: declared.contains(name) && !before.ends_with("::"),
+            roots: path_roots(&text, name, i),
         });
         i = j;
     }
     out
+}
+
+/// The first segment of each path that reaches `name` in `text`: from a `use` line naming it, and
+/// from the `a::b::` chain before the literal at `at`. A multi-line `use { }` list is a miss.
+fn path_roots(text: &str, name: &str, at: usize) -> BTreeSet<String> {
+    let mut roots = BTreeSet::new();
+    for l in text.lines() {
+        let t = strip_vis(l.trim());
+        let Some(rest) = t.strip_prefix("use ") else {
+            continue;
+        };
+        let has = l.match_indices(name).any(|(n, _)| {
+            let b = l.as_bytes();
+            (n == 0 || !is_ident(b[n - 1] as char))
+                && l[n + name.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_ident(c))
+        });
+        let root = leading_ident(rest.trim_start().trim_start_matches("::"));
+        if has && !root.is_empty() {
+            roots.insert(root.to_string());
+        }
+    }
+    let before = &text[..at];
+    if before.ends_with("::") {
+        let start = before
+            .rfind(|c: char| !(is_ident(c) || c == ':'))
+            .map_or(0, |n| n + 1);
+        let root = leading_ident(&before[start..]);
+        if !root.is_empty() {
+            roots.insert(root.to_string());
+        }
+    }
+    roots
+}
+
+/// The crate directory of a path under `crates/`, `""` elsewhere.
+fn crate_dir(path: &str) -> &str {
+    path.strip_prefix("crates/")
+        .and_then(|r| r.split('/').next())
+        .unwrap_or("")
+}
+
+/// The site is in the changed struct's crate, or reaches it through that crate's name.
+fn in_scope(site: &Site, change: &FieldChange) -> bool {
+    change.defined_in.is_empty() || !outside_crate(site, change) || imports(site, change)
+}
+
+fn outside_crate(site: &Site, change: &FieldChange) -> bool {
+    let c = crate_dir(&site.path);
+    !change.defined_in.iter().any(|d| crate_dir(d) == c)
+}
+
+fn imports(site: &Site, change: &FieldChange) -> bool {
+    change.defined_in.iter().any(|d| {
+        let c = crate_dir(d);
+        !c.is_empty()
+            && site
+                .roots
+                .contains(&format!("mason_{}", c.replace('-', "_")))
+    })
 }
 
 /// The index of the `}` closing the `{` at `open`.
@@ -653,21 +726,31 @@ impl Symbols {
 pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
     let mut out = vec![];
     for (name, change) in &sym.structs {
-        let hits: Vec<String> = sites
+        let found: Vec<&Site> = sites
             .iter()
-            .filter(|s| &s.name == name && !other_struct(s, change) && breaks(s, change))
-            .map(|s| {
-                format!(
-                    "`{}:{}` builds or destructures `{name}` exhaustively",
-                    s.path, s.line
-                )
+            .filter(|s| {
+                &s.name == name
+                    && in_scope(s, change)
+                    && !other_struct(s, change)
+                    && breaks(s, change)
             })
             .collect();
-        if !hits.is_empty() {
+        if !found.is_empty() {
+            let hits = found
+                .iter()
+                .map(|s| {
+                    format!(
+                        "`{}:{}` builds or destructures `{name}` exhaustively",
+                        s.path, s.line
+                    )
+                })
+                .collect();
             out.push(Finding {
                 kind: Kind::Literal,
                 summary: describe(name, change),
                 evidence: hits,
+                advisory: !change.defined_in.is_empty()
+                    && found.iter().all(|s| outside_crate(s, change)),
             });
         }
     }
@@ -683,7 +766,10 @@ fn other_struct(site: &Site, change: &FieldChange) -> bool {
 pub fn between(a: &Symbols, b: &Symbols) -> Vec<Finding> {
     let mut out = vec![];
     for (x, y) in [(a, b), (b, a)] {
-        out.extend(against_sites(x, &y.literals));
+        out.extend(against_sites(x, &y.literals).into_iter().map(|mut f| {
+            f.advisory = false;
+            f
+        }));
         for f in &x.fns {
             if let Some(at) = y.calls.get(f) {
                 out.push(Finding {
@@ -693,6 +779,7 @@ pub fn between(a: &Symbols, b: &Symbols) -> Vec<Finding> {
                         .iter()
                         .map(|p| format!("`{p}` adds a call to it"))
                         .collect(),
+                    advisory: false,
                 });
             }
         }
@@ -702,6 +789,7 @@ pub fn between(a: &Symbols, b: &Symbols) -> Vec<Finding> {
             kind: Kind::ProtoNumber,
             summary: format!("both add field number {n} to message `{msg}`"),
             evidence: vec![],
+            advisory: false,
         });
     }
     out
