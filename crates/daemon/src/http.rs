@@ -5018,6 +5018,34 @@ async fn land_override(
         .unwrap_or_default()
         .to_string();
     let who = acting(&headers, body.as_ref().and_then(|b| b["as"].as_str()));
+    // `land-now --off`: the owner clears a mark by hand (#2953).
+    if kind == "land-now" && body.as_ref().is_some_and(|b| b["off"] == true) {
+        owner_only(&d, &who, "clear a Land now mark")?;
+        let d2 = d.clone();
+        let cleared = d
+            .pool
+            .run(move || {
+                let flag = d2.store.landing_flag(id).ok().flatten();
+                let on = matches!(
+                    flag.as_deref(),
+                    Some("now" | crate::suites::LAND_NOW_RUNNING)
+                );
+                if on {
+                    d2.store.clear_landing_flag(id).map_err(store_err)?;
+                    d2.landing.wake();
+                    d2.poke();
+                }
+                Ok::<_, (StatusCode, Json<Value>)>(on)
+            })
+            .await
+            .map_err(pool_err)??;
+        return Ok(Json(json!({"applied": cleared, "note": if cleared {
+            "the Land now mark is cleared; the task is in the ordinary queue"
+        } else {
+            "the task has no Land now mark"
+        }}))
+        .into_response());
+    }
     let d2 = d.clone();
     let kind2 = kind.clone();
     let reason2 = reason.clone();

@@ -170,7 +170,7 @@ mason: command-line client for the MASON pipeline
                                       --steps-file F: JSON, version N and steps [status done|skipped|changed, note],
                                       what you ran of the option's owner steps (shown under it by `task show`)
   mason task refresh <id>             ask the tracker now (what opening a task does)
-  mason task land-now <id> | force <id> [--reason R]   marks the task and records an override and a debt
+  mason task land-now <id> [--off] | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
                                       | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
@@ -5222,18 +5222,28 @@ fn main() {
                 "land-now" | "force" => {
                     let id = task_id(&mut a);
                     let reason = a.opt("--reason").unwrap_or_default();
+                    let off = sub == "land-now" && a.flag("--off");
                     std::env::set_var("MASON_REASON", &reason);
                     finish(&a);
-                    let r = or_die(d.call(
-                        "POST",
-                        &format!("/tasks/{id}/{sub}"),
-                        Some(&json!({"reason": reason})),
-                    ));
-                    println!(
-                        "Debt #{} recorded. {}",
-                        r["debt"],
-                        r["note"].as_str().unwrap_or("")
-                    );
+                    if off {
+                        let r = or_die(d.call(
+                            "POST",
+                            &format!("/tasks/{id}/land-now"),
+                            Some(&json!({"off": true})),
+                        ));
+                        println!("{}", r["note"].as_str().unwrap_or(""));
+                    } else {
+                        let r = or_die(d.call(
+                            "POST",
+                            &format!("/tasks/{id}/{sub}"),
+                            Some(&json!({"reason": reason})),
+                        ));
+                        println!(
+                            "Debt #{} recorded. {}",
+                            r["debt"],
+                            r["note"].as_str().unwrap_or("")
+                        );
+                    }
                 }
                 "refresh" => {
                     let id = task_id(&mut a);
