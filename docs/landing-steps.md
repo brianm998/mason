@@ -1,0 +1,49 @@
+# Landing steps
+
+One ordered list of steps that queue items, batches, the daemon's protocol (`BatchLine`,
+`BatchDetail`, `TaskLanding`) and `mason landing` all use. The enum is
+`mason_core::landing_step::StepId`; a unit test reads the table below, so the two cannot drift.
+Each batch's entries are recorded in the store's `batch_steps` table (batch, step, round,
+entered_at, left_at, outcome). The older `batch_phases` rows and the phase strings
+(`forming`, `merged`, `verifying`, `red`, `promoting`, then an end) are unchanged: older
+monitors read them.
+
+Being held for capacity (an integration slot, a node, a runner unit, the network) is not a step.
+It is a waiting reason on the current step, so "suites, waiting for a node" reads as one thing.
+
+| # | id | name | what it covers |
+|---|----|------|----------------|
+| 1 | `queued` | queued | In the landing queue, not yet in a batch (window, place in line). A task state, not a batch step; it is here so queue items and batches share one vocabulary. Reported on `TaskLanding`. |
+| 2 | `forming` | forming | The batch row is made; waiting for an integration slot, for the batch it stacks on (`stack_target`), or retrying a failed fetch. Entered at the top of `Runner::run` and where the fetch is retried. |
+| 3 | `merging` | merging | Fetch, reset, then merging each member in turn, with the conflict resolver, the audit and the protect check (`assemble_on`), up to `record("merged")`, and the append-only check. Entered at the top of each round. |
+| 4 | `lint` | lint | The lint tier (`lint_checks`). |
+| 5 | `build` | build floor | The build floor (`build_floor`). |
+| 6 | `suites` | suites | The local batch, clients and exit tiers (`run_local`). |
+| 7 | `fast` | fast tier | The fast tier, the new-tests tier and the Land-now owed tiers (`fast_tests`, `new_tests`). |
+| 8 | `ci` | CI | CI on a candidate ref (`ci_verify`) or the pull request's checks (`pr_verify`). |
+| 9 | `finding_cause` | finding the cause | The batch is red: the base-builds check, pinning a CI red, the red ladder (`cfg.ladder`) and the split search (`pin_red`) until `settle_pin`. A new verification round re-enters steps 3 to 8 with the round plus one. Entered where the red is recorded. |
+| 10 | `waiting_ahead` | waiting for the batch ahead | Verified, waiting for the batch it stacks on to land (`wait_for_ahead`). |
+| 11 | `promoting` | promoting | Merging the base in, re-checking after the base moved, pushing (`finish_with`). In PR mode it also covers review and the merge queue (`finish_pr`). Entered where `record("promoting")` is written. |
+| 12 | `post_land` | post-land tier | The post-land tier after landing (`post_land`, solo `post_land_after`). The batch row is finished by then, but the batch holds the integration slot, so it counts as live. |
+| 13 | `ended` | ended | The outcome: `landed`, `parked`, `failed`, `yielded` or `abandoned`. Written when the runner is done, after the post-land tier. A batch the daemon abandoned at a restart gets it from `abandon_batch`. |
+
+## Planned steps
+
+A batch plans steps 2, 3 and 11 always. When `suites_for` has decided what will run, the batch
+records which of steps 4 to 8 apply; the others are stored with outcome `skipped` and reported
+as skipped, not pending. Before that is decided they are pending. `finding_cause`,
+`waiting_ahead`, `post_land` and `ended` are listed once entered. A member's progress reads
+"batch: step N of M, <name>", where M counts the listed steps that are not skipped.
+
+The red ladder's reruns and the base re-check while promoting call the same check functions as a
+round does; they do not move the batch off `finding_cause` or `promoting`.
+
+## Restart
+
+When a batch is reopened after a restart, the entry the old daemon left open is ended with outcome
+`interrupted` and the step is entered again.
+
+## Not here yet
+
+Progress inside a step, usual times per step and step-aware stuck detection are later tasks;
+the monitors come after them. Nothing here changes a verdict, a gate, an order or a slot decision.

@@ -36,7 +36,7 @@ fn design_turns() -> Vec<Value> {
     ]
 }
 
-fn plan_args() -> Value {
+pub(crate) fn plan_args() -> Value {
     json!({"tasks": [
         {"key": "skeleton", "title": "Walking skeleton", "body": "Delivers STARTUP.md Approach. Touches src/main.rs",
          "milestone": 1},
@@ -46,11 +46,11 @@ fn plan_args() -> Value {
          "milestone": 2, "after": ["add"], "priority": "low"}]})
 }
 
-fn file_plan(args: Value) -> Value {
+pub(crate) fn file_plan(args: Value) -> Value {
     json!({"call": {"tool": "file_plan", "args": args}})
 }
 
-fn world(plan_turns: Vec<Value>) -> T {
+pub(crate) fn world(plan_turns: Vec<Value>) -> T {
     let s = Scratch::new(
         "true",
         json!({"steps": {"newproject": design_turns(), "newproject_plan": plan_turns}}),
@@ -67,14 +67,14 @@ fn post(t: &T, path: &str) -> (u16, Value) {
     call(&t.d, "POST", &t.owner, path, json!({}))
 }
 
-fn get(t: &T, path: &str) -> Value {
+pub(crate) fn get(t: &T, path: &str) -> Value {
     let (code, v) = call(&t.d, "GET", &t.owner, path, json!(null));
     assert_eq!(code, 200, "{v}");
     v
 }
 
 /// Open a design session, approve its spec and press Create. Returns the design session's id.
-fn design_and_create(t: &T) -> u64 {
+pub(crate) fn design_and_create(t: &T) -> u64 {
     let (code, v) = call(
         &t.d,
         "POST",
@@ -92,7 +92,7 @@ fn design_and_create(t: &T) -> u64 {
     id
 }
 
-fn plan_session(t: &T, id: u64) -> u64 {
+pub(crate) fn plan_session(t: &T, id: u64) -> u64 {
     get(t, &format!("/newproject/{id}"))["plan"]["session"]
         .as_u64()
         .expect("a planning session was opened")

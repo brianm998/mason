@@ -60,7 +60,7 @@ impl Needs {
         let mut n = self.clone();
         if n.flex {
             for (r, a) in n.amounts.iter_mut() {
-                if is_gha_pool(r) {
+                if is_gha_pool(r) || r == GHA_WORK {
                     *a = 1;
                 }
             }
@@ -257,11 +257,19 @@ pub const GHA_MACOS: &str = "gha-macos";
 /// asks for it beside its `gha` units, so debts together never hold more than its size.
 pub const GHA_DEBT: &str = "gha-debt";
 
+/// The pool of the runner units work other than a landing's holds at most
+/// (`[remote_runs] landing_units`): such a request asks for it beside its `gha` units, and it is
+/// smaller than `gha` by the units kept for landing, so the last of them are only ever granted
+/// to a landing's runs.
+pub const GHA_WORK: &str = "gha-work";
+
 /// Whether `n` asks for runner units and nothing else (a debt's cap pool counts as one).
 pub fn is_runner_request(n: &Needs) -> bool {
     !n.exclusive
         && !n.amounts.is_empty()
-        && n.amounts.keys().all(|k| is_gha_pool(k) || k == GHA_DEBT)
+        && n.amounts
+            .keys()
+            .all(|k| is_gha_pool(k) || k == GHA_DEBT || k == GHA_WORK)
 }
 
 /// Whether `name` is one of the two GitHub runner pools.
@@ -561,7 +569,7 @@ fn flexed(
     let free = n
         .amounts
         .iter()
-        .filter(|(r, _)| is_gha_pool(r))
+        .filter(|(r, _)| is_gha_pool(r) || *r == GHA_WORK)
         .map(|(r, a)| {
             let units = capacity.get(r).map_or(0, |c| c.units);
             let held = usage.used.get(r).copied().unwrap_or(0)
@@ -572,7 +580,7 @@ fn flexed(
         .unwrap_or(1)
         .max(1);
     for (r, a) in out.amounts.iter_mut() {
-        if is_gha_pool(r) {
+        if is_gha_pool(r) || r == GHA_WORK {
             *a = (*a).min(free);
         }
     }
@@ -966,7 +974,7 @@ fn build_wait(
     };
     let pool = match &cause {
         WaitCause::Full { resource } | WaitCause::Behind { resource }
-            if is_gha_pool(resource) || resource == GHA_DEBT =>
+            if is_gha_pool(resource) || resource == GHA_DEBT || resource == GHA_WORK =>
         {
             capacity.get(resource).map(|c| {
                 let used: u32 = holders
@@ -980,7 +988,7 @@ fn build_wait(
     };
     let mut runs_ahead = [0u32; 4];
     if matches!(&cause, WaitCause::Full { resource } | WaitCause::Behind { resource }
-        if is_gha_pool(resource) || resource == GHA_DEBT)
+        if is_gha_pool(resource) || resource == GHA_DEBT || resource == GHA_WORK)
     {
         for (o, _) in &ahead_of_me {
             if is_runner_request(&o.needs) {

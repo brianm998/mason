@@ -149,4 +149,22 @@ fn a_batch_killed_after_its_first_verification_is_reopened_and_not_verified_agai
     let after = std::fs::read_to_string(&runs).map_or(0, |t| t.lines().count());
     let landed = batches.iter().filter(|b| b.phase == "landed").count();
     assert_eq!(after, landed, "the suite ran again after the restart");
+    // #2657: the step the killed daemon left open ended as interrupted, and the reopened batch
+    // entered it again before it went on to land.
+    let reopened = batches
+        .iter()
+        .filter(|b| b.phase == "landed")
+        .find_map(|b| {
+            let steps = store.batch_steps(b.id).unwrap();
+            let i = steps.iter().position(|s| s.outcome == "interrupted")?;
+            Some((b.id, steps, i))
+        })
+        .expect("a landed batch has an interrupted step");
+    let (_, steps, i) = reopened;
+    assert_eq!(steps[i + 1].step, steps[i].step, "{steps:?}");
+    let last = steps.last().unwrap();
+    assert_eq!(
+        (last.step.as_str(), last.outcome.as_str()),
+        ("ended", "landed")
+    );
 }

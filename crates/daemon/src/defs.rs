@@ -340,7 +340,9 @@ impl Daemon {
             if fetch {
                 self.fetch_project(p);
             }
-            let sha = git::rev_parse(&p.path, &p.base_ref()).ok();
+            // Read from the ref files when they say; git only when they cannot.
+            let sha = crate::file_hold::read_ref(&p.path, &p.base_ref())
+                .or_else(|| git::rev_parse(&p.path, &p.base_ref()).ok());
             let text = std::fs::read_to_string(
                 self.cfg
                     .config_dir

@@ -168,15 +168,59 @@ pub fn read_ref(repo: &std::path::Path, name: &str) -> Option<String> {
             return None; // symbolic or odd: let git say
         }
     }
-    let packed = std::fs::read_to_string(git.join("packed-refs")).ok()?;
-    for l in packed.lines() {
+    let packed = PACKED.get(&git.join("packed-refs"), parse_packed)?;
+    full.iter().find_map(|f| packed.get(f).cloned())
+}
+
+/// The parsed `packed-refs` of each repo, kept until the file is replaced. A loose ref that is
+/// missing (most remote-tracking ones, after a gc) used to cost a read and a line scan of the
+/// 72 KB file for every question; one pass asks hundreds. Git rewrites the file by renaming a
+/// new one into place, so a change always shows as a new inode or time (see
+/// [`crate::statcache`]); loose refs are still read first, every time.
+static PACKED: std::sync::LazyLock<
+    crate::statcache::StatCache<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(crate::statcache::StatCache::new);
+
+/// Name to commit for each line of a `packed-refs` text; comment and peeled (`^`) lines are
+/// skipped. The first line of a name wins, as the scan it replaces did.
+fn parse_packed(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    for l in text.lines() {
+        if l.starts_with(['#', '^']) {
+            continue;
+        }
         if let Some((sha, r)) = l.split_once(' ') {
-            if full.iter().any(|f| f == r) && !l.starts_with(['#', '^']) {
-                return Some(sha.to_string());
-            }
+            out.entry(r.to_string()).or_insert_with(|| sha.to_string());
         }
     }
-    None
+    out
+}
+
+/// The in-flight tasks of a project and the files each changes.
+pub type InFlight = Vec<(TaskId, Vec<String>)>;
+
+/// [`InFlight`] by project, for one pass over many queued tasks.
+#[derive(Default)]
+pub struct InFlightCache(
+    std::cell::RefCell<std::collections::HashMap<mason_core::ProjectId, std::rc::Rc<InFlight>>>,
+);
+
+impl InFlightCache {
+    fn get(
+        &self,
+        project: mason_core::ProjectId,
+        make: impl FnOnce() -> InFlight,
+    ) -> std::rc::Rc<InFlight> {
+        if let Some(v) = self.0.borrow().get(&project) {
+            return v.clone();
+        }
+        let v = std::rc::Rc::new(make());
+        self.0.borrow_mut().insert(project, v.clone());
+        v
+    }
 }
 
 impl Daemon {
@@ -214,9 +258,38 @@ impl Daemon {
         Some(files)
     }
 
+    /// The files each in-flight (testing, review, landing) task of project `p` changes.
+    pub(crate) fn in_flight_files(
+        &self,
+        w: &World,
+        project: mason_core::ProjectId,
+        p: &crate::config::ProjectCfg,
+    ) -> InFlight {
+        w.tasks
+            .values()
+            .filter(|o| {
+                o.project == project
+                    && matches!(o.state, State::Testing | State::Review | State::Landing)
+            })
+            .filter_map(|o| Some((o.id, self.branch_files_of(p, o.id)?)))
+            .collect()
+    }
+
     /// Is this queued task held for a task that changes a file it names? The other task and the
     /// file. Never for an urgent task, and never longer than the project's `hold_back_secs`.
     pub fn file_hold(&self, w: &World, t: &Task) -> Option<(TaskId, String)> {
+        self.file_hold_with(w, t, &InFlightCache::default())
+    }
+
+    /// [`Self::file_hold`], with the in-flight tasks' files taken through `cache`: a loop over
+    /// many queued tasks shares one, so each project's branch files are looked up once, and not
+    /// once per queued task. The answer is the same.
+    pub fn file_hold_with(
+        &self,
+        w: &World,
+        t: &Task,
+        cache: &InFlightCache,
+    ) -> Option<(TaskId, String)> {
         if t.state != State::Queued || t.priority == Priority::Urgent {
             return None;
         }
@@ -235,16 +308,9 @@ impl Daemon {
         if mine.is_empty() {
             return None;
         }
-        let in_flight: Vec<(TaskId, Vec<String>)> = w
-            .tasks
-            .values()
-            .filter(|o| {
-                o.id != t.id
-                    && o.project == t.project
-                    && matches!(o.state, State::Testing | State::Review | State::Landing)
-            })
-            .filter_map(|o| Some((o.id, self.branch_files_of(p, o.id)?)))
-            .collect();
+        // Only a task naming files asks for the branch files; the task itself is queued, so it
+        // is never among them.
+        let in_flight = cache.get(t.project, || self.in_flight_files(w, t.project, p));
         // Check for an overlap first, so the clock starts only when a hold would apply.
         decide(
             &mine,
@@ -403,6 +469,51 @@ mod tests {
         assert_eq!(read_ref(&dir, "mason/x/t1"), Some(a));
         assert_eq!(read_ref(&dir, "origin/develop"), Some(b));
         assert_eq!(read_ref(&dir, "nope"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rewritten_packed_refs_is_read_again_even_at_the_same_size() {
+        let dir = std::env::temp_dir().join(format!("fh-packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let git = dir.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let write = |sha: &str| {
+            // As git does: a new file renamed over the old one, so a new inode.
+            let tmp = git.join("packed-refs.lock");
+            std::fs::write(
+                &tmp,
+                format!("# pack\n{sha} refs/remotes/origin/develop\n^{a}\n"),
+            )
+            .unwrap();
+            std::fs::rename(&tmp, git.join("packed-refs")).unwrap();
+        };
+        write(&a);
+        assert_eq!(read_ref(&dir, "origin/develop"), Some(a.clone()));
+        write(&b);
+        assert_eq!(read_ref(&dir, "origin/develop"), Some(b.clone()));
+        // A loose ref still wins over the packed one.
+        std::fs::create_dir_all(git.join("refs/remotes/origin")).unwrap();
+        std::fs::write(git.join("refs/remotes/origin/develop"), format!("{a}\n")).unwrap();
+        assert_eq!(read_ref(&dir, "origin/develop"), Some(a));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packed_refs_parse_skips_comments_and_peeled_lines() {
+        let dir = std::env::temp_dir().join(format!("fh-parse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("packed-refs");
+        std::fs::write(
+            &f,
+            "# pack-refs\n1111 refs/heads/x\n^2222\n3333 refs/heads/x\n",
+        )
+        .unwrap();
+        let m = parse_packed(&f);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m["refs/heads/x"], "1111", "the first line of a name wins");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

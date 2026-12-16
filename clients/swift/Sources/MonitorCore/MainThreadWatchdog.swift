@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import os
 #if canImport(AppKit)
 import AppKit
 #endif
@@ -132,6 +133,7 @@ public struct LatenessStats: Equatable, Sendable {
 public struct WatchdogConfig: Sendable, Equatable {
     public var intervalMs: Double
     public var thresholdMs: Double
+    public let sampleAfterMs = 2000.0
     /// A ping later than this is logged to stderr.
     public var logAboveMs: Double
 
@@ -151,6 +153,18 @@ public struct WatchdogConfig: Sendable, Equatable {
     }
 }
 
+public struct MainThreadStall: Sendable, Equatable {
+    public let ended: Date
+    public let durationMs: Double
+    public internal(set) var report: URL?
+
+    public init(ended: Date, durationMs: Double, report: URL? = nil) {
+        self.ended = ended
+        self.durationMs = durationMs
+        self.report = report
+    }
+}
+
 /// A background timer on a utility queue asks the main queue to answer every `intervalMs`, and keeps how
 /// late the answers were (since launch and over the last 10 minutes). Only one ping is in flight at a time,
 /// so one blocked main queue is one sample, not one per tick. It runs in every build; the numbers are
@@ -162,22 +176,43 @@ public final class MainThreadWatchdog: @unchecked Sendable {
     private var stats = LatenessStats(thresholdMs: 100)
     private var config = WatchdogConfig.release
     private var timer: DispatchSourceTimer?
-    private var inFlight = false
+    private var sentAt: Double?
+    private var visibility = AppVisibility.frontmost
+    private var stall: MainThreadStall?
+    private var stallSample: UUID?
+    private var activeSample: UUID?
+    private var activeReport: URL?
+    private var lastSampleMs: Double?
+    private var flavour = Flavour.direct
+    public typealias Sampler = @Sendable (Double, @escaping @Sendable (URL) -> Void) -> Void
+    private let sampler: Sampler?
+    private static let logger = Logger(subsystem: "org.mason.monitor", category: "watchdog")
     private let clock: @Sendable () -> Double
     private let post: @Sendable (@escaping @Sendable () -> Void) -> Void
     private let appState: @Sendable () -> AppVisibility
-    private var log: @Sendable (String) -> Void = { FileHandle.standardError.write(Data(("[watchdog] " + $0 + "\n").utf8)) }
+    private var log: @Sendable (String) -> Void = { MainThreadWatchdog.writeLog($0) }
+
+    static func writeLog(_ line: String) {
+        logger.notice("\(line, privacy: .public)")
+        FileHandle.standardError.write(Data(("[watchdog] " + line + "\n").utf8))
+    }
 
     /// `post` runs a block on the main queue and `appState` is read on the main queue when a ping is answered;
     /// tests pass a fake queue and state.
     public init(
         clock: @escaping @Sendable () -> Double = { Double(DispatchTime.now().uptimeNanoseconds) / 1e6 },
         post: @escaping @Sendable (@escaping @Sendable () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) },
-        appState: @escaping @Sendable () -> AppVisibility = { MainThreadWatchdog.currentAppVisibility() }
+        appState: @escaping @Sendable () -> AppVisibility = { MainThreadWatchdog.currentAppVisibility() },
+        sampler: Sampler? = nil
     ) {
         self.clock = clock
         self.post = post
         self.appState = appState
+        #if os(macOS) && !MASON_APP_STORE
+        self.sampler = sampler ?? { StallSampler.start(stuckMs: $0, completed: $1) }
+        #else
+        self.sampler = nil
+        #endif
     }
 
     /// The real app's state. Call on the main thread.
@@ -200,11 +235,11 @@ public final class MainThreadWatchdog: @unchecked Sendable {
     }
 
     /// Start watching.
-    public func start(config: WatchdogConfig = .current(), log: (@Sendable (String) -> Void)? = nil) {
+    public func start(config: WatchdogConfig = .current(), flavour: Flavour = .direct, log: (@Sendable (String) -> Void)? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard timer == nil else { return }
-        armLocked(config: config, log: log)
+        armLocked(config: config, flavour: flavour, log: log)
         let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "mason.watchdog", qos: .utility))
         let every = DispatchTimeInterval.milliseconds(Int(config.intervalMs))
         t.schedule(deadline: .now() + every, repeating: every)
@@ -215,16 +250,22 @@ public final class MainThreadWatchdog: @unchecked Sendable {
 
     /// Configure without a timer, so tests can drive `tick()` by hand with no
     /// background queue touching their state.
-    func arm(config: WatchdogConfig, log: (@Sendable (String) -> Void)? = nil) {
+    func arm(config: WatchdogConfig, flavour: Flavour = .direct, log: (@Sendable (String) -> Void)? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        armLocked(config: config, log: log)
+        armLocked(config: config, flavour: flavour, log: log)
     }
 
-    private func armLocked(config: WatchdogConfig, log: (@Sendable (String) -> Void)?) {
+    private func armLocked(config: WatchdogConfig, flavour: Flavour, log: (@Sendable (String) -> Void)?) {
         self.config = config
+        self.flavour = flavour
         stats = LatenessStats(thresholdMs: config.thresholdMs)
-        inFlight = false
+        sentAt = nil
+        activeSample = nil
+        activeReport = nil
+        visibility = .frontmost
+        stall = nil
+        stallSample = nil
         if let log { self.log = log }
     }
 
@@ -238,19 +279,42 @@ public final class MainThreadWatchdog: @unchecked Sendable {
     /// One timer tick: send a ping unless the last one has not come back yet.
     func tick() {
         lock.lock()
-        if inFlight { lock.unlock(); return }
-        inFlight = true
-        let sent = clock()
+        let now = clock()
+        if let sentAt {
+            let elapsed = now - sentAt
+            guard let sampler, flavour == .direct, visibility != .hidden,
+                  activeSample == nil, elapsed > config.sampleAfterMs,
+                  now - (lastSampleMs ?? -.infinity) > 300_000 else {
+                lock.unlock()
+                return
+            }
+            let id = UUID()
+            activeSample = id
+            lastSampleMs = now
+            lock.unlock()
+            sampler(elapsed) { [weak self] url in self?.sampleCompleted(id, url: url) }
+            return
+        }
+        sentAt = now
         lock.unlock()
         post { [weak self] in
             guard let self else { return }
-            let ms = self.clock() - sent
-            let state = self.appState()
-            self.lock.lock()
-            self.inFlight = false
-            self.lock.unlock()
-            self.note(lateMs: ms, app: state)
+            self.note(lateMs: self.clock() - now, app: self.appState())
         }
+    }
+
+    // The ping can return before sample finishes. Never attach a late file to a newer stall.
+    private func sampleCompleted(_ id: UUID, url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        if activeSample == id { activeReport = url }
+        if stallSample == id { stall?.report = url }
+    }
+
+    public func lastStall() -> MainThreadStall? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stall
     }
 
     /// The numbers so far.
@@ -280,6 +344,14 @@ public final class MainThreadWatchdog: @unchecked Sendable {
         let line = "main thread blocked for \(Int(ms)) ms" + (app.isBackground ? " (app in background)" : "")
         let out = log
         let over = ms > config.logAboveMs
+        if over {
+            stall = MainThreadStall(ended: Date(), durationMs: ms, report: activeReport)
+            stallSample = activeSample
+        }
+        visibility = app
+        sentAt = nil
+        activeSample = nil
+        activeReport = nil
         lock.unlock()
         if over { out(line) }
     }

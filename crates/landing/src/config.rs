@@ -227,6 +227,9 @@ pub struct LandingConfig {
     /// `[resolve]` (#1674): files a known resolver merges (migrations, sorted lines, append
     /// lists), at the test-step fold and at landing.
     pub resolve: crate::resolve::Resolvers,
+    /// `[resolve] parallel = n` (task 2818): resolver sessions of independent conflicts that
+    /// run at once while a batch forms. 1: one after another.
+    pub resolve_parallel: usize,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
     /// `[resolve] max_deferrals`: batches in a row a task may be deferred for a conflict with
@@ -256,10 +259,16 @@ pub struct LandingConfig {
     /// project may carry. Over it landing freezes, and only fix tasks pass, until the count
     /// drops to it or below.
     pub known_red_max: usize,
+    /// `testing_pause_hint = { tasks = 30, oldest_h = 4, batch_min = 60 }` (#2814): when the
+    /// landing view offers the owner a testing pause. Any one threshold tripped offers it.
+    pub testing_pause_hint: TestingPauseHint,
     /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
     pub verify: Verify,
+    /// `[plan] predict_jobs` (#2822): the most git processes the background conflict prediction
+    /// runs at once. 0: prediction is off.
+    pub predict_jobs: usize,
     /// Keys this build does not know, skipped by [`parse_lenient`] (a newer MASON's file). Never
     /// set by [`parse`], which refuses them. Each is a sentence for the operator.
     pub ignored: Vec<String>,
@@ -307,6 +316,7 @@ impl Default for LandingConfig {
             append_only: vec![],
             json_union: vec![],
             resolve: Default::default(),
+            resolve_parallel: 1,
             max_fold: 3,
             max_deferrals: 2,
             ci_local: Default::default(),
@@ -316,7 +326,9 @@ impl Default for LandingConfig {
             narrow_past_red: false,
             llm_blame: false,
             known_red_max: DEFAULT_KNOWN_RED_MAX,
+            testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
+            predict_jobs: DEFAULT_PREDICT_JOBS,
             ignored: vec![],
         }
     }
@@ -398,6 +410,29 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 /// The default of `known_red_max`.
 pub const DEFAULT_KNOWN_RED_MAX: usize = 20;
 
+/// The thresholds of `testing_pause_hint` (#2814): the queue looks stuck when more than `tasks`
+/// wait to land, or the oldest has waited more than `oldest_h` hours, or the median of the last
+/// three batches took more than `batch_min` minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TestingPauseHint {
+    pub tasks: u32,
+    pub oldest_h: u32,
+    pub batch_min: u32,
+}
+
+impl Default for TestingPauseHint {
+    fn default() -> Self {
+        TestingPauseHint {
+            tasks: 30,
+            oldest_h: 4,
+            batch_min: 60,
+        }
+    }
+}
+
+/// The default of `[plan] predict_jobs`.
+pub const DEFAULT_PREDICT_JOBS: usize = 4;
+
 pub const TOP: &[&str] = &[
     "mode",
     "base",
@@ -420,7 +455,9 @@ pub const TOP: &[&str] = &[
     "narrow_past_red",
     "llm_blame",
     "known_red_max",
+    "testing_pause_hint",
     "verify",
+    "plan",
 ];
 
 /// Read a `landing.toml`. `Err` lists every problem, each naming its key.
@@ -504,6 +541,28 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                 Some(n) if (1..=10_000).contains(&n) => c.known_red_max = n as usize,
                 _ => p.push("known_red_max: must be a whole number from 1 to 10000".into()),
             },
+            "testing_pause_hint" => match v.as_table_like() {
+                Some(t) => {
+                    for (hk, hv) in t.iter() {
+                        let n = hv.as_integer().filter(|n| (1..=100_000).contains(n));
+                        match (hk, n) {
+                            ("tasks", Some(n)) => c.testing_pause_hint.tasks = n as u32,
+                            ("oldest_h", Some(n)) => c.testing_pause_hint.oldest_h = n as u32,
+                            ("batch_min", Some(n)) => c.testing_pause_hint.batch_min = n as u32,
+                            ("tasks" | "oldest_h" | "batch_min", None) => p.push(format!(
+                                "testing_pause_hint.{hk}: must be a whole number from 1 to 100000"
+                            )),
+                            _ => p.push(format!(
+                                "testing_pause_hint.{hk}: unknown; the keys are tasks, oldest_h, batch_min"
+                            )),
+                        }
+                    }
+                }
+                None => p.push(
+                    "testing_pause_hint: must be a table like { tasks = 30, oldest_h = 4, batch_min = 60 }"
+                        .into(),
+                ),
+            },
             "llm_blame" => match v.as_bool() {
                 Some(b) => c.llm_blame = b,
                 None => p.push("llm_blame: must be true or false".into()),
@@ -549,6 +608,15 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "parallel" {
+                            match rv.as_integer() {
+                                Some(n) if (1..=16).contains(&n) => c.resolve_parallel = n as usize,
+                                _ => p.push(
+                                    "resolve.parallel: must be a whole number from 1 to 16".into(),
+                                ),
+                            }
+                            continue;
+                        }
                         let globs: Option<Vec<String>> = rv.as_array().and_then(|a| {
                             a.iter()
                                 .map(|x| {
@@ -570,12 +638,31 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             "json_union" => c.json_union.extend(g),
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
-                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals"
+                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals, \
+                                 parallel"
                             )),
                         }
                     }
                 }
                 None => p.push("resolve: must be a table".into()),
+            },
+            "plan" => match v.as_table_like() {
+                Some(t) => {
+                    for (pk, pv) in t.iter() {
+                        match pk {
+                            "predict_jobs" => match pv.as_integer() {
+                                Some(n) if (0..=64).contains(&n) => c.predict_jobs = n as usize,
+                                _ => p.push(
+                                    "plan.predict_jobs: must be a whole number from 0 to 64".into(),
+                                ),
+                            },
+                            other => unknown.push(format!(
+                                "plan: unknown key `{other}`; the key is predict_jobs"
+                            )),
+                        }
+                    }
+                }
+                None => p.push("plan: must be a table".into()),
             },
             "tier" => match v.as_array_of_tables() {
                 Some(tables) => {
@@ -1014,6 +1101,27 @@ mod tests {
         assert_eq!(parse("verify = \"after\"\n").unwrap().verify, Verify::After);
         assert!(parse("verify = \"later\"\n").is_err());
         assert!(parse("verify = 1\n").is_err());
+    }
+
+    #[test]
+    fn testing_pause_hint_defaults_and_reads_each_threshold() {
+        let d = parse("").unwrap().testing_pause_hint;
+        assert_eq!((d.tasks, d.oldest_h, d.batch_min), (30, 4, 60));
+        let h = parse("testing_pause_hint = { tasks = 5, batch_min = 20 }\n")
+            .unwrap()
+            .testing_pause_hint;
+        assert_eq!((h.tasks, h.oldest_h, h.batch_min), (5, 4, 20));
+        assert!(parse("testing_pause_hint = { tasks = 0 }\n").is_err());
+        assert!(parse("testing_pause_hint = { days = 1 }\n").is_err());
+        assert!(parse("testing_pause_hint = 3\n").is_err());
+    }
+
+    #[test]
+    fn predict_jobs_defaults_to_four_and_reads_the_plan_table() {
+        assert_eq!(parse("").unwrap().predict_jobs, 4);
+        assert_eq!(parse("[plan]\npredict_jobs = 0\n").unwrap().predict_jobs, 0);
+        assert!(parse("[plan]\npredict_jobs = -1\n").is_err());
+        assert!(parse("[plan]\nother = 1\n").is_err());
     }
 
     #[test]

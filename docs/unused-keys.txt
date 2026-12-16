@@ -40,7 +40,9 @@ ci: used by other projects' landing.toml ([ci.local] job to suite mapping)
 floor_where: the default (local floor) is kept
 full_test_max_age: obsolete and ignored, still accepted so old files parse
 verify: the default ("before") is kept
+plan: the default ([plan] predict_jobs = 4) is kept
 # TEMPORARY, as above.
 json_union: PENDING star's .mason/landing.toml line for its localisation catalogues (#1550)
 request_full_test: obsolete and ignored since 9a8728e29, still parsed so old project files load; MASON no longer sets it (#2388)
 narrow_past_red: obsolete and ignored since 9a8728e29, still parsed so old project files load; MASON no longer sets it (#2388)
+testing_pause_hint: the defaults (tasks 30, oldest_h 4, batch_min 60) are kept; a project sets it only to tune when the testing pause is offered (#2814)

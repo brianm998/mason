@@ -229,7 +229,7 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.home-view]
-description = "On Swift, Home shows status and version, a Needs you notice and standing approvals, tasks by stage, Task graph, the queue hold and Landing preview, then placement, CPU and disk, Nodes, Hosts and Compilation. The phone uses the same order in a single column"
+description = "On Swift and Compose desktop, Home shows status and version, a Needs you notice and standing approvals, tasks by stage, Task graph, the queue hold and Landing preview, then placement, CPU and disk, and Compilation. Swift also shows Nodes and Hosts. The Swift phone uses the same order in a single column"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -239,18 +239,16 @@ android = "done"
 description = "Home counts the questions that need the owner and opens the Needs you page with one button. The notice is hidden when there are no questions"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "todo"
-platform_reason = "Swift monitor first; the Compose monitor follows in its own task"
 android_reason = "The Android monitor follows in its own task"
 
 [feature.home-landing-preview]
 description = "Home previews up to three Landing project cards in Landing order, with batch tasks, queued counts and holds. A project opens its card on Landing and a task opens its task page"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "todo"
-platform_reason = "Swift monitor first; the Compose monitor follows in its own task"
 android_reason = "The Android monitor follows in its own task"
 
 [feature.home-compilation]
@@ -474,6 +472,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.github-links]
+description = "Every live GitHub run of a landing batch or a task has a clickable link: suites, CI (also while queued), PRs, and the runners page while a run waits for a runner unit; task cards carry a GitHub chip"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose task follows this Swift one (stage 2835)"
+android_reason = "Not in the Android phone app yet: it has no landing batch or task card screens for it"
+
 [feature.landing-batch-size]
 description = "Every batch shows its size at the top, '12 tasks' ('1 task' for one): the card header, the batch page and the Batches lines count the tasks the batch formed with, not the ones still in flight"
 swift = "done"
@@ -624,8 +631,16 @@ description = "Each notification is one line; a \"?\" button on a row with more 
 platform_reason = "Not in the first pass (#951): the phone layout draws its own banner rows, and the Android phone app has no screen for it yet (stage 469)"
 swift = "done"
 compose = "done"
-ios = "todo"
-ios_reason = "Not in the first pass (#951): the phone layout draws its own banner rows"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.phone-notification-bar]
+description = "On a phone the notifications are one compact bar (the single title, or a count) that opens the full list with every row's actions"
+platform_reason = "The desktop and iPad keep the stacked notification bar; the phone alone collapses it (#2732)"
+swift = "n/a"
+compose = "n/a"
+ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
@@ -1100,6 +1115,15 @@ android = "done"
 description = "Settings has a Where runs go section after Issue tracker: the global placement mode and the selected project's, each a choice of local, remote, favor-local and favor-remote that saves through POST /remote. It shows why the project runs where it does (set for this project, follows the global mode, or always runs here because the project file has no [remote_runs]; such a project can still be given a mode, and then shows as nodes only with no GitHub setup, #1150), the runner it uses, any problem, who changed the global mode and when, and a line on what the four modes mean (#891)"
 swift = "done"
 compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
+
+[feature.settings-in-flight-cap]
+description = "Settings has a Work in progress section after Where runs go: a stepper for the project's in-flight cap (max_in_flight, 1 to 200) and a No cap switch, saved through POST /projects/{name}/settings, and a line with the tasks taking a slot now (not those landing or waiting for the owner) and the queued tasks the cap holds, from the settings answer's in_flight object. A queued task held by the cap links from its task page to this section (#2839)"
+swift = "done"
+compose = "todo"
+platform_reason = "Compose follows in its own task: the Swift monitor gets the section first"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"

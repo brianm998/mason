@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[package]
+name = "mason-it-modules"
+description = "The module list of the daemon's `it` test binary, generated from crates/daemon/tests/it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+mason-workspace-hack = { path = "../workspace-hack" }
+
+[build-dependencies]
+mason-modlist = { path = "../modlist" }
