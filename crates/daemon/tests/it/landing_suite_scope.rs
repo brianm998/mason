@@ -3,13 +3,22 @@
 use super::ci_schedule::{
     narrowing_world, narrowing_world_landing, narrowing_world_on, SUITES_SCHEDULE,
 };
-use crate::support::{lw, sh, wait_for};
+use crate::support::{describe_task, lw, sh, wait_for, wait_for_reporting};
 use mason_core::TaskId;
-use mason_daemon::{batch_suite, place, placetimes, views::Ctx};
+use mason_daemon::{batch_suite, place, placetimes, selfguard, views::Ctx};
 use mason_protocol::BatchSuiteRun;
 
 fn landed(w: &lw::W, task: TaskId) -> BatchSuiteRun {
-    wait_for("batch to land", 120, || w.landed(task));
+    // A batch that never lands says where it stopped: the task's steps and logs, and the batches.
+    wait_for_reporting(
+        "batch to land",
+        120,
+        || w.landed(task),
+        || {
+            let batches = w.d.store.batches(Some("scratch"), 10).unwrap_or_default();
+            format!("{}\nbatches: {batches:#?}", describe_task(&w.d, task))
+        },
+    );
     let batch =
         w.d.store
             .batches(Some("scratch"), 10)
@@ -35,6 +44,12 @@ fn definition_then_one_crate_in_landing() {
     let edit = def.replace("whole\"", "whole changed\"");
     assert_ne!(edit, def);
     let first = w.task("definition", &[(path, &edit)]);
+    // A definition change waits for the owner before it lands: approve it as the owner would.
+    wait_for("the definition hold", 120, || {
+        w.d.store.hold(first.0).unwrap().is_some()
+    });
+    let owner = w.d.cfg.owner_names[0].clone();
+    assert!(selfguard::approve(&w.d, first, &owner).unwrap());
     let whole = landed(&w, first);
     let why = format!("whole: {path} changed (#{})", first.0);
     assert!(whole.scope.contains(&why), "{whole:?}");
@@ -84,7 +99,10 @@ fn node_placement_snapshots_busy_pool_and_history_before_the_run() {
     for _ in 0..10 {
         placetimes::record(d, "scratch", "cargo", "m", "marmot", 780_000, 0, false);
     }
+    // A Linux host, the OS of the plain facts' `ubuntu-latest` runner, so the placement is the
+    // same on any machine that runs the test.
     let mut facts = place::Facts::plain(place::Mode::Remote);
+    facts.host_os = mason_daemon::nodes::Os::Linux;
     facts.nodes.push(place::NodeRoom {
         nid: "m".into(),
         name: "marmot".into(),

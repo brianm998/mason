@@ -259,6 +259,9 @@ pub struct LandingConfig {
     /// project may carry. Over it landing freezes, and only fix tasks pass, until the count
     /// drops to it or below.
     pub known_red_max: usize,
+    /// `testing_pause_hint = { tasks = 30, oldest_h = 4, batch_min = 60 }` (#2814): when the
+    /// landing view offers the owner a testing pause. Any one threshold tripped offers it.
+    pub testing_pause_hint: TestingPauseHint,
     /// `verify = "before" | "after"` (#1673). `Before` (the default) runs every tier before the
     /// push. `After` lands a task whose own test step ran on the current base alone, with only
     /// the lint tier and a build, and runs the other tiers on the new tip.
@@ -323,6 +326,7 @@ impl Default for LandingConfig {
             narrow_past_red: false,
             llm_blame: false,
             known_red_max: DEFAULT_KNOWN_RED_MAX,
+            testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
             predict_jobs: DEFAULT_PREDICT_JOBS,
             ignored: vec![],
@@ -406,6 +410,26 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 /// The default of `known_red_max`.
 pub const DEFAULT_KNOWN_RED_MAX: usize = 20;
 
+/// The thresholds of `testing_pause_hint` (#2814): the queue looks stuck when more than `tasks`
+/// wait to land, or the oldest has waited more than `oldest_h` hours, or the median of the last
+/// three batches took more than `batch_min` minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TestingPauseHint {
+    pub tasks: u32,
+    pub oldest_h: u32,
+    pub batch_min: u32,
+}
+
+impl Default for TestingPauseHint {
+    fn default() -> Self {
+        TestingPauseHint {
+            tasks: 30,
+            oldest_h: 4,
+            batch_min: 60,
+        }
+    }
+}
+
 /// The default of `[plan] predict_jobs`.
 pub const DEFAULT_PREDICT_JOBS: usize = 4;
 
@@ -431,6 +455,7 @@ pub const TOP: &[&str] = &[
     "narrow_past_red",
     "llm_blame",
     "known_red_max",
+    "testing_pause_hint",
     "verify",
     "plan",
 ];
@@ -515,6 +540,28 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "known_red_max" => match v.as_integer() {
                 Some(n) if (1..=10_000).contains(&n) => c.known_red_max = n as usize,
                 _ => p.push("known_red_max: must be a whole number from 1 to 10000".into()),
+            },
+            "testing_pause_hint" => match v.as_table_like() {
+                Some(t) => {
+                    for (hk, hv) in t.iter() {
+                        let n = hv.as_integer().filter(|n| (1..=100_000).contains(n));
+                        match (hk, n) {
+                            ("tasks", Some(n)) => c.testing_pause_hint.tasks = n as u32,
+                            ("oldest_h", Some(n)) => c.testing_pause_hint.oldest_h = n as u32,
+                            ("batch_min", Some(n)) => c.testing_pause_hint.batch_min = n as u32,
+                            ("tasks" | "oldest_h" | "batch_min", None) => p.push(format!(
+                                "testing_pause_hint.{hk}: must be a whole number from 1 to 100000"
+                            )),
+                            _ => p.push(format!(
+                                "testing_pause_hint.{hk}: unknown; the keys are tasks, oldest_h, batch_min"
+                            )),
+                        }
+                    }
+                }
+                None => p.push(
+                    "testing_pause_hint: must be a table like { tasks = 30, oldest_h = 4, batch_min = 60 }"
+                        .into(),
+                ),
             },
             "llm_blame" => match v.as_bool() {
                 Some(b) => c.llm_blame = b,
@@ -1054,6 +1101,19 @@ mod tests {
         assert_eq!(parse("verify = \"after\"\n").unwrap().verify, Verify::After);
         assert!(parse("verify = \"later\"\n").is_err());
         assert!(parse("verify = 1\n").is_err());
+    }
+
+    #[test]
+    fn testing_pause_hint_defaults_and_reads_each_threshold() {
+        let d = parse("").unwrap().testing_pause_hint;
+        assert_eq!((d.tasks, d.oldest_h, d.batch_min), (30, 4, 60));
+        let h = parse("testing_pause_hint = { tasks = 5, batch_min = 20 }\n")
+            .unwrap()
+            .testing_pause_hint;
+        assert_eq!((h.tasks, h.oldest_h, h.batch_min), (5, 4, 20));
+        assert!(parse("testing_pause_hint = { tasks = 0 }\n").is_err());
+        assert!(parse("testing_pause_hint = { days = 1 }\n").is_err());
+        assert!(parse("testing_pause_hint = 3\n").is_err());
     }
 
     #[test]
