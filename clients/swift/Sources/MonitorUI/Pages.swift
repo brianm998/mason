@@ -1035,6 +1035,10 @@ struct ProjectLandingCard: View {
             Text("Batch #\(b.id) · \(LandingCardText.batchSizeText(b))").font(theme.body(.semibold)).foregroundStyle(color)
             Text(b.stateText.isEmpty ? b.phase : b.stateText).font(theme.body()).foregroundStyle(color)
             Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
+            if !LandingCardText.etaText(b).isEmpty {
+                Text(LandingCardText.etaText(b)).font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("batch-eta:\(b.id)")
+            }
             if !b.severityReason.isEmpty && b.severity != "ok" {
                 Text(b.severityReason).font(theme.small()).foregroundStyle(color)
             }
@@ -1109,6 +1113,7 @@ func batchText(_ b: Mason_V1_BatchLine) -> String {
     if !b.landed.isEmpty { t += ", landed \(list(b.landed))" }
     if !b.parked.isEmpty { t += ", parked \(list(b.parked))" }
     if !b.note.isEmpty { t += ". \(b.note)" }
+    if !b.etaText.isEmpty { t += ". \(b.etaText)" }
     return t
 }
 

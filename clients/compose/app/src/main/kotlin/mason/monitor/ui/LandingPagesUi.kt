@@ -46,6 +46,7 @@ private fun BatchPage(model: MonitorModel, id: Long) {
         }
         if (b.severity_reason.isNotEmpty() && b.severity != "ok") Text("${b.severity}: ${b.severity_reason}", style = theme.body(color = color))
         Text(LandingPages.phaseText(b), style = theme.body(), modifier = Modifier.testTag("batch:phase"))
+        LandingPages.etaText(b)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("batch:eta")) }
         LandingPages.waitText(d)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("batch:waiting")) }
         if (d.note.isNotEmpty()) Text(d.note, style = theme.body(color = theme.muted))
 

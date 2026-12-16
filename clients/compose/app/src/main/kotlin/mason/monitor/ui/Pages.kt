@@ -655,6 +655,7 @@ fun batchText(b: mason.v1.BatchLine): String {
     if (b.landed.isNotEmpty()) t += ", landed ${list(b.landed)}"
     if (b.parked.isNotEmpty()) t += ", parked ${list(b.parked)}"
     if (b.note.isNotEmpty()) t += ". ${b.note}"
+    if (b.eta_text.isNotEmpty()) t += ". ${b.eta_text}"
     return t
 }
 

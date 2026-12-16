@@ -2036,6 +2036,12 @@ message BatchLine {
   // it may take; 0 when not known. `split_round` is now 0 until a split search has started.
   uint32 verify_round = 26;
   uint32 round_limit = 27;
+  // #3010: "lands ~07:25 if green, +~40 min per red round" (with the recent miss of such
+  // estimates), empty when not known or the batch has ended; `eta_green_ms` is the time left if
+  // every round from here is green and `eta_red_round_ms` what each red round adds (0: unknown).
+  string eta_text = 28;
+  uint64 eta_green_ms = 29;
+  uint64 eta_red_round_ms = 30;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2294,6 +2300,9 @@ message PlannedGroup {
   // True only for the first group while it waits out the window (`ordinal` 1 and `ends` is
   // "window"): the Close window command applies.
   bool can_close_window = 7;
+  // #3010: "lands ~07:25": when the group's tasks land, from the batch ahead and the recent
+  // batch length. Empty when not known.
+  string lands_text = 8;
 }
 
 // One batch of a project, in the history list.

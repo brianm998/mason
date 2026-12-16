@@ -2520,6 +2520,17 @@ impl<'a> Ctx<'a> {
                 .batch_splits(b.id)
                 .unwrap_or_default()
                 .is_empty();
+        let estimate = if open {
+            crate::landing_eta::for_batch(
+                self.d,
+                b,
+                &entries,
+                &info.suites,
+                crate::daemon::now_ms(),
+            )
+        } else {
+            None
+        };
         let line = BatchLine {
             id: b.id,
             project: b.project.clone(),
@@ -2549,6 +2560,12 @@ impl<'a> Ctx<'a> {
             pr_url,
             current_step,
             steps: step_lines(&views, &entries),
+            eta_text: estimate
+                .as_ref()
+                .map(|e| e.text.clone())
+                .unwrap_or_default(),
+            eta_green_ms: estimate.as_ref().and_then(|e| e.green_ms).unwrap_or(0),
+            eta_red_round_ms: estimate.as_ref().and_then(|e| e.red_round_ms).unwrap_or(0),
         };
         if open {
             crate::github_links::check_batch(&base, &line);
@@ -2826,6 +2843,23 @@ impl<'a> Ctx<'a> {
                     line
                 })
                 .collect();
+            // When each group lands: after the batches running now, a recent batch length each.
+            let running: Vec<u64> = c
+                .batches
+                .iter()
+                .filter(|b| b.running && b.eta_green_ms > 0)
+                .map(|b| b.eta_green_ms)
+                .collect();
+            let lands = crate::landing_eta::queue_texts(
+                self.d,
+                &c.project,
+                c.planned.len(),
+                &running,
+                crate::daemon::now_ms(),
+            );
+            for (g, t) in c.planned.iter_mut().zip(lands) {
+                g.lands_text = t;
+            }
             // The owner closed the window: the first group forms on the next look.
             if self.d.landing().window_close_pending(pid) {
                 if let Some(g) = c.planned.first_mut().filter(|g| g.can_close_window) {
@@ -3615,6 +3649,7 @@ fn planned_line(i: usize, g: &mason_landing::plan::PlannedGroup, starts: String)
         starts,
         window_left_s: left,
         can_close_window: i == 0 && ends == "window",
+        lands_text: String::new(),
     }
 }
 

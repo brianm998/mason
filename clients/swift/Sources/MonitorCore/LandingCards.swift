@@ -157,7 +157,7 @@ public enum LandingCards {
             return PlannedGroupRows(
                 heading: i == 0 ? "Next batch" : "Then", ordinal: g.ordinal, tasks: g.tasks,
                 size: "\(n) task\(n == 1 ? "" : "s")",
-                why: g.endsText.isEmpty ? g.ends : g.endsText,
+                why: [g.endsText.isEmpty ? g.ends : g.endsText, g.landsText].filter { !$0.isEmpty }.joined(separator: " · "),
                 starts: i == 0 ? g.starts : "", canCloseWindow: g.canCloseWindow)
         }
     }
@@ -214,6 +214,10 @@ public enum LandingCardText {
         let n = [b?.tasks.count ?? 0, b?.members.count ?? 0, rows].first { $0 > 0 } ?? 0
         return "\(n) task\(n == 1 ? "" : "s")"
     }
+
+    /// "lands ~07:25 if green, +~40 min per red round" (#3010): the daemon's estimate of when the batch
+    /// lands, and what each red round adds; empty while it has none.
+    public static func etaText(_ b: Mason_V1_BatchLine?) -> String { b?.etaText ?? "" }
 
     /// "17 min", "45 s".
     public static func duration(_ ms: UInt64) -> String {

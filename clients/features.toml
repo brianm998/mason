@@ -453,6 +453,14 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-eta]
+description = "A running batch shows when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "The Android phone app has no landing batch screen for it yet"
+
 [feature.phone-compact-pages]
 description = "Landing, Landed, Health, Settings and the task graph have compact phone pages (one column, disclosure sections) instead of the wide pages"
 swift = "n/a"

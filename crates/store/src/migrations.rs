@@ -1518,6 +1518,15 @@ const STEPS: &[&str] = &[
      CREATE INDEX batch_steps_batch ON batch_steps(batch);",
     // (#2812) The batch size landing forms at while the pause is on (default 32). Additive.
     "ALTER TABLE testing_pauses ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 32;",
+    // (#3010) How many tests a recorded run picked (0: the whole suite or not known), so a
+    // run time is only compared with runs of the same size; and each batch's first green
+    // estimate of its finish, kept next to the actual finish. Additive.
+    "ALTER TABLE placement_times ADD COLUMN picked INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE batch_eta (
+         batch     INTEGER PRIMARY KEY,
+         at_ms     INTEGER NOT NULL,
+         finish_ms INTEGER NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

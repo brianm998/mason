@@ -86,6 +86,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 Value,
                 Option<mason_protocol::BatchCurrentStep>,
                 (u32, u32, u32),
+                Value,
             );
             let mut suites: std::collections::HashMap<u64, Shown> = d2
                 .world()
@@ -120,6 +121,13 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                                     ci,
                                     b.current_step.clone(),
                                     (b.verify_round, b.round_limit, b.split_round),
+                                    // #3010: when the batch lands if green, and what a red
+                                    // round adds.
+                                    json!({
+                                        "eta_green_ms": (b.eta_green_ms > 0).then_some(b.eta_green_ms),
+                                        "eta_red_round_ms": (b.eta_red_round_ms > 0).then_some(b.eta_red_round_ms),
+                                        "eta_text": b.eta_text,
+                                    }),
                                 ),
                             )
                         })
@@ -132,7 +140,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .unwrap_or_default()
                 .iter()
                 .map(|b| {
-                    let (lines, warning, links, ci, shown_step, rounds) =
+                    let (lines, warning, links, ci, shown_step, rounds, eta) =
                         suites.remove(&b.id).unwrap_or_default();
                     // Land now pressed on a member of a live batch (#2536): shown from the click
                     // until the batch lands or gives the task back.
@@ -191,6 +199,8 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "github_links": links,
                         "ci": ci,
                         "step": step, "step_line": step_line, "steps": steps, "ended": ended,
+                        "eta_green_ms": eta["eta_green_ms"], "eta_red_round_ms": eta["eta_red_round_ms"],
+                        "eta_text": eta["eta_text"],
                         "verify_round": rounds.0, "round_limit": rounds.1, "split_round": rounds.2,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
@@ -213,6 +223,38 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .unwrap_or_default()
                 .iter()
                 .map(|f| json!({"project": f.project, "reason": f.reason, "fix_task": f.fix_task, "since": f.since, "source": f.source}))
+                .collect();
+            // #3010: per project, when each planned group lands and how far off the recent
+            // first estimates were.
+            let now = now_ms();
+            let projects: Vec<Value> = projects
+                .into_iter()
+                .map(|mut p| {
+                    let name = p["project"].as_str().unwrap_or_default().to_string();
+                    let running: Vec<u64> = batches
+                        .iter()
+                        .filter(|b| b["project"] == name.as_str() && b["finished_at"].is_null())
+                        .filter_map(|b| b["eta_green_ms"].as_u64())
+                        .collect();
+                    let pid = d2.project_id_by_name(&name);
+                    let groups = pid.map(|pid| crate::landing::planned_groups(&d2, pid));
+                    let lands = crate::landing_eta::queue_texts(
+                        &d2,
+                        &name,
+                        groups.as_ref().map_or(0, Vec::len),
+                        &running,
+                        now,
+                    );
+                    p["queue_eta"] = json!(groups
+                        .unwrap_or_default()
+                        .iter()
+                        .zip(lands)
+                        .map(|(g, t)| json!({"tasks": g.tasks, "lands_text": t}))
+                        .collect::<Vec<_>>());
+                    p["eta_accuracy"] =
+                        json!(crate::landing_eta::accuracy_text(&d2, &name).unwrap_or_default());
+                    p
+                })
                 .collect();
             let drain = crate::update::drain_page_line(&d2).map(|l| l.0);
             json!({"projects": projects, "batches": batches, "freezes": freezes, "drain": drain,

@@ -124,6 +124,18 @@ final class LandingCardsTests: XCTestCase {
         XCTAssertEqual(LandingCards.unplanned(c).map(\.task), [201, 202])
     }
 
+    func testTheBatchFinishAndEachGroupsLandingTimeAreShown() {
+        var b = Mason_V1_BatchLine()
+        XCTAssertEqual(LandingCardText.etaText(b), "", "an older daemon sends none")
+        b.etaText = "lands ~07:25 if green, +~40 min per red round"
+        XCTAssertEqual(LandingCardText.etaText(b), "lands ~07:25 if green, +~40 min per red round")
+        XCTAssertEqual(LandingCardText.etaText(nil), "")
+        var c = card("p", queued: 1)
+        var g = Mason_V1_PlannedGroup(); g.ordinal = 1; g.tasks = [200]; g.endsText = "full at 1 tasks"; g.landsText = "lands ~09:10"
+        c.planned = [g]
+        XCTAssertEqual(LandingCards.plannedGroups(c)[0].why, "full at 1 tasks · lands ~09:10")
+    }
+
     func testStubRoutesRoundTripThroughUrls() {
         for p in [Page.landingBatch(5), .landingHistory("star"), .landingDebts("disk_free")] {
             XCTAssertEqual(Page.from(url: p.url), p)
