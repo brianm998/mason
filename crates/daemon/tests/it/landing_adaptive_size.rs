@@ -8,7 +8,6 @@ use mason_daemon::views::Ctx;
 use mason_daemon::Daemon;
 use std::sync::Arc;
 use support::lw::*;
-use support::*;
 
 const TOML: &str =
     "window = \"600s\"\nmax_size = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
