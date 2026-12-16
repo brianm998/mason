@@ -3,14 +3,19 @@
 //! What the owner sees of a red batch's repair (s2959): the live progress of the session, what
 //! it left on the batch, and every rung of the round with where each run ran.
 
-use super::landing_fix_budget::{batch, finished, fixture, outcomes};
+use super::landing_fix_budget::{finished, fixture, outcomes};
 use crate::support::wait_for;
 use mason_daemon::views::Ctx;
 use mason_protocol::BatchDetail;
 use serde_json::{json, Value};
 
 fn detail(w: &crate::support::lw::W) -> BatchDetail {
-    let id = batch(w).id;
+    // The batch forms after the tasks are filed: nothing to show before it does.
+    let Some(id) =
+        w.d.store.batches(Some("scratch"), 20).unwrap().into_iter().last().map(|b| b.id)
+    else {
+        return BatchDetail::default();
+    };
     let world = w.d.world().unwrap();
     Ctx::new(&w.d, &world).batch_detail(id)
 }
