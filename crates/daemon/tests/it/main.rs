@@ -322,6 +322,7 @@ mod release_downloads_route;
 mod release_draft;
 mod release_fix;
 mod release_notes;
+mod release_notes_footer;
 mod release_plans;
 mod release_provider;
 mod release_repo_schedule;
