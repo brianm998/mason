@@ -66,6 +66,11 @@ fn land_now_on_one_member_lands_it_alone_and_the_rest_keep_verifying() {
     assert!(note.contains("lands alone") && note.contains("--batch"), "{note}");
     std::fs::write(gate.path().join("go"), "").unwrap();
     wait_for("the marked task to land", 180, || w.landed(one));
+    // The rest wait for the window as a smaller group: close it, as the owner would.
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    wait_for("the rest to be a group waiting on the window", 180, || {
+        w.landed(two) || mason_daemon::landing::close_window(&w.d, pid, "brian").is_ok()
+    });
     wait_for("the other member to land", 180, || w.landed(two));
     assert!(w.on_main("x/one.txt") && w.on_main("x/two.txt"));
     // The marked one landed in a batch of its own, with its stopped suites owed.
