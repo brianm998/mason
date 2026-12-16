@@ -372,6 +372,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/demo", Read),
     ("POST", "/demo/next", OwnerOnly),
     ("GET", "/landing", Read),
+    ("POST", "/projects/{name}/landing/close-window", OwnerOnly),
     ("GET", "/self", Read),
     ("POST", "/hooks/github", Open),
     ("GET", "/update", Read),
