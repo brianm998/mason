@@ -474,6 +474,7 @@ fn file_once(d: &Arc<Daemon>, pid: mason_core::ProjectId, suite: &str, tip: &str
          it is red on develop and not those tasks' change.\n\nTasks that meet it are told \"red \
          on develop\" in their check results.\n\nFiled by the red-develop watch (#1023)."
     );
+    let body = crate::basecheck::with_regression_note(body);
     let _ = d.emit(EventKind::TaskFiled {
         project: pid,
         title: mason_testing::basered::title(suite, short(tip), &error),

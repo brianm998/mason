@@ -5376,11 +5376,15 @@ impl Runner {
 
             tested = active.iter().map(|t| (t.id, t.head.clone())).collect();
             // -- verify the union once
-            let suites = if force {
+            let mut suites = if force {
                 vec![]
             } else {
                 self.suites_for(&def, &batch, &asm)
             };
+            // A testing pause's batch runs the regression set after the build floor (decision 2756).
+            if all_immune && !force && def.testing.suite("regression").is_some() {
+                suites.push("regression".to_string());
+            }
             let definition_impact = self.definition_impact(
                 &int_wt,
                 definition_selection::paths_between(&int_wt, &asm.base_tip, &asm.head),
