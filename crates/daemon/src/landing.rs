@@ -2656,29 +2656,53 @@ fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
     }
 }
 
+/// Why a queued task is kept behind an earlier one: the task, the earlier task, and the words
+/// ("predicted conflict with #N", "overlaps #N", or a lane note).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueWait {
+    pub task: u64,
+    pub behind: u64,
+    pub text: String,
+}
+
+/// The wait reasons of the queued tasks, lane notes first and then overlaps, so for a task with
+/// both the later (overlap) entry is the one a reader of the last message sees.
+pub fn wait_reasons(normal: &[Candidate]) -> Vec<QueueWait> {
+    let mut out: Vec<QueueWait> = plan::lane_waits(normal)
+        .into_iter()
+        .map(|(later, earlier, note)| QueueWait {
+            task: later,
+            behind: earlier,
+            text: note.to_string(),
+        })
+        .collect();
+    for (later, earlier) in plan::overlaps_of(normal) {
+        // A conflict a trial merge predicted (#2822) says so.
+        let predicted = normal.iter().any(|c| {
+            c.id == later
+                && c.predicted_apart.contains(&earlier)
+                && !c.apart_from.contains(&earlier)
+        });
+        let text = if predicted {
+            format!("predicted conflict with #{earlier}")
+        } else {
+            format!("overlaps #{earlier}")
+        };
+        out.push(QueueWait {
+            task: later,
+            behind: earlier,
+            text,
+        });
+    }
+    out
+}
+
 /// Say on each later task of an overlapping pair that it overlaps an earlier one, so a
 /// duplicate is visible before it costs a round (#2493).
 fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
-    for (later, _, note) in plan::lane_waits(normal) {
-        if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
-            d.progress_report(w.run, |p, now| {
-                p.set_message(&format!("waits: {note}"), now)
-            });
-        }
-    }
-    for (later, earlier) in plan::overlaps_of(normal) {
-        if let Some(w) = waiting.iter().find(|w| w.task.0 == later) {
-            // A conflict a trial merge predicted (#2822) says so.
-            let predicted = normal.iter().any(|c| {
-                c.id == later
-                    && c.predicted_apart.contains(&earlier)
-                    && !c.apart_from.contains(&earlier)
-            });
-            let text = if predicted {
-                format!("waits: predicted conflict with #{earlier}")
-            } else {
-                format!("waits: overlaps #{earlier}")
-            };
+    for r in wait_reasons(normal) {
+        if let Some(w) = waiting.iter().find(|w| w.task.0 == r.task) {
+            let text = format!("waits: {}", r.text);
             d.progress_report(w.run, |p, now| p.set_message(&text, now));
         }
     }
@@ -2759,6 +2783,33 @@ fn test_names_in(diff: &str) -> BTreeSet<String> {
 /// Tasks marked to land now start alone at once and tasks held by a freeze wait for it: neither
 /// is in a group. Reads only.
 pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
+    let Some((normal, cfg)) = planned_candidates(d, pid) else {
+        return vec![];
+    };
+    let moving = moving_tasks(d, pid);
+    let others = if d.cfg.landing_window_always {
+        moving.len().max(1)
+    } else {
+        moving.len()
+    };
+    plan::plan_groups(
+        &normal,
+        landing_clock(d),
+        cfg.window,
+        effective_max_size(d, pid, &cfg),
+        others,
+    )
+}
+
+/// Why each queued task is kept behind another, read-only (the views show it on the card).
+pub fn queue_waits(d: &Daemon, pid: ProjectId) -> Vec<QueueWait> {
+    planned_candidates(d, pid)
+        .map(|(normal, _)| wait_reasons(&normal))
+        .unwrap_or_default()
+}
+
+/// The queued tasks that would form batches (not land-now, not frozen out), and the config.
+fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, LandingConfig)> {
     let waiting: Vec<Wait> = d
         .landing
         .lock()
@@ -2767,11 +2818,9 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
         .cloned()
         .unwrap_or_default();
     if waiting.is_empty() {
-        return vec![];
+        return None;
     }
-    let Ok(cfg) = read_config(d, pid) else {
-        return vec![];
-    };
+    let cfg = read_config(d, pid).ok()?;
     let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
     let freeze = d
         .store
@@ -2805,19 +2854,7 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
             lane: w.footprint.lane,
         });
     }
-    let moving = moving_tasks(d, pid);
-    let others = if d.cfg.landing_window_always {
-        moving.len().max(1)
-    } else {
-        moving.len()
-    };
-    plan::plan_groups(
-        &normal,
-        landing_clock(d),
-        cfg.window,
-        effective_max_size(d, pid, &cfg),
-        others,
-    )
+    Some((normal, cfg))
 }
 
 /// One look at the queue: start whatever may start. Returns how many tasks
@@ -15764,6 +15801,32 @@ mod tests {
         assert!(!other.contains(&"mason/windows-check"));
     }
 
+    #[test]
+    fn queue_wait_reasons_match_the_progress_notes() {
+        use super::*;
+        let c = |id: u64, files: &[&str]| Candidate {
+            id,
+            rank: id,
+            ready_at: 0,
+            footprint: plan::Footprint {
+                files: files.iter().map(|f| f.to_string()).collect(),
+                ..Default::default()
+            },
+            apart_from: Default::default(),
+            predicted_apart: Default::default(),
+            lane: plan::Lane::Rust,
+        };
+        let first = c(1, &["a.rs"]);
+        let mut predicted = c(2, &["b.rs"]);
+        predicted.predicted_apart.insert(1);
+        let mut resolved = c(3, &["c.rs"]);
+        resolved.apart_from.insert(1);
+        let w = wait_reasons(&[first, predicted, resolved]);
+        let text = |t: u64| w.iter().find(|x| x.task == t).map(|x| x.text.clone());
+        assert_eq!(text(2).as_deref(), Some("predicted conflict with #1"));
+        assert_eq!(text(3).as_deref(), Some("overlaps #1"));
+        assert_eq!(text(1), None);
+    }
     use mason_landing::audit::Removal;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};

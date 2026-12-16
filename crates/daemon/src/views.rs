@@ -2681,6 +2681,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             let mut position = 0;
+            let waits = crate::landing::queue_waits(self.d, *pid);
             for id in self.d.landing().queued(*pid) {
                 let Some(t) = self.w.tasks.get(&id) else {
                     continue;
@@ -2700,11 +2701,17 @@ impl<'a> Ctx<'a> {
                     allowed_actions: vec!["land_now".into()],
                     position,
                     why: with_update_hold(
-                        queued_why(
-                            frozen,
-                            false,
-                            live.len(),
-                            cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
+                        queued_why_apart(
+                            queued_why(
+                                frozen,
+                                false,
+                                live.len(),
+                                cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
+                            ),
+                            frozen.is_some(),
+                            position,
+                            &waits,
+                            id.0,
                         ),
                         self.d.landing().holds_batch_work(*pid),
                     ),
@@ -2802,13 +2809,21 @@ impl<'a> Ctx<'a> {
                 .map(|b| self.batch_line(b, live, histories, in_flight))
                 .collect();
             let groups = crate::landing::planned_groups(self.d, pid);
+            let behind = follows_batch(&groups, &crate::landing::queue_waits(self.d, pid));
             let first = self.first_group_starts(pid, &c.project, &c.freezes, &groups);
             c.holds = self.hold_reasons(pid, &c.project, &c.freezes, !groups.is_empty());
             c.planned = groups
                 .iter()
                 .enumerate()
                 .map(|(i, g)| {
-                    planned_line(i, g, if i == 0 { first.clone() } else { String::new() })
+                    let mut line =
+                        planned_line(i, g, if i == 0 { first.clone() } else { String::new() });
+                    if let Some(n) = behind.get(i).copied().flatten() {
+                        // It cannot form when the window ends: it lands on the batch ahead.
+                        line.ends_text = format!("after #{n}'s batch lands");
+                        line.starts = line.ends_text.clone();
+                    }
+                    line
                 })
                 .collect();
         }
@@ -4345,6 +4360,44 @@ fn queued_why(
     }
 }
 
+/// A queued task kept behind an earlier one says so in place of the window text; a freeze wins.
+fn queued_why_apart(
+    why: String,
+    frozen: bool,
+    position: u32,
+    waits: &[crate::landing::QueueWait],
+    task: u64,
+) -> String {
+    if frozen {
+        return why;
+    }
+    // The last entry for a task is the overlap, which is the more specific one.
+    match waits.iter().rfind(|w| w.task == task) {
+        Some(w) => format!("queued #{position}, {}", w.text),
+        None => why,
+    }
+}
+
+/// For each planned group, the task whose batch it follows: set when a task of the group is kept
+/// apart from (or in another lane than) a task of an earlier group, so it forms only after that
+/// batch lands, not when the window ends.
+fn follows_batch(
+    groups: &[mason_landing::plan::PlannedGroup],
+    waits: &[crate::landing::QueueWait],
+) -> Vec<Option<u64>> {
+    groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            waits
+                .iter()
+                .filter(|w| g.tasks.contains(&w.task))
+                .find(|w| groups[..i].iter().any(|e| e.tasks.contains(&w.behind)))
+                .map(|w| w.behind)
+        })
+        .collect()
+}
+
 /// A queued task's reason with ` · held: update` when a masond update drain holds its project.
 fn with_update_hold(why: String, held: bool) -> String {
     if held {
@@ -5476,6 +5529,60 @@ mod landing_card_tests {
         let parents: Vec<i32> = t.iter().map(|n| n.parent).collect();
         assert_eq!(parents, [-1, 0, 0, 1, -1]);
         assert!(t[1].red && !t[2].red);
+    }
+
+    #[test]
+    fn a_queued_task_kept_apart_says_from_which() {
+        use crate::landing::QueueWait;
+        let w = |task, text: &str| QueueWait {
+            task,
+            behind: 9,
+            text: text.into(),
+        };
+        let waits = [
+            w(1, "predicted conflict with #9"),
+            w(2, "overlaps #9"),
+        ];
+        let base = || "waiting for the 600s window to close".to_string();
+        assert_eq!(
+            queued_why_apart(base(), false, 1, &waits, 1),
+            "queued #1, predicted conflict with #9"
+        );
+        assert_eq!(
+            queued_why_apart(base(), false, 2, &waits, 2),
+            "queued #2, overlaps #9"
+        );
+        assert_eq!(queued_why_apart(base(), false, 3, &waits, 3), base());
+        assert_eq!(
+            queued_why_apart("frozen".into(), true, 1, &waits, 1),
+            "frozen"
+        );
+    }
+
+    #[test]
+    fn a_later_group_kept_apart_says_it_follows_the_batch_ahead() {
+        use crate::landing::QueueWait;
+        use mason_landing::plan::{GroupEnd, PlannedGroup};
+        use std::time::Duration;
+        let groups = [
+            PlannedGroup {
+                tasks: vec![2769],
+                end: GroupEnd::Window(Duration::from_secs(237)),
+            },
+            PlannedGroup {
+                tasks: vec![2420, 2421],
+                end: GroupEnd::Window(Duration::from_secs(237)),
+            },
+        ];
+        let waits = [QueueWait {
+            task: 2420,
+            behind: 2769,
+            text: "predicted conflict with #2769".into(),
+        }];
+        assert_eq!(follows_batch(&groups, &waits), [None, Some(2769)]);
+        assert!(!"after #2769's batch lands".contains("window ends in"));
+        // A group with no reason to wait for the one ahead keeps the window text.
+        assert_eq!(follows_batch(&groups, &[]), [None, None]);
     }
 
     #[test]
