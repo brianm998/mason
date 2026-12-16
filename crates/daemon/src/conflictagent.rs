@@ -55,8 +55,11 @@ impl ConflictAgent for SessionResolver {
             req.wt,
             &prompt,
             req.deadline,
-            format!("conflict{}x{}", req.task, crate::daemon::now_ms()),
-            (crate::holds::SideKind::Conflict, Some(req.task)),
+            (
+                format!("conflict{}x{}", req.task, crate::daemon::now_ms()),
+                crate::holds::SideKind::Conflict,
+                Some(req.task),
+            ),
             Some((
                 format!("p{}", p.id),
                 format!("conflict resolver for task #{}", req.task),
@@ -98,25 +101,25 @@ pub(crate) fn run_session(
     wt: &std::path::Path,
     prompt: &str,
     deadline: Duration,
-    key: String,
-    // Which side session this is and the task it belongs to (`None`: a batch's own).
-    side: (crate::holds::SideKind, Option<u64>),
+    // The run's key, which side session this is and the task it belongs to (`None`: a batch's own).
+    side: (String, crate::holds::SideKind, Option<u64>),
     // The live progress file's key and the kind it names (s2959); `None` keeps no progress.
     live: Option<(String, String)>,
 ) -> (End, Vec<String>) {
     // One gate for every side session (task 2930): a held or paused account starts nothing, a
     // task's tokens count against its budget, and a limit holds the account.
-    let sess = match crate::holds::side_session(d, &p.account, side.1, side.0) {
+    let key = side.0.clone();
+    let sess = match crate::holds::side_session(d, &p.account, side.2, side.1) {
         Ok(s) => s,
         Err(why) => return (End::Failed(format!("no session started ({why})")), vec![]),
     };
-    let _slot = side.1.and_then(|t| {
+    let _slot = side.2.and_then(|t| {
         let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&p.account));
         let rank = mason_scheduler::Rank::new(false, 0, 3, crate::daemon::now_ms(), t, false).debt();
         d.broker
             .acquire(
                 TaskId(t),
-                &format!("#{t} {}", side.0.name()),
+                &format!("#{t} {}", side.1.name()),
                 rank,
                 needs,
                 &|| true,

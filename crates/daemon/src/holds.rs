@@ -710,10 +710,7 @@ pub fn side_session_with(
     kind: SideKind,
     poll: std::time::Duration,
 ) -> Result<SideSession, String> {
-    loop {
-        let Some(why) = side_held_at(d, account, now_ms()) else {
-            break;
-        };
+    while let Some(why) = side_held_at(d, account, now_ms()) {
         if !kind.waits() {
             return Err(format!("{}: {why}", kind.name()));
         }
