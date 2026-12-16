@@ -1130,6 +1130,12 @@ pub fn run_json(spec: &RunSpec) -> String {
                 .or_insert_with(|| serde_json::Value::String("1".into()));
         }
     }
+    // A cargo-workspace run on GitHub bounds each test executable (scripts/test-shard.py reads
+    // it), so one hung executable cannot take the whole 58 min step; its output is kept.
+    if spec.suite == "cargo-workspace" {
+        env.entry("MASON_TEST_EXE_LIMIT_S".to_string())
+            .or_insert_with(|| serde_json::Value::String("1500".into()));
+    }
     // The `run` step stops a couple of minutes before MASON cancels the run, so the upload step
     // still runs and the output so far reaches us (#776).
     let timeout_min = step_timeout_min(spec.limit);
