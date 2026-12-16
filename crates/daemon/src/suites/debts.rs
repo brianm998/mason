@@ -617,6 +617,12 @@ fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
                 continue;
             }
         }
+        if row.scope.starts_with(crate::impact_brake::LIST_SCOPE) {
+            if settle_tests_list(d, &p, &row) {
+                closed += 1;
+            }
+            continue;
+        }
         let suites = debt_suites(&def, &landing_tier(d, pid), &row.scope);
         if suites.is_empty() {
             continue;
@@ -676,6 +682,39 @@ fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
         m.retain(|(who, id), _| *who != me || open.contains(id));
     }
     (closed, skipped)
+}
+
+/// Settle a `tests:list` debt (decision 2806): a green full test (the nightly or a whole batch)
+/// of a commit that holds the task's landed commit ran the deferred tests with everything else.
+/// A red leaves the debt open: the red run files its fix through the nightly red path, and the
+/// next green of a base that holds the fix pays it. Returns whether it was paid.
+pub fn settle_tests_list(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+) -> bool {
+    let Some(tip) = base_tip(p) else {
+        return false;
+    };
+    let Some(landed) = debt_landed(d, p, row, &tip) else {
+        return false;
+    };
+    let Some(schedule) = crate::whole_every::schedule_of(p) else {
+        return false;
+    };
+    let rows: Vec<(String, String)> = d
+        .store
+        .full_tests(&p.id, &schedule)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.commit, r.verdict))
+        .collect();
+    let Some(proof) = crate::impact_brake::settled_by(&rows, &landed, &|a, b| is_anc(&p.path, a, b))
+    else {
+        return false;
+    };
+    let how = format!("{proof} (base holds the task's commit {})", &landed[..landed.len().min(10)]);
+    d.store.pay_debt(row.id, now_ms(), &how).unwrap_or(false)
 }
 
 /// Ask the debt-settle loop to look at the open debts: new greens were recorded.

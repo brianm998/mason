@@ -51,6 +51,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "whole_later",
     "resume_after_loss",
     "impact_budget",
+    "impact_brake",
     "remote",
     "github",
     "runs_on",
@@ -365,7 +366,52 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                     Some(b) => s.resume_after_loss = b,
                     None => out.push(Problem::new(&path, "must be true or false")),
                 },
-                "impact_budget" => s.impact_budget = duration(v, &path, out),
+                "impact_budget" => match v.as_table_like() {
+                    Some(t) => {
+                        for (k, x) in t.iter() {
+                            let kp = format!("{path}.{k}");
+                            if !mason_testing::IMPACT_BUDGET_TIERS.contains(&k) {
+                                out.push(Problem::new(
+                                    &kp,
+                                    "unknown tier: use `c2` or `c3` (a C0 or C1 change is never budgeted)",
+                                ));
+                            } else if let Some(d) = duration(x, &kp, out) {
+                                s.impact_budget_tiers.insert(k.to_string(), d);
+                            }
+                        }
+                    }
+                    None => s.impact_budget = duration(v, &path, out),
+                },
+                "impact_brake" => match v.as_table_like() {
+                    Some(t) => {
+                        let mut b = mason_testing::ImpactBrake::default();
+                        for (k, x) in t.iter() {
+                            let kp = format!("{path}.{k}");
+                            let count = |out: &mut Vec<Problem>| match x.as_integer() {
+                                Some(n) if (0..=u32::MAX as i64).contains(&n) => Some(n as u32),
+                                _ => {
+                                    out.push(Problem::new(&kp, "must be a whole number"));
+                                    None
+                                }
+                            };
+                            match k {
+                                "map_age" => b.map_age = duration(x, &kp, out),
+                                "no_green" => b.no_green = duration(x, &kp, out),
+                                "stale_pct" => b.stale_pct = count(out).filter(|n| *n <= 100),
+                                "debts" => b.debts = count(out),
+                                _ => out.push(Problem::new(
+                                    &kp,
+                                    "unknown key: use `map_age`, `stale_pct`, `no_green` or `debts`",
+                                )),
+                            }
+                        }
+                        s.impact_brake = Some(b);
+                    }
+                    None => out.push(Problem::new(
+                        &path,
+                        "must be a table: { map_age = \"24h\", stale_pct = 20, no_green = \"36h\", debts = 60 }",
+                    )),
+                },
                 "narrow_command" => nw[0] = string(v, &path, out),
                 "narrow_tests" => nw[1] = string(v, &path, out),
                 "narrow_root" => nw[2] = string(v, &path, out),
