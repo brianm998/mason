@@ -73,7 +73,7 @@ fn pay_cmd(d: &Arc<mason_daemon::Daemon>, debt: u64) -> Value {
         id: format!("pay-{debt}"),
         actor: "brian".into(),
         body: Some(mason_protocol::command::Body::PayDebt(
-            mason_protocol::PayDebt { debt },
+            mason_protocol::DebtRef { debt },
         )),
         ..Default::default()
     };
