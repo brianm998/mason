@@ -20,12 +20,12 @@ pub(super) fn record_time(who: &Who, suite: &str, phase: &str, ran: &Ran) {
 
 /// Record each test's own time from a finished run, whole or narrowed (s634). Tests whose
 /// output carried no time are left out.
-pub(super) fn record_test_times(who: &Who, suite: &str, results: &Results) {
+pub(super) fn record_test_times(who: &Who, suite: &str, host: &str, results: &Results) {
     let times = results.test_times();
     let _ = who
         .d
         .store
-        .record_test_times(&who.project, suite, &times, now_ms());
+        .record_test_times(&who.project, suite, host, &times, now_ms());
 }
 
 /// Record each test executable's own time from a finished cargo run's log, whole or narrowed

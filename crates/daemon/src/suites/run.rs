@@ -31,6 +31,8 @@ pub(super) struct Ran {
     pub(super) resumed: Option<String>,
     /// It ran on GitHub Actions, not here (#697): where, for the step's note.
     pub(super) ran_on: Option<String>,
+    /// Where it ran, as the run-time history names hosts: `github`, a node's id or `local`.
+    pub(super) host: String,
     /// What the runner said about how the command ended (GitHub runs), for the note of a red
     /// whose results file is missing.
     pub(super) step: Option<StepFacts>,
@@ -781,6 +783,7 @@ pub(super) fn off_machine_until_placed(
                         resumed: None,
                         step: None,
                         ran_on: None,
+                        host: "local".into(),
                     })
                 }
             }
@@ -968,6 +971,7 @@ pub(super) fn run_remote(
                 resumed: None,
                 step: None,
                 ran_on: None,
+                host: "local".into(),
             }),
             Some(rm::Outcome::Done(f)) => {
                 let ran = remote_ran(f, watch);
@@ -1113,7 +1117,8 @@ pub(super) fn run_on_node(
     };
     match outcome {
         Ok(rm::Outcome::Done(f)) => {
-            let ran = remote_ran(f, watch);
+            let mut ran = remote_ran(f, watch);
+            ran.host = nid.to_string();
             if let (Some(r), Some(w), true) = (run, watch, build.is_some() && ran.code == 0) {
                 d.progress_build_done(r, &w.name);
             }
@@ -1134,6 +1139,7 @@ pub(super) fn run_on_node(
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         })),
         Err(rm::Fail::Environmental(why)) => {
             tracing::warn!(run = %id, "{why}; not on this node");
@@ -1181,6 +1187,7 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
         resumed: None,
         step: Some(step),
         ran_on: Some(f.ran_on),
+        host: crate::placetimes::GITHUB.into(),
     }
 }
 
@@ -1422,6 +1429,7 @@ pub(super) fn run_hosted_once(
         resumed: None,
         step: None,
         ran_on: None,
+        host: "local".into(),
     })
 }
 
@@ -1887,6 +1895,64 @@ pub(super) fn rerun_failing(
         );
     }
     Rerun::Ran(still)
+}
+
+/// The line a sharded cargo run prints for a failed test it ran again where it was built.
+const IN_PLACE_MARK: &str = "test-shard: rerun in place: ";
+
+/// The tests a run's output marks as retried in place (decision 2754): `(passed, failed)`. A name
+/// marked both ways (the same name failed in two executables) is failed.
+pub(super) fn in_place_marks(output: &str) -> (Vec<String>, Vec<String>) {
+    let (mut passed, mut failed) = (Vec::<String>::new(), Vec::<String>::new());
+    for line in output.lines() {
+        let Some(rest) = line.trim_end().strip_prefix(IN_PLACE_MARK) else {
+            continue;
+        };
+        let (name, bad) = if let Some(n) = rest.strip_suffix(": ok") {
+            (n, false)
+        } else if let Some(n) = rest.strip_suffix(": FAILED") {
+            (n, true)
+        } else {
+            continue;
+        };
+        let list = if bad { &mut failed } else { &mut passed };
+        if !list.iter().any(|t| t == name) {
+            list.push(name.to_string());
+        }
+    }
+    passed.retain(|t| !failed.contains(t));
+    (passed, failed)
+}
+
+/// The immediate rerun of `selectable` failures, reading the in-place marks of the run's `output`
+/// first: a name that passed in place is not failing again, one that failed in place still fails,
+/// and only the unmarked names are given to `dispatch` (a new job). Returns the rerun and the
+/// names that passed in place.
+pub(super) fn rerun_with_marks(
+    output: &str,
+    selectable: &[String],
+    dispatch: impl FnOnce(&[String]) -> Rerun,
+) -> (Rerun, Vec<String>) {
+    let (passed, failed) = in_place_marks(output);
+    let pick = |set: &[String]| -> Vec<String> {
+        selectable.iter().filter(|t| set.contains(t)).cloned().collect()
+    };
+    let (passed, failed) = (pick(&passed), pick(&failed));
+    let unmarked: Vec<String> = selectable
+        .iter()
+        .filter(|t| !passed.contains(t) && !failed.contains(t))
+        .cloned()
+        .collect();
+    if unmarked.is_empty() {
+        return (Rerun::Ran(failed), passed);
+    }
+    match dispatch(&unmarked) {
+        Rerun::Ran(mut v) => {
+            v.extend(failed);
+            (Rerun::Ran(v), passed)
+        }
+        other => (other, passed),
+    }
 }
 
 /// What an immediate rerun of failing tests came to (#2927).
@@ -2811,6 +2877,7 @@ pub(super) fn run_build_once(
 /// The test step. A suite that is red in a way the base has too (s246) makes the task wait; once
 /// the base is green and folded in, the step runs again from the start.
 pub fn run(c: &Ctx) {
+    crate::testing_pause::on_test(&c.d, c.project_id, c.task);
     // A takeover now would cut this step mid-suite (#1082).
     let _mid_suite = crate::update_plan::test_step_started();
     let again = std::cell::Cell::new(false);
@@ -4823,6 +4890,7 @@ mod lossy_tests {
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         };
         (ran, dir)
     }
@@ -4880,6 +4948,7 @@ mod remote_tests {
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         }
     }
 

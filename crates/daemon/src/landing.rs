@@ -8574,7 +8574,7 @@ impl Runner {
             let id = &self.project().id;
             let hang = crate::cutrerun::hang_tests(
                 &log,
-                &self.d.store.test_medians(id, name).unwrap_or_default(),
+                &self.d.store.test_medians(id, name, None).unwrap_or_default(),
             );
             let medians = self.d.store.target_medians(id, name).ok();
             let Ok(s) = crate::suites::narrow_for_cut_rest(

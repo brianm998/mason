@@ -1132,15 +1132,19 @@ s2943.sh	cargo-manifest	-p mason-definition --lib -- --exact code_tiers::tests::
 s2944.sh	e2e	-p mason-adapters --test github -- --exact post_commit_status_posts_the_context_and_state_on_the_sha ;; -p mason-daemon --lib -- --exact landing::tests::lint_status_plan_posts_on_a_fast_forward_green_batch landing::tests::li	-	n	n	-	calls repo gate: bash scripts/check-workflows.sh
 s2948.sh	e2e	-p mason-daemon --test it -- landing_abandon:: ;; -p mason-core -- access::	-	n	n	-	-
 s295.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the mapping and the keys" -p mason-core --lib -- introspection_defaults impact_cost_and_keys ;; run "analyst drafts and estimates" -p mason-core --lib -- a_draft_gives_severity detector_findings_are ;; run "the table is read and bad keys are refused" -p mason-daemon --lib -- proposals:: ;; run "queued and proposed, and the renamed analyst" -p mason-daemon --test it introspection_policy::	-	n	n	-	cargo via helper function
+s2952.sh	e2e	-p mason-daemon --test it -- --exact express_mode::a_task_reaching_landing_while_express_is_on_is_fast_tracked_until_it_	mason express on	n	n	-	-
 s2954.sh	cargo-manifest	-p mason-definition --test testing_tables -- --exact compile_only_parses_and_is_refused_on_a_suite_that_reads_test_resul ;; -p mason-daemon --test it -- fast_track_compile::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2956.sh	cargo+text	-p mason-daemon --test it -- express_update_hold::	^Summary:	n	n	-	mentions docs/stages
 s296.sh	e2e	-	Registered first with the running masond ;; Registered second with the running masond ;; MASON landed this task.	y	n	-	-
 s297.sh	cargo-manifest	-p mason-daemon --test it -- a_multi_select ;; -p mason-adapter-api --lib -- multi_select pick_many ;; -p mason-pipeline --bin mason -- a_list_of_options_is_one_answer	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s298.sh	dead	-	-	n	n	-	-
+s2985.sh	e2e	-	TestingPauseTests ;; MasonMonitorPackageTests.xctest ;; with 0 failures	n	n	-	-
 s299-real.sh	e2e	-	-	n	n	-	-
 s299.sh	e2e	-	$name ;; echo \ ;; device-sample/ios ;; device-sample/android	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s2995.sh	cargo+text	-p mason-daemon --test it landing_stuck:: ;; -p mason-daemon --lib landing_stuck:: ;; -p mason-pipeline --bin mason stuck_step	^Summary:	n	n	-	mentions docs/stages
 s3001.sh	cargo-manifest	-p mason-daemon --lib -- --exact suites::narrow::landing_exit_tests::exit_shards_follow_the_script_count ;; -p mason-daemon --lib -- --exact suites::narrow::landing_exit_tests::narrowed_exit_suites_are_sized_to_the_list ;; -p mason-daemon --lib -- --exact jobs::tests::an_exit_split_has_one_shard_per_script ;; -p mason-daemon --lib -- --exact jobs::tests::an_exit_check_plan_skips_only_an_empty_selection	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3002.sh	e2e	-p mason-daemon --lib -- --exact suites::in_place_tests::a_pass_in_place_is_flaky_and_dispatches_nothing suites::in_plac	-	n	n	-	-
+s3005.sh	cargo-manifest	-p mason-store --test test_times -- --exact medians_by_host_keep_each_hosts_runs_and_fall_back_to_unknown the_slowest_li ;; -p mason-store --test migration_lock ;; -p mason-daemon --lib -- --exact suites::narrow::shard_weight_tests::shards_balance_on_github_times_not_a_nodes report::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s303.sh	cargo-manifest	-p mason-devices ;; -p mason-daemon --lib -- a_name_glob_from_the_definition_never_leases_pipeline_slot_1	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s312.sh	cargo-manifest	-p mason-definition --lib -- worktree_setup_is_the_command_steps_before_the_first_agent_change ;; -p mason-daemon --test it -- paying_a_debt_runs_the_worktree_setup_first	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s313.sh	text-lint	-	return windows_free_memory_mb ;; drop(first)	n	n	-	-
