@@ -6,7 +6,7 @@
 //! sweep does it: cancel the run, mark it finished and start the step again, once per attempt. A
 //! second such run in the same attempt is left to `stuck:host`, as before.
 
-use crate::daemon::{now_ms, Daemon};
+use crate::daemon::Daemon;
 use mason_core::{State, TaskId};
 use mason_engine::World;
 use std::sync::Arc;
