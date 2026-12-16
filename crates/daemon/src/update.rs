@@ -3171,6 +3171,23 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             );
             return;
         }
+        // While express is on, a takeover waits for the batch in flight to land or be parked,
+        // not for a fixed time (#2955). The owner's Update now was handled above.
+        if Instant::now() >= deadline
+            && crate::update_plan::drain_waits_for_batches(
+                crate::update_plan::express_on(d),
+                !blocking.is_empty(),
+                false,
+            )
+        {
+            let text = format!("express is on: {}", wait_text(&checks, &lines));
+            if text != said {
+                say(d, "waiting for landing", &text);
+                said = text;
+            }
+            d.landing.wait_idle_once(Duration::from_secs(1));
+            continue;
+        }
         if Instant::now() >= deadline {
             let promoting = promoting_batches(d);
             let step = grace_step(&mut grace_at, Instant::now(), grace, !promoting.is_empty());

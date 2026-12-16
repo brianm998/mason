@@ -486,7 +486,7 @@ pub fn merge(old: Option<&Pending>, new: Pending) -> Pending {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DecideInput {
     pub priority: Priority,
     pub now_ms: u64,
@@ -503,6 +503,33 @@ pub struct DecideInput {
     /// The update is urgent because the running build refuses the base's landing file: landing
     /// is held until it goes, so the gap after a takeover is not waited for (#2852).
     pub config_refused: bool,
+    /// A testing pause (express) is open for MASON's own project (#2955).
+    pub express: bool,
+    /// This update was held while express was on: it goes only between batches.
+    pub held_by_express: bool,
+    /// The update's urgent reason blocks landing itself (see [`blocks_landing_reason`]).
+    pub blocks_landing: bool,
+}
+
+/// What the update status says while express holds an update.
+pub const EXPRESS_HELD: &str = "held: express on for mason until the queue is empty";
+
+/// Pure: does this urgent reason block landing itself (an unreadable landing configuration, a
+/// landing freeze fix)? Only those go during express (#2955).
+pub fn blocks_landing_reason(reason: &str) -> bool {
+    reason.contains("landing configuration") || reason.contains("landing freeze")
+}
+
+/// Pure: should the drain keep waiting past its cap? During express it waits for the batches
+/// in flight to land or be parked, not for a fixed time; the owner's Update now still goes.
+pub fn drain_waits_for_batches(express: bool, blocking: bool, owner_now: bool) -> bool {
+    express && blocking && !owner_now
+}
+
+/// Is a testing pause (express) open for MASON's own project?
+pub fn express_on(d: &Daemon) -> bool {
+    crate::proposals::self_project(d)
+        .is_some_and(|(pid, _)| crate::testing_pause::active(d, pid).is_some())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -556,6 +583,19 @@ fn in_settle(cfg: &AutoCfg, i: &DecideInput) -> bool {
 
 pub fn decide(cfg: &AutoCfg, i: &DecideInput) -> Verdict {
     if i.priority != Priority::None {
+        if i.express && !(i.priority == Priority::Urgent && i.blocks_landing) {
+            return Verdict::Wait {
+                for_what: EXPRESS_HELD.into(),
+                latest_ms: 0,
+            };
+        }
+        // Express ended: a held update goes in a gap between batches, never in the middle of one.
+        if i.held_by_express && i.cost.batches > 0 {
+            return Verdict::Wait {
+                for_what: "the batch in flight to land or be parked".into(),
+                latest_ms: 0,
+            };
+        }
         if let Some(w) = gap_wait(cfg, i) {
             return w;
         }
@@ -732,6 +772,8 @@ pub struct PlanState {
     pub draining: Option<(String, u64)>,
     /// Newer targets filed while a planned update was running, since the daemon started.
     pub replaced: u32,
+    /// The waiting update was held by express (#2955): it goes between batches.
+    pub express_held: bool,
 }
 
 const RETRY_AFTER_FAILURE_MS: u64 = 3_600_000;
@@ -1314,6 +1356,9 @@ pub fn tick(d: &Arc<Daemon>) {
     let minute = clock_minute(now);
     let (n, oldest) = d.broker.task_work(now);
     let cost = cost_now(d);
+    let express = express_on(d);
+    let held_by_express = p.express_held;
+    let blocks_landing = pending.reasons.iter().any(|r| blocks_landing_reason(r));
     let v = decide(
         &cfg.auto,
         &DecideInput {
@@ -1328,11 +1373,18 @@ pub fn tick(d: &Arc<Daemon>) {
             config_refused: pending.reasons.iter().any(|r| {
                 r.starts_with("the running build cannot read the base's landing configuration")
             }),
+            express,
+            held_by_express,
+            blocks_landing,
         },
     );
+    if express && matches!(&v, Verdict::Wait { for_what, .. } if for_what == EXPRESS_HELD) {
+        p.express_held = true;
+    }
     match v {
         Verdict::Never => {
             p.pending = None;
+            p.express_held = false;
         }
         Verdict::Wait {
             for_what,
@@ -1352,6 +1404,7 @@ pub fn tick(d: &Arc<Daemon>) {
         Verdict::Go(why) => {
             p.running = Some(pending.target.clone());
             p.pending = None;
+            p.express_held = false;
             drop(p);
             tracing::info!(
                 "auto-update to {} goes now ({}): {why}",
@@ -1831,7 +1884,7 @@ mod tests {
             quiet: false,
             last_takeover_ms: None,
             min_gap_s: 7200,
-            config_refused: false,
+            ..Default::default()
         }
     }
     fn check_without_call() -> Cost {
