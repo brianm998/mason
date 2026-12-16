@@ -133,6 +133,8 @@ pub fn segment(
     edit(store, round, suite, move |r| {
         let mut host = String::new();
         if let Some(text) = actual {
+            r.runner = runner_of(&text);
+            r.started_ms = crate::daemon::now_ms().saturating_sub(ms);
             host = text
                 .strip_prefix("ran on node ")
                 .and_then(|s| s.split_whitespace().next())
@@ -160,6 +162,29 @@ pub fn segment(
             });
         }
     });
+}
+
+/// The runner label a run's `ran on` text names: GitHub's `runs-on` label, a node's name, or
+/// "this Mac" (s2959), so a suite read on the wrong OS shows at a glance.
+fn runner_of(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("ran on node ") {
+        return rest
+            .split_whitespace()
+            .next()
+            .map_or(String::new(), |s| s.trim_end_matches(',').to_string());
+    }
+    if text.contains("GitHub") {
+        return text
+            .split_once('(')
+            .and_then(|(_, r)| r.split_once(')'))
+            .map_or("GitHub".to_string(), |(label, _)| label.to_string());
+    }
+    "this Mac".to_string()
+}
+
+/// What the run ended as: "green", "red" or "vacuous".
+pub(crate) fn verdict(store: &Store, round: &str, suite: &str, word: &'static str) {
+    edit(store, round, suite, move |r| r.result = word.to_string());
 }
 
 pub(crate) fn counted(
@@ -284,4 +309,19 @@ pub fn tier_line(cwd: &Path, names: &[&str]) -> Option<String> {
         "picked tests by tier: C0 {}, C1 {}, C2 {}, C3 {}, unknown {}",
         counts[0], counts[1], counts[2], counts[3], counts[4]
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runner_of;
+
+    #[test]
+    fn the_runner_label_is_read_from_where_a_run_ran() {
+        assert_eq!(
+            runner_of("ran on GitHub (ubuntu-latest), run http://x/1"),
+            "ubuntu-latest"
+        );
+        assert_eq!(runner_of("ran on node marmot (arm64)"), "marmot");
+        assert_eq!(runner_of("ran on this Mac"), "this Mac");
+    }
 }
