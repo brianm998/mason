@@ -36,6 +36,44 @@ pub(super) struct Ran {
     pub(super) step: Option<StepFacts>,
 }
 
+/// Whether the command ended by itself with exit code 0: a run that executed no test then
+/// selected none, it did not fail to finish.
+pub(super) fn ran_clean(ran: &Ran) -> bool {
+    ran.code == 0 && ran.signal == 0 && ran.stop == Stop::No && run_finished(ran)
+}
+
+/// A failed case the result parser adds itself (a world held, a world slot leaked): it is no
+/// test of the suite, so no `rerun` filter or base run can select it. It is judged from the run
+/// that produced it.
+pub(super) fn is_synthetic_case(name: &str) -> bool {
+    name.starts_with("world_slot_hung::") || name.starts_with("world_slot_leak::")
+}
+
+/// The note for a red whose failing names no rerun can select, with the first lines of the
+/// output that produced them.
+pub(super) fn not_selectable_note(suite: &str, names: &[String], output: &str) -> String {
+    let mut lines: Vec<&str> = output
+        .lines()
+        .filter(|l| {
+            l.contains("mason-world-hung")
+                || l.contains("mason-world-leak")
+                || names.iter().any(|n| {
+                    let leaf = n.rsplit("::").next().unwrap_or(n);
+                    !leaf.is_empty() && l.contains(leaf)
+                })
+        })
+        .take(5)
+        .collect();
+    if lines.is_empty() {
+        lines = output.lines().take(5).collect();
+    }
+    format!(
+        "`{suite}` is red: `{}` not selectable by the rerun (no test of that name ran in the rerun or on develop); the suite is not run again.\nFirst lines of the output that named them:\n{}\n",
+        names.join("`, `"),
+        lines.join("\n")
+    )
+}
+
 /// Whether the command ended by itself. A run cut off at the runner's limit, stopped at our time
 /// limit or killed by the stall watcher did not reach most of its tests, so its named failures
 /// never make it pass (decision 2437).
@@ -1667,7 +1705,8 @@ pub(super) fn env_up(
 }
 
 /// What a run at the base found: each failure with its error, every name seen, tests run.
-pub(super) type BaseRun = (Vec<(String, String)>, Vec<String>, usize);
+/// The last is whether the run ended by itself with exit code 0 (not cut off, not signalled).
+pub(super) type BaseRun = (Vec<(String, String)>, Vec<String>, usize, bool);
 
 /// Run `cmd` in a checkout of `base`: what failed, every name seen, and how many tests ran.
 /// `None` if the checkout, the run or its time limit did not give a result (a signal, a
@@ -1754,6 +1793,7 @@ pub(super) fn run_on_base(
             failure_errors(&j.results, &j.output, &failed),
             j.results.names(),
             j.results.executed(),
+            ran_clean(&ran),
         ))
     })();
     env_down(who, def, suite, &wt, dev);
@@ -1829,6 +1869,8 @@ pub(super) enum Rerun {
     Ran(Vec<String>),
     /// It ran, or was stopped, and could not tell.
     Unclear,
+    /// It finished (exit code 0) and its filter selected no test: the names are not tests.
+    NoneSelected,
     /// The daemon is stopping or the task went away.
     Gone,
     /// It could not be run (infrastructure): nothing is known of the tests.
@@ -1931,8 +1973,13 @@ pub(super) fn run_tests_alone_in(
     }
     let j = judge_ran_with(suite, &ran, cwd, who.plugin_parser(suite).as_deref());
     if j.results.executed() == 0 {
-        // It ran nothing, so it proved nothing: not flaky.
-        return Rerun::Unclear;
+        // It ran nothing, so it proved nothing: not flaky. When it finished cleanly, the filter
+        // selected nothing: the names cannot be rerun, which is an answer of its own.
+        return if ran_clean(&ran) && suite.rerun.is_some() {
+            Rerun::NoneSelected
+        } else {
+            Rerun::Unclear
+        };
     }
     if let Some(report) = report {
         report_passes(report, suite, &j.results);

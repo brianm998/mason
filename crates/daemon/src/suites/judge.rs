@@ -142,6 +142,9 @@ pub(super) fn judge_ran_with(
                             executed: 0,
                             needed: 1,
                         }
+                        // develop has no test of that name: nothing to excuse them by.
+                        AtBase::NoneSelected => None,
+                    }
                     }
                     v => v,
                 }
@@ -603,6 +606,10 @@ pub(super) enum AtBase {
     Failing(Vec<(String, String)>),
     /// No run finished with the tests' names read.
     Unknown,
+    /// A run finished (exit code 0, not cut off) and its filter selected no test: develop has no
+    /// test of that name, so it says nothing of them. Not [`AtBase::Unknown`] (that is the
+    /// machine's fault and is run again): nothing a rerun could change.
+    NoneSelected,
 }
 
 /// Run only `tests` at `base`, with the suite's `rerun` command (`{tests}` filled in). A run
@@ -626,11 +633,14 @@ pub(super) fn failing_at_base(
     );
     for _ in 0..2 {
         let tag = format!("t{}", now_ms());
-        if let Some((failing, _, executed)) =
+        if let Some((failing, _, executed, clean)) =
             run_on_base(who, c_repo, def, suite, base, lock, dev, &cmd, &tag)
         {
             if executed > 0 {
                 return AtBase::Failing(failing);
+            }
+            if clean {
+                return AtBase::NoneSelected;
             }
         }
     }

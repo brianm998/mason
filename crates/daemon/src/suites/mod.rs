@@ -1218,15 +1218,30 @@ fn run_suite_observed(
                 let yielding = who.task.is_none()
                     && d.project_id_by_name(&who.project)
                         .map_or_else(|| d.landing.draining(), |p| d.landing.holds_batch_work(p));
-                let rerun = if failures.is_empty() || yielding {
+                // Cases the parser adds itself are no tests: they are judged from this run, never
+                // sent to the rerun or the base.
+                let selectable: Vec<String> = failures
+                    .iter()
+                    .filter(|f| !is_synthetic_case(f))
+                    .cloned()
+                    .collect();
+                let mut none_selected = false;
+                let rerun = if failures.is_empty() || yielding || selectable.is_empty() {
                     None
                 } else {
                     let from = now_ms();
-                    let r = rerun_failing(who, suite, cwd, failures, attempt, dev.as_ref());
+                    let r = rerun_failing(who, suite, cwd, &selectable, attempt, dev.as_ref());
                     note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                     match r {
-                        Rerun::Ran(v) => Some(v),
+                        Rerun::Ran(mut v) => {
+                            v.extend(failures.iter().filter(|f| is_synthetic_case(f)).cloned());
+                            Some(v)
+                        }
                         Rerun::Unclear => None,
+                        Rerun::NoneSelected => {
+                            none_selected = true;
+                            None
+                        }
                         Rerun::Gone => {
                             env_down(who, def, suite, cwd, dev.as_ref());
                             return SuiteRun::Gone;
@@ -1282,7 +1297,7 @@ fn run_suite_observed(
                             note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                             let still = match r {
                                 Rerun::Ran(v) => v,
-                                Rerun::Unclear => break,
+                                Rerun::Unclear | Rerun::NoneSelected => break,
                                 Rerun::Gone => {
                                     env_down(who, def, suite, cwd, dev.as_ref());
                                     return SuiteRun::Gone;
@@ -1315,6 +1330,37 @@ fn run_suite_observed(
                                 ));
                             }
                         }
+                    }
+                }
+                // Every failing name is one no runner can select: running the suite again would
+                // end the same way. End it red with a note (not a base red, not flaky, not the
+                // machine's), after asking develop once for a name the rerun found nothing for.
+                if !failures.is_empty() && !yielding && (selectable.is_empty() || none_selected) {
+                    let at_base = match (suite.rerun.as_deref(), who.trust_base, none_selected) {
+                        (Some(tpl), true, true) => failing_at_base(
+                            who,
+                            c_repo,
+                            def,
+                            suite,
+                            &tree.base,
+                            repo_lock,
+                            dev.as_ref(),
+                            tpl,
+                            &selectable,
+                        ),
+                        _ => AtBase::NoneSelected,
+                    };
+                    if matches!(at_base, AtBase::NoneSelected) {
+                        env_down(who, def, suite, cwd, dev.as_ref());
+                        if waiting {
+                            on_wait(None);
+                        }
+                        let note = not_selectable_note(&suite.name, failures, &j.output);
+                        return SuiteRun::Product {
+                            feedback: out(&note),
+                            red: None,
+                            failing: failures.to_vec(),
+                        };
                     }
                 }
                 // Baseline only when something still fails after a rerun.
@@ -1366,9 +1412,16 @@ fn run_suite_observed(
                     // Only the tests that failed, not the suite (#494).
                     let ask: Vec<String> = persistent
                         .iter()
-                        .filter(|t| !quarantined.contains(t) && !ledger_red.contains(t))
+                        .filter(|t| {
+                            !quarantined.contains(t)
+                                && !ledger_red.contains(t)
+                                && !is_synthetic_case(t)
+                        })
                         .cloned()
                         .collect();
+                    if ask.is_empty() {
+                        None
+                    } else {
                     match failing_at_base(
                         who,
                         c_repo,
@@ -2057,5 +2110,59 @@ mod unfinished_base_run_tests {
         assert_eq!(unrun_only(&[n.clone(), "a::b".to_string()]), 0);
         assert_eq!(unrun_only(&[]), 0);
         assert!(unrun_reason("exit-scripts", &[n]).contains("not a red round"));
+    }
+}
+
+#[cfg(test)]
+mod not_selectable_tests {
+    use super::*;
+
+    fn ran(code: i32, timed_out: bool, stop: Stop) -> Ran {
+        Ran {
+            code,
+            signal: 0,
+            output: String::new(),
+            stop,
+            timed_out,
+            stalled: None,
+            ran_ms: None,
+            narrowed: false,
+            resumed: None,
+            step: None,
+            ran_on: None,
+        }
+    }
+
+    #[test]
+    fn parser_cases_are_synthetic_and_real_tests_are_not() {
+        assert!(is_synthetic_case("world_slot_hung::x"));
+        assert!(is_synthetic_case("world_slot_leak::a::b"));
+        assert!(!is_synthetic_case("a::world_slot_hung"));
+        assert!(!is_synthetic_case("hung::holder"));
+    }
+
+    #[test]
+    fn a_run_that_ended_by_itself_selected_nothing_but_a_cut_off_one_is_unknown() {
+        assert!(ran_clean(&ran(0, false, Stop::No)));
+        assert!(!ran_clean(&ran(101, false, Stop::No)));
+        assert!(!ran_clean(&ran(0, true, Stop::No)));
+        assert!(!ran_clean(&ran(0, false, Stop::Gone)));
+    }
+
+    #[test]
+    fn zero_selected_is_its_own_answer_not_unknown() {
+        assert_ne!(Rerun::NoneSelected, Rerun::Unclear);
+        assert!(!matches!(AtBase::NoneSelected, AtBase::Unknown));
+    }
+
+    #[test]
+    fn the_note_names_the_tests_and_quotes_the_line_that_produced_them() {
+        let out = "running 3 tests\nmason-world-hung hung::holder held a world\nok\n";
+        let n = not_selectable_note("cargo-workspace", &["world_slot_hung::hung::holder".into()], out);
+        assert!(n.contains("not selectable by the rerun"));
+        assert!(n.contains("no test of that name ran in the rerun or on develop"));
+        assert!(n.contains("world_slot_hung::hung::holder"));
+        assert!(n.contains("mason-world-hung hung::holder"));
+        assert!(!n.contains("running 3 tests"));
     }
 }

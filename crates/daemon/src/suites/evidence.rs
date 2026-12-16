@@ -350,7 +350,7 @@ pub(super) fn baseline_noted(
             return Some((failing, names));
         }
     }
-    let (failing, names, executed) = run_on_base(
+    let (failing, names, executed, _) = run_on_base(
         who,
         c_repo,
         def,
