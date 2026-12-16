@@ -37,6 +37,8 @@ mason-resources = { path = "../resources" }
 mason-scheduler = { path = "../scheduler" }
 mason-step-host = { path = "../step-host" }
 mason-store = { path = "../store" }
+# The WAL checkpoint before a store move (store_move.rs, #2936).
+rusqlite = "0.41.1"
 mason-telemetry = { path = "../telemetry" }
 mason-testing = { path = "../testing" }
 mason-platform = { path = "../platform" }
@@ -75,7 +77,6 @@ mason-modlist = { path = "../modlist" }
 mason-it-modules = { path = "../it-modules" }
 tokio = { version = "1.54.1", features = ["test-util"] }
 mason-conformance = { path = "../conformance" }
-rusqlite = "0.41.1"
 tempfile = "3.27.0"
 ring = "0.17"
 base64 = "0.22"
