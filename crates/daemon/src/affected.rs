@@ -3789,17 +3789,18 @@ mod tests {
     fn a_long_pick_folds_to_exact_prefixes_and_still_lists_every_picked_test() {
         let tests = synthetic(30, 4, 17);
         let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
-        // Every test of the first 25 modules but one in five of the rest.
+        // Every test of the first two submodules of each module.
         let picked: BTreeSet<String> = tests
             .iter()
-            .enumerate()
-            .filter(|(i, t)| t.as_str() < "module_number_25" || i % 5 == 0)
-            .map(|(_, t)| t.clone())
+            .filter(|t| t.contains("::submodule_number_0::") || t.contains("::submodule_number_1::"))
+            .cloned()
             .collect();
+        assert!(picked.len() >= 400);
+        assert!(filter_chars(&picked) > MAX_FILTER_CHARS);
         let squeezed = compress(&picked, &all);
         let (folded, n) = fold(&squeezed, &picked, &all, MAX_FILTER_CHARS).expect("fits");
         assert!(filter_chars(&folded) <= MAX_FILTER_CHARS);
-        assert!(n < picked.len());
+        assert!(n > 0 && n < picked.len());
         for t in &picked {
             assert!(folded.iter().any(|f| picks(f, t)), "{t} lost");
         }
