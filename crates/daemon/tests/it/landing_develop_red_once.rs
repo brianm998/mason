@@ -96,7 +96,13 @@ fn the_base_red_freeze_lifts_when_the_tip_passes() {
     // The tests pass at a moved tip.
     let moved = "c".repeat(40);
     d.store
-        .put_partial_baseline(&moved, "cargo", &[], &["a::t::broken".to_string()], 5)
+        .put_partial_baseline(
+            &moved,
+            "cargo",
+            &[],
+            &["a::t::broken".to_string()],
+            mason_daemon::daemon::now_ms() + 60_000,
+        )
         .unwrap();
     assert!(lifted(&d.store, "scratch", &moved, &suites));
     assert!(d.store.freezes().unwrap().is_empty());
