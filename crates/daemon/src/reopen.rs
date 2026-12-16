@@ -81,13 +81,51 @@ pub fn format_heads(v: &[(u64, String)]) -> String {
         .join(",")
 }
 
+/// Every phase landing leaves an unfinished batch in, and what a restart does with it (#2970):
+/// `None` reopens it, `Some(why)` drops it with that reason. A phase landing writes that is not
+/// here is dropped as unknown, and the `every_phase_landing_writes_is_reopened_or_named_as_dropped`
+/// test fails, so a new phase cannot be forgotten silently.
+pub const UNFINISHED_PHASES: &[(&str, Option<&str>)] = &[
+    (
+        "forming",
+        Some("nothing was merged or run yet, so its tasks form the next batch"),
+    ),
+    (
+        "merged",
+        Some("its tree was assembled but no verification was recorded for it"),
+    ),
+    ("verifying", None),
+    ("red", None),
+    ("waiting", None),
+    // Reopened as red at its recorded round: the red verdict is in the store, so the ladder
+    // (and the fix rung) starts again from it instead of verifying every task from scratch.
+    ("fixing", None),
+    (
+        "promoting",
+        Some("it may already be on the base, and promoting it again is not safe"),
+    ),
+];
+
+/// The phases of a batch that has ended. A restart never sees them on an unfinished batch.
+pub const FINISHED_PHASES: &[&str] = &["landed", "parked", "failed", "yielded", "abandoned"];
+
 /// Can this unfinished batch of a dead daemon be reopened? `Err` says why not.
 pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result<Offer, String> {
-    if !matches!(b.phase.as_str(), "verifying" | "red" | "waiting") {
-        return Err(format!(
-            "it was {}; only a batch verifying, red or waiting is reopened",
-            b.phase
-        ));
+    match UNFINISHED_PHASES.iter().find(|(p, _)| *p == b.phase) {
+        Some((_, None)) => {}
+        Some((_, Some(why))) => {
+            return Err(format!(
+                "it was {}; only a batch verifying, red, waiting or fixing is reopened ({why})",
+                b.phase
+            ));
+        }
+        None => {
+            return Err(format!(
+                "it was {}, a phase a restart does not know; only a batch verifying, red, \
+                 waiting or fixing is reopened",
+                b.phase
+            ));
+        }
     }
     let r = resume.ok_or(
         "it has no resume record (none was written by this or an older daemon, or it was pruned)",
@@ -273,6 +311,101 @@ mod tests {
         let e = classify(&row("verifying", 1), Some(&sk), 5).unwrap_err();
         assert!(e.contains("stacked on #4"), "{e}");
         assert!(!e.contains("older daemon"), "{e}");
+    }
+
+    #[test]
+    fn a_fixing_batch_is_reopened_as_red() {
+        // #1599 and #1602 (2026-12-15) were abandoned in `fixing` and every suite ran again.
+        let r = ResumeRow {
+            heads: "1:aa,2:bb".into(),
+            base: "b".into(),
+            slot: 3,
+        };
+        let o = classify(&row("fixing", 2), Some(&r), 5).unwrap();
+        assert_eq!(o.round, 2, "it starts again in the round it was fixing");
+        assert_eq!(o.tasks, vec![(1, "aa".to_string()), (2, "bb".to_string())]);
+        assert_eq!(o.slot, 3);
+        assert_eq!(o.head, "h");
+        // Without its resume record it is still dropped, saying so.
+        assert!(classify(&row("fixing", 2), None, 5)
+            .unwrap_err()
+            .contains("no resume record"));
+    }
+
+    #[test]
+    fn a_dropped_phase_says_why_and_an_unknown_one_is_named() {
+        let r = ResumeRow {
+            heads: "1:aa".into(),
+            base: "b".into(),
+            slot: 1,
+        };
+        let e = classify(&row("promoting", 1), Some(&r), 5).unwrap_err();
+        assert!(e.contains("promoting") && e.contains("not safe"), "{e}");
+        let e = classify(&row("forming", 1), Some(&r), 5).unwrap_err();
+        assert!(e.contains("next batch"), "{e}");
+        let e = classify(&row("sideways", 1), Some(&r), 5).unwrap_err();
+        assert!(e.contains("sideways") && e.contains("does not know"), "{e}");
+    }
+
+    /// The string literal given as the phase (the second argument) of each `.record(` and
+    /// `.set_batch(` call in landing.rs, and the phase a batch is inserted with.
+    fn phases_landing_writes() -> std::collections::BTreeSet<String> {
+        let src = include_str!("landing.rs");
+        let mut out = std::collections::BTreeSet::new();
+        for pat in ["self.record(", ".set_batch("] {
+            for (i, _) in src.match_indices(pat) {
+                let rest = &src[i + pat.len()..];
+                let Some(comma) = rest.find(',') else {
+                    continue;
+                };
+                let arg = rest[comma + 1..].trim_start();
+                if let Some(lit) = arg.strip_prefix('"') {
+                    if let Some(end) = lit.find('"') {
+                        out.insert(lit[..end].to_string());
+                    }
+                }
+            }
+        }
+        let store = include_str!("../../store/src/lib.rs");
+        for (i, _) in store.match_indices("INSERT INTO batches(") {
+            let rest = &store[i..];
+            let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+            for p in UNFINISHED_PHASES.iter().map(|(p, _)| *p) {
+                if line.contains(&format!("'{p}'")) {
+                    out.insert(p.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_phase_landing_writes_is_reopened_or_named_as_dropped() {
+        let written = phases_landing_writes();
+        // The scan itself must see the phases this module is about, or it proves nothing.
+        for p in [
+            "forming",
+            "merged",
+            "verifying",
+            "red",
+            "waiting",
+            "fixing",
+            "promoting",
+        ] {
+            assert!(
+                written.contains(p),
+                "the scan of landing.rs missed {p}: {written:?}"
+            );
+        }
+        for p in &written {
+            let known = UNFINISHED_PHASES.iter().any(|(q, _)| q == p)
+                || FINISHED_PHASES.contains(&p.as_str());
+            assert!(
+                known,
+                "landing writes batch phase {p:?}, which reopen::UNFINISHED_PHASES neither \
+                 reopens nor drops with a reason"
+            );
+        }
     }
 
     #[test]
