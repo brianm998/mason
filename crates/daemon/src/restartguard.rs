@@ -22,6 +22,11 @@ pub fn check(d: &Arc<Daemon>, w: &World, t: &Task, actor: Actor) -> Result<(), S
 
 /// What is true of `t` now.
 pub fn facts(d: &Daemon, w: &World, t: &Task) -> Facts {
+    facts_at(d, w, t, now_ms())
+}
+
+/// [`facts`] with the clock given, so the sweep (and a test) can drive it.
+pub fn facts_at(d: &Daemon, w: &World, t: &Task, now: u64) -> Facts {
     let batch = d.landing.in_batch(t.id).then(|| batch_of(d, t));
     let queued_to_land = d.landing.queued(t.project).contains(&t.id);
     Facts {
@@ -30,7 +35,7 @@ pub fn facts(d: &Daemon, w: &World, t: &Task) -> Facts {
         batch,
         queued_to_land,
         waiting: waiting(d, t),
-        live: live(d, w, t.id),
+        live: live(d, w, t.id, now),
     }
 }
 
@@ -99,12 +104,12 @@ fn waiting(d: &Daemon, t: &Task) -> Option<String> {
 
 /// The run of `task` that is alive: one open on a node or GitHub, or an agent or command that
 /// has shown progress within `[health] host_silent` (a run's progress, or its host's output).
-fn live(d: &Daemon, w: &World, task: TaskId) -> Option<String> {
+fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
     let hosts_dir = d.cfg.hosts_dir();
     if let Some(r) = crate::remote_runs::running_of(
         &hosts_dir,
         task.0,
-        now_ms(),
+        now,
         d.cfg.health.limits.stuck_min_ms,
     ) {
         return Some(r);
@@ -135,7 +140,7 @@ fn live(d: &Daemon, w: &World, task: TaskId) -> Option<String> {
         })
         .max();
     let last = started.max(progress).max(output)?;
-    let quiet = now_ms().saturating_sub(last);
+    let quiet = now.saturating_sub(last);
     if quiet >= d.cfg.health.limits.host_silent_ms {
         return None;
     }

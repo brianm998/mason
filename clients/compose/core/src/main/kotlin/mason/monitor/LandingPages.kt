@@ -59,6 +59,9 @@ object LandingPages {
         return if (b.typical_ms > 0) "$t (typical ${Format.duration(b.typical_ms)})" else "$t (no typical time yet)"
     }
 
+    /** "lands ~07:25 if green, +~40 min per red round" (#3010); null while the daemon has no estimate. */
+    fun etaText(b: BatchLine): String? = b.eta_text.takeIf { it.isNotEmpty() }
+
     /** What the batch waits for and how long; null when it waits for nothing. */
     fun waitText(d: BatchDetail): String? =
         d.waiting_on.takeIf { it.isNotEmpty() }?.let { "Waiting for $it for ${Format.duration(d.waiting_ms)}" }

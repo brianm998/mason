@@ -50,9 +50,6 @@ private struct HomeLandingProject: View {
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right").font(theme.small()).foregroundStyle(theme.muted)
                     }
-                    ForEach(Array(project.batchSummaries.enumerated()), id: \.offset) { _, summary in
-                        Text(summary).font(theme.small())
-                    }
                     Text("\(project.queuedCount) queued").font(theme.small()).foregroundStyle(theme.muted)
                     ForEach(Array(project.attentionLines.enumerated()), id: \.offset) { _, line in
                         Text(line).font(theme.small()).foregroundStyle(theme.attention)
@@ -65,6 +62,17 @@ private struct HomeLandingProject: View {
             .touchTarget()
             .accessibilityIdentifier("home:landing-project:\(project.name)")
             TestingPauseButton(model: model, project: project.name)
+
+            // A click on a batch line opens that batch's page (#2988).
+            ForEach(Array(project.batchSummaries.enumerated()), id: \.offset) { i, summary in
+                Button {
+                    if i < project.batchIds.count { model.go(.landingBatch(project.batchIds[i])) }
+                } label: {
+                    Text(summary).font(theme.small()).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("home:landing-batch:\(i < project.batchIds.count ? project.batchIds[i] : 0)")
+            }
 
             ForEach(Array(project.githubHeaders.enumerated()), id: \.offset) { _, g in
                 GithubHeaderLink(first: g.first, rest: g.rest)

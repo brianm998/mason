@@ -313,4 +313,24 @@ class TaskGraphGeometryTest {
             assertTrue(g.cardRect(0, 0).minX >= g.zoneRect(0, 0).maxX)
         }
     }
+
+    @Test fun pinnedHeadingOffsetFollowsOnlyTheFreeAxis() {
+        val m = TaskGraphGeometry.MARGIN
+        val col = TaskGraphGeometry.of(fixture(), 1.0, vertical = true)
+        assertEquals(GPoint(m, m + 80.0), col.pinnedHeadingOrigin(120.0, 80.0))
+        assertEquals(GPoint(0.0, -80.0), col.pinnedShift(120.0, 80.0, headings = true))
+        val row = TaskGraphGeometry.of(fixture(), 1.0, vertical = false)
+        assertEquals(GPoint(m + 120.0, m), row.pinnedHeadingOrigin(120.0, 80.0))
+        assertEquals(GPoint(-120.0, 0.0), row.pinnedShift(120.0, 80.0, headings = true))
+    }
+
+    @Test fun pinnedBandLabelOffsetFollowsTheOtherAxis() {
+        val m = TaskGraphGeometry.MARGIN
+        val col = TaskGraphGeometry.of(fixture(), 1.0, vertical = true)
+        assertEquals(GPoint(m + 120.0, m), col.pinnedBandLabelOrigin(120.0, 80.0))
+        assertEquals(GPoint(-120.0, 0.0), col.pinnedShift(120.0, 80.0, headings = false))
+        val row = TaskGraphGeometry.of(fixture(), 1.0, vertical = false)
+        assertEquals(GPoint(m, m + 80.0), row.pinnedBandLabelOrigin(120.0, 80.0))
+        assertEquals(GPoint(0.0, -80.0), row.pinnedShift(120.0, 80.0, headings = false))
+    }
 }
