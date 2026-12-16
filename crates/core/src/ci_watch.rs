@@ -424,6 +424,9 @@ pub struct JobState {
     pub signatures: Vec<String>,
     /// The task filed (or found open) for it.
     pub ticket: Option<u64>,
+    /// The error signatures its ticket was filed or attached for. `None`: unknown (an old
+    /// saved state, or a red whose log named nothing), which keeps the dedupe by job name.
+    pub ticket_sigs: Option<Vec<String>>,
     /// When it was last filed or looked at for the long-red rule.
     pub checked: Option<u64>,
     /// The gate went red and the freeze holds until it is green.
@@ -532,6 +535,8 @@ pub struct Attached {
     pub job: String,
     pub urgent: bool,
     pub at: RunRef,
+    /// The failures of the job in that run, when the log said.
+    pub signatures: Vec<String>,
 }
 
 /// A landed task that named a failure which is red again.
@@ -747,7 +752,8 @@ pub fn error_excerpt(log: &str, max_lines: usize) -> String {
 /// suppress a new filing and the freeze would name the dead task for good. Free the job: clear
 /// its ticket, coverage and landing time and mark it due, so the long-red rule files a new fix
 /// in this pass unless an open task that names it is taken up first (later in `step`). A job
-/// that holds nothing keeps its canceled ticket: the owner closed it on purpose. Returns
+/// that holds nothing keeps its canceled ticket (the owner closed it on purpose) while it
+/// fails with the error the ticket was for; with a new error it is freed too. Returns
 /// the canceled tickets let go, which no cover rule may pick again, and the jobs freed.
 fn release_dead_tickets(
     state: &mut State,
@@ -757,14 +763,22 @@ fn release_dead_tickets(
     let mut released = vec![];
     for (w, ws) in state.workflows.iter_mut() {
         for (name, js) in ws.jobs.iter_mut() {
+            // A job that holds nothing keeps its canceled ticket (the owner closed it on
+            // purpose), unless it now fails with an error the ticket was not for.
+            let changed = js.ticket_sigs.as_ref().is_some_and(|ts| {
+                !ts.is_empty()
+                    && !js.signatures.is_empty()
+                    && !js.signatures.iter().any(|s| ts.contains(s))
+            });
             let Some(t) = js
                 .ticket
-                .filter(|t| js.red && js.freeze && ctx.canceled.contains(t))
+                .filter(|t| js.red && (js.freeze || changed) && ctx.canceled.contains(t))
             else {
                 continue;
             };
             cleared.insert(t);
             js.ticket = None;
+            js.ticket_sigs = None;
             js.covered = 0;
             js.landed_ms = None;
             // Due now, whatever the red's age: `checked` of `FREED` is read by the long-red rule.
@@ -773,6 +787,11 @@ fn release_dead_tickets(
         }
     }
     (cleared, released)
+}
+
+/// Remember the errors the job's ticket stands for: its present signatures (none: unknown).
+fn set_sigs(js: &mut JobState) {
+    js.ticket_sigs = (!js.signatures.is_empty()).then(|| js.signatures.clone());
 }
 
 /// `JobState::checked` of a job freed from a canceled fix: the long-red rule files it at once.
@@ -816,12 +835,32 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
         // Red on `agreement` finished runs that ran the job, with no green or skip between.
         let confirmed = js.pending.len() as u32 >= rules.agreement.max(2);
         if let Some(t) = ctx.named.get(&k).or_else(|| ctx.named.get(&group)) {
-            // An open task or issue already names it: no second ticket.
-            if js.ticket.is_none() {
-                js.ticket = *t;
+            // An open task or issue already names it: no second ticket, unless the job now
+            // fails with an error its ticket was not for (then it is filed for that error).
+            let fresh: Vec<String> = match &js.ticket_sigs {
+                Some(ts) if js.ticket.is_some() => js
+                    .signatures
+                    .iter()
+                    .filter(|s| !ts.contains(s) && !ctx.named_sigs.contains_key(*s))
+                    .cloned()
+                    .collect(),
+                _ => vec![],
+            };
+            if fresh.is_empty() {
+                if js.ticket.is_none() {
+                    js.ticket = *t;
+                    set_sigs(js);
+                } else if js.ticket_sigs.is_some() {
+                    set_sigs(js);
+                }
+                js.covered = js.covered.max(f.at.run);
+                return;
             }
-            js.covered = js.covered.max(f.at.run);
-            return;
+            f.signatures = fresh;
+            f.see.push(match t.or(js.ticket) {
+                Some(t) => format!("#{t}"),
+                None => "an open issue".to_string(),
+            });
         }
         // Open tasks or issues that name the failures of the job. When one ticket names all of
         // them the job is attached to it; when only some are named, the job is filed for the
@@ -839,7 +878,9 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
             if named.len() == f.signatures.len() {
                 if let Some(t) = first {
                     js.ticket = Some(t);
+                    set_sigs(js);
                     state.attached.push(Attached {
+                        signatures: js.signatures.clone(),
                         ticket: t,
                         workflow: f.workflow.clone(),
                         job: f.job.clone(),
@@ -881,6 +922,7 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
             })
         {
             js.ticket = Some(t.id);
+            set_sigs(js);
             js.covered = js.covered.max(f.at.run);
             js.landed_ms = ctx.landed.get(&t.id).copied();
             return;
@@ -1133,6 +1175,40 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
                             js.pending.push(r.id);
                         }
                         let js = &state.workflows[&w].jobs[&j.name];
+                        // A job with a ticket that now fails with an error the ticket was not
+                        // for: file for the new error at once (the job-name dedupe in `file`
+                        // lets only the new signatures through).
+                        let new_error = !excluded
+                            && js.red
+                            && !js.known
+                            && js.ticket.is_some()
+                            && js
+                                .ticket_sigs
+                                .as_ref()
+                                .is_some_and(|ts| js.signatures.iter().any(|s| !ts.contains(s)));
+                        if new_error {
+                            let at = js.last_red.clone();
+                            file(
+                                state,
+                                &mut out,
+                                File {
+                                    workflow: w.clone(),
+                                    job: j.name.clone(),
+                                    urgent: gate,
+                                    proposed: false,
+                                    auto: false,
+                                    why: if gate { Why::Gate } else { Why::Agreed },
+                                    at,
+                                    signatures: vec![],
+                                    also: vec![],
+                                    repeats: vec![],
+                                    others: vec![],
+                                    see: vec![],
+                                },
+                            );
+                            continue;
+                        }
+                        let js = &state.workflows[&w].jobs[&j.name];
                         let agreed = !excluded
                             && !gate
                             && !js.known
@@ -1212,6 +1288,7 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
         };
         if let Some(id) = found {
             js.ticket = Some(id);
+            set_sigs(js);
             js.covered = js.covered.max(js.last_red.run);
             js.checked = None;
         }
@@ -1540,6 +1617,7 @@ pub fn filed(state: &mut State, f: &File, task: Option<u64>, now_ms: u64, url: &
             for name in std::iter::once(&f.job).chain(&f.also) {
                 if let Some(js) = ws.jobs.get_mut(name) {
                     js.ticket = task;
+                    set_sigs(js);
                     js.covered = js.covered.max(if *name == f.job {
                         f.at.run
                     } else {
@@ -1558,6 +1636,7 @@ pub fn filed(state: &mut State, f: &File, task: Option<u64>, now_ms: u64, url: &
                 .and_then(|w| w.jobs.get_mut(&o.job));
             if let Some(js) = js {
                 js.ticket = task;
+                set_sigs(js);
                 js.covered = js.covered.max(o.at.run.max(js.last_red.run));
                 js.landed_ms = None;
             }
@@ -3020,6 +3099,128 @@ mod tests {
         let f = cause_go(&mut s, &runs, 6000, &none(), &BTreeMap::new());
         assert_eq!(f.len(), 2);
         assert!(f.iter().all(|x| x.others.is_empty() && x.also.is_empty()));
+    }
+
+    fn named_go(
+        s: &mut State,
+        runs: &[RunRec],
+        now: u64,
+        named: &BTreeMap<String, Option<u64>>,
+        canceled: &[u64],
+    ) -> Vec<File> {
+        let r = cause_rules();
+        let canceled: BTreeSet<u64> = canceled.iter().copied().collect();
+        step(
+            s,
+            runs,
+            &Ctx {
+                rules: &r,
+                now_ms: now,
+                named,
+                open_auto: 0,
+                open_approved: 0,
+                recent: &[],
+                landed: &BTreeMap::new(),
+                named_sigs: &none(),
+                canceled: &canceled,
+                open: &[],
+            },
+        )
+    }
+
+    const ERR_A: &str = "error: a.rs: cannot find value `x` in this scope";
+    const ERR_B: &str = "error: b.rs: mismatched types";
+
+    /// `CLI Build/build` red with `ERR_A`, ticket 7 filed for it and open.
+    fn ticketed_for_a() -> (State, BTreeMap<String, Option<u64>>) {
+        let mut s = base();
+        let f = cause_go(
+            &mut s,
+            &[red_with(3, "CLI Build", &[("build", &[ERR_A])])],
+            6000,
+            &none(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(f.len(), 1);
+        filed(&mut s, &f[0], Some(7), 6000, "u");
+        let named = [("CLI Build/build".to_string(), Some(7))].into();
+        (s, named)
+    }
+
+    #[test]
+    fn a_new_error_on_a_job_an_open_ticket_names_is_filed_for_the_new_error() {
+        let (mut s, named) = ticketed_for_a();
+        let f = named_go(
+            &mut s,
+            &[red_with(4, "CLI Build", &[("build", &[ERR_B])])],
+            7000,
+            &named,
+            &[],
+        );
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].signatures, vec![ERR_B.to_string()]);
+        assert_eq!(f[0].see, vec!["#7".to_string()]);
+    }
+
+    #[test]
+    fn the_same_error_on_a_job_an_open_ticket_names_files_nothing() {
+        let (mut s, named) = ticketed_for_a();
+        let f = named_go(
+            &mut s,
+            &[red_with(4, "CLI Build", &[("build", &[ERR_A])])],
+            7000,
+            &named,
+            &[],
+        );
+        assert!(f.is_empty(), "{f:?}");
+        assert_eq!(s.workflows["CLI Build"].jobs["build"].ticket, Some(7));
+    }
+
+    #[test]
+    fn a_canceled_ticket_of_a_job_that_holds_nothing_is_released_when_its_error_changed() {
+        let (mut s, _) = ticketed_for_a();
+        let f = named_go(
+            &mut s,
+            &[red_with(4, "CLI Build", &[("build", &[ERR_B])])],
+            7000,
+            &none(),
+            &[7],
+        );
+        assert_eq!(s.released, vec![("CLI Build/build".to_string(), 7, None)]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].signatures, vec![ERR_B.to_string()]);
+        // The same error stays as the owner closed it.
+        let (mut s, _) = ticketed_for_a();
+        let f = named_go(
+            &mut s,
+            &[red_with(4, "CLI Build", &[("build", &[ERR_A])])],
+            7000,
+            &none(),
+            &[7],
+        );
+        assert!(f.is_empty() && s.released.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn a_job_with_no_recorded_ticket_signatures_keeps_todays_dedupe() {
+        let (mut s, named) = ticketed_for_a();
+        s.workflows
+            .get_mut("CLI Build")
+            .unwrap()
+            .jobs
+            .get_mut("build")
+            .unwrap()
+            .ticket_sigs = None;
+        let f = named_go(
+            &mut s,
+            &[red_with(4, "CLI Build", &[("build", &[ERR_B])])],
+            7000,
+            &named,
+            &[],
+        );
+        assert!(f.is_empty(), "{f:?}");
+        let f = named_go(&mut s, &[], 7000 + 4 * 3_600_000, &named, &[7]);
+        assert!(f.is_empty() && s.released.is_empty(), "{f:?}");
     }
 
     #[test]
