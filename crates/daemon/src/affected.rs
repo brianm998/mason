@@ -789,7 +789,7 @@ fn fold(
         .map(|c| {
             let extra = all
                 .iter()
-                .filter(|t| picks(c, t) && !hit_set.contains(**t))
+                .filter(|t| picks(&c, t) && !hit_set.contains(**t))
                 .count();
             (extra, c.len(), c)
         })
