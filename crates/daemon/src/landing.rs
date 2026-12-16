@@ -7390,8 +7390,9 @@ impl Runner {
             _ if (yielded || held) && landed.is_empty() && parked.is_empty() => "yielded",
             // What landed early is on the base however the rest of the batch ended (#1396).
             _ if !early_ids.is_empty() => "landed",
-            (Ok(()), _, true) => "landed",
-            (Ok(()), false, false) => "landed",
+            // A batch that landed nothing is not "landed" (#2953).
+            (Ok(()), false, _) => "landed",
+            (Ok(()), true, true) => "parked",
             (Ok(()), true, false) => "parked",
             (Err(_), _, false) => "parked",
             (Err(_), _, true) => "failed",
@@ -7453,6 +7454,25 @@ impl Runner {
         } else {
             final_note
         };
+        let used_now: Vec<u64> = ids
+            .iter()
+            .filter(|i| !landed.contains(i) && !keep_now.contains(i))
+            .filter(|i| {
+                matches!(
+                    d.store.landing_flag(**i).ok().flatten().as_deref(),
+                    Some("now" | crate::suites::LAND_NOW_RUNNING)
+                )
+            })
+            .copied()
+            .collect();
+        let final_note = used_now.iter().fold(final_note, |n, t| {
+            let m = format!("Land now on #{t} used; it goes back to the ordinary queue");
+            if n.is_empty() {
+                m
+            } else {
+                format!("{n}; {m}")
+            }
+        });
         self.record(
             batch_id,
             phase,
@@ -7488,9 +7508,13 @@ impl Runner {
             .iter()
             .filter(|i| !landed.contains(i) && !keep_now.contains(i))
         {
-            if d.store.landing_flag(*id).ok().flatten().as_deref()
-                == Some(crate::suites::LAND_NOW_RUNNING)
-            {
+            // A mark is for one batch: `now` too is cleared, so the task is not batched alone
+            // again and again (#2953).
+            let flag = d.store.landing_flag(*id).ok().flatten();
+            if matches!(
+                flag.as_deref(),
+                Some("now" | crate::suites::LAND_NOW_RUNNING)
+            ) {
                 let _ = d.store.clear_landing_flag(*id);
             }
         }
