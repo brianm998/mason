@@ -368,12 +368,14 @@ class TaskGraphPageTest {
             density = LocalDensity.current.density
             CompositionLocalProvider(LocalTheme provides theme) { Box(Modifier.width(300.dp)) { MiniTaskGraph(model) } }
         }
-        val before = bounds("graph:zone:0")
+        val strip = bounds("home:graph-strip")
         onNodeWithTag("home:graph-strip").performTouchInput { swipeLeft() }
         waitForIdle()
-        val after = bounds("graph:zone:0")
-        assertEquals(before.top, after.top, 1f)
-        assertEquals(true, after.height > 0f, "the heading row is still drawn")
+        // The heading row is a pinned layer: it is still at the top of the strip, over the full width.
+        val row = bounds("graph:pinned-headings")
+        assertEquals(strip.top, row.top, 1f)
+        assertEquals(strip.left, row.left, 1f)
+        assertEquals(strip.width, row.width, 1f)
     }
 
     @Test fun pinnedBandLabelRowStaysAtTheTopWhenScrolledDown() = runComposeUiTest {
