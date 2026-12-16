@@ -675,12 +675,34 @@ pub fn execute_split(
             unstarted: vec![],
         });
     }
-    if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        return Err(e);
-    }
+    let shard_of = |i: usize| jobs[i].only.first().copied().unwrap_or(i as u32 + 1);
     let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
     done.sort_by_key(|(i, _)| *i);
-    let shard_of = |i: usize| jobs[i].only.first().copied().unwrap_or(i as u32 + 1);
+    let mut late_now: Vec<u32> = late
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|i| shard_of(*i))
+        .collect();
+    late_now.sort_unstable();
+    let mut extra_line: Option<String> = None;
+    let mut handed: Option<Vec<u32>> = None;
+    if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        match &e {
+            Fail::Environmental(why) if hand_back && !done.is_empty() => {
+                // Keep what finished; the rest (failed, cut by the abort, never started) goes
+                // to the other host.
+                let all: Vec<u32> = (0..jobs.len()).map(shard_of).collect();
+                let finished: Vec<u32> = done.iter().map(|(i, _)| shard_of(*i)).collect();
+                let rest = hand_over(&all, &finished, &late_now);
+                extra_line = Some(format!(
+                    "shards {rest:?} failed on {nid} ({why}); they ran on GitHub\n"
+                ));
+                handed = Some(rest);
+            }
+            _ => return Err(e),
+        }
+    }
     let mut unstarted: Vec<u32> = unstarted
         .into_inner()
         .unwrap_or_else(|e| e.into_inner())
@@ -688,6 +710,9 @@ pub fn execute_split(
         .map(shard_of)
         .collect();
     unstarted.sort_unstable();
+    if let Some(rest) = handed {
+        unstarted = rest;
+    }
     let mut late: Vec<u32> = late
         .into_inner()
         .unwrap_or_else(|e| e.into_inner())
@@ -702,10 +727,29 @@ pub fn execute_split(
     }
     f.parts.sort_by_key(|p| p.shard);
     mark_not_run(&mut f, &late);
+    if let Some(l) = extra_line {
+        if !f.output.is_empty() && !f.output.ends_with('\n') {
+            f.output.push('\n');
+        }
+        f.output.push_str(&l);
+    }
     Ok(SplitRun {
         outcome: Outcome::Done(f),
         unstarted,
     })
+}
+
+/// The shards to give to another host after a node part failed: every shard that is neither
+/// finished nor late, sorted.
+pub fn hand_over(all: &[u32], done: &[u32], late: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = all
+        .iter()
+        .copied()
+        .filter(|s| !done.contains(s) && !late.contains(s))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// What a node's jobs gave: their merged result, and the shards it did not start.
@@ -839,6 +883,14 @@ pub fn out_of_time_note(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hand_over_gives_the_unfinished_shards() {
+        let all: Vec<u32> = (1..=8).collect();
+        assert_eq!(super::hand_over(&all, &[1, 2, 3, 4, 5], &[7]), vec![6, 8]);
+        assert!(super::hand_over(&all, &all, &[]).is_empty());
+        assert_eq!(super::hand_over(&all, &[], &[7]), vec![1, 2, 3, 4, 5, 6, 8]);
+    }
+
     use super::*;
 
     fn rs() -> RunSpec {
