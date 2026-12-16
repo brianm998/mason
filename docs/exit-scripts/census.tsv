@@ -1046,6 +1046,7 @@ s281.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2
 s2810.sh	cargo-manifest	-p mason-daemon --lib -- blame_by_cause ;; -p mason-daemon --test it -- lint_blame_by_cause::	-	n	n	-	-
 s2814.sh	text-lint	-	set_epoch ;; lease_close_external ;; stale_epoch	n	n	-	mentions docs/stages; calls repo gate: bash scripts/check-spdx.sh
 s2816.sh	cargo-manifest	-p mason-core --lib -- access::tests::a_query_does_not_hide_an_owner_route ;; -p mason-daemon --lib -- node_exec::tests ;; -p mason-daemon --test it -- node_results_and_session::	-	n	n	-	-
+s2817.sh	cargo-manifest	-p mason-core --lib every_route_has_exactly_one_row_and_no_row_is_stale ;; -p mason-daemon --test it http_routes::	-	n	n	-	-
 s2819.sh	cargo+text	-p mason-landing --test predict ;; -p mason-daemon --test it conflict_prediction	^Summary:	n	n	-	mentions docs/stages
 s2821.sh	cargo-manifest	-p mason-daemon --test it basecheck_coordinator::	-	n	n	-	-
 s2822.sh	e2e	-	is on ;; "set_size": 2 ;; ended	y	n	-	-
