@@ -2314,9 +2314,9 @@ impl Broker {
             (!fresh).then(|| (cfg.source.clone(), cfg.paths.clone(), cfg.floor_mb))
         });
         let want_mem = st.floor_mb.is_some()
-            && !st
+            && st
                 .mem
-                .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1));
+                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1));
         let mut probes = Probes::default();
         let snap = st.ledger.snapshot();
         probes.holders = snap.holders.iter().map(|h| h.id).collect();

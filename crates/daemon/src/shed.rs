@@ -351,6 +351,9 @@ fn record_hosts(hosts: &BTreeMap<PathBuf, HostHold>, now: u64) {
     }
 }
 
+/// A target and the processes to stop in it, each with its start time.
+type Planned = (Target, Vec<(u32, Option<String>)>);
+
 /// One reading: decide, then stop or continue.
 pub fn tick(d: &Daemon, shed: &Shed, now: u64) {
     let (die, limited_ms, _) = d.broker.thermal_smc();
@@ -368,7 +371,7 @@ pub fn tick(d: &Daemon, shed: &Shed, now: u64) {
     };
     // Phase 2, no lock: `ps`, the broker's lock-file probes, process start times.
     let procs = read_ps();
-    let mut plan: Vec<(Target, Vec<(u32, Option<String>)>)> = vec![];
+    let mut plan: Vec<Planned> = vec![];
     if matches!(decision.0, Decision::Hold { .. }) {
         let own = std::process::id();
         for t in targets(d) {
