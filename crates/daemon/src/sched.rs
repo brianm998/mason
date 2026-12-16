@@ -5799,10 +5799,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (b, first, second) = waiting_broker(dir.path());
         b.lease_set_task(first, TaskId(669));
-        b.lease_set_pid(first, 4242);
+        // A live client: an unlocked grant is judged by its pid, not a clock.
+        let pid = std::process::id();
+        b.lease_set_pid(first, pid);
         let closed = b.close_task_leases(TaskId(669));
         assert_eq!(closed.len(), 1);
-        assert!(closed[0].held && closed[0].pid == 4242 && closed[0].id == first);
+        assert!(closed[0].held && closed[0].pid == pid && closed[0].id == first);
         assert!(b.lease_holds(first));
         assert!(matches!(b.lease_poll(second), LeaseState::Waiting { .. }));
         // Once the command has been stopped the caller closes it, and the waiter is granted.

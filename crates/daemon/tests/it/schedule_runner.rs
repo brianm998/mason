@@ -57,7 +57,7 @@ fn a_scheduled_check_waits_for_its_units_and_leaves_no_child_after_a_timeout() {
         "scratch",
         "true",
         &format!(
-            "\n[schedule.nightly]\nkind = \"base-health\"\nevery = \"1d\"\ntimeout = \"3s\"\n\
+            "\n[schedule.nightly]\nkind = \"base-health\"\nevery = \"1d\"\ntimeout_s = 3\n\
              command = {:?}\n",
             format!("sleep 1000 & echo $! > {}; wait", pidfile.display())
         ),
