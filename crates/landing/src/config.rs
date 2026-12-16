@@ -592,8 +592,9 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             "json_union" => c.json_union.extend(g),
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
-                                 sorted_lines, append_lines, sorted_rows, generated_lists, json_union, \
-                                 max_deferrals, parallel"
+                                 generated_lists (a list built from the directory), \
+                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals, \
+                                 parallel"
                             )),
                         }
                     }
