@@ -1050,6 +1050,22 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_window_forms_the_waiting_group_now() {
+        let w = [cand(1, 1, 100), cand(2, 2, 110), cand(3, 3, 120)];
+        let long = Duration::from_secs(600);
+        // Open: the group waits for the window to end.
+        assert!(matches!(
+            form_batch(&w, 130, long, 10, 1),
+            Formation::Wait(_)
+        ));
+        // Closed (a window of zero): the same members form at once.
+        assert_eq!(
+            form_batch(&w, 130, Duration::ZERO, 10, 1),
+            Formation::Form(vec![1, 2, 3])
+        );
+    }
+
+    #[test]
     fn lane_batches_hold_one_lane_in_rank_order() {
         let w = [
             laned(1, Lane::Rust),

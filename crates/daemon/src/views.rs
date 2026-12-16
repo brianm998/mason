@@ -2758,6 +2758,13 @@ impl<'a> Ctx<'a> {
                     planned_line(i, g, if i == 0 { first.clone() } else { String::new() })
                 })
                 .collect();
+            // The owner closed the window: the first group forms on the next look.
+            if self.d.landing().window_close_pending(pid) {
+                if let Some(g) = c.planned.first_mut().filter(|g| g.can_close_window) {
+                    g.ends_text = "window closed, forming now".into();
+                    g.can_close_window = false;
+                }
+            }
         }
         cards
     }
@@ -3536,6 +3543,7 @@ fn planned_line(i: usize, g: &mason_landing::plan::PlannedGroup, starts: String)
         ends_text: text,
         starts,
         window_left_s: left,
+        can_close_window: i == 0 && ends == "window",
     }
 }
 
@@ -5413,6 +5421,21 @@ mod landing_card_tests {
             (2, "window", 40)
         );
         assert_eq!(b.ends_text, "window ends in 40 s");
+    }
+
+    #[test]
+    fn the_first_window_group_can_close_and_others_cannot() {
+        use mason_landing::plan::{GroupEnd, PlannedGroup};
+        use std::time::Duration;
+        let g = |end| PlannedGroup {
+            tasks: vec![1],
+            end,
+        };
+        let window = g(GroupEnd::Window(Duration::from_secs(40)));
+        assert!(planned_line(0, &window, String::new()).can_close_window);
+        assert!(!planned_line(1, &window, String::new()).can_close_window);
+        assert!(!planned_line(0, &g(GroupEnd::MaxSize), String::new()).can_close_window);
+        assert!(!planned_line(0, &g(GroupEnd::EndOfQueue), String::new()).can_close_window);
     }
 }
 

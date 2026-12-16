@@ -920,6 +920,31 @@ internal fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Bo
     }
 }
 
+/** The Close window button of the next planned group: owner devices only ([shown]), a one-line confirm, then the pending label. It keeps the group's tests, which Land now skips. */
+@Composable
+internal fun CloseWindowButton(model: MonitorModel, project: String, tasks: Int, shown: Boolean) {
+    if (!shown) return
+    val pending = model.closeWindowLabel(project)
+    androidx.compose.material3.OutlinedButton(
+        onClick = { model.askCloseWindow(project, tasks) },
+        enabled = pending == null,
+        modifier = Modifier.testTag("closewindow:$project"),
+    ) { Text(pending ?: "Close window") }
+    val ask = model.closeWindowAsk
+    if (ask != null && ask.project == project) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { model.cancelCloseWindow() },
+            text = { Text(ask.confirmText) },
+            confirmButton = {
+                androidx.compose.material3.Button(onClick = { model.confirmCloseWindow() }, modifier = Modifier.testTag("closewindow-confirm")) { Text("Close window") }
+            },
+            dismissButton = {
+                androidx.compose.material3.Button(onClick = { model.cancelCloseWindow() }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
 /** Tasks in a batch, then tasks still queued (in queue order). */
 fun landingGroups(items: List<mason.v1.TaskLanding>): Pair<List<mason.v1.TaskLanding>, List<mason.v1.TaskLanding>> =
     items.filter { it.status == "in_batch" } to items.filter { it.status != "in_batch" }.sortedBy { it.position }

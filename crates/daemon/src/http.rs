@@ -3676,6 +3676,7 @@ fn override_kind(path: &str) -> Option<(&'static str, Option<u64>)> {
             Some((kind, id.parse().ok()))
         }
         ["batches", _, "land-now"] => Some(("land_now_batch", None)),
+        ["projects", _, "landing", "close-window"] => Some(("close_window", None)),
         ["debts", _, "waive"] => Some(("debt_waive", None)),
         ["notices", _, _, "act"] => Some(("notice-act", None)),
         ["pause"] => Some(("pause", None)),
@@ -5115,6 +5116,29 @@ async fn land_now_batch(
         ));
     }
     Ok(Json(json!({"applied": true, "tasks": members})))
+}
+
+/// `POST /projects/{name}/landing/close-window`: stop waiting for the batch window. The next
+/// planned group forms at once, with the members it would have had, and lands the normal way:
+/// suites, split on red, no override, no debt. 409 when no planned group waits on the window.
+async fn landing_close_window(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = acting(&headers, body.as_ref().and_then(|b| b["as"].as_str()));
+    let d2 = d.clone();
+    let tasks = d
+        .pool
+        .run(move || {
+            crate::landing::close_window(&d2, pid, &who)
+                .map_err(|why| fail(StatusCode::CONFLICT, why))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"applied": true, "tasks": tasks})))
 }
 
 /// `POST /tasks/{id}/session`: what `mason task open` needs, and it changes things: the worktree
@@ -7804,6 +7828,10 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
         .route("/health/check", post(health_check))
         .route("/health/history", get(health_history))
         .route("/batches/{id}/land-now", post(land_now_batch))
+        .route(
+            "/projects/{name}/landing/close-window",
+            post(landing_close_window),
+        )
         .route("/tasks/{id}/{kind}", post(land_override))
         .route("/account/hold", post(account_hold))
         .route("/account/release", post(account_release))

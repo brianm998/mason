@@ -342,6 +342,9 @@ struct State {
     /// Per project, the tasks the queue is collecting for: still moving toward landing while a
     /// batch waits out its window. Empty when nothing waits on anyone.
     collecting: HashMap<ProjectId, Vec<u64>>,
+    /// Per project, when the owner closed the batch window (ms): the next formation treats the
+    /// window as elapsed, once. Not kept across a restart: the window then opens afresh.
+    close_window: HashMap<ProjectId, u64>,
     /// Projects whose last batch stopped for want of the network (#1185): when to look next
     /// whether a fetch of the base works. No batch starts until one does.
     offline: HashMap<ProjectId, Instant>,
@@ -514,6 +517,11 @@ impl Landing {
     /// The tasks a waiting batch is held for (still moving toward landing), as of the last look.
     pub fn collecting(&self, p: ProjectId) -> Vec<u64> {
         self.lock().collecting.get(&p).cloned().unwrap_or_default()
+    }
+
+    /// Has the owner closed the window of the project's next group, and has it not formed yet?
+    pub fn window_close_pending(&self, p: ProjectId) -> bool {
+        self.lock().close_window.contains_key(&p)
     }
 
     pub fn queued(&self, p: ProjectId) -> Vec<TaskId> {
@@ -2666,6 +2674,23 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
     )
 }
 
+/// The owner closes the batch window: the first planned group, which waits on the window, forms
+/// at once on the next look and goes through normal landing. Nothing is flagged and no debt is
+/// recorded. Refuses (with why) when no planned group waits on the window. Returns its tasks.
+pub fn close_window(d: &Arc<Daemon>, pid: ProjectId, who: &str) -> Result<Vec<u64>, String> {
+    let groups = planned_groups(d, pid);
+    let first = groups
+        .first()
+        .filter(|g| matches!(g.end, plan::GroupEnd::Window(_)))
+        .ok_or_else(|| "no planned group is waiting on the batch window".to_string())?;
+    let tasks = first.tasks.clone();
+    d.landing.lock().close_window.insert(pid, now_ms());
+    tracing::info!(project = pid.0, tasks = ?tasks, "window closed by {who}");
+    d.landing.wake();
+    d.poke();
+    Ok(tasks)
+}
+
 /// One look at the queue: start whatever may start. Returns how many tasks
 /// wait and how long until the next batch is due.
 /// What an xcodebuild or similar build says when it fails without a test or a compile error.
@@ -2977,6 +3002,7 @@ fn form_and_start(
         .cloned()
         .unwrap_or_default();
     if waiting.is_empty() {
+        d.landing.lock().close_window.remove(&pid);
         return (0, None);
     }
     let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
@@ -3029,6 +3055,10 @@ fn form_and_start(
             }
         }
     }
+    if normal.is_empty() {
+        // Nothing for a closed window to form.
+        d.landing.lock().close_window.remove(&pid);
+    }
     if normal.is_empty() && singles.is_empty() {
         // Every waiting task is held behind a freeze: a deliberate hold, not idleness.
         d.landing.lock().idle_ms.remove(&pid);
@@ -3048,13 +3078,23 @@ fn form_and_start(
     };
     let mut next_wait = None;
     let mut guard = 0;
+    // The owner closed the window: the first formation counts it as elapsed. The request is
+    // cleared once a batch formed (or nothing is left to form); while a running batch holds the
+    // group back it stays, so the group goes as soon as it can.
+    let mut closing = d.landing.lock().close_window.contains_key(&pid);
     // A pull request is merged by the host, so its batch cannot be built on one not merged.
     let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
     loop {
         guard += 1;
         let max_size = effective_max_size(d, pid, &cfg);
-        match plan::form_batch(&normal, now, cfg.window, max_size, others) {
-            Formation::Empty => break,
+        let window = if closing { Duration::ZERO } else { cfg.window };
+        match plan::form_batch(&normal, now, window, max_size, others) {
+            Formation::Empty => {
+                if closing {
+                    d.landing.lock().close_window.remove(&pid);
+                }
+                break;
+            }
             Formation::Wait(t) => {
                 // Look again soon: a task that stops moving has no event to wake this.
                 next_wait = Some(t.min(Duration::from_secs(1)));
@@ -3092,6 +3132,10 @@ fn form_and_start(
                     take(d, pid, w.task);
                 }
                 normal.retain(|c| !ids.contains(&c.id));
+                if closing {
+                    closing = false;
+                    d.landing.lock().close_window.remove(&pid);
+                }
                 start(d, pid, members, cfg.clone(), "batch", ahead);
             }
         }

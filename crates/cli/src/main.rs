@@ -170,6 +170,7 @@ mason: command-line client for the MASON pipeline
                                       --steps-file F: JSON, version N and steps [status done|skipped|changed, note],
                                       what you ran of the option's owner steps (shown under it by `task show`)
   mason task refresh <id>             ask the tracker now (what opening a task does)
+  mason landing close-window --project P   owner only: stop waiting for the batch window; the next group forms now and lands with its tests
   mason task land-now <id> | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
@@ -3763,6 +3764,31 @@ fn main() {
             print!("{}", usage_text(&r));
         }
         "landing" => {
+            let close = a.rest.iter().any(|x| x == "close-window");
+            if close {
+                // Owner only: stop waiting for the batch window; the next group forms now and
+                // lands the normal way (suites, no override, no debt).
+                a.pos();
+                let project = project_of(&mut a);
+                finish(&a);
+                act_as_owner();
+                let r = or_die(d.call(
+                    "POST",
+                    &format!("/projects/{project}/landing/close-window"),
+                    Some(&json!({})),
+                ));
+                if json_out {
+                    return println!("{r:#}");
+                }
+                let tasks: Vec<String> = r["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t.as_u64().map(|t| format!("#{t}")))
+                    .collect();
+                println!("window closed: {} form a batch now", tasks.join(" "));
+                return;
+            }
             finish(&a);
             let r = or_die(d.call("GET", "/landing", None));
             if json_out {

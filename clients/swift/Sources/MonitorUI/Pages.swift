@@ -1094,6 +1094,7 @@ struct ProjectLandingCard: View {
         ForEach(LandingCards.plannedGroups(card), id: \.ordinal) { g in
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
                 Text("\(g.heading) · \(g.size) · \(g.why)").font(theme.body(.semibold))
+                CloseWindowButton(model: model, project: card.project, tasks: g.tasks.count, shown: model.canCloseWindow(g))
                 if !g.starts.isEmpty { Text("Starts: \(g.starts)").font(theme.small()).foregroundStyle(theme.muted) }
                 ForEach(g.tasks, id: \.self) { t in
                     LandingTaskCard(model: model, item: item(t))
@@ -1445,6 +1446,29 @@ struct LandNowButton: View {
                 .alert(target.confirmText, isPresented: Binding(get: { model.landNowAsk == target }, set: { if !$0 { model.cancelLandNow() } })) {
                     Button("Land now") { model.confirmLandNow() }
                     Button("Cancel", role: .cancel) { model.cancelLandNow() }
+                }
+        }
+    }
+}
+
+/// The Close window button of the next planned group: owner devices only (`shown`), one-line
+/// confirm, then the pending label. It keeps the group's tests, which Land now skips.
+struct CloseWindowButton: View {
+    let model: MonitorModel
+    let project: String
+    let tasks: Int
+    let shown: Bool
+
+    var body: some View {
+        if shown {
+            let pending = model.closeWindowLabel(project: project)
+            let ask = CloseWindowAsk(project: project, tasks: tasks)
+            Button(pending ?? "Close window") { model.askCloseWindow(project: project, tasks: tasks) }
+                .disabled(pending != nil)
+                .accessibilityIdentifier("closewindow:\(project)")
+                .alert(ask.confirmText, isPresented: Binding(get: { model.closeWindowAsk == ask }, set: { if !$0 { model.cancelCloseWindow() } })) {
+                    Button("Close window") { model.confirmCloseWindow() }
+                    Button("Cancel", role: .cancel) { model.cancelCloseWindow() }
                 }
         }
     }
