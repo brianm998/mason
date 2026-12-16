@@ -979,16 +979,55 @@ pub fn node_hop(d: &Arc<Daemon>, spec: &CheckSpec) -> Option<NodeHop> {
     if place.is_none() && !global {
         return None;
     }
+    let said: Mutex<Option<String>> = Mutex::new(None);
+    let label = spec.id_prefix.clone();
     Some(Arc::new(move || {
         let room = match &place {
             Some((task, suite)) => {
-                crate::place::node_room_for(&d, &project, task.map(|t| t.0), suite)
+                match crate::place::node_room_or_why(&d, &project, task.map(|t| t.0), suite)
+                    .and_then(|r| {
+                        // Units that requests already wait for are theirs: leaving the runner
+                        // line for one that is gone by the time it is asked for costs the check
+                        // its place there.
+                        let waiting = d.broker.waiting_for(&crate::nodes::resource(&r.nid));
+                        if crate::place::unspoken_for(r.free, waiting) {
+                            Ok(r)
+                        } else {
+                            Err(format!(
+                                "node {}: its {} free job(s) are asked for by {waiting} waiting request(s)",
+                                r.name, r.free
+                            ))
+                        }
+                    }) {
+                    Ok(r) => Some(r),
+                    Err(why) => {
+                        say_no_room(&said, &label, &why);
+                        None
+                    }
+                }
             }
             // A landing check no task or suite describes: only the project's own rules.
             None => crate::nodes::best_room(&d, &project, None),
         }?;
         Some(crate::remote::node_units_of(&room.nid))
     }))
+}
+
+/// Should a waiting check say why its look for a node found none? The first time, and again
+/// only when the reason changes. Pure.
+pub fn new_no_room_reason(said: &mut Option<String>, why: &str) -> bool {
+    if said.as_deref() == Some(why) {
+        return false;
+    }
+    *said = Some(why.to_string());
+    true
+}
+
+fn say_no_room(said: &Mutex<Option<String>>, check: &str, why: &str) {
+    let mut g = said.lock().unwrap_or_else(|e| e.into_inner());
+    if new_no_room_reason(&mut g, why) {
+        tracing::info!(%check, %why, "a check waiting for GitHub runner units found no node with room");
+    }
 }
 
 /// Does `spec` leave this machine, for GitHub or a node? Then it needs no local `compile` or
@@ -1400,6 +1439,11 @@ fn node_check(
     })
 }
 
+/// The units of node resource `res` held for shards beyond the check's own first one.
+fn extra_held(extra: &std::cell::RefCell<Vec<crate::sched::Lease>>, res: &str) -> usize {
+    extra.borrow().iter().map(|l| l.count_of(res) as usize).sum()
+}
+
 /// A run on node `nid`, split into one job per shard when it is the suite's own sharded command
 /// (the shards the node has no room for go to GitHub, #2031), else one job. Also how many jobs it
 /// was split into (1 when not split). A check (`node_check`) and a task's test step
@@ -1419,6 +1463,37 @@ pub(crate) fn execute_on_node(
     use crate::remote as rm;
     let id = rs.id.as_str();
     let split = node_split_plan(d, spec, project, rs, nid);
+    // The check holds one unit of the node, and every shard it runs there is a job of the node:
+    // it holds a unit for each shard that runs at once, as many as the broker has free (the
+    // others wait their turn on the node).
+    let res = crate::nodes::resource(nid);
+    // The grant owns a lease of this node's unit (`Grant::units` lists runner units only).
+    let holds_node = grant.is_some_and(|g| g.node().as_deref() == Some(nid));
+    let extra: std::cell::RefCell<Vec<crate::sched::Lease>> = Default::default();
+    let split = match (split, holds_node) {
+        (Some((jobs, width)), true) => {
+            let owner = spec
+                .place
+                .as_ref()
+                .and_then(|(t, _)| *t)
+                .or_else(|| check_owner(&rs.id).map(|(t, _)| mason_core::TaskId(t)));
+            if let Some(l) = crate::remote::take_node_units_up_to(
+                d,
+                project,
+                owner,
+                &res,
+                width.saturating_sub(1) as u32,
+                &format!("{} (its shards on the node)", spec.label),
+            ) {
+                extra.borrow_mut().push(l);
+            }
+            Some((
+                jobs,
+                crate::node_split::units_width(width, 1 + extra_held(&extra, &res)),
+            ))
+        }
+        (split, _) => split,
+    };
     let ways = split.as_ref().map_or(1, |(jobs, _)| jobs.len() as u32);
     // One limit for the whole split check (#2031), counted from here.
     let budget = crate::node_split::Budget::new(spec.limit);
@@ -1435,10 +1510,11 @@ pub(crate) fn execute_on_node(
             let feed = std::cell::RefCell::new(live);
             let rounds = std::sync::atomic::AtomicU32::new(0);
             // The check's node unit lasts as long as its node shards run (#2596).
-            let res = crate::nodes::resource(nid);
             let manages = grant.is_some_and(|g| g.units().contains_key(&res));
             let one = std::collections::BTreeMap::from([(res.clone(), 1u32)]);
             let release = || {
+                // The units the shards held go back with the check's own.
+                extra.borrow_mut().clear();
                 if let (true, Some(g)) = (manages, grant) {
                     g.give(&one);
                 }
@@ -1451,7 +1527,12 @@ pub(crate) fn execute_on_node(
             };
             let room = || {
                 let (max, running) = node_jobs(d, spec, project, rs, nid);
-                max.saturating_sub(running) as usize
+                let free = max.saturating_sub(running) as usize;
+                // Shards that run at once are bounded by the units the check holds.
+                match holds_node {
+                    true => free.min(1 + extra_held(&extra, &res)),
+                    false => free,
+                }
             };
             let say = |t: &str| {
                 let mut f = feed.borrow_mut();
@@ -2365,6 +2446,41 @@ fn local_run(d: &Arc<Daemon>, spec: &CheckSpec, id: &str, since_ms: u64) -> crat
         host: crate::running::Host::Local,
         since_ms,
         url: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod no_room_said_tests {
+    use super::new_no_room_reason;
+
+    #[test]
+    fn a_waiting_check_says_why_once_and_again_only_when_the_reason_changes() {
+        let mut said = None;
+        assert!(new_no_room_reason(
+            &mut said,
+            "node off: marmot not taking work"
+        ));
+        assert!(!new_no_room_reason(
+            &mut said,
+            "node off: marmot not taking work"
+        ));
+        assert!(!new_no_room_reason(
+            &mut said,
+            "node off: marmot not taking work"
+        ));
+        assert!(new_no_room_reason(
+            &mut said,
+            "node full: every job slot is in use"
+        ));
+        assert!(!new_no_room_reason(
+            &mut said,
+            "node full: every job slot is in use"
+        ));
+        // Back to an earlier reason is a change too.
+        assert!(new_no_room_reason(
+            &mut said,
+            "node off: marmot not taking work"
+        ));
     }
 }
 

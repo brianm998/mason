@@ -165,6 +165,12 @@ pub fn width(shards: u32, max_jobs: u64, running: u64) -> usize {
     (shards as u64).min(half).min(free.max(1)).max(1) as usize
 }
 
+/// How many shards of a split check may run on the node at once when it holds `units` of the
+/// node's units: never more than the units it holds, never more than `width`, at least one.
+pub fn units_width(width: usize, units: usize) -> usize {
+    width.min(units).max(1)
+}
+
 /// `rs` as one run per shard (1-based): each has its own id, runs `shard_command` with
 /// `MASON_SHARD` and `MASON_SHARDS` set, and makes only its shard in `.mason/run.json`.
 pub fn split(
@@ -961,6 +967,15 @@ mod tests {
         assert_eq!(m.code, 1);
         assert_eq!(m.output, "PASS s1\nFAIL s2\nPASS s3\n");
         assert!(m.ran_on.contains("split 3 ways, 2 at a time"));
+    }
+
+    #[test]
+    fn a_split_check_runs_as_many_shards_at_once_as_it_holds_node_units() {
+        // Three units free of the four the width asked for: three shards at once.
+        assert_eq!(units_width(4, 3), 3);
+        assert_eq!(units_width(4, 1), 1);
+        assert_eq!(units_width(4, 9), 4);
+        assert_eq!(units_width(4, 0), 1);
     }
 
     #[test]
