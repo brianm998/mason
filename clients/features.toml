@@ -802,6 +802,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.spoken-alert-rows]
+description = "Every spoken or sounded alert also adds a notification row with a speaker mark before its title that opens the page the alert is about (a folded summary lists its parts); a banner for the same alert is marked, not repeated; the row goes when the alert clears"
+platform_reason = "The Compose rows have no dismiss X yet: they stay until the alert clears"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet; its phone bar (#2732) will show these rows"
+
 [feature.speech-settings]
 description = "Which conditions make noise, which sound each family uses and which voice speaks are configurable, with voices listed from the operating system"
 swift = "done"
