@@ -240,16 +240,14 @@ description = "Home counts the questions that need the owner and opens the Needs
 swift = "done"
 ios = "done"
 compose = "done"
-android = "todo"
-android_reason = "The Android monitor follows in its own task"
+android = "done"
 
 [feature.home-landing-preview]
 description = "Home previews up to three Landing project cards in Landing order, with batch tasks, queued counts and holds. A project opens its card on Landing and a task opens its task page"
 swift = "done"
 ios = "done"
 compose = "done"
-android = "todo"
-android_reason = "The Android monitor follows in its own task"
+android = "done"
 
 [feature.home-compilation]
 description = "Home's Compilation section: what holds a compile slot (and how long it has used no CPU), what waits for one and why, in line order (a landing marked), the CPU reading, what the daemon stopped lately, and a stepper for how many compiles may run at once"
@@ -1173,8 +1171,7 @@ description = "Home's Hosts section: one card per host (this Mac, each node, Git
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+android = "done"
 
 [feature.runner-limit]
 description = "Home's Compilation section shows the GitHub runner pools (gha, gha-macos): in use, the limit with minus and plus (kept between 0 and the account ceiling, sent as SetLimit), MASON's share and other workflows', the ceiling and the number waiting; at 0 it says no check goes to GitHub; a refusal shows the daemon's reason"
