@@ -67,6 +67,13 @@ HAND = {
     PREFIX + "IOS_SIGN_IDENTITY": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
     PREFIX + "IOS_PROFILE_SPECIFIER": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
     PREFIX + "IOS_BUNDLE_ID": ("build", "iOS bundle id set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
+    PREFIX + "COVMAP": ("test hook", "turns on the coverage-map build; the covmap job sets it for child builds and tests/support reads it; checked by hand", "keep"),
+    PREFIX + "COVMAP_BINS": ("test hook", "directory of the instrumented binaries the coverage job built, used by tests/support instead of a nested build; checked by hand", "keep"),
+    PREFIX + "GRADLE_HOME": ("path", "Gradle user home for the Compose suites in .mason/mason.toml; a suite's shell command reads it, which no typed key reaches; checked by hand", "keep"),
+    PREFIX + "SWIFT_SCRATCH": ("path", "SwiftPM scratch directory for the Swift suites in .mason/mason.toml; a suite's shell command reads it, which no typed key reaches; checked by hand", "keep"),
+    PREFIX + "OWNER_SECRET": ("trust", "names the owner's secret, which must never be copied into a step's environment (runenv.rs); checked by hand", "keep"),
+    PREFIX + "TESTING_PAUSE_SUGGEST_QUEUE": ("budget", "overrides the queue length at which a testing pause is suggested (testing_pause_suggest.rs thresholds); checked by hand", "keep"),
+    PREFIX + "TESTING_PAUSE_SUGGEST_BATCH_S": ("budget", "overrides the batch age in seconds at which a testing pause is suggested (testing_pause_suggest.rs thresholds); checked by hand", "keep"),
 }
 HAND_PREFIX = {
     PREFIX + "CARGO_ONLY_": ("gate", "scripts/cargo-only.sh family; T2's manifest replaces cargo-only.sh; checked by hand", "retired by T2's plan"),

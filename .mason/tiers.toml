@@ -82,6 +82,7 @@ paths = [
   "deny.toml",
   "clients/features.toml",
   "crates/daemon/tests/fixtures/**",
+  "docs/config/census*",
 ]
 reason = "PROTECTED paths the draft leaves out: gates, build and trust files; owner-approved edits only"
 
