@@ -90,6 +90,8 @@ fn a_cause_about_the_code_is_not_retried() {
         FailCause::Weakening,
         FailCause::AgentError,
         FailCause::CodeOther,
+        FailCause::BaseRed,
+        FailCause::Tampered,
         FailCause::Timeout { queue_pct: 20 },
     ] {
         let (_s, d) = world();
