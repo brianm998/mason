@@ -77,7 +77,7 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
     }
 
     private func draw(_ h: NSView) {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        RunLoop.main.run(mode: .default, before: Date())
         h.layoutSubtreeIfNeeded()
         if let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) { h.cacheDisplay(in: h.bounds, to: rep) }
     }
@@ -93,7 +93,7 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
     }
 
     /// Most passes a jump to the end may take; only a hang guard, no test depends on the count.
-    private let passCap = 80
+    private let passCap = 400
     private var lastPasses = 0
 
     /// Jump to the end, draw, and repeat until "Settings" is realised and the extent is the same as
@@ -106,8 +106,8 @@ final class SidebarScrollAfterProjectChangeTests: XCTestCase {
         while lastPasses < passCap {
             lastPasses += 1
             // A jump of many screens at once leaves the lazy stack without realised rows (seen in
-            // CI), so each pass moves at most four clip heights towards the end.
-            let y = min(s.contentView.bounds.origin.y + 4 * s.contentView.bounds.height, maxOffset(s))
+            // CI), so each pass moves at most 400 points towards the end.
+            let y = min(s.contentView.bounds.origin.y + 400, maxOffset(s))
             s.contentView.scroll(to: NSPoint(x: 0, y: y))
             s.reflectScrolledClipView(s.contentView)
             draw(h)
