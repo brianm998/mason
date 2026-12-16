@@ -1914,6 +1914,54 @@ mod reuse_tests {
     }
 
     #[test]
+    fn the_first_list_keeps_the_order_of_the_reds_and_drops_only_known_reds() {
+        let reds = strs(&["z", "a", "m"]);
+        assert_eq!(first_list(&reds, &[]), reds);
+        assert_eq!(first_list(&reds, &strs(&["a"])), strs(&["z", "m"]));
+        assert_eq!(first_list(&reds, &strs(&["z", "a", "m"])), Vec::<String>::new());
+        assert_eq!(first_list(&reds, &strs(&["other"])), reds);
+        let at_cap: Vec<String> = (0..FAIL_FIRST_CAP).map(|i| i.to_string()).collect();
+        assert_eq!(first_list(&at_cap, &[]).len(), FAIL_FIRST_CAP);
+        assert!(reds_fit_first_phase(&at_cap));
+        assert!(!reds_fit_first_phase(&[]));
+    }
+
+    #[test]
+    fn a_pick_holds_a_red_only_when_it_names_it() {
+        let mut pick = cargo_suite();
+        let reds = strs(&["m::x", "n::y"]);
+        // A pick that names no tests proves nothing.
+        assert!(!reds_in_pick(&reds, &pick));
+        pick.selected_tests = strs(&["m::x"]);
+        assert!(!reds_in_pick(&reds, &pick));
+        assert!(reds_in_pick(&strs(&["m::x"]), &pick));
+        // A libtest filter is a substring of the full test name.
+        assert!(reds_in_pick(&strs(&["tests::m::x::deep"]), &pick));
+        pick.selected_tests = strs(&["m::x", "n::y"]);
+        assert!(reds_in_pick(&reds, &pick));
+        assert!(!reds_in_pick(&[], &pick));
+    }
+
+    #[test]
+    fn first_is_set_on_a_run_spec_from_the_environment_marker_only() {
+        let spec = crate::remote::spec_for(
+            "p",
+            "r1",
+            None,
+            "cargo test",
+            Duration::from_secs(1),
+            &[],
+            "x",
+            "",
+        );
+        assert!(spec.first.is_empty());
+        let v: serde_json::Value = serde_json::from_str(&crate::remote::run_json(&spec)).unwrap();
+        assert!(v["first"].as_array().unwrap().is_empty());
+        assert!(v["shard_lists"].as_array().unwrap().is_empty());
+        assert!(v["env"].get(crate::remote::FIRST_TESTS_ENV).is_none());
+    }
+
+    #[test]
     fn a_failed_test_name_belongs_to_its_unit() {
         assert!(red_in_unit("tests::foo::bar", "foo"));
         assert!(red_in_unit("foo", "foo"));

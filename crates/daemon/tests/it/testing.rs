@@ -1944,4 +1944,13 @@ fn a_red_round_runs_the_suite_once_and_records_no_first_phase() {
     // Each round ran the whole suite itself, never a pick of history names first.
     let whole = runs.lines().filter(|r| *r == "run:").count();
     assert!(whole >= 2, "{runs}");
+    // Every run asked for by name is a rerun of a red, never more than the red's own name.
+    assert!(
+        runs.lines().all(|r| r == "run:" || r == "run:mine"),
+        "{runs}"
+    );
+    assert_eq!(rows[0].project, rows[0].project.trim(), "{rows:?}");
+    assert!(rows[0].saved_ms.is_none(), "{rows:?}");
+    assert!(rows[0].task == t.0 && rows[0].round > 0, "{rows:?}");
+    assert!(!runs.is_empty(), "the suite never ran");
 }
