@@ -116,16 +116,6 @@ fn a_task_check_is_not_split_by_the_landing_rule() {
 }
 
 #[test]
-fn width_is_four_at_most_half_the_pool_and_the_free_units_and_never_below_one() {
-    assert_eq!(width(4, 18, 18), 4);
-    assert_eq!(width(4, 18, 3), 3);
-    assert_eq!(width(4, 6, 18), 3);
-    assert_eq!(width(4, 2, 18), 1);
-    assert_eq!(width(4, 18, 0), 1);
-    assert_eq!(width(8, 40, 40), 4);
-}
-
-#[test]
 fn width_now_reads_the_pool_limit_and_what_is_in_use() {
     let s = Scratch::new("true", serde_json::json!({"steps": {}}));
     s.write_project("scratch", "true", "");

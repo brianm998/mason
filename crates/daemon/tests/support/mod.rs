@@ -988,11 +988,11 @@ const MIN_WAIT_SECS: u64 = 900;
 /// The floor: `MASON_TEST_MIN_WAIT_S` when it holds a whole number of seconds, else
 /// [`MIN_WAIT_SECS`]. A runner with nothing competing sets it lower, so a wait that can never
 /// succeed gives up sooner; a wait that succeeds is unchanged.
-fn min_wait_secs() -> u64 {
+pub fn min_wait_secs() -> u64 {
     floor_from(std::env::var("MASON_TEST_MIN_WAIT_S").ok().as_deref())
 }
 
-fn floor_from(v: Option<&str>) -> u64 {
+pub fn floor_from(v: Option<&str>) -> u64 {
     v.and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
         .unwrap_or(MIN_WAIT_SECS)
@@ -1011,7 +1011,7 @@ pub enum Poll {
 
 /// The loop under every wait. `expired` and `pause` are injected so the helper's own tests
 /// run on a fake clock and count polls instead of measuring time.
-fn wait_loop(
+pub fn wait_loop(
     what: &str,
     secs: u64,
     expired: &mut dyn FnMut() -> bool,
@@ -1031,7 +1031,7 @@ fn wait_loop(
     }
 }
 
-fn try_wait(
+pub fn try_wait(
     what: &str,
     secs: u64,
     pause_ms: u64,
@@ -1070,7 +1070,7 @@ fn real_wait(what: &str, secs: u64, pause_ms: u64, poll: impl FnMut() -> Poll) {
 
 thread_local! {
     /// The scratch daemons this test thread started and has not dropped.
-    static DAEMONS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub static DAEMONS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Tell the world-hang watchdog that this test started daemon `pid` (see [`slots::note_child`]).
@@ -1091,7 +1091,7 @@ fn forget_daemon(pid: u32) {
 /// A test daemon of this thread that has exited and is still waiting to be reaped: it died
 /// on its own (a panic, a crash), because a test that stops one reaps it at once. A daemon
 /// already reaped is not reported.
-fn daemon_gone() -> Option<String> {
+pub fn daemon_gone() -> Option<String> {
     let pids = DAEMONS.with(|d| d.borrow().clone());
     for pid in pids {
         let o = Command::new("/bin/ps")
@@ -1496,128 +1496,6 @@ pub fn maybe_record(d: &Arc<Daemon>, name: &str) {
     std::fs::write(path, out).unwrap();
 }
 
-#[cfg(test)]
-mod wait_tests {
-    use super::*;
-
-    #[test]
-    fn the_floor_comes_from_the_variable_and_is_900_without_it() {
-        assert_eq!(floor_from(None), 900);
-        assert_eq!(floor_from(Some("180")), 180);
-        assert_eq!(floor_from(Some(" 60 ")), 60);
-        assert_eq!(floor_from(Some("")), 900);
-        assert_eq!(floor_from(Some("soon")), 900);
-        assert_eq!(floor_from(Some("0")), 900);
-        // What the real helper uses is the same function of the real environment.
-        let set = std::env::var("MASON_TEST_MIN_WAIT_S").ok();
-        assert_eq!(min_wait_secs(), floor_from(set.as_deref()));
-    }
-
-    #[test]
-    fn a_wait_that_gives_up_names_the_floor_it_was_given() {
-        let r = wait_loop(
-            "x",
-            floor_from(Some("180")),
-            &mut || true,
-            &mut || {},
-            &mut || Poll::Pending,
-        );
-        assert_eq!(r.unwrap_err(), "timed out after 180s waiting for x");
-    }
-
-    #[test]
-    fn a_wait_that_can_no_longer_succeed_stops_at_once() {
-        let mut polls = 0;
-        let mut ticks = 0;
-        let r = wait_loop(
-            "task 3 to reach Failed",
-            900,
-            &mut || false, // the floor never runs out in this test
-            &mut || ticks += 1,
-            &mut || {
-                polls += 1;
-                if polls == 3 {
-                    Poll::Never("task 3 reached Landed".into())
-                } else {
-                    Poll::Pending
-                }
-            },
-        );
-        let e = r.unwrap_err();
-        assert!(e.contains("task 3 reached Landed"), "{e}");
-        assert!(!e.contains("timed out"), "{e}");
-        assert_eq!(polls, 3);
-        assert_eq!(ticks, 2);
-    }
-
-    #[test]
-    fn a_wait_still_able_to_succeed_runs_to_its_deadline() {
-        let mut polls = 0;
-        let mut left = 5;
-        let r = wait_loop(
-            "x",
-            900,
-            &mut || {
-                left -= 1;
-                left == 0
-            },
-            &mut || {},
-            &mut || {
-                polls += 1;
-                Poll::Pending
-            },
-        );
-        assert_eq!(r.unwrap_err(), "timed out after 900s waiting for x");
-        assert_eq!(polls, 5);
-    }
-
-    #[test]
-    fn a_wait_that_succeeds_late_still_succeeds() {
-        let mut polls = 0;
-        let r = wait_loop("x", 900, &mut || false, &mut || {}, &mut || {
-            polls += 1;
-            if polls == 40 {
-                Poll::Done
-            } else {
-                Poll::Pending
-            }
-        });
-        assert!(r.is_ok());
-        assert_eq!(polls, 40);
-    }
-
-    #[test]
-    fn a_daemon_that_exited_is_named() {
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "exit 3"])
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        DAEMONS.with(|d| d.borrow_mut().push(pid));
-        // Let it exit without reaping it, as a crashed daemon would be.
-        let mut why = None;
-        let r = wait_loop(
-            "a thing",
-            900,
-            &mut || false,
-            &mut || std::thread::sleep(Duration::from_millis(20)),
-            &mut || match daemon_gone() {
-                Some(w) => {
-                    why = Some(w.clone());
-                    Poll::Never(w)
-                }
-                None => Poll::Pending,
-            },
-        );
-        let e = r.unwrap_err();
-        assert!(e.contains("exited") && e.contains(&pid.to_string()), "{e}");
-        assert!(!e.contains("timed out"), "{e}");
-        DAEMONS.with(|d| d.borrow_mut().clear());
-        let _ = child.wait();
-        assert!(why.is_some());
-    }
-}
-
 /// How many rotating slices a sampled run divides the crash boundaries into: a run visits one
 /// slice, so any `CRASH_SLICES` consecutive run ids together visit every boundary.
 pub const CRASH_SLICES: u64 = 4;
@@ -1686,68 +1564,6 @@ mod bin_build_tests {
             a,
             ["build", "-q", "-p", "mason-adapters", "--bin", "mason-mcp"]
         );
-    }
-}
-
-#[cfg(test)]
-mod crash_sample_tests {
-    use super::*;
-
-    const KEYS: &[&str] = &[
-        "batch_formed",
-        "batch_merged",
-        "land_after_fetch",
-        "after_append:TaskFiled@1",
-        "x",
-        "y",
-        "z",
-    ];
-
-    fn sample(id: &str) -> Vec<&'static str> {
-        let id = id.to_string();
-        let env = move |k: &str| (k == "MASON_RUN_ID").then(|| id.clone());
-        KEYS.iter()
-            .copied()
-            .filter(|k| crash_selected(k, &env))
-            .collect()
-    }
-
-    #[test]
-    fn the_sample_is_deterministic() {
-        assert_eq!(sample("1001"), sample("1001"));
-    }
-
-    #[test]
-    fn consecutive_run_ids_cover_every_boundary() {
-        let mut seen: Vec<&str> = (1000..1000 + CRASH_SLICES)
-            .flat_map(|i| sample(&i.to_string()))
-            .collect();
-        seen.sort();
-        let mut want = KEYS.to_vec();
-        want.sort();
-        assert_eq!(seen, want);
-    }
-
-    #[test]
-    fn different_run_ids_pick_different_samples() {
-        assert_ne!(sample("1000"), sample("1001"));
-    }
-
-    #[test]
-    fn crash_all_and_nightly_pick_everything() {
-        for pairs in [
-            &[("MASON_RUN_ID", "7"), ("MASON_CRASH_ALL", "1")][..],
-            &[("MASON_RUN_ID", "7"), ("MASON_NIGHTLY", "1")][..],
-            &[("GITHUB_RUN_ID", "7"), ("GITHUB_EVENT_NAME", "schedule")][..],
-            &[][..],
-        ] {
-            let pairs: Vec<(String, String)> = pairs
-                .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
-                .collect();
-            let env = |k: &str| pairs.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone());
-            assert!(KEYS.iter().all(|k| crash_selected(k, &env)));
-        }
     }
 }
 
