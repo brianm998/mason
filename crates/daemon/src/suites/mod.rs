@@ -1064,7 +1064,7 @@ fn run_suite_observed(
         if let Some(report) = report.as_deref_mut() {
             report_passes(report, suite, &j.results);
         }
-        record_test_times(who, &suite.name, &j.results);
+        record_test_times(who, &suite.name, &ran.host, &j.results);
         // A first phase's filtered executables say nothing of a target's time (s1462).
         if !who.fail_first {
             record_target_times(who, &suite.name, &j.output);
@@ -2114,6 +2114,7 @@ mod unfinished_base_run_tests {
             narrowed: false,
             resumed: None,
             ran_on: None,
+            host: "local".into(),
             step: None,
         }
     }
@@ -2164,6 +2165,7 @@ mod not_selectable_tests {
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         }
     }
 

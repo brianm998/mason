@@ -231,7 +231,7 @@ fn a_test_far_past_its_recorded_time_is_named_and_its_second_cut_off_blames_its_
     let w = world(&log);
     // d::slow is recorded at a second; it was still running after a minute.
     w.d.store
-        .record_test_times("scratch", "cargo", &[("d::slow".to_string(), 1_000)], 1)
+        .record_test_times("scratch", "cargo", "local", &[("d::slow".to_string(), 1_000)], 1)
         .unwrap();
     let [t1, t2, t3] = three(&w, Some("crates/d/hang-d.always"));
     wait_for("the innocent two to land", 400, || {
