@@ -238,6 +238,7 @@ pub mod slowcapture;
 pub mod ssh_keys;
 pub mod stable_app;
 pub mod stall;
+pub mod statcache;
 pub mod statetools;
 pub mod stepcheck;
 pub mod stopsig;
