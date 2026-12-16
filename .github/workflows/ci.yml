@@ -181,7 +181,9 @@ jobs:
           cargo test -p mason-daemon -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3) 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
         shell: bash
         if: matrix.scope == 'daemon'
-      - run: grep -E '^test .+ \.\.\. (ok|FAILED|ignored)' "$RUNNER_TEMP/libtest.txt" > test-names.txt || true
+      - run: |
+          touch "$RUNNER_TEMP/libtest.txt"
+          sed -n -E '/^test .+ \.\.\. (ok|FAILED|ignored)/p' "$RUNNER_TEMP/libtest.txt" > test-names.txt
         shell: bash
         if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -235,7 +237,9 @@ jobs:
           cargo test -p mason-daemon -- --exact $(bash scripts/daemon-shard.sh ${{ matrix.dshard }} 3) 2>&1 | tee "$RUNNER_TEMP/libtest.txt"
         shell: bash
         if: matrix.scope == 'daemon'
-      - run: grep -E '^test .+ \.\.\. (ok|FAILED|ignored)' "$RUNNER_TEMP/libtest.txt" > test-names.txt || true
+      - run: |
+          touch "$RUNNER_TEMP/libtest.txt"
+          sed -n -E '/^test .+ \.\.\. (ok|FAILED|ignored)/p' "$RUNNER_TEMP/libtest.txt" > test-names.txt
         shell: bash
         if: ${{ !cancelled() }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -289,7 +293,6 @@ jobs:
       # The Linux legs' passing test names, one file; none when an artifact is missing (the
       # scripts then run whole).
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        continue-on-error: true
         with:
           pattern: test-names-ubuntu-latest-*
           path: ${{ runner.temp }}/test-names
@@ -298,9 +301,8 @@ jobs:
           d="$RUNNER_TEMP/test-names"
           if [ -d "$d" ] && [ "$(find "$d" -name test-names.txt | wc -l)" -ge 4 ]; then
             find "$d" -name test-names.txt -exec cat {} + > "$RUNNER_TEMP/cargo-run.log"
-            [ -s "$RUNNER_TEMP/cargo-run.log" ] && echo "log=$RUNNER_TEMP/cargo-run.log" >> "$GITHUB_OUTPUT"
+            if [ -s "$RUNNER_TEMP/cargo-run.log" ]; then echo "log=$RUNNER_TEMP/cargo-run.log" >> "$GITHUB_OUTPUT"; fi
           fi
-          true
         shell: bash
       - run: bash scripts/run-exit-scripts.sh
         env:
