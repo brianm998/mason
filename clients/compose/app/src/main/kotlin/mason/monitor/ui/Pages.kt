@@ -1223,6 +1223,7 @@ fun SectionPage(model: MonitorModel, name: String) {
     Scrolling(model) {
         when (name) {
             "needs_attention" -> NeedsYouList(model)
+            "failed" -> FailedList(model)
             "cpu" -> CpuSection(model)
             "disk" -> DiskSection(model)
             "compilation" -> {

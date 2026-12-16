@@ -405,6 +405,15 @@ ios = "done"
 android = "todo"
 android_reason = "The phone task page shows the card, the running line and Diagnose, but its list rows do not show the diagnosis badge yet"
 
+[feature.failed-page-choices]
+description = "The Failed page lists each failed task with its failure line and the choices that would fix it, inline like the Needs you page: the diagnosis card with its options and context field, \"Diagnosing…\" while one runs, otherwise the buttons the task allows"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "The Android app has no Failed page list yet; its failed tasks open the task page"
+platform_reason = "Shared list logic and the daemon's home.failed items are the same on every client; only the desktop and iPad page layouts draw it so far"
+
 [feature.progress-cells]
 description = "Filled, part, hatched and empty cells; a running cell fills in proportion to a real total, lighter for a typical one, outline for none; a percentage only from a real total, the count and typical range for a history total, the count alone for none; a progress line per running step with a counting time; amber and never red when slow or quiet"
 swift = "done"
