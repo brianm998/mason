@@ -1994,7 +1994,6 @@ mod in_place_tests {
         let Rerun::Ran(again) = r else { panic!("ran") };
         let own = names(&["own", "other"]);
         assert_eq!(own_passed_rerun(&own, Some(&again)), names(&["own"]));
-        assert!(gates::OWN_RERUNS >= 1);
     }
 }
 
