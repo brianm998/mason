@@ -17,23 +17,34 @@ use mason_adapter_api::{SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A scripted answerer: it reads the prompt and gives the reply (`None`: a session that gave none).
 pub type Script = Box<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
-static SCRIPTED: Mutex<Option<Script>> = Mutex::new(None);
+/// Scripts by the daemon they answer for (its config directory): tests run many daemons in one
+/// process, side by side, and each test scripts its own.
+type Scripts = Vec<(PathBuf, Arc<Script>)>;
+static SCRIPTED: Mutex<Scripts> = Mutex::new(Vec::new());
 
-/// Test seam: while set, no session is started and `f` answers every review. `None` ends it.
-/// Shared by the whole process.
-pub fn script(f: Option<Script>) {
-    *SCRIPTED.lock().unwrap_or_else(|e| e.into_inner()) = f;
+/// Test seam: while set, no session is started for the daemon whose config directory is `dir`,
+/// and `f` answers every review it asks for. `None` ends it.
+pub fn script(dir: &Path, f: Option<Script>) {
+    let mut g = SCRIPTED.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(d, _)| d != dir);
+    if let Some(f) = f {
+        g.push((dir.to_path_buf(), Arc::new(f)));
+    }
 }
 
-fn scripted(prompt: &str) -> Option<Option<Value>> {
-    let g = SCRIPTED.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref().map(|f| f(prompt))
+fn scripted(dir: &Path, prompt: &str) -> Option<Option<Value>> {
+    let f = {
+        let g = SCRIPTED.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().find(|(d, _)| d == dir).map(|(_, f)| f.clone())
+    };
+    f.map(|f| f(prompt))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,27 +75,32 @@ pub struct Review {
     pub model: String,
 }
 
-/// Reviews already made, by task and the hash the gate judges: a rebase that keeps the protected
-/// hunks (`p:` hash) does not pay for a second review (#2939).
-static CACHE: Mutex<Option<HashMap<(u64, String), Review>>> = Mutex::new(None);
+/// Which daemon (config directory), task and judged hash a review was for.
+type CacheKey = (PathBuf, u64, String);
 
-fn cached(task: u64, hash: &str) -> Option<Review> {
+/// Reviews already made, by daemon, task and the hash the gate judges: a rebase that keeps the
+/// protected hunks (`p:` hash) does not pay for a second review (#2939). The daemon is part of
+/// the key because task numbers are only unique within one daemon's store.
+static CACHE: Mutex<Option<HashMap<CacheKey, Review>>> = Mutex::new(None);
+
+fn cached(dir: &Path, task: u64, hash: &str) -> Option<Review> {
     let g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref()?.get(&(task, hash.to_string())).cloned()
+    g.as_ref()?
+        .get(&(dir.to_path_buf(), task, hash.to_string()))
+        .cloned()
 }
 
-fn remember(task: u64, hash: &str, r: &Review) {
+fn remember(dir: &Path, task: u64, hash: &str, r: &Review) {
     let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     g.get_or_insert_with(HashMap::new)
-        .insert((task, hash.to_string()), r.clone());
+        .insert((dir.to_path_buf(), task, hash.to_string()), r.clone());
 }
 
-/// Forget a task's reviews (a review that ran, ended and was acted on needs no cache once the
-/// hold is gone; tests use it too).
-pub fn forget(task: u64) {
+/// Forget a task's reviews in the daemon whose config directory is `dir`.
+pub fn forget(dir: &Path, task: u64) {
     let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = g.as_mut() {
-        m.retain(|(t, _), _| *t != task);
+        m.retain(|(d, t, _), _| !(d == dir && *t == task));
     }
 }
 
@@ -295,7 +311,8 @@ pub fn failed_note(why: &str) -> String {
 /// Review the change of `c`'s task. A review of the same task and hash is not paid for twice.
 /// `Err` says why no reviewer answered.
 pub fn review(c: &Ctx, i: &Input, review_model: Option<&str>) -> Result<Review, String> {
-    if let Some(r) = cached(c.task.0, i.hash) {
+    let dir = c.d.cfg.config_dir.as_path();
+    if let Some(r) = cached(dir, c.task.0, i.hash) {
         return Ok(r);
     }
     let fence = crate::prompts::Fence::random();
@@ -311,15 +328,15 @@ pub fn review(c: &Ctx, i: &Input, review_model: Option<&str>) -> Result<Review, 
         .map(String::from)
         .or(mapped.model.clone())
         .unwrap_or_else(|| "strong".to_string());
-    if let Some(reply) = scripted(&text) {
+    if let Some(reply) = scripted(dir, &text) {
         let r = reply
             .and_then(|v| parse(&v, &model))
             .ok_or_else(|| "the reviewer gave no usable answer".to_string())?;
-        remember(c.task.0, i.hash, &r);
+        remember(dir, c.task.0, i.hash, &r);
         return Ok(r);
     }
     let r = ask_session(c, &text, review_model, &mapped, &model)?;
-    remember(c.task.0, i.hash, &r);
+    remember(dir, c.task.0, i.hash, &r);
     Ok(r)
 }
 
@@ -395,14 +412,30 @@ mod tests {
 
     #[test]
     fn a_script_sees_the_prompt_and_ends() {
-        script(Some(Box::new(|p| {
-            p.contains("x")
-                .then(|| serde_json::json!({"verdict": "approve"}))
-        })));
-        assert!(scripted("x").unwrap().is_some());
-        assert_eq!(scripted("y"), Some(None));
-        script(None);
-        assert_eq!(scripted("x"), None);
+        let (a, b) = (Path::new("/unit/a"), Path::new("/unit/b"));
+        script(
+            a,
+            Some(Box::new(|p| {
+                p.contains("x")
+                    .then(|| serde_json::json!({"verdict": "approve"}))
+            })),
+        );
+        assert!(scripted(a, "x").unwrap().is_some());
+        assert_eq!(scripted(a, "y"), Some(None));
+        assert_eq!(scripted(b, "x"), None, "another daemon is not scripted");
+        script(a, None);
+        assert_eq!(scripted(a, "x"), None);
+    }
+
+    #[test]
+    fn a_cached_review_is_for_one_daemon_only() {
+        let (a, b) = (Path::new("/unit/ca"), Path::new("/unit/cb"));
+        let r = parse(&serde_json::json!({"verdict": "approve"}), "opus").unwrap();
+        remember(a, 1, "p:h", &r);
+        assert_eq!(cached(a, 1, "p:h"), Some(r));
+        assert_eq!(cached(b, 1, "p:h"), None, "the same task number in another daemon");
+        forget(a, 1);
+        assert_eq!(cached(a, 1, "p:h"), None);
     }
 
     #[test]

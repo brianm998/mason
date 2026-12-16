@@ -9,34 +9,37 @@ use mason_daemon::trustreview;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use support::lw::*;
 use support::*;
 
 const GATE: &str = "crates/testing/src/verdict.rs";
 const WEAK: &str = "#[test]\nfn t() {\n    std::thread::sleep(std::time::Duration::from_millis(200));\n    assert!(done());\n}\n";
 
-static SCRIPT: Mutex<()> = Mutex::new(());
-
-/// `trustreview::script` is one process-wide slot and the tests run in parallel threads: each
-/// scripted test holds this for its whole body, and the script ends with it.
+/// The reviewer's script for one world: `trustreview::script` is keyed by the daemon's config
+/// directory, so the tests run side by side, each with its own. It is dropped before the world
+/// is, so on drop it leaves a reviewer that never answers: a gate that runs while the world stops
+/// asks the owner and never starts a real session.
 struct Scripted {
-    _g: MutexGuard<'static, ()>,
+    dir: PathBuf,
     asked: Arc<AtomicUsize>,
 }
 
 impl Drop for Scripted {
     fn drop(&mut self) {
-        trustreview::script(None);
+        trustreview::script(&self.dir, Some(Box::new(|_| None)));
     }
 }
 
-fn scripted(f: impl Fn(usize) -> Option<Value> + Send + Sync + 'static) -> Scripted {
-    let g = SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
+fn scripted(w: &W, f: impl Fn(usize) -> Option<Value> + Send + Sync + 'static) -> Scripted {
+    let dir = w.d.cfg.config_dir.clone();
     let asked = Arc::new(AtomicUsize::new(0));
     let n = asked.clone();
-    trustreview::script(Some(Box::new(move |_| f(n.fetch_add(1, Ordering::SeqCst)))));
-    Scripted { _g: g, asked }
+    trustreview::script(
+        &dir,
+        Some(Box::new(move |_| f(n.fetch_add(1, Ordering::SeqCst)))),
+    );
+    Scripted { dir, asked }
 }
 
 impl Scripted {
@@ -90,8 +93,8 @@ fn asked_owner(w: &W, t: TaskId) -> String {
 
 #[test]
 fn an_approved_protected_change_goes_through_with_no_owner_hold() {
-    let s = scripted(|_| say("approve"));
     let w = world("");
+    let s = scripted(&w, |_| say("approve"));
     let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
     wait_for("it to land", 120, || w.landed(t));
     let h = hold(&w, t).unwrap();
@@ -116,8 +119,8 @@ fn an_approved_protected_change_goes_through_with_no_owner_hold() {
 
 #[test]
 fn an_objection_raises_the_owner_card_with_the_reviewers_words() {
-    let _s = scripted(|_| say("object"));
     let w = world("");
+    let _s = scripted(&w, |_| say("object"));
     let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
     let text = asked_owner(&w, t);
     for want in [
@@ -134,8 +137,8 @@ fn an_objection_raises_the_owner_card_with_the_reviewers_words() {
 
 #[test]
 fn unsure_asks_the_owner() {
-    let _s = scripted(|_| say("unsure"));
     let w = world("");
+    let _s = scripted(&w, |_| say("unsure"));
     let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
     let text = asked_owner(&w, t);
     assert!(
@@ -146,8 +149,8 @@ fn unsure_asks_the_owner() {
 
 #[test]
 fn a_reviewer_that_fails_asks_the_owner_and_says_so() {
-    let _s = scripted(|_| None);
     let w = world("");
+    let _s = scripted(&w, |_| None);
     let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
     let text = asked_owner(&w, t);
     assert!(text.contains("the reviewer could not run"), "{text}");
@@ -157,8 +160,8 @@ fn a_reviewer_that_fails_asks_the_owner_and_says_so() {
 
 #[test]
 fn a_weakening_finding_the_reviewer_approves_is_waived() {
-    let _s = scripted(|_| say("approve"));
     let w = world("");
+    let _s = scripted(&w, |_| say("approve"));
     let t = w.task(
         "edit a verdict",
         &[(GATE, "// a change\n"), ("crates/x/tests/t.rs", WEAK)],
@@ -202,8 +205,8 @@ fn a_weakening_finding_the_reviewer_approves_is_waived() {
 
 #[test]
 fn a_change_to_the_reviewers_own_files_always_asks_the_owner() {
-    let s = scripted(|_| say("approve"));
     let w = world("");
+    let s = scripted(&w, |_| say("approve"));
     let t = w.task(
         "edit the guard",
         &[("crates/daemon/src/selfguard.rs", "// weaker guard\n")],
@@ -220,8 +223,8 @@ fn a_change_to_the_reviewers_own_files_always_asks_the_owner() {
 
 #[test]
 fn review_owner_keeps_the_owner_first() {
-    let s = scripted(|_| say("approve"));
     let w = world("review = \"owner\"\n");
+    let s = scripted(&w, |_| say("approve"));
     let t = w.task("edit a verdict", &[(GATE, "// a change\n")]);
     let text = asked_owner(&w, t);
     assert!(!text.contains("reviewer"), "{text}");
@@ -248,6 +251,14 @@ struct Fx {
     dir: tempfile::TempDir,
 }
 
+/// A test that fails before it writes `go` must not leave the test step waiting for it: the
+/// world would wait for that step as it stops.
+impl Drop for Fx {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.file("go"), "");
+    }
+}
+
 impl Fx {
     fn file(&self, n: &str) -> PathBuf {
         self.dir.path().join(n)
@@ -270,9 +281,9 @@ fn fixture() -> Fx {
 
 #[test]
 fn a_rebase_with_the_same_protected_hash_is_not_reviewed_again() {
-    let s = scripted(|_| say("approve"));
     let fx = fixture();
     let w = &fx.w;
+    let s = scripted(w, |_| say("approve"));
     let t = task_at_test(w, &[(GATE, "// a change\n")]);
     wait_for("the tests to start", 120, || fx.file("started").exists());
     assert_eq!(s.count(), 1);
@@ -291,9 +302,9 @@ fn a_rebase_with_the_same_protected_hash_is_not_reviewed_again() {
 
 #[test]
 fn a_new_protected_hunk_voids_the_approval_and_reviews_again() {
-    let s = scripted(|_| say("approve"));
     let fx = fixture();
     let w = &fx.w;
+    let s = scripted(w, |_| say("approve"));
     let t = task_at_test(w, &[(GATE, "// a change\n")]);
     wait_for("the tests to start", 120, || fx.file("started").exists());
     assert_eq!(s.count(), 1);
