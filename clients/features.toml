@@ -494,6 +494,13 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-close-window]
+description = "A Close window button on the Landing page's next planned group while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
 [feature.landing-task-cards]
 description = "Landing shows tasks as cards; a visible drag edge widens a project's card and its task cards grow"
 swift = "done"

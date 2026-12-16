@@ -283,6 +283,7 @@ fn override_kind(path: &str) -> Option<(&'static str, Option<u64>)> {
             Some((kind, id.parse().ok()))
         }
         ["batches", _, "land-now"] => Some(("land_now_batch", None)),
+        ["projects", _, "landing", "close-window"] => Some(("close_window", None)),
         ["batches", _, "abandon"] => Some(("batch_abandon", None)),
         ["debts", _, "waive"] => Some(("debt_waive", None)),
         ["notices", _, _, "act"] => Some(("notice-act", None)),

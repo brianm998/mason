@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use super::projects::project_of;
 use super::tasks::forget_red_runs;
 use super::{acting, fail, noted_by, owner_only, pool_err, store_err, who_of, Res};
 use crate::daemon::{now_ms, Daemon};
@@ -15,6 +16,10 @@ use std::sync::Arc;
 pub(super) fn routes() -> Router<Arc<Daemon>> {
     Router::new()
         .route("/batches/{id}/land-now", post(land_now_batch))
+        .route(
+            "/projects/{name}/landing/close-window",
+            post(landing_close_window),
+        )
         .route("/batches/{id}/abandon", post(abandon_batch))
         .route("/landing", get(landing_status))
         .route("/debts", get(debts_list))
@@ -440,6 +445,147 @@ async fn quarantine_remove(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>)
         .map_err(pool_err)?
         .map_err(store_err)?;
     Ok(Json(json!({"removed": n})))
+}
+
+/// `POST /batches/{id}/abandon`: the owner stops a running landing batch and its tasks queue
+/// again, with no strike, failure, debt or send-back. The batch's runs are stopped, its resume
+/// record is marked so a restart does not reopen it, and its integration slot is given back when
+/// its thread ends. 404 for an unknown or finished batch, 409 for one that is promoting (it may
+/// already be pushing and cannot be stopped safely), 400 without a reason.
+async fn abandon_batch(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let who = acting(&headers, body.as_ref().and_then(|b| b["as"].as_str()));
+    owner_only(&d, &who, "abandon a landing batch")?;
+    let reason = body
+        .as_ref()
+        .and_then(|b| b["reason"].as_str())
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    if reason.is_empty() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "a reason is required to abandon a batch",
+        ));
+    }
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            let row = d2
+                .store
+                .batch(id)
+                .map_err(store_err)?
+                .filter(|b| b.finished_at.is_none())
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no running batch #{id}")))?;
+            let refuse = |phase: &str| {
+                fail(
+                    StatusCode::CONFLICT,
+                    format!("batch #{id} is {phase}: it cannot be stopped safely; wait for it to end"),
+                )
+            };
+            if row.phase == "promoting" {
+                return Err(refuse(&row.phase));
+            }
+            let pid = d2.project_id_by_name(&row.project);
+            // The mark first, then the phase again: a batch that entered promoting meanwhile
+            // checks the mark before it pushes, and one past that point is refused here.
+            let running = pid.is_some_and(|p| d2.landing.abandon_running(p, id, &reason));
+            let again = d2
+                .store
+                .batch(id)
+                .map_err(store_err)?
+                .filter(|b| b.finished_at.is_none())
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no running batch #{id}")))?;
+            if again.phase == "promoting" {
+                if let (true, Some(p)) = (running, pid) {
+                    d2.landing.unabandon_running(p, id);
+                }
+                return Err(refuse(&again.phase));
+            }
+            let note = format!("abandoned by the owner: {reason}");
+            // A restart must not reopen it, whatever happens before its thread ends.
+            if let Ok(Some(r)) = d2.store.batch_resume(id) {
+                let _ = d2.store.put_batch_resume(
+                    id,
+                    &row.project,
+                    &format!("{}abandoned by the owner", crate::reopen::SKIPPED),
+                    &r.base,
+                    r.slot,
+                    now_ms(),
+                );
+            }
+            let tasks: Vec<u64> = row
+                .tasks
+                .split(',')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect();
+            for t in &tasks {
+                // The Land now marks go (a force mark stays: it is the owner's own);
+                // nothing else is recorded against the task.
+                if matches!(
+                    d2.store.landing_flag(*t).ok().flatten().as_deref(),
+                    Some(crate::suites::LAND_NOW_RUNNING | "now")
+                ) {
+                    let _ = d2.store.clear_landing_flag(*t);
+                }
+            }
+            if !running {
+                // Nothing runs it (an offered batch of a dead daemon, or a row left behind):
+                // end the row here, and its tasks wait in the queue as they were.
+                if let Some(p) = pid {
+                    d2.landing.remove_offer(p, id);
+                }
+                let _ = d2.store.abandon_batch(id, &note, now_ms());
+                let _ = d2.store.set_progress_message(
+                    &tasks,
+                    &format!("waiting to land again (batch #{id} abandoned by the owner)"),
+                );
+            }
+            d2.stop_hosts(&format!("b{id}-"));
+            d2.landing.wake();
+            d2.poke();
+            Ok::<_, (StatusCode, Json<Value>)>(json!({
+                "applied": true,
+                "batch": id,
+                "phase": row.phase,
+                "running": running,
+                "tasks": tasks,
+                "note": format!(
+                    "batch #{id} abandoned ({reason}): its runs are stopped and its tasks go back in the landing queue; the next batch forms on the current base"
+                ),
+            }))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
+/// `POST /projects/{name}/landing/close-window`: stop waiting for the batch window. The next
+/// planned group forms at once, with the members it would have had, and lands the normal way:
+/// suites, split on red, no override, no debt. 409 when no planned group waits on the window.
+async fn landing_close_window(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = acting(&headers, body.as_ref().and_then(|b| b["as"].as_str()));
+    let d2 = d.clone();
+    let tasks = d
+        .pool
+        .run(move || {
+            crate::landing::close_window(&d2, pid, &who)
+                .map_err(|why| fail(StatusCode::CONFLICT, why))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"applied": true, "tasks": tasks})))
 }
 
 /// Land now for a whole batch: flags every member of the running batch.

@@ -137,7 +137,10 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
             if (planned.isNotEmpty()) {
                 Text("Waiting to land", style = theme.body(FontWeight.SemiBold))
                 planned.forEachIndexed { n, g ->
-                    LinkedText(model, LandingCards.plannedText(g, n == 0), theme.body(color = theme.muted))
+                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                        LinkedText(model, LandingCards.plannedText(g, n == 0), theme.body(color = theme.muted), modifier = Modifier.weight(1f, fill = false))
+                        CloseWindowButton(model, c.project, g.tasks.size, model.canCloseWindow(g))
+                    }
                     g.tasks.forEach { t -> LandingTaskCard(model, LandingCards.item(c, t)) }
                 }
             }

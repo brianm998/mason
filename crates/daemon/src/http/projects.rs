@@ -360,7 +360,7 @@ async fn testing_pause_off(
     Ok(Json(v))
 }
 
-fn project_of(d: &Daemon, name: &str) -> Result<ProjectId, (StatusCode, Json<Value>)> {
+pub(super) fn project_of(d: &Daemon, name: &str) -> Result<ProjectId, (StatusCode, Json<Value>)> {
     d.project_id_by_name(name)
         .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no project {name:?}")))
 }

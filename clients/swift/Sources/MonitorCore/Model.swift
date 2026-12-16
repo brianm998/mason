@@ -321,6 +321,8 @@ public final class MonitorModel {
     public var notificationDetailKey: String?
     /// The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm).
     public var landNowAsk: LandNowTarget?
+    /// The Close window the owner pressed and has not yet confirmed.
+    public var closeWindowAsk: CloseWindowAsk?
     /// The Release now dialog and the release-plan picker (#1701); nil when closed.
     public var releaseDialog: ReleaseDialogState?
     public var releasePlan: ReleasePlanState?
@@ -1031,6 +1033,8 @@ public final class MonitorModel {
     /// Land now for a whole running batch: every member lands past its remaining tests, which
     /// run on the base after the merge.
     public func landNowBatch(_ batch: UInt64) { command { $0.landNowBatch = .with { $0.batch = batch } } }
+    /// Stop waiting for the batch window: the next group forms now and lands with its tests.
+    public func closeWindow(_ project: String) { command { $0.closeWindow = .with { $0.project = project } } }
     public func force(_ task: UInt64) { command { $0.force = .with { $0.task = task } } }
     public func skipTest(_ task: UInt64, step: String) {
         command { $0.skip = .with { $0.task = task; $0.step = step } }
