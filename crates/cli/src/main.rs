@@ -3859,6 +3859,9 @@ fn main() {
                 if let Some(l) = landing_step_line(b) {
                     println!("    {l}");
                 }
+                for l in landing_step_progress(b) {
+                    println!("      {l}");
+                }
                 // What a promoting batch is doing: merging, re-checking after develop moved,
                 // pushing (#2183).
                 if let Some(p) = b["promote"].as_str() {
@@ -6465,6 +6468,42 @@ fn landing_step_line(b: &Value) -> Option<String> {
     b["ended"].as_str().map(|e| format!("ended: {e}"))
 }
 
+/// What the current step says about how far along it is (#2658): the figure ("2 of 5 suites"),
+/// its detail line, what it waits for, and the verification round.
+fn landing_step_progress(b: &Value) -> Vec<String> {
+    let step = &b["step"];
+    let mut out = vec![];
+    if let Some(p) = step["progress"].as_object() {
+        let n = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let about = if p.get("approximate").and_then(Value::as_bool) == Some(true) {
+            "~"
+        } else {
+            ""
+        };
+        out.push(format!(
+            "{} of {about}{} {}",
+            n("done"),
+            n("total"),
+            p.get("unit").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    if let Some(d) = step["detail"].as_str().filter(|d| !d.is_empty()) {
+        out.push(d.to_string());
+    }
+    if let Some(w) = step["waiting"].as_str().filter(|w| !w.is_empty()) {
+        out.push(format!("waiting: {w}"));
+    }
+    if let Some(r) = b["verify_round"].as_u64().filter(|r| *r > 0) {
+        let limit = b["round_limit"].as_u64().unwrap_or(0);
+        out.push(if limit > 0 {
+            format!("verification round {r} of at most {limit}")
+        } else {
+            format!("verification round {r}")
+        });
+    }
+    out
+}
+
 fn usage_text(r: &Value) -> String {
     let mut out = String::new();
     for p in r["providers"].as_array().into_iter().flatten() {
@@ -7147,5 +7186,32 @@ mod nightly_lift_text_tests {
             nightly_lift_text("mason", &on, 0),
             "mason: the nightly hold is lifted by o (fix), ends in 2h"
         );
+    }
+}
+
+#[cfg(test)]
+mod landing_progress_tests {
+    use super::*;
+
+    #[test]
+    fn the_step_figure_detail_wait_and_round_print_as_lines() {
+        let b = json!({
+            "step": {
+                "progress": {"done": 2, "total": 5, "unit": "split runs", "approximate": true},
+                "detail": "split run 2 of ~5",
+                "waiting": "",
+            },
+            "verify_round": 1,
+            "round_limit": 9,
+        });
+        assert_eq!(
+            landing_step_progress(&b),
+            [
+                "2 of ~5 split runs",
+                "split run 2 of ~5",
+                "verification round 1 of at most 9"
+            ]
+        );
+        assert!(landing_step_progress(&json!({"step": null})).is_empty());
     }
 }

@@ -73,7 +73,14 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .collect();
             // What each live batch's suites are doing, as the monitor's header says it, and what
             // looks wrong with it, as its badge says (a count past the whole suite, #2258).
-            type Shown = (Vec<String>, String, Vec<Value>, Value);
+            type Shown = (
+                Vec<String>,
+                String,
+                Vec<Value>,
+                Value,
+                Option<mason_protocol::BatchCurrentStep>,
+                (u32, u32, u32),
+            );
             let mut suites: std::collections::HashMap<u64, Shown> = d2
                 .world()
                 .map(|w| {
@@ -98,7 +105,17 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                                 .as_ref()
                                 .and_then(|c| serde_json::to_value(c).ok())
                                 .unwrap_or(Value::Null);
-                            (b.id, (lines.collect(), warning, links, ci))
+                            (
+                                b.id,
+                                (
+                                    lines.collect(),
+                                    warning,
+                                    links,
+                                    ci,
+                                    b.current_step.clone(),
+                                    (b.verify_round, b.round_limit, b.split_round),
+                                ),
+                            )
                         })
                         .collect()
                 })
@@ -109,7 +126,8 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .unwrap_or_default()
                 .iter()
                 .map(|b| {
-                    let (lines, warning, links, ci) = suites.remove(&b.id).unwrap_or_default();
+                    let (lines, warning, links, ci, shown_step, rounds) =
+                        suites.remove(&b.id).unwrap_or_default();
                     // Land now pressed on a member of a live batch (#2536): shown from the click
                     // until the batch lands or gives the task back.
                     let land_now_at = if b.finished_at.is_none() {
@@ -139,9 +157,16 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     );
                     let (cur, steps) = crate::views::step_report(&entries);
                     let step_line = mason_core::landing_step::line(&entries);
+                    // The view's step carries landing's progress and detail (#2658).
+                    let cur = shown_step.or(cur);
                     let step = cur.map(|c| json!({
                         "id": c.id, "name": c.name, "index": c.index, "total": c.total,
                         "round": c.round, "entered_ms": c.entered_ms,
+                        "waiting": c.waiting, "detail": c.detail,
+                        "progress": c.progress.map(|p| json!({
+                            "done": p.done, "total": p.total, "unit": p.unit,
+                            "approximate": p.approximate,
+                        })),
                     }));
                     let ended = entries
                         .iter()
@@ -160,6 +185,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "github_links": links,
                         "ci": ci,
                         "step": step, "step_line": step_line, "steps": steps, "ended": ended,
+                        "verify_round": rounds.0, "round_limit": rounds.1, "split_round": rounds.2,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
                         "at": b.at, "finished_at": b.finished_at,

@@ -2484,7 +2484,23 @@ impl<'a> Ctx<'a> {
                 .map(|c| format!("CI {}", c.state))
                 .unwrap_or_default()
         };
-        let current_step = current_step(&entries, &views, waiting);
+        let mut current_step = current_step(&entries, &views, waiting);
+        if let Some(cur) = current_step.as_mut().filter(|_| open) {
+            note_step(cur, b.id, &info.suites);
+        }
+        // The round limit is landing's, known while the batch runs.
+        let round_limit = if open {
+            crate::batch_progress::round_limit(b.id)
+        } else {
+            0
+        };
+        let split_started = crate::batch_progress::split_started(b.id)
+            || !self
+                .d
+                .store
+                .batch_splits(b.id)
+                .unwrap_or_default()
+                .is_empty();
         let line = BatchLine {
             id: b.id,
             project: b.project.clone(),
@@ -2501,7 +2517,10 @@ impl<'a> Ctx<'a> {
             severity_reason: info.state.reason,
             phase_ms: info.phase_ms,
             typical_ms: info.typical_ms.unwrap_or(0),
-            split_round: b.round as u32,
+            // 0 until a split search has started: the verification round is `verify_round`.
+            split_round: if split_started { b.round as u32 } else { 0 },
+            verify_round: b.round as u32,
+            round_limit,
             remaining: info.state.remaining as u32,
             members: info.members,
             phase_words: info.state.phase_words,
@@ -4166,7 +4185,38 @@ fn current_step(
         round: cur.round as u32,
         entered_ms: cur.entered_ms,
         waiting,
+        ..Default::default()
     })
+}
+
+/// Put landing's note on the current step (#2658): a progress figure and one line of detail,
+/// and what a planned suite waits for. A note for another step is ignored. Display only.
+fn note_step(cur: &mut BatchCurrentStep, batch: u64, suites: &[BatchSuiteProgress]) {
+    let Some(note) = crate::batch_progress::note_of(batch).filter(|n| n.step == cur.id) else {
+        return;
+    };
+    if !note.planned.is_empty() {
+        let (progress, detail, wait) = crate::batch_progress::suites_report(&note, suites);
+        cur.progress = Some(progress);
+        cur.detail = if note.detail.is_empty() {
+            detail
+        } else {
+            format!("{detail}; {}", note.detail)
+        };
+        if cur.waiting.is_empty() {
+            cur.waiting = wait;
+        }
+        return;
+    }
+    cur.detail = note.detail;
+    cur.progress = note
+        .figure
+        .map(|(done, total, unit, approximate)| BatchProgress {
+            done,
+            total,
+            unit,
+            approximate,
+        });
 }
 
 /// A batch's current step and its steps, from its store rows (#2657): what `GET /landing`
