@@ -732,11 +732,11 @@ fn compress(names: &BTreeSet<String>, all: &BTreeSet<&str>) -> BTreeSet<String> 
             }
         }
     }
-    // A prefix is a substring filter: it must not match a test the list does not pick.
+    // A prefix is a substring filter: it must not match a test the list does not name exactly.
     let unpicked: Vec<&str> = all
         .iter()
         .copied()
-        .filter(|t| !names.iter().any(|n| picks(n, t)))
+        .filter(|t| !names.contains(*t))
         .collect();
     let whole: BTreeSet<&str> = by_mod
         .iter()
