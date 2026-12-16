@@ -1835,6 +1835,25 @@ impl Broker {
             .count()
     }
 
+    /// How long the oldest request still waiting for GitHub runner units has waited, in ms at
+    /// `now_ms`; 0 when none waits. Waits that have not ended are not in the store's history.
+    pub fn oldest_gha_wait_ms(&self, now_ms: u64) -> u64 {
+        let st = lock(&self.st);
+        st.ledger
+            .snapshot()
+            .waiting
+            .iter()
+            .filter(|r| {
+                r.needs
+                    .amounts
+                    .keys()
+                    .any(|k| mason_scheduler::is_gha_pool(k))
+            })
+            .map(|r| now_ms.saturating_sub(r.since))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// How many requests for GitHub runner units are task work: waiting, not a debt payment and
     /// not the scheduled full test itself. A full-CI dispatch is deferred while this is above 0.
     pub fn gha_task_waiting(&self) -> usize {
