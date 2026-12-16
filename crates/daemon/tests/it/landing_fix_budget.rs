@@ -125,14 +125,6 @@ fn outcomes(w: &W) -> Vec<Value> {
         .collect()
 }
 
-/// How many times the scripted session was started.
-fn sessions(w: &W) -> usize {
-    std::fs::read_to_string(format!("{}.count", w.s.script.display()))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
-}
-
 fn log_dir(w: &W) -> std::path::PathBuf {
     w.s.data_dir.join("t").join("batches").join("1")
 }
@@ -225,7 +217,15 @@ fn the_same_red_is_not_retried_after_a_failed_attempt() {
     w.task("right half", &[("right", "2")]);
     finished(&w);
     assert!(outcomes(&w).is_empty());
-    assert_eq!(sessions(&w), 0);
+    // A session may still run (the ladder can go on to bisect); it must not be a repair.
+    assert_eq!(
+        std::fs::read_to_string(log_dir(&w).join("fix-failures"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(!log_dir(&w).join("fix-inflight").exists());
     let note = batch(&w).note;
     assert!(
         note.contains("an attempt already failed on this red"),
@@ -243,7 +243,15 @@ fn fix_failures_caps_failed_attempts_in_a_batch() {
     finished(&w);
     // The red differs from the one that failed, but the one failure allowed is spent.
     assert!(outcomes(&w).is_empty());
-    assert_eq!(sessions(&w), 0);
+    // A session may still run (the ladder can go on to bisect); it must not be a repair.
+    assert_eq!(
+        std::fs::read_to_string(log_dir(&w).join("fix-failures"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(!log_dir(&w).join("fix-inflight").exists());
     let note = batch(&w).note;
     assert!(note.contains("the fix_failures cap"), "{note}");
     assert!(!w.on_main("repair"));
@@ -275,7 +283,7 @@ fn repairs_stop_at_fix_attempts_and_continue_below_it() {
     let b = w.task("right half", &[("right", "2")]);
     finished(&w);
     assert!(outcomes(&w).is_empty());
-    assert_eq!(sessions(&w), 0);
+    assert!(!log_dir(&w).join("fix-attempt-2").exists());
     assert!(!w.landed(a) || !w.landed(b) || !w.on_main("repair"));
     drop(w);
 
