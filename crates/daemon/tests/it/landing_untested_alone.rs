@@ -68,7 +68,7 @@ fn a_task_with_a_skipped_test_step_lands_in_a_batch_of_one() {
 
 #[test]
 fn a_skipped_test_step_does_not_qualify_to_land_alone_under_verify_after() {
-    let toml = format!(
+    let toml = String::from(
         "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 5\nverify = \"after\"\n\
          [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n\
          [[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n"
