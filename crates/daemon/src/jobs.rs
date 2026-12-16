@@ -3587,9 +3587,33 @@ impl TestChecks {
                         continue;
                     }
                 }
+                // Where the check has no short list of its own (full, fast track, a kind, unknown
+                // branch files) the suite keeps the runner's selection; the same selection is made
+                // here first, so an empty one is not dispatched and a short one gets only the
+                // shards it needs (decision 2753). A decision error keeps the old behaviour.
+                let mut coord_exits: Option<Vec<String>> = None;
+                if exit_suite
+                    && check_exits.is_none()
+                    && !suite.command.starts_with("MASON_EXIT_ONLY=")
+                {
+                    let map = crate::exitcov::load_fresh(crate::exitcov::now_secs());
+                    if let Ok(csel) =
+                        crate::exitcov::decide_local(&self.wt, &dev.base_ref, map.as_ref())
+                    {
+                        match exit_check_plan(&csel) {
+                            ExitCheckPlan::Skip => {
+                                lines.push(format!("{name}: {EXIT_NO_SCRIPT}"));
+                                continue;
+                            }
+                            ExitCheckPlan::Run(v) if !whole && !light => coord_exits = Some(v),
+                            _ => {}
+                        }
+                    }
+                }
                 let mut exit_handled = false;
-                let exit_picked: Option<Vec<String>> =
-                    check_mine.map(|s| s.picked.keys().cloned().collect());
+                let exit_picked: Option<Vec<String>> = check_mine
+                    .map(|s| s.picked.keys().cloned().collect())
+                    .or(coord_exits);
                 if let (Some(g), Some(d), Some(now)) = (&from_green, &delta, &now_tree) {
                     let impact = delta_impact(d.clone(), &g.tree, now);
                     let selected = crate::suites::plan_impact(
@@ -4821,6 +4845,8 @@ fn light_exit_command(command: &str, exits: &[String]) -> String {
 /// Gives the shard command the same prefix and keeps the suite's shards, so the check goes out
 /// as one job per shard and not as one whole run (#1542). False when the suite has no split.
 fn keep_exit_split(suite: &mut mason_testing::Suite, exits: &[String]) -> bool {
+    // One shard per script, never more than the suite has (decision 2753).
+    suite.shards = crate::suites::exit_shards(suite.shards, exits.len());
     if suite.shards <= 1 {
         return false;
     }
@@ -4830,6 +4856,30 @@ fn keep_exit_split(suite: &mut mason_testing::Suite, exits: &[String]) -> bool {
             true
         }
         None => false,
+    }
+}
+
+/// What the daemon says when a check's exit selection is empty and nothing is dispatched.
+const EXIT_NO_SCRIPT: &str = "exit-scripts: no script selected, not run";
+
+/// What a check does with the exit scripts the daemon selects for it on the coordinator.
+#[derive(Debug, PartialEq, Eq)]
+enum ExitCheckPlan {
+    /// No script: the suite is not dispatched ("not selected", no evidence, no green).
+    Skip,
+    /// Every script runs: the runner keeps its own selection.
+    Whole,
+    /// Exactly these scripts.
+    Run(Vec<String>),
+}
+
+fn exit_check_plan(sel: &crate::exitcov::Selection) -> ExitCheckPlan {
+    if sel.all.is_some() {
+        ExitCheckPlan::Whole
+    } else if sel.picked.is_empty() {
+        ExitCheckPlan::Skip
+    } else {
+        ExitCheckPlan::Run(sel.picked.keys().cloned().collect())
     }
 }
 
@@ -10538,10 +10588,8 @@ mod tests {
             "MASON_EXIT_SHARD=$MASON_SHARD/$MASON_SHARDS bash scripts/run-changed-exit-scripts.sh"
                 .into(),
         );
-        assert!(super::keep_exit_split(
-            &mut suite,
-            &["scripts/exit/s1.sh".into()]
-        ));
+        let five: Vec<String> = (0..5).map(|i| format!("scripts/exit/s{i}.sh")).collect();
+        assert!(super::keep_exit_split(&mut suite, &five));
         assert_eq!(suite.shards, 4);
         assert!(suite
             .shard_command
@@ -10553,6 +10601,43 @@ mod tests {
             &mut whole,
             &["scripts/exit/s1.sh".into()]
         ));
+    }
+
+    #[test]
+    fn an_exit_split_has_one_shard_per_script() {
+        let mut suite = mason_testing::Suite::new(
+            "exit-scripts",
+            "bash scripts/run-changed-exit-scripts.sh",
+            mason_testing::ParserKind::Regex,
+        );
+        suite.shards = 4;
+        suite.shard_command = Some("bash scripts/run-changed-exit-scripts.sh".into());
+        assert!(!super::keep_exit_split(
+            &mut suite,
+            &["scripts/exit/s1.sh".into()]
+        ));
+        assert_eq!(suite.shards, 1);
+        let five: Vec<String> = (0..5).map(|i| format!("scripts/exit/s{i}.sh")).collect();
+        suite.shards = 4;
+        assert!(super::keep_exit_split(&mut suite, &five));
+        assert_eq!(suite.shards, 4);
+    }
+
+    #[test]
+    fn an_exit_check_plan_skips_only_an_empty_selection() {
+        use super::ExitCheckPlan;
+        let mut sel = crate::exitcov::Selection::default();
+        assert_eq!(super::exit_check_plan(&sel), ExitCheckPlan::Skip);
+        sel.picked.insert("scripts/exit/s1.sh".into(), "why".into());
+        assert_eq!(
+            super::exit_check_plan(&sel),
+            ExitCheckPlan::Run(vec!["scripts/exit/s1.sh".into()])
+        );
+        let all = crate::exitcov::Selection {
+            all: Some("map missing".into()),
+            ..Default::default()
+        };
+        assert_eq!(super::exit_check_plan(&all), ExitCheckPlan::Whole);
     }
 
     /// A world with one task's runs: `(name, outcome)` in order, ids from 1.

@@ -92,6 +92,39 @@ fn unrelated_structs_with_the_same_field_name_do_not_collide() {
 }
 
 #[test]
+fn a_struct_of_the_same_name_declared_in_the_site_s_own_file_is_not_the_changed_one() {
+    // #2409: a field added to the scheduler's `Holder` was matched against `nodewait.rs`, which
+    // declares and builds its own `Holder`.
+    let old = "pub struct Holder {\n    pub label: String,\n}\n";
+    let new = "pub struct Holder {\n    pub label: String,\n    pub interactive: bool,\n}\n";
+    let sym = Symbols::from_diff(&diff("crates/scheduler/src/plan.rs", old, new));
+    assert_eq!(
+        sym.structs["Holder"].defined_in,
+        ["crates/scheduler/src/plan.rs".to_string()].into()
+    );
+    let own = "pub struct Holder {\n    pub label: String,\n    pub since: u64,\n}\nfn f() -> Holder {\n    Holder { label: s, since: 0 }\n}\n";
+    assert!(against_sites(&sym, &sites("crates/daemon/src/nodewait.rs", own, "Holder")).is_empty());
+    // The changed struct's own file still breaks, and so does a qualified literal of it beside a
+    // local struct of the same name, and a file that only imports it.
+    let same = "pub struct Holder {\n    pub label: String,\n}\nfn f() {\n    let h = Holder { label: s };\n}\n";
+    assert_eq!(
+        against_sites(&sym, &sites("crates/scheduler/src/plan.rs", same, "Holder")).len(),
+        1
+    );
+    let qualified =
+        "struct Holder {\n    x: u8,\n}\nfn f() {\n    mason_scheduler::Holder { label: s };\n}\n";
+    assert_eq!(
+        against_sites(&sym, &sites("crates/daemon/src/x.rs", qualified, "Holder")).len(),
+        1
+    );
+    let imported = "use mason_scheduler::Holder;\nfn f() {\n    Holder { label: s };\n}\n";
+    assert_eq!(
+        against_sites(&sym, &sites("crates/daemon/src/y.rs", imported, "Holder")).len(),
+        1
+    );
+}
+
+#[test]
 fn a_literal_a_task_adds_collides_with_a_field_another_task_adds() {
     let a = Symbols::from_diff(&diff("crates/core/src/task.rs", TASK_OLD, TASK_NEW));
     let b = Symbols::from_diff(&diff(

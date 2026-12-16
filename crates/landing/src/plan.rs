@@ -74,7 +74,12 @@ pub struct Candidate {
     pub predicted_apart: BTreeSet<u64>,
     /// The lane it lands in.
     pub lane: Lane,
+    /// How many batches formed without it because it conflicted with a task they took (#2824).
+    pub passed_over: u32,
 }
+
+/// A task passed over this many times is taken first in the next batch (`max_passed_over`).
+pub const MAX_PASSED_OVER: u32 = 3;
 
 /// What a task (or batch) touches: the paths it changes and the suites those
 /// changes impact.
@@ -244,27 +249,87 @@ fn apart(a: &Candidate, b: &Candidate) -> bool {
         || !a.footprint.lists.is_disjoint(&b.footprint.lists)
 }
 
-/// The tasks of one batch: by rank then id, up to `max_size` (0 for no cap), skipping any task
-/// that must be apart from one already taken (it goes in a later batch, on top of this one).
-/// The first task is always taken, so the queue drains.
+/// The tasks of one batch (#2824): a large set with no conflict inside it that holds the first
+/// task, up to `max_size` (0 for no cap), one lane (the first task's). The first task is the
+/// top-ranked one, or one passed over [`MAX_PASSED_OVER`] times, so the queue drains and nothing
+/// starves. The rest: greedy by fewest conflicts among the candidates (ties by rank), then one
+/// improvement pass that swaps one task out when that lets two in.
 fn select(waiting: &[Candidate], max_size: usize) -> Vec<u64> {
     let mut v: Vec<&Candidate> = waiting.iter().collect();
     v.sort_by_key(|c| (c.rank, c.id));
-    let mut taken: Vec<&Candidate> = vec![];
-    for c in v {
-        if max_size > 0 && taken.len() >= max_size {
+    let Some(first) = v
+        .iter()
+        .find(|c| c.passed_over >= MAX_PASSED_OVER)
+        .or(v.first())
+        .copied()
+    else {
+        return vec![];
+    };
+    let cap = if max_size == 0 { usize::MAX } else { max_size };
+    let pool: Vec<&Candidate> = v
+        .iter()
+        .copied()
+        .filter(|c| c.id != first.id && c.lane == first.lane && !apart(first, c))
+        .collect();
+    let degree: Vec<usize> = pool
+        .iter()
+        .map(|c| pool.iter().filter(|o| o.id != c.id && apart(c, o)).count())
+        .collect();
+    let mut order: Vec<usize> = (0..pool.len()).collect();
+    order.sort_by_key(|&i| (degree[i], pool[i].rank, pool[i].id));
+    let mut chosen: Vec<usize> = vec![];
+    for i in order {
+        if 1 + chosen.len() >= cap {
             break;
         }
-        // One lane per batch: the first task's (#2736).
-        if taken.first().is_some_and(|t| t.lane != c.lane) {
-            continue;
+        if chosen.iter().all(|&j| !apart(pool[i], pool[j])) {
+            chosen.push(i);
         }
-        if taken.iter().any(|t| apart(t, c)) {
-            continue;
-        }
-        taken.push(c);
     }
+    // One improvement pass: drop one chosen task when two others fit in its place.
+    if 1 + chosen.len() < cap {
+        'swap: for pos in 0..chosen.len() {
+            let rest: Vec<usize> = chosen
+                .iter()
+                .enumerate()
+                .filter(|(p, _)| *p != pos)
+                .map(|(_, &j)| j)
+                .collect();
+            let free: Vec<usize> = (0..pool.len())
+                .filter(|i| !chosen.contains(i))
+                .filter(|&i| rest.iter().all(|&j| !apart(pool[i], pool[j])))
+                .collect();
+            for (x, &a) in free.iter().enumerate() {
+                for &b in &free[x + 1..] {
+                    if !apart(pool[a], pool[b]) {
+                        chosen = rest;
+                        chosen.push(a);
+                        chosen.push(b);
+                        break 'swap;
+                    }
+                }
+            }
+        }
+    }
+    let mut taken: Vec<&Candidate> = vec![first];
+    taken.extend(chosen.iter().map(|&i| pool[i]));
+    taken.sort_by_key(|c| (c.rank, c.id));
     taken.iter().map(|c| c.id).collect()
+}
+
+/// The waiting tasks a batch of `taken` passed over: left out of a batch of their lane because
+/// they conflict with a task it took (a task left out only for size or lane is not counted).
+pub fn passed_over_by(waiting: &[Candidate], taken: &[u64]) -> Vec<u64> {
+    let lane = waiting
+        .iter()
+        .find(|c| taken.contains(&c.id))
+        .map(|c| c.lane);
+    waiting
+        .iter()
+        .filter(|c| !taken.contains(&c.id) && Some(c.lane) == lane)
+        .filter(|c| waiting.iter().any(|t| taken.contains(&t.id) && apart(t, c)))
+        .map(|c| c.id)
+        .collect()
 }
 
 /// The tasks that wait for a batch of the other lane: for each, the first task ranked before it
@@ -1071,7 +1136,59 @@ mod tests {
             apart_from: BTreeSet::new(),
             predicted_apart: BTreeSet::new(),
             lane: Lane::Rust,
+            passed_over: 0,
         }
+    }
+
+    fn star(first: u64) -> Vec<Candidate> {
+        // Task 1 conflicts with 2-9; `first` ranks first.
+        (1..=9)
+            .map(|id| {
+                let mut c = cand(id, if id == first { 0 } else { id }, 0);
+                if id >= 2 {
+                    c.apart_from.insert(1);
+                }
+                c
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_star_graph_ranked_at_a_leaf_takes_every_leaf() {
+        assert_eq!(select(&star(2), 0), vec![2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn a_star_graph_ranked_at_the_centre_takes_the_centre_alone() {
+        assert_eq!(select(&star(1), 0), vec![1]);
+    }
+
+    #[test]
+    fn select_always_holds_the_top_ranked_task_and_keeps_max_size_and_lanes() {
+        let mut w = star(5);
+        assert!(select(&w, 3).contains(&5));
+        assert_eq!(select(&w, 3).len(), 3);
+        w[6].lane = Lane::Clients;
+        assert!(!select(&w, 0).contains(&7));
+    }
+
+    #[test]
+    fn a_task_passed_over_three_times_is_taken_first() {
+        let mut w = star(2);
+        w[0].passed_over = MAX_PASSED_OVER;
+        assert_eq!(select(&w, 0), vec![1]);
+        w[0].passed_over = MAX_PASSED_OVER - 1;
+        assert_eq!(select(&w, 0).len(), 8);
+        assert_eq!(passed_over_by(&w, &[2, 3]), vec![1]);
+    }
+
+    #[test]
+    fn one_swap_lets_two_in() {
+        // 1 first; 2 conflicts with 3 and 4; 3 and 4 do not conflict. Greedy by degree could
+        // take 2 only if it had the fewest conflicts; the result must hold 3 and 4.
+        let mut w: Vec<Candidate> = (1..=4).map(|i| cand(i, i, 0)).collect();
+        w[1].apart_from.extend([3, 4]);
+        assert_eq!(select(&w, 0), vec![1, 3, 4]);
     }
 
     fn listed(id: u64, files: &[&str], solo: bool) -> Candidate {
@@ -1253,6 +1370,7 @@ mod tests {
                 apart_from: BTreeSet::new(),
                 predicted_apart: BTreeSet::new(),
                 lane: Lane::Rust,
+                passed_over: 0,
             })
             .collect()
     }

@@ -2,7 +2,7 @@
 
 use super::projects::project_of;
 use super::tasks::forget_red_runs;
-use super::{acting, fail, noted_by, owner_only, pool_err, store_err, who_of, Res};
+use super::{acting, code, fail, noted_by, owner_only, pool_err, store_err, who_of, Res};
 use crate::daemon::{now_ms, Daemon};
 use axum::extract::{Path, Query, State as Shared};
 use axum::http::StatusCode;
@@ -29,6 +29,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/debts/{id}/run", post(debt_run))
         .route("/quarantine", get(quarantine_list).post(quarantine_add))
         .route("/quarantine/remove", post(quarantine_remove))
+        .route("/quarantine/rerun", post(quarantine_rerun))
 }
 
 pub(super) fn debt_json(d: &Daemon, x: &mason_store::DebtRow) -> Value {
@@ -82,6 +83,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "queue_idle_ms": d2.landing().idle_ms(*pid),
                         "collecting_for": d2.landing().collecting(*pid),
                         "update_hold": d2.landing().holds_batch_work(*pid),
+                        "express": crate::testing_pause::express_text(&d2, *pid),
                     })
                 })
                 .collect();
@@ -142,6 +144,38 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 .map(|b| {
                     let (lines, warning, links, ci, shown_step, rounds) =
                         suites.remove(&b.id).unwrap_or_default();
+                    // The repair's live line or result, and the round's rungs (s2959).
+                    let (fix_line, rung_line, fix_results, rungs_json) = {
+                        let data = &d2.cfg.data_dir;
+                        let fixes = crate::fixvisible::results(data, b.id);
+                        let live = if b.finished_at.is_some() {
+                            None
+                        } else {
+                            let now = now_ms();
+                            crate::fixvisible::live(data, &format!("b{}", b.id), now).or_else(
+                                || crate::fixvisible::live(data, &format!("p{}", b.project), now),
+                            )
+                        };
+                        let splits: Vec<(u32, Vec<u64>)> = d2
+                            .store
+                            .batch_splits(b.id)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|r| (r.round as u32, r.tasks))
+                            .collect();
+                        let rungs = crate::fixvisible::rungs(
+                            b.id,
+                            &crate::batch_suite::read(&d2.store, b.id),
+                            &fixes,
+                            &splits,
+                        );
+                        (
+                            crate::fixvisible::fix_line(live.as_ref(), &fixes),
+                            crate::fixvisible::rung_line(&rungs, &fixes),
+                            serde_json::to_value(&fixes).unwrap_or(Value::Null),
+                            serde_json::to_value(&rungs).unwrap_or(Value::Null),
+                        )
+                    };
                     // Land now pressed on a member of a live batch (#2536): shown from the click
                     // until the batch lands or gives the task back.
                     let land_now_at = if b.finished_at.is_none() {
@@ -206,6 +240,8 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "suites": lines,
                         "red_tests": red_tests,
                         "suite_runs": crate::batch_suite::read(&d2.store, b.id),
+                        "fix_line": fix_line, "rung_line": rung_line,
+                        "fix_results": fix_results, "rungs": rungs_json,
                         "splits": splits,
                         "warning": warning,
                         // What a promoting batch is doing about a moving base (#2183).
@@ -399,16 +435,31 @@ pub(crate) fn debt_run_answer(d: &Arc<Daemon>, id: u64) -> Value {
 
 async fn quarantine_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
-    let (rows, ledger, flaky) = d
+    let (rows, ledger, flaky, owed) = d
         .pool
         .run(move || {
             let now = now_ms();
+            let owed: std::collections::BTreeMap<(String, String), u64> = d2
+                .world()
+                .map(|w| {
+                    d2.store
+                        .ledger()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|r| {
+                            crate::attention::owed_landed_at(&w, r)
+                                .map(|at| ((r.suite.clone(), r.test.clone()), at))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             (
                 d2.store.quarantined(now).unwrap_or_default(),
                 d2.store.ledger().unwrap_or_default(),
                 d2.store
                     .flaky_since(now.saturating_sub(7 * 86_400_000))
                     .unwrap_or_default(),
+                owed,
             )
         })
         .await
@@ -420,6 +471,8 @@ async fn quarantine_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
         "ledger": ledger.iter().filter(|r| r.source != "owner").map(|r| json!({
             "suite": r.suite, "test": r.test, "source": r.source, "fix_task": r.fix_task,
             "first_base": r.first_base, "since": r.at, "last_seen_ms": r.last_seen_ms, "note": r.note,
+            "fix_landed": owed.contains_key(&(r.suite.clone(), r.test.clone())),
+            "fix_landed_at": owed.get(&(r.suite.clone(), r.test.clone())),
         })).collect::<Vec<_>>(),
         "candidates": candidates.iter().map(|(s, t)| json!({"suite": s, "test": t})).collect::<Vec<_>>(),
     })))
@@ -457,6 +510,25 @@ async fn quarantine_add(
         .map_err(pool_err)?
         .map_err(store_err)?;
     Ok(Json(json!({"ok": true})))
+}
+
+/// Start the ledger re-runs a project's landed fixes still owe, now (owner only, #2978).
+async fn quarantine_rerun(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = acting(&headers, b["as"].as_str());
+    let project = b["project"].as_str().unwrap_or_default().to_string();
+    let d2 = d.clone();
+    let started = d
+        .pool
+        .run(move || {
+            crate::attention::rerun_owed(&d2, &who, &project).map_err(|(c, m)| fail(code(c), m))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"started": started})))
 }
 
 async fn quarantine_remove(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> Res {

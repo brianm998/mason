@@ -20,12 +20,12 @@ pub(super) fn record_time(who: &Who, suite: &str, phase: &str, ran: &Ran) {
 
 /// Record each test's own time from a finished run, whole or narrowed (s634). Tests whose
 /// output carried no time are left out.
-pub(super) fn record_test_times(who: &Who, suite: &str, results: &Results) {
+pub(super) fn record_test_times(who: &Who, suite: &str, host: &str, results: &Results) {
     let times = results.test_times();
     let _ = who
         .d
         .store
-        .record_test_times(&who.project, suite, &times, now_ms());
+        .record_test_times(&who.project, suite, host, &times, now_ms());
 }
 
 /// Record each test executable's own time from a finished cargo run's log, whole or narrowed
@@ -579,7 +579,7 @@ pub(super) static LEDGER_RERUNS: Mutex<Vec<(usize, u64, u64, bool)>> = Mutex::ne
 pub(super) const LEDGER_RETRY_MS: u64 = 3_600_000;
 
 /// The note [`ledger_run`] leaves on an entry whose fix landed and whose test is still red.
-pub(super) fn reopened_note_of(fix: u64) -> String {
+pub fn reopened_note_of(fix: u64) -> String {
     format!("task #{fix} landed but this test is still red")
 }
 
@@ -646,6 +646,25 @@ pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> 
             .retain(|r| !(r.0 == me && r.1 == task.0));
     }
     started
+}
+
+/// Start now the re-runs a landed fix of `project` still owes, running or tried within the hour
+/// or not (`mason quarantine rerun`, #2978). The fix tasks whose re-run was started.
+pub fn rerun_owed_for(d: &Arc<Daemon>, project: &str) -> Vec<u64> {
+    let Ok(w) = d.world() else { return vec![] };
+    let mut seen = std::collections::BTreeSet::new();
+    owed_reruns(d)
+        .into_iter()
+        .map(|(n, ..)| n)
+        .filter(|n| {
+            w.tasks
+                .get(&TaskId(*n))
+                .and_then(|t| d.project(t.project))
+                .is_some_and(|p| p.id == project)
+        })
+        .filter(|n| seen.insert(*n))
+        .filter(|n| start_ledger_rerun(d, TaskId(*n), true))
+        .collect()
 }
 
 /// Start every owed ledger re-run that is not running. Called from the sweep, so a daemon that
@@ -1037,16 +1056,27 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
             s.shards = s.shards.min(debt_units.max(1));
             s
         });
+    // While the project is frozen, a re-run that would lift it goes in the landing band, oldest
+    // entry first (#2978).
+    let frozen = d
+        .world()
+        .is_ok_and(|w| crate::attention::project_frozen(d, &w, &p.id, now_ms()));
+    let at = if frozen {
+        rows.iter().map(|r| r.at).min().unwrap_or_else(now_ms)
+    } else {
+        now_ms()
+    };
     let _lease = hold_for_debt(
         d,
         &def,
         &p.id,
         task,
         task.0,
-        now_ms(),
+        at,
         first.as_ref(),
         debt_units,
         &format!("debt ledger re-run for #{}", task.0),
+        frozen,
         &|| !d.is_shutting_down(),
     )?;
     // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).

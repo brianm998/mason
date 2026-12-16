@@ -44,6 +44,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "narrow_never",
     "narrow_packages",
     "keep_on_skip",
+    "compile_only",
     "selects",
     "narrow_smoke",
     "narrow_map",
@@ -321,6 +322,10 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                     Some(b) => s.keep_on_skip = b,
                     None => out.push(Problem::new(&path, "must be true or false")),
                 },
+                "compile_only" => match v.as_bool() {
+                    Some(b) => s.compile_only = b,
+                    None => out.push(Problem::new(&path, "must be true or false")),
+                },
                 "selects" => match v.as_str() {
                     Some("change") => s.selects_by_change = true,
                     _ => out.push(Problem::new(&path, "must be \"change\"")),
@@ -398,6 +403,22 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                 "needs `shard_command`, what each runner runs for its share of the tests (it reads \
                  `.mason/run.json` and `MASON_SHARD`, as scripts/test-shard.py does)",
             ));
+        }
+        if s.compile_only {
+            // A compile-only suite runs no test, so nothing it prints may be a test result.
+            let reads_tests = s.pass_regex.as_deref().is_some_and(|r| {
+                let r = r.to_ascii_lowercase();
+                r.contains("test") || r.contains("ok$")
+            }) || (matches!(s.parser, ParserKind::Xctest | ParserKind::Junit)
+                && s.plugin_parser.is_none()
+                && s.min_tests > 0);
+            if reads_tests {
+                out.push(Problem::new(
+                    format!("{base}.compile_only"),
+                    "a compile-only suite runs no test: its `pass_regex` must not read test results \
+                     and its `min_tests` must be 0 for a test parser; leave `compile_only` out for a suite that tests",
+                ));
+            }
         }
         s.narrow = narrow(&base, nw, never, smoke, out);
         if s.narrow_packages && s.dev_command.is_none() {
