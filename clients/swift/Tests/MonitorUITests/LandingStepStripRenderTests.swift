@@ -54,10 +54,12 @@ final class LandingStepStripRenderTests: XCTestCase {
         XCTAssertLessThanOrEqual(r.cgImage?.height ?? 0, 1)
     }
 
-    func testHomeSummaryColourForStuckBatch() {
+    func testHomeSummaryColourForStuckBatch() throws {
         var card = Mason_V1_ProjectLanding()
         card.project = "mason"; card.batches = [stuck()]
-        let p = LandingPreview(cards: [card]).projects[0]
+        card.items = [.with { $0.task = 1; $0.key = "#1"; $0.project = "mason"; $0.status = "in_batch"; $0.batch = 9 }]
+        let preview = LandingPreview(cards: [card])
+        let p = try XCTUnwrap(preview.projects.first)
         XCTAssertEqual(p.batchSeverities, ["stuck"])
         XCTAssertEqual(p.batches.first?.steps.count, 7)
     }
