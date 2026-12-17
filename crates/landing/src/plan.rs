@@ -59,7 +59,7 @@ pub fn lane_of<'a>(selected: impl IntoIterator<Item = Option<&'a [String]>>) -> 
 }
 
 /// A task waiting to land.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Candidate {
     pub id: u64,
     /// Smaller lands first (priority, then age).
@@ -74,6 +74,9 @@ pub struct Candidate {
     pub predicted_apart: BTreeSet<u64>,
     /// The lane it lands in.
     pub lane: Lane,
+    /// Its own test step was skipped (an open debt on it): it meets its tests for the first
+    /// time in landing, so it never shares a batch and a red blames it directly (#3011).
+    pub untested: bool,
     /// How many batches formed without it because it conflicted with a task they took (#2824).
     pub passed_over: u32,
     /// Hard to merge (#3052): predicted to conflict with the base or with two or more waiting
@@ -357,7 +360,9 @@ pub fn apart_kind(a: &Candidate, b: &Candidate) -> Option<KeptApartKind> {
 /// Must these two not share a batch? Yes when a merge of them needed a conflict resolved, or
 /// they change the same behaviour (see [`Footprint::same_behaviour`]).
 fn apart(a: &Candidate, b: &Candidate) -> bool {
-    a.apart_from.contains(&b.id)
+    a.untested
+        || b.untested
+        || a.apart_from.contains(&b.id)
         || b.apart_from.contains(&a.id)
         || a.predicted_apart.contains(&b.id)
         || b.predicted_apart.contains(&a.id)
@@ -627,6 +632,16 @@ pub fn plan_groups_d(
         out[i].kept_apart = kept;
     }
     out
+}
+
+/// The running batches that still hold their lane: those not (`true`) in the red search. A red
+/// batch in its ladder or split leaves the line, so the next batch may form beside it.
+pub fn holding_lane(running: &[(Footprint, bool)]) -> Vec<Footprint> {
+    running
+        .iter()
+        .filter(|(_, searching)| !searching)
+        .map(|(f, _)| f.clone())
+        .collect()
 }
 
 /// What keeps a batch from running beside the running ones.
@@ -1504,6 +1519,7 @@ mod tests {
             lane: Lane::Rust,
             passed_over: 0,
             difficult: false,
+            ..Default::default()
         }
     }
 
@@ -1654,6 +1670,31 @@ mod tests {
         assert_eq!(select(&w, 0, 3), vec![1, 3]);
     }
 
+    fn untested(id: u64, rank: u64) -> Candidate {
+        Candidate {
+            untested: true,
+            ..cand(id, rank, 0)
+        }
+    }
+
+    #[test]
+    fn select_puts_an_untested_task_in_a_batch_of_its_own() {
+        let w = [untested(1, 1), cand(2, 2, 0), cand(3, 3, 0)];
+        assert_eq!(select(&w, 0, 3), vec![1]);
+    }
+
+    #[test]
+    fn select_skips_an_untested_task_behind_a_tested_one_and_takes_the_rest() {
+        let w = [cand(1, 1, 0), untested(2, 2), cand(3, 3, 0), untested(4, 4)];
+        assert_eq!(select(&w, 0, 3), vec![1, 3]);
+    }
+
+    #[test]
+    fn an_untested_first_task_still_drains_the_queue() {
+        let w = [untested(1, 1), untested(2, 2), cand(3, 3, 0)];
+        assert_eq!(batches(&w), vec![vec![1], vec![2], vec![3]]);
+    }
+
     fn laned(id: u64, lane: Lane) -> Candidate {
         Candidate {
             lane,
@@ -1764,6 +1805,21 @@ mod tests {
     }
 
     #[test]
+    fn a_red_batch_does_not_hold_its_lane() {
+        let fp = Footprint {
+            files: ["a".to_string()].into(),
+            suites: ["cargo-workspace".to_string()].into(),
+            lane: Lane::Rust,
+            ..Default::default()
+        };
+        let held = holding_lane(&[(fp.clone(), false)]);
+        assert!(!may_run_alongside(&held, &fp, 1));
+        let red = holding_lane(&[(fp.clone(), true)]);
+        assert!(red.is_empty());
+        assert!(may_run_alongside(&red, &fp, 1));
+    }
+
+    #[test]
     fn lane_of_follows_the_cargo_suites_of_what_is_left() {
         let sw = vec!["swift-clients".to_string(), "guards".to_string()];
         let cargo = vec!["cargo-workspace".to_string()];
@@ -1802,6 +1858,7 @@ mod tests {
                 lane: Lane::Rust,
                 passed_over: 0,
                 difficult: false,
+                ..Default::default()
             })
             .collect()
     }

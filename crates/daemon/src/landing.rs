@@ -314,6 +314,9 @@ struct State {
     waiting: HashMap<ProjectId, Vec<Wait>>,
     verdicts: HashMap<TaskId, Verdict>,
     running: HashMap<ProjectId, Vec<Running>>,
+    /// Batches (by their link's address) that went red and are being searched (rerun, fix,
+    /// blame, split): they no longer hold their lane, so the next batch may form beside them.
+    searching: HashSet<usize>,
     coordinators: HashSet<ProjectId>,
     /// Tasks in a running batch that have not been given a verdict yet: what a batch that
     /// panics owes an answer to.
@@ -2947,12 +2950,18 @@ pub fn wait_reasons(normal: &[Candidate]) -> Vec<QueueWait> {
                 && c.predicted_apart.contains(&earlier)
                 && !c.apart_from.contains(&earlier)
         });
+        let untested = normal.iter().any(|c| c.id == later && c.untested);
         let kind = if predicted {
             plan::KeptApartKind::Predicted
         } else {
             plan::KeptApartKind::Resolved
         };
         let text = kind.phrase(earlier);
+        let text = if untested {
+            "landing alone: its test step was skipped".to_string()
+        } else {
+            text
+        };
         out.push(QueueWait {
             task: later,
             behind: earlier,
@@ -3243,6 +3252,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             apart_from: apart_of(d, pid, w.task.0),
             predicted_apart: predicted_of(d, pid, w.task.0),
             lane: w.footprint.lane,
+            untested: untested_debt(d, pid, w.task).is_some(),
             passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
         });
@@ -3382,6 +3392,17 @@ fn shifts_everything(f: &str) -> bool {
     )
 }
 
+/// The open debt that skips the task's own test step, if it has one: such a task has not been
+/// tested, so it lands in a batch of its own (#3011).
+fn untested_debt(d: &Daemon, pid: ProjectId, task: TaskId) -> Option<u64> {
+    let def = d.current_def(pid);
+    let step = def
+        .steps
+        .iter()
+        .find(|s| s.kind == mason_definition::StepType::Test)?;
+    crate::suites::skip_for(d, task, "", &step.name)
+}
+
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
 /// head sits on the base's current tip, or the base moved only in files the task does not touch
 /// (and none that shifts every build). `Err` says why not, and the task goes through the batch
@@ -3394,6 +3415,9 @@ fn qualifies_alone(
 ) -> Result<(), String> {
     if cfg.verify != config::Verify::After {
         return Err("verify is \"before\"".into());
+    }
+    if let Some(debt) = untested_debt(d, pid, w.task) {
+        return Err(format!("its test step was skipped (debt #{debt})"));
     }
     if cfg.mode != config::Mode::Direct {
         return Err("only the direct mode lands alone".into());
@@ -3675,6 +3699,7 @@ fn form_and_start(
                     apart_from: apart_of(d, pid, w.task.0),
                     predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
+                    untested: untested_debt(d, pid, w.task).is_some(),
                     passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                 });
@@ -3735,13 +3760,23 @@ fn form_and_start(
                 let fp = members
                     .iter()
                     .fold(Footprint::default(), |a, w| a.union(&w.footprint));
-                let running: Vec<Footprint> = d
-                    .landing
-                    .lock()
-                    .running
+                let running: Vec<Footprint> = {
+                    let g = d.landing.lock();
+                    let searching = &g.searching;
+                    g.running
                     .get(&pid)
-                    .map(|v| v.iter().map(|r| r.footprint.clone()).collect())
-                    .unwrap_or_default();
+                    .map(|v| {
+                        let all: Vec<(Footprint, bool)> = v
+                            .iter()
+                            .map(|r| (
+                                r.footprint.clone(),
+                                searching.contains(&(Arc::as_ptr(&r.link) as usize)),
+                            ))
+                            .collect();
+                        plan::holding_lane(&all)
+                    })
+                    .unwrap_or_default()
+                };
                 let ahead = if plan::may_run_alongside(&running, &fp, cfg.parallel) {
                     None
                 } else {
@@ -4061,10 +4096,13 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         // Whatever is stacked on it hears that it ended.
         self.link.end();
-        if let Some(r) = self.d.landing.lock().running.get_mut(&self.pid) {
+        let mut g = self.d.landing.lock();
+        g.searching.remove(&(Arc::as_ptr(&self.link) as usize));
+        if let Some(r) = g.running.get_mut(&self.pid) {
             // By link: a slot given back early may already be another batch's.
             r.retain(|x| !Arc::ptr_eq(&x.link, &self.link));
         }
+        drop(g);
         self.d.landing.wake();
         self.d.poke();
     }
@@ -5923,6 +5961,15 @@ impl Runner {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             };
+            if !vr.green
+                && d.landing
+                    .lock()
+                    .searching
+                    .insert(Arc::as_ptr(&self.link) as usize)
+            {
+                // Red: the batch leaves the line while it is searched, so the next one forms.
+                d.landing.wake();
+            }
             // -- a stacked batch's result waits for the batch ahead
             if let Some(s) = &stack {
                 if !vr.green {
@@ -16568,6 +16615,7 @@ mod tests {
             apart_from: Default::default(),
             predicted_apart: Default::default(),
             lane: plan::Lane::Rust,
+            untested: false,
             passed_over: 0,
             difficult: false,
         };
@@ -17189,6 +17237,7 @@ mod tests {
             apart_from: Default::default(),
             predicted_apart: Default::default(),
             lane: Default::default(),
+            untested: false,
             passed_over: 0,
             difficult: false,
         };
