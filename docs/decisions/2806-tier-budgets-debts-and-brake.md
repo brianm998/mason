@@ -13,7 +13,7 @@ Decision 1667's budget is per tier of the change, makes the deferred tests a deb
    `{ c2 = "5m", c3 = "2m" }`; any other key is an error. The table budgets only the map's impact
    picks of a C2-only or C3-only change, in a task's test step. Tests in files the change edits, the
    unit tests of changed files, the smoke set, and tests the map cannot vouch for (unknown, stale,
-   never measured) always run. `cargo-workspace` sets `c2 = "5m"`, `c3 = "2m"`.
+   never measured) always run. `cargo-workspace` should set `c2 = "5m"`, `c3 = "2m"` and the brake; the definition check runs the deployed parser, which rejects the table form, so that edit follows once this lands (as for 1667).
 3. **Debts.** The picks a tier budget defers become one open debt per task of scope
    `tests:list:<hash of the names>`; the names are in `deferred-tests.txt` in the task directory.
    The debt is paid by a green full test (the nightly or a whole batch) of a commit that holds the
@@ -38,7 +38,7 @@ where a miss costs most, are not budgeted.
 ## Trust
 
 Edits `crates/daemon/src/suites/narrow.rs`, `suites/debts.rs`, `crates/testing/src/model.rs`,
-`.mason/mason.toml`: the owner approves.
+the owner approves.
 
 ## Not verified
 

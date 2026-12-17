@@ -65,13 +65,6 @@ ci_jobs = ["test (ubuntu-latest, *)"]
 # The whole suite takes 22-35 min (landing.toml) and the 1800 s default killed it at 30 on a busy
 # machine, seven times in b387-b418 (s702, decision 0695). The per-task narrowed runs are far
 # shorter and are not affected in practice; a run that hangs still ends here.
-# Tier budgets (decision 2806, amending 1667): the map's impact picks of a change whose paths are
-# all C2 or C3 (.mason/tiers.toml) run only up to this much recorded time; the rest is owed as a
-# `tests:list` debt that a whole batch or the nightly pays. A change with any C0 or C1 path is
-# never budgeted. The brake turns every budget off while the backstop is stale; the debts ceiling
-# of 60 is a first guess, not measured (see docs/stages/s3053.md).
-impact_budget = { c2 = "5m", c3 = "2m" }
-impact_brake = { map_age = "24h", stale_pct = 20, no_green = "36h", debts = 60 }
 timeout = "60m"
 build ="{project_test} --no-run"
 # Per-test times (s634, decision 0627): libtest's `--report-time` ends each result line in
