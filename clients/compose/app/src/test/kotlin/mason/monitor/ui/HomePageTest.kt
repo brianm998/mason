@@ -15,6 +15,8 @@ import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import mason.monitor.MonitorModel
 import mason.monitor.Page
+import mason.monitor.TaskCardGrid
+import mason.monitor.TaskCardSize
 import mason.v1.*
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -25,12 +27,13 @@ import kotlin.test.assertTrue
 class HomePageTest {
     private val theme = Theme(dark = false, scale = 1.0)
 
-    private fun model(questions: Int = 0) = MonitorModel().apply {
+    private fun model(questions: Int = 0, developingRows: Int = 0) = MonitorModel().apply {
         connected = true
         home = HomeView(
             status = "Working",
             stages = listOf(SidebarSection(state = "queued", title = "Queued"),
-                SidebarSection(state = "developing", title = "Developing")),
+                SidebarSection(state = "developing", title = "Developing",
+                    rows = (0 until developingRows).map { TaskRow(id = 100L + it, key = "#${100 + it}", project = "web", title = "Developing task $it", state = "developing") })),
             attention = (1..questions).map { id ->
                 AttentionItem(task = TaskRow(id = id.toLong(), project = "web", key = "#$id"),
                     card = DecisionCard(ask = "Which path?", options = listOf(CardOption(label = "Option A"))))
@@ -88,5 +91,38 @@ class HomePageTest {
         assertEquals(Page.Landing, model.page)
         onNodeWithText("web").assertIsDisplayed()
         assertNull(model.landingFocus)
+    }
+
+    @Test fun homeStagesRenderTaskCards() = runComposeUiTest {
+        val model = model(developingRows = 2)
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { MainPane(model) } }
+        onNodeWithTag("home:stage-card:developing:100").assertExists()
+        onNodeWithTag("home:stage-card:developing:101").assertExists()
+        onNodeWithTag("home:stage:developing:toggle").assertExists()
+        onNodeWithTag("home:cards:developing:bigger").assertExists()
+    }
+
+    @Test fun foldedHomeStageHidesCardsAndSizeButtons() = runComposeUiTest {
+        val model = model(developingRows = 2)
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { MainPane(model) } }
+        onNodeWithTag("home:stage:developing:toggle").performClick()
+        onNodeWithTag("home:stage-card:developing:100").assertDoesNotExist()
+        onNodeWithTag("home:cards:developing:smaller").assertDoesNotExist()
+        onNodeWithTag("home:cards:developing:bigger").assertDoesNotExist()
+        onNodeWithTag("section-open:Developing").assertExists()
+        assertTrue(!model.isHomeSectionExpanded("developing"))
+        onNodeWithTag("home:stage:developing:toggle").performClick()
+        onNodeWithTag("home:stage-card:developing:100").assertExists()
+    }
+
+    @Test fun homeStageSizeButtonsStepThatStageOnly() = runComposeUiTest {
+        val model = model(developingRows = 1)
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { MainPane(model) } }
+        val before = onNodeWithTag("home:stage-card:developing:100").fetchSemanticsNode().size.width
+        onNodeWithTag("home:cards:developing:bigger").performClick()
+        assertTrue(onNodeWithTag("home:stage-card:developing:100").fetchSemanticsNode().size.width > before)
+        assertEquals(TaskCardSize.S.stepped(1), model.taskCardSize(TaskCardGrid.homeView("developing"), fallback = TaskCardGrid.HOME_DEFAULT))
+        assertEquals(TaskCardSize.M, model.taskCardSize(TaskCardGrid.sectionView("developing"), fallback = TaskCardGrid.SECTION_DEFAULT))
+        assertEquals(TaskCardSize.S, model.taskCardSize(TaskCardGrid.homeView("testing"), fallback = TaskCardGrid.HOME_DEFAULT))
     }
 }

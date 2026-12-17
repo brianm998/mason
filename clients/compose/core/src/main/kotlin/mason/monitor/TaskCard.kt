@@ -85,7 +85,15 @@ data class TaskCardContent(
     val countText: String = "",
     /** The GitHub chips of a task waiting on GitHub (`active_github`); empty from an older daemon. */
     val github: List<GithubLink> = emptyList(),
+    /** What the task waits on (`TaskRow.waiting_on`): `landing`, `resource`, `other` or "". */
+    val waitingOn: String = "",
 ) {
+    /** Whether the card is drawn faded (#3057). */
+    val isWaiting: Boolean get() = waitingOn.isNotEmpty()
+
+    /** "waiting: for another task to land", "waiting: for a resource", "waiting" or "". */
+    val waitingPhrase: String get() = CardFade.phrase(waitingOn)
+
     /** "12 min, usually 15 to 20 min" at daemon time [now]; null when nothing is known. */
     fun timeText(now: Long): String? {
         if (stateSinceMs == 0L && inStateMs == 0L && typical.isEmpty()) return null
@@ -133,6 +141,7 @@ data class TaskCardContent(
             proposal = r.proposal, testImmune = r.test_immune, diagnosis = r.diagnosis,
             badge = r.badge,
             github = GithubLinks.chips(r),
+            waitingOn = r.waiting_on,
         )
 
         /** From a graph node: its `row` when the daemon sent one, else its own fields. */

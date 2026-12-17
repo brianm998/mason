@@ -46,3 +46,19 @@ final class LandingBatchPageTests: XCTestCase {
         XCTAssertEqual(model.page, .landingBatch(42))
     }
 }
+
+/// #2772: the red tests and suite runs sections, drawn offscreen.
+@MainActor
+final class LandingExplainSnapshotTests: XCTestCase {
+    func testSectionsRender() throws {
+        let theme = Theme(dark: false, scale: 1)
+        let t: Mason_V1_RedTest = .with { $0.suite = "cargo"; $0.name = "a::b"; $0.rerun = "reproduced"; $0.base = "green"; $0.outcome = "parked"; $0.parkedTasks = [7]; $0.firstFailureLine = "assertion failed" }
+        let run: Mason_V1_BatchSuiteRun = .with { $0.suite = "cargo"; $0.scope = "narrowed 420 of ~5,089"; $0.segments = [.with { $0.phase = "run"; $0.durationMs = 1000 }] }
+        let view = VStack { LandingRedTestsSection(tests: [t]); LandingSuiteRunsSection(runs: [run]) }
+            .environment(\.theme, theme).frame(width: 520)
+        let r = ImageRenderer(content: view)
+        r.scale = 1
+        let cg = try XCTUnwrap(r.cgImage)
+        XCTAssertGreaterThan(cg.height, 60)
+    }
+}
