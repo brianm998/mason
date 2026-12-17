@@ -392,6 +392,8 @@ struct State {
     /// Pairs of tasks whose merge needed a conflict resolved: they never share a batch while
     /// both wait (#2493). Dropped when a task leaves the queue.
     apart: HashMap<ProjectId, Vec<(u64, u64)>>,
+    /// Tasks whose conflict a resolver resolved while assembling a batch (#3025): iffy.
+    resolved: HashSet<u64>,
     /// Where each forming batch's assembly stands (task 2818): the words and when it last moved.
     forming: HashMap<u64, (String, u64)>,
     /// Predicted conflicts of the waiting tasks, by trial merge in the background (#2822).
@@ -3002,6 +3004,7 @@ fn semantic_base_of(d: &Daemon, pid: ProjectId, task: u64) -> Vec<String> {
 /// from the tasks merged before it in that batch (`order`), so the pair is never one batch again.
 fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
     let mut g = d.landing.lock();
+    g.resolved.extend(resolved.iter().copied());
     let v = g.apart.entry(pid).or_default();
     for r in resolved {
         for e in order.iter().take_while(|t| *t != r) {
@@ -3040,13 +3043,23 @@ pub fn wait_reasons(normal: &[Candidate]) -> Vec<QueueWait> {
                 && !c.apart_from.contains(&earlier)
         });
         let untested = normal.iter().any(|c| c.id == later && c.untested);
-        let kind = if predicted {
+        let risk_kind = match (
+            normal.iter().find(|c| c.id == later),
+            normal.iter().find(|c| c.id == earlier),
+        ) {
+            (Some(a), Some(b)) => plan::apart_kind(a, b)
+                .filter(|k| matches!(k, plan::KeptApartKind::Iffy | plan::KeptApartKind::Alone)),
+            _ => None,
+        };
+        let kind = if let Some(k) = risk_kind {
+            k
+        } else if predicted {
             plan::KeptApartKind::Predicted
         } else {
             plan::KeptApartKind::Resolved
         };
         let text = kind.phrase(earlier);
-        let text = if untested {
+        let text = if untested || risk_kind == Some(plan::KeptApartKind::Alone) {
             "landing alone: its test step was skipped".to_string()
         } else {
             text
@@ -3344,6 +3357,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             untested: untested_debt(d, pid, w.task).is_some(),
             passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
+            risk: risk_of(d, pid, w.task, &w.footprint.files),
         });
     }
     Some((normal, cfg))
@@ -3479,6 +3493,41 @@ fn shifts_everything(f: &str) -> bool {
         name,
         "Cargo.toml" | "Cargo.lock" | "build.rs" | "rust-toolchain.toml"
     )
+}
+
+/// Whether a change to `files` touches the landing code itself (#3025).
+pub fn touches_landing(files: &std::collections::BTreeSet<String>) -> bool {
+    files.iter().any(|f| {
+        f.starts_with("crates/landing/")
+            || f == "crates/daemon/src/landing.rs"
+            || f.starts_with("crates/daemon/src/suites")
+    })
+}
+
+/// The task's risk class (#3025): never when its test step was skipped (#3011's check), iffy when
+/// a batch sent it back before, a resolver resolved its conflict, or it changes the landing code.
+pub fn risk_of(
+    d: &Daemon,
+    pid: ProjectId,
+    task: TaskId,
+    files: &std::collections::BTreeSet<String>,
+) -> plan::Risk {
+    if untested_debt(d, pid, task).is_some() {
+        return plan::Risk::Never;
+    }
+    let id = task.0.to_string();
+    let sent_back = d
+        .project(pid)
+        .and_then(|p| d.store.batches(Some(&p.id), 200).ok())
+        .is_some_and(|rows| {
+            rows.iter()
+                .any(|b| b.parked.split(',').any(|t| t == id))
+        });
+    if sent_back || d.landing.lock().resolved.contains(&task.0) || touches_landing(files) {
+        plan::Risk::Iffy
+    } else {
+        plan::Risk::Maybe
+    }
 }
 
 /// The open debt that skips the task's own test step, if it has one: such a task has not been
@@ -3791,6 +3840,7 @@ fn form_and_start(
                     untested: untested_debt(d, pid, w.task).is_some(),
                     passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
+                    risk: risk_of(d, pid, w.task, &w.footprint.files),
                 });
             }
         }
@@ -16925,6 +16975,7 @@ mod tests {
             untested: false,
             passed_over: 0,
             difficult: false,
+            risk: Default::default(),
         };
         let first = c(1, &["a.rs"]);
         let mut predicted = c(2, &["b.rs"]);
@@ -17547,6 +17598,7 @@ mod tests {
             untested: false,
             passed_over: 0,
             difficult: false,
+            risk: Default::default(),
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
