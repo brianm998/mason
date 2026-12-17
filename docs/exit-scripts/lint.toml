@@ -68,7 +68,8 @@ reason = "the self-guard test checks the textconv diff driver is neutralised"
 [[row]]
 id = "landing_window_10m"
 glob = ".mason/landing.toml"
-must_contain = 'window   = "10m"'
+must_contain = '(?m)^window   = "10m"'
+regex = true
 reason = "the landing window is 10 minutes"
 
 [[row]]
