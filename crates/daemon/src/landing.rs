@@ -2953,10 +2953,11 @@ pub fn wait_reasons(normal: &[Candidate]) -> Vec<QueueWait> {
         } else {
             plan::KeptApartKind::Resolved
         };
+        let text = kind.phrase(earlier);
         let text = if untested {
             "landing alone: its test step was skipped".to_string()
         } else {
-            kind.phrase(earlier)
+            text
         };
         out.push(QueueWait {
             task: later,
