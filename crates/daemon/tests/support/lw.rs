@@ -147,6 +147,13 @@ pub fn world_collecting(landing_toml: &str) -> W {
     world_full_window(landing_toml, &none, &[], "true", false, false, None)
 }
 
+/// `world_collecting` with a `test` step in the definition, for a task whose test step can be
+/// skipped.
+pub fn world_collecting_tested(landing_toml: &str) -> W {
+    let none = |_: &Scratch| String::new();
+    world_full_window(landing_toml, &none, &[], "true", true, false, None)
+}
+
 fn world_full_window(
     landing_toml: &str,
     extra: &dyn Fn(&Scratch) -> String,
