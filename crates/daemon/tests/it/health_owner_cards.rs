@@ -64,7 +64,7 @@ fn the_health_prompt_lists_a_pending_diagnosis_as_already_with_the_owner() {
         .iter()
         .find(|f| f.key == "failures:pending-diagnosis")
         .expect("the finding exists");
-    let p = health::prompt(&d, &findings, &[f.clone()], now);
+    let p = health::prompt(&d, &findings, std::slice::from_ref(f), now);
     let (head, rest) = p
         .split_once("# Already with the owner; do not ask about these")
         .expect("a section for owner-carded findings");
