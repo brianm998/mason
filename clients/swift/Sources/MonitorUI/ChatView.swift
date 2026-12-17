@@ -431,7 +431,7 @@ struct ChatBubble: View, Equatable {
     let model: MonitorModel
     let text: String
     let owner: Bool
-    let cache: ChatMarkdownCache
+    nonisolated(unsafe) let cache: ChatMarkdownCache
     let messageID: UInt64?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
