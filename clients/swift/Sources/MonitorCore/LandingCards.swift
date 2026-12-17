@@ -126,9 +126,11 @@ public enum LandingCards {
     /// The accessory line under a card: its standing in the batch, or its place in the queue and
     /// why. Empty when the item says neither.
     public static func extras(_ i: Mason_V1_TaskLanding) -> String {
-        if i.status == "in_batch" { return i.standing }
-        if i.position > 0 { return i.why.isEmpty ? "queued #\(i.position)" : "queued #\(i.position), \(i.why)" }
-        return i.why
+        // #2660: the landing step the daemon names ("lint", "queued"), unless it only repeats "queued".
+        let step = i.stepName.isEmpty || i.stepName.lowercased() == "queued" ? "" : "\(i.stepName) · "
+        if i.status == "in_batch" { return i.standing.isEmpty ? i.stepName : "\(step)\(i.standing)" }
+        if i.position > 0 { return step + (i.why.isEmpty ? "queued #\(i.position)" : "queued #\(i.position), \(i.why)") }
+        return step + i.why
     }
 
     // MARK: planned groups

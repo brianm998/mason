@@ -53,11 +53,17 @@ import mason.v1.ProgressCell
 import mason.v1.TaskGraphView
 
 /** A card's colour by status: running green, waiting amber, problem red, done the muted neutral. */
-internal fun Theme.graph(tone: GraphTone): Color = when (tone) {
-    GraphTone.Running -> ok
-    GraphTone.Waiting -> slow
-    GraphTone.Problem -> attention
-    GraphTone.Done -> muted
+internal fun Theme.graph(tone: GraphTone, waiting: Boolean = false): Color {
+    val c = when (tone) {
+        GraphTone.Running -> ok
+        GraphTone.Waiting -> slow
+        GraphTone.Problem -> attention
+        GraphTone.Done -> muted
+    }
+    if (!waiting) return c
+    // A waiting card keeps the hue and the lightness at 45% of the saturation (#3057).
+    val (r, g, b) = CardFade.fade(c.red.toDouble(), c.green.toDouble(), c.blue.toDouble(), true)
+    return Color(r.toFloat(), g.toFloat(), b.toFloat(), c.alpha)
 }
 
 private fun Theme.edgeColor() = text.copy(alpha = 0.55f)
@@ -78,7 +84,11 @@ internal fun TaskGraphEdges(graph: TaskGraphView, geometry: TaskGraphGeometry, m
                 else lineTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
             }
             drawPath(line, color, style = Stroke(width = 1.5f * d,
-                    pathEffect = if (e.isHold) PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d)) else null))
+                    pathEffect = when {
+                        e.isHold -> PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d))
+                        e.isWait -> PathEffect.dashPathEffect(floatArrayOf(1.5f * d, 3.5f * d))
+                        else -> null
+                    }))
             val head = Path().apply {
                 moveTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                 lineTo(e.wingA.x.toFloat() * d, e.wingA.y.toFloat() * d)
@@ -112,6 +122,9 @@ internal fun GraphNodePanel(node: GraphNode, openNeed: (Long) -> Unit, modifier:
         Text(GraphTone.of(node.status).word, style = theme.small(FontWeight.SemiBold, theme.graph(GraphTone.of(node.status))),
             modifier = Modifier.testTag("graph:panel:status"))
         if (node.status_text.isNotEmpty()) Text(node.status_text, style = theme.small(color = theme.text), modifier = Modifier.testTag("graph:panel:status-text"))
+        CardFade.phrase(node.row?.waiting_on ?: "").takeIf { it.isNotEmpty() }?.let {
+            Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("graph:panel:waiting"))
+        }
         val run = if (node.state in GraphProgress.FINISHED) null else cells.running
         if (run != null) {
             val now = if (model != null) rememberDaemonNow(model) else System.currentTimeMillis()
@@ -226,7 +239,12 @@ internal fun TaskGraphHeadingCells(graph: TaskGraphView, g: TaskGraphGeometry, m
     }
 }
 
-/** The priority labels of the bands at their canvas positions; [background] puts the page colour behind each. */
+/** The label of a board group, as the Swift monitor words it: a pool says it has no dependencies; a cluster over several projects lists them. */
+internal fun groupTitle(g: mason.v1.GraphGroup): String =
+    if (g.kind == "pool") "No dependencies · ${g.label}"
+    else if (g.projects.size > 1) "${g.label}\n${g.projects.joinToString(", ")}" else g.label
+
+/** The priority labels of the bands and the board layout's group labels at their canvas positions; [background] puts the page colour behind each. */
 @Composable
 internal fun TaskGraphBandCells(graph: TaskGraphView, g: TaskGraphGeometry, background: Boolean = false) {
     val theme = LocalTheme.current
@@ -236,6 +254,13 @@ internal fun TaskGraphBandCells(graph: TaskGraphView, g: TaskGraphGeometry, back
             Text("${b.priority.replaceFirstChar { it.uppercase() }} ${b.count}", style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = 1,
                 modifier = Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).let { if (background) it.background(theme.background) else it }
                     .testTag("graph:band:${b.priority}"))
+        }
+        // The board layout has no bands: its group labels share their edge.
+        graph.groups.forEachIndexed { i, grp ->
+            val r = g.groupLabelRect(grp)
+            Text(groupTitle(grp), style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = if (g.vertical) 3 else 6, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.offset(r.minX.dp, r.minY.dp).size(r.width.dp, r.height.dp).let { if (background) it.background(theme.background) else it }
+                    .testTag("graph:group:$i"))
         }
     }
 }
@@ -268,7 +293,7 @@ internal fun TaskGraphPinnedLayers(
     val theme = LocalTheme.current
     val g = remember(graph, size, vertical, theme.scale) { TaskGraphGeometry.of(graph, 1.0, vertical, theme.scale, size) }
     Box(Modifier.fillMaxSize().clipToBounds()) {
-        if (graph.bands.isNotEmpty()) {
+        if (graph.bands.isNotEmpty() || graph.groups.isNotEmpty()) {
             val s = g.pinnedShift(scrollX, scrollY, headings = false)
             if (vertical) PinnedStrip(false, g.bandStripExtent, s.x, s.y, "graph:pinned-bands") { TaskGraphBandCells(graph, g) }
             else Box(Modifier.testTag("graph:pinned-bands").wrapContentSize(Alignment.TopStart, unbounded = true).offset(s.x.dp, s.y.dp)) {
@@ -304,6 +329,12 @@ internal fun TaskGraphCanvas(
                 Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border))
             }
         }
+        graph.groups.forEachIndexed { i, grp ->
+            if (i > 0) {
+                val rule = g.groupRule(grp)
+                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border).testTag("graph:group-rule:$i"))
+            }
+        }
         graph.bands.forEachIndexed { i, b ->
             if (i > 0) {
                 val rule = g.bandRule(b)
@@ -331,12 +362,34 @@ internal fun RotateIcon(color: Color, modifier: Modifier = Modifier) {
     }
 }
 
+/** The Auto / Timeline / Board picker (#2757): a menu button; a choice is kept and sent as `Subscribe.graph_layout`. */
+@Composable
+internal fun GraphLayoutPicker(model: MonitorModel) {
+    val theme = LocalTheme.current
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Link("Layout: ${model.graphLayout.title}", modifier = Modifier.padding(horizontal = 8.dp).testTag("graph:layout").semantics {
+            contentDescription = "Graph layout: Auto, Timeline or Board"
+        }) { open = true }
+        androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            for (c in GraphLayoutChoice.values()) {
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Text(c.title, style = theme.small(color = theme.text)) },
+                    onClick = { model.pickGraphLayout(c); open = false },
+                    modifier = Modifier.testTag("graph:layout:${c.wire}"),
+                )
+            }
+        }
+    }
+}
+
 /** The size and orientation controls, in the page's upper right, outside the scroll area. */
 @Composable
 internal fun GraphControls(model: MonitorModel) {
     val theme = LocalTheme.current
     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         TaskCardSizeControls(model, "graph", MonitorModel.KEY_GRAPH_SCALE, "graph")
+        GraphLayoutPicker(model)
         IconButton(onClick = model::toggleGraphOrientation,
             modifier = Modifier.testTag("graph:rotate").semantics {
                 contentDescription = if (model.graphVertical) "Show the graph horizontally" else "Show the graph vertically"

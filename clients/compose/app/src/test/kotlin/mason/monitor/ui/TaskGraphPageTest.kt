@@ -34,6 +34,8 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.doubleClick
 import mason.v1.GraphNode
+import mason.v1.GraphGroup
+import mason.v1.GraphBand
 import mason.v1.GraphZone
 import mason.v1.TaskGraphView
 import androidx.compose.ui.unit.dp
@@ -396,5 +398,55 @@ class TaskGraphPageTest {
         assertEquals(r.minX.toFloat() * d, b.left, 1f)
         // It follows the vertical scroll.
         assertEquals((r.minY - 30.0).toFloat() * d, b.top, 1f)
+    }
+
+    private fun boardView() = TaskGraphView(
+        nodes = listOf(node(1, 0, 0, "running"), node(2, 1, 1, "waiting"), node(3, 0, 2, "done")),
+        zones = listOf(GraphZone("Queued", 0, 1, 3, "queued")),
+        groups = listOf(
+            GraphGroup(label = "#1 · 2", first_lane = 0, last_lane = 1, count = 2, kind = "cluster"),
+            GraphGroup(label = "mason", first_lane = 2, last_lane = 2, count = 1, kind = "pool"),
+        ),
+        layout = "board",
+    )
+
+    @Test fun aBoardViewShowsGroupLabelsAndNoBandLabels() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = boardView()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        onNodeWithTag("graph:group:0").assertTextEquals("#1 · 2")
+        onNodeWithTag("graph:group:1").assertTextEquals("No dependencies · mason")
+        assertEquals(0, onAllNodesWithTag("graph:band:normal").fetchSemanticsNodes().size)
+    }
+
+    @Test fun aTimelineViewShowsBandLabelsAndNoGroupLabels() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view().copy(bands = listOf(GraphBand(priority = "normal", first_lane = 0, last_lane = 1, count = 5)))
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        onNodeWithTag("graph:band:normal").assertExists()
+        assertEquals(0, onAllNodesWithTag("graph:group:0").fetchSemanticsNodes().size)
+    }
+
+    @Test fun thePickerChangesTheSubscriptionsGraphLayoutOnlyOnThePage() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = boardView()
+        model.go(Page.Graph)
+        val sent = mutableListOf<mason.v1.ClientMessage>()
+        model.subscribe = { sent += MonitorConnection.subscribeMessage(model) }
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        assertEquals("auto", MonitorConnection.subscribeMessage(model).subscribe!!.graph_layout)
+        onNodeWithTag("graph:layout").performClick()
+        onNodeWithTag("graph:layout:board").performClick()
+        assertEquals("board", sent.last().subscribe!!.graph_layout)
+        assertEquals(GraphLayoutChoice.Board, model.graphLayout)
+        model.go(Page.Home)
+        assertEquals("", MonitorConnection.subscribeMessage(model).subscribe!!.graph_layout)
+    }
+
+    @Test fun theMiniGraphHasNoPicker() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = boardView()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(600.dp)) { MiniTaskGraph(model) } } }
+        assertEquals(0, onAllNodesWithTag("graph:layout").fetchSemanticsNodes().size)
     }
 }
