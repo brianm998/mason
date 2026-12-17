@@ -408,6 +408,10 @@ pub fn spawn(d: &Arc<Daemon>) {
             {
                 if let Ok((gh, _)) = source(p, "ci_jobs") {
                     crate::suites::record_ci_greens(&d, *pid, &gh);
+                    // A landing base-red freeze whose cause CI shows fixed lifts here.
+                    if let Ok(base) = mason_landing::git::run(&p.path, &["rev-parse", &p.base]) {
+                        crate::base_red_lift::lift_base_red(&d, *pid, &gh, base.trim());
+                    }
                 }
             }
             let Some(rules) = d.current_def(*pid).watch_ci.clone() else {

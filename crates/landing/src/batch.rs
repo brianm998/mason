@@ -26,6 +26,15 @@ pub struct BatchTask {
     pub removes: Vec<Removal>,
 }
 
+/// The ref that keeps the merge of the base into task `task`'s pinned `head`, with its
+/// conflicts resolved while the task waited (#3052).
+pub fn ahead_ref(task: u64, head: &str) -> String {
+    format!("{AHEAD_PREFIX}{task}/{head}")
+}
+
+/// Where [`ahead_ref`] refs live.
+pub const AHEAD_PREFIX: &str = "refs/mason/ahead/";
+
 /// Tasks whose pinned head differs from the head the verification run tested (or that the
 /// run did not test at all): they must not land.
 pub fn moved_after_testing(
@@ -467,6 +476,7 @@ impl Batch<'_> {
         if self.agent.is_some() && self.resolver.is_none() {
             for t in tasks {
                 if !git::is_ancestor(wt, &t.head, &base_tip)
+                    && self.ahead_commit(t).is_none()
                     && git::run(wt, &["merge-tree", "--write-tree", &base_tip, &t.head]).is_err()
                 {
                     expected.insert(t.id);
@@ -498,17 +508,33 @@ impl Batch<'_> {
                 continue;
             }
             let before = git::rev_parse(wt, "HEAD")?;
-            match git::run(
-                wt,
-                &[
-                    "merge",
-                    "--no-edit",
-                    "--no-ff",
-                    "-m",
-                    &format!("Merge branch '{}'", t.branch),
-                    &t.head,
-                ],
-            ) {
+            let merge_msg = format!("Merge branch '{}'", t.branch);
+            let merge = |what: &str| {
+                git::run(
+                    wt,
+                    &["merge", "--no-edit", "--no-ff", "-m", &merge_msg, what],
+                )
+            };
+            // A conflict resolved while the task waited (#3052) is merged in place of the head;
+            // when it no longer applies the task's own head is merged as before.
+            let ahead = self.ahead_commit(t);
+            let first = match &ahead {
+                Some(a) => match merge(a) {
+                    Ok(o) => {
+                        out.notes
+                            .push(format!("#{} merged with its conflict resolved ahead", t.id));
+                        Ok(o)
+                    }
+                    Err(_) => {
+                        let _ = git::run(wt, &["merge", "--abort"]);
+                        let _ = git::run(wt, &["reset", "--hard", "--quiet", &before]);
+                        let _ = git::run(wt, &["clean", "-fd", "--quiet"]);
+                        merge(&t.head)
+                    }
+                },
+                None => merge(&t.head),
+            };
+            match first {
                 Ok(_) => out.merged.push(t.id),
                 Err(e) => {
                     let files = git::run(wt, &["diff", "--name-only", "--diff-filter=U"])
@@ -957,6 +983,14 @@ impl Batch<'_> {
                 let _ = std::fs::remove_file(p);
             }
         }
+    }
+
+    /// The merge commit that resolved `t`'s conflict with the base while it waited (#3052): kept
+    /// under [`ahead_ref`], and only if its first parent is the task's pinned head.
+    fn ahead_commit(&self, t: &BatchTask) -> Option<String> {
+        let c = git::rev_parse(self.repo, &ahead_ref(t.id, &t.head)).ok()?;
+        let first = git::rev_parse(self.repo, &format!("{c}^1")).ok()?;
+        (first == git::rev_parse(self.repo, &t.head).ok()?).then_some(c)
     }
 
     /// Paths changed between two commits.

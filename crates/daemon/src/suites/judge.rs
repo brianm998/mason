@@ -1362,6 +1362,15 @@ pub fn still_running(output: &str) -> Vec<String> {
     slow
 }
 
+/// Whether a run cut at its time limit is not this task's red: the kill output names at least one
+/// still-running test, and every still-running and every failing name is excused. A timeout that
+/// names nothing stays red, because an unnamed hang could hide a real failure.
+pub fn timeout_excused(output: &str, failing: &[String], excused: &[String]) -> bool {
+    let still = still_running(output);
+    !still.is_empty()
+        && still.iter().chain(failing).all(|n| excused.contains(n))
+}
+
 /// How many more times a landing round runs a suite whose only red entries did not run.
 pub(super) const MAX_CONTINUE_PASSES: usize = 6;
 
@@ -1463,6 +1472,16 @@ mod timeout_tests {
         let out = "test a ... ok\ntest b has been running for over 60 seconds\ntest c has been running for over 60 seconds\ntest b has been running for over 120 seconds\ntest c ... ok <61.2s>\n";
         assert_eq!(still_running(out), vec!["b".to_string()]);
         assert!(still_running("1..1\nok 1 - x\n").is_empty());
+    }
+
+    #[test]
+    fn a_timeout_is_excused_only_when_it_names_tests_and_all_are_excused() {
+        let out = "test a::b has been running for over 60 seconds\ntest c has been running for over 60 seconds\n";
+        let ex = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(timeout_excused(out, &ex(&["a::b"]), &ex(&["a::b", "c"])));
+        assert!(!timeout_excused(out, &[], &ex(&["a::b"])));
+        assert!(!timeout_excused(out, &ex(&["d"]), &ex(&["a::b", "c"])));
+        assert!(!timeout_excused("nothing named\n", &[], &ex(&["a::b"])));
     }
 
     #[test]

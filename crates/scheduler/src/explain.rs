@@ -39,6 +39,13 @@ pub enum WaitCause {
     },
     /// Names a resource nobody declared.
     Unknown { resource: String },
+    /// Interactive callers already hold their share of the resource (`held` of `limit` units)
+    /// and pipeline work waits for it: this run is queued until one is released.
+    InteractiveShare {
+        resource: String,
+        held: u32,
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +111,8 @@ pub struct Wait {
     /// For a runner pool: how many requests ahead of this one are landing runs, checks, test
     /// steps and debt payments, in that order (2026-11-21).
     pub runs_ahead: [u32; 4],
+    /// Aging moved this request up: (tracker priority, effective priority, the step in ms).
+    pub aged: Option<(u8, u8, u64)>,
 }
 
 pub fn ordinal(n: usize) -> String {
@@ -255,6 +264,7 @@ impl Wait {
             WaitCause::Thermal { .. } => "thermal",
             WaitCause::TooBig { .. } => "too-big",
             WaitCause::Unknown { .. } => "unknown",
+            WaitCause::InteractiveShare { .. } => "interactive-share",
         }
     }
 
@@ -281,7 +291,8 @@ pub fn cause_class(cause: &WaitCause) -> String {
         WaitCause::Full { resource }
         | WaitCause::Behind { resource }
         | WaitCause::TooBig { resource, .. }
-        | WaitCause::Unknown { resource } => resource_class(resource),
+        | WaitCause::Unknown { resource }
+        | WaitCause::InteractiveShare { resource, .. } => resource_class(resource),
         WaitCause::Exclusive => "exclusive".into(),
         WaitCause::Memory { .. } => "memory".into(),
         WaitCause::Disk { .. } => "disk-floor".into(),
@@ -376,6 +387,20 @@ pub fn explain(w: &Wait, now_ms: u64) -> String {
         text.push_str(&format!(
             "; reserving again after {} (smaller requests passed it)",
             since(ms, 0)
+        ));
+    }
+    if let Some((from, to, step)) = w.aged {
+        let name = |p: u8| match p {
+            0 => "urgent",
+            1 => "high",
+            2 => "normal",
+            _ => "low",
+        };
+        text.push_str(&format!(
+            "; aged from {} to {} ({} per level waited)",
+            name(from),
+            name(to),
+            since(step, 0)
         ));
     }
     if let Some(p) = &w.next_ahead {
@@ -498,6 +523,13 @@ fn explain_cause(w: &Wait, now_ms: u64) -> String {
             s = s.replacen("Waiting for the whole machine", "Waiting for the machine", 1);
             s
         }
+        WaitCause::InteractiveShare {
+            resource,
+            held,
+            limit,
+        } => format!(
+            "Waiting: interactive runs hold {held} of the {limit} {resource} units they may take while pipeline work waits"
+        ),
         WaitCause::Memory { free_mb, floor_mb } => format!(
             "Waiting for free memory: {free_mb} MB free, {floor_mb} MB needed to start beside other work"
         ),
@@ -689,6 +721,7 @@ mod tests {
             passed_by: 0,
             pool: None,
             runs_ahead: [0; 4],
+            aged: None,
         };
         // (wait, the code, a fragment the sentence must have)
         let cases = [
@@ -861,6 +894,7 @@ mod tests {
             passed_by: 0,
             pool: None,
             runs_ahead: [0; 4],
+            aged: None,
         }
     }
 
@@ -928,6 +962,7 @@ mod tests {
             passed_by: 0,
             pool: None,
             runs_ahead: [0; 4],
+            aged: None,
         };
         let s = explain(&w, 30_000);
         assert_eq!(
