@@ -287,13 +287,31 @@ fn every_crash_point_has_its_own_test() {
     assert_eq!(GENERATED, POINTS, "a crash point has no generated test");
 }
 
-/// A develop step that takes a few seconds, so there is time to kill the daemon in the middle of it.
-fn slow_develop_script(sleep_ms: u64) -> Value {
+/// A temporary gate directory; the loops waiting on it end when it is dropped.
+fn gate_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("msgate")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+/// A develop step that commits, creates `gate/started`, stays mid-session until `gate/release`
+/// exists (or the gate directory is gone), creates `gate/calling` right before it submits.
+pub(crate) fn gated_develop_script(gate: &std::path::Path) -> Value {
+    let wait = format!(
+        "touch '{0}/started'; {1}; touch '{0}/calling'",
+        gate.display(),
+        orphans::blocking_loop(gate, &gate.join("release"), std::process::id(), "0.2")
+    );
     json!({"steps": {"explore": [explore_turn()], "develop": [[
         {"sh": TASK_SCRIPT_COMMIT},
-        {"sleep_ms": sleep_ms},
+        {"sh": wait},
         {"call": {"tool": "submit_change", "args": {"summary": "done after a wait", "head": "$HEAD"}}}
     ]]}})
+}
+
+fn release(gate: &std::path::Path) {
+    std::fs::write(gate.join("release"), "").unwrap();
 }
 
 fn running_hosts(s: &Scratch) -> Vec<mason_step_host::registry::HostStatus> {
@@ -307,7 +325,8 @@ fn running_hosts(s: &Scratch) -> Vec<mason_step_host::registry::HostStatus> {
 
 #[test]
 fn kill_9_in_the_middle_of_an_agent_session_loses_nothing() {
-    let s = Scratch::new("test -f hello.txt", slow_develop_script(60_000));
+    let gate = gate_dir();
+    let s = Scratch::new("test -f hello.txt", gated_develop_script(gate.path()));
     let mut m = s.masond(&[], &[]);
     s.wait_daemon(&mut m);
     s.mason_ok(&["task", "add", "Slow develop"]);
@@ -319,6 +338,9 @@ fn kill_9_in_the_middle_of_an_agent_session_loses_nothing() {
 
     wait_for("the agent's step host to be running", 60, || {
         !running_hosts(&s).is_empty()
+    });
+    wait_for("the agent to be mid-session", 60, || {
+        gate.path().join("started").exists()
     });
 
     // kill -9 the daemon while the agent is mid-session.
@@ -357,6 +379,7 @@ fn kill_9_in_the_middle_of_an_agent_session_loses_nothing() {
 
     let mut m3 = s.masond(&[], &[]);
     s.wait_daemon(&mut m3);
+    release(gate.path());
     s.wait_task(0, "landed", 240);
     let log = s.origin_log();
     assert_eq!(
@@ -386,7 +409,8 @@ fn kill_9_in_the_middle_of_an_agent_session_loses_nothing() {
 
 #[test]
 fn a_recovered_develop_step_keeps_its_tree_when_the_base_moved() {
-    let s = Scratch::new("test -f hello.txt", slow_develop_script(60_000));
+    let gate = gate_dir();
+    let s = Scratch::new("test -f hello.txt", gated_develop_script(gate.path()));
     let mut m = s.masond(&[], &[]);
     s.wait_daemon(&mut m);
     s.mason_ok(&["task", "add", "Slow develop"]);
@@ -437,7 +461,14 @@ fn a_recovered_develop_step_keeps_its_tree_when_the_base_moved() {
 #[test]
 fn kill_9_in_the_middle_of_a_test_run_loses_nothing() {
     // The test command takes a few seconds; the daemon dies while it runs.
-    let s = Scratch::new("sleep 4; test -f hello.txt", happy_script());
+    let gate = gate_dir();
+    let wait = orphans::blocking_loop(
+        gate.path(),
+        &gate.path().join("release"),
+        std::process::id(),
+        "0.2",
+    );
+    let s = Scratch::new(&format!("{wait}; test -f hello.txt"), happy_script());
     let mut m = s.masond(&[], &[]);
     s.wait_daemon(&mut m);
     s.mason_ok(&["task", "add", "Slow tests"]);
@@ -462,6 +493,7 @@ fn kill_9_in_the_middle_of_a_test_run_loses_nothing() {
 
     let mut m2 = s.masond(&[], &[]);
     s.wait_daemon(&mut m2);
+    release(gate.path());
     s.wait_task(0, "landed", 120);
     let t = s.task_json(0);
     let tests = t["steps"]
@@ -484,18 +516,26 @@ fn kill_9_in_the_middle_of_a_test_run_loses_nothing() {
 fn a_task_that_finished_while_the_daemon_was_down_is_picked_up_on_restart() {
     // The agent finishes its work and submits while nobody is listening; it waits (retrying)
     // for the daemon, and the session resumes the moment a new daemon is up.
-    let s = Scratch::new("test -f hello.txt", slow_develop_script(4000));
+    let gate = gate_dir();
+    let s = Scratch::new("test -f hello.txt", gated_develop_script(gate.path()));
     let mut m = s.masond(&[], &[]);
     s.wait_daemon(&mut m);
     s.mason_ok(&["task", "add", "Finishes while down"]);
     s.wait_task(0, "developing", 60);
+    wait_for("the agent to be mid-session", 60, || {
+        gate.path().join("started").exists()
+    });
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(m.child.id() as i32),
         nix::sys::signal::Signal::SIGKILL,
     )
     .unwrap();
     let _ = m.child.wait();
-    std::thread::sleep(Duration::from_secs(6)); // longer than the agent's remaining work
+    // The agent finishes its work while nobody listens: wait until it is about to submit.
+    release(gate.path());
+    wait_for("the agent to reach its submission", 60, || {
+        gate.path().join("calling").exists()
+    });
     let mut m2 = s.masond(&[], &[]);
     s.wait_daemon(&mut m2);
     s.wait_task(0, "landed", 120);

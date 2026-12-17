@@ -247,16 +247,7 @@ struct RunnerLimitRows: View {
     var body: some View {
         ForEach(model.runnerPools, id: \.name) { p in
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                HStack(spacing: theme.spacing) {
-                    Text(RunnerLimit.head(p))
-                    Button { model.stepRunnerLimit(p.name, by: -1) } label: { Image(systemName: "minus") }.touchTarget()
-                        .disabled(!RunnerLimit.canDecrease(p))
-                        .accessibilityIdentifier("\(p.name):decrease")
-                    Text("\(p.limit)").font(theme.body(.semibold))
-                    Button { model.stepRunnerLimit(p.name, by: 1) } label: { Image(systemName: "plus") }.touchTarget()
-                        .disabled(!RunnerLimit.canIncrease(p))
-                        .accessibilityIdentifier("\(p.name):increase")
-                }
+                NumberEntry(before: RunnerLimit.head(p), value: Int(p.limit), range: 0...Int(p.ceiling), id: p.name) { model.setRunnerLimit(p.name, UInt32($0)) }
                 Text(RunnerLimit.detail(p)).foregroundStyle(theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
                 ForEach(RunnerLimit.notes(p), id: \.self) { Text($0).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true) }
@@ -298,13 +289,7 @@ struct CompilationSection: View {
     var body: some View {
         section("Compilation (all projects)", theme: theme, open: open) {
             HStack(spacing: theme.spacing) {
-                Text("Compiling: \(c.used) of at most")
-                Button { model.setCompileLimit(c.limit > 1 ? c.limit - 1 : 1) } label: { Image(systemName: "minus") }.touchTarget()
-                    .disabled(c.limit <= 1)
-                    .accessibilityIdentifier("compile:decrease")
-                Text("\(c.limit)").font(theme.body(.semibold))
-                Button { model.setCompileLimit(c.limit + 1) } label: { Image(systemName: "plus") }.touchTarget()
-                    .accessibilityIdentifier("compile:increase")
+                NumberEntry(before: "Compiling: \(c.used) of at most", value: Int(c.limit), range: 1...10_000, id: "compile") { model.setCompileLimit(UInt32($0)) }
                 Text(c.cpuLine).foregroundStyle(theme.muted)
                 if let p = c.policyLine { Text(p).foregroundStyle(theme.muted) }
             }
@@ -316,14 +301,7 @@ struct CompilationSection: View {
             RunnerLimitRows(model: model)
 
             HStack(spacing: theme.spacing) {
-                Text("Start another compile below")
-                Button { model.setCompileCpuGate(Int(c.cpuMaxPct) - 5) } label: { Image(systemName: "minus") }.touchTarget()
-                    .disabled(Int(c.cpuMaxPct) <= MonitorModel.cpuGateRange.lowerBound)
-                    .accessibilityIdentifier("compile:cpu:decrease")
-                Text("\(c.cpuMaxPct)% CPU").font(theme.body(.semibold))
-                Button { model.setCompileCpuGate(Int(c.cpuMaxPct) + 5) } label: { Image(systemName: "plus") }.touchTarget()
-                    .disabled(Int(c.cpuMaxPct) >= MonitorModel.cpuGateRange.upperBound)
-                    .accessibilityIdentifier("compile:cpu:increase")
+                NumberEntry(before: "Start another compile below", after: "CPU", unit: "%", value: Int(c.cpuMaxPct), range: MonitorModel.cpuGateRange, step: 5, id: "compile:cpu") { model.setCompileCpuGate($0) }
             }
             .font(theme.body())
             .buttonStyle(.bordered)
@@ -331,15 +309,7 @@ struct CompilationSection: View {
             .accessibilityIdentifier("compile:cpu")
 
             HStack(spacing: theme.spacing) {
-                Text("and wait")
-                Button { model.setCompileSettle(Int(c.settleS) - 5) } label: { Image(systemName: "minus") }.touchTarget()
-                    .disabled(c.settleS == 0)
-                    .accessibilityIdentifier("compile:settle:decrease")
-                Text("\(c.settleS) s").font(theme.body(.semibold))
-                Button { model.setCompileSettle(Int(c.settleS) + 5) } label: { Image(systemName: "plus") }.touchTarget()
-                    .disabled(Int(c.settleS) >= MonitorModel.settleMax)
-                    .accessibilityIdentifier("compile:settle:increase")
-                Text("after the last one started")
+                NumberEntry(before: "and wait", after: "after the last one started", unit: " s", value: Int(c.settleS), range: 0...MonitorModel.settleMax, step: 5, id: "compile:settle") { model.setCompileSettle($0) }
             }
             .font(theme.body())
             .buttonStyle(.bordered)
@@ -1036,11 +1006,16 @@ struct ProjectLandingCard: View {
     }
 
     @ViewBuilder private func batch(_ b: Mason_V1_BatchLine) -> some View {
+        // A tap on the card's own background opens the batch page; controls inside keep theirs (#2988).
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             let color = batchSeverityColor(b.severity, theme)
             Text("Batch #\(b.id) · \(LandingCardText.batchSizeText(b))").font(theme.body(.semibold)).foregroundStyle(color)
             Text(b.stateText.isEmpty ? b.phase : b.stateText).font(theme.body()).foregroundStyle(color)
             Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
+            if !LandingCardText.etaText(b).isEmpty {
+                Text(LandingCardText.etaText(b)).font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("batch-eta:\(b.id)")
+            }
             if !b.severityReason.isEmpty && b.severity != "ok" {
                 Text(b.severityReason).font(theme.small()).foregroundStyle(color)
             }
@@ -1086,6 +1061,11 @@ struct ProjectLandingCard: View {
             Button("Open batch") { model.go(.landingBatch(b.id)) }
                 .accessibilityIdentifier("landing-batch:\(b.id)")
         }
+        .background {
+            Rectangle().fill(Color.clear).contentShape(Rectangle())
+                .onTapGesture { model.go(.landingBatch(b.id)) }
+                .accessibilityHidden(true)
+        }
     }
 
     @ViewBuilder private var planned: some View {
@@ -1116,6 +1096,7 @@ func batchText(_ b: Mason_V1_BatchLine) -> String {
     if !b.landed.isEmpty { t += ", landed \(list(b.landed))" }
     if !b.parked.isEmpty { t += ", parked \(list(b.parked))" }
     if !b.note.isEmpty { t += ". \(b.note)" }
+    if !b.etaText.isEmpty { t += ". \(b.etaText)" }
     return t
 }
 
@@ -1600,6 +1581,8 @@ struct SectionPage: View {
                     IntakePage(model: model, compact: compact)
                 case "needs_attention":
                     NeedsYouList(model: model, compact: compact)
+                case "failed":
+                    FailedList(model: model, compact: compact)
                 default:
                     StageRows(model: model, name: name, compact: compact)
                 }
