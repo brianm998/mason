@@ -54,9 +54,98 @@ permissions:
   contents: read
 
 jobs:
+  # A sharded run compiles the workspace tests once, here, and every shard runs the built
+  # executables (`scripts/test-shard.py --prebuilt`) instead of compiling them again (#2892). An
+  # unsharded run has no build job and keeps its single `run` job.
+  build:
+    name: build
+    if: ${{ inputs.sharded == 'true' }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout_min) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 1
+
+      # The inputs chose the runner and the shards; run.json is what MASON pinned. A run whose
+      # inputs differ from it does not go on.
+      - name: inputs match run.json
+        shell: bash
+        env:
+          IN_RUNS_ON: ${{ inputs.runs_on }}
+          IN_MATRIX: ${{ inputs.matrix }}
+          IN_TIMEOUT: ${{ inputs.timeout_min }}
+          IN_SHARDED: ${{ inputs.sharded }}
+          IN_TOOLCHAINS: ${{ inputs.toolchains }}
+        run: |
+          set -euo pipefail
+          bad=0
+          same() {
+            if [ "$2" != "$3" ]; then
+              echo "input $1 is '$2' but .mason/run.json says '$3'; refusing to run" >&2
+              bad=1
+            fi
+          }
+          same runs_on "$IN_RUNS_ON" "$(jq -c .runs_on .mason/run.json)"
+          same matrix "$IN_MATRIX" "$(jq -c '.matrix // [1]' .mason/run.json)"
+          same timeout_min "$IN_TIMEOUT" "$(jq -c .timeout_min .mason/run.json)"
+          same sharded "$IN_SHARDED" "$(jq -r '(.shards // 1) > 1' .mason/run.json)"
+          same toolchains "$IN_TOOLCHAINS" "$(jq -c '.toolchains // ["rust"]' .mason/run.json)"
+          exit "$bad"
+
+      # MASON's own setup, for its four suites: Rust (the workspace and the exit scripts), Swift
+      # (clients/swift, macOS runners) and Gradle (clients/compose).
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        if: contains(fromJSON(inputs.toolchains), 'rust')
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      # The suites build into $HOME/.cache/mason-target/<checkout dir>, which rust-cache does
+      # not cache; point it at the workspace's ./target, which it does.
+      - name: Link the suite's target directory into the workspace
+        if: contains(fromJSON(inputs.toolchains), 'rust')
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/target" "$HOME/.cache/mason-target"
+          ln -sfn "$PWD/target" "$HOME/.cache/mason-target/$(basename "$PWD")"
+      # One shared key for every MASON run. Run branches only restore; mason-cache.yml saves it
+      # from the base branch, so the ref-scoped caches of hundreds of run branches never pile up.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: contains(fromJSON(inputs.toolchains), 'rust')
+        with:
+          shared-key: mason-run
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+          cache-on-failure: true
+      - name: build and pack the test executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          eval "$(jq -r '.env | to_entries[] | "export \(.key)=\(.value | @sh)"' .mason/run.json)"
+          case "${MASON_GATES:-}" in /*|"") ;; *) export MASON_GATES="$PWD/$MASON_GATES" ;; esac
+          export MASON_SHARD=1 MASON_SHARDS="$(jq -r '.shards' .mason/run.json)"
+          command="$(jq -r '.shard_command // .command' .mason/run.json)"
+          dir="$RUNNER_TEMP/mason-prebuilt"
+          rm -rf "$dir"
+          # The same command the shards run: test-shard.py builds it, copies the executables and
+          # the helper binaries under $dir and writes manifest.json.
+          MASON_EMIT_MANIFEST="$dir" sh -c "$command"
+          tar -cf "$RUNNER_TEMP/mason-prebuilt.tar" -C "$dir" .
+          ls -l "$RUNNER_TEMP/mason-prebuilt.tar" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+      - name: upload the built tests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mason-prebuilt
+          path: ${{ runner.temp }}/mason-prebuilt.tar
+          if-no-files-found: error
+          compression-level: 1
+
   run:
     # MASON finds the job by this name: `run`, or `run (3)` for shard 3.
     name: ${{ inputs.sharded == 'true' && format('run ({0})', matrix.shard) || 'run' }}
+    # A sharded run waits for the build job; an unsharded run has none (it is skipped).
+    needs: build
+    if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     strategy:
       # A red shard must not cancel the others: every test still runs.
@@ -153,6 +242,25 @@ jobs:
         if: contains(fromJSON(inputs.toolchains), 'java')
         with: { gradle-version: "8.12" }
 
+      # The built tests (sharded runs). A failed build job leaves nothing to download; the run
+      # step then reports a build failure instead of building again.
+      - name: download the built tests
+        if: inputs.sharded == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mason-prebuilt
+          path: ${{ runner.temp }}/mason-prebuilt-dl
+      - name: unpack the built tests
+        if: inputs.sharded == 'true'
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/mason-prebuilt"
+          if [ -f "$RUNNER_TEMP/mason-prebuilt-dl/mason-prebuilt.tar" ]; then
+            tar -xf "$RUNNER_TEMP/mason-prebuilt-dl/mason-prebuilt.tar" -C "$RUNNER_TEMP/mason-prebuilt"
+          fi
+
       - name: run
         shell: bash
         timeout-minutes: ${{ fromJSON(inputs.timeout_min) }}
@@ -177,6 +285,13 @@ jobs:
             export MASON_SHARD="${{ matrix.shard }}"
             export MASON_SHARDS="$(jq -r '.shards' .mason/run.json)"
             command="$(jq -r '.shard_command // .command' .mason/run.json)"
+            # The build job built the tests: no build here, and test-shard.py runs the shipped
+            # executables (and fails, naming the file, when one is missing; it never rebuilds).
+            export MASON_PREBUILT="$RUNNER_TEMP/mason-prebuilt"
+            build=""
+            if [ ! -f "$MASON_PREBUILT/manifest.json" ]; then
+              command="echo 'the build job produced no prebuilt tests (it failed); see its log' >&2; exit 1"
+            fi
           fi
           results="$(jq -r '.results_file // empty' .mason/run.json)"
           code=0; build_s=0; run_s=0; phase=run
