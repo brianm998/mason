@@ -6459,6 +6459,13 @@ impl Runner {
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
                         if let Some(infra) = infra {
+                            // An earlier red of this same batch (the first run, before the
+                            // rerun that found no runner) must not be reused by the next batch.
+                            let _ = self.d.store.forget_red_batch_runs_over(
+                                &self.project().id,
+                                &asm.base_tip,
+                                &run_key,
+                            );
                             let repo = crate::cifiles::site(self.project())
                                 .ok()
                                 .map(|s| s.gh.repo().to_string());
