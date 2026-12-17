@@ -1487,7 +1487,9 @@ impl Scratch {
             if let Ok(Some(st)) = m.child.try_wait() {
                 panic!("masond exited early: {st}");
             }
-            self.mason(&["status", "--json"]).status.success()
+            self.mason_within(&["status", "--json"], Duration::from_secs(20))
+                .map(|o| o.status.success())
+                .unwrap_or(false)
         });
     }
 
@@ -1555,7 +1557,12 @@ impl Scratch {
 
     pub fn wait_task(&self, id: u64, state: &str, secs: u64) {
         wait_for(&format!("task {id} to be {state}"), secs, || {
-            let o = self.mason(&["task", "show", &id.to_string(), "--json"]);
+            let Ok(o) = self.mason_within(
+                &["task", "show", &id.to_string(), "--json"],
+                Duration::from_secs(20),
+            ) else {
+                return false; // one slow call is "not yet"
+            };
             if !o.status.success() {
                 return false; // the daemon may be down or restarting
             }
