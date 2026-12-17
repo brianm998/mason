@@ -55,6 +55,7 @@ async fn update_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "advice": crate::update_plan::advice_now(&d2, &c).map(|a| json!({
                     "advice": a.advice, "headline": a.headline, "why": a.why, "next_cycle": a.next_cycle,
                 })),
+                "expected_downtime_ms": crate::takeover_cost::expected_downtime_ms(&d2.store.takeovers(10).unwrap_or_default()),
                 "phase": s.phase, "target": s.target, "error": s.error, "log": s.log,
                 // Where the build ran and how long it took (#1953).
                 "build_where": s.build_where, "build_secs": s.build_secs,
