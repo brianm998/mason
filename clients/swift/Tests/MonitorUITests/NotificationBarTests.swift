@@ -242,3 +242,27 @@ final class NoticeActionPressTests: XCTestCase {
         XCTAssertTrue(log.commands.isEmpty)
     }
 }
+
+/// #2985: a spoken row shows the speaker mark before its title. Offscreen only.
+@MainActor
+final class SpokenRowTests: XCTestCase {
+    func testSpokenRowShowsSpeakerBeforeTitle() {
+        let m = MonitorModel(preferences: MemoryPreferences())
+        m.connected = true
+        m.header = HeaderView()
+        m.announcer.handle(claim: "{\"speaker\":true,\"announcements\":[{\"key\":\"landed:3\",\"kind\":\"landed\",\"sentence\":\"Task 3 landed.\",\"title\":\"Task 3 landed.\",\"target\":\"mason://task/3\",\"speech\":true,\"sound\":false}]}")
+        var probed: [String: CGRect] = [:]
+        let view = NSHostingView(rootView: AnyView(
+            BannersView(model: m, windowHeight: 2000, onProbe: { probed = $0 })
+                .environment(\.theme, Theme(dark: false, scale: 1))))
+        view.frame = CGRect(x: 0, y: 0, width: 600, height: 2000)
+        for _ in 0..<5 {
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        guard let marker = probed["spoken-marker"], let title = probed["spoken:landed:3-text"] else {
+            return XCTFail("missing frames: \(probed.keys.sorted())")
+        }
+        XCTAssertLessThanOrEqual(marker.maxX, title.minX)
+    }
+}

@@ -374,6 +374,23 @@ min_tests = 1
 # names this level, so only the landing tier runs it.
 level = "landing"
 
+# The regression set (decision 2756, amending 2811): tests that went red on develop before, from
+# `.mason/regression-tests.txt`. The landing daemon adds it to a batch of which every task is immune to
+# testing (a testing pause); it is in no step's `suites` and no impact line, so no other batch runs it
+# here (a change to C0 code gets the same lines through the narrowing, as the smoke set does).
+# `keep_on_skip`: a `tests:all` debt does not skip it, only a debt that names `regression` does. Its
+# green is evidence of `regression` alone, never of `cargo-workspace`, so no debt is settled by it.
+[suite.regression]
+command = '''bash "${MASON_GATES:-.}/scripts/run-regression-tests.sh" {project_test}'''
+timeout = "20m"
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
+level = "landing"
+keep_on_skip = true
+uses = { test-suite = 1 }
+
 # Optional mechanical repair for the lint suite. Only the landing fix rung invokes it.
 [suite.lint-fix]
 command = "cargo fmt --all && cargo clippy --fix --allow-dirty --workspace --all-targets && echo 'lint fix complete'"
@@ -470,6 +487,9 @@ when = ["test_step"]
 # it/landing_exit_tier reads it.
 ".mason/landing.toml" = ["cargo-workspace"]
 ".mason/smoke-tests.txt" = ["cargo-workspace"]
+# The regression set (decision 2756) is read by the `regression` suite and by `narrow_for`; the
+# repo test of its lines (`tests/regression_set`) is in the cargo suite.
+".mason/regression-tests.txt" = ["cargo-workspace"]
 # The tier manifest is read by the tier tests (`it` code_tiers) and `mason tiers why`.
 ".mason/tiers.toml" = ["cargo-workspace"]
 # The seed rules (s1152) are read by the daemon's rules tests (include_str!).
