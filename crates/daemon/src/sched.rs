@@ -4836,6 +4836,29 @@ impl Broker {
             .collect()
     }
 
+    /// Move a waiting pipeline lease to the holding rank: ahead of ordinary task work, behind
+    /// landings and persons (both keep their rank). Used by the coverage maps after a bounded
+    /// wait, so a stale map is not starved forever by the task work it slows down. `false`
+    /// when the lease is not waiting any more.
+    pub fn lease_promote(&self, id: u64) -> bool {
+        let mut st = lock(&self.st);
+        let moved = match st.ledger.rank_of(id) {
+            Some(r) if st.ledger.is_waiting(id) => {
+                st.ledger.rerank(id, r.holding());
+                true
+            }
+            _ => false,
+        };
+        if moved {
+            st = self.pass(st);
+        }
+        drop(st);
+        if moved {
+            self.cv.notify_all();
+        }
+        moved
+    }
+
     /// Where an interactive request stands. Polling is its heartbeat.
     pub fn lease_poll(&self, id: u64) -> LeaseState {
         let mut st = lock(&self.st);
@@ -7893,6 +7916,45 @@ pub(crate) mod tests {
         assert!(try_work(&b, 3, 1).is_err());
         drop(debt);
         assert!(try_work(&b, 3, 1).is_ok(), "the debt gave its share back");
+    }
+
+    #[test]
+    fn a_promoted_lease_goes_ahead_of_task_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 1, 1, 0);
+        b.set_landing_units(0);
+        let one = BTreeMap::from([("gha".to_string(), 1)]);
+        let holder = queue_gha(&b, 1);
+        assert!(held(&b, holder));
+        // A map lease, then a task of the highest priority and the oldest start, then a landing.
+        let map = b.lease_open_as(
+            "coverage map",
+            &one,
+            Some(Standing {
+                steps_remaining: 100,
+                priority: 3,
+                started_at: 1,
+            }),
+        );
+        let task = {
+            let mut st = lock(&b.st);
+            st.rank_seq += 1;
+            let rank = Rank::new(false, 0, 9, 0, st.rank_seq, false);
+            let id = st.ledger.submit(rank, needs_of(&one, None), "#9", 0);
+            st.meta.insert(id, Meta::Task);
+            st.by_task.insert(TaskId(9), id);
+            drop(b.pass(st));
+            id
+        };
+        let landing = queue_ranked(&b, 3, true, &one);
+        assert!(b.lease_promote(map), "a waiting lease is promoted");
+        assert!(!b.lease_promote(holder), "a held lease is not");
+        assert!(!b.lease_promote(u64::MAX), "nor an unknown one");
+        b.lease_close(holder);
+        assert!(held(&b, landing), "a landing keeps its place ahead");
+        b.lease_close(landing);
+        assert!(held(&b, map), "the promoted map goes ahead of task work");
+        assert!(!held(&b, task));
     }
 
     #[test]

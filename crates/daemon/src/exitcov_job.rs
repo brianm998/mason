@@ -897,7 +897,8 @@ fn made_at_of(cache: &crate::statcache::StatCache<Option<u64>>, file: &Path) -> 
 pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
     let dir = d.cfg.data_dir.join("exitcov");
     let st = load_state(&dir);
-    if st.failures < ALERT_AFTER {
+    let waiting = st.waiting_text(now_secs());
+    if st.failures < ALERT_AFTER && waiting.is_none() {
         return vec![];
     }
     let made = made_at_of(&MADE_AT, &file_in(&dir));
@@ -908,6 +909,17 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
         ),
         None => "there is no map on disk".to_string(),
     };
+    if let Some(w) = waiting {
+        return vec![(
+            "exitcov".to_string(),
+            "exitcov".to_string(),
+            format!(
+                "The exit-script coverage map is {w}; {age}, so every task runs {} exit scripts \
+                 the map has no answer for.",
+                if made.is_some() { "the" } else { "all" },
+            ),
+        )];
+    }
     vec![(
         "exitcov".to_string(),
         "exitcov".to_string(),
@@ -925,6 +937,8 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
 /// Look every few seconds for a request, and once an hour (`debt_interval`) whether a map is due
 /// on each project's base branch.
 pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
+    // A wait saved by an earlier daemon is over: nothing is queued after a start.
+    crate::covmap::clear_wait(&d.cfg.data_dir.join("exitcov"));
     let every = d.cfg.debt_interval;
     if every.is_zero() {
         return;
@@ -1077,13 +1091,6 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
             if github { "gha" } else { "test-suite" }.to_string(),
             WAVE as u32,
         );
-        if github
-            && d.broker
-                .limit("gha")
-                .is_some_and(|l| d.broker.used("gha") + WAVE as u32 > l)
-        {
-            return;
-        }
         let id = d.broker.lease_open_as(
             "exit-script coverage map",
             &uses,
@@ -1093,18 +1100,13 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
                 started_at: 1,
             }),
         );
-        let granted = loop {
-            if d.is_shutting_down() {
-                break false;
-            }
-            match d.broker.lease_poll(id) {
-                crate::sched::LeaseState::Granted { .. } => break true,
-                crate::sched::LeaseState::Gone => break false,
-                crate::sched::LeaseState::Waiting { .. } => {
-                    std::thread::sleep(Duration::from_secs(2))
-                }
-            }
-        };
+        // Full `gha` pool: the lease (WAVE units, not flexible) waits in the broker's queue and
+        // keeps its place; after a bounded wait it ranks ahead of task work.
+        let granted = crate::covmap::await_runners(d, id, &dir, "exit-script coverage map", WAVE as u32, &|| {
+            git::run(&p.path, &["rev-parse", &p.base_ref()])
+                .map(|t| t.trim() != tip)
+                .unwrap_or(false)
+        });
         if granted {
             let mut st = load_state(&dir);
             st.started(now_secs());
@@ -1480,6 +1482,86 @@ fn run_shard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A broker whose `gha` pool (`n` units) is all held.
+    fn full_pool(dir: &Path, n: u32) -> (std::sync::Arc<crate::sched::Broker>, u64) {
+        let b = crate::sched::tests::runner_broker(dir, n, 1, 0);
+        b.set_landing_units(0);
+        let held = b.lease_open("holder", &BTreeMap::from([("gha".to_string(), n)]));
+        assert!(matches!(
+            b.lease_poll(held),
+            crate::sched::LeaseState::Granted { .. }
+        ));
+        (b, held)
+    }
+
+    #[test]
+    fn a_due_map_queues_for_runners_when_the_pool_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, held) = full_pool(dir.path(), WAVE as u32);
+        let uses = BTreeMap::from([("gha".to_string(), WAVE as u32)]);
+        let id = b.lease_open_as(
+            "exit-script coverage map",
+            &uses,
+            Some(crate::sched::Standing {
+                steps_remaining: 100,
+                priority: 3,
+                started_at: 1,
+            }),
+        );
+        let mut promoted = false;
+        let r = crate::covmap::poll_runners(
+            &b,
+            id,
+            dir.path(),
+            "exit-script coverage map",
+            WAVE as u32,
+            5000,
+            &mut promoted,
+        );
+        assert_eq!(r, crate::covmap::RunnerWait::Waiting);
+        let st = load_state(dir.path());
+        assert_eq!((st.waiting_since, st.waiting_units), (5000, WAVE as u32));
+        // The whole wave is one request: it is granted only when all its units are free.
+        b.lease_close(held);
+        assert_eq!(
+            crate::covmap::poll_runners(
+                &b,
+                id,
+                dir.path(),
+                "exit-script coverage map",
+                WAVE as u32,
+                5001,
+                &mut promoted
+            ),
+            crate::covmap::RunnerWait::Granted
+        );
+        b.lease_close(id);
+    }
+
+    #[test]
+    fn the_alert_says_the_map_waits_for_runners() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::covmap::RunState::default();
+        st.ended(1, Err("push failed".into()));
+        st.ended(2, Err("push failed".into()));
+        st.waiting_since = 1000;
+        st.waiting_units = WAVE as u32;
+        save_state(dir.path(), &st);
+        let back = load_state(dir.path());
+        assert_eq!((back.waiting_since, back.waiting_units), (1000, WAVE as u32));
+        let text = back.waiting_text(1000 + 3600).unwrap();
+        assert!(
+            text.contains(&format!("waiting for {WAVE} runner units since")),
+            "{text}"
+        );
+        assert!(!text.contains("push failed"), "{text}");
+        // A short wait is the normal queue, not an alert.
+        assert_eq!(back.waiting_text(1010), None);
+        // The covmap's own alert names the wait too, and not the stale error.
+        let a = back.alert("mason", Some(0), 1000 + 3600).unwrap();
+        assert!(a.contains("waiting for") && !a.contains("push failed"), "{a}");
+    }
 
     #[test]
     fn shard_push_uses_the_covmap_credentials() {
