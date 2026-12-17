@@ -1046,17 +1046,26 @@ pub(super) fn run_on_node(
     let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
     // Which group of a multi-group batch command runs (display only, #2258).
     let mut groups = crate::batch_progress::GroupFeed::new(id, cmd);
+    let mut lint = crate::batch_progress::LintFeed::new(id, cmd);
     // The build comes first in the job: its output counts the build (display only).
     let mut building = build
         .and(run)
         .zip(watch)
         .map(|(r, w)| crate::buildfeed::BuildFeed::of_suite(d, r, &w.name));
-    let mut on_output = |_: u64, b: &[u8]| {
+    let mut on_output = |off: u64, b: &[u8]| {
+        // Output the node streams back is output: it restarts the quiet clock like a local
+        // run's (a lint run's quiet build showed "no output for 5 min" with a fresh log).
+        if let Some(run) = run {
+            d.progress_observe(run, id, off, b);
+        }
         if let Some(bf) = building.as_mut() {
             bf.feed(b);
         }
         if let Some(g) = groups.as_mut() {
             g.feed(b);
+        }
+        if let Some(l) = lint.as_mut() {
+            l.feed(b);
         }
         if let (Some(run), Some(l)) = (run, live.as_mut()) {
             l.feed(b);
@@ -1340,6 +1349,7 @@ pub(super) fn run_hosted_once(
             let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
             // Which group of a multi-group batch command runs (display only, #2258).
             let mut groups = crate::batch_progress::GroupFeed::new(id, cmd);
+            let mut lint = crate::batch_progress::LintFeed::new(id, cmd);
             let name = watch.map(|w| w.name.clone()).unwrap_or_default();
             // A suite's build run: its output counts units compiled (display only).
             let mut building = crate::buildfeed::building_now()
@@ -1350,6 +1360,9 @@ pub(super) fn run_hosted_once(
                 }
                 if let Some(g) = groups.as_mut() {
                     g.feed(&old);
+                }
+                if let Some(l) = lint.as_mut() {
+                    l.feed(&old);
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(&old);
@@ -1367,6 +1380,9 @@ pub(super) fn run_hosted_once(
                 }
                 if let Some(g) = groups.as_mut() {
                     g.feed(b);
+                }
+                if let Some(x) = lint.as_mut() {
+                    x.feed(b);
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(b);

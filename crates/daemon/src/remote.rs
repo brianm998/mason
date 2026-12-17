@@ -1137,6 +1137,12 @@ pub fn run_json(spec: &RunSpec) -> String {
                 .or_insert_with(|| serde_json::Value::String("1".into()));
         }
     }
+    // A cargo-workspace run on GitHub bounds each test executable (scripts/test-shard.py reads
+    // it), so one hung executable cannot take the whole 58 min step; its output is kept.
+    if spec.suite == "cargo-workspace" {
+        env.entry("MASON_TEST_EXE_LIMIT_S".to_string())
+            .or_insert_with(|| serde_json::Value::String("1500".into()));
+    }
     // The `run` step stops a couple of minutes before MASON cancels the run, so the upload step
     // still runs and the output so far reaches us (#776).
     let timeout_min = step_timeout_min(spec.limit);
@@ -7864,6 +7870,21 @@ mod tests {
             serde_json::from_str(&run_json(&with_site_env(spec("r1"), &site))).unwrap();
         assert_eq!(v["env"]["MASON_TEST_MIN_WAIT_S"], "180");
         assert_eq!(v["env"]["MASON_TASK"], "7");
+    }
+
+    #[test]
+    fn a_cargo_workspace_run_json_caps_each_executable_and_other_suites_do_not() {
+        let mut sp = spec("x4");
+        sp.suite = "cargo-workspace".into();
+        let v: serde_json::Value = serde_json::from_str(&run_json(&sp)).unwrap();
+        assert_eq!(v["env"]["MASON_TEST_EXE_LIMIT_S"], "1500");
+        sp.env.push(("MASON_TEST_EXE_LIMIT_S".into(), "99".into()));
+        let v: serde_json::Value = serde_json::from_str(&run_json(&sp)).unwrap();
+        assert_eq!(v["env"]["MASON_TEST_EXE_LIMIT_S"], "99");
+        let mut other = spec("x5");
+        other.suite = "lint".into();
+        let v: serde_json::Value = serde_json::from_str(&run_json(&other)).unwrap();
+        assert!(v["env"].get("MASON_TEST_EXE_LIMIT_S").is_none());
     }
 
     #[test]

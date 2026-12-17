@@ -1801,6 +1801,20 @@ fn run_suite_observed(
                                 feedback: out(""),
                             };
                         }
+                        // A timeout whose named tests are all excused is not this task's red.
+                        if why == RAN_OUT_OF_TIME
+                            && timeout_excused(&j.output, &tests, &excused)
+                        {
+                            return SuiteRun::Done {
+                                outcome: SuiteOutcome::Excused,
+                                results: None,
+                                notes: vec![format!(
+                                    "{}: excused, ran out of time with only excused tests running or failing: {}",
+                                    suite.name,
+                                    excused.join(", ")
+                                )],
+                            };
+                        }
                         let mut extra = format!("`{}` is red ({why}).", suite.name);
                         if why == RAN_OUT_OF_TIME {
                             let _ = std::fs::write(
