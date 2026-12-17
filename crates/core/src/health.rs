@@ -67,6 +67,9 @@ pub struct Limits {
     pub undiagnosed_ms: u64,
     /// A pending diagnosis older than this.
     pub pending_diagnosis_ms: u64,
+    /// A task handed to the owner this long ago, with no word since, is run through the
+    /// recovery ladder again and named in `failures:handed-off` (#2922). 0: never.
+    pub handoff_ttl_ms: u64,
     /// The same failure on this many tasks.
     pub same_failure: usize,
     /// Landing or the base red for this long.
@@ -113,6 +116,7 @@ impl Default for Limits {
             cpu_gate_ms: 30 * MIN,
             undiagnosed_ms: 30 * MIN,
             pending_diagnosis_ms: 6 * H,
+            handoff_ttl_ms: 2 * H,
             same_failure: 3,
             red_ms: 3 * H,
             update_failures: 3,
@@ -323,6 +327,8 @@ pub struct FailedFact {
     pub failed_ms: u64,
     /// A diagnosis is expected for it (class `code`, the project asks for them) and none exists.
     pub undiagnosed: bool,
+    /// How long ago recovery handed the task to the owner (0: it was not handed off).
+    pub handed_off_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1054,6 +1060,26 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             "failures",
             Severity::Warn,
             format!("failed without a diagnosis: {}", list(&undiagnosed)),
+            vec![],
+        ));
+    }
+    let handed: Vec<u64> = x
+        .failed
+        .iter()
+        .filter(|t| {
+            t.handed_off_ms > 0 && l.handoff_ttl_ms > 0 && t.handed_off_ms > l.handoff_ttl_ms
+        })
+        .map(|t| t.task)
+        .collect();
+    if !handed.is_empty() {
+        out.push(f(
+            "failures:handed-off".into(),
+            "failures",
+            Severity::Warn,
+            format!(
+                "handed to the owner and unanswered past the limit: {}",
+                list(&handed)
+            ),
             vec![],
         ));
     }
@@ -2424,6 +2450,7 @@ mod tests {
             signature: sig.into(),
             failed_ms: H,
             undiagnosed,
+            ..Default::default()
         };
         let x = Facts {
             failed: vec![
@@ -2454,6 +2481,34 @@ mod tests {
                 "failures:update"
             ]
         );
+    }
+
+    #[test]
+    fn a_task_handed_off_past_the_ttl_is_found() {
+        let failed = |task, handed_off_ms| FailedFact {
+            task,
+            signature: format!("sig{task}"),
+            failed_ms: 10 * H,
+            handed_off_ms,
+            ..Default::default()
+        };
+        let x = Facts {
+            failed: vec![failed(1, 3 * H), failed(2, H), failed(3, 0)],
+            ..Default::default()
+        };
+        let found = judge(&x, &l());
+        let f = found
+            .iter()
+            .find(|f| f.key == "failures:handed-off")
+            .expect("finding");
+        assert!(f.summary.contains('1') && !f.summary.contains('2'), "{f:?}");
+        let off = Limits {
+            handoff_ttl_ms: 0,
+            ..l()
+        };
+        assert!(!judge(&x, &off)
+            .iter()
+            .any(|f| f.key == "failures:handed-off"));
     }
 
     #[test]

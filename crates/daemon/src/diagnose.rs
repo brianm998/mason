@@ -947,6 +947,17 @@ pub fn start_with(d: &Arc<Daemon>, task: TaskId, run: StepRunId, opts: Opts) -> 
     // two sessions.
     let rows = d.store.diagnoses(Some(task.0)).map_err(|e| e.to_string())?;
     budget(&rows, failed_at)?;
+    // The streak of sessions without a verdict is a pipeline fault: nothing new starts until it
+    // has stood down, and the tasks wait (a "no session started" row) instead of being handed
+    // off one by one (#2922).
+    if !manual
+        && crate::fallback::paused(&d.store.diagnoses(None).unwrap_or_default(), now_ms())
+    {
+        return Err(
+            "recovery is paused: the last sessions all ended without a verdict (see the alert)"
+                .into(),
+        );
+    }
     let mark = RunMark::take(&scope(d), task.0).ok_or("a diagnosis is already running")?;
     let d = d.clone();
     std::thread::Builder::new()
@@ -957,6 +968,11 @@ pub fn start_with(d: &Arc<Daemon>, task: TaskId, run: StepRunId, opts: Opts) -> 
             }));
             if r.is_err() {
                 tracing::error!(task = task.0, "the diagnosis panicked");
+                crate::recovery::handoff_without_verdict(
+                    &d,
+                    task,
+                    "the recovery session failed inside the daemon",
+                );
             }
         })
         .map(|_| ())
@@ -971,7 +987,12 @@ fn diagnose(
     mark: &RunMark,
     opts: &Opts,
 ) {
-    let Ok(w) = d.world() else { return };
+    let Ok(w) = d.world() else {
+        if opts.stall.is_none() {
+            crate::fallback::no_session(d, task, failed_at, "the world could not be read");
+        }
+        return;
+    };
     let Some(t) = w.tasks.get(&task) else { return };
     if t.state != State::Failed && opts.stall.is_none() {
         return;
@@ -984,6 +1005,9 @@ fn diagnose(
         )
     });
     if d.project(t.project).is_none() {
+        if opts.stall.is_none() {
+            crate::fallback::no_session(d, task, failed_at, "the task's project is not registered");
+        }
         return;
     }
     let so_far = d
@@ -993,8 +1017,19 @@ fn diagnose(
     let reason = t.failure.clone().unwrap_or_default();
     let (title, body) = (t.title.clone(), t.body.clone());
     let steps: Vec<String> = crate::jobs::task_step_names(d, task);
-    let Ok(c) = crate::jobs::ctx(d, task, run) else {
-        return;
+    let c = match crate::jobs::ctx(d, task, run) {
+        Ok(c) => c,
+        Err(e) => {
+            if opts.stall.is_none() {
+                crate::fallback::no_session(
+                    d,
+                    task,
+                    failed_at,
+                    &format!("the step context could not be made: {e}"),
+                );
+            }
+            return;
+        }
     };
     // A diagnosis asked for late reads a worktree the sweep may have removed (s1145).
     if let Err(e) = crate::worktrees::restore(d, task) {
@@ -1058,7 +1093,7 @@ fn diagnose(
         _ => text,
     };
     let (agent, eff) = crate::jobs::session_agent(&c);
-    let (mut spec, ran_on) = session_spec(&text, wt, &c.project, &eff, agent.provider);
+    let (spec, mut ran_on) = session_spec(&text, wt, &c.project, &eff, agent.provider);
     mark.ran_on(&ran_on);
     let adapter = crate::jobs::adapter(&c);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
@@ -1085,55 +1120,100 @@ fn diagnose(
             (format!("the diff against {base}"), diff),
         ]
     };
-    let validator: mason_adapter_api::contract::Validator = Box::new(move |tool, args| {
-        if tool != "submit_diagnosis" {
-            return Ok(());
-        }
-        match args["quote"].as_str() {
-            Some(q) => mason_adapter_api::contract::check_quote(q, &materials)
-                .map_err(|why| vec![format!("quote: {why}")]),
-            None => Ok(()),
-        }
-    });
-    let contract =
-        ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
-    crate::statetools::attach(&contract, d);
-    let key = format!("t{}r{}diag{}", task.0, run.0, so_far);
-    let sock = d.cfg.sockets_dir().join(format!("{key}.sock"));
-    if let Err(e) = contract.serve_session(d, &sock) {
-        // Not silent (task 1675): a session that cannot start leaves the owner a brief and an
-        // alert, not a failed task nobody looks at and a card that never comes.
-        tracing::warn!(task = task.0, sock = %sock.display(), "the diagnosis contract could not be served: {e}");
-        crate::recovery::handoff_without_verdict(
-            d,
-            task,
-            &format!(
+    // One session: its contract, the quote check, the slot, the run. Called again for the tier
+    // retry of a crash, a lost host or the deadline (#2922).
+    let attempt = |spec: SessionSpec, tag: &str| -> Result<mason_adapters::runner::StepReport, Early> {
+        let materials = materials.clone();
+        let validator: mason_adapter_api::contract::Validator = Box::new(move |tool, args| {
+            if tool != "submit_diagnosis" {
+                return Ok(());
+            }
+            match args["quote"].as_str() {
+                Some(q) => mason_adapter_api::contract::check_quote(q, &materials)
+                    .map_err(|why| vec![format!("quote: {why}")]),
+                None => Ok(()),
+            }
+        });
+        let contract = ContractHandle::with_validator(
+            StepKind::Diagnose,
+            Box::new(NoChecks),
+            Some(validator),
+        );
+        crate::statetools::attach(&contract, d);
+        let key = format!("t{}r{}diag{}{tag}", task.0, run.0, so_far);
+        let sock = d.cfg.sockets_dir().join(format!("{key}.sock"));
+        if let Err(e) = contract.serve_session(d, &sock) {
+            // Not silent (task 1675): a session that cannot start leaves the owner a brief and an
+            // alert, not a failed task nobody looks at and a card that never comes.
+            tracing::warn!(task = task.0, sock = %sock.display(), "the diagnosis contract could not be served: {e}");
+            return Err(Early::Socket(format!(
                 "the recovery session could not start: its contract socket {} could not be served ({e})",
                 sock.display()
-            ),
-        );
-        return;
-    }
-    spec.env = c.project.agent_env.clone();
-    spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.env.push(("MASON_TASK".into(), task.0.to_string()));
-    spec.tool_timeout = std::time::Duration::from_secs(120);
-    spec.deadline = Some(std::time::Duration::from_secs(900));
-    spec.run_key = Some(key);
-    // The same session slot an agent step takes; the diagnosis waits for it like any request and
-    // gives it back when it ends.
-    let Ok(_slot) = crate::jobs::acquire_llm(&c) else {
+            )));
+        }
+        let mut spec = spec;
+        spec.env = c.project.agent_env.clone();
+        spec.env.retain(|(k, _)| k != "MASON_TASK");
+        spec.env.push(("MASON_TASK".into(), task.0.to_string()));
+        spec.tool_timeout = std::time::Duration::from_secs(120);
+        spec.deadline = Some(std::time::Duration::from_secs(900));
+        spec.run_key = Some(key);
+        // The same session slot an agent step takes; the diagnosis waits for it like any request
+        // (until the task closes or the wait is too long) and gives it back when it ends.
+        let Ok(slot) = crate::jobs::acquire_llm(&c) else {
+            contract.shutdown();
+            return Err(Early::Slot);
+        };
+        let report = runner.run(spec, &contract);
+        drop(slot);
         contract.shutdown();
-        return;
+        Ok(report)
     };
-    let report = runner.run(spec, &contract);
-    drop(_slot);
-    contract.shutdown();
+    let early = |e: Early| match e {
+        Early::Socket(why) => crate::recovery::handoff_without_verdict(d, task, &why),
+        Early::Slot => {
+            if opts.stall.is_none() {
+                crate::fallback::no_session(
+                    d,
+                    task,
+                    failed_at,
+                    "no LLM session slot was given (the task closed or the wait was too long)",
+                );
+            }
+        }
+    };
+    let mut report = match attempt(spec, "") {
+        Ok(r) => r,
+        Err(e) => return early(e),
+    };
     // A session that never started looked at nothing: it spends no budget and says nothing
     // about the task (s1287).
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(d, c.project_id, said);
         return;
+    }
+    // Rung one of the ladder: a crash, a lost host or the deadline is tried once more at another
+    // tier. The row is a recovery row, not a diagnosis, so no budget is spent (#2922).
+    if !matches!(report.end, StepEnd::Accepted { .. }) {
+        let end = end_name(&report.end);
+        let rows = d.store.recoveries(Some(task.0)).unwrap_or_default();
+        if crate::fallback::next_rung(&end, &rows, failed_at) == crate::fallback::Rung::Tier {
+            crate::fallback::note_tier_attempt(d, task.0, failed_at, &end);
+            let (spec2, ran2) =
+                repeat_session_spec(&text, wt, &c.project, &eff, agent.provider);
+            mark.ran_on(&ran2);
+            match attempt(spec2, "alt") {
+                Ok(r) => {
+                    if let Some(said) = crate::agentbin::could_not_start(&r.end) {
+                        crate::agentbin::launch_failed(d, c.project_id, said);
+                        return;
+                    }
+                    report = r;
+                    ran_on = ran2;
+                }
+                Err(e) => return early(e),
+            }
+        }
     }
     let StepEnd::Accepted { submission, .. } = report.end else {
         let end = end_name(&report.end);
@@ -1156,9 +1236,12 @@ fn diagnose(
             failed_at,
         );
         // Nothing is left behind but the failure line, so the daemon writes the brief itself.
-        crate::recovery::handoff_without_verdict(
+        // The ladder goes on: the streak pauses recovery, else a retry from develop, else the
+        // owner (#2922).
+        crate::fallback::after_no_verdict(
             d,
             task,
+            &end,
             "the recovery session ended without a verdict",
         );
         return;
@@ -1168,6 +1251,14 @@ fn diagnose(
         o.insert("ran_on".into(), json!(ran_on));
     }
     record_verdict(d, c.task, submission);
+}
+
+/// Why a session attempt ended before it had a report.
+enum Early {
+    /// The contract socket could not be served: the owner gets a brief.
+    Socket(String),
+    /// The slot wait ended without a slot.
+    Slot,
 }
 
 /// How a session that gave no verdict ended, in words a row can keep: `deadline`, `no_submission`
@@ -1407,6 +1498,8 @@ pub fn record_verdict(d: &Arc<Daemon>, task: TaskId, a: Value) {
             Err(e) => {
                 tracing::warn!(task, "the diagnosis could not be applied: {e}");
                 let _ = d.store.set_diagnosis_status(id, "pending", 0);
+                // A card left for the owner is read by triage like the other paths (#2922).
+                crate::triage::on_failure_card(d, TaskId(task));
             }
         }
     }

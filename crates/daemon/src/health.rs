@@ -295,6 +295,8 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                             .iter()
                             .any(|r| r.task == t.id.0 && r.failed_at == t.state_entered_at.0)
                         && !crate::recovery::explained(d, t.id.0, t.state_entered_at.0),
+                    handed_off_ms: crate::fallback::handed_off_since(d, t.id.0, t.state_entered_at.0)
+                        .map_or(0, |at| now.saturating_sub(at)),
                 });
             }
             _ => {}
