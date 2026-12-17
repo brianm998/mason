@@ -94,6 +94,7 @@ impl Failure {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn session(
     d: &Daemon,
     p: &ProjectCfg,

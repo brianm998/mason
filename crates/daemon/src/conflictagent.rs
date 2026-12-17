@@ -102,6 +102,7 @@ pub(crate) type StopCheck<'a> = dyn Fn() -> Option<String> + Sync + 'a;
 const STOP_POLL: Duration = Duration::from_millis(500);
 
 /// A bounded landing chat with write access to its worktree and no pipeline tools.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_session(
     d: &Daemon,
     p: &crate::config::ProjectCfg,
