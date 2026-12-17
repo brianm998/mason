@@ -133,6 +133,8 @@ class Announcer(
     var daemonDown by mutableStateOf(false)
         private set
     private var lostSince: Long? = null
+    private var holdUntilMs: Long? = null
+    private var holdWhat = ""
     private val seen = mutableSetOf<String>()
     /** The bar rows for what was spoken, oldest first; a row stays until its alert clears. */
     var spokenRows by mutableStateOf<List<SpokenRow>>(emptyList())
@@ -243,6 +245,10 @@ class Announcer(
 
     // ---- the lost connection ----
 
+    /** A planned restart is awaited: no "daemon down" before `untilMs`, and then it says `what` instead (null lifts it). */
+    @Synchronized
+    fun holdDaemonDown(untilMs: Long?, what: String) { holdUntilMs = untilMs; holdWhat = what }
+
     /** The connection went down (call on each failed attempt; only the first sets the clock). */
     @Synchronized
     fun connectionLost(nowMs: Long) { if (lostSince == null) lostSince = nowMs }
@@ -260,8 +266,10 @@ class Announcer(
     fun check(nowMs: Long) {
         val t = lostSince ?: return
         if (daemonDown || nowMs - t < DAEMON_DOWN_AFTER_MS) return
+        val hold = holdUntilMs
+        if (hold != null && nowMs < hold) return
         daemonDown = true
-        enqueue(Announcement("daemon_down:$t", "daemon_down", DAEMON_DOWN_SENTENCE))
+        enqueue(Announcement("daemon_down:$t", "daemon_down", if (hold == null) DAEMON_DOWN_SENTENCE else "mason D $holdWhat."))
     }
 
     // ---- settings ----

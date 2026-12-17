@@ -616,6 +616,7 @@ impl AgentAdapter for ClaudeAdapter {
             read_only_mode: true,
             model_on_resume: true,
             models: vec!["opus".into(), "sonnet".into(), "haiku".into()],
+            ..Default::default()
         }
     }
 
