@@ -230,5 +230,3 @@ fn a_mechanical_lint_fix_does_not_start_the_agent() {
     both_landed(&w, a, b);
     assert!(!std::path::PathBuf::from(format!("{}.argv", w.s.script.display())).exists());
 }
-
-// diagnostic edit (#2940), reverted
