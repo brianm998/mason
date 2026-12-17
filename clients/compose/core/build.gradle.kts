@@ -30,3 +30,12 @@ tasks.test {
     // skipped task prints none, which reads as "0 tests ran".
     outputs.upToDateWhen { false }
 }
+
+// Pin Java and Kotlin to one target so a newer JDK on the runner cannot make them disagree.
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+}
