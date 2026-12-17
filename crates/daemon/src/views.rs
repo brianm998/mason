@@ -2686,9 +2686,18 @@ impl<'a> Ctx<'a> {
             eta_red_round_ms: estimate.as_ref().and_then(|e| e.red_round_ms).unwrap_or(0),
             fix_line: String::new(),
             rung_line: String::new(),
+            plan_note: String::new(),
+            held_out: 0,
         };
         let line = {
             let mut line = line;
+            if open {
+                (line.plan_note, line.held_out) = self
+                    .d
+                    .landing()
+                    .plan_of(&ids(&b.tasks))
+                    .unwrap_or_else(|| self.plan_note_of(&b.project, &members));
+            }
             let (_, fixes, live, rungs) = self.fix_view(b);
             line.fix_line = crate::fixvisible::fix_line(live.as_ref(), &fixes);
             line.rung_line = crate::fixvisible::rung_line(&rungs, &fixes);
@@ -2698,6 +2707,19 @@ impl<'a> Ctx<'a> {
             crate::github_links::check_batch(&base, &line);
         }
         line
+    }
+
+    /// How an open batch was chosen, and how many waiting tasks it holds out (#2826), from the
+    /// project's conflict graph as it is now: for a batch whose note was not kept (formed before
+    /// a restart).
+    fn plan_note_of(&self, project: &str, members: &[u64]) -> (String, u32) {
+        let Some(pid) = self.d.project_id_by_name(project) else {
+            return Default::default();
+        };
+        let cfg = crate::landing::load_config(self.d, pid).ok();
+        let graph = crate::landing::conflict_graph(self.d, pid, cfg.as_ref(), false);
+        let waiting: Vec<u64> = self.d.landing().queued(pid).iter().map(|t| t.0).collect();
+        graph.plan_note(members, &waiting)
     }
 
     /// The batch as one thing (s788): its state in words, severity, time in the phase and the
@@ -2826,6 +2848,7 @@ impl<'a> Ctx<'a> {
             }
             let mut position = 0;
             let waits = crate::landing::queue_waits(self.d, *pid);
+            let graph = crate::landing::conflict_graph(self.d, *pid, cfg.as_ref(), true);
             for id in self.d.landing().queued(*pid) {
                 let Some(t) = self.w.tasks.get(&id) else {
                     continue;
@@ -2863,6 +2886,9 @@ impl<'a> Ctx<'a> {
                         self.d.landing().holds_batch_work(*pid),
                     ),
                     row: Some(self.card_row(t)),
+                    conflicts: conflict_infos(&graph, id.0),
+                    difficult: graph.difficult.get(&id.0).cloned().unwrap_or_default(),
+                    resolved_ahead: graph.ahead.get(&id.0).cloned().unwrap_or_default(),
                     ..Default::default()
                 });
             }
@@ -3800,6 +3826,19 @@ fn log_tail(d: &Daemon, id: u64) -> String {
         m.insert(id, (stamp, tail.clone()));
     }
     tail
+}
+
+/// A task's conflicts as the protocol carries them (#2826).
+fn conflict_infos(g: &crate::conflict_view::Graph, task: u64) -> Vec<mason_protocol::ConflictInfo> {
+    g.seen_by(task)
+        .into_iter()
+        .map(|s| mason_protocol::ConflictInfo {
+            with: s.with_text(),
+            files: s.files,
+            kind: s.kind.into(),
+            evidence: s.evidence,
+        })
+        .collect()
 }
 
 fn planned_line(i: usize, g: &mason_landing::plan::PlannedGroup, starts: String) -> PlannedGroup {

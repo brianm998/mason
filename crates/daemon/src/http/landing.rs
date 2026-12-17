@@ -139,6 +139,9 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                                         "eta_green_ms": (b.eta_green_ms > 0).then_some(b.eta_green_ms),
                                         "eta_red_round_ms": (b.eta_red_round_ms > 0).then_some(b.eta_red_round_ms),
                                         "eta_text": b.eta_text,
+                                        // #2826: how the batch was chosen.
+                                        "plan_note": b.plan_note,
+                                        "held_out": b.held_out,
                                     }),
                                 ),
                             )
@@ -246,6 +249,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         "step": step, "step_line": step_line, "steps": steps, "ended": ended,
                         "eta_green_ms": eta["eta_green_ms"], "eta_red_round_ms": eta["eta_red_round_ms"],
                         "eta_text": eta["eta_text"],
+                        "plan_note": eta["plan_note"], "held_out": eta["held_out"],
                         "verify_round": rounds.0, "round_limit": rounds.1, "split_round": rounds.2,
                         "id": b.id, "project": b.project, "phase": b.phase, "tasks": b.tasks,
                         "landed": b.landed, "parked": b.parked, "note": b.note, "head": b.head,
@@ -298,6 +302,29 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                         .zip(lands)
                         .map(|(g, t)| json!({"tasks": g.tasks, "lands_text": t}))
                         .collect::<Vec<_>>());
+                    // #2826: the conflict graph, and a line per waiting task that has a conflict.
+                    if let Some(pid) = pid {
+                        let cfg = crate::landing::load_config(&d2, pid).ok();
+                        let g = crate::landing::conflict_graph(&d2, pid, cfg.as_ref(), true);
+                        p["conflicts"] = json!(g
+                            .edges
+                            .iter()
+                            .map(|e| json!({
+                                "task": e.task,
+                                "other": e.other.map_or(json!("base"), |o| json!(o)),
+                                "files": e.files, "kind": e.kind, "evidence": e.evidence,
+                            }))
+                            .collect::<Vec<_>>());
+                        p["conflict_lines"] = json!(d2
+                            .landing()
+                            .queued(pid)
+                            .iter()
+                            .filter_map(|t| {
+                                let l = g.line(t.0);
+                                (!l.is_empty()).then(|| json!({"task": t.0, "line": l}))
+                            })
+                            .collect::<Vec<_>>());
+                    }
                     p["eta_accuracy"] =
                         json!(crate::landing_eta::accuracy_text(&d2, &name).unwrap_or_default());
                     p

@@ -71,6 +71,16 @@ impl Predict {
         &self.sem_pairs
     }
 
+    /// The predicted conflicts of each task with the base tip, for the views.
+    pub fn base_conflicts(&self) -> &BTreeMap<u64, Vec<String>> {
+        &self.base
+    }
+
+    /// What each task's change breaks in the base tip, for the views.
+    pub fn semantic_bases(&self) -> &BTreeMap<u64, Vec<Finding>> {
+        &self.sem_base
+    }
+
     /// The predicted pairs, for the views.
     pub fn pairs(&self) -> &[(u64, u64, Vec<String>)] {
         &self.pairs
