@@ -1475,6 +1475,7 @@ pub(super) fn evidence_of(
 }
 
 /// Write `ev` to the store under the key (`def_hash`, `tree`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_evidence(
     store: &mason_store::Store,
