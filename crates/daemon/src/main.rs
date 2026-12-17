@@ -520,6 +520,14 @@ fn main() {
                 mason_daemon::daemon::now_ms(),
                 &what,
             );
+            // Tell the monitors this stop is on purpose, bounded so launchd's timeout holds.
+            mason_daemon::restart_notice::announce_async(
+                &d_stop,
+                "stop",
+                "",
+                mason_daemon::restart_notice::FLUSH_BOUND,
+            )
+            .await;
             let d_save = d_stop.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 d_save.save_cpu_history();

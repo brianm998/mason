@@ -51,6 +51,7 @@ public final class MonitorModel {
             sidebarRevision &+= 1
             updateLinkSidebar(sidebar)
             searchIndex = nil
+            resting.rebuild(from: sidebar)
         }
     }
     /// Bumped on every new sidebar, so derived layouts know when to be rebuilt.
@@ -158,9 +159,14 @@ public final class MonitorModel {
     /// A task's cells as its last sidebar view drew them, without reading the live entry (so a
     /// view that calls this is not redrawn by a progress message).
     public func restingCells(task id: UInt64) -> [ProgressCell] {
-        for sec in sidebar?.sections ?? [] { if let r = sec.rows.first(where: { $0.id == id }) { return r.progress } }
-        return []
+        resting.entry(id).cells
     }
+    /// The resting cells of one task as an observable of its own: a card that reads it is redrawn
+    /// only when this task's cells change, not on every sidebar push.
+    public func restingEntry(task id: UInt64) -> RestingCells { resting.entry(id) }
+    /// How many times the by-task dictionary was rebuilt (once per sidebar assignment).
+    public var restingRebuilds: Int { resting.rebuilds }
+    let resting = RestingStore()
     public var lastSeq: UInt64 {
         get { live.lastSeq }
         set { live.lastSeq = newValue }
@@ -475,6 +481,10 @@ public final class MonitorModel {
     public let announcer: Announcer
     /// The connection has been down long enough to call the daemon down: a banner, muted or not.
     public private(set) var daemonDown = false
+    /// masond said it is restarting on purpose (task 2987); nil otherwise.
+    public private(set) var restarting: RestartNotice?
+    /// The monitor's clock as of the last `pulse`, which the restart countdown reads.
+    public private(set) var clock = Date()
     /// This monitor's name when it asks to speak; one per launch.
     public let clientId = UUID().uuidString
     /// The selected project filter ("" is all projects). Everything the daemon computes for a
@@ -618,6 +628,7 @@ public final class MonitorModel {
     /// a claim to speak, whose answer carries what the daemon wants said.
     public func pulse(now: Date = Date()) {
         muteBox.value = muted
+        if clock != now { clock = now }
         announcer.check(now: now)
         expireUnanswered(now: now)
         if daemonDown != announcer.daemonDown { daemonDown = announcer.daemonDown }
@@ -1978,7 +1989,11 @@ public final class MonitorModel {
         }
         flushProgress()
         switch m.body {
+        case .restarting(let r)?:
+            noteRestarting(r)
         case .welcome(let w)?:
+            // Serving again: a restart announced before is over.
+            clearRestarting()
             if !connected { connected = true }
             if reconnecting { reconnecting = false }
             if refusedStatus != nil { refusedStatus = nil }
@@ -2243,6 +2258,35 @@ public final class MonitorModel {
         announcer.connectionRestored()
     }
 
+    /// masond announced a planned restart: remember when it is due back, and hold off the
+    /// daemon-down state and its speech until that time plus a margin has passed.
+    public func noteRestarting(_ r: Mason_V1_Restarting, now: Date = Date()) {
+        let n = RestartNotice(reason: r.reason, to: r.to, planned: TimeInterval(max(r.plannedDowntimeMs, 0)) / 1000, at: now)
+        restarting = n
+        announcer.holdDaemonDown(until: n.graceEnds, what: n.afterWhat)
+    }
+
+    /// A daemon is serving again (or the restart never happened): nothing is awaited.
+    public func clearRestarting() {
+        if restarting != nil { restarting = nil }
+        announcer.holdDaemonDown(until: nil, what: "")
+    }
+
+    /// How long until the one try right when the daemon is due back; nil when none is pending.
+    public func restartRetryWait(now: Date) -> TimeInterval? {
+        guard let n = restarting, !connected else { return nil }
+        let wait = n.expectedBack.timeIntervalSince(now)
+        return wait > 0 ? wait : nil
+    }
+
+    /// The connection banner's line while a planned restart is awaited, or nil.
+    public func restartBannerText(now: Date) -> String? {
+        guard let n = restarting, !connected, now < n.graceEnds else { return nil }
+        let what = n.what
+        let left = Int(n.expectedBack.timeIntervalSince(now).rounded(.up))
+        return left > 0 ? "\(what) — back in ~\(left) s" : "\(what) — taking longer than expected"
+    }
+
     public func disconnected(now: Date = Date()) {
         if refusedStatus != nil { refusedStatus = nil }
         if connected { connected = false }
@@ -2475,3 +2519,35 @@ public struct SSHKeyList: Equatable, Sendable {
 }
 
 final class MuteBox { var value = false }
+
+/// masond's announcement that it is restarting on purpose, as the monitor keeps it.
+public struct RestartNotice: Equatable, Sendable {
+    /// `update`, `restart` or `stop`.
+    public var reason: String
+    /// The new build's hash for an update; may be empty.
+    public var to: String
+    public var received: Date
+    public var planned: TimeInterval
+
+    public init(reason: String, to: String, planned: TimeInterval, at: Date) {
+        self.reason = reason
+        self.to = to
+        self.planned = planned
+        self.received = at
+    }
+
+    /// When the daemon is due back, by this monitor's clock (the daemon's may differ).
+    public var expectedBack: Date { received.addingTimeInterval(planned) }
+    /// The margin after the due time: half the planned downtime, at least 15 s.
+    public var grace: TimeInterval { max(15, planned / 2) }
+    public var graceEnds: Date { expectedBack.addingTimeInterval(grace) }
+
+    /// "masond restarting (update to 1a2b3c4)".
+    public var what: String {
+        guard reason == "update" else { return "masond restarting" }
+        return to.isEmpty ? "masond restarting (update)" : "masond restarting (update to \(String(to.prefix(7))))"
+    }
+
+    /// "did not come back after the update" (or "the restart").
+    public var afterWhat: String { "did not come back after the \(reason == "update" ? "update" : "restart")" }
+}
