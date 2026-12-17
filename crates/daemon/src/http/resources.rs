@@ -123,6 +123,15 @@ async fn resources(Shared(d): Shared<Arc<Daemon>>) -> Res {
             let mut v = d2.broker.snapshot();
             if let Some(g) = v.get_mut("gha").and_then(|g| g.as_object_mut()) {
                 g.insert("runs".into(), crate::remote::holder_views(&d2).into());
+                if let Some(v) = crate::remote::reconcile_view() {
+                    g.insert(
+                        "github".into(),
+                        json!({
+                            "running": v.github_running, "queued": v.github_queued,
+                            "held": v.held, "mismatches": v.mismatches, "unowned": v.unowned,
+                        }),
+                    );
+                }
             }
             if let Some(o) = v.as_object_mut() {
                 o.insert("nodes".into(), crate::nodes::count_views(&d2).into());

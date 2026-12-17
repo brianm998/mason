@@ -29,8 +29,12 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   `cargo test -p <pkg> <target> -- --exact <names>` per target, failed and world-starved tests only).
 - Never rerun the whole workspace to check a few failures.
 - **No timing assertions.** They go red when the machine is busy, which it usually is.
-- Deleting or renaming a test trips the weakening scan: in the same commit message and in the one
-  weakening question, name each removed test and the test (or deleted code) that replaces it; a waiver
+- Deleting or renaming a test trips the weakening scan: in the same commit message, name each removed
+  test and the test (or deleted code) that replaces it. At `submit_change` the trust reviewer judges
+  the finding first: if it approves, the waiver is recorded and the submission accepted; if it objects,
+  the submission is refused with its concerns. Ask the owner with the question key `weakening` only
+  after such an objection, naming each removed test and its replacement and quoting the reviewer's
+  concerns; a question about a change the reviewer approved is not asked. A waiver
   covers the removals it listed (file, kind, count), not the head: a develop merge or a commit that
   adds no new or larger removal keeps it, and a new or larger removal needs a new waiver.
 - Clear a weakening finding yourself: for each removed test or assertion, add one that checks the new

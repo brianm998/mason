@@ -116,6 +116,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                         Text(batchHeaderText(group), style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.weight(1f, fill = false))
                         GithubHeaderLink(cur, "landing:github")
                     }
+                    BadgeRows(model, LandingCards.batchBadges(cur), "landing:badges:${c.project}")
                     batchStepBar(group)?.let { StepBar(it, theme) }
                     if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
                     cur.ci?.let { ci ->
@@ -149,6 +150,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                         LinkedText(model, LandingCards.plannedText(g, n == 0), theme.body(color = theme.muted), modifier = Modifier.weight(1f, fill = false))
                         CloseWindowButton(model, c.project, g.tasks.size, model.canCloseWindow(g))
                     }
+                    BadgeRows(model, LandingCards.plannedBadges(g), "landing:badges:${c.project}:${g.ordinal}")
                     g.tasks.forEach { t -> LandingTaskCard(model, LandingCards.item(c, t)) }
                 }
             }
@@ -212,5 +214,20 @@ private fun DragEdge(left: Boolean, onDelta: (Float) -> Unit, tag: String, grip:
             Box(Modifier.fillMaxHeight().padding(vertical = 12.dp).padding(end = 2.dp).width(2.dp)
                 .background(theme.muted.copy(alpha = 0.6f)).testTag(grip))
         }
+    }
+}
+
+/** Rank, priority and client-only chips, then one linked line per kept-apart or waits-on entry (#2960). Nothing for an older daemon. */
+@Composable
+internal fun BadgeRows(model: MonitorModel, b: LandingCards.Badges, tag: String) {
+    if (b.isEmpty) return
+    val theme = LocalTheme.current
+    Column(Modifier.testTag(tag), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+        if (b.chips.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                b.chips.forEach { Text(it, style = theme.small(FontWeight.SemiBold, theme.muted)) }
+            }
+        }
+        b.lines.forEach { LinkedText(model, it, theme.small(color = theme.muted)) }
     }
 }

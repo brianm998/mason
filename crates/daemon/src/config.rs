@@ -44,6 +44,8 @@ pub struct DaemonConfig {
     pub retention_days: u64,
     /// Where CPU use is read for the compile gate. `None`: the test config's `cpu_file`, else the OS.
     pub cpu: Option<std::sync::Arc<dyn crate::cpu::CpuSource>>,
+    /// A sandbox daemon (the self-test's) never asks GitHub for a newer version.
+    pub no_update_checker: bool,
     /// Where free disk is read for the disk floor. `None`: the test config's `disk_file`, else the OS.
     pub disk: Option<std::sync::Arc<dyn crate::disk::DiskSource>>,
     /// How often the volume is read (the test config key `disk_every_ms` sets it for the exit script).
@@ -1756,6 +1758,7 @@ impl DaemonConfig {
             config_dir: config_dir.into(),
             max_concurrent: DEFAULT_LLM_SESSIONS,
             cpu: None,
+            no_update_checker: false,
             disk: None,
             disk_every: crate::disk::DEFAULT_EVERY,
             sweep_interval: Duration::from_secs(120),

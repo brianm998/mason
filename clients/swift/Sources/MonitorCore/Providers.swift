@@ -397,6 +397,10 @@ public struct ProviderWindowLine: Equatable, Sendable, Identifiable {
     public var blocked: Bool
     /// The window's zone (task 2296), the tone of its run-out line.
     public var tone: ProviderTone
+    /// Task 2989: a reading from before the latest snapshot; drawn muted with `age`.
+    public var lastKnown: Bool = false
+    /// "last reading 2 h 0 m ago" for a last-known window, else "".
+    public var age: String = ""
 
     public static func tone(zone: String) -> ProviderTone {
         switch zone {
@@ -429,12 +433,14 @@ public struct ProviderUsage: Equatable, Sendable {
             let text: String
             if !w.reported { text = "not reported yet" } else if let v = pct {
                 text = "\(Int(v.rounded()))% used · \(100 - Int(v.rounded()))% left"
+            } else if w.lastKnown && !w.resetsText.isEmpty { text = w.resetsText
             } else { text = "no percentage reported" }
             return ProviderWindowLine(
                 id: w.id, label: w.label, percent: pct, text: text,
                 reset: w.reported ? Self.resetText(w, now: now, timeZone: timeZone) ?? "" : "",
                 runsOut: w.runsOutText, blocked: w.state == "blocked",
-                tone: ProviderWindowLine.tone(zone: w.zone))
+                tone: ProviderWindowLine.tone(zone: w.zone),
+                lastKnown: w.lastKnown, age: w.lastKnown ? w.age : "")
         }
         tokensWindow = Self.tokens(p.tokensWindow, "this window")
         tokensWeek = Self.tokens(p.tokensWeek, "this week")
