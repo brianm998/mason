@@ -7196,7 +7196,24 @@ impl Runner {
                             // Failed attempts use their own budget, and none is retried on the
                             // red it already failed on.
                             let failed_before = crate::fixagent::failures(&log_dir);
-                            let signature = crate::fixagent::signature(&vr.failed, &vr.failing);
+                            // A lint red has no failing tests: its output tells reds apart.
+                            let detail = if vr.failing.is_empty()
+                                && self
+                                    .cfg
+                                    .tier("lint")
+                                    .is_some_and(|t| t.suites.iter().any(|s| vr.failed.contains(s)))
+                            {
+                                let text = self
+                                    .lint_text
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                format!("{}{}", error_signature(&text), lint_places(&text))
+                            } else {
+                                String::new()
+                            };
+                            let signature =
+                                crate::fixagent::signature_with(&vr.failed, &vr.failing, &detail);
                             if failed_before.len() >= self.cfg.fix_failures {
                                 fix_notes.push(format!(
                                     "fix-forward skipped ({} failed attempts, the fix_failures cap)",
