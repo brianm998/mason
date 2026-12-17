@@ -639,6 +639,7 @@ fun batchText(b: mason.v1.BatchLine): String {
     if (b.landed.isNotEmpty()) t += ", landed ${list(b.landed)}"
     if (b.parked.isNotEmpty()) t += ", parked ${list(b.parked)}"
     if (b.note.isNotEmpty()) t += ". ${b.note}"
+    if (b.eta_text.isNotEmpty()) t += ". ${b.eta_text}"
     return t
 }
 
@@ -1262,6 +1263,7 @@ fun SectionPage(model: MonitorModel, name: String) {
     Scrolling(model) {
         when (name) {
             "needs_attention" -> NeedsYouList(model)
+            "failed" -> FailedList(model)
             "cpu" -> CpuSection(model)
             "disk" -> DiskSection(model)
             "compilation" -> {

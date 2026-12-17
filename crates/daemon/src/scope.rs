@@ -320,7 +320,8 @@ pub fn expand(template: &str, n: &Narrow, build: bool) -> String {
 }
 
 /// The narrowing for a change. With `tests`, the affected test targets (plus the smoke set when
-/// `smoke`, from `.mason/smoke-tests.txt`); otherwise the touched packages. `named` is the text
+/// `smoke`, from `.mason/smoke-tests.txt`, and the regression set when `regression`, from
+/// `.mason/regression-tests.txt`); otherwise the touched packages. `named` is the text
 /// of the suite's commands: a changed path it names can affect every target. `Err` carries why
 /// everything runs: no cargo, a path that reaches every target (#652), or nothing to run.
 pub fn narrow_for(
@@ -328,9 +329,11 @@ pub fn narrow_for(
     paths: &[String],
     tests: bool,
     smoke: bool,
+    regression: bool,
     named: &str,
 ) -> Result<Narrow, String> {
-    narrow_noted(wt, paths, tests, smoke, named).map(|(n, _)| n)
+    narrow_with_old(wt, paths, tests, smoke, regression, named, None, false, None)
+        .map(|(n, _, _, _, _)| n)
 }
 
 /// [`narrow_for`] for a task's own checks and test step: the finer selection of
@@ -392,7 +395,7 @@ pub fn narrow_with(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<(Narrow, Vec<String>, Vec<String>), String> {
-    narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None)
         .map(|(n, notes, deferred, _, _)| (n, notes, deferred))
 }
 
@@ -411,7 +414,7 @@ pub fn narrow_with_selected(
     budget: Option<&crate::affected::Budget>,
     fine: bool,
 ) -> Result<NarrowSelected, String> {
-    narrow_with_old(wt, paths, tests, smoke, named, budget, fine, None)
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, None)
         .map(|(n, notes, deferred, _, selected)| (n, notes, deferred, selected))
 }
 
@@ -429,7 +432,7 @@ pub fn narrow_explained(
     fine: bool,
     old_rev: Option<&str>,
 ) -> Result<(Narrow, Vec<crate::affected::BinPick>), String> {
-    narrow_with_old(wt, paths, tests, smoke, named, budget, fine, old_rev)
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, budget, fine, old_rev)
         .map(|(n, _, _, bins, _)| (n, bins))
 }
 
@@ -445,7 +448,7 @@ pub fn narrow_against(
     named: &str,
     old_rev: &str,
 ) -> Result<(Narrow, Vec<String>), String> {
-    narrow_with_old(wt, paths, tests, smoke, named, None, false, Some(old_rev))
+    narrow_with_old(wt, paths, tests, smoke, regression_on(wt, paths, smoke), named, None, false, Some(old_rev))
         .map(|(n, notes, _, _, _)| (n, notes))
 }
 
@@ -455,6 +458,7 @@ fn narrow_with_old(
     paths: &[String],
     tests: bool,
     smoke: bool,
+    regression: bool,
     named: &str,
     budget: Option<&crate::affected::Budget>,
     fine: bool,
@@ -525,6 +529,12 @@ fn narrow_with_old(
     if smoke {
         if let Ok(text) = std::fs::read_to_string(wt.join(SMOKE_FILE)) {
             raw = crate::affected::add_smoke(&mut groups, &text);
+        }
+    }
+    // The regression set (decision 2756): a change to C0 code runs the tests of past develop reds.
+    if regression {
+        if let Ok(text) = std::fs::read_to_string(wt.join(REGRESSION_FILE)) {
+            raw.extend(crate::affected::add_smoke(&mut groups, &text));
         }
     }
     let mut notes: Vec<String> = groups.values().flat_map(|g| g.notes.clone()).collect();
@@ -668,6 +678,29 @@ pub fn workspace_packages(wt: &Path) -> Option<Vec<String>> {
 /// The owner-edited list of fast end-to-end targets every task's test step also runs.
 pub const SMOKE_FILE: &str = ".mason/smoke-tests.txt";
 
+/// The owner-edited regression set: tests that went red on develop before (decision 2756). Run
+/// with a change to C0 code, and by the `regression` suite in a batch of a testing pause.
+pub const REGRESSION_FILE: &str = ".mason/regression-tests.txt";
+
+/// Does a change touch C0 code (the integrity tier of `.mason/tiers.toml`, #2897)? A path the
+/// manifest does not name is C2, and a missing or unreadable manifest names none.
+pub fn touches_c0(wt: &Path, paths: &[String]) -> bool {
+    use mason_definition::code_tiers::{Tier, Tiers};
+    let Ok(text) = std::fs::read_to_string(wt.join(".mason/tiers.toml")) else {
+        return false;
+    };
+    let Ok(tiers) = Tiers::parse(&text) else {
+        return false;
+    };
+    paths.iter().any(|p| tiers.tier_of(p, None).0 == Tier::C0)
+}
+
+/// The regression set runs where the smoke set does (a task's test step, a batch) when the
+/// change touches C0 code.
+fn regression_on(wt: &Path, paths: &[String], smoke: bool) -> bool {
+    smoke && touches_c0(wt, paths)
+}
+
 /// `-p a -p b`, for `{packages}`.
 pub fn flags(names: &[String]) -> String {
     names
@@ -769,25 +802,96 @@ mod tests {
         let smoke = Ok(Narrow::Targets(vec!["-p mason-core --lib".to_string()]));
         // Client files are dropped before this, so docs and exit scripts are all that is left.
         let docs = v(&["docs/stages/s1.md", "scripts/exit/s1.sh"]);
-        assert_eq!(narrow_for(d.path(), &docs, true, true, "cargo test"), smoke);
+        assert_eq!(narrow_for(d.path(), &docs, true, true, false, "cargo test"), smoke);
         assert_eq!(
-            narrow_for(d.path(), &v(&[SMOKE_FILE]), true, true, "cargo test"),
+            narrow_for(d.path(), &v(&[SMOKE_FILE]), true, true, false, "cargo test"),
             smoke
         );
-        assert_eq!(narrow_for(d.path(), &[], true, true, "cargo test"), smoke);
-        assert!(narrow_for(d.path(), &[], true, false, "cargo test").is_err());
-        let why = narrow_for(d.path(), &v(&["Cargo.lock"]), true, true, "cargo test");
+        assert_eq!(narrow_for(d.path(), &[], true, true, false, "cargo test"), smoke);
+        assert!(narrow_for(d.path(), &[], true, false, false, "cargo test").is_err());
+        let why = narrow_for(d.path(), &v(&["Cargo.lock"]), true, true, false, "cargo test");
         assert_eq!(why, Err("`Cargo.lock` changed".to_string()));
         // With no coverage map a file outside every package can only be taken to reach every
         // test binary: each package runs (no word scan guesses otherwise, decision 1656).
         let Ok(Narrow::Targets(t)) =
-            narrow_for(d.path(), &v(&["Makefile"]), true, true, "cargo test")
+            narrow_for(d.path(), &v(&["Makefile"]), true, true, false, "cargo test")
         else {
             panic!("a pick was expected");
         };
         for pkg in ["mason-core", "mason-engine", "mason-daemon", "lonely"] {
             assert!(t.contains(&format!("-p {pkg} --lib")), "{pkg}: {t:?}");
         }
+    }
+
+    fn git_init(d: &tempfile::TempDir) {
+        for args in [&["init", "-q"][..], &["add", "-A"]] {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(d.path())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+    }
+
+    fn targets(n: Result<Narrow, String>) -> Vec<String> {
+        match n {
+            Ok(Narrow::Targets(t)) => t,
+            other => panic!("a pick was expected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_regression_lines_are_added_only_when_asked_and_a_missing_file_adds_nothing() {
+        let d = fixture();
+        write(&d.path().join(SMOKE_FILE), "-p mason-core --lib\n");
+        git_init(&d);
+        let docs = vec!["docs/stages/s1.md".to_string()];
+        // No regression file: nothing added and no error, with or without the flag.
+        let plain = narrow_for(d.path(), &docs, true, true, false, "cargo test");
+        assert_eq!(
+            narrow_for(d.path(), &docs, true, true, true, "cargo test"),
+            plain
+        );
+        assert_eq!(targets(plain), vec!["-p mason-core --lib".to_string()]);
+        write(
+            &d.path().join(REGRESSION_FILE),
+            "# past reds\n-p mason-engine --lib -- once::tests::went_red\n",
+        );
+        let with = targets(narrow_for(d.path(), &docs, true, true, true, "cargo test"));
+        assert!(
+            with.contains(&"-p mason-engine --lib -- once::tests::went_red".to_string()),
+            "{with:?}"
+        );
+        assert!(with.contains(&"-p mason-core --lib".to_string()), "{with:?}");
+        let without = targets(narrow_for(d.path(), &docs, true, true, false, "cargo test"));
+        assert!(!without.iter().any(|l| l.contains("went_red")), "{without:?}");
+    }
+
+    #[test]
+    fn only_a_change_to_c0_code_turns_the_regression_set_on() {
+        let d = fixture();
+        write(
+            &d.path().join(".mason/tiers.toml"),
+            "[[rule]]\ntier = \"C0\"\npaths = [\"crates/mason-core/src/**\"]\nreason = \"the log\"\n\n\
+             [[rule]]\ntier = \"C3\"\npaths = [\"crates/lonely/src/**\"]\nreason = \"leaf\"\n",
+        );
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(touches_c0(d.path(), &v(&["crates/mason-core/src/a.rs"])));
+        assert!(touches_c0(
+            d.path(),
+            &v(&["crates/lonely/src/a.rs", "crates/mason-core/src/a.rs"])
+        ));
+        assert!(!touches_c0(d.path(), &v(&["crates/lonely/src/a.rs"])));
+        // A path the manifest does not know is C2.
+        assert!(!touches_c0(d.path(), &v(&["crates/mason-engine/src/a.rs"])));
+        assert!(regression_on(d.path(), &v(&["crates/mason-core/src/a.rs"]), true));
+        assert!(!regression_on(d.path(), &v(&["crates/mason-core/src/a.rs"]), false));
+        assert!(!regression_on(d.path(), &v(&["crates/lonely/src/a.rs"]), true));
+        // No manifest: no path is C0.
+        let none = fixture();
+        assert!(!touches_c0(none.path(), &v(&["crates/mason-core/src/a.rs"])));
     }
 
     /// For `scripts/exit/s703.sh`: a coverage map of the fixture workspace at `origin/develop`
@@ -856,7 +960,7 @@ mod tests {
         if std::env::var("MASON_NARROW_PROBE_COVERED").is_ok() {
             probe_map(Path::new(&root));
         }
-        match narrow_for(Path::new(&root), &paths, true, false, &named) {
+        match narrow_for(Path::new(&root), &paths, true, false, false, &named) {
             Ok(n) => println!("NARROW: {}", n.describe()),
             Err(why) => println!("NARROW: runs whole because {why}"),
         }

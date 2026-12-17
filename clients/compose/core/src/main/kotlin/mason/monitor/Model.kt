@@ -699,6 +699,16 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The queue of sounds and sentences (Part 19). The app gives it a sink that plays them. */
     val announcer = Announcer(isMuted = { muted }, prefs = prefs)
+    /** Whether a header banner is the row of a spoken alert (same kind, same page): it is marked, not shown twice. */
+    fun bannerSpoken(b: mason.v1.Banner): Boolean =
+        b.target.isNotEmpty() && announcer.spokenRows.any { it.kind == b.kind && it.target == b.target }
+
+    /** The spoken alerts that have no header banner: each is its own bar row with a speaker mark. */
+    fun spokenNotificationRows(): List<SpokenRow> {
+        val banners = header?.banners ?: emptyList()
+        return announcer.spokenRows.filter { r -> banners.none { it.target.isNotEmpty() && it.kind == r.kind && it.target == r.target } }
+    }
+
     /** This monitor's name when it asks to speak; one per launch. */
     val clientId: String = java.util.UUID.randomUUID().toString()
     private var lastClaim = 0L

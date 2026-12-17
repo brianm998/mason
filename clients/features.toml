@@ -414,6 +414,15 @@ ios = "done"
 android = "todo"
 android_reason = "The phone task page shows the card, the running line and Diagnose, but its list rows do not show the diagnosis badge yet"
 
+[feature.failed-page-choices]
+description = "The Failed page lists each failed task with its failure line and the choices that would fix it, inline like the Needs you page: the diagnosis card with its options and context field, \"Diagnosing…\" while one runs, otherwise the buttons the task allows"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "The Android app has no Failed page list yet; its failed tasks open the task page"
+platform_reason = "Shared list logic and the daemon's home.failed items are the same on every client; only the desktop and iPad page layouts draw it so far"
+
 [feature.progress-cells]
 description = "Filled, part, hatched and empty cells; a running cell fills in proportion to a real total, lighter for a typical one, outline for none; a percentage only from a real total, the count and typical range for a history total, the count alone for none; a progress line per running step with a counting time; amber and never red when slow or quiet"
 swift = "done"
@@ -452,6 +461,24 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
+
+[feature.landing-batch-steps]
+description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a click on a running batch's card, or on its line in Home's landing preview, opens the page"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "The Android phone app has no batch page yet; the Swift, iOS and Compose monitors draw the steps"
+android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+
+[feature.landing-eta]
+description = "A running batch shows when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "The Android phone app has no landing batch screen yet; the Swift, iOS and Compose monitors show the estimates"
+android_reason = "The Android phone app has no landing batch screen for it yet"
 
 [feature.phone-compact-pages]
 description = "Landing, Landed, Health, Settings and the task graph have compact phone pages (one column, disclosure sections) instead of the wide pages"
@@ -801,6 +828,15 @@ compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.spoken-alert-rows]
+description = "Every spoken or sounded alert also adds a notification row with a speaker mark before its title that opens the page the alert is about (a folded summary lists its parts); a banner for the same alert is marked, not repeated; the row goes when the alert clears"
+platform_reason = "The Compose rows have no dismiss X yet: they stay until the alert clears"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet; its phone bar (#2732) will show these rows"
 
 [feature.speech-settings]
 description = "Which conditions make noise, which sound each family uses and which voice speaks are configurable, with voices listed from the operating system"
@@ -1335,6 +1371,13 @@ android_reason = "The Android task (#2758) follows the Compose desktop one"
 
 [feature.task-graph-card-fit]
 description = "Task graph cards: the project after the key on every card, fixed gaps between cards, padding under the bar, two-way scrolling with the controls always visible"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "done"
+
+[feature.task-graph-pinned-headings]
+description = "Task graph: the state labels and the priority band labels stay pinned to the edge when the graph is scrolled, and follow it along their own length"
 swift = "done"
 ios = "done"
 compose = "done"

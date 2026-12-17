@@ -20,6 +20,7 @@ pub enum StepId {
     Fast,
     Ci,
     FindingCause,
+    Fixing,
     WaitingAhead,
     Promoting,
     PostLand,
@@ -28,7 +29,7 @@ pub enum StepId {
 
 impl StepId {
     /// Every step, in order.
-    pub const ALL: [StepId; 13] = [
+    pub const ALL: [StepId; 14] = [
         StepId::Queued,
         StepId::Forming,
         StepId::Merging,
@@ -38,6 +39,7 @@ impl StepId {
         StepId::Fast,
         StepId::Ci,
         StepId::FindingCause,
+        StepId::Fixing,
         StepId::WaitingAhead,
         StepId::Promoting,
         StepId::PostLand,
@@ -56,6 +58,7 @@ impl StepId {
             StepId::Fast => "fast",
             StepId::Ci => "ci",
             StepId::FindingCause => "finding_cause",
+            StepId::Fixing => "fixing",
             StepId::WaitingAhead => "waiting_ahead",
             StepId::Promoting => "promoting",
             StepId::PostLand => "post_land",
@@ -75,6 +78,7 @@ impl StepId {
             StepId::Fast => "fast tier",
             StepId::Ci => "CI",
             StepId::FindingCause => "finding the cause",
+            StepId::Fixing => "fixing (fix-forward)",
             StepId::WaitingAhead => "waiting for the batch ahead",
             StepId::Promoting => "promoting",
             StepId::PostLand => "post-land tier",
@@ -275,6 +279,7 @@ mod tests {
                 "fast",
                 "ci",
                 "finding_cause",
+                "fixing",
                 "waiting_ahead",
                 "promoting",
                 "post_land",
@@ -309,6 +314,18 @@ mod tests {
             .map(|s| (s.number(), s.id().to_string(), s.name().to_string()))
             .collect();
         assert_eq!(rows, want);
+    }
+
+    #[test]
+    fn fixing_is_a_step_with_a_label() {
+        assert_eq!(StepId::Fixing.id(), "fixing");
+        assert_eq!(StepId::Fixing.name(), "fixing (fix-forward)");
+        assert_eq!(StepId::from_id("fixing"), Some(StepId::Fixing));
+        assert!(StepId::FindingCause < StepId::Fixing && StepId::Fixing < StepId::WaitingAhead);
+        let v = steps_view(&[e(StepId::Fixing, 1, None, "")]);
+        assert!(v
+            .iter()
+            .any(|x| x.step == StepId::Fixing && x.state == StepState::Current));
     }
 
     #[test]

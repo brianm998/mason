@@ -1006,11 +1006,16 @@ struct ProjectLandingCard: View {
     }
 
     @ViewBuilder private func batch(_ b: Mason_V1_BatchLine) -> some View {
+        // A tap on the card's own background opens the batch page; controls inside keep theirs (#2988).
         VStack(alignment: .leading, spacing: theme.spacingSmall) {
             let color = batchSeverityColor(b.severity, theme)
             Text("Batch #\(b.id) · \(LandingCardText.batchSizeText(b))").font(theme.body(.semibold)).foregroundStyle(color)
             Text(b.stateText.isEmpty ? b.phase : b.stateText).font(theme.body()).foregroundStyle(color)
             Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
+            if !LandingCardText.etaText(b).isEmpty {
+                Text(LandingCardText.etaText(b)).font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("batch-eta:\(b.id)")
+            }
             if !b.severityReason.isEmpty && b.severity != "ok" {
                 Text(b.severityReason).font(theme.small()).foregroundStyle(color)
             }
@@ -1056,6 +1061,11 @@ struct ProjectLandingCard: View {
             Button("Open batch") { model.go(.landingBatch(b.id)) }
                 .accessibilityIdentifier("landing-batch:\(b.id)")
         }
+        .background {
+            Rectangle().fill(Color.clear).contentShape(Rectangle())
+                .onTapGesture { model.go(.landingBatch(b.id)) }
+                .accessibilityHidden(true)
+        }
     }
 
     @ViewBuilder private var planned: some View {
@@ -1086,6 +1096,7 @@ func batchText(_ b: Mason_V1_BatchLine) -> String {
     if !b.landed.isEmpty { t += ", landed \(list(b.landed))" }
     if !b.parked.isEmpty { t += ", parked \(list(b.parked))" }
     if !b.note.isEmpty { t += ". \(b.note)" }
+    if !b.etaText.isEmpty { t += ". \(b.etaText)" }
     return t
 }
 
@@ -1570,6 +1581,8 @@ struct SectionPage: View {
                     IntakePage(model: model, compact: compact)
                 case "needs_attention":
                     NeedsYouList(model: model, compact: compact)
+                case "failed":
+                    FailedList(model: model, compact: compact)
                 default:
                     StageRows(model: model, name: name, compact: compact)
                 }
