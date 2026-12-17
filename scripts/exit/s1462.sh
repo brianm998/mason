@@ -6,9 +6,10 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo test -p mason-daemon --test it a_red_round_runs_the_suite_once_and_records_no_first_phase -- --nocapture > /tmp/dbg.log 2>&1 &
 sleep 200
-{ ps -eo pid,ppid,stat,etime,args --forest | grep -v 'ps -eo' | tail -25 | cut -c1-110; for p in $(pgrep -f 'it-[0-9a-f]'); do for t in /proc/$p/task/*; do echo "T $(cat $t/comm) $(cat $t/wchan)"; done; done | sort | uniq -c; } > /tmp/diag.log 2>&1
+(sudo -n apt-get install -y gdb >/tmp/apt.log 2>&1 || echo APTFAIL) ; P=$(pgrep -f 'target/debug/deps/it-[0-9a-f]' | head -1); gdb -p "$P" -batch -ex "thread apply all bt 14" > /tmp/diag.log 2>&1 || true
+grep -A16 'testing::a_red\|job-t0r4' /tmp/diag.log | grep -v '^$' | head -60 > /tmp/diag2.log
 pkill -f 'it-[0-9a-f]' 2>/dev/null || true
-echo "DIAG: $(tr '\n' '~' < /tmp/diag.log | cut -c1-3500)" >&2
+echo "DIAG: $(tr '\n' '~' < /tmp/diag2.log | cut -c1-6000)" >&2
 exit 1
 for t in a_task_with_no_own_reds_has_no_first_list the_first_list_goes_to_run_json \
     a_red_round_narrows_only_when_the_pick_holds_its_reds; do
