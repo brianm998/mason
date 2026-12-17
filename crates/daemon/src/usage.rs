@@ -485,7 +485,65 @@ fn window_line(
         runs_out_text: runs_out.map_or(String::new(), |r| {
             crate::pressure::runs_out_text(now, r, w.resets_at)
         }),
+        last_known: false,
     }
+}
+
+/// Task 2989: a window the snapshot lacks, drawn from the account's newest reading of it.
+/// Display only: the stored snapshot is untouched. `None` when no reading was ever recorded.
+fn last_known_window(
+    spec: &mason_adapter_api::WindowSpec,
+    account: &str,
+    readings: &[UsageReading],
+    blocked: bool,
+    now: u64,
+    warn_at: f64,
+) -> Option<UsageWindow> {
+    let mine = |r: &&UsageReading| r.account == account && r.window == spec.id;
+    let last = readings.iter().filter(mine).max_by_key(|r| r.at)?;
+    let points: Vec<(u64, f64)> = readings
+        .iter()
+        .filter(mine)
+        .filter_map(|r| r.utilization.map(|u| (r.at, u)))
+        .collect();
+    let mut w = Window {
+        id: spec.id.clone(),
+        label: spec.label.clone(),
+        length_secs: spec.length_secs,
+        utilization: last.utilization,
+        resets_at: last.resets_at,
+        state: if blocked {
+            WindowState::Blocked
+        } else {
+            state_from(&last.state)
+        },
+    };
+    let age = words::age(now, last.at).replacen("as of", "last reading", 1);
+    let age = if age == "just now" {
+        "last reading just now".to_string()
+    } else {
+        age
+    };
+    let past = last.resets_at.filter(|r| *r <= now);
+    let mut line = if let Some(r) = past {
+        // Reset, but nobody has seen the new figure yet.
+        w.utilization = None;
+        w.state = WindowState::Ok;
+        let mut l = window_line(&w, false, now, last.at, &[], warn_at);
+        l.reported = true;
+        let text = format!(
+            "reset at {}, no new reading yet",
+            words::clock(r, crate::localtime::offset_min_at(r.saturating_mul(1000)))
+        );
+        l.short_text = format!("{} {text}", spec.label);
+        l.resets_text = text;
+        l
+    } else {
+        window_line(&w, true, now, last.at, &points, warn_at)
+    };
+    line.last_known = true;
+    line.age = age;
+    Some(line)
 }
 
 fn blocked_text(b: &Blocked, windows: &[Window], now: u64) -> String {
@@ -569,9 +627,17 @@ pub fn view(d: &Daemon, now: u64, title: &dyn Fn(u64) -> String) -> UsageView {
                         raw.push(w.clone());
                     }
                     // With a snapshot, a window it lacks is simply not there (the Opus
-                    // window appears only for plans that have one); with none yet, the
-                    // adapter's windows are listed as not reported.
-                    None if snap.is_some() => {}
+                    // window appears only for plans that have one), unless an earlier
+                    // reading of it exists (task 2989): that shows as the last known one.
+                    // With no snapshot yet, the adapter's windows are listed as not reported.
+                    None if snap.is_some() => {
+                        let blocked = snap.is_some_and(|s| s.1.blocked.is_some());
+                        if let Some(l) =
+                            last_known_window(spec, &a.name, &readings, blocked, now, a.warn_at)
+                        {
+                            windows.push(l);
+                        }
+                    }
                     None => {
                         let w = Window {
                             id: spec.id.clone(),
@@ -1002,6 +1068,75 @@ mod tests {
     }
 
     use super::*;
+
+    fn spec5() -> mason_adapter_api::WindowSpec {
+        mason_adapter_api::WindowSpec::new("five_hour", "5-hour", Some(18000))
+    }
+
+    fn reading(at: u64, u: f64, resets: u64) -> UsageReading {
+        UsageReading {
+            account: "codex".into(),
+            window: "five_hour".into(),
+            at,
+            utilization: Some(u),
+            resets_at: Some(resets),
+            state: "ok".into(),
+        }
+    }
+
+    #[test]
+    fn a_window_missing_from_a_blocked_snapshot_shows_its_last_reading() {
+        let rs = [reading(1000, 0.7, 5000), reading(2000, 0.97, 5000)];
+        let w = last_known_window(&spec5(), "codex", &rs, true, 3000, 0.8).unwrap();
+        assert!(w.last_known && w.reported && w.has_percent);
+        assert_eq!(w.percent, 97.0);
+        assert_eq!(w.state, "blocked");
+        assert_eq!(w.resets_at, 5000);
+        assert!(w.has_reset);
+        assert!(w.age.starts_with("last reading ") && w.age.ends_with(" ago"), "{}", w.age);
+        assert!(last_known_window(&spec5(), "other", &rs, true, 3000, 0.8).is_none());
+    }
+
+    #[test]
+    fn a_last_known_window_past_its_reset_shows_reset_unconfirmed() {
+        let rs = [reading(2000, 0.97, 5000)];
+        let w = last_known_window(&spec5(), "codex", &rs, true, 6000, 0.8).unwrap();
+        assert!(w.last_known && !w.has_percent);
+        assert_eq!(w.state, "ok");
+        assert!(w.resets_text.starts_with("reset at "), "{}", w.resets_text);
+        assert!(w.resets_text.ends_with(", no new reading yet"));
+    }
+
+    #[test]
+    fn a_fresh_reading_replaces_the_last_known_window() {
+        // A snapshot that has the window is drawn by window_line, never marked last known.
+        let w = Window {
+            id: "five_hour".into(),
+            label: "5-hour".into(),
+            utilization: Some(0.1),
+            resets_at: Some(9000),
+            ..Default::default()
+        };
+        let l = window_line(&w, true, 3000, 2900, &[], 0.8);
+        assert!(!l.last_known);
+        assert_eq!(l.percent, 10.0);
+    }
+
+    #[test]
+    fn holds_and_pacing_still_see_the_empty_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = mason_store::Store::open(dir.path().join("s.db")).unwrap();
+        store.record_reading(reading(2000, 0.97, 5000)).unwrap();
+        let empty = UsageSnapshot::default();
+        store
+            .put_usage_latest("codex", 3000, &snapshot_json(&empty).to_string())
+            .unwrap();
+        let rs = store.readings_since(0).unwrap();
+        let _ = last_known_window(&spec5(), "codex", &rs, true, 3100, 0.8).unwrap();
+        let latest = store.usage_latest().unwrap();
+        let snap = snapshot_from_json(&serde_json::from_str(&latest[0].2).unwrap()).unwrap();
+        assert!(snap.windows.is_empty());
+    }
 
     #[test]
     fn month_start_is_the_first_at_midnight() {
