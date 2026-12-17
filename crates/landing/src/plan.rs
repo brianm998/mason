@@ -236,6 +236,71 @@ pub fn form_batch(
     Formation::Form(select(waiting, max_size))
 }
 
+/// Why two tasks must not share a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptApartKind {
+    /// A trial merge predicted a conflict (#2822).
+    Predicted,
+    /// A merge of them needed a conflict resolved (or one must land alone, or a list file).
+    Resolved,
+    /// They change the same behaviour.
+    SameBehaviour,
+    /// The other is in the other lane.
+    Lane,
+    /// The earlier group was full.
+    MaxSize,
+}
+
+impl KeptApartKind {
+    /// The stable name the views send.
+    pub fn name(self) -> &'static str {
+        match self {
+            KeptApartKind::Predicted => "predicted",
+            KeptApartKind::Resolved => "resolved",
+            KeptApartKind::SameBehaviour => "same_behaviour",
+            KeptApartKind::Lane => "lane",
+            KeptApartKind::MaxSize => "max_size",
+        }
+    }
+
+    /// The words after the task: "predicted conflict with #N", "overlaps #N", ... One function
+    /// for the views and for the progress note a waiting task gets.
+    pub fn phrase(self, from: u64) -> String {
+        match self {
+            KeptApartKind::Predicted => format!("predicted conflict with #{from}"),
+            KeptApartKind::Resolved | KeptApartKind::SameBehaviour => format!("overlaps #{from}"),
+            KeptApartKind::Lane => "client-only, lands in its own batch".to_string(),
+            KeptApartKind::MaxSize => format!("batch of #{from} was full"),
+        }
+    }
+}
+
+/// Why `a` and `b` must not share a batch, if they must (see [`apart`]).
+pub fn apart_kind(a: &Candidate, b: &Candidate) -> Option<KeptApartKind> {
+    if a.predicted_apart.contains(&b.id) || b.predicted_apart.contains(&a.id) {
+        // A resolved conflict is the more specific one.
+        if a.apart_from.contains(&b.id) || b.apart_from.contains(&a.id) {
+            return Some(KeptApartKind::Resolved);
+        }
+        return Some(KeptApartKind::Predicted);
+    }
+    if apart(a, b) {
+        return Some(
+            if a.apart_from.contains(&b.id)
+                || b.apart_from.contains(&a.id)
+                || a.footprint.solo
+                || b.footprint.solo
+                || !a.footprint.lists.is_disjoint(&b.footprint.lists)
+            {
+                KeptApartKind::Resolved
+            } else {
+                KeptApartKind::SameBehaviour
+            },
+        );
+    }
+    None
+}
+
 /// Must these two not share a batch? Yes when a merge of them needed a conflict resolved, or
 /// they change the same behaviour (see [`Footprint::same_behaviour`]).
 fn apart(a: &Candidate, b: &Candidate) -> bool {
@@ -386,6 +451,41 @@ pub enum GroupEnd {
 pub struct PlannedGroup {
     pub tasks: Vec<u64>,
     pub end: GroupEnd,
+    /// The lane of the group (its first task's).
+    pub lane: Lane,
+    /// For each task that did not fit an earlier group: why, and which task of it was in the way.
+    pub kept_apart: Vec<KeptApart>,
+}
+
+/// A task that was not in an earlier group, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptApart {
+    pub task: u64,
+    /// The task of the earlier group it is kept apart from (the group's first for a lane or size).
+    pub from_task: u64,
+    pub kind: KeptApartKind,
+}
+
+/// Why `c` was not in `earlier`'s group (formed from `pool`, the candidates left then).
+fn why_not_in(earlier: &[u64], pool: &[Candidate], c: &Candidate, full: bool) -> Option<KeptApart> {
+    let first = pool
+        .iter()
+        .filter(|p| earlier.contains(&p.id))
+        .min_by_key(|p| (p.rank, p.id))?;
+    let mk = |from: u64, kind| KeptApart {
+        task: c.id,
+        from_task: from,
+        kind,
+    };
+    if c.lane != first.lane {
+        return Some(mk(first.id, KeptApartKind::Lane));
+    }
+    for m in pool.iter().filter(|p| earlier.contains(&p.id)) {
+        if let Some(k) = apart_kind(m, c) {
+            return Some(mk(m.id, k));
+        }
+    }
+    full.then(|| mk(first.id, KeptApartKind::MaxSize))
 }
 
 /// The batches the waiting tasks would form if nothing changed, in landing order: what
@@ -399,7 +499,9 @@ pub fn plan_groups(
     moving: usize,
 ) -> Vec<PlannedGroup> {
     let mut left: Vec<Candidate> = waiting.to_vec();
-    let mut out = vec![];
+    let mut out: Vec<PlannedGroup> = vec![];
+    // The candidates left before each group formed.
+    let mut pools: Vec<Vec<Candidate>> = vec![];
     // One group takes at least one task, so this ends.
     while !left.is_empty() {
         let (tasks, end) = match form_batch(&left, now, window, max_size, moving) {
@@ -414,25 +516,157 @@ pub fn plan_groups(
                 (ids, end)
             }
         };
+        let lane = left
+            .iter()
+            .filter(|c| tasks.contains(&c.id))
+            .min_by_key(|c| (c.rank, c.id))
+            .map_or(Lane::Rust, |c| c.lane);
+        pools.push(left.clone());
         left.retain(|c| !tasks.contains(&c.id));
-        out.push(PlannedGroup { tasks, end });
+        out.push(PlannedGroup {
+            tasks,
+            end,
+            lane,
+            kept_apart: vec![],
+        });
+    }
+    // Why each task is not in the first earlier group that passed it over.
+    for i in 1..out.len() {
+        let mut kept = vec![];
+        for &t in &out[i].tasks {
+            let Some(c) = waiting.iter().find(|c| c.id == t) else {
+                continue;
+            };
+            let found = (0..i).find_map(|e| {
+                let full = max_size > 0 && out[e].tasks.len() >= max_size;
+                why_not_in(&out[e].tasks, &pools[e], c, full)
+            });
+            kept.extend(found);
+        }
+        out[i].kept_apart = kept;
     }
     out
 }
 
-/// May a batch with this footprint run while these are running? Only if it shares no file with
-/// any of them, and no suite with one of its own lane, and the cap allows it. The cap counts
-/// per lane: a client-only batch and a Rust batch share no cargo suite, so each lane has its
-/// own `parallel` places (#2736).
-pub fn may_run_alongside(running: &[Footprint], f: &Footprint, parallel: usize) -> bool {
-    running.iter().filter(|r| r.lane == f.lane).count() < parallel
-        && running.iter().all(|r| {
-            if r.lane == f.lane {
-                !r.overlaps(f)
-            } else {
-                r.files.is_disjoint(&f.files)
+/// What keeps a batch from running beside the running ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Blocker {
+    /// The lane's cap: `running` batches of `lane` run already.
+    Cap { lane: Lane, running: usize },
+    /// A running batch changes a file (or, in the same lane, a suite or behaviour) it does:
+    /// the first few shared names.
+    Overlap {
+        batch: u64,
+        files: Vec<String>,
+        suites: Vec<String>,
+    },
+}
+
+impl Lane {
+    /// The stable name the views send.
+    pub fn name(self) -> &'static str {
+        match self {
+            Lane::Rust => "rust",
+            Lane::Clients => "clients",
+        }
+    }
+
+    /// The badge words: "client-only" for clients, empty for Rust.
+    pub fn badge(self) -> &'static str {
+        match self {
+            Lane::Rust => "",
+            Lane::Clients => "client-only",
+        }
+    }
+}
+
+impl Blocker {
+    /// "cap" or "overlap".
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Blocker::Cap { .. } => "cap",
+            Blocker::Overlap { .. } => "overlap",
+        }
+    }
+
+    /// The reason in words: "1 of 1 Rust batch running" (`parallel` is the cap) or
+    /// "shares crates/daemon/src/http.rs with batch #1616".
+    pub fn text(&self, parallel: usize) -> String {
+        match self {
+            Blocker::Cap { lane, running } => {
+                let what = match lane {
+                    Lane::Rust => "Rust",
+                    Lane::Clients => "client-only",
+                };
+                format!("{running} of {parallel} {what} batch running")
             }
+            Blocker::Overlap {
+                batch,
+                files,
+                suites,
+            } => {
+                let mut names: Vec<String> = files.clone();
+                names.extend(suites.iter().map(|s| format!("suite {s}")));
+                if names.is_empty() {
+                    format!("changes the same behaviour as batch #{batch}")
+                } else {
+                    format!("shares {} with batch #{batch}", names.join(", "))
+                }
+            }
+        }
+    }
+}
+
+/// How many shared names a [`Blocker::Overlap`] lists.
+const SHARED_NAMES: usize = 3;
+
+/// Why a batch with footprint `f` may not run while `running` (batch id, footprint) are: the
+/// cap counts per lane (a client-only batch and a Rust batch share no cargo suite, so each lane
+/// has its own `parallel` places, #2736), and it shares no file with any of them and no suite
+/// with one of its own lane. `None`: it may run. [`may_run_alongside`] is this being `None`.
+pub fn alongside_blocker(
+    running: &[(u64, Footprint)],
+    f: &Footprint,
+    parallel: usize,
+) -> Option<Blocker> {
+    let same = running.iter().filter(|(_, r)| r.lane == f.lane).count();
+    if same >= parallel {
+        return Some(Blocker::Cap {
+            lane: f.lane,
+            running: same,
+        });
+    }
+    running.iter().find_map(|(batch, r)| {
+        let blocked = if r.lane == f.lane {
+            r.overlaps(f)
+        } else {
+            !r.files.is_disjoint(&f.files)
+        };
+        blocked.then(|| Blocker::Overlap {
+            batch: *batch,
+            files: r
+                .files
+                .intersection(&f.files)
+                .take(SHARED_NAMES)
+                .cloned()
+                .collect(),
+            suites: if r.lane == f.lane {
+                r.suites
+                    .intersection(&f.suites)
+                    .take(SHARED_NAMES)
+                    .cloned()
+                    .collect()
+            } else {
+                vec![]
+            },
         })
+    })
+}
+
+/// May a batch with this footprint run while these are running? See [`alongside_blocker`].
+pub fn may_run_alongside(running: &[Footprint], f: &Footprint, parallel: usize) -> bool {
+    let numbered: Vec<(u64, Footprint)> = running.iter().cloned().map(|r| (0, r)).collect();
+    alongside_blocker(&numbered, f, parallel).is_none()
 }
 
 /// How many batches may be in verification at once when later ones are stacked on the merge
@@ -2442,5 +2676,98 @@ mod tests {
         assert_eq!(found, Pin::Groups(vec![vec![7]]));
         let found = pin_single(7, &mut |_| true, &mut |_, _| true);
         assert_eq!(found, Pin::Groups(vec![]));
+    }
+
+    #[test]
+    fn planned_groups_record_why_a_task_was_kept_apart() {
+        let kept = |w: &[Candidate], max: usize| -> Vec<KeptApart> {
+            plan_groups(w, 0, Duration::ZERO, max, 0)
+                .into_iter()
+                .flat_map(|g| g.kept_apart)
+                .collect()
+        };
+        let ka = |task, from_task, kind| KeptApart {
+            task,
+            from_task,
+            kind,
+        };
+        let mut b = cand(2, 2, 0);
+        b.predicted_apart.insert(1);
+        assert_eq!(
+            kept(&[cand(1, 1, 0), b], 0),
+            vec![ka(2, 1, KeptApartKind::Predicted)]
+        );
+        let mut b = cand(2, 2, 0);
+        b.apart_from.insert(1);
+        assert_eq!(
+            kept(&[cand(1, 1, 0), b], 0),
+            vec![ka(2, 1, KeptApartKind::Resolved)]
+        );
+        let a = with_fp(1, Footprint::new([], []).with_tests(["t"]));
+        let b = with_fp(2, Footprint::new([], []).with_tests(["t"]));
+        assert_eq!(
+            kept(&[a, b], 0),
+            vec![ka(2, 1, KeptApartKind::SameBehaviour)]
+        );
+        let mut c = cand(2, 2, 0);
+        c.lane = Lane::Clients;
+        assert_eq!(
+            kept(&[cand(1, 1, 0), c], 0),
+            vec![ka(2, 1, KeptApartKind::Lane)]
+        );
+        assert_eq!(
+            kept(&[cand(1, 1, 0), cand(2, 2, 0)], 1),
+            vec![ka(2, 1, KeptApartKind::MaxSize)]
+        );
+        let g = plan_groups(&[cand(1, 1, 0)], 0, Duration::ZERO, 0, 0);
+        assert!(g[0].kept_apart.is_empty());
+        assert_eq!(g[0].lane, Lane::Rust);
+    }
+
+    #[test]
+    fn alongside_blocker_names_the_cap_or_the_overlapping_batch() {
+        let mine = Footprint::new(["a.rs", "b.rs"], ["cargo-unit"]);
+        assert_eq!(alongside_blocker(&[], &mine, 1), None);
+        let other = Footprint::new(["z.rs"], ["fmt"]);
+        assert_eq!(
+            alongside_blocker(&[(7, other.clone())], &mine, 1),
+            Some(Blocker::Cap {
+                lane: Lane::Rust,
+                running: 1
+            })
+        );
+        assert_eq!(alongside_blocker(&[(7, other.clone())], &mine, 2), None);
+        let sharing = Footprint::new(["b.rs", "q.rs"], ["clippy"]);
+        assert_eq!(
+            alongside_blocker(&[(7, other), (9, sharing.clone())], &mine, 3),
+            Some(Blocker::Overlap {
+                batch: 9,
+                files: vec!["b.rs".into()],
+                suites: vec![]
+            })
+        );
+        assert!(!may_run_alongside(&[sharing], &mine, 3));
+    }
+
+    #[test]
+    fn the_reasons_do_not_change_which_tasks_form_a_batch() {
+        let mut b = cand(2, 2, 0);
+        b.predicted_apart.insert(1);
+        let mut c = cand(3, 3, 0);
+        c.lane = Lane::Clients;
+        let w = [cand(1, 1, 0), b, c, cand(4, 4, 0)];
+        let groups: Vec<Vec<u64>> = plan_groups(&w, 0, Duration::ZERO, 2, 0)
+            .into_iter()
+            .map(|g| g.tasks)
+            .collect();
+        let mut left = w.to_vec();
+        let mut by_select = vec![];
+        while !left.is_empty() {
+            let ids = select(&left, 2);
+            left.retain(|c| !ids.contains(&c.id));
+            by_select.push(ids);
+        }
+        assert_eq!(groups, by_select);
+        assert_eq!(groups, vec![vec![1, 4], vec![2], vec![3]]);
     }
 }

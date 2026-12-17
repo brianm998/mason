@@ -51,6 +51,12 @@ impl Predict {
             .collect()
     }
 
+    /// Record a predicted conflict between two waiting tasks (for tests of the views).
+    #[doc(hidden)]
+    pub fn note_pair(&mut self, a: u64, b: u64, files: Vec<String>) {
+        self.pairs.push((a, b, files));
+    }
+
     /// The files `task` is predicted to conflict with the base tip over.
     pub fn base_conflict(&self, task: u64) -> Option<&Vec<String>> {
         self.base.get(&task)
