@@ -50,6 +50,9 @@ struct LandingBatchPage: View {
             if b.lastProgressMs > 0 {
                 Text("Nothing reported for \(LandingCardText.duration(b.lastProgressMs))").font(theme.small()).foregroundStyle(theme.muted)
             }
+            ForEach(ConflictPlan.batchLines(b), id: \.self) { l in
+                LinkedText(model: model, text: l, font: theme.body(), color: theme.muted)
+            }
             let w = LandingPages.waiting(d)
             if !w.isEmpty { Text(w).font(theme.body()) }
         }

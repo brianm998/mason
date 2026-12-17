@@ -47,6 +47,7 @@ private fun BatchPage(model: MonitorModel, id: Long) {
         Text(LandingPages.phaseText(b), style = theme.body(), modifier = Modifier.testTag("batch:phase"))
         if (b.running) LandingStepStrip(b, model.daemonNow())
         LandingSteps.nothingReported(b)?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("batch:progress")) }
+        ConflictPlan.batchLines(b).forEach { LinkedText(model, it, theme.body(color = theme.muted)) }
         LandingPages.etaText(b)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("batch:eta")) }
         LandingPages.waitText(d)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("batch:waiting")) }
         if (d.note.isNotEmpty()) Text(d.note, style = theme.body(color = theme.muted))
