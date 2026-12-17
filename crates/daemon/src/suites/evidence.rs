@@ -1078,6 +1078,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         &format!("debt ledger re-run for #{}", task.0),
         frozen,
         &|| !d.is_shutting_down(),
+        None,
     )?;
     // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).
     let _running = crate::update_plan::ledger_rerun_started();

@@ -959,6 +959,12 @@ fn execute(c: &Ctx, step: State) {
     // The head is resolved here, once, and the gate judges that commit (#2381).
     let gate_head =
         || mason_landing::git::rev_parse(&c.project.path, &c.branch).unwrap_or_default();
+    // A repay task (#3119) runs what its debt owes and settles the debt by the result.
+    if c.step.kind == StepType::Test {
+        if let Some(debt) = crate::repay::debt_of(&c.d, c.task.0) {
+            return crate::repay::repay_job(c, debt);
+        }
+    }
     let early = if c.step.kind != StepType::Test {
         None
     } else if crate::submit::is_submitted(&c.d, c.task.0) {

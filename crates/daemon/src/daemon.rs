@@ -2046,7 +2046,7 @@ impl Daemon {
     pub fn entry_for(&self, t: &Task) -> Entry {
         let def = self.current_def(t.project);
         // A submitted branch (`mason task submit`) is finished work: it starts at the test step.
-        if crate::submit::is_submitted(self, t.id.0) {
+        if crate::submit::is_submitted(self, t.id.0) || crate::repay::is_repay(self, t.id.0) {
             if let Some(step) = def
                 .steps
                 .iter()
