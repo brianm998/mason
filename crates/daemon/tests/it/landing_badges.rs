@@ -52,9 +52,20 @@ fn now() -> u64 {
 
 #[test]
 fn a_predicted_conflict_shows_on_both_batches() {
+    use std::io::Write;
+    let mark = |m: &str| {
+        let _ = writeln!(std::io::stderr(), "BADGES-MARK {m}");
+    };
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(300));
+        let _ = writeln!(std::io::stderr(), "BADGES-MARK watchdog fired");
+        std::process::exit(1);
+    });
+    mark("start");
     let toml = "mode = \"direct\"\nwindow = \"600s\"\nmax_size = 5\n\
                 [[tier]]\nname = \"batch\"\nsuites = [\"cargo-workspace\", \"swift-clients\"]\n";
     let w = world(toml, &[(".mason/mason.toml", DEFINITION)]);
+    mark("world up");
     let pid = w.d.project_id_by_name("scratch").unwrap();
     // Hold new batches back while the queue builds.
     w.d.landing().set_draining(true);
@@ -68,9 +79,11 @@ fn a_predicted_conflict_shows_on_both_batches() {
             ("scripts/exit/s9001.sh", "true\n"),
         ],
     );
+    mark("tasks filed");
     wait_for("three queued", 60, || w.d.landing().queued(pid).len() == 3);
 
     // A batch that is running holds task 9999; both Rust tasks are predicted to conflict with it.
+    mark("queued");
     let at = now();
     let batch = w.d.store.add_batch("scratch", "9999", at).unwrap();
     w.d.store
@@ -85,8 +98,11 @@ fn a_predicted_conflict_shows_on_both_batches() {
     // The checks run in a closure so the cleanup below always runs: a daemon that is still
     // draining with a queue does not shut down.
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    mark("predicted");
     let world = w.d.world().unwrap();
+    mark("world read");
     let view = mason_daemon::views::Ctx::new(&w.d, &world).landing("");
+    mark("view built");
     let card = view
         .cards
         .iter()
