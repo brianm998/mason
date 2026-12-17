@@ -5,6 +5,36 @@ import MasonTokens
 import MonitorCore
 import SwiftUI
 
+/// Frames of the top bar, the two panes and the sidebar toggle in the window's space (tests only).
+struct PaneProbe: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) { value.merge(nextValue()) { $1 } }
+}
+
+extension View {
+    func paneProbe(_ id: String) -> some View {
+        background(GeometryReader { g in Color.clear.preference(key: PaneProbe.self, value: [id: g.frame(in: .named(RootView.windowSpace))]) })
+    }
+}
+
+#if os(macOS)
+/// The button that hides and shows the left panel: at the panel's upper right while it is shown,
+/// over the main view's upper left while it is hidden (see `MainPane`).
+struct SidebarToggleButton: View {
+    let model: MonitorModel
+
+    var body: some View {
+        Button { model.toggleSidebar() } label: { Image(systemName: "sidebar.left") }
+            .buttonStyle(.borderless)
+            .touchTarget().hint("\(model.sidebarToggleTitle) (⌃⌘S)")
+            .accessibilityLabel("\(model.sidebarToggleTitle) (⌃⌘S)")
+            .accessibilityIdentifier("sidebar-toggle")
+            .fixedSize()
+            .paneProbe("sidebar-toggle")
+    }
+}
+#endif
+
 /// The sidebar, on every page. Pinned above the list: a Home row and search. In the
 /// scrolling part: one collapsible section per state (the daemon's order and sorting),
 /// then the other pages. `width` is the drawn width, already fitted to the window.
@@ -24,7 +54,15 @@ struct SidebarPane: View {
         #endif
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
+                #if os(macOS)
+                // The toggle has its own spot at the trailing end of the header row.
+                HStack(spacing: 0) {
+                    homeRow
+                    SidebarToggleButton(model: model).padding(.trailing, theme.spacing)
+                }
+                #else
                 homeRow
+                #endif
                 SearchBox(model: model).padding(theme.spacing)
             }
             Divider()
@@ -57,6 +95,7 @@ struct SidebarPane: View {
         }
         .frame(width: width)
         .background(theme.surface.opacity(0.6))
+        .paneProbe("sidebar-pane")
     }
 
     /// Scrolls to a section a tile asked for, once. Next turn: the expanded section's rows are laid
@@ -337,7 +376,7 @@ struct RowView: View, Equatable {
                     }
                 }
                 .foregroundStyle(theme.background)
-                .background(shape.fill(theme.graph(tone)))
+                .background(shape.fill(theme.graph(tone, waiting: !row.waitingOn.isEmpty)))
                 .clipShape(shape)
                 .overlay(alignment: .topTrailing) {
                     if let badge {
@@ -392,6 +431,7 @@ struct RowView: View, Equatable {
         .padding(.horizontal, theme.spacing).padding(.vertical, SidebarCardLook.gap / 2)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(row.key) \(row.title), \(row.project), \(row.state)"
+            + (row.waitingOn.isEmpty ? "" : ", " + CardFade.phrase(waitingOn: row.waitingOn))
             + (badge.map { ", " + $0.spoken } ?? ""))
         .accessibilityIdentifier("row:\(row.state):\(row.id)")
     }

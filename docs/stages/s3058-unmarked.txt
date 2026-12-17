@@ -229,3 +229,4 @@ s2847 no cargo test line
 s2849 line is more than cargo test: grep -q 'git_credentials' crates/daemon/src/views.rs
 s2907 no cargo test line
 s2911 no cargo test line
+s3073 fails cargo-only problems (other lines besides cargo test)

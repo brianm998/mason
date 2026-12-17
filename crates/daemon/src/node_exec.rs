@@ -106,6 +106,7 @@ fn load_result(dir: &Path, id: &str) -> Option<(String, Finished)> {
             phase: v["phase"].as_str().map(str::to_string),
             run_s: None,
             timeout_min: None,
+            platform: Some("macOS".into()),
             ran_on: v["ran_on"].as_str().unwrap_or_default().to_string(),
             parts: vec![],
             missing: vec![],
@@ -1470,6 +1471,7 @@ pub fn follow(
             .map(str::to_string),
         run_s: Some(run_s),
         timeout_min: None,
+        platform: Some("macOS".into()),
         ran_on: format!(
             "{}, {}",
             ran_on(&name, &arch, build_s + run_s),

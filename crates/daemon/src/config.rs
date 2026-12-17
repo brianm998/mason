@@ -1524,6 +1524,7 @@ pub fn parse_health(text: &str) -> Result<Option<HealthCfg>, String> {
             "cpu_gate_m" => l.cpu_gate_ms = n * M,
             "undiagnosed_m" => l.undiagnosed_ms = n * M,
             "pending_diagnosis_h" => l.pending_diagnosis_ms = n * H,
+            "handoff_ttl_h" => l.handoff_ttl_ms = n * H,
             "same_failure" => l.same_failure = n as usize,
             "red_h" => l.red_ms = n * H,
             "update_failures" => l.update_failures = n as u32,

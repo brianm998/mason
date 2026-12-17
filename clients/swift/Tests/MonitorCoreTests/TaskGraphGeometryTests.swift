@@ -215,6 +215,17 @@ final class TaskGraphGeometryTests: XCTestCase {
         XCTAssertEqual(paths.map(\.isHold), [false, true])
     }
 
+    func testAWaitEdgeReadsAsAWaitNotABlockerNorAHold() {
+        var v = TaskGraphView()
+        v.nodes = [node(1, slot: 0, lane: 0), node(2, slot: 1, lane: 0)]
+        var w = edge(2, 1)
+        w.kind = "wait"
+        v.edges = [w]
+        let paths = TaskGraphGeometry(v).edges(of: v)
+        XCTAssertEqual(paths.map(\.isWait), [true])
+        XCTAssertEqual(paths.map(\.isHold), [false])
+    }
+
     func testPinnedHeadingOffsetFollowsOnlyTheFreeAxis() {
         let m = TaskGraphGeometry.margin
         let scroll = CGPoint(x: 120, y: 80)

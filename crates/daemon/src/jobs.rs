@@ -5615,12 +5615,14 @@ pub(crate) fn acquire_llm(c: &Ctx) -> Result<crate::sched::Lease, crate::sched::
     let needs =
         crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&c.project.account));
     let rank = d.rank_for(&t, &c.def, &c.step.name);
+    // The wait ends when the task is closed or has gone on too long (#2922); the caller then
+    // leaves a "no session started" row or skips the session.
     d.broker.acquire(
         c.task,
         &format!("#{} diagnosis", c.task.0),
         rank,
         needs,
-        &|| true,
+        &crate::fallback::slot_alive(d, c.task),
         &mut |_why| {},
     )
 }
@@ -10302,6 +10304,12 @@ fn land_job(c: &Ctx) {
                 FailCause::LandingService
             };
             c.fail_cause(cause, format!("landing failed: {why}"))
+        }
+        crate::landing::Verdict::BaseRed(why) => {
+            c.fail_cause(FailCause::BaseRed, format!("landing failed: {why}"))
+        }
+        crate::landing::Verdict::Tampered(why) => {
+            c.fail_cause(FailCause::Tampered, format!("landing failed: {why}"))
         }
         crate::landing::Verdict::Held => {}
     }
