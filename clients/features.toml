@@ -1195,6 +1195,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
 
+[feature.number-entry]
+description = "Every number the owner gives masond (Settings caps, tracker interval, in-flight cap, review days, runner pool, compile limit, CPU gate and settle, provider sessions, node limits) keeps its minus and plus and the number can be clicked (tapped on the phone) to type a new value: Return or leaving the field sends it once, Escape cancels, a value out of range or not a number is not sent and the range shows under the field. The control stays enabled and shows the new number while the save is pending, and the Settings notice line keeps its height so the page does not jump on the answer (#3031)"
+swift = "done"
+compose = "done"
+platform_reason = "The Android phone app has its own session stepper in a module that does not share the desktop UI code; it keeps minus and plus"
+ios = "done"
+android = "todo"
+android_reason = "The phone session stepper lives in the android module, which depends only on core, not on the shared number entry component"
+
 [feature.settings-review]
 description = "Settings starts with a Pipeline review section: an on/off switch, the time of day, every N days (with Daily and Weekly), each saved through POST /review; the last run with links to the proposals it filed and its summary, the next run, any problem with review.toml, and Run now through POST /review/run, off while a review is running (s1093)"
 swift = "done"
