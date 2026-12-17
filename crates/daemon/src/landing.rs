@@ -293,7 +293,8 @@ impl Stack {
     }
 }
 
-/// A project's speculation state (task 1385). In memory: a restart starts over.
+/// A project's speculation state (task 1385). Kept in memory; a restart rebuilds the window by
+/// replaying the stored batch outcomes (`Landing::seed_speculation`).
 struct Speculation {
     window: plan::SpeculativeWindow,
     /// The latest batches, oldest first: `true` went red.
@@ -914,6 +915,18 @@ impl Landing {
             .or_insert_with(|| Speculation::new(max));
         s.window.set_max(max);
         (s.window.size(), s.recent.iter().copied().collect())
+    }
+
+    /// Start the project's window from the stored outcomes if it has none yet (after a restart),
+    /// and say how big it is.
+    pub fn seed_speculation(&self, p: ProjectId, max: usize, outcomes: &[bool]) -> usize {
+        let mut g = self.lock();
+        let s = g.speculation.entry(p).or_insert_with(|| Speculation {
+            window: plan::SpeculativeWindow::replay(max, outcomes),
+            recent: outcomes.iter().copied().collect(),
+        });
+        s.window.set_max(max);
+        s.window.size()
     }
 
     /// A batch went red (`true`) or landed without ever going red.
@@ -2818,6 +2831,18 @@ fn recent_outcomes(d: &Daemon, pid: ProjectId) -> Vec<bool> {
         .unwrap_or_default()
 }
 
+/// The stacking window now, "stacking window 1 of 2", when speculation is on. The window comes
+/// from the stored batch history, so it survives a restart.
+pub fn speculation_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<String> {
+    if cfg.speculate == 0 || cfg.mode.uses_pr() {
+        return None;
+    }
+    let size = d
+        .landing
+        .seed_speculation(pid, cfg.speculate, &recent_outcomes(d, pid));
+    Some(format!("stacking window {size} of {}", cfg.speculate))
+}
+
 /// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
 /// batches that went red in their first round.
 fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
@@ -3992,6 +4017,10 @@ fn form_and_start(
                 } else {
                     // A running batch overlaps or the cap is reached: stack on one, or
                     // wait for it. Nothing is stacked under a freeze.
+                    if speculate > 0 {
+                        d.landing
+                            .seed_speculation(pid, speculate, &recent_outcomes(d, pid));
+                    }
                     let stack = (speculate > 0 && freeze.is_none())
                         .then(|| d.landing.stackable(pid, speculate))
                         .flatten();
