@@ -4378,6 +4378,45 @@ impl TestChecks {
                         }
                     }
                 }
+                // What this run proved about its tests is evidence for the test step on this
+                // tree (decision 2890). A local run, a diagnostic one and one that did not finish
+                // record nothing.
+                if let (false, Ok(o)) = (diag, &res) {
+                    if o.stopped.is_none() && o.reused.is_none() && o.phase.as_deref() != Some("build")
+                    {
+                        let host = if crate::hostedcheck::pool_units(&self.slots.d, &rspec).is_some()
+                        {
+                            crate::placetimes::GITHUB
+                        } else if crate::hostedcheck::node_units(&self.slots.d, &rspec).is_some() {
+                            "node"
+                        } else {
+                            "local"
+                        };
+                        let text = read_whole_log(&self.log_dir.join(format!("{}.log", o.id)))
+                            .unwrap_or_else(|| o.full.clone());
+                        let known: Vec<String> =
+                            crate::knownred::known_for(&self.slots.d.store, &name)
+                                .into_iter()
+                                .map(|k| k.test)
+                                .collect();
+                        crate::suites::record_check_evidence(
+                            &self.slots.d.store,
+                            &self.project,
+                            &def,
+                            &suite,
+                            self.task,
+                            &rspec.tree,
+                            &o.id,
+                            host,
+                            o.passed && !o.timed_out,
+                            &text,
+                            &rspec.env,
+                            &known,
+                            !ran_narrowed,
+                            &self.wt,
+                        );
+                    }
+                }
                 match &res {
                     Ok(o) if o.passed => {
                         // A pass over what changed since the green (or over the branch's whole
