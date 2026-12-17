@@ -364,6 +364,48 @@ pub fn submission_scan(
     Ok((protect::scan_diff(&ch.diff), protect::scan_notes(&ch.diff)))
 }
 
+/// Record the reviewer's approval of a submitted change's weakening findings as a waiver, the
+/// same as the owner's (#2940): `approved_by` is `reviewer:<model>`, and the findings are listed
+/// so a base merge or a commit that adds no new removal keeps it.
+pub fn record_reviewer_waiver(
+    d: &Daemon,
+    task: TaskId,
+    head: &str,
+    hash: &str,
+    found: &[protect::Finding],
+    r: &crate::trustreview::Review,
+) {
+    let reasons = waiver_reasons(
+        &format!(
+            "reviewer {} approved: {}",
+            r.model,
+            r.summary.replace('\n', " ")
+        ),
+        found,
+    );
+    if d.store
+        .put_hold(task.0, head, hash, &reasons, now_ms())
+        .is_ok()
+    {
+        let _ = d.store.approve_hold(
+            task.0,
+            &format!("{}{}", crate::submit::REVIEWER_PREFIX, r.model),
+            now_ms(),
+        );
+    }
+}
+
+/// Did the reviewer approve exactly this diff of the task? Then a `weakening` question about it
+/// is not asked: there is nothing left for the owner to decide (#2940).
+pub fn reviewer_approved(d: &Daemon, task: TaskId, hash: &str) -> bool {
+    d.store.hold(task.0).ok().flatten().is_some_and(|h| {
+        h.diff_hash == hash
+            && h.approved_by
+                .as_deref()
+                .is_some_and(|b| b.starts_with(crate::submit::REVIEWER_PREFIX))
+    })
+}
+
 /// The hash of the diff `submit_change` judges, the one landing's gate hashes (#1600).
 pub fn submission_hash(
     repo: &std::path::Path,
