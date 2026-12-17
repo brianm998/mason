@@ -42,6 +42,8 @@ pub enum End {
     Done,
     TimedOut,
     Failed(String),
+    /// The caller stopped the session on purpose (the batch was abandoned, say).
+    Stopped(String),
 }
 
 /// What became of a resolution attempt: recorded so the success rate is visible.
@@ -199,7 +201,7 @@ pub fn run_gated_outcome(
     };
     let outcome = match agent.resolve(&req) {
         End::TimedOut => Outcome::TimedOut,
-        End::Failed(_) => Outcome::Failed,
+        End::Failed(_) | End::Stopped(_) => Outcome::Failed,
         End::Done => {
             let gate = if theirs.is_empty() {
                 Err(crate::gate::Refusal::Unresolved)
