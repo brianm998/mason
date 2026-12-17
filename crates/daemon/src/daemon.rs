@@ -1528,6 +1528,15 @@ impl Daemon {
             .unwrap_or_else(|| self.account_of(t.project).to_string())
     }
 
+    /// Forget the account recorded for a task: its next step is routed afresh.
+    pub(crate) fn forget_account(&self, task: TaskId) {
+        let _ = std::fs::remove_file(self.chosen_account_file(task));
+        self.task_accts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task, None);
+    }
+
     /// Record the proxy's choice for a task.
     pub(crate) fn record_account(&self, task: TaskId, account: &str) {
         if self.chosen_account(task).as_deref() == Some(account) {
@@ -1781,13 +1790,15 @@ impl Daemon {
     }
 
     /// Where a task whose session waits at a provider limit on `from` could go instead (task
-    /// 1645): `to` if named, else the account the proxy picks. `Err` says why not.
+    /// 1645): `to` if named, else the account the proxy picks. `Err` says why not. `force`: the
+    /// owner's move, which sets aside the project's pin and agent list.
     pub fn move_target(
         &self,
         w: &mason_engine::World,
         t: &Task,
         from: &str,
         to: Option<&str>,
+        force: bool,
     ) -> Result<String, String> {
         let free: std::collections::HashMap<&str, u32> = self
             .accounts
@@ -1802,7 +1813,7 @@ impl Daemon {
             &mut Default::default(),
             w,
         );
-        crate::moves::pick(&self.accounts, &st, &self.proxy_request(t), from, to)
+        crate::moves::pick(&self.accounts, &st, &self.proxy_request(t), from, to, force)
     }
 
     /// The proxy's answer for each queued task that waits for a session: where it would go, or
