@@ -21,7 +21,7 @@ final class CardWaitingFadeTests: XCTestCase {
 
     private func pixel(_ cg: CGImage, x: Int, y: Int) -> (Double, Double, Double)? {
         let rep = NSBitmapImageRep(cgImage: cg)
-        guard let c = rep.colorAtPixel(x: x, y: y)?.usingColorSpace(.sRGB) else { return nil }
+        guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return nil }
         return (Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent))
     }
 
