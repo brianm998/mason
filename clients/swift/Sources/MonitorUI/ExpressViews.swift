@@ -71,7 +71,7 @@ struct ExpressDialogView: View {
             Toggle("Check all", isOn: Binding(get: { dialog.allChecked }, set: { dialog.setAll($0) }))
                 .accessibilityIdentifier("express:check-all")
             if !dialog.batchRows.isEmpty {
-                Text("Running batch #\(dialog.runningBatch)").font(theme.body(.semibold))
+                Text("Running batch \(dialog.runningBatch)").font(theme.body(.semibold))
                 ForEach(dialog.batchRows, id: \.task) { rowView($0) }
             }
             if !dialog.queuedRows.isEmpty {

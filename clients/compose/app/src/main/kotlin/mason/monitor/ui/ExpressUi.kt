@@ -64,7 +64,7 @@ internal fun ExpressDialogView(d: ExpressDialog, change: (ExpressDialog) -> Unit
         }
         ExpressCheck("Check all", d.allChecked, "express:check-all") { change(d.setAll(it)) }
         if (d.batchRows.isNotEmpty()) {
-            Text("Running batch #${d.runningBatch}", style = theme.body(FontWeight.SemiBold))
+            Text("Running batch ${d.runningBatch}", style = theme.body(FontWeight.SemiBold))
             d.batchRows.forEach { ExpressRowView(d, it, change) }
         }
         if (d.queuedRows.isNotEmpty()) {
