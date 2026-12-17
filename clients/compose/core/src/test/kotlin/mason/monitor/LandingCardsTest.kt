@@ -61,7 +61,7 @@ class LandingCardsTest {
         val old = ProjectLanding(project = "o", batches = listOf(BatchLine(id = 1, phase = "landed")))
         assertTrue(!LandingCards.isIdle(debt))
         assertTrue(LandingCards.isIdle(old))
-        assertEquals(null, LandingCards.current(old))
+        assertEquals(emptyList(), LandingCards.liveBatches(old))
     }
 
     @Test

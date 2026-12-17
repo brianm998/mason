@@ -92,12 +92,22 @@ extension Mason_V1_Approval {
     /// What an approval shows: what the task waits on in full; Approve and Reject for the owner only.
     func item(task: UInt64, owner: Bool = true) -> Item {
         var texts = [waitingFor]
+        if hasReview {
+            texts.append(review.summary)
+            texts.append(contentsOf: review.concerns)
+            texts.append(review.recommendation)
+        }
         texts.append(contentsOf: lines)
         if !diffHash.isEmpty { texts.append("diff \(diffHash)") }
         if !branch.isEmpty { texts.append(branch) }
         if !diffCommand.isEmpty { texts.append(diffCommand) }
-        return Item(id: "approval:\(task)", texts: texts, actions: owner ? ["approve", "reject"] : [])
+        return Item(id: "approval:\(task)", texts: texts, actions: owner ? (hasReview ? ["approve", "send_back", "reject"] : ["approve", "reject"]) : [])
     }
+}
+
+extension Mason_V1_ReviewView {
+    /// The quiet line for a protected change the reviewer approved.
+    public var quietLine: String { "protected change approved by reviewer (\(model)): \(summary)" }
 }
 
 extension MonitorModel {
@@ -201,6 +211,9 @@ extension MonitorModel {
             }
             if d.hasCard { out.append(d.card.item(task: d.row.id, owner: canAct)) }
             if d.hasApproval { out.append(d.approval.item(task: d.row.id, owner: canAct)) }
+            if d.hasReview, d.review.verdict == "approve", !d.hasApproval {
+                out.append(Item(id: "review:\(d.row.id)", texts: [d.review.quietLine]))
+            }
         }
         return out
     }

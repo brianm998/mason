@@ -12,7 +12,9 @@ develop run (3 unless set) the next submit goes through and the test step decide
   build, so the owner adds `submit_gate = true` to `[step.develop]` after landing, `submit_gate_reds`, `submit_gate_suites` (default `fmt`, `clippy`; suites
   whose `check` key is `build` or `unit` are always included).
 - The gate's greens go in the task's `greens.json` (#1283's per-suite tree keys) with a `from`
-  starting `gate:`. No second cache.
+  starting `gate:`. Since decision 2864 there is a second store, per test, for greens of runs
+  the daemon ran itself from a snapshot; `greens.json` is the one case that skips a whole suite
+  without a listing.
 - The test step (`suites.rs`) leaves out a suite whose gate green is on exactly its tree and says
   "green at the submit gate on this tree, not run again". A new commit, or the base fold, changes
   the tree and then everything runs.
@@ -23,8 +25,11 @@ develop run (3 unless set) the next submit goes through and the test step decide
 The gate runs the same suites with the same commands, narrowed the same way (an unscoped check,
 from nothing: it first discards any green an agent's own check left for those suites), on the
 same git tree the test step would test. Only a green the gate itself proved (`gate:` prefix) on a
-tree equal to the test step's, with no failure recorded since, is reused; an agent's `run_check`
-greens are never reused this way, and the gate does not set `MASON_EXIT_CACHE`. A red gate never
+tree equal to the test step's, with no failure recorded since, is reused whole; the gate does not
+set `MASON_EXIT_CACHE`. An agent's `run_check` greens are no longer shut out as such (decision
+2864): a test that a run the daemon itself ran from a snapshot passed is evidence, whoever started
+that run, but only per test and under that decision's rules; a green from the agent's worktree is
+still never reused. A red gate never
 lets a change through before the limit. After the limit the test step runs everything itself.
 
 ## Not done

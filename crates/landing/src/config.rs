@@ -258,6 +258,10 @@ pub struct LandingConfig {
     /// `llm_blame` (#2100): before a red that the ladder could not pin sends every task back, a
     /// light LLM session may name the one task (or pair) to send back. Off unless set.
     pub llm_blame: bool,
+    /// `[on_red] post_land_revert` (#3027): a post-land red pinned on one landing, reproduced
+    /// twice there and green on its parent, is reverted on the base instead of filing "Fix or
+    /// revert". Off unless set.
+    pub post_land_revert: bool,
     /// `known_red_max` (#2387): the most unexpired known-red entries (tests red at the base) the
     /// project may carry. Over it landing freezes, and only fix tasks pass, until the count
     /// drops to it or below.
@@ -337,6 +341,7 @@ impl Default for LandingConfig {
             request_full_test: true,
             narrow_past_red: false,
             llm_blame: false,
+            post_land_revert: false,
             known_red_max: DEFAULT_KNOWN_RED_MAX,
             ledger_rerun_grace: Duration::from_secs(2 * 3600),
             testing_pause_hint: TestingPauseHint::default(),
@@ -695,12 +700,13 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             "sorted_lines" => c.resolve.sorted_lines = g,
                             "append_lines" => c.resolve.append_lines = g,
                             "sorted_rows" => c.resolve.sorted_rows = g,
+                            "token_lines" => c.resolve.token_lines = g,
                             "generated_lists" => c.resolve.generated_lists = g,
                             "json_union" => c.json_union.extend(g),
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  generated_lists (a list built from the directory), \
-                                 sorted_lines, append_lines, sorted_rows, generated, json_union, max_deferrals, \
+                                 sorted_lines, append_lines, sorted_rows, token_lines, generated, json_union, max_deferrals, \
                                  parallel"
                             )),
                         }
@@ -882,6 +888,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             "fix_failures" => match item.as_integer() {
                                 Some(n @ 1..=5) => c.fix_failures = n as usize,
                                 _ => p.push("on_red.fix_failures: must be 1 to 5".into()),
+                            },
+                            "post_land_revert" => match item.as_bool() {
+                                Some(b) => c.post_land_revert = b,
+                                None => p.push("on_red.post_land_revert: must be true or false".into()),
                             },
                             // Other keys were always ignored here (the project's own
                             // landing.toml has `llm_blame` under [on_red]); keep that.
@@ -1082,6 +1092,27 @@ pub fn whole_later_problems(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn post_land_revert_reads_true_or_false_and_defaults_to_false() {
+        assert!(!LandingConfig::default().post_land_revert);
+        assert!(!parse("mode = \"direct\"").unwrap().post_land_revert);
+        assert!(
+            parse("[on_red]\npost_land_revert = true")
+                .unwrap()
+                .post_land_revert
+        );
+        assert!(
+            !parse("[on_red]\npost_land_revert = false")
+                .unwrap()
+                .post_land_revert
+        );
+        let err = parse("[on_red]\npost_land_revert = \"yes\"").unwrap_err();
+        assert!(
+            err.iter().any(|e| e.contains("post_land_revert")),
+            "{err:?}"
+        );
+    }
+
     #[test]
     fn resolve_generated_entries_parse() {
         let text =

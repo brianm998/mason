@@ -28,6 +28,7 @@ fn known() -> Resolvers {
         sorted_lines: vec!["lib.rs".into()],
         append_lines: vec![],
         sorted_rows: vec![],
+        token_lines: Vec::new(),
         generated: vec![],
         generated_lists: vec![],
     }
@@ -132,12 +133,13 @@ fn an_unnamed_conflicting_file_stays_a_conflict_and_the_merge_is_aborted() {
 #[test]
 fn the_landing_file_names_the_resolvers() {
     let c = mason_landing::config::parse(
-        "[resolve]\nmigrations = [\"a.rs\"]\nsorted_lines = [\"b.rs\"]\nappend_lines = [\"c\"]\njson_union = [\"*.json\"]\n",
+        "[resolve]\nmigrations = [\"a.rs\"]\nsorted_lines = [\"b.rs\"]\nappend_lines = [\"c\"]\ntoken_lines = [\"d\"]\njson_union = [\"*.json\"]\n",
     )
     .unwrap();
     assert_eq!(c.resolve.migrations, ["a.rs"]);
     assert_eq!(c.resolve.sorted_lines, ["b.rs"]);
     assert_eq!(c.resolve.append_lines, ["c"]);
+    assert_eq!(c.resolve.token_lines, ["d"]);
     assert_eq!(c.json_union, ["*.json"]);
     assert!(mason_landing::config::parse("[resolve]\nbogus = [\"x\"]\n").is_err());
 }
@@ -185,4 +187,38 @@ fn resolve_known_takes_the_generated_list_when_the_added_module_exists() {
     assert!(sh(&r, &["diff", "--name-only", "--diff-filter=U"])
         .trim()
         .is_empty());
+}
+
+#[test]
+fn resolve_known_merges_regression_token_lines() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path().join("r");
+    std::fs::create_dir(&r).unwrap();
+    sh(&r, &["init", "-q", "-b", "main"]);
+    sh(&r, &["config", "user.email", "t@example.com"]);
+    sh(&r, &["config", "user.name", "t"]);
+    write_commit(&r, &[("reg.txt", "# c\n-p a --test it -- t1\n")], "base");
+    sh(&r, &["checkout", "-q", "-b", "task"]);
+    write_commit(&r, &[("reg.txt", "# c\n-p a --test it -- t1 t2\n")], "task");
+    sh(&r, &["checkout", "-q", "main"]);
+    write_commit(
+        &r,
+        &[("reg.txt", "# c\n-p a --test it -- t1 t3\n")],
+        "develop",
+    );
+    let merge = std::process::Command::new("git")
+        .current_dir(&r)
+        .args(["merge", "--no-commit", "task"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    let res = Resolvers {
+        token_lines: vec!["reg.txt".into()],
+        ..Default::default()
+    };
+    let left = mason_landing::resolve::resolve_known(&r, &res, "reg.txt\n", BaseSide::Ours);
+    assert!(left.is_empty(), "{left:?}");
+    let text = std::fs::read_to_string(r.join("reg.txt")).unwrap();
+    assert_eq!(text, "# c\n-p a --test it -- t1 t3 t2\n");
+    assert!(!text.contains("<<<<<<<"));
 }

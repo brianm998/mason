@@ -52,7 +52,6 @@ struct LandingBatchPage: View {
             }
             let w = LandingPages.waiting(d)
             if !w.isEmpty { Text(w).font(theme.body()) }
-            LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
         }
         LandingBatchStepsSection(steps: Array(d.steps))
         LandingRedTestsSection(tests: Array(d.redTests))

@@ -16,15 +16,42 @@ extension MonitorModel {
         return fallback
     }
 
+    /// Task #2990: whether the view's card size is Auto (stored as "auto"). A kept fixed size or an
+    /// older scale preference means fixed; with nothing kept it is `autoDefault`.
+    public func taskCardIsAuto(view: String, legacyScaleKey: String? = nil, autoDefault: Bool = false) -> Bool {
+        _ = prefsRevision
+        if let n = prefs.string(Self.taskCardKey(view)) {
+            if n == TaskCardGrid.autoName { return true }
+            if TaskCardSize(name: n) != nil { return false }
+        }
+        if let k = legacyScaleKey, prefs.double(k) != nil { return false }
+        return autoDefault
+    }
+
+    /// The size a card list shows: the fixed size, or for Auto the size its grid last chose (`fallback` before it chose).
+    public func taskCardShownSize(view: String, legacyScaleKey: String? = nil, fallback: TaskCardSize = .s, autoDefault: Bool = false) -> TaskCardSize {
+        if taskCardIsAuto(view: view, legacyScaleKey: legacyScaleKey, autoDefault: autoDefault) { return taskCardAutoShown[view] ?? fallback }
+        return taskCardSize(view: view, legacyScaleKey: legacyScaleKey, fallback: fallback)
+    }
+
+    /// The grid tells the model which size Auto shows now.
+    public func reportTaskCardAutoSize(view: String, size: TaskCardSize) { taskCardAutoShown[view] = size }
+
+    /// Returns the view to Auto.
+    public func setTaskCardAuto(view: String) {
+        prefs.setString(TaskCardGrid.autoName, for: Self.taskCardKey(view))
+        prefsRevision &+= 1
+    }
+
     /// Whether "+" (`up`) or "-" has a next size in this view.
-    public func canStepTaskCardSize(view: String, up: Bool, legacyScaleKey: String? = nil, fallback: TaskCardSize = .s) -> Bool {
-        let s = taskCardSize(view: view, legacyScaleKey: legacyScaleKey, fallback: fallback)
+    public func canStepTaskCardSize(view: String, up: Bool, legacyScaleKey: String? = nil, fallback: TaskCardSize = .s, autoDefault: Bool = false) -> Bool {
+        let s = taskCardShownSize(view: view, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault)
         return s.stepped(by: up ? 1 : -1) != s
     }
 
-    /// Steps the view's card size up or down one size; nothing happens at an end.
-    public func stepTaskCardSize(view: String, up: Bool, legacyScaleKey: String? = nil, fallback: TaskCardSize = .s) {
-        let s = taskCardSize(view: view, legacyScaleKey: legacyScaleKey, fallback: fallback)
+    /// Steps the view's card size up or down one size (from the size Auto shows, which makes it fixed); nothing happens at an end.
+    public func stepTaskCardSize(view: String, up: Bool, legacyScaleKey: String? = nil, fallback: TaskCardSize = .s, autoDefault: Bool = false) {
+        let s = taskCardShownSize(view: view, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault)
         prefs.setString(s.stepped(by: up ? 1 : -1).name, for: Self.taskCardKey(view))
         prefsRevision &+= 1
     }
@@ -43,9 +70,52 @@ public enum TaskCardGrid {
     public static let sectionDefault: TaskCardSize = .m
     public static let landedDefault: TaskCardSize = .s
 
+    /// What Home keeps for its fixed sections (status, graph, landing, machine) when it shares its height
+    /// among the stage lists; an estimate, since those sections are measured nowhere.
+    public static let homeFixedReserve: CGFloat = 320
+
+    /// The stored value of an Auto view.
+    public static let autoName = "auto"
+
+    /// How many rows of `size` fit `height` points with the gap between them (at least 1).
+    public static func rows(height: CGFloat, size: TaskCardSize) -> Int {
+        guard height.isFinite, height > 0 else { return 1 }
+        return max(1, Int(((height + gap) / (size.box.height + gap)).rounded(.down)))
+    }
+
+    /// Task #2990: the largest size whose columns (for `width`) times rows (for `height`) hold `count` cards;
+    /// XS when even that does not fit (the list then scrolls). `minRows` is the least rows the list is given
+    /// (Home's stage lists never get less than two rows of the chosen size).
+    public static func autoSize(count: Int, width: CGFloat, height: CGFloat, minRows: Int = 1) -> TaskCardSize {
+        for size in TaskCardSize.allCases.reversed() {
+            let rows = max(minRows, Self.rows(height: height, size: size))
+            if columns(width: width, size: size) * rows >= count { return size }
+        }
+        return .xs
+    }
+
     /// How many cards of `size` fit a row of `width` points with the gap between them (at least 1).
     public static func columns(width: CGFloat, size: TaskCardSize) -> Int {
         guard width.isFinite, width > 0 else { return 1 }
         return max(1, Int(((width + gap) / (size.box.width + gap)).rounded(.down)))
+    }
+}
+
+/// Task #2990: keeps an Auto list from flickering. A new choice is taken when the count changed, or when
+/// it came up on two passes in a row; it compares inputs, no timers.
+public struct TaskCardAutoHold: Equatable, Sendable {
+    public private(set) var shown: TaskCardSize?
+    private var pending: TaskCardSize?
+    private var count: Int?
+    public init() {}
+
+    /// The size to show for this pass's `choice` over `count` cards.
+    public mutating func update(choice: TaskCardSize, count n: Int) -> TaskCardSize {
+        defer { count = n }
+        guard let cur = shown, count == n else { shown = choice; pending = nil; return choice }
+        if choice == cur { pending = nil; return cur }
+        if pending == choice { shown = choice; pending = nil; return choice }
+        pending = choice
+        return cur
     }
 }

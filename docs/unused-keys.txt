@@ -34,7 +34,6 @@ compile_only: PENDING owner edit of .mason/mason.toml (windows-check, swift-buil
 #
 # Landing keys
 base: the base branch comes from the registration file; landing.toml may override it
-speculate: off by default; MASON does not stack batches
 resolver: MASON resolves conflicts with agent_resolver and [resolve]
 max_fold: the default is kept
 ci: used by other projects' landing.toml ([ci.local] job to suite mapping)

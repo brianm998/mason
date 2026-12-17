@@ -58,6 +58,16 @@ pub fn lane_of<'a>(selected: impl IntoIterator<Item = Option<&'a [String]>>) -> 
     }
 }
 
+/// How likely a waiting task is to turn a batch red (#3025). `Maybe` is an ordinary task, a batch
+/// takes at most one `Iffy` one, and a `Never` task lands in a batch of one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Risk {
+    #[default]
+    Maybe,
+    Iffy,
+    Never,
+}
+
 /// A task waiting to land.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Candidate {
@@ -83,6 +93,19 @@ pub struct Candidate {
     /// tasks, a semantic overlap, or a change to a hotspot file. Never in a batch of more than
     /// `difficult_max` tasks.
     pub difficult: bool,
+    /// Its risk class (#3025). A task that is `untested` is `Never` whatever this says.
+    pub risk: Risk,
+}
+
+impl Candidate {
+    /// The risk class: `untested` (#3011's check) makes it `Never`.
+    pub fn risk_class(&self) -> Risk {
+        if self.untested {
+            Risk::Never
+        } else {
+            self.risk
+        }
+    }
 }
 
 /// Why a waiting task is difficult to merge (#3052), or None for a clean one. `base` are the
@@ -305,6 +328,10 @@ pub enum KeptApartKind {
     Lane,
     /// The earlier group was full.
     MaxSize,
+    /// The other is iffy too: a batch takes one (#3025).
+    Iffy,
+    /// One of them lands alone: its test step was skipped (#3025).
+    Alone,
 }
 
 impl KeptApartKind {
@@ -316,6 +343,8 @@ impl KeptApartKind {
             KeptApartKind::SameBehaviour => "same_behaviour",
             KeptApartKind::Lane => "lane",
             KeptApartKind::MaxSize => "max_size",
+            KeptApartKind::Iffy => "iffy",
+            KeptApartKind::Alone => "alone",
         }
     }
 
@@ -327,6 +356,8 @@ impl KeptApartKind {
             KeptApartKind::Resolved | KeptApartKind::SameBehaviour => format!("overlaps #{from}"),
             KeptApartKind::Lane => "client-only, lands in its own batch".to_string(),
             KeptApartKind::MaxSize => format!("batch of #{from} was full"),
+            KeptApartKind::Iffy => "iffy: one per batch".to_string(),
+            KeptApartKind::Alone => "lands alone: test step skipped".to_string(),
         }
     }
 }
@@ -340,7 +371,21 @@ pub fn apart_kind(a: &Candidate, b: &Candidate) -> Option<KeptApartKind> {
         }
         return Some(KeptApartKind::Predicted);
     }
+    if a.risk_class() == Risk::Never || b.risk_class() == Risk::Never {
+        return Some(KeptApartKind::Alone);
+    }
     if apart(a, b) {
+        if a.risk_class() == Risk::Iffy
+            && b.risk_class() == Risk::Iffy
+            && !a.apart_from.contains(&b.id)
+            && !b.apart_from.contains(&a.id)
+            && !a.footprint.same_behaviour(&b.footprint)
+            && !a.footprint.solo
+            && !b.footprint.solo
+            && a.footprint.lists.is_disjoint(&b.footprint.lists)
+        {
+            return Some(KeptApartKind::Iffy);
+        }
         return Some(
             if a.apart_from.contains(&b.id)
                 || b.apart_from.contains(&a.id)
@@ -360,8 +405,9 @@ pub fn apart_kind(a: &Candidate, b: &Candidate) -> Option<KeptApartKind> {
 /// Must these two not share a batch? Yes when a merge of them needed a conflict resolved, or
 /// they change the same behaviour (see [`Footprint::same_behaviour`]).
 fn apart(a: &Candidate, b: &Candidate) -> bool {
-    a.untested
-        || b.untested
+    a.risk_class() == Risk::Never
+        || b.risk_class() == Risk::Never
+        || (a.risk_class() == Risk::Iffy && b.risk_class() == Risk::Iffy)
         || a.apart_from.contains(&b.id)
         || b.apart_from.contains(&a.id)
         || a.predicted_apart.contains(&b.id)
@@ -803,6 +849,20 @@ impl SpeculativeWindow {
 
     pub fn on_red(&mut self) {
         self.size = (self.size / 2).max(1);
+    }
+
+    /// The window after `outcomes` (oldest first, `true` went red) from a fresh start: what a
+    /// restarted daemon rebuilds from the stored batch history.
+    pub fn replay(max: usize, outcomes: &[bool]) -> Self {
+        let mut w = Self::new(max);
+        for red in outcomes {
+            if *red {
+                w.on_red();
+            } else {
+                w.on_merge();
+            }
+        }
+        w
     }
 }
 
@@ -1670,6 +1730,62 @@ mod tests {
         assert_eq!(select(&w, 0, 3), vec![1, 3]);
     }
 
+    fn risky(id: u64, rank: u64, risk: Risk) -> Candidate {
+        Candidate {
+            risk,
+            ..cand(id, rank, 0)
+        }
+    }
+
+    #[test]
+    fn a_never_task_forms_a_batch_of_its_own() {
+        let w = [
+            cand(1, 1, 0),
+            risky(2, 2, Risk::Never),
+            cand(3, 3, 0),
+            risky(4, 4, Risk::Never),
+        ];
+        assert_eq!(batches(&w), vec![vec![1, 3], vec![2], vec![4]]);
+        let first = [risky(1, 1, Risk::Never), cand(2, 2, 0)];
+        assert_eq!(select(&first, 0, 3), vec![1]);
+    }
+
+    #[test]
+    fn a_batch_takes_at_most_one_iffy_task() {
+        let w = [
+            risky(1, 1, Risk::Iffy),
+            cand(2, 2, 0),
+            risky(3, 3, Risk::Iffy),
+            cand(4, 4, 0),
+        ];
+        assert_eq!(batches(&w), vec![vec![1, 2, 4], vec![3]]);
+    }
+
+    #[test]
+    fn planned_groups_name_the_risk_rule_that_split_them() {
+        let w = [
+            risky(1, 1, Risk::Iffy),
+            risky(2, 2, Risk::Iffy),
+            risky(3, 3, Risk::Never),
+        ];
+        let g = plan_groups(&w, 0, Duration::ZERO, 0, 0);
+        let phrases: Vec<(u64, String)> = g
+            .iter()
+            .flat_map(|g| {
+                g.kept_apart
+                    .iter()
+                    .map(|k| (k.task, k.kind.phrase(k.from_task)))
+            })
+            .collect();
+        assert_eq!(
+            phrases,
+            vec![
+                (2, "iffy: one per batch".to_string()),
+                (3, "lands alone: test step skipped".to_string())
+            ]
+        );
+    }
+
     fn untested(id: u64, rank: u64) -> Candidate {
         Candidate {
             untested: true,
@@ -2061,6 +2177,13 @@ mod tests {
             with_fp(3, Footprint::new(["crates/a/x.rs"], ["unit"])),
         ];
         assert_eq!(batches(&w), vec![vec![1, 2, 3]]);
+    }
+
+    #[test]
+    fn a_replayed_window_matches_the_live_one() {
+        assert_eq!(SpeculativeWindow::replay(4, &[]).size(), 2);
+        assert_eq!(SpeculativeWindow::replay(4, &[false, false]).size(), 4);
+        assert_eq!(SpeculativeWindow::replay(4, &[true, true, true]).size(), 1);
     }
 
     #[test]

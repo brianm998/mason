@@ -68,8 +68,9 @@ private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Proj
             Text(line, style = theme.small(), modifier = Modifier.clickable(role = Role.Button) { model.go(LandingCards.batchRoute(id)) }
                 .testTag("home:landing-batch:$id"))
         }
+        project.batchesWithSteps.forEach { LandingStepStrip(it, model.daemonNow()) }
         Text("${project.queuedCount} queued", style = theme.small(color = theme.muted))
-        TestingPauseButton(model, project.name)
+        ExpressButton(model, project.name)
         project.attentionLines.forEach { Text(it, style = theme.small(color = theme.attention)) }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val width = maxWidth

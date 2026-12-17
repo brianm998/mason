@@ -566,6 +566,22 @@ class MonitorCoreTest {
 
     // ---- commands (the client sends what the daemon allows; it decides nothing) ----
 
+    @Test fun steppingASecondProviderSendsItsOwnLimitPlusOrMinusOne() {
+        val m = MonitorModel()
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        m.usage = mason.v1.UsageView(providers = listOf(
+            mason.v1.ProviderStatus(name = "claude", sessions_limit = 4),
+            mason.v1.ProviderStatus(name = "codex", sessions_limit = 2),
+            mason.v1.ProviderStatus(name = "idle", sessions_limit = 0),
+        ))
+        m.stepProviderSessionLimit("codex", 1)
+        m.stepProviderSessionLimit("codex", -1)
+        m.stepProviderSessionLimit("idle", -1)
+        assertEquals(listOf("llm:codex", "llm:codex", "llm:idle"), sent.map { it.set_limit?.resource })
+        assertEquals(listOf(3, 1, 0), sent.map { it.set_limit?.units }, "0 stays 0")
+    }
+
     @Test fun commandsAreBuiltForTheDaemonWithTheOwnersIdentity() {
         val m = MonitorModel()
         m.identity = "brian"
@@ -573,7 +589,7 @@ class MonitorCoreTest {
         m.sender = { sent += it }
         m.cancel(4)
         m.answer(2, "1", "abc")
-        m.setSessionLimit(3)
+        m.setProviderSessionLimit("claude", 3)
         m.skipTest(5, "test")
         assertEquals(4, sent.size)
         assertTrue(sent.all { it.actor == "brian" }, "every command says who sent it")
@@ -989,6 +1005,41 @@ class MonitorCoreTest {
         branch = "mason/scratch/t3",
         diff_command = "git diff main...mason/scratch/t3",
     )
+
+    private fun reviewObjection() = approval(hold = true).copy(
+        kind = "review-objection",
+        review = ReviewView(
+            verdict = "object", model = "strong-model",
+            summary = "It lowers the weakening scan's threshold.",
+            concerns = listOf("The threshold drops from 3 to 1", "No test covers it"),
+            recommendation = "Send it back and keep the threshold.",
+        ),
+    )
+
+    @Test fun aReviewObjectionCardShowsSummaryConcernsAndRecommendationAndOffersSendBack() {
+        val it = reviewObjection().item(3)
+        assertEquals(
+            listOf("It lowers the weakening scan's threshold.", "The threshold drops from 3 to 1", "No test covers it", "Send it back and keep the threshold."),
+            it.texts.subList(1, 5),
+        )
+        assertEquals(listOf("approve", "send_back", "reject"), it.actions)
+        assertEquals(emptyList(), reviewObjection().item(3, owner = false).actions)
+        assertEquals(listOf("approve", "reject"), approval(hold = true).item(3).actions)
+    }
+
+    @Test fun sendBackSendsARetryCarryingTheReviewersConcerns() {
+        val (m, sent) = ownerModel()
+        m.sendBack(3, reviewObjection())
+        val r = sent[0].retry!!
+        assertEquals(3L, r.task)
+        assertTrue(r.message.contains("The threshold drops from 3 to 1"))
+        assertTrue(r.message.contains("It recommends: Send it back and keep the threshold."))
+    }
+
+    @Test fun anApprovedReviewIsAQuietLine() {
+        val v = ReviewView(verdict = "approve", model = "strong-model", summary = "Adds a field.")
+        assertEquals("protected change approved by reviewer (strong-model): Adds a field.", v.quietLine())
+    }
 
     private fun ownerModel(owner: Boolean = true): Pair<MonitorModel, MutableList<Command>> {
         val m = MonitorModel()
