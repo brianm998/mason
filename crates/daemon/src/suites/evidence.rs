@@ -745,6 +745,8 @@ pub struct PayQueue {
 #[derive(Default)]
 struct PayQueueState {
     queued: std::collections::VecDeque<u64>,
+    /// How many debts at the front of `queued` the owner asked for.
+    owner: usize,
     current: Option<u64>,
 }
 
@@ -771,8 +773,45 @@ impl PayQueue {
             return None;
         }
         let id = s.queued.pop_front()?;
+        s.owner = s.owner.saturating_sub(1);
         s.current = Some(id);
         Some(id)
+    }
+
+    /// Queue a debt the owner asked to pay: behind the payment in progress and the owner's
+    /// earlier requests, ahead of every debt a landing queued. A debt a landing queued moves up;
+    /// no debt is queued twice. `false` when it is being paid now (nothing is queued).
+    pub fn enqueue_owner(&self, id: u64) -> bool {
+        let mut s = self.state();
+        if s.current == Some(id) {
+            return false;
+        }
+        if let Some(i) = s.queued.iter().position(|q| *q == id) {
+            if i < s.owner {
+                return true;
+            }
+            s.queued.remove(i);
+        }
+        let at = s.owner;
+        s.queued.insert(at, id);
+        s.owner += 1;
+        true
+    }
+
+    /// How many payments come before this debt: the one in progress and the debts queued ahead
+    /// of it. `Some(0)` for the debt being paid; `None` for a debt not in the queue.
+    pub fn position(&self, id: u64) -> Option<usize> {
+        let s = self.state();
+        if s.current == Some(id) {
+            return Some(0);
+        }
+        let i = s.queued.iter().position(|q| *q == id)?;
+        Some(i + usize::from(s.current.is_some()))
+    }
+
+    /// Whether the debt is the one being paid from this queue.
+    pub fn is_current(&self, id: u64) -> bool {
+        self.state().current == Some(id)
     }
 
     /// The debt taken last has been paid or given up.
@@ -2187,6 +2226,56 @@ mod pay_queue_tests {
         q.finish(7);
         assert!(q.enqueue(7), "paid or given up: it may be queued again");
         assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn owner_requests_go_first_in_the_order_made_after_the_payment_in_progress() {
+        let q = PayQueue::default();
+        for id in [1, 2, 3, 4] {
+            q.enqueue(id);
+        }
+        assert_eq!(q.take(), Some(1));
+        for id in [3, 4, 2] {
+            q.enqueue(id);
+        }
+        q.enqueue(5);
+        q.enqueue(6);
+        assert!(q.enqueue_owner(6));
+        assert!(q.enqueue_owner(9));
+        assert!(q.enqueue_owner(6), "asking again changes nothing");
+        assert_eq!(q.len(), 6, "6 moved up and is not queued twice");
+        q.finish(1);
+        let mut order = vec![];
+        while let Some(id) = q.take() {
+            order.push(id);
+            q.finish(id);
+        }
+        assert_eq!(order, vec![6, 9, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn an_owner_request_for_the_debt_being_paid_queues_nothing() {
+        let q = PayQueue::default();
+        q.enqueue(1);
+        assert_eq!(q.take(), Some(1));
+        assert!(!q.enqueue_owner(1));
+        assert!(q.is_empty());
+        assert!(q.is_current(1));
+    }
+
+    #[test]
+    fn position_counts_the_payment_in_progress_and_the_debts_ahead() {
+        let q = PayQueue::default();
+        for id in [1, 2, 3] {
+            q.enqueue(id);
+        }
+        assert_eq!(q.position(1), Some(0));
+        assert_eq!(q.position(3), Some(2));
+        assert_eq!(q.take(), Some(1));
+        assert_eq!(q.position(1), Some(0));
+        assert_eq!(q.position(2), Some(1));
+        assert_eq!(q.position(3), Some(2));
+        assert_eq!(q.position(8), None);
     }
 
     #[test]
