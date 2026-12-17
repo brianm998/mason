@@ -980,6 +980,7 @@ internal fun SidebarToggle(model: MonitorModel) {
 }
 
 /** Opens the Project view: a drawn 2x2 grid of squares, the counterpart of the SF Symbol `square.grid.2x2`. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ProjectViewButton(model: MonitorModel) {
     val theme = LocalTheme.current
