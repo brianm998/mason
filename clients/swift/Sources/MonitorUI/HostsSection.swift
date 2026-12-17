@@ -101,29 +101,7 @@ struct HostsSection: View {
         HStack(spacing: theme.spacingSmall) {
             Text(n.jobsOfLimit).font(theme.small()).foregroundStyle(theme.muted)
                 .accessibilityIdentifier("nodes:\(n.id):jobs")
-            Menu {
-                if n.canSetJobs {
-                    Stepper("Takes up to \(n.maxJobs) jobs at once",
-                            onIncrement: { model.stepNodeMaxJobs(n.name, by: 1) },
-                            onDecrement: { model.stepNodeMaxJobs(n.name, by: -1) })
-                        .accessibilityIdentifier("nodes:\(n.id):max-jobs")
-                }
-                if n.canSetCeilings {
-                    Stepper("CPU ceiling for other work: \(n.maxOtherCpuPct)%",
-                            onIncrement: { model.setNodeCeiling(n.name, key: "max_other_cpu_pct", n.maxOtherCpuPct + 5) },
-                            onDecrement: { model.setNodeCeiling(n.name, key: "max_other_cpu_pct", n.maxOtherCpuPct - 5) })
-                        .accessibilityIdentifier("nodes:\(n.id):max-cpu")
-                    Stepper("Swap ceiling: \(n.maxSwapUsedGb) GB",
-                            onIncrement: { model.setNodeCeiling(n.name, key: "max_swap_used_gb", n.maxSwapUsedGb + 1) },
-                            onDecrement: { model.setNodeCeiling(n.name, key: "max_swap_used_gb", n.maxSwapUsedGb - 1) })
-                        .accessibilityIdentifier("nodes:\(n.id):max-swap")
-                }
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-            }
-            .fixedSize()
-            .accessibilityLabel("Limits for \(n.name)")
-            .accessibilityIdentifier("nodes:\(n.id):controls")
+            NodeLimitsButton(model: model, n: n)
         }
     }
 
@@ -188,5 +166,37 @@ struct HostCardsLayout: Layout {
             }
             y += h + spacing
         }
+    }
+}
+
+/// The slider button of a node card: a popover with the node's limits, each a `NumberEntry` (a menu
+/// cannot hold a text field).
+struct NodeLimitsButton: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let n: NodeRow
+    @State private var shown = false
+
+    var body: some View {
+        Button { shown.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .accessibilityLabel("Limits for \(n.name)")
+            .accessibilityIdentifier("nodes:\(n.id):controls")
+            .popover(isPresented: $shown) {
+                VStack(alignment: .leading, spacing: theme.spacing) {
+                    if n.canSetJobs {
+                        NumberEntry(before: "Takes up to", after: "jobs at once", value: n.maxJobs, range: NodeRow.jobsRange,
+                                    id: "nodes:\(n.id):max-jobs") { model.setNodeMaxJobs(n.name, $0) }
+                    }
+                    if n.canSetCeilings {
+                        NumberEntry(before: "CPU ceiling for other work", unit: "%", value: n.maxOtherCpuPct, range: NodeRow.cpuRange, step: 5,
+                                    id: "nodes:\(n.id):max-cpu") { model.setNodeCeiling(n.name, key: "max_other_cpu_pct", $0) }
+                        NumberEntry(before: "Swap ceiling", unit: " GB", value: n.maxSwapUsedGb, range: NodeRow.swapRange,
+                                    id: "nodes:\(n.id):max-swap") { model.setNodeCeiling(n.name, key: "max_swap_used_gb", $0) }
+                    }
+                }
+                .padding(theme.spacingLarge)
+            }
     }
 }
