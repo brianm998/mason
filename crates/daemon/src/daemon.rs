@@ -552,7 +552,9 @@ impl Daemon {
         } else {
             d.load_definitions();
             crate::targets::spawn(&d);
-            crate::update::spawn_checker(&d);
+            if !d.cfg.no_update_checker {
+                crate::update::spawn_checker(&d);
+            }
             d.progress_cleanup();
             // Before anything is claimed or launched, so every event of this run is exported.
             crate::telemetry::spawn(&d);
