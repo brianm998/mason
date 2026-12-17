@@ -130,6 +130,7 @@ fn a_member_red_with_the_base_alone_green_blames_the_member_and_freezes_nothing(
 
 #[test]
 fn a_true_base_red_still_freezes_with_the_run_and_the_error_in_the_reason() {
+    std::env::set_var("MASON_TEST_MIN_WAIT_S", "100"); // TMPDIAG
     // Every member is red alone and the base alone is red with the same error.
     let w = project(2, &[("base.red", "1")]);
     let t1 = w.task("one", &[("x/one.txt", "1")]);

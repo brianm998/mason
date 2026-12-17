@@ -106,6 +106,7 @@ fn now_ms() -> u64 {
 
 #[test]
 fn a_batch_red_only_where_the_base_is_red_lands_and_files_the_base_fix() {
+    std::env::set_var("MASON_TEST_MIN_WAIT_S", "100"); // TMPDIAG
     // Every member is red alone and the base alone is red with the same error.
     let w = project(2, "known_red_max = 10\n", &[("base.red", "1")]);
     let t1 = w.task("one", &[("x/one.txt", "1")]);
@@ -138,10 +139,27 @@ fn a_batch_red_only_where_the_base_is_red_lands_and_files_the_base_fix() {
 
 #[test]
 fn a_second_red_the_base_does_not_show_still_goes_down_the_ladder() {
+    std::env::set_var("MASON_TEST_MIN_WAIT_S", "100"); // TMPDIAG
     // Each member is red with an error of its own; the base alone is red with a third.
     let w = project(2, "known_red_max = 10\n", &[("base.alone", "1")]);
     let one = w.task("one", &[("x/one.red", "1")]);
     let two = w.task("two", &[("x/two.red", "2")]);
+    { // TMPDIAG
+        let d = w.d.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(150));
+            use std::io::Write;
+            let mut out = String::new();
+            for b in d.store.batches(Some("scratch"), 20).unwrap() {
+                out.push_str(&format!("batch {} phase {:?} note {:?}\n", b.id, b.phase, b.note));
+            }
+            let pid = d.project_id_by_name("scratch").unwrap();
+            out.push_str(&format!("queued {:?} collecting {:?} attention {:?} idle_ms {} wcp {} draining {} offline {} holds_batch {} freezes {:?} running {}\n", d.landing().queued(pid), d.landing().collecting(pid), d.landing().attention(), d.landing().idle_ms(pid), d.landing().window_close_pending(pid), d.landing().draining(), d.landing().offline(pid), d.landing().holds_batch_work(pid), d.store.freezes(), d.landing().running_batches(pid)));
+            for t in [one, two] { out.push_str(&describe_task(&d, t)); }
+            let _ = writeln!(std::io::stderr(), "TMPDIAG\n{out}");
+            std::process::exit(3);
+        });
+    }
     wait_for_reporting(
         "both to go back",
         240,
@@ -154,6 +172,7 @@ fn a_second_red_the_base_does_not_show_still_goes_down_the_ladder() {
 
 #[test]
 fn over_the_known_red_cap_the_batch_waits_under_the_freeze() {
+    std::env::set_var("MASON_TEST_MIN_WAIT_S", "100"); // TMPDIAG
     let w = project(2, "known_red_max = 1\n", &[("base.red", "1")]);
     let n = now_ms();
     w.d.store
