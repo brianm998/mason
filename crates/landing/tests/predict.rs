@@ -30,6 +30,7 @@ fn known() -> Resolvers {
         sorted_lines: vec!["lib.rs".into()],
         append_lines: vec![],
         sorted_rows: vec![],
+        generated: vec![],
         generated_lists: vec![],
     }
 }
