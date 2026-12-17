@@ -930,7 +930,7 @@ s2614.sh	cargo-manifest	-p mason-engine --test refresh_equivalence ;; -p mason-s
 s2615.sh	cargo-manifest	-p mason-daemon --lib -- a_holder_that_waits_for_a_node the_missing_toolchain_alert 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2616.sh	e2e	-	-	y	n	-	-
 s2618.sh	cargo-manifest	-p mason-daemon --test it paused_relaunch	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s2619.sh	cargo-manifest	-p mason-engine --test state_log ;; -p mason-daemon --test it timeline:: ;; -p mason-daemon --lib timeline_view	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2619.sh	cargo-manifest	-p mason-engine --test state_log ;; -p mason-daemon --test it timeline::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s262.sh	cargo-manifest	-p mason-daemon --lib -- a_check_ranks_by_its_tasks_start_not_by_how_far_along_the_task_is	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2620.sh	text-lint	-	pub fn prune_selection ;; quick_check ;; prune_backups ;; mason_it_modules::it_modules!(); ;; fn quick_check	n	n	-	-
 s2621.sh	text-lint	-	StoreError::Full ;; FULL_PROBE_INTERVAL_MS ;; replay after a failed append ;; mason_it_modules::it_modules!();	n	n	-	-
