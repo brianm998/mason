@@ -189,7 +189,7 @@ fn an_approved_repair_of_a_protected_file_goes_on_to_verification() {
         .map(|r| r["outcome"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(got, ["fixed"], "{:?}", outcomes(&w));
-    assert!(s.count() >= 3, "the two task gates and the repair");
+    assert!(s.count() >= 2, "the task gate and the repair");
 }
 
 #[test]
@@ -220,7 +220,6 @@ fn an_objection_sets_the_repair_aside_and_notes_why() {
 
 // ---- (b) conflict resolution -------------------------------------------------------------
 
-const CHECKS: &str = "echo '1..1'\necho 'ok 1 - a'\n";
 const RESOLVE: &str =
     "#!/bin/sh\nfor f in $MASON_CONFLICT_FILES; do printf 'merged\\n' > \"$f\"; done\n";
 
