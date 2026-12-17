@@ -648,6 +648,35 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "generated" {
+                            let list: Option<Vec<crate::resolve::Generated>> =
+                                rv.as_array().and_then(|a| {
+                                    a.iter()
+                                        .map(|x| {
+                                            let t = x.as_inline_table()?;
+                                            let get = |k: &str| {
+                                                t.get(k)
+                                                    .and_then(|v| v.as_str())
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .map(String::from)
+                                            };
+                                            Some(crate::resolve::Generated {
+                                                file: get("file")?,
+                                                command: get("command")?,
+                                            })
+                                        })
+                                        .collect()
+                                });
+                            match list {
+                                Some(l) => c.resolve.generated = l,
+                                None => p.push(
+                                    "resolve.generated: must be a list of { file, command } \
+                                     tables"
+                                        .into(),
+                                ),
+                            }
+                            continue;
+                        }
                         let globs: Option<Vec<String>> = rv.as_array().and_then(|a| {
                             a.iter()
                                 .map(|x| {
@@ -671,7 +700,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  generated_lists (a list built from the directory), \
-                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals, \
+                                 sorted_lines, append_lines, sorted_rows, generated, json_union, max_deferrals, \
                                  parallel"
                             )),
                         }
@@ -1053,6 +1082,22 @@ pub fn whole_later_problems(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolve_generated_entries_parse() {
+        let text =
+            "[resolve]\ngenerated = [{ file = \"docs/c.tsv\", command = \"python3 -I g.py\" }]\n";
+        let c = super::parse(text).unwrap();
+        assert_eq!(
+            c.resolve.generated,
+            vec![crate::resolve::Generated {
+                file: "docs/c.tsv".into(),
+                command: "python3 -I g.py".into()
+            }]
+        );
+        assert!(super::parse("[resolve]\ngenerated = [{ file = \"x\" }]\n").is_err());
+        assert!(super::parse("[resolve]\ngenerated = [\"x\"]\n").is_err());
+    }
+
     #[test]
     fn lenient_parse_skips_keys_a_newer_mason_wrote() {
         let text = "window = \"5m\"\nfuture_key = 1\n[[tier]]\nname = \"lint\"\nnext_thing = true\n\n[resolve]\nmigrations = [\"a\"]\nfancy = [\"b\"]\n";
