@@ -4617,7 +4617,13 @@ fn fallback_lease_as(
             .acquire_beside(who, label, rank, needs, &alive, &mut |_| {}),
     }
     .map(Some)
-    .map_err(|_| format!("{label}: the wait for this machine's slots was ended"))
+    .map_err(|_| {
+        if d.broker.take_deadlock_failed(who) {
+            format!("{label}: {}", crate::sched::DEADLOCK_RETRY)
+        } else {
+            format!("{label}: the wait for this machine's slots was ended")
+        }
+    })
 }
 
 fn task_alive(d: &Daemon, task: Option<mason_core::TaskId>) -> bool {
