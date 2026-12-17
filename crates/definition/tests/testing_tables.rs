@@ -600,7 +600,7 @@ fn masons_own_impact_map_selects_suites_by_path() {
     );
     // `scripts/*.sh` maps to exit-scripts (s249), so the probe sits under no glob.
     assert_eq!(pick(&["scripts/unmapped/tool.rs"]), Selection::All);
-    assert_eq!(pick(&["docs/x.md"]), one("cargo-workspace"));
+    assert_eq!(pick(&["docs/x.md"]), two("guards", "exit-census"));
     // `clippy` (s778) is picked for Rust paths only, not for client or docs changes.
     let picked = |paths: &[&str]| match pick(paths) {
         Selection::Some(v) => v.contains(&"clippy".to_string()),
