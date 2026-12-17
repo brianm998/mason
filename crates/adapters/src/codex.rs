@@ -591,7 +591,6 @@ impl AgentAdapter for CodexAdapter {
                 .map(|m| m.slug.clone())
                 .collect(),
             model_efforts: cat.map(|c| c.to_vec()).unwrap_or_default(),
-            ..Default::default()
         }
     }
 
