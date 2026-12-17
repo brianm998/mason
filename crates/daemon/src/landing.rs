@@ -7146,7 +7146,24 @@ impl Runner {
                             // Failed attempts use their own budget, and none is retried on the
                             // red it already failed on.
                             let failed_before = crate::fixagent::failures(&log_dir);
-                            let signature = crate::fixagent::signature(&vr.failed, &vr.failing);
+                            // A lint red has no failing tests: its output tells reds apart.
+                            let detail = if vr.failing.is_empty()
+                                && self
+                                    .cfg
+                                    .tier("lint")
+                                    .is_some_and(|t| t.suites.iter().any(|s| vr.failed.contains(s)))
+                            {
+                                let text = self
+                                    .lint_text
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                format!("{}{}", error_signature(&text), lint_places(&text))
+                            } else {
+                                String::new()
+                            };
+                            let signature =
+                                crate::fixagent::signature_with(&vr.failed, &vr.failing, &detail);
                             if failed_before.len() >= self.cfg.fix_failures {
                                 fix_notes.push(format!(
                                     "fix-forward skipped ({} failed attempts, the fix_failures cap)",
@@ -7299,10 +7316,16 @@ impl Runner {
                                     Ok(head) => ("fixed", head.as_str()),
                                     Err(failure) => failure.result(),
                                 };
+                                // A stop by the owner is no failure of the repair: nothing is
+                                // remembered against the red.
                                 crate::fixagent::finish(
                                     &log_dir,
                                     &signature,
-                                    repair.as_ref().err().map(|_| outcome),
+                                    repair
+                                        .as_ref()
+                                        .err()
+                                        .filter(|f| !matches!(f, crate::fixagent::Failure::Stopped(_)))
+                                        .map(|_| outcome),
                                 );
                                 if repair.is_ok() {
                                     fix_attempts += 1;
@@ -13277,9 +13300,20 @@ impl Runner {
             .map_err(Failure::Unrepaired)?
         };
         let began = Instant::now();
+        // The owner abandoning, forcing or pressing Land now ends the repair at once, not when
+        // the rung does.
+        let stop = || -> Option<String> {
+            self.link
+                .abandoned()
+                .map(|why| format!("abandoned by the owner: {why}"))
+                .or_else(|| {
+                    (self.forced() || self.land_now())
+                        .then(|| "stopped by the owner (Force or Land now on a member)".to_string())
+                })
+        };
         self.with_red_evidence(|| {
             let mut mechanical_notes = String::new();
-            let mechanically_edited = mechanical(wt, &commands, began, timeout)?;
+            let mechanically_edited = mechanical(wt, &commands, began, timeout, Some(&stop))?;
             drop(repair_lease);
             if mechanically_edited {
                 remaining(began, timeout)?;
@@ -13336,6 +13370,7 @@ impl Runner {
                 &context,
                 &repairable,
                 remaining(began, timeout)?,
+                Some(&stop),
             )?;
             drop(lease);
             remaining(began, timeout)?;

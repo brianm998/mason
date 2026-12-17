@@ -2714,10 +2714,26 @@ enum Made {
     Failed(String),
 }
 
+/// The kind of hold a GitHub map run keeps: not a debt, so the debt yield never stops it.
+pub const MAP_HOLD_KIND: &str = "map";
+
+/// The runner units a map run of `shards` shards holds: one per runner it uses.
+fn hold_units(shards: u32) -> u32 {
+    shards.max(1)
+}
+
+/// Did MASON cancel the run (a yield, the owner, a superseding run, a shutdown) rather than the
+/// run reaching its own limit? Read from the no-artifact message of the run.
+fn cancelled_by_mason(e: &str) -> bool {
+    e.split_once("cancelled during the `run` step, by ")
+        .is_some_and(|(_, rest)| !rest.starts_with("limit"))
+}
+
 /// Record how a run ended in the state file.
 fn note(dir: &Path, made: &Made) {
     let mut st = load_state(dir);
     match made {
+        Made::Failed(e) if cancelled_by_mason(e) => st.out_since = 0,
         Made::NotRun => st.out_since = 0,
         Made::Whole | Made::Partial => st.ended(now_secs(), Ok(())),
         Made::Failed(e) => st.ended(now_secs(), Err(e.clone())),
@@ -3153,9 +3169,9 @@ fn make_away(
                     &spec_like,
                     "coverage map",
                     "coverage map",
-                    1,
+                    hold_units(want.shards),
                     &dir.join("remote"),
-                    "debt",
+                    MAP_HOLD_KIND,
                     0,
                 );
                 make_remote(
@@ -3347,6 +3363,35 @@ mod tests {
         assert_eq!((st.waiting_since, st.waiting_units), (0, 0));
         b.lease_close(id);
     }
+    #[test]
+    fn a_yielded_map_run_is_not_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = RunState {
+            failures: 1,
+            last_fail: 77,
+            out_since: 5,
+            last_error: "old".into(),
+        };
+        save_state(dir.path(), &before);
+        let e = "run https://x ended (cancelled) without a result artifact (cancelled during the `run` step, by yield to #7; the runner is not at fault)";
+        note(dir.path(), &Made::Failed(e.into()));
+        let st = load_state(dir.path());
+        assert_eq!((st.failures, st.last_fail, st.out_since), (1, 77, 0));
+        // A cut at its own limit is still a failure.
+        let e = e.replace("yield to #7", "limit");
+        note(dir.path(), &Made::Failed(e));
+        assert_eq!(load_state(dir.path()).failures, 2);
+    }
+
+    #[test]
+    fn the_map_hold_counts_one_unit_per_shard() {
+        assert_eq!(hold_units(10), 10);
+        assert_eq!(hold_units(0), 1);
+        let u = crate::remote::units_for("ubuntu-latest", hold_units(10));
+        assert_eq!(u.get("gha"), Some(&10));
+        assert_ne!(MAP_HOLD_KIND, "debt");
+    }
+
     #[test]
     fn dep_paths_are_normalised_against_the_crate_directory() {
         let root = Path::new("/r");
