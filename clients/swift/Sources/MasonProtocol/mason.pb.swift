@@ -1173,6 +1173,10 @@ public nonisolated struct Mason_V1_Retry: Sendable {
   /// Restart a step that is running (without `seen`). Additive.
   public var restart: Bool = false
 
+  /// A note for the next round's prompt, shown once: "Send back" on a reviewer's objection
+  /// carries the reviewer's concerns here (#2941). Additive.
+  public var message: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -3758,6 +3762,46 @@ public nonisolated struct Mason_V1_Approval: Sendable {
   /// A command that shows the diff.
   public var diffCommand: String = String()
 
+  /// The trust reviewer's verdict on the held change, when it was reviewed (#2941). With it
+  /// `kind` is "review-objection", "review-unsure" or "review-failed", and `lines`,
+  /// `diff_hash` and `diff_command` are the details. Additive.
+  public var review: Mason_V1_ReviewView {
+    get {return _review ?? Mason_V1_ReviewView()}
+    set {_review = newValue}
+  }
+  /// Returns true if `review` has been explicitly set.
+  public var hasReview: Bool {return self._review != nil}
+  /// Clears the value of `review`. Subsequent reads from it will return its default value.
+  public mutating func clearReview() {self._review = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _review: Mason_V1_ReviewView? = nil
+}
+
+/// What the trust reviewer said about a protected change (#2941).
+public nonisolated struct Mason_V1_ReviewView: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// "approve", "object", "unsure" or "failed" (no answer could be had).
+  public var verdict: String = String()
+
+  public var model: String = String()
+
+  /// What the change does, in plain words.
+  public var summary: String = String()
+
+  public var concerns: [String] = []
+
+  public var recommendation: String = String()
+
+  /// When it was said (epoch ms).
+  public var at: UInt64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -5097,6 +5141,17 @@ public nonisolated struct Mason_V1_TaskDetailView: @unchecked Sendable {
     get {_storage._canSetPriority}
     set {_uniqueStorage()._canSetPriority = newValue}
   }
+
+  /// The trust reviewer's latest verdict on this task's protected change (#2941). Unset when it
+  /// was not reviewed. An approved one shows as a quiet line, never as a need. Additive.
+  public var review: Mason_V1_ReviewView {
+    get {_storage._review ?? Mason_V1_ReviewView()}
+    set {_uniqueStorage()._review = newValue}
+  }
+  /// Returns true if `review` has been explicitly set.
+  public var hasReview: Bool {_storage._review != nil}
+  /// Clears the value of `review`. Subsequent reads from it will return its default value.
+  public mutating func clearReview() {_uniqueStorage()._review = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -10032,7 +10087,7 @@ nonisolated extension Mason_V1_AddTask: SwiftProtobuf.Message, SwiftProtobuf._Me
 
 nonisolated extension Mason_V1_Retry: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Retry"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}from\0\u{1}seen\0\u{1}restart\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}from\0\u{1}seen\0\u{1}restart\0\u{1}message\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10044,6 +10099,7 @@ nonisolated extension Mason_V1_Retry: SwiftProtobuf.Message, SwiftProtobuf._Mess
       case 2: try { try decoder.decodeSingularStringField(value: &self.from) }()
       case 3: try { try decoder.decodeSingularUInt64Field(value: &self.seen) }()
       case 4: try { try decoder.decodeSingularBoolField(value: &self.restart) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.message) }()
       default: break
       }
     }
@@ -10062,6 +10118,9 @@ nonisolated extension Mason_V1_Retry: SwiftProtobuf.Message, SwiftProtobuf._Mess
     if self.restart != false {
       try visitor.visitSingularBoolField(value: self.restart, fieldNumber: 4)
     }
+    if !self.message.isEmpty {
+      try visitor.visitSingularStringField(value: self.message, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -10070,6 +10129,7 @@ nonisolated extension Mason_V1_Retry: SwiftProtobuf.Message, SwiftProtobuf._Mess
     if lhs.from != rhs.from {return false}
     if lhs.seen != rhs.seen {return false}
     if lhs.restart != rhs.restart {return false}
+    if lhs.message != rhs.message {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -14772,7 +14832,7 @@ nonisolated extension Mason_V1_DecisionCard: SwiftProtobuf.Message, SwiftProtobu
 
 nonisolated extension Mason_V1_Approval: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Approval"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{3}waiting_for\0\u{1}lines\0\u{3}diff_hash\0\u{1}branch\0\u{3}diff_command\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{3}waiting_for\0\u{1}lines\0\u{3}diff_hash\0\u{1}branch\0\u{3}diff_command\0\u{1}review\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -14786,6 +14846,7 @@ nonisolated extension Mason_V1_Approval: SwiftProtobuf.Message, SwiftProtobuf._M
       case 4: try { try decoder.decodeSingularStringField(value: &self.diffHash) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self.branch) }()
       case 6: try { try decoder.decodeSingularStringField(value: &self.diffCommand) }()
+      case 7: try { try decoder.decodeSingularMessageField(value: &self._review) }()
       default: break
       }
     }
@@ -14810,6 +14871,9 @@ nonisolated extension Mason_V1_Approval: SwiftProtobuf.Message, SwiftProtobuf._M
     if !self.diffCommand.isEmpty {
       try visitor.visitSingularStringField(value: self.diffCommand, fieldNumber: 6)
     }
+    try { if let v = self._review {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -14820,6 +14884,62 @@ nonisolated extension Mason_V1_Approval: SwiftProtobuf.Message, SwiftProtobuf._M
     if lhs.diffHash != rhs.diffHash {return false}
     if lhs.branch != rhs.branch {return false}
     if lhs.diffCommand != rhs.diffCommand {return false}
+    if lhs._review != rhs._review {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ReviewView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ReviewView"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}verdict\0\u{1}model\0\u{1}summary\0\u{1}concerns\0\u{1}recommendation\0\u{1}at\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.verdict) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.model) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.summary) }()
+      case 4: try { try decoder.decodeRepeatedStringField(value: &self.concerns) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.recommendation) }()
+      case 6: try { try decoder.decodeSingularUInt64Field(value: &self.at) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.verdict.isEmpty {
+      try visitor.visitSingularStringField(value: self.verdict, fieldNumber: 1)
+    }
+    if !self.model.isEmpty {
+      try visitor.visitSingularStringField(value: self.model, fieldNumber: 2)
+    }
+    if !self.summary.isEmpty {
+      try visitor.visitSingularStringField(value: self.summary, fieldNumber: 3)
+    }
+    if !self.concerns.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.concerns, fieldNumber: 4)
+    }
+    if !self.recommendation.isEmpty {
+      try visitor.visitSingularStringField(value: self.recommendation, fieldNumber: 5)
+    }
+    if self.at != 0 {
+      try visitor.visitSingularUInt64Field(value: self.at, fieldNumber: 6)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ReviewView, rhs: Mason_V1_ReviewView) -> Bool {
+    if lhs.verdict != rhs.verdict {return false}
+    if lhs.model != rhs.model {return false}
+    if lhs.summary != rhs.summary {return false}
+    if lhs.concerns != rhs.concerns {return false}
+    if lhs.recommendation != rhs.recommendation {return false}
+    if lhs.at != rhs.at {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -16855,7 +16975,7 @@ nonisolated extension Mason_V1_DebtList: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskDetailView"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0\u{3}step_phases\0\u{3}protected_approval\0\u{1}holds\0\u{3}owner_action\0\u{3}owner_action_summary\0\u{3}owner_action_closes_at_ms\0\u{3}can_set_priority\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}row\0\u{1}steps\0\u{1}plan\0\u{1}card\0\u{1}closing\0\u{1}debts\0\u{3}log_tail\0\u{1}branch\0\u{1}worktree\0\u{1}definition\0\u{1}failure\0\u{1}body\0\u{1}route\0\u{3}started_at\0\u{3}explore_returns\0\u{2}\u{2}approval\0\u{1}numbers\0\u{3}plan_view\0\u{1}proposal\0\u{3}step_tokens\0\u{3}cpu_permille\0\u{3}ci_links\0\u{1}placement\0\u{3}running_on\0\u{3}review_findings\0\u{3}diagnosis_running\0\u{3}step_phases\0\u{3}protected_approval\0\u{1}holds\0\u{3}owner_action\0\u{3}owner_action_summary\0\u{3}owner_action_closes_at_ms\0\u{3}can_set_priority\0\u{1}review\0")
 
   fileprivate class _StorageClass {
     var _row: Mason_V1_TaskRow? = nil
@@ -16891,6 +17011,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
     var _ownerActionSummary: String = String()
     var _ownerActionClosesAtMs: UInt64 = 0
     var _canSetPriority: Bool = false
+    var _review: Mason_V1_ReviewView? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -16934,6 +17055,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       _ownerActionSummary = source._ownerActionSummary
       _ownerActionClosesAtMs = source._ownerActionClosesAtMs
       _canSetPriority = source._canSetPriority
+      _review = source._review
     }
   }
 
@@ -16985,6 +17107,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         case 32: try { try decoder.decodeSingularStringField(value: &_storage._ownerActionSummary) }()
         case 33: try { try decoder.decodeSingularUInt64Field(value: &_storage._ownerActionClosesAtMs) }()
         case 34: try { try decoder.decodeSingularBoolField(value: &_storage._canSetPriority) }()
+        case 35: try { try decoder.decodeSingularMessageField(value: &_storage._review) }()
         default: break
         }
       }
@@ -17096,6 +17219,9 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
       if _storage._canSetPriority != false {
         try visitor.visitSingularBoolField(value: _storage._canSetPriority, fieldNumber: 34)
       }
+      try { if let v = _storage._review {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 35)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -17138,6 +17264,7 @@ nonisolated extension Mason_V1_TaskDetailView: SwiftProtobuf.Message, SwiftProto
         if _storage._ownerActionSummary != rhs_storage._ownerActionSummary {return false}
         if _storage._ownerActionClosesAtMs != rhs_storage._ownerActionClosesAtMs {return false}
         if _storage._canSetPriority != rhs_storage._canSetPriority {return false}
+        if _storage._review != rhs_storage._review {return false}
         return true
       }
       if !storagesAreEqual {return false}

@@ -402,6 +402,112 @@ pub fn owner_note(r: &Review, own: &[String]) -> String {
     )
 }
 
+/// A review as the daemon keeps it (the `reason` of the task's `trust_review` intervention) and
+/// shows it: the owner's card and the quiet line (#2941).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recorded {
+    /// `approve`, `object`, `unsure`, or `failed` (no answer could be had).
+    pub verdict: String,
+    pub model: String,
+    pub summary: String,
+    pub concerns: Vec<String>,
+    pub recommendation: String,
+    /// The hash of the change that was judged.
+    pub hash: String,
+    pub at: u64,
+}
+
+/// The JSON of a review of the change with `hash`.
+pub fn record_json(r: &Review, hash: &str) -> String {
+    serde_json::json!({
+        "verdict": r.verdict.name(), "model": r.model, "summary": r.summary,
+        "concerns": r.concerns, "recommendation": r.recommendation, "hash": hash,
+    })
+    .to_string()
+}
+
+/// The JSON of a review that gave no answer.
+pub fn failed_json(why: &str, hash: &str) -> String {
+    serde_json::json!({
+        "verdict": "failed", "model": "", "summary": "",
+        "concerns": [why], "recommendation": "", "hash": hash,
+    })
+    .to_string()
+}
+
+/// The task's latest review, as recorded (`None`: it was never reviewed, or the row predates the
+/// JSON).
+pub fn recorded(d: &Daemon, task: u64) -> Option<Recorded> {
+    let row = d.store.latest_intervention("trust_review", task).ok()??;
+    let v: Value = serde_json::from_str(&row.reason).ok()?;
+    let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    Some(Recorded {
+        verdict: text("verdict"),
+        model: text("model"),
+        summary: text("summary"),
+        concerns: v["concerns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(String::from))
+            .collect(),
+        recommendation: text("recommendation"),
+        hash: text("hash"),
+        at: row.at,
+    })
+}
+
+fn recorded_json(r: &Recorded, task: u64, hold: Option<&mason_store::HoldRow>) -> Value {
+    let status = match hold {
+        Some(h) if h.diff_hash != r.hash => "superseded",
+        Some(h) => match h.approved_by.as_deref() {
+            None => "waiting for the owner",
+            Some(b) if b.starts_with(crate::submit::REVIEWER_PREFIX) => "approved by the reviewer",
+            Some(_) => "approved by the owner",
+        },
+        None => "unknown",
+    };
+    serde_json::json!({
+        "task": task, "verdict": r.verdict, "model": r.model, "summary": r.summary,
+        "concerns": r.concerns, "recommendation": r.recommendation, "at": r.at, "status": status,
+    })
+}
+
+/// The task's latest review for `mason task show` (`null`: never reviewed).
+pub fn task_json(d: &Daemon, task: u64) -> Value {
+    let Some(r) = recorded(d, task) else {
+        return Value::Null;
+    };
+    recorded_json(&r, task, d.store.hold(task).ok().flatten().as_ref())
+}
+
+/// For `mason self`: the reviewer's approvals since `since_ms`, and every objection (or unsure
+/// or failed review) still waiting for the owner. Newest review of a task only.
+pub fn self_json(d: &Daemon, since_ms: u64) -> Value {
+    let mut approved = vec![];
+    let mut open = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let rows = d.store.interventions(0).unwrap_or_default();
+    for row in rows.iter().rev().filter(|r| r.kind == "trust_review") {
+        let Some(task) = row.task else { continue };
+        if !seen.insert(task) {
+            continue;
+        }
+        let Some(r) = recorded(d, task) else { continue };
+        let hold = d.store.hold(task).ok().flatten();
+        let j = recorded_json(&r, task, hold.as_ref());
+        let waiting = hold
+            .as_ref()
+            .is_some_and(|h| h.approved_by.is_none() && h.diff_hash == r.hash);
+        if waiting {
+            open.push(j);
+        } else if r.verdict == "approve" && r.at >= since_ms && j["status"] == "approved by the reviewer" {
+            approved.push(j);
+        }
+    }
+    serde_json::json!({"approved": approved, "open": open})
+}
+
 /// The card text when no review could be had.
 pub fn failed_note(why: &str) -> String {
     format!("the reviewer could not run ({why}), so you are asked directly")

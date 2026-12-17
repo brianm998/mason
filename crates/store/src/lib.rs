@@ -2055,6 +2055,33 @@ impl Store {
         })
     }
 
+    /// The newest intervention of `kind` on `task` (#2941: the trust reviewer's verdicts).
+    pub fn latest_intervention(
+        &self,
+        kind: &str,
+        task: u64,
+    ) -> Result<Option<InterventionRow>, StoreError> {
+        let kind = kind.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT id, at, kind, task, project, who, detail, reason FROM interventions WHERE kind = ?1 AND task = ?2 ORDER BY id DESC LIMIT 1",
+            )?;
+            let mut rows = st.query_map(params![kind, task as i64], |r| {
+                Ok(InterventionRow {
+                    id: r.get::<_, i64>(0)? as u64,
+                    at: r.get::<_, i64>(1)? as u64,
+                    kind: r.get(2)?,
+                    task: r.get::<_, Option<i64>>(3)?.map(|t| t as u64),
+                    project: r.get(4)?,
+                    who: r.get(5)?,
+                    detail: r.get(6)?,
+                    reason: r.get(7)?,
+                })
+            })?;
+            rows.next().transpose()
+        })
+    }
+
     /// Interventions since `since_ms`, oldest first.
     pub fn interventions(&self, since_ms: u64) -> Result<Vec<InterventionRow>, StoreError> {
         self.read(move |c| {

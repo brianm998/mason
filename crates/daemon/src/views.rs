@@ -669,6 +669,33 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// The trust reviewer's verdict on the change `h` holds (#2941). Only a review of this very
+    /// diff counts. `None` for a change nobody reviewed.
+    fn review_view(&self, t: &Task, h: &mason_store::HoldRow) -> Option<ReviewView> {
+        let r = crate::trustreview::recorded(self.d, t.id.0)?;
+        let same = r.hash == h.diff_hash;
+        same.then_some(ReviewView {
+            verdict: r.verdict,
+            model: r.model,
+            summary: r.summary,
+            concerns: r.concerns,
+            recommendation: r.recommendation,
+            at: r.at,
+        })
+    }
+
+    /// The review shown on the task's page: the pending card's, or an approval by the reviewer
+    /// (the quiet line). A change the owner approved after an objection shows no review.
+    fn review_for_page(&self, t: &Task) -> Option<ReviewView> {
+        let h = self.hold_of(t.id.0)?;
+        let r = self.review_view(t, &h)?;
+        let by_reviewer = h
+            .approved_by
+            .as_deref()
+            .is_some_and(|b| b.starts_with(crate::submit::REVIEWER_PREFIX));
+        (h.approved_by.is_none() || (by_reviewer && r.verdict == "approve")).then_some(r)
+    }
+
     /// What the task is waiting on for approval, in full.
     fn approval(&self, t: &Task) -> Option<Approval> {
         let p = self.d.project(t.project);
@@ -681,9 +708,28 @@ impl<'a> Ctx<'a> {
             )
         });
         if let Some(h) = self.pending_hold(t) {
+            let review = self.review_view(t, &h);
+            let (kind, ask) = match review.as_ref().map(|r| r.verdict.as_str()) {
+                Some("object") => ("review-objection", "The reviewer objects to a change to MASON's own rules"),
+                Some("failed") => ("review-failed", "The reviewer could not judge a change to MASON's own rules"),
+                Some(_) => ("review-unsure", "The reviewer wants you to decide a change to MASON's own rules"),
+                None => ("hold", "Your approval of a change to MASON's own rules"),
+            };
+            let waiting_for = if review.is_some() {
+                if h.head.is_empty() {
+                    ask.to_string()
+                } else {
+                    format!("{ask}, at {}", mason_core::full_test::short(&h.head))
+                }
+            } else {
+                String::new()
+            };
             return Some(Approval {
-                kind: "hold".into(),
-                waiting_for: if h.head.is_empty() {
+                review,
+                kind: kind.into(),
+                waiting_for: if !waiting_for.is_empty() {
+                    waiting_for
+                } else if h.head.is_empty() {
                     "Your approval of a change to MASON's own rules".into()
                 } else {
                     format!(
@@ -705,6 +751,7 @@ impl<'a> Ctx<'a> {
         if t.activity == Activity::Waiting(WaitReason::On(APPROVAL_WAIT.into())) {
             return Some(Approval {
                 kind: "approval".into(),
+                review: None,
                 waiting_for: format!("Your approval at the {} step", t.step),
                 lines: vec![],
                 diff_hash: String::new(),
@@ -715,6 +762,7 @@ impl<'a> Ctx<'a> {
         if t.state == State::Proposed {
             return Some(Approval {
                 kind: "proposed".into(),
+                review: None,
                 waiting_for: "Your approval to start this proposed task".into(),
                 lines: vec![],
                 diff_hash: String::new(),
@@ -2339,6 +2387,7 @@ impl<'a> Ctx<'a> {
                 .unwrap_or_default(),
             explore_returns: t.explore_returns,
             approval: self.approval(t),
+            review: self.review_for_page(t),
             proposal: self.proposal_info(t),
             numbers: self
                 .d

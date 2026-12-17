@@ -990,6 +990,41 @@ class MonitorCoreTest {
         diff_command = "git diff main...mason/scratch/t3",
     )
 
+    private fun reviewObjection() = approval(hold = true).copy(
+        kind = "review-objection",
+        review = ReviewView(
+            verdict = "object", model = "strong-model",
+            summary = "It lowers the weakening scan's threshold.",
+            concerns = listOf("The threshold drops from 3 to 1", "No test covers it"),
+            recommendation = "Send it back and keep the threshold.",
+        ),
+    )
+
+    @Test fun aReviewObjectionCardShowsSummaryConcernsAndRecommendationAndOffersSendBack() {
+        val it = reviewObjection().item(3)
+        assertEquals(
+            listOf("It lowers the weakening scan's threshold.", "The threshold drops from 3 to 1", "No test covers it", "Send it back and keep the threshold."),
+            it.texts.subList(1, 5),
+        )
+        assertEquals(listOf("approve", "send_back", "reject"), it.actions)
+        assertEquals(emptyList(), reviewObjection().item(3, owner = false).actions)
+        assertEquals(listOf("approve", "reject"), approval(hold = true).item(3).actions)
+    }
+
+    @Test fun sendBackSendsARetryCarryingTheReviewersConcerns() {
+        val (m, sent) = ownerModel()
+        m.sendBack(3, reviewObjection())
+        val r = sent[0].retry!!
+        assertEquals(3L, r.task)
+        assertTrue(r.message.contains("The threshold drops from 3 to 1"))
+        assertTrue(r.message.contains("It recommends: Send it back and keep the threshold."))
+    }
+
+    @Test fun anApprovedReviewIsAQuietLine() {
+        val v = ReviewView(verdict = "approve", model = "strong-model", summary = "Adds a field.")
+        assertEquals("protected change approved by reviewer (strong-model): Adds a field.", v.quietLine())
+    }
+
     private fun ownerModel(owner: Boolean = true): Pair<MonitorModel, MutableList<Command>> {
         val m = MonitorModel()
         val sent = mutableListOf<Command>()

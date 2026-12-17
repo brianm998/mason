@@ -1211,6 +1211,21 @@ public final class MonitorModel {
         command { $0.approveHold = .with { $0.task = task; $0.diffHash = diffHash } }
     }
 
+    /// "Send back" on a reviewer's objection: the task goes round again with the reviewer's
+    /// concerns as the feedback (#2941).
+    public func sendBack(_ task: UInt64, _ a: Mason_V1_Approval) {
+        let message = MonitorModel.sendBackMessage(a.review)
+        command { $0.retry = .with { $0.task = task; $0.message = message } }
+    }
+
+    /// The feedback a send-back carries: what the reviewer objects to and what it recommends.
+    nonisolated public static func sendBackMessage(_ r: Mason_V1_ReviewView) -> String {
+        var lines = ["The trust reviewer did not approve this change: \(r.summary)"]
+        lines.append(contentsOf: r.concerns.map { "- \($0)" })
+        if !r.recommendation.isEmpty { lines.append("It recommends: \(r.recommendation)") }
+        return lines.joined(separator: "\n")
+    }
+
     /// What Approve sends for an approval: the held diff's hash when there is one, else a plain approve.
     public func approve(_ task: UInt64, _ a: Mason_V1_Approval, priority: String = MonitorModel.defaultApprovalPriority) {
         if a.diffHash.isEmpty { approve(task, priority: priority) } else { approveHold(task, diffHash: a.diffHash) }
