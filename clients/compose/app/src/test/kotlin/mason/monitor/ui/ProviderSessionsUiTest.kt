@@ -42,7 +42,8 @@ class ProviderSessionsUiTest {
         onAllNodesWithTag("sessions:increase").assertCountEquals(0)
         onAllNodesWithTag("sessions:decrease").assertCountEquals(0)
         onNodeWithTag("providers:sessions:increase:b").performClick()
-        assertEquals("llm:b", sent.single().set_limit?.resource)
-        assertEquals(3, sent.single().set_limit?.units)
+        val limits = sent.mapNotNull { it.set_limit }
+        assertEquals("llm:b", limits.single().resource)
+        assertEquals(3, limits.single().units)
     }
 }
