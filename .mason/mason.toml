@@ -213,6 +213,7 @@ parser = "xctest"
 min_tests = 1
 level = "unit"
 runs_on = "macos-latest"
+github_only = true
 uses = { test-suite = 1 }
 
 [suite.swift-clients]
