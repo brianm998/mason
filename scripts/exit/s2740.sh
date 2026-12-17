@@ -5,6 +5,5 @@
 # until the owner approved STARTUP.md, and Create then commits STARTUP.md at the repository root.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo test -q -p mason-daemon --test it -- newproject_spec
 cargo test -q -p mason-daemon --lib newproject_spec
 echo "s2740 OK"

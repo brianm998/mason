@@ -5,5 +5,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -q -p mason-landing --test audit
-cargo test -q -p mason-landing --lib -- audit::tests
 echo "s395 OK"

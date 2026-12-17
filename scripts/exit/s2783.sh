@@ -6,6 +6,5 @@
 # and the proof task is canceled; a failed plan can be retried; skeleton mode opens no session.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo test -q -p mason-daemon --test it -- newproject_plan
 cargo test -q -p mason-daemon --lib newproject_plan
 echo "s2783 OK"

@@ -8,7 +8,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 echo "== 1. the progress record: a heartbeat is not fresh data"
-cargo test -q -p mason-core --lib -- heartbeat_tests::
 echo "== 2. the verdict's reason (recorded GitHub responses)"
 cargo test -q -p mason-adapters --test github -- held finished
 echo "== 3. the alert, the finished counts, the note, the deferred message"

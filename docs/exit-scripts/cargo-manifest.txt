@@ -98,3 +98,72 @@ s989 mason-store --test store partial_baseline red_sightings
 s989 mason-daemon --lib redwatch::tests knownred::tests rerun::tests fixsync::tests
 s989 mason-daemon --test it red_develop
 
+s2402 mason-daemon --test it files_already_at_the_values_bump_nothing_and_tag_the_base
+s2402 mason-daemon --test it a_ready_build_bumps_pushes_and_leaves_a_draft_made_before_the_tag
+s2405 mason-store --lib codec::tests
+s2405 mason-daemon --lib update::tests
+s2405 mason-daemon --test it schema_rollback
+s2426 mason-daemon --test it loopback_secret::
+s2457 mason-daemon --lib protect::tests::the_protected_hash_follows_only_the_protected_hunks
+s2461 mason-daemon --lib diagnose::tests::a_compound_refusal
+s2470 mason-daemon --lib node_serve::tests::swap_over_limit
+s2470 mason-daemon --lib node_serve::tests::memory_readings_refuse
+s2470 mason-daemon --test it node_leftovers
+s2506 mason-daemon --lib update::tests::healthy_waits update::tests::five_unclean update::tests::decide_never_rolls update::tests::a_rollback_leaves update::tests::the_last_milestone
+s2507 mason-landing --lib config::tests::whole_
+s2507 mason-daemon --lib whole_every::
+s2576 mason-daemon --test it weakening_reask
+s2576 mason-daemon --test it reask_hold
+s2597 mason-releases --lib drafts::
+s2614 mason-daemon --test it store_snapshot
+s263 mason-daemon --test it a_skip_ends_the_wait_for_a_build_slot_and_takes_no_slot
+s264 mason-daemon --test scheduling skipping_the_test_step_ends_a_waiting_run_check_and_runs_nothing
+s2648 mason-daemon --test it landing_shard_width::
+s2652 mason-core --lib heartbeat_tests::
+s2662 mason-daemon --test it landing_cutoff_not_green::
+s271 mason-daemon --test it paying_a_debt_writes_in_the_projects_test_command
+s2740 mason-daemon --test it newproject_spec
+s2760 mason-daemon --test it split_delta_after_early_land::
+s2780 mason-adapters --test codex a_refused_effort a_supported_effort a_second_refusal
+s2780 mason-adapters --lib refused_effort the_efforts_are_the_current
+s2783 mason-daemon --test it newproject_plan
+s2802 mason-daemon --lib whole_every::tests
+s2802 mason-daemon --test it whole_once_per_split::
+s2836 mason-daemon --test it newproject_ready
+s2849 mason-daemon --lib git_credentials_tests
+s2849 mason-daemon --test it git_credentials::
+s2881 mason-daemon --lib infra_no_result_tests
+s2898 mason-daemon --test it testing_pause_batching
+s2899 mason-daemon --test it settings_in_flight
+s2903 mason-daemon --test it landing_config_hold
+s2909 mason-daemon --test it trust_review
+s292 mason-daemon --lib host_ci_and_tracker_can_be_a_plugin
+s2948 mason-daemon --test it landing_abandon::
+s2948 mason-core - access::
+s2954 mason-daemon --test it fast_track_compile::
+s303 mason-daemon --lib a_name_glob_from_the_definition_never_leases_pipeline_slot_1
+s3068 mason-daemon --test it trust_review_paths
+s3128 mason-daemon --test it trust_review_view
+s325 mason-engine --test behaviour deferred_is_not_admitted a_priority_chosen_at_approval
+s325 mason-daemon --test it a_deferred_task_raises_no_alert
+s337 mason-engine --test behaviour a_failed_task_made_obsolete_is_canceled_and_can_still_be_revived cancel_from_every_non_terminal_state_stops_and_releases
+s385 mason-scheduler --test properties short_work_runs_while_the_machine_drains nothing_passes_a_waiting_exclusive every_request_is_eventually_granted
+s385 mason-daemon --test scheduling a_suites_run_time_is_recorded_and_gives_an_estimate_after_two_runs
+s395 mason-landing --lib audit::tests
+s397 mason-daemon --lib diagnose::tests
+s401 mason-daemon --lib deadline::tests
+s415 mason-landing --lib audit::tests
+s422 mason-scheduler --test properties short_work_runs_while_the_machine_drains_and_long_or_unknown_work_waits nothing_passes_a_waiting_exclusive_request_when_a_holder_has_no_estimate
+s429 mason-landing --lib audit::tests
+s429 mason-daemon --test it retest a_batch_whose_testing_was_skipped_is_rebuilt_but_not_retested_when_the_base_moves
+s502 mason-scheduler --test properties a_busy_syspolicyd_holds_only_a_further_compile
+s502 mason-daemon --test it limits::a_busy_syspolicyd_holds_further_compiles_but_never_the_first
+s502 mason-daemon --lib policyd::tests
+s512 mason-daemon --lib basecheck::tests
+s521 mason-daemon --lib lint_places
+s525 mason-daemon --lib fixsync::tests
+s527 mason-scheduler --lib explain::tests
+s527 mason-daemon --lib sched::tests::ten_compiles_behind_a_waiting_exclusive_lease_all_name_it sched::tests::a_gate_holding_most_waiting_work_is_the_queue_summary
+s527 mason-daemon --lib waitview
+s527 mason-pipeline - the_hook_wraps_builds_and_leaves_everything_else
+s552 mason-scheduler --test properties the_0922 holders_that_overran an_exclusive_request_gives_up

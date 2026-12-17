@@ -9,5 +9,4 @@ cd "$(dirname "$0")/../.."
 cargo test -q -p mason-daemon --lib loopback
 cargo test -q -p mason-protocol --lib client
 cargo test -q -p mason-pipeline --bin mason find_reads_the_owner_secret
-cargo test -q -p mason-daemon --test it -- loopback_secret::
 echo "OK s2426"

@@ -8,7 +8,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 grep -q '^Summary: ' docs/stages/s3128.md
-cargo test -q -p mason-daemon --test it -- trust_review_view
 # The kind is the daemon's; each client draws the card from the review the approval carries and
 # its tests name the kind.
 grep -q 'review-objection' clients/swift/Tests/MonitorCoreTests/MonitorCoreTests.swift

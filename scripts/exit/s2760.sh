@@ -4,7 +4,6 @@
 # re-check after the split, when the base moved only by that batch's own landings.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --test it -- split_delta_after_early_land::
 grep -q 'fn base_moved_only_by_early' crates/daemon/src/landing.rs
 grep -q 'the base moved only by' crates/daemon/src/landing.rs
 echo "s2760 OK"

@@ -6,6 +6,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-cargo test -q -p mason-releases --lib -- drafts::
 cargo test -q -p mason-daemon --test it draft_cap:: -- --test-threads 1
 echo "OK s2597"

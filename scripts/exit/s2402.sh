@@ -8,6 +8,4 @@ if grep -q 'already hold these values' crates/daemon/src/releases/githost.rs; th
   echo "FAIL s2402: the empty-bump error is still in githost.rs" >&2
   exit 1
 fi
-cargo test -q -p mason-daemon --test it -- files_already_at_the_values_bump_nothing_and_tag_the_base
-cargo test -q -p mason-daemon --test it -- a_ready_build_bumps_pushes_and_leaves_a_draft_made_before_the_tag
 echo "OK s2402"

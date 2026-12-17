@@ -6,6 +6,5 @@
 # long window, roll_back_to) are unit-tested.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --lib -- update::tests::healthy_waits update::tests::five_unclean update::tests::decide_never_rolls update::tests::a_rollback_leaves update::tests::the_last_milestone
 cargo test -q -p mason-daemon --test it rollback_health::
 echo "s2506: ok"

@@ -7,5 +7,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -q -p mason-store --test migration_lock
-cargo test -q -p mason-daemon --test it -- testing_pause_batching
 echo "s2898 ok"
