@@ -25,13 +25,13 @@ class WindowsUiTest {
         b.go(Page.Settings)
         val which = mutableStateOf(0)
         setContent { RootView(if (which.value == 0) a else b, dark = false) }
-        onNodeWithTag("topbar:sidebar-toggle").assertIsDisplayed()
+        onNodeWithTag("sidebar-toggle").assertIsDisplayed()
         assertEquals(Page.Health, a.page)
         assertEquals(Page.Settings, b.page)
         // Both models draw, each on its own page; navigating one leaves the other's page.
         which.value = 1
         waitForIdle()
-        onNodeWithTag("topbar:sidebar-toggle").assertIsDisplayed()
+        onNodeWithTag("sidebar-toggle").assertIsDisplayed()
         b.goBack()
         assertEquals(Page.Health, a.page)
         assertEquals(Page.Home, b.page)
