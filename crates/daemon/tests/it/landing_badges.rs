@@ -43,6 +43,13 @@ min_tests = 1
 level = "unit"
 "#;
 
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 #[test]
 fn a_predicted_conflict_shows_on_both_batches() {
     let toml = "mode = \"direct\"\nwindow = \"600s\"\nmax_size = 5\n\
@@ -53,15 +60,23 @@ fn a_predicted_conflict_shows_on_both_batches() {
     w.d.landing().set_draining(true);
     let one = w.task("one", &[("crates/a/src/lib.rs", "// a\n")]);
     let two = w.task("two", &[("crates/b/src/lib.rs", "// b\n")]);
-    let swift = w.task("swift", &[("clients/swift/App.swift", "// app\n")]);
+    let swift = w.task(
+        "swift",
+        &[
+            ("clients/swift/App.swift", "// app\n"),
+            ("docs/stages/s9001.md", "stage\n"),
+            ("scripts/exit/s9001.sh", "true\n"),
+        ],
+    );
     wait_for("three queued", 60, || w.d.landing().queued(pid).len() == 3);
 
     // A batch that is running holds task 9999; both Rust tasks are predicted to conflict with it.
-    let at = 1_000;
+    let at = now();
     let batch = w.d.store.add_batch("scratch", "9999", at).unwrap();
     w.d.store
         .set_batch(batch, "merged", "", "", "", "", false, at)
         .unwrap();
+    w.d.store.add_batch_step(batch, "suites", 1, at).unwrap();
     mason_daemon::landing::with_predict(&w.d, pid, |p| {
         p.note_pair(one.0, 9999, vec!["x.rs".into()]);
         p.note_pair(two.0, 9999, vec!["y.rs".into()]);
@@ -115,4 +130,8 @@ fn a_predicted_conflict_shows_on_both_batches() {
         .expect("the client-only group");
     assert_eq!(client.lane, "clients");
     assert_eq!(client.lane_text, "client-only");
+    // Leave nothing open for the daemon's shutdown to wait on.
+    w.d.store
+        .set_batch(batch, "abandoned", "", "", "", "", true, now())
+        .unwrap();
 }
