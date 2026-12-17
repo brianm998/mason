@@ -34,6 +34,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
+import kotlin.math.max
 import mason.monitor.*
 import mason.v1.AttentionItem
 import mason.v1.OwnerActionNeed
@@ -47,7 +48,8 @@ import mason.v1.TaskRow
 @Composable
 fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
     val theme = LocalTheme.current
-    Box(modifier.background(theme.background)) {
+    BoxWithConstraints(modifier.background(theme.background)) {
+      CompositionLocalProvider(LocalCardPageHeight provides maxHeight.value.toDouble()) {
         when (val p = model.page) {
             Page.Home -> HomePage(model)
             is Page.Task -> TaskDetailPage(model, p.id)
@@ -64,6 +66,7 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Timeline -> TimelinePage(model)
             is Page.Section -> SectionPage(model, p.name)
         }
+      }
         // While the panel is hidden the toggle floats where the panel's edge would be.
         if (model.sidebarHidden) {
             Box(
@@ -245,15 +248,15 @@ fun HomePage(model: MonitorModel) {
             }
         }
         if (model.standingApprovals.isNotEmpty()) StandingNotice(model, rememberDaemonNow(model))
+        val openLists = max(1, h?.stages?.count { model.isHomeSectionExpanded(it.state) } ?: 0)
         h?.stages?.forEach { st ->
             val open = model.isHomeSectionExpanded(st.state)
             val view = TaskCardGrid.homeView(st.state)
-            val size = model.taskCardSize(view, fallback = TaskCardGrid.HOME_DEFAULT)
             Section(st.title, st.state, open = Page.sectionPage(st.state)?.let { p -> { model.go(p) } },
-                trailing = if (open) { { TaskCardSizeControls(model, view, idPrefix = "home:cards:${st.state}", fallback = TaskCardGrid.HOME_DEFAULT) } } else null,
+                trailing = if (open) { { TaskCardSizeControls(model, view, idPrefix = "home:cards:${st.state}", fallback = TaskCardGrid.HOME_DEFAULT, autoDefault = true) } } else null,
                 expanded = open, onToggle = { model.setHomeSectionExpanded(st.state, !open) }, count = "${st.rows.size}",
                 modifier = Modifier.testTag("home:stage:${st.state}")) {
-                if (open) StageCardGrid(st.rows, size) { r ->
+                if (open) StageCardGrid(st.rows, model, view, TaskCardGrid.HOME_DEFAULT, share = openLists, minRows = 2) { r, size ->
                     Box(Modifier.testTag("home:stage-card:${st.state}:${r.id}")) {
                         TaskCard(TaskCardContent.of(r, canAct = false), size, model = model, open = { model.go(Page.Task(it)) })
                     }
@@ -1388,9 +1391,8 @@ private fun StageRows(model: MonitorModel, name: String) {
     val theme = LocalTheme.current
     val rows = model.sectionRows(name)
     val view = TaskCardGrid.sectionView(name)
-    val size = model.taskCardSize(view, fallback = TaskCardGrid.SECTION_DEFAULT)
     Section(SectionPages.title(name), name, trailing = {
-        TaskCardSizeControls(model, view, idPrefix = "cards:$name", fallback = TaskCardGrid.SECTION_DEFAULT)
+        TaskCardSizeControls(model, view, idPrefix = "cards:$name", fallback = TaskCardGrid.SECTION_DEFAULT, autoDefault = true)
     }) {
         if (name == "testing" && rows.isNotEmpty()) {
             Pill(model.skipAllLabel(rows) ?: "Skip testing for all", modifier = Modifier.testTag("testing:skip-all"),
@@ -1409,22 +1411,39 @@ private fun StageRows(model: MonitorModel, name: String) {
         }
         model.sectionCountText(name)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("section-count:$name")) }
         if (rows.isEmpty()) Text("Nothing here.", style = theme.body(color = theme.muted))
-        StageCardGrid(rows, size) { r -> StageCard(model, name, r, size) }
+        StageCardGrid(rows, model, view, TaskCardGrid.SECTION_DEFAULT) { r, size -> StageCard(model, name, r, size) }
     }
     TestingPauseHost(model)
 }
 
-/** Rows of [TaskCardGrid.columns] cards, a 12 dp gap both ways, from the top left. */
+/** Task #2990: the visible height of the main pane in dp, for the card lists that size themselves (0 when unknown). */
+internal val LocalCardPageHeight = compositionLocalOf { 0.0 }
+
+/**
+ * Rows of [TaskCardGrid.columns] cards, a 12 dp gap both ways, from the top left. The size is the view's fixed
+ * size, or when it is on Auto (the default) the one [TaskCardGrid.autoSize] picks from this width, the page's
+ * height (an equal share of it among [share] lists, less Home's fixed sections, when [minRows] > 1) and the count.
+ */
 @Composable
-internal fun StageCardGrid(rows: List<TaskRow>, size: TaskCardSize, card: @Composable (TaskRow) -> Unit) {
+internal fun StageCardGrid(
+    rows: List<TaskRow>, model: MonitorModel, view: String, fallback: TaskCardSize,
+    share: Int = 1, minRows: Int = 1, card: @Composable (TaskRow, TaskCardSize) -> Unit,
+) {
     if (rows.isEmpty()) return
     val gap = TaskCardGrid.GAP.dp
+    val pageHeight = LocalCardPageHeight.current
+    val hold = remember(view) { TaskCardAutoHold() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val cols = TaskCardGrid.columns(maxWidth.value.toDouble(), size)
+        val width = maxWidth.value.toDouble()
+        val size = if (model.taskCardIsAuto(view, autoDefault = true)) {
+            val room = if (minRows > 1 || share > 1) max(0.0, pageHeight - TaskCardGrid.HOME_FIXED_RESERVE) / max(1, share) else pageHeight
+            hold.update(TaskCardGrid.autoSize(rows.size, width, room, minRows), rows.size).also { model.reportTaskCardAutoSize(view, it) }
+        } else model.taskCardSize(view, fallback = fallback)
+        val cols = TaskCardGrid.columns(width, size)
         Column(verticalArrangement = Arrangement.spacedBy(gap)) {
             rows.chunked(cols).forEach { line ->
                 Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.Top) {
-                    line.forEach { key(it.id) { card(it) } }
+                    line.forEach { key(it.id) { card(it, size) } }
                 }
             }
         }

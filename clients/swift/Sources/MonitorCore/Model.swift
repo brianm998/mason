@@ -862,6 +862,8 @@ public final class MonitorModel {
     }
     /// Bumped when a preference the views read through a method (not a property) changes.
     public internal(set) var prefsRevision = 0
+    /// Task #2990: the size each Auto card list shows now, kept by its grid so - and + start from it (not a preference).
+    @ObservationIgnored var taskCardAutoShown: [String: TaskCardSize] = [:]
     /// Bumped when the announcer's settings (kept in the announcer, not here) change.
     public private(set) var announcerRevision = 0
     public func announcerSettingsChanged() { announcerRevision &+= 1 }
