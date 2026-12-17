@@ -37,6 +37,8 @@ next = "land"
 [step.land]
 type = "landing"
 category = "landing"
+max_rounds = 3
+on_red = "develop"
 
 [suite.checks]
 command = "sh checks.sh"
@@ -165,12 +167,16 @@ fn the_check_runs_under_a_testing_pause() {
     let b_def = with_key("level = \"unit\"");
     let a = w.task("adds the key at the top", &[(".mason/mason.toml", &a_def)]);
     let b = w.task("adds the key at the end", &[(".mason/mason.toml", &b_def)]);
+    // Batched together, both are refused; one after the other, the first lands and the second
+    // is refused against what it left on the base. Either way the key lands at most once.
     wait_for_reporting(
-        "both to be sent back",
+        "one of them to be sent back",
         120,
-        || w.sent_back(a).is_some() && w.sent_back(b).is_some(),
+        || w.sent_back(a).is_some() || w.sent_back(b).is_some(),
         || report(&w, &[a, b]),
     );
-    assert!(!w.landed(a) && !w.landed(b));
-    assert!(!sh(&w.s.origin, &["show", "main:.mason/mason.toml"]).contains("github_only"));
+    let on_main = sh(&w.s.origin, &["show", "main:.mason/mason.toml"]);
+    assert!(on_main.matches("github_only").count() <= 1, "{on_main}");
+    let why = w.sent_back(a).or_else(|| w.sent_back(b)).unwrap();
+    assert!(why.contains("github_only"), "{why}");
 }
