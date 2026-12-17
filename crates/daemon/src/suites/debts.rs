@@ -1493,6 +1493,7 @@ fn pay_inner(
         trust_base: true,
         fresh: false,
         candidate: false,
+        credit: true,
         members: Members::default(),
         reuse: None,
         stop: Some(yield_flag.clone()),

@@ -1120,6 +1120,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         trust_base: true,
         fresh: false,
         candidate: false,
+        credit: true,
         members: Members::default(),
         reuse: None,
         stop: Some(yield_flag.clone()),
@@ -1616,6 +1617,102 @@ pub(super) fn all_credited(credit: &Credit, planned: &[String]) -> Option<String
         && planned.iter().all(|p| credit.names.contains(p))
         && credit.names.len() >= *n)
         .then(|| run.clone())
+}
+
+/// What a run with no task (a landing batch's suite, a debt payment, a ledger rerun) leaves out
+/// because the same tree already has it green (decision 2893).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CreditPlan {
+    pub kind: &'static str,
+    /// The names to leave out: credited, and none of them known red.
+    pub names: Vec<String>,
+    /// Every planned test is credited and the recorded listing is complete: the run that said so.
+    pub whole_run: Option<String>,
+}
+
+impl CreditPlan {
+    /// The `MASON_SKIP_TESTS` value for a run that still has tests to run: only GitHub shards
+    /// read it (as the test step does).
+    pub(super) fn skip_env(&self) -> Option<String> {
+        (self.kind == "github" && self.whole_run.is_none())
+            .then(|| crate::remote::skip_env_value(self.kind, &self.names))
+    }
+
+    pub(super) fn note(&self, suite: &str) -> String {
+        let from = self
+            .whole_run
+            .as_ref()
+            .map(|r| format!(" (every test, run {r})"))
+            .unwrap_or_default();
+        format!(
+            "{suite}: {} test(s) already green on this tree, not run again{from}",
+            self.names.len()
+        )
+    }
+}
+
+/// The credit a task-less run reads, from a [`Credit`] already looked up: the known-red names are
+/// taken out first, so one is run whatever a row says, and is never counted as covered.
+pub(super) fn plan_from(
+    credit: &Credit,
+    kind: &'static str,
+    planned: &[String],
+    known: &[String],
+) -> Option<CreditPlan> {
+    let kept = Credit {
+        names: credit
+            .names
+            .iter()
+            .filter(|n| !known.contains(n))
+            .cloned()
+            .collect(),
+        listing: credit.listing.clone(),
+    };
+    if kept.names.is_empty() {
+        return None;
+    }
+    let whole_run = all_credited(&kept, planned);
+    // Only a run that can skip names (GitHub shards) or has nothing left to run uses a credit.
+    if kind != "github" && whole_run.is_none() {
+        return None;
+    }
+    Some(CreditPlan {
+        kind,
+        names: kept.names.into_iter().collect(),
+        whole_run,
+    })
+}
+
+/// Whether and what `who`'s run of `suite` on `tree` may credit. `None` for a caller that does not
+/// read the store (the test step, which has its own lookup; a whole test; a forced whole run; a
+/// candidate suite), for a suite with no shard command, and where nothing is credited.
+pub(super) fn credit_plan(
+    who: &Who,
+    def: &Definition,
+    suite: &Suite,
+    tree: &str,
+    known: &[String],
+) -> Option<CreditPlan> {
+    if !who.credit || who.fresh || who.candidate || who.task.is_some() {
+        return None;
+    }
+    crate::remote::shard_command(suite, &suite.command)?;
+    let d = &who.d;
+    let kind = match crate::place::place_of(d, &who.project, None, suite, "suite") {
+        crate::place::Place::GitHub { .. } => "github",
+        crate::place::Place::Node { .. } => "node",
+        crate::place::Place::Local { .. } => return None,
+    };
+    let cr = credit_for(d, &who.project, def, suite, tree, kind)?;
+    let planned: Vec<String> = if suite.selected_tests.is_empty() {
+        shard_lists(d, &who.project, suite, 1)
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        suite.selected_tests.clone()
+    };
+    plan_from(&cr, kind, &planned, known)
 }
 
 #[cfg(test)]
@@ -2889,5 +2986,71 @@ mod credit_tests {
         copy.narrowed = true;
         assert_eq!(evidence_hash(&def, &copy), evidence_hash(&def, &s));
         assert_eq!(evidence_hash(&def, &s), suite_def_hash(&def, &s));
+    }
+}
+
+#[cfg(test)]
+mod landing_credit_tests {
+    //! Decision 2893: what a landing batch, a debt run and a ledger rerun leave out.
+    use super::*;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn store() -> (tempfile::TempDir, mason_store::Store) {
+        let d = tempfile::tempdir().unwrap();
+        let st = mason_store::Store::open(d.path().join("mason.db")).unwrap();
+        (d, st)
+    }
+
+    fn credit(st: &mason_store::Store, tree: &str) -> Credit {
+        Credit {
+            names: st.credited_all("p", "h", tree, "github").unwrap(),
+            listing: st.test_green_run("p", "h", tree, "github").unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_rerun_on_the_same_tree_leaves_out_the_passes_and_runs_the_one_that_failed() {
+        let (_d, st) = store();
+        // The batch's first verification of tree T: three passes, one red.
+        st.put_test_greens("p", "h", "T", "github", &names(&["a", "b", "c"]), 1, 1).unwrap();
+        st.put_test_reds("p", "h", "T", &names(&["c"]), 2).unwrap();
+        let planned = names(&["a", "b", "c", "d"]);
+        let plan = plan_from(&credit(&st, "T"), "github", &planned, &[]).unwrap();
+        assert_eq!(plan.names, names(&["a", "b"]), "the red one and the unrun one are not credited");
+        assert_eq!(plan.whole_run, None);
+        assert!(plan.note("cargo-workspace").contains("2 test(s) already green on this tree, not run again"));
+        let env = plan.skip_env().unwrap();
+        assert_eq!(env, crate::remote::skip_env_value("github", &names(&["a", "b"])));
+        // A rung on another tree (a bisect subset, a fix) credits nothing.
+        assert_eq!(plan_from(&credit(&st, "T2"), "github", &planned, &[]), None);
+    }
+
+    #[test]
+    fn a_known_red_name_is_run_whatever_a_row_says() {
+        let (_d, st) = store();
+        st.put_test_greens("p", "h", "T", "github", &names(&["a", "k"]), 1, 1).unwrap();
+        st.put_test_green_run("p", "h", "T", "github", 2, "run-1", 1).unwrap();
+        let known = names(&["k"]);
+        let plan = plan_from(&credit(&st, "T"), "github", &names(&["a", "k"]), &known).unwrap();
+        assert_eq!(plan.names, names(&["a"]));
+        assert_eq!(plan.whole_run, None, "a known-red name keeps the suite from counting as covered");
+        assert_eq!(plan_from(&credit(&st, "T"), "github", &names(&["k"]), &names(&["a", "k"])), None);
+    }
+
+    #[test]
+    fn a_suite_whose_every_test_is_credited_is_not_run_and_says_so() {
+        let (_d, st) = store();
+        st.put_test_greens("p", "h", "T", "github", &names(&["a", "b"]), 1, 1).unwrap();
+        st.put_test_green_run("p", "h", "T", "github", 2, "run-9", 1).unwrap();
+        let plan = plan_from(&credit(&st, "T"), "github", &names(&["a", "b"]), &[]).unwrap();
+        assert_eq!(plan.whole_run.as_deref(), Some("run-9"));
+        assert_eq!(plan.skip_env(), None);
+        assert!(plan.note("s").contains("2 test(s) already green on this tree, not run again"));
+        // A node run uses a credit only when nothing is left to run.
+        st.put_test_greens("p", "h", "T3", "github", &names(&["a"]), 1, 1).unwrap();
+        assert_eq!(plan_from(&credit(&st, "T3"), "node", &names(&["a", "b"]), &[]), None);
     }
 }
