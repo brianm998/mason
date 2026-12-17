@@ -362,7 +362,7 @@ internal fun GraphLayoutPicker(model: MonitorModel) {
             for (c in GraphLayoutChoice.values()) {
                 androidx.compose.material3.DropdownMenuItem(
                     text = { Text(c.title, style = theme.small(color = theme.text)) },
-                    onClick = { model.setGraphLayout(c); open = false },
+                    onClick = { model.pickGraphLayout(c); open = false },
                     modifier = Modifier.testTag("graph:layout:${c.wire}"),
                 )
             }

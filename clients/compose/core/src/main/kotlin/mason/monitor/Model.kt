@@ -689,7 +689,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** The task graph's card size (S when none was kept; an old `graphScale` maps to the nearest size). */
     val graphSize: TaskCardSize get() = taskCardSize("graph", KEY_GRAPH_SCALE)
     /** Keeps the choice and sends the subscription again, so the daemon lays the graph out anew. */
-    fun setGraphLayout(choice: GraphLayoutChoice) {
+    fun pickGraphLayout(choice: GraphLayoutChoice) {
         if (choice == graphLayout) return
         graphLayout = choice
         prefs.setString(KEY_GRAPH_LAYOUT, choice.wire)
