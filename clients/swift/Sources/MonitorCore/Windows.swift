@@ -1,3 +1,96 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+
+/// One desktop window: its own model (page, history, project filter, sidebar, subscription).
+public final class MonitorWindow {
+    public let id: Int
+    public let model: MonitorModel
+    init(id: Int, model: MonitorModel) { self.id = id; self.model = model }
+}
+
+/// The open windows of the desktop monitor (task 3058). The factory builds each window's model on
+/// per-window preferences and decides which window speaks: the oldest open one, the primary.
+/// A secondary window gets a silent sink, no attention sound and no claim to speak, so nothing is
+/// said or shown twice. When the primary closes, the oldest remaining window takes over.
+@MainActor
+public final class WindowRegistry {
+    public let shared: Preferences
+    /// What the primary speaks with, and its attention sound.
+    public var voice: SpeechSink
+    public var chime: (() -> Void)?
+    /// Hooks for every window (copier, launcher, URL opener, ...), called once per new model.
+    public var configure: ((MonitorModel) -> Void)?
+    /// Called when a window becomes or stops being the primary.
+    public var roleChanged: ((MonitorModel, Bool) -> Void)?
+
+    private var open: [MonitorWindow] = []
+    private var focusOrder: [Int] = []
+    private var nextId = 1
+    private weak var lastPrimary: MonitorWindow?
+
+    public init(shared: Preferences = MemoryPreferences(), voice: SpeechSink = SilentSink(), chime: (() -> Void)? = nil) {
+        self.shared = shared
+        self.voice = voice
+        self.chime = chime
+    }
+
+    /// Open windows, oldest first.
+    public var windows: [MonitorWindow] { open }
+    public var primary: MonitorWindow? { open.first }
+    public func isPrimary(_ w: MonitorWindow) -> Bool { open.first === w }
+
+    /// The window that had the focus last; the oldest one when none was ever focused.
+    public var lastFocused: MonitorWindow? {
+        for id in focusOrder.reversed() { if let w = open.first(where: { $0.id == id }) { return w } }
+        return open.first
+    }
+
+    /// A new window. It opens on `opener`'s page and project filter, then goes its own way.
+    @discardableResult
+    public func open(from opener: MonitorModel? = nil) -> MonitorWindow {
+        let model = MonitorModel(preferences: WindowPreferences(shared: shared, primary: open.isEmpty))
+        configure?(model)
+        let w = MonitorWindow(id: nextId, model: model)
+        nextId += 1
+        open.append(w)
+        if let opener { model.adoptPlace(of: opener) }
+        applyRoles()
+        return w
+    }
+
+    /// The window is gone; the next oldest becomes primary when it was.
+    public func close(_ w: MonitorWindow) {
+        guard let i = open.firstIndex(where: { $0 === w }) else { return }
+        open.remove(at: i)
+        focusOrder.removeAll { $0 == w.id }
+        applyRoles()
+    }
+
+    public func focus(_ w: MonitorWindow) {
+        focusOrder.removeAll { $0 == w.id }
+        focusOrder.append(w.id)
+    }
+
+    private func applyRoles() {
+        let now = open.first
+        for w in open {
+            let isPrimary = w === now
+            let m = w.model
+            m.announcer.sink = isPrimary ? voice : SilentSink()
+            m.onAttention = isPrimary ? chime : nil
+            m.claimsToSpeak = isPrimary
+            if isPrimary, lastPrimary !== w, let stored = shared.bool(MonitorModel.Keys.mute), m.muted != stored {
+                // Mute is the user's and app-wide: a window that takes over starts from the stored choice.
+                m.muted = stored
+            }
+        }
+        let old = lastPrimary
+        if let old, old !== now { roleChanged?(old.model, false) }
+        if let now, lastPrimary !== now { roleChanged?(now.model, true) }
+        lastPrimary = now
+    }
+}
 
 /// A menu command (View, Go, Add Project). It acts on the focused window's model, which the app
 /// passes in; with no focused window it does nothing and is disabled.
