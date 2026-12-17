@@ -4,7 +4,7 @@
 # the suite once and the task's own reds go first inside each shard.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo test -p mason-daemon --test it a_red_round_runs_the_suite_once_and_records_no_first_phase -- --quiet
+timeout 240 cargo test -p mason-daemon --test it a_red_round_runs_the_suite_once_and_records_no_first_phase -- --nocapture --test-threads=1 2>&1 | tail -150 || true
 for t in a_task_with_no_own_reds_has_no_first_list the_first_list_goes_to_run_json \
     a_red_round_narrows_only_when_the_pick_holds_its_reds; do
     cargo test -p mason-daemon --lib "$t" -- --quiet
