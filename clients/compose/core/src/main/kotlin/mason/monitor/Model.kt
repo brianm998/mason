@@ -280,6 +280,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var landNowAsk by mutableStateOf<LandNowTarget?>(null)
     /** The Close window the owner pressed and has not yet confirmed. */
     var closeWindowAsk by mutableStateOf<CloseWindowAsk?>(null)
+    /** The Testing pause dialog (#2816); null when closed. Its options come from `TESTING_PAUSE_OPTIONS`. */
+    var testingPauseAsk by mutableStateOf<TestingPauseDialog?>(null)
+    /** The project whose End the testing pause awaits its confirm. */
+    var endTestingPauseAsk by mutableStateOf<String?>(null)
     /** The Release now dialog and the release-plan picker (#1701); null when closed. */
     var releaseDialog by mutableStateOf<ReleaseDialogState?>(null)
     var releasePlan by mutableStateOf<ReleasePlanState?>(null)
@@ -1974,6 +1978,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.cpu_history?.let { cpuHistory = it }
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
+        v.testing_pause_options?.let { noteTestingPauseOptions(it) }
         v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.landed?.let { if (landed != it) landed = it }
         v.timeline?.let { if (timeline != it) timeline = it }

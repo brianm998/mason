@@ -249,9 +249,11 @@ fun HomePage(model: MonitorModel) {
         Section("Task graph", open = { model.go(Page.Graph) }) { MiniTaskGraph(model) }
         h?.queue_hold?.let { QueueHoldBanner(model, it) }
         Section("Landing", open = { model.go(Page.Landing) }) {
+            TestingPauseBanners(model)
             HomeLandingPreview(model)
             Pill("Open landing queue ›", modifier = Modifier.testTag("home:open-landing")) { model.go(Page.Landing) }
         }
+        TestingPauseHost(model)
         PlacementControl(model, PlacementScope.Global)
         h?.project?.takeIf { it.isNotEmpty() }?.let { PlacementControl(model, PlacementScope.Project(it)) }
         CpuDiskRow(model)
@@ -574,6 +576,8 @@ fun LandingPage(model: MonitorModel) {
     }
     Scrolling(model) {
         Text("Landing", style = theme.title())
+        TestingPauseBanners(model)
+        TestingPauseHost(model)
         landing?.let { l ->
             LandingCards.drainLine(l)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain")) }
             if (l.note.isNotEmpty()) Text(l.note, style = theme.body(color = if (l.frozen) theme.attention else theme.muted))
