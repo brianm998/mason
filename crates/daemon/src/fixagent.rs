@@ -102,7 +102,7 @@ pub(crate) fn session(
     context: &str,
     repairable: &[String],
     time_left: Duration,
-    stop: Option<&crate::conflictagent::StopCheck>,
+    stop: Option<&crate::conflictagent::StopCheck<'_>>,
 ) -> Result<(), Failure> {
     let prompt = format!("{}\n\n{context}", instructions(repairable));
     let before = git::rev_parse(wt, "HEAD").ok();
@@ -162,7 +162,7 @@ pub(crate) fn mechanical(
     commands: &[&str],
     began: Instant,
     timeout: Duration,
-    stop: Option<&crate::conflictagent::StopCheck>,
+    stop: Option<&crate::conflictagent::StopCheck<'_>>,
 ) -> Result<bool, Failure> {
     for command in commands {
         if let Some(why) = stop.and_then(|f| f()) {

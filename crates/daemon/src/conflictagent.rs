@@ -96,7 +96,7 @@ pub fn for_project(d: &Arc<Daemon>, project: ProjectId, on: bool) -> Option<Sess
 }
 
 /// Asks whether a running session should be stopped, and why.
-pub(crate) type StopCheck = (dyn Fn() -> Option<String> + Sync);
+pub(crate) type StopCheck<'a> = dyn Fn() -> Option<String> + Sync + 'a;
 
 /// How often the stop function is asked while no event arrives.
 const STOP_POLL: Duration = Duration::from_millis(500);
@@ -113,7 +113,7 @@ pub(crate) fn run_session(
     // The live progress file's key and the kind it names (s2959); `None` keeps no progress.
     live: Option<(String, String)>,
     // Asked on a short timer while the session runs: `Some(why)` stops it (`End::Stopped`).
-    stop: Option<&StopCheck>,
+    stop: Option<&StopCheck<'_>>,
 ) -> (End, Vec<String>) {
     // One gate for every side session (task 2930): a held or paused account starts nothing, a
     // task's tokens count against its budget, and a limit holds the account.
@@ -184,7 +184,7 @@ pub(crate) fn run_session(
 /// reason, `cancel` ends the session, which makes `run` return, and the end is
 /// `End::Stopped(reason)` whatever `run` returned.
 fn supervise(
-    stop: Option<&StopCheck>,
+    stop: Option<&StopCheck<'_>>,
     cancel: mason_adapter_api::Canceller,
     poll: Duration,
     run: impl FnOnce() -> End,
