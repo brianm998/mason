@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! scripts/lib/e2e.sh (decision 2898): the once-per-tree build, `wait_for`, the exit trap, and the
+//! scan that no converted exit script has a fixed `sleep`. Results only; nothing here times anything.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+/// Run `body` in bash from `cwd` with e2e.sh sourced and `path_front` first on PATH.
+fn bash(cwd: &Path, path_front: Option<&Path>, body: &str) -> Output {
+    let lib = repo_root().join("scripts/lib/e2e.sh");
+    let mut path = String::new();
+    if let Some(p) = path_front {
+        path = format!("{}:", p.display());
+    }
+    path.push_str(&std::env::var("PATH").unwrap());
+    Command::new("bash")
+        .arg("-c")
+        .arg(format!(". '{}'\n{body}", lib.display()))
+        .current_dir(cwd)
+        .env("PATH", path)
+        .output()
+        .unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let st = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?}");
+}
+
+#[test]
+fn e2e_build_runs_cargo_once_for_the_same_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("f"), "x").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "base"]);
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let count = dir.path().join("count");
+    // The fake cargo counts its calls, one line each.
+    std::fs::write(
+        bin.join("cargo"),
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", count.display()),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(bin.join("cargo"))
+        .status()
+        .unwrap();
+    let out = bash(&repo, Some(&bin), "e2e_build\ne2e_build\n");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let calls = std::fs::read_to_string(&count).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    assert!(calls.contains("--workspace --bins"), "{calls}");
+
+    // A changed tree builds again; so do other arguments.
+    std::fs::write(repo.join("f"), "y").unwrap();
+    let out = bash(&repo, Some(&bin), "e2e_build\n");
+    assert!(out.status.success());
+    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
+    let out = bash(&repo, Some(&bin), "e2e_build --features a/b --bins\n");
+    assert!(out.status.success());
+    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 3);
+}
+
+#[test]
+fn wait_for_names_the_command_when_the_deadline_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = bash(dir.path(), None, "wait_for 1 false\n");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("false"), "{err}");
+}
+
+#[test]
+fn wait_for_returns_when_the_file_appears() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("there");
+    let body = format!(
+        "( touch '{f}' ) &\nwait_for 60 test -e '{f}'\n",
+        f = file.display()
+    );
+    let out = bash(dir.path(), None, &body);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(file.exists());
+}
+
+#[test]
+fn e2e_root_trap_removes_the_directory_and_kills_a_tracked_pid() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = dir.path().join("info");
+    let body = format!(
+        "e2e_root t\nsleep 300 &\ne2e_track $!\nprintf '%s %s\\n' \"$E2E_ROOT\" \"$!\" > '{}'\nexit 1\n",
+        info.display()
+    );
+    let out = bash(dir.path(), None, &body);
+    assert_eq!(out.status.code(), Some(1));
+    let text = std::fs::read_to_string(&info).unwrap();
+    let (root, pid) = text.trim().split_once(' ').unwrap();
+    assert!(!Path::new(root).exists(), "{root} was not removed");
+    let alive = Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "pid {pid} is still alive");
+}
+
+/// The scripts the stage note lists under "## Converted" (lines `- scripts/exit/NAME.sh`).
+fn converted() -> Vec<String> {
+    let note = std::fs::read_to_string(repo_root().join("docs/stages/s3145.md")).unwrap();
+    let mut in_list = false;
+    let mut out = Vec::new();
+    for line in note.lines() {
+        if line.starts_with("## ") {
+            in_list = line.trim() == "## Converted";
+        } else if in_list {
+            if let Some(p) = line.strip_prefix("- ") {
+                out.push(p.trim().to_string());
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn converted_exit_scripts_source_the_harness_and_have_no_sleep() {
+    let list = converted();
+    assert!(!list.is_empty(), "the stage note lists no converted script");
+    for rel in list {
+        let text = std::fs::read_to_string(repo_root().join(&rel))
+            .unwrap_or_else(|e| panic!("{rel}: {e}"));
+        assert!(
+            text.lines()
+                .any(|l| l.trim_start().starts_with(". scripts/lib/e2e.sh")),
+            "{rel} does not source scripts/lib/e2e.sh"
+        );
+        for (i, l) in text.lines().enumerate() {
+            let t = l.trim_start();
+            assert!(
+                !(t.starts_with("sleep") || t.contains("; sleep ") || t.contains("&& sleep ")),
+                "{rel}:{}: a fixed sleep: {l}",
+                i + 1
+            );
+        }
+    }
+}

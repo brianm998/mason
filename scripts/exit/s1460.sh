@@ -12,15 +12,10 @@
 set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
-root=$(mktemp -d /tmp/mason-s1460.XXXXXX); daemon=""; gh=""
-cleanup() {
-  [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
-  [ -n "$gh" ] && kill -9 "$gh" 2>/dev/null || true
-  for hd in "$root"/d/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1 || true; done
-  rm -rf "$root"
-}
-trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_root s1460; root=$E2E_ROOT
+e2e_on_exit() { target/debug/step-host-ctl reap "$root/d/h" >/dev/null 2>&1 || true; }
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
@@ -42,12 +37,11 @@ echo '[{"id": 11, "name": "pr-gate-linux-logs", "expired": false, "size_in_bytes
 printf 'running 1 test\nFAILED remove red.marker\n' > "$root/logs/starcore-test.log"
 (cd "$root/logs" && zip -q "$root/gh/artifact-11.zip" starcore-test.log)
 "$bin/fake-github" "$root/gh" "$root/gh.port" 2>"$root/gh.log" & gh=$!
-until [ -s "$root/gh.port" ]; do sleep 0.05; done
+e2e_track "$gh"
+wait_for 30 test -s "$root/gh.port"
 port=$(cat "$root/gh.port")
 
-git init -q --bare -b main "$root/origin.git"
-git clone -q "$root/origin.git" "$root/repo" 2>/dev/null
-git -C "$root/repo" checkout -q -b main
+e2e_repo "$root"
 mkdir -p "$root/repo/.mason"
 printf 'mode = "direct-ci"\nwindow = "1s"\n' > "$root/repo/.mason/landing.toml"
 cat > "$root/repo/.mason/mason.toml" <<'TOML'
@@ -66,10 +60,7 @@ on_red = "develop"
 max_rounds = 3
 TOML
 echo scratch > "$root/repo/README"
-git -C "$root/repo" add -A
-git -C "$root/repo" -c user.name=t -c user.email=t@t commit -qm "base"
-git -C "$root/repo" push -q origin main
-git -C "$root/repo" fetch -q origin
+e2e_base "$root"
 
 cat > "$root/c/projects/alpha.toml" <<TOML
 path = "$root/repo"
@@ -100,19 +91,17 @@ cat > "$root/script.json" <<JSON
    {"call": {"tool": "submit_change", "args": {"summary": "fixed", "head": "\$HEAD"}}}]
 ]}}
 JSON
-"$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
-daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+e2e_daemon "$root/d" "$root/c" alpha
+daemon=$E2E_DAEMON_PID
 
 echo "== 1. the change is red in CI; the task is sent back and then lands"
 m task add "Add a thing" --project alpha --body "x" > /dev/null
-end=$((SECONDS + 180))
-until [ "$(m task show 0 --json | jq_state)" = landed ]; do
-  state=$(m task show 0 --json | jq_state)
+task_landed() {
+  local state; state=$(m task show 0 --json | jq_state)
   case "$state" in needs_attention|failed) fail "the task is $state" ;; esac
-  [ $SECONDS -lt $end ] || fail "the task did not land (it is $state)"
-  sleep 0.5
-done
+  [ "$state" = landed ]
+}
+wait_for 180 task_landed || fail "the task did not land"
 
 echo "== 2. the prompt of the second round named the failed job's saved log"
 grep -q "$root/d/t/0/ci/run-500/job-5001.log" "$root/prompt2.txt" || fail "the prompt does not name the log"
@@ -127,9 +116,6 @@ git -C "$root/origin.git" cat-file -e main:fixed.txt || fail "the fix is not on 
 if grep -rqF "$token" "$root/d" "$root/prompt2.txt" "$root/read.log"; then fail "the token is where the agent can read it"; fi
 
 echo "== 4. the files went with the landed task"
-end=$((SECONDS + 60))
-while [ -e "$root/d/t/0/ci" ]; do
-  [ $SECONDS -lt $end ] || fail "the CI files are still there"
-  sleep 0.5
-done
+ci_gone() { [ ! -e "$root/d/t/0/ci" ]; }
+wait_for 60 ci_gone || fail "the CI files are still there"
 echo "s1460 passed"
