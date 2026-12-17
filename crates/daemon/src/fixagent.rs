@@ -262,14 +262,6 @@ pub(crate) struct Record<'a> {
 /// What a red is, for remembering that an attempt failed on it: the sorted failing suites and,
 /// under each, its sorted failing test names. Nothing else (notes, timings) goes in, so the
 /// same red reads the same in every round.
-#[cfg(test)]
-pub(crate) fn signature(
-    failed: &std::collections::BTreeSet<String>,
-    failing: &std::collections::BTreeMap<String, Vec<String>>,
-) -> String {
-    signature_with(failed, failing, "")
-}
-
 /// Like `signature`, plus `detail`: what the output of a red with no failing tests says (a lint
 /// red's error signature and places), so a different error is a different red.
 pub(crate) fn signature_with(
