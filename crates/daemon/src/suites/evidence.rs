@@ -1914,11 +1914,11 @@ mod reuse_tests {
         let f = first_phase(&s, None, &reds, &history, &[]).unwrap();
         let mut ran = vec![];
         let p = run_phases(Some(&f), &mut |part| match part {
-            Some(p1) => {
+            Part::First(p1) => {
                 ran.push(p1.command.clone());
                 first()
             }
-            None => {
+            Part::Rest(_) => {
                 ran.push("rest".into());
                 green()
             }
@@ -1970,7 +1970,7 @@ mod reuse_tests {
         // With no first phase the pick runs once.
         let mut ran = 0;
         run_phases(None, &mut |part| {
-            assert!(part.is_none());
+            assert!(matches!(part, Part::Rest(None)));
             ran += 1;
             green()
         });
