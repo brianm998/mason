@@ -46,7 +46,7 @@ pub struct Site {
     pub added: bool,
     /// Unqualified, in a file that declares its own struct of this name: it builds that one.
     pub local: bool,
-    /// The path segment right before the name (`ci_watch` in `ci_watch::Ctx {`), if qualified.
+    /// The lowercase module segment written right before the name (`run` in `suites::run::Ran {`).
     pub qualifier: Option<String>,
     /// The module segment of each `use` in the file that imports this name.
     pub imports: Vec<String>,
@@ -392,6 +392,21 @@ pub fn scan_literals(
             i = j;
             continue;
         }
+        let mut qualifier = None;
+        if let Some(head) = before.strip_suffix("::") {
+            let seg = head
+                .rsplit(|c: char| !is_ident(c))
+                .next()
+                .unwrap_or_default();
+            // `End::Ran {` and `Self::Ran {` are enum variants or associated items, not structs.
+            if seg.starts_with(|c: char| c.is_ascii_uppercase()) {
+                i = j;
+                continue;
+            }
+            if !seg.is_empty() {
+                qualifier = Some(seg.to_string());
+            }
+        }
         let Some(close) = matching(&text, k) else {
             i = j;
             continue;
@@ -407,11 +422,7 @@ pub fn scan_literals(
             fields: body_fields(body),
             added,
             local: declared.contains(name) && !before.ends_with("::"),
-            qualifier: before
-                .strip_suffix("::")
-                .map(|q| q.rsplit(|c: char| !is_ident(c)).next().unwrap_or_default())
-                .filter(|q| !q.is_empty())
-                .map(str::to_string),
+            qualifier,
             imports: module_of_uses(&uses, name),
             globs: module_of_uses(&uses, "*"),
         });

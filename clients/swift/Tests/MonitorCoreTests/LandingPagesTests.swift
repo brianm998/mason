@@ -164,4 +164,10 @@ final class LandingPagesTests: XCTestCase {
         var d = Mason_V1_BatchDetail(); d.batch = b
         XCTAssertTrue(LandingPages.headline(d).contains("· 12 tasks"))
     }
+
+    func testPayNoticeReadsQueuedPaidAndNotPaid() {
+        XCTAssertEqual(LandingPages.payNotice(#"{"queued":true,"ahead":2,"detail":"queued: 2 ahead of it"}"#), "Queued: 2 ahead.")
+        XCTAssertEqual(LandingPages.payNotice(#"{"paid":true}"#), "Paid.")
+        XCTAssertEqual(LandingPages.payNotice(#"{"paid":false}"#), "Not paid.")
+    }
 }
