@@ -3371,6 +3371,7 @@ mod tests {
             last_fail: 77,
             out_since: 5,
             last_error: "old".into(),
+            ..RunState::default()
         };
         save_state(dir.path(), &before);
         let e = "run https://x ended (cancelled) without a result artifact (cancelled during the `run` step, by yield to #7; the runner is not at fault)";
