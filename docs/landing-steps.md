@@ -22,16 +22,17 @@ It is a waiting reason on the current step, so "suites, waiting for a node" read
 | 7 | `fast` | fast tier | The fast tier, the new-tests tier and the Land-now owed tiers (`fast_tests`, `new_tests`). |
 | 8 | `ci` | CI | CI on a candidate ref (`ci_verify`) or the pull request's checks (`pr_verify`). |
 | 9 | `finding_cause` | finding the cause | The batch is red: the base-builds check, pinning a CI red, the red ladder (`cfg.ladder`) and the split search (`pin_red`) until `settle_pin`. A new verification round re-enters steps 3 to 8 with the round plus one. Entered where the red is recorded. |
-| 10 | `waiting_ahead` | waiting for the batch ahead | Verified, waiting for the batch it stacks on to land (`wait_for_ahead`). |
-| 11 | `promoting` | promoting | Merging the base in, re-checking after the base moved, pushing (`finish_with`). In PR mode it also covers review and the merge queue (`finish_pr`). Entered where `record("promoting")` is written. |
-| 12 | `post_land` | post-land tier | The post-land tier after landing (`post_land`, solo `post_land_after`). The batch row is finished by then, but the batch holds the integration slot, so it counts as live. |
-| 13 | `ended` | ended | The outcome: `landed`, `parked`, `failed`, `yielded` or `abandoned`. Written when the runner is done, after the post-land tier. A batch the daemon abandoned at a restart gets it from `abandon_batch`. |
+| 10 | `fixing` | fixing (fix-forward) | The fix-forward attempt (`fix_round`), entered where `record("fixing")` is written and left when the attempt ends; the batch goes back to `finding_cause` or into a new round. |
+| 11 | `waiting_ahead` | waiting for the batch ahead | Verified, waiting for the batch it stacks on to land (`wait_for_ahead`). |
+| 12 | `promoting` | promoting | Merging the base in, re-checking after the base moved, pushing (`finish_with`). In PR mode it also covers review and the merge queue (`finish_pr`). Entered where `record("promoting")` is written. |
+| 13 | `post_land` | post-land tier | The post-land tier after landing (`post_land`, solo `post_land_after`). The batch row is finished by then, but the batch holds the integration slot, so it counts as live. |
+| 14 | `ended` | ended | The outcome: `landed`, `parked`, `failed`, `yielded` or `abandoned`. Written when the runner is done, after the post-land tier. A batch the daemon abandoned at a restart gets it from `abandon_batch`. |
 
 ## Planned steps
 
-A batch plans steps 2, 3 and 11 always. When `suites_for` has decided what will run, the batch
+A batch plans steps 2, 3 and 12 always. When `suites_for` has decided what will run, the batch
 records which of steps 4 to 8 apply; the others are stored with outcome `skipped` and reported
-as skipped, not pending. Before that is decided they are pending. `finding_cause`,
+as skipped, not pending. Before that is decided they are pending. `finding_cause`, `fixing`,
 `waiting_ahead`, `post_land` and `ended` are listed once entered. A member's progress reads
 "batch: step N of M, <name>", where M counts the listed steps that are not skipped.
 

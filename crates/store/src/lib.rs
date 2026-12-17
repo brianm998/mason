@@ -385,6 +385,9 @@ pub struct DebtRow {
     pub stuck_at: u64,
 }
 
+/// One recorded run of a suite on a host: `(ms, wait_ms, hit, at_ms, picked)`.
+pub type PlacementRun = (u64, u64, bool, u64, u64);
+
 /// A batch the landing engine formed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BatchRow {
@@ -2657,6 +2660,105 @@ impl Store {
         })
     }
 
+    /// [`Store::record_placement_time`] with the number of tests the run picked (0: the whole
+    /// suite, or not known) (#3010).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_placement_picked(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+        ms: u64,
+        wait_ms: u64,
+        hit: bool,
+        picked: u64,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.record_placement_time(project, suite, host, ms, wait_ms, hit, now_ms)?;
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE placement_times SET picked = ?4 WHERE rowid = (SELECT rowid FROM placement_times \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 ORDER BY at_ms DESC, rowid DESC LIMIT 1)",
+                params![p, s, h, picked as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Like [`Store::placement_times`], with the picked count last: `(ms, wait_ms, hit, at_ms,
+    /// picked)` (#3010).
+    pub fn placement_runs(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+        since_ms: u64,
+    ) -> Result<Vec<PlacementRun>, StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT ms, wait_ms, hit, at_ms, picked FROM placement_times \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 AND at_ms >= ?4 \
+                 ORDER BY at_ms DESC, rowid DESC LIMIT 10",
+            )?;
+            let rows = st.query_map(params![p, s, h, since_ms as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Keep a batch's first estimate of when it lands if green: the first one wins (#3010).
+    pub fn put_batch_eta_first(
+        &self,
+        batch: u64,
+        at_ms: u64,
+        finish_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR IGNORE INTO batch_eta(batch, at_ms, finish_ms) VALUES (?1,?2,?3)",
+                params![batch as i64, at_ms as i64, finish_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The first green estimate of each of the project's newest finished batches next to the
+    /// actual finish, newest first, as `(batch, estimated_finish_ms, actual_finish_ms, landed)`
+    /// (#3010). `project` empty: all projects.
+    pub fn batch_eta_errors(
+        &self,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<(u64, u64, u64, bool)>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT e.batch, e.finish_ms, b.finished_at, b.phase = 'landed' FROM batch_eta e \
+                 JOIN batches b ON b.id = e.batch \
+                 WHERE b.finished_at IS NOT NULL AND (?1 = '' OR b.project = ?1) \
+                 ORDER BY e.batch DESC LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![p, limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)? != 0,
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// The recorded runs of `suite` on `host` not older than `since_ms`, newest first, as
     /// `(ms, wait_ms, hit, at_ms)`.
     pub fn placement_times(
@@ -4816,6 +4918,38 @@ impl Store {
                 params![id as i64, round as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Mark a batch as having gone red in its first verification round (#3021).
+    pub fn set_batch_went_red(&self, id: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE batches SET went_red=1 WHERE id=?1",
+                params![id as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The outcomes of the project's newest `limit` batches that went red or landed, oldest
+    /// first: `true` went red (#3021).
+    pub fn recent_batch_outcomes(
+        &self,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<bool>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT went_red FROM batches
+                 WHERE project = ?1 AND (went_red = 1 OR phase = 'landed')
+                 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![p, limit], |r| Ok(r.get::<_, i64>(0)? != 0))?;
+            let mut v: Vec<bool> = rows.collect::<Result<_, _>>()?;
+            v.reverse();
+            Ok(v)
         })
     }
 
@@ -7418,6 +7552,24 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.set_freeze_from("ci", project, reason, fix_task, now_ms)
+    }
+
+    /// Freeze landing because a landing base check confirmed named tests red at the base tip.
+    /// A green batch of something else does not lift it (`clear_freeze` is the post-land
+    /// source's); [`Store::clear_base_red_freeze`] does, when the tests pass at a moved tip.
+    pub fn set_base_red_freeze(
+        &self,
+        project: &str,
+        reason: &str,
+        fix_task: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.set_freeze_from("base-red", project, reason, fix_task, now_ms)
+    }
+
+    /// Lift the freeze a base-confirmed red set. Other sources' freezes stay.
+    pub fn clear_base_red_freeze(&self, project: &str) -> Result<bool, StoreError> {
+        self.clear_freeze_from("base-red", project)
     }
 
     fn set_freeze_from(

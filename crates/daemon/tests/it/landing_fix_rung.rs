@@ -19,7 +19,7 @@ fi
 echo 'ok 1 - batch'
 "#;
 
-fn fixture(actions: Value, lint: bool, suite_times_out: bool) -> W {
+pub(crate) fn fixture(actions: Value, lint: bool, suite_times_out: bool) -> W {
     let scratch = Scratch::new("true", json!({"turns": [actions]}));
     scratch.write_project("scratch", "true", "");
     let mut definition = String::from(
@@ -95,13 +95,13 @@ suites = ["integration"]
     W { s: scratch, d }
 }
 
-fn agent(edit: &str) -> Value {
+pub(crate) fn agent(edit: &str) -> Value {
     json!([{"sh": format!(
         "{edit} && git add -A && git -c user.name=Fix -c user.email=fix@fixture commit -sm 'Repair the batch'"
     )}])
 }
 
-fn batch(w: &W) -> mason_store::BatchRow {
+pub(crate) fn batch(w: &W) -> mason_store::BatchRow {
     w.d.store
         .batches(Some("scratch"), 20)
         .unwrap()
@@ -118,14 +118,14 @@ fn outcomes(w: &W) -> Vec<Value> {
         .collect()
 }
 
-fn pair(w: &W, first: &str) -> (TaskId, TaskId) {
+pub(crate) fn pair(w: &W, first: &str) -> (TaskId, TaskId) {
     (
         w.task("first task", &[(first, "1")]),
         w.task("second task", &[("right", "2")]),
     )
 }
 
-fn both_landed(w: &W, a: TaskId, b: TaskId) {
+pub(crate) fn both_landed(w: &W, a: TaskId, b: TaskId) {
     wait_for("both tasks and their batch to finish", 180, || {
         w.landed(a) && w.landed(b) && batch(w).finished_at.is_some()
     });

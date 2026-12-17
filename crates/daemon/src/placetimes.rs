@@ -24,6 +24,82 @@ pub struct Sample {
     pub wait_ms: u64,
     pub hit: bool,
     pub at_ms: u64,
+    /// How many tests the run picked; 0 for the whole suite or not known (#3010).
+    pub picked: u64,
+}
+
+/// How much of the suite a run picked: runs are only compared within a band (#3010).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Band {
+    /// A few hundred tests.
+    Smoke,
+    /// Some thousands.
+    Narrowed,
+    /// The whole suite or close to it, and every run whose pick is not known.
+    Whole,
+}
+
+/// Picks up to this many tests are a smoke run.
+pub const SMOKE_MAX: u64 = 300;
+/// Picks up to this many tests are a narrowed run.
+pub const NARROWED_MAX: u64 = 2000;
+/// Runs a range needs: fewer say nothing.
+pub const MIN_RUNS: usize = 3;
+
+/// The band of a run that picked `picked` tests (0: whole or not known). Pure.
+pub fn band_of(picked: u64) -> Band {
+    match picked {
+        0 => Band::Whole,
+        n if n <= SMOKE_MAX => Band::Smoke,
+        n if n <= NARROWED_MAX => Band::Narrowed,
+        _ => Band::Whole,
+    }
+}
+
+/// A typical-to-slow run time from runs of one pick band.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub p50_ms: u64,
+    pub p90_ms: u64,
+    pub n: usize,
+    /// The usual wait for a runner before it starts.
+    pub wait_ms: u64,
+}
+
+/// The p50-p90 range of the runs in `band`, leaving out runs that hit their limit (their time is
+/// the limit, not a run time). `None` when fewer than [`MIN_RUNS`] runs are left: no estimate
+/// rather than a median of unlike runs. Pure.
+pub fn range(runs: &[Sample], band: Band) -> Option<Range> {
+    let like: Vec<&Sample> = runs
+        .iter()
+        .filter(|s| !s.hit && band_of(s.picked) == band)
+        .collect();
+    if like.len() < MIN_RUNS {
+        return None;
+    }
+    let mut v: Vec<u64> = like.iter().map(|s| s.ms).collect();
+    v.sort_unstable();
+    let p90 = v[(v.len() * 9).div_ceil(10) - 1];
+    Some(Range {
+        p50_ms: v[v.len() / 2],
+        p90_ms: p90,
+        n: v.len(),
+        wait_ms: median(like.iter().map(|s| s.wait_ms).collect()).unwrap_or(0),
+    })
+}
+
+/// The number of tests a batch suite's scope text says it picked: "narrowed (172 of ~6000
+/// tests): ..." gives 172; "whole: ..." gives 0; a narrowed scope with no count gives `None`.
+pub fn picked_from_scope(scope: &str) -> Option<u64> {
+    if !scope.starts_with("narrowed") {
+        return Some(0);
+    }
+    scope
+        .strip_prefix("narrowed (")?
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// What a comparison found when the node is too slow: all in ms.
@@ -204,13 +280,14 @@ pub fn suite_command(d: &Daemon, project: &str, suite: &str) -> Option<String> {
         .map(|s| s.command.clone())
 }
 
-fn to_samples(rows: Vec<(u64, u64, bool, u64)>) -> Vec<Sample> {
+fn to_samples(rows: Vec<(u64, u64, bool, u64, u64)>) -> Vec<Sample> {
     rows.into_iter()
-        .map(|(ms, wait_ms, hit, at_ms)| Sample {
+        .map(|(ms, wait_ms, hit, at_ms, picked)| Sample {
             ms,
             wait_ms,
             hit,
             at_ms,
+            picked,
         })
         .collect()
 }
@@ -219,22 +296,41 @@ fn to_samples(rows: Vec<(u64, u64, bool, u64)>) -> Vec<Sample> {
 pub fn samples(d: &Daemon, project: &str, key: &str, host: &str) -> Vec<Sample> {
     let since = now_ms().saturating_sub(WINDOW_MS);
     d.store
-        .placement_times(project, key, host, since)
+        .placement_runs(project, key, host, since)
         .map(to_samples)
         .unwrap_or_default()
 }
 
-/// Snapshot the same history used for placement before this run enters it.
+/// The estimate for a run that picks `picked` tests (0: the whole suite) on `host`: a p50-p90
+/// range from the runs of the same pick band, and the usual wait for a runner. `None` (no
+/// estimate) when too few like runs are known; never a median of unlike runs (#3010).
 pub(crate) fn estimate(
     d: &Daemon,
     project: &str,
     suite: &str,
     host: &str,
     name: &str,
+    picked: Option<u64>,
 ) -> Option<String> {
     let runs = samples(d, project, suite, host);
-    let ms = median(runs.iter().map(|s| s.ms).collect())?;
-    Some(format!("~{} on {name}, median of {}", span(ms), runs.len()))
+    estimate_text(&runs, band_of(picked?), name)
+}
+
+/// The words of an estimate from `runs`, pure.
+pub fn estimate_text(runs: &[Sample], band: Band, name: &str) -> Option<String> {
+    let r = range(runs, band)?;
+    let wait = if r.wait_ms >= 30_000 {
+        format!(", runner wait ~{}", span(r.wait_ms))
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "~{} on {name} (p50-p90 {}-{}, {} runs{wait})",
+        span(r.p50_ms),
+        span(r.p50_ms).trim_end_matches(" min"),
+        span(r.p90_ms),
+        r.n
+    ))
 }
 
 /// Record a finished run. A run that hit its limit counts as `limit_ms`. After
@@ -320,6 +416,7 @@ mod tests {
             wait_ms,
             hit,
             at_ms: 0,
+            picked: 0,
         }
     }
     const MIN: u64 = 60_000;
@@ -553,5 +650,61 @@ mod tests {
             6000
         );
         assert_eq!(pickup_ms("ran on GitHub (ubuntu-latest)"), 0);
+    }
+
+    fn picked(ms: u64, picked: u64, hit: bool) -> Sample {
+        Sample {
+            picked,
+            ..s(ms, 0, hit)
+        }
+    }
+
+    #[test]
+    fn cache_hits_and_smoke_runs_do_not_set_a_whole_runs_estimate() {
+        let mut runs = vec![
+            picked(2 * MIN, 172, false),
+            picked(2 * MIN, 150, false),
+            picked(2 * MIN, 200, false),
+            // Cut off at its limit: the time is the limit.
+            picked(60 * MIN, 0, true),
+            picked(15 * MIN, 0, false),
+            picked(20 * MIN, 0, false),
+            picked(10 * MIN, 0, false),
+        ];
+        let whole = range(&runs, Band::Whole).expect("whole");
+        assert_eq!((whole.p50_ms, whole.n), (15 * MIN, 3));
+        let smoke = range(&runs, Band::Smoke).expect("smoke");
+        assert_eq!((smoke.p50_ms, smoke.n), (2 * MIN, 3));
+        // Too few like runs: no estimate.
+        assert_eq!(range(&runs, Band::Narrowed), None);
+        runs.truncate(3);
+        assert_eq!(range(&runs, Band::Whole), None);
+        assert_eq!(band_of(0), Band::Whole);
+        assert_eq!(band_of(172), Band::Smoke);
+        assert_eq!(band_of(1500), Band::Narrowed);
+        assert_eq!(band_of(6000), Band::Whole);
+    }
+
+    #[test]
+    fn the_estimate_is_a_range_from_runs_of_the_same_pick_band() {
+        let mins = [15, 20, 10, 16, 22, 15, 31, 13, 24, 19];
+        let runs: Vec<Sample> = mins
+            .iter()
+            .map(|m| Sample {
+                wait_ms: 90_000,
+                ..picked(m * MIN, 0, false)
+            })
+            .collect();
+        let r = range(&runs, Band::Whole).expect("range");
+        // Sorted: 10 13 15 15 16 19 20 22 24 31: p50 is the sixth, p90 the ninth.
+        assert_eq!((r.p50_ms, r.p90_ms, r.n), (19 * MIN, 24 * MIN, 10));
+        assert_eq!(
+            estimate_text(&runs, Band::Whole, "GitHub").as_deref(),
+            Some("~19 min on GitHub (p50-p90 19-24 min, 10 runs, runner wait ~2 min)")
+        );
+        assert_eq!(estimate_text(&runs, Band::Smoke, "GitHub"), None);
+        assert_eq!(picked_from_scope("whole: all"), Some(0));
+        assert_eq!(picked_from_scope("narrowed (172 of ~6000 tests): x"), Some(172));
+        assert_eq!(picked_from_scope("narrowed (? of ~6000 tests): x"), None);
     }
 }
