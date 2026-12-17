@@ -21,7 +21,7 @@ import kotlin.test.assertEquals
 class ProjectsPageTest {
     private fun card(name: String, active: Boolean, level: String) = ProjectCard(
         project = name, active = active,
-        health = ProjectHealth(level = level, line = if (level == "ok") "" else "A thing is wrong", open = "mason://landing"),
+        health = ProjectHealth(level = level, line = if (level == "ok") "" else "A thing is wrong", open_ = "mason://landing"),
         counts = listOf(StateCount(state = "developing", count = 2, label = "Developing")),
         release = ProjectReleaseCard(configured = false),
     )

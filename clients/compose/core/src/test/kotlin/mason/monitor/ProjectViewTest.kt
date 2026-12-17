@@ -15,7 +15,7 @@ import kotlin.test.assertTrue
 class ProjectViewTest {
     private fun card(active: Boolean = true, level: String = "ok", configured: Boolean = true, zero: Boolean = false) = ProjectCard(
         project = "mason", active = active,
-        health = ProjectHealth(level = level, line = if (level == "ok") "" else "2 tasks failed", open = if (level == "ok") "" else "mason://section/failed"),
+        health = ProjectHealth(level = level, line = if (level == "ok") "" else "2 tasks failed", open_ = if (level == "ok") "" else "mason://section/failed"),
         counts = listOf(StateCount(state = "developing", count = 3, label = "Developing"), StateCount(state = "failed", count = if (zero) 0 else 2, label = "Failed")),
         release = ProjectReleaseCard(configured = configured),
     )

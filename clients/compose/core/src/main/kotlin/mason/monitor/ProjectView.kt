@@ -70,7 +70,7 @@ data class ProjectCardContent(
                 tone = ProjectCardTone.of(c),
                 healthLine = if (shows) c.health?.line.orEmpty() else "",
                 healthLevel = level,
-                healthOpen = if (shows) c.health?.open.orEmpty() else "",
+                healthOpen = if (shows) c.health?.open_.orEmpty() else "",
                 tiles = c.counts.filter { it.count > 0 }.map { ProjectTile(it.state, it.count, it.label.ifEmpty { it.state }, it.wants_you) },
                 releasesConfigured = r?.configured ?: false,
                 releaseProgress = if (r?.in_progress == true) listOf(r.train, r.version, r.step).filter { it.isNotEmpty() }.joinToString(" · ") else "",
