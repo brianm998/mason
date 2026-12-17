@@ -44,7 +44,7 @@ category = "landing"
 on_red = "develop"
 max_rounds = 5
 
-[suite.batch]
+[suite.check]
 command = "sh batch.sh"
 parser = "tap"
 min_tests = 1
@@ -56,7 +56,7 @@ parser = "tap"
 min_tests = 1
 level = "unit"
 "#;
-    let landing = "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"batch\"]\n\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\nfix_attempts = 2\nfix_failures = 3\n";
+    let landing = "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"check\"]\n\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\nfix_attempts = 2\nfix_failures = 3\n";
     scratch.push_files(
         &[
             (".mason/mason.toml", definition),
@@ -108,6 +108,8 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
             .unwrap();
         std::thread::sleep(Duration::from_secs(420));
         let _ = writeln!(err, "WATCHDOG: the test is stuck; data dir {}", data.display());
+        let _ = writeln!(err, "{:?}", std::fs::read_dir(&data).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
+        let _ = writeln!(err, "{:?}", std::fs::read_dir(data.join("t")).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
         let mut stack = vec![data.join("t").join("batches")];
         while let Some(p) = stack.pop() {
             for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
