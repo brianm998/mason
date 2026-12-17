@@ -65,7 +65,8 @@ def run_shard(first, fail=""):
             json.dump(plan, f)
         log = os.path.join(root, "log")
         open(log, "w").close()
-        env = dict(os.environ, FAKE_ROOT=root, RUN_LOG=log, FAIL=fail,
+        base = {k: v for k, v in os.environ.items() if not k.startswith("MASON_")}
+        env = dict(base, FAKE_ROOT=root, RUN_LOG=log, FAIL=fail,
                    PATH=os.path.join(root, "bin") + os.pathsep + os.environ["PATH"])
         p = subprocess.run(
             [sys.executable, "-I", SCRIPT, "--run-json", os.path.join(root, "run.json"),

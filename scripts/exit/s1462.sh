@@ -5,7 +5,10 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo test -p mason-daemon --test it a_red_round_runs_the_suite_once_and_records_no_first_phase -- --nocapture > /tmp/dbg.log 2>&1 &
-sleep 300
+sleep 200
+ps -eo pid,ppid,stat,wchan:20,etime,args --forest | tail -60
+for p in $(pgrep -f 'it-[0-9a-f]'); do for t in /proc/$p/task/*; do echo "$t $(cat $t/comm) $(cat $t/wchan)"; done; done 2>&1 | head -60
+sleep 20
 pkill -f 'it-[0-9a-f]' || true
 tail -c 6000 /tmp/dbg.log
 exit 1
