@@ -31,6 +31,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
     ),
     ("scripts/run-exit-scripts.sh", "gates: the exit-test runner"),
     (
+        "scripts/run-regression-tests.sh",
+        "gates: the regression suite's command",
+    ),
+    (
         "scripts/build-suite.sh",
         "gates: the build suite's command, run from the task's own worktree",
     ),
