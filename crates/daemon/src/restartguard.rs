@@ -13,11 +13,22 @@ use std::sync::Arc;
 
 /// May `actor` retry or restart `t` now? `Err` says which fact refuses it.
 pub fn check(d: &Arc<Daemon>, w: &World, t: &Task, actor: Actor) -> Result<(), String> {
+    check_at(d, w, t, actor, now_ms())
+}
+
+/// [`check`] with the clock given.
+pub fn check_at(
+    d: &Arc<Daemon>,
+    w: &World,
+    t: &Task,
+    actor: Actor,
+    now: u64,
+) -> Result<(), String> {
     // Nothing to gather for a task that has stopped: it is retried whatever else is true.
     if matches!(t.state, State::Failed | State::NeedsAttention) {
         return Ok(());
     }
-    restart::judge(actor, &facts(d, w, t))
+    restart::judge(actor, &facts_at(d, w, t, now))
 }
 
 /// What is true of `t` now.
