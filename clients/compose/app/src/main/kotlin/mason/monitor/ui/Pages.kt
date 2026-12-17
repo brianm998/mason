@@ -27,6 +27,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -98,16 +99,26 @@ internal fun Section(
     open: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
+    /** Home's stage lists: a chevron that folds the list (null: not foldable) and the task count shown after the title. */
+    expanded: Boolean? = null,
+    onToggle: (() -> Unit)? = null,
+    count: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val theme = LocalTheme.current
     Column(modifier, verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
             modifier = if (trailing != null) Modifier.fillMaxWidth() else Modifier) {
+            if (expanded != null && onToggle != null && state != null) {
+                Text(if (expanded) "▾" else "▸", style = theme.title(color = theme.muted),
+                    modifier = Modifier.clickable(onClick = onToggle).testTag("home:stage:$state:toggle")
+                        .semantics { contentDescription = "$title, ${if (expanded) "expanded" else "collapsed"}"; stateDescription = if (expanded) "expanded" else "collapsed" })
+            }
             // The title and the '>' next to it both open the section's page.
             Text(title, style = theme.title(),
                 modifier = if (open != null) Modifier.clickable(onClick = open).testTag("section-title:$title") else Modifier)
             if (state != null) StateIcon(state)
+            if (count != null) Text(count, style = theme.body(color = theme.muted))
             if (open != null) {
                 Text("›", style = theme.title(color = theme.muted),
                     modifier = Modifier.clickable(onClick = open).testTag("section-open:$title")
@@ -228,20 +239,16 @@ fun HomePage(model: MonitorModel) {
         }
         if (model.standingApprovals.isNotEmpty()) StandingNotice(model, rememberDaemonNow(model))
         h?.stages?.forEach { st ->
-            Section(st.title, st.state, open = Page.sectionPage(st.state)?.let { p -> { model.go(p) } }) {
-                st.rows.forEach { r ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.pointingHand().clickable { model.go(Page.Task(r.id)) }) {
-                        ProgressCells(model, r.progress, r.slow)
-                        Text("${r.project} ${r.key}", style = theme.linked(theme.body(FontWeight.SemiBold)))
-                        Text(r.title, style = theme.linked(theme.body()))
-                        r.wait?.let { WaitBadge(it.cause) }
-                        // LinkedText: a task this line names opens that task; elsewhere the row's click still applies.
-                        LinkedText(
-                            model,
-                            if (r.why_waiting.isEmpty()) Format.duration(r.inState(model.daemonNow())) else "${r.why_waiting}, ${Format.duration(r.inState(model.daemonNow()))}",
-                            theme.small(color = if (r.slow) theme.slow else theme.muted),
-                        )
+            val open = model.isHomeSectionExpanded(st.state)
+            val view = TaskCardGrid.homeView(st.state)
+            val size = model.taskCardSize(view, fallback = TaskCardGrid.HOME_DEFAULT)
+            Section(st.title, st.state, open = Page.sectionPage(st.state)?.let { p -> { model.go(p) } },
+                trailing = if (open) { { TaskCardSizeControls(model, view, idPrefix = "home:cards:${st.state}", fallback = TaskCardGrid.HOME_DEFAULT) } } else null,
+                expanded = open, onToggle = { model.setHomeSectionExpanded(st.state, !open) }, count = "${st.rows.size}",
+                modifier = Modifier.testTag("home:stage:${st.state}")) {
+                if (open) StageCardGrid(st.rows, size) { r ->
+                    Box(Modifier.testTag("home:stage-card:${st.state}:${r.id}")) {
+                        TaskCard(TaskCardContent.of(r, canAct = false), size, model = model, open = { model.go(Page.Task(it)) })
                     }
                 }
             }
