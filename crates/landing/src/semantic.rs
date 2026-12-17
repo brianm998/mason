@@ -94,7 +94,7 @@ pub enum Kind {
 
 /// One semantic overlap, with where it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Finding {
+pub struct OverlapFinding {
     pub kind: Kind,
     /// What the change does ("adds `approved_text` to `Task`").
     pub summary: String,
@@ -104,7 +104,7 @@ pub struct Finding {
     pub advisory: bool,
 }
 
-impl Finding {
+impl OverlapFinding {
     /// The finding sends a task back.
     pub fn blocks(&self) -> bool {
         !self.advisory
@@ -741,7 +741,7 @@ impl Symbols {
 // ---- overlaps ----
 
 /// (a) against code already in a tree: the `sites` that break under the struct changes in `sym`.
-pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
+pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<OverlapFinding> {
     let mut out = vec![];
     for (name, change) in &sym.structs {
         let found: Vec<&Site> = sites
@@ -764,7 +764,7 @@ pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
                     )
                 })
                 .collect();
-            out.push(Finding {
+            out.push(OverlapFinding {
                 kind: Kind::Literal,
                 summary: describe(name, change),
                 evidence: hits,
@@ -797,7 +797,7 @@ fn module_matches(site: &Site, change: &FieldChange) -> bool {
 }
 
 /// Semantic overlaps of two waiting tasks, either way round.
-pub fn between(a: &Symbols, b: &Symbols) -> Vec<Finding> {
+pub fn between(a: &Symbols, b: &Symbols) -> Vec<OverlapFinding> {
     let mut out = vec![];
     for (x, y) in [(a, b), (b, a)] {
         out.extend(against_sites(x, &y.literals).into_iter().map(|mut f| {
@@ -806,7 +806,7 @@ pub fn between(a: &Symbols, b: &Symbols) -> Vec<Finding> {
         }));
         for f in &x.fns {
             if let Some(at) = y.calls.get(f) {
-                out.push(Finding {
+                out.push(OverlapFinding {
                     kind: Kind::Params,
                     summary: format!("changes the parameters of `{f}`"),
                     evidence: at
@@ -819,7 +819,7 @@ pub fn between(a: &Symbols, b: &Symbols) -> Vec<Finding> {
         }
     }
     for (msg, n) in a.proto.intersection(&b.proto) {
-        out.push(Finding {
+        out.push(OverlapFinding {
             kind: Kind::ProtoNumber,
             summary: format!("both add field number {n} to message `{msg}`"),
             evidence: vec![],
@@ -894,7 +894,7 @@ pub fn symbols_of(repo: &Path, tip: &str, head: &str) -> Option<Symbols> {
 
 /// The semantic overlaps of `head`'s change with the code of `tip` (a trial merge of the two):
 /// struct literals the merge leaves broken.
-pub fn against_base(repo: &Path, tip: &str, head: &str, sym: &Symbols) -> Vec<Finding> {
+pub fn against_base(repo: &Path, tip: &str, head: &str, sym: &Symbols) -> Vec<OverlapFinding> {
     let names = sym.changed_structs();
     if names.is_empty() {
         return vec![];

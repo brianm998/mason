@@ -11,7 +11,7 @@ use mason_core::ProjectId;
 use mason_landing::config::LandingConfig;
 use mason_landing::git;
 use mason_landing::predict::{self, Cache, AGAINST_BASE};
-use mason_landing::semantic::{self, Finding};
+use mason_landing::semantic::{self, OverlapFinding};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -30,9 +30,9 @@ pub struct Predict {
     base: BTreeMap<u64, Vec<String>>,
     /// Semantic overlaps between waiting tasks (#2926): a struct's fields against a literal, a
     /// function's parameters against a call, a proto field number taken twice.
-    sem_pairs: Vec<(u64, u64, Vec<Finding>)>,
+    sem_pairs: Vec<(u64, u64, Vec<OverlapFinding>)>,
     /// What a task's change breaks in the base tip (struct literals), by task.
-    sem_base: BTreeMap<u64, Vec<Finding>>,
+    sem_base: BTreeMap<u64, Vec<OverlapFinding>>,
 }
 
 impl Predict {
@@ -60,12 +60,12 @@ impl Predict {
     pub fn semantic_base(&self, task: u64) -> Vec<String> {
         self.sem_base
             .get(&task)
-            .map(|v| v.iter().filter(|f| f.blocks()).map(Finding::message).collect())
+            .map(|v| v.iter().filter(|f| f.blocks()).map(OverlapFinding::message).collect())
             .unwrap_or_default()
     }
 
     /// The semantic overlaps between waiting tasks, for the views.
-    pub fn semantic_pairs(&self) -> &[(u64, u64, Vec<Finding>)] {
+    pub fn semantic_pairs(&self) -> &[(u64, u64, Vec<OverlapFinding>)] {
         &self.sem_pairs
     }
 
@@ -226,7 +226,7 @@ fn carry(cache: &mut Cache, repo: &std::path::Path, old: &str, new: &str, live: 
     cache.carry(old, new, &touched, &|h| own[h].clone());
 }
 
-type SemanticResult = (Vec<(u64, u64, Vec<Finding>)>, BTreeMap<u64, Vec<Finding>>);
+type SemanticResult = (Vec<(u64, u64, Vec<OverlapFinding>)>, BTreeMap<u64, Vec<OverlapFinding>>);
 
 /// Semantic overlaps (#2926): the symbols each waiting head changes against the base tip, the
 /// overlaps of each pair, and what each head breaks in a trial merge with the tip.
