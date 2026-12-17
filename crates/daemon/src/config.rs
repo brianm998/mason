@@ -160,7 +160,8 @@ pub struct DaemonConfig {
     /// second_stage` in `daemon.toml`, task 1713). Off until the owner approves decision 1660.
     pub second_stage: bool,
     /// `[llm] move_after` in `daemon.toml` (task 1645): a session waiting at a provider limit
-    /// for this long is moved to another account that is accepting. `None`: never by itself.
+    /// for this long is moved to another account that is accepting; when the provider gave no
+    /// reset time, after 5 minutes at most. `None`: never by itself.
     pub move_after_ms: Option<u64>,
     /// Where Add Project looks for repositories (`[onboarding] roots` in `daemon.toml`).
     pub onboarding: OnboardingCfg,
@@ -1523,6 +1524,7 @@ pub fn parse_health(text: &str) -> Result<Option<HealthCfg>, String> {
             "cpu_gate_m" => l.cpu_gate_ms = n * M,
             "undiagnosed_m" => l.undiagnosed_ms = n * M,
             "pending_diagnosis_h" => l.pending_diagnosis_ms = n * H,
+            "handoff_ttl_h" => l.handoff_ttl_ms = n * H,
             "same_failure" => l.same_failure = n as usize,
             "red_h" => l.red_ms = n * H,
             "update_failures" => l.update_failures = n as u32,

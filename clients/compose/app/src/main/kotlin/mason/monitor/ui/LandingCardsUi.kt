@@ -3,6 +3,7 @@ package mason.monitor.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -87,6 +88,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
             Text(c.project, style = theme.title(), modifier = Modifier.bringIntoViewRequester(requester)
                 .onGloballyPositioned { placed = true })
             if (c.mode.isNotEmpty()) Text(c.mode, style = theme.small(color = theme.muted))
+            TestingPauseButton(model, c.project, always = true)
             LandingCards.drainHold(c)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain:${c.project}")) }
             c.freezes.forEach { f ->
                 Text("Frozen: ${f.reason}", style = theme.body(color = theme.attention))
@@ -103,33 +105,40 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
             LandingCards.holdLines(c).forEach { Text("Held: $it", style = theme.small(color = theme.attention)) }
             val cur = LandingCards.current(c)
             if (cur != null) {
-                val group = LandingBatchGroup(cur.id, cur, c.items.filter { it.batch == cur.id })
-                val color = batchSeverityColor(cur.severity, theme)
-                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                    Text(batchHeaderText(group), style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.weight(1f, fill = false))
-                    GithubHeaderLink(cur, "landing:github")
-                    LandNowButton(model, LandNowTarget.Batch(cur.id), model.canLandNow(cur))
-                }
-                if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
-                cur.ci?.let { ci ->
-                    Text(batchCiText(ci), style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted))
-                }
-                GithubLinks.batch(cur).takeIf { it.isNotEmpty() }?.let { GithubLinkList(it, "landing:github-list") }
-                val split = LandingCards.split(cur)
-                if (split.isEmpty()) {
-                    LandingCards.members(c, cur).forEach { LandingTaskCard(model, it) }
-                } else {
-                    split.forEach { s ->
-                        Text(s.label, style = theme.small(FontWeight.SemiBold, if (s.label == "Parked") theme.attention else theme.muted),
-                            modifier = Modifier.testTag("landing:split:${c.project}:${s.label}"))
-                        s.tasks.forEach { t ->
-                            val standing = cur.members.firstOrNull { it.task == t }?.standing.orEmpty()
-                            val i = LandingCards.item(c, t)
-                            LandingTaskCard(model, if (standing.isNotEmpty()) i.copy(standing = standing) else i)
+                // A click on the batch part of the card opens the batch page; the buttons inside keep their own (#2988).
+                Column(
+                    Modifier.clickable { model.go(LandingCards.batchRoute(cur.id)) }.testTag("landing:batch-card:${c.project}"),
+                    verticalArrangement = Arrangement.spacedBy(theme.spacing),
+                ) {
+                    val group = LandingBatchGroup(cur.id, cur, c.items.filter { it.batch == cur.id })
+                    val color = batchSeverityColor(cur.severity, theme)
+                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                        Text(batchHeaderText(group), style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.weight(1f, fill = false))
+                        GithubHeaderLink(cur, "landing:github")
+                        LandNowButton(model, LandNowTarget.Batch(cur.id), model.canLandNow(cur))
+                    }
+                    batchStepBar(group)?.let { StepBar(it, theme) }
+                    if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
+                    cur.ci?.let { ci ->
+                        Text(batchCiText(ci), style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted))
+                    }
+                    GithubLinks.batch(cur).takeIf { it.isNotEmpty() }?.let { GithubLinkList(it, "landing:github-list") }
+                    val split = LandingCards.split(cur)
+                    if (split.isEmpty()) {
+                        LandingCards.members(c, cur).forEach { LandingTaskCard(model, it) }
+                    } else {
+                        split.forEach { s ->
+                            Text(s.label, style = theme.small(FontWeight.SemiBold, if (s.label == "Parked") theme.attention else theme.muted),
+                                modifier = Modifier.testTag("landing:split:${c.project}:${s.label}"))
+                            s.tasks.forEach { t ->
+                                val standing = cur.members.firstOrNull { it.task == t }?.standing.orEmpty()
+                                val i = LandingCards.item(c, t)
+                                LandingTaskCard(model, if (standing.isNotEmpty()) i.copy(standing = standing) else i)
+                            }
                         }
                     }
+                    Pill("Batch view", modifier = Modifier.testTag("landing:batch:${c.project}")) { model.go(LandingCards.batchRoute(cur.id)) }
                 }
-                Pill("Batch view", modifier = Modifier.testTag("landing:batch:${c.project}")) { model.go(LandingCards.batchRoute(cur.id)) }
             } else {
                 Text("No batch is running.", style = theme.body(color = theme.muted))
             }

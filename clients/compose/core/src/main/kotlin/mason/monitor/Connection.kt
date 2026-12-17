@@ -77,7 +77,10 @@ class MonitorConnection(
                 else ui.execute { model.disconnected() }
             }
             if (!running) break
-            Thread.sleep((policy.nextPauseSeconds() * 1000).toLong().coerceAtLeast(1))
+            var pauseMs = (policy.nextPauseSeconds() * 1000).toLong().coerceAtLeast(1)
+            // A planned restart: try once right when the daemon is due back.
+            model.restartRetryWaitMs(System.currentTimeMillis())?.let { if (it < pauseMs) pauseMs = it.coerceAtLeast(1) }
+            Thread.sleep(pauseMs)
         }
     }
 
@@ -178,7 +181,10 @@ class MonitorConnection(
         // The sidebar's Releases block needs the releases (of the selected project, or of all) on every page: its row
         // is the way onto the Releases page, so asking only from that page left it unreachable.
         if (ViewKind.RELEASES !in views) views += ViewKind.RELEASES
-        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, task = task, release = release, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L, downloads_by = model.downloadsBy, downloads_other = model.downloadsOther, timeline_span_ms = if (model.page == Page.Timeline) model.timelineSpanMs else 0L))
+        // The pause dialog asks for what it would cover, for its one project, only while it is open.
+        val pause = model.testingPauseAsk
+        if (pause != null) views += ViewKind.TESTING_PAUSE_OPTIONS
+        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, projects = if (pause != null && model.project.isEmpty()) listOf(pause.project) else emptyList(), task = task, release = release, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L, downloads_by = model.downloadsBy, downloads_other = model.downloadsOther, timeline_span_ms = if (model.page == Page.Timeline) model.timelineSpanMs else 0L, graph_layout = if (model.page == Page.Graph) model.graphLayout.wire else ""))
     }
     }
 

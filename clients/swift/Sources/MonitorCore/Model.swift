@@ -51,6 +51,7 @@ public final class MonitorModel {
             sidebarRevision &+= 1
             updateLinkSidebar(sidebar)
             searchIndex = nil
+            resting.rebuild(from: sidebar)
         }
     }
     /// Bumped on every new sidebar, so derived layouts know when to be rebuilt.
@@ -117,6 +118,8 @@ public final class MonitorModel {
     public var settings: SettingsSnapshot?
     public var notifySettings: NotifySettings?
     public var settingsNotice: String?
+    /// Counts the answers to settings saves, so a control showing a pending number can drop it when its save is refused.
+    public var settingsAnswers = 0
     /// The release settings sheet (the gear on a configured project, #1703) is showing.
     public var releaseSettingsOpen = false
     /// The preview of the trigger change the sheet asked for (a unified diff), and the daemon's
@@ -156,9 +159,14 @@ public final class MonitorModel {
     /// A task's cells as its last sidebar view drew them, without reading the live entry (so a
     /// view that calls this is not redrawn by a progress message).
     public func restingCells(task id: UInt64) -> [ProgressCell] {
-        for sec in sidebar?.sections ?? [] { if let r = sec.rows.first(where: { $0.id == id }) { return r.progress } }
-        return []
+        resting.entry(id).cells
     }
+    /// The resting cells of one task as an observable of its own: a card that reads it is redrawn
+    /// only when this task's cells change, not on every sidebar push.
+    public func restingEntry(task id: UInt64) -> RestingCells { resting.entry(id) }
+    /// How many times the by-task dictionary was rebuilt (once per sidebar assignment).
+    public var restingRebuilds: Int { resting.rebuilds }
+    let resting = RestingStore()
     public var lastSeq: UInt64 {
         get { live.lastSeq }
         set { live.lastSeq = newValue }
@@ -321,6 +329,11 @@ public final class MonitorModel {
     public var notificationDetailKey: String?
     /// The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm).
     public var landNowAsk: LandNowTarget?
+    /// The Testing pause dialog (#2815); nil when closed. Its options come from `TESTING_PAUSE_OPTIONS`.
+    public var testingPauseAsk: TestingPauseDialog?
+    public var testingPauseOptions: Mason_V1_TestingPauseOptionsView?
+    /// The project whose End the testing pause the owner pressed and has not confirmed.
+    public var endTestingPauseAsk: String?
     /// The Close window the owner pressed and has not yet confirmed.
     public var closeWindowAsk: CloseWindowAsk?
     /// The Release now dialog and the release-plan picker (#1701); nil when closed.
@@ -468,6 +481,10 @@ public final class MonitorModel {
     public let announcer: Announcer
     /// The connection has been down long enough to call the daemon down: a banner, muted or not.
     public private(set) var daemonDown = false
+    /// masond said it is restarting on purpose (task 2987); nil otherwise.
+    public private(set) var restarting: RestartNotice?
+    /// The monitor's clock as of the last `pulse`, which the restart countdown reads.
+    public private(set) var clock = Date()
     /// This monitor's name when it asks to speak; one per launch.
     public let clientId = UUID().uuidString
     /// The selected project filter ("" is all projects). Everything the daemon computes for a
@@ -601,6 +618,7 @@ public final class MonitorModel {
         announcer = Announcer(sink: SilentSink(), isMuted: { box.value }, preferences: preferences)
         muteBox = box
         box.value = muted
+        announcer.onSpokenChange = { [weak self] in self?.announcerSettingsChanged() }
     }
 
     /// Lets the announcer read `muted` without holding the model.
@@ -610,6 +628,7 @@ public final class MonitorModel {
     /// a claim to speak, whose answer carries what the daemon wants said.
     public func pulse(now: Date = Date()) {
         muteBox.value = muted
+        if clock != now { clock = now }
         announcer.check(now: now)
         expireUnanswered(now: now)
         if daemonDown != announcer.daemonDown { daemonDown = announcer.daemonDown }
@@ -811,6 +830,21 @@ public final class MonitorModel {
     public func setExpanded(_ state: String, _ open: Bool) {
         overrides[state] = open
         prefs.setBool(open, for: Keys.section(state))
+    }
+
+    // MARK: home stage lists
+
+    static func homeSectionKey(_ state: String) -> String { "home.section.\(state).expanded" }
+
+    /// Whether Home's list for this stage shows its cards (kept apart from the sidebar's fold).
+    public func isHomeSectionExpanded(_ state: String) -> Bool {
+        _ = prefsRevision
+        return prefs.bool(Self.homeSectionKey(state)) ?? true
+    }
+
+    public func setHomeSectionExpanded(_ state: String, _ open: Bool) {
+        prefs.setBool(open, for: Self.homeSectionKey(state))
+        prefsRevision &+= 1
     }
 
     // MARK: paused banners
@@ -1955,7 +1989,11 @@ public final class MonitorModel {
         }
         flushProgress()
         switch m.body {
+        case .restarting(let r)?:
+            noteRestarting(r)
         case .welcome(let w)?:
+            // Serving again: a restart announced before is over.
+            clearRestarting()
             if !connected { connected = true }
             if reconnecting { reconnecting = false }
             if refusedStatus != nil { refusedStatus = nil }
@@ -2075,6 +2113,7 @@ public final class MonitorModel {
         case .landing(let x)?: if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
         case .timeline(let x)?: if timeline != x { timeline = x }
+        case .testingPauseOptions(let x)?: noteTestingPauseOptions(x)
         case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
         case .releases(let x)?: if releases != x { releases = x }
         case .downloads(let x)?:
@@ -2168,6 +2207,7 @@ public final class MonitorModel {
         if r.id == "review", r.ok { reviewSettings = ReviewSettings(json: r.json) }
         if r.id == "review-save" {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error
+            settingsAnswers += 1
             // The answer is the review as it stands now; a refusal puts the controls back.
             if r.ok { reviewSettings = ReviewSettings(json: r.json) } else { raw("GET", "/review", id: "review") }
         }
@@ -2199,6 +2239,7 @@ public final class MonitorModel {
         }
         if ["settings-save", "notify-save", "notify-test", "schedule-run"].contains(r.id) {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error
+            settingsAnswers += 1
             if r.ok, r.id == "settings-save" || r.id == "notify-save" { loadSettings() }
         }
     }
@@ -2215,6 +2256,35 @@ public final class MonitorModel {
         if refusedStatus != status { refusedStatus = status }
         markPendingNotSent()
         announcer.connectionRestored()
+    }
+
+    /// masond announced a planned restart: remember when it is due back, and hold off the
+    /// daemon-down state and its speech until that time plus a margin has passed.
+    public func noteRestarting(_ r: Mason_V1_Restarting, now: Date = Date()) {
+        let n = RestartNotice(reason: r.reason, to: r.to, planned: TimeInterval(max(r.plannedDowntimeMs, 0)) / 1000, at: now)
+        restarting = n
+        announcer.holdDaemonDown(until: n.graceEnds, what: n.afterWhat)
+    }
+
+    /// A daemon is serving again (or the restart never happened): nothing is awaited.
+    public func clearRestarting() {
+        if restarting != nil { restarting = nil }
+        announcer.holdDaemonDown(until: nil, what: "")
+    }
+
+    /// How long until the one try right when the daemon is due back; nil when none is pending.
+    public func restartRetryWait(now: Date) -> TimeInterval? {
+        guard let n = restarting, !connected else { return nil }
+        let wait = n.expectedBack.timeIntervalSince(now)
+        return wait > 0 ? wait : nil
+    }
+
+    /// The connection banner's line while a planned restart is awaited, or nil.
+    public func restartBannerText(now: Date) -> String? {
+        guard let n = restarting, !connected, now < n.graceEnds else { return nil }
+        let what = n.what
+        let left = Int(n.expectedBack.timeIntervalSince(now).rounded(.up))
+        return left > 0 ? "\(what) — back in ~\(left) s" : "\(what) — taking longer than expected"
     }
 
     public func disconnected(now: Date = Date()) {
@@ -2449,3 +2519,35 @@ public struct SSHKeyList: Equatable, Sendable {
 }
 
 final class MuteBox { var value = false }
+
+/// masond's announcement that it is restarting on purpose, as the monitor keeps it.
+public struct RestartNotice: Equatable, Sendable {
+    /// `update`, `restart` or `stop`.
+    public var reason: String
+    /// The new build's hash for an update; may be empty.
+    public var to: String
+    public var received: Date
+    public var planned: TimeInterval
+
+    public init(reason: String, to: String, planned: TimeInterval, at: Date) {
+        self.reason = reason
+        self.to = to
+        self.planned = planned
+        self.received = at
+    }
+
+    /// When the daemon is due back, by this monitor's clock (the daemon's may differ).
+    public var expectedBack: Date { received.addingTimeInterval(planned) }
+    /// The margin after the due time: half the planned downtime, at least 15 s.
+    public var grace: TimeInterval { max(15, planned / 2) }
+    public var graceEnds: Date { expectedBack.addingTimeInterval(grace) }
+
+    /// "masond restarting (update to 1a2b3c4)".
+    public var what: String {
+        guard reason == "update" else { return "masond restarting" }
+        return to.isEmpty ? "masond restarting (update)" : "masond restarting (update to \(String(to.prefix(7))))"
+    }
+
+    /// "did not come back after the update" (or "the restart").
+    public var afterWhat: String { "did not come back after the \(reason == "update" ? "update" : "restart")" }
+}

@@ -30,8 +30,12 @@ import mason.v1.SidebarSection
 import mason.v1.SidebarView
 import mason.v1.TaskRow
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.doubleClick
 import mason.v1.GraphNode
+import mason.v1.GraphGroup
+import mason.v1.GraphBand
 import mason.v1.GraphZone
 import mason.v1.TaskGraphView
 import androidx.compose.ui.unit.dp
@@ -318,5 +322,131 @@ class TaskGraphPageTest {
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!, model = model) { model.go(Page.Task(it)) } } }
         onAllNodesWithTag("graph:zone")[1].performMouseInput { click() }
         assertEquals(Page.Home, model.page)
+    }
+
+    // Task #2983: the pinned layers drawn at the scroll offsets the page would give them.
+    private fun bandedView() = view().copy(
+        bands = listOf(mason.v1.GraphBand(priority = "high", first_lane = 0, count = 4), mason.v1.GraphBand(priority = "low", first_lane = 1, count = 1)),
+    )
+
+    private fun androidx.compose.ui.test.ComposeUiTest.pinned(
+        v: TaskGraphView, vertical: Boolean, scrollX: Double, scrollY: Double, size: TaskCardSize = TaskCardSize.S,
+    ): Float {
+        var density = 1f
+        setContent {
+            density = LocalDensity.current.density
+            CompositionLocalProvider(LocalTheme provides theme) {
+                Box(Modifier.size(360.dp, 260.dp)) { TaskGraphPinnedLayers(v, scrollX, scrollY, size, vertical) }
+            }
+        }
+        return density
+    }
+
+    private fun androidx.compose.ui.test.ComposeUiTest.bounds(tag: String) = onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
+
+    @Test fun pinnedHeadingColumnStaysAtTheLeftWhenScrolledSideways() = runComposeUiTest {
+        val d = pinned(view(), true, 500.0, 20.0)
+        val r = TaskGraphGeometry.of(view(), 1.0, true).zoneRect(1, 2)
+        val b = bounds("graph:zone:1")
+        assertEquals(r.minX.toFloat() * d, b.left, 1f)
+        // It follows the vertical scroll.
+        assertEquals((r.minY - 20.0).toFloat() * d, b.top, 1f)
+    }
+
+    @Test fun pinnedHeadingRowStaysAtTheTopWhenScrolledDown() = runComposeUiTest {
+        val d = pinned(view(), false, 60.0, 400.0)
+        val r = TaskGraphGeometry.of(view(), 1.0, false).zoneRect(1, 2)
+        val b = bounds("graph:zone:1")
+        assertEquals(r.minY.toFloat() * d, b.top, 1f)
+        // It follows the sideways scroll.
+        assertEquals((r.minX - 60.0).toFloat() * d, b.left, 1f)
+    }
+
+    @Test fun miniGraphKeepsItsHeadingRowWhenScrolledSideways() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view().copy(nodes = view().nodes + (6..40).map { GraphNode(id = it.toLong(), key = "#$it", slot = it, lane = 0, status = "running") })
+        var density = 1f
+        setContent {
+            density = LocalDensity.current.density
+            CompositionLocalProvider(LocalTheme provides theme) { Box(Modifier.width(300.dp)) { MiniTaskGraph(model) } }
+        }
+        val strip = bounds("home:graph-strip")
+        onNodeWithTag("home:graph-strip").performTouchInput { swipeLeft() }
+        waitForIdle()
+        // The heading row is a pinned layer: it is still at the top of the strip, over the full width.
+        val row = bounds("graph:pinned-headings")
+        assertEquals(strip.top, row.top, 1f)
+        assertEquals(strip.left, row.left, 1f)
+        assertEquals(strip.width, row.width, 1f)
+    }
+
+    @Test fun pinnedBandLabelRowStaysAtTheTopWhenScrolledDown() = runComposeUiTest {
+        val d = pinned(bandedView(), true, 60.0, 300.0)
+        val g = TaskGraphGeometry.of(bandedView(), 1.0, true)
+        val r = g.bandLabelRect(bandedView().bands[1])
+        val b = bounds("graph:band:low")
+        assertEquals(r.minY.toFloat() * d, b.top, 1f)
+        // It follows the sideways scroll.
+        assertEquals((r.minX - 60.0).toFloat() * d, b.left, 1f)
+    }
+
+    @Test fun pinnedBandLabelColumnStaysAtTheLeftWhenScrolledSideways() = runComposeUiTest {
+        val d = pinned(bandedView(), false, 400.0, 30.0)
+        val g = TaskGraphGeometry.of(bandedView(), 1.0, false)
+        val r = g.bandLabelRect(bandedView().bands[1])
+        val b = bounds("graph:band:low")
+        assertEquals(r.minX.toFloat() * d, b.left, 1f)
+        // It follows the vertical scroll.
+        assertEquals((r.minY - 30.0).toFloat() * d, b.top, 1f)
+    }
+
+    private fun boardView() = TaskGraphView(
+        nodes = listOf(node(1, 0, 0, "running"), node(2, 1, 1, "waiting"), node(3, 0, 2, "done")),
+        zones = listOf(GraphZone("Queued", 0, 1, 3, "queued")),
+        groups = listOf(
+            GraphGroup(label = "#1 · 2", first_lane = 0, last_lane = 1, count = 2, kind = "cluster"),
+            GraphGroup(label = "mason", first_lane = 2, last_lane = 2, count = 1, kind = "pool"),
+        ),
+        layout = "board",
+    )
+
+    @Test fun aBoardViewShowsGroupLabelsAndNoBandLabels() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = boardView()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        onNodeWithTag("graph:group:0").assertTextEquals("#1 · 2")
+        onNodeWithTag("graph:group:1").assertTextEquals("No dependencies · mason")
+        assertEquals(0, onAllNodesWithTag("graph:band:normal").fetchSemanticsNodes().size)
+    }
+
+    @Test fun aTimelineViewShowsBandLabelsAndNoGroupLabels() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = view().copy(bands = listOf(GraphBand(priority = "normal", first_lane = 0, last_lane = 1, count = 5)))
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        onNodeWithTag("graph:band:normal").assertExists()
+        assertEquals(0, onAllNodesWithTag("graph:group:0").fetchSemanticsNodes().size)
+    }
+
+    @Test fun thePickerChangesTheSubscriptionsGraphLayoutOnlyOnThePage() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = boardView()
+        model.go(Page.Graph)
+        val sent = mutableListOf<mason.v1.ClientMessage>()
+        model.subscribe = { sent += MonitorConnection.subscribeMessage(model) }
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
+        assertEquals("auto", MonitorConnection.subscribeMessage(model).subscribe!!.graph_layout)
+        onNodeWithTag("graph:layout").performClick()
+        onNodeWithTag("graph:layout:board").performClick()
+        assertEquals("board", sent.last().subscribe!!.graph_layout)
+        assertEquals(GraphLayoutChoice.Board, model.graphLayout)
+        model.go(Page.Home)
+        assertEquals("", MonitorConnection.subscribeMessage(model).subscribe!!.graph_layout)
+    }
+
+    @Test fun theMiniGraphHasNoPicker() = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = boardView()
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.width(600.dp)) { MiniTaskGraph(model) } } }
+        assertEquals(0, onAllNodesWithTag("graph:layout").fetchSemanticsNodes().size)
     }
 }

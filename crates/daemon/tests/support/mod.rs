@@ -27,8 +27,32 @@ use std::time::{Duration, Instant};
 /// a stale binary would silently test old behaviour.
 pub fn bin(package: &str, name: &str) -> PathBuf {
     static BUILT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    // The coverage job builds every binary once, instrumented, and names where they are: a
+    // nested build here would compile an uninstrumented copy whose counters reach no profile.
+    // A binary the job did not build (no test of its package needs it) is built as usual.
+    if let Some(dir) = std::env::var_os("MASON_COVMAP_BINS") {
+        let exe = PathBuf::from(dir).join(name);
+        if exe.exists() {
+            return exe;
+        }
+    }
+    // A sharded run's build job shipped the binaries (`scripts/test-shard.py --prebuilt`) and
+    // names where they are: a nested build here would recompile the workspace per shard.
+    if let Some(dir) = std::env::var_os("MASON_PREBUILT_BINS") {
+        let exe = PathBuf::from(dir).join(name);
+        if exe.exists() {
+            return exe;
+        }
+    }
     let exe = std::env::current_exe().unwrap();
     let target = exe.parent().unwrap().parent().unwrap();
+    // The suite's build step built every helper (#2891): use it, run no nested cargo.
+    let flagged = std::env::var_os("MASON_TEST_HELPERS_BUILT").is_some();
+    match helper_path(target, name, flagged) {
+        Ok(Some(path)) => return path,
+        Ok(None) => {}
+        Err(e) => panic!("{e}"),
+    }
     let mut built = BUILT.lock().unwrap();
     if !built.iter().any(|b| b == name) {
         let started = Instant::now();
@@ -39,22 +63,77 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
         // suite's: a narrowed run (`-p mason-daemon --test it`) then finds no `mason` at all,
         // or a stale one left in a restored cache.
         let target_root = target.parent().unwrap();
-        let ok = std::process::Command::new(cargo)
-            .args(bin_build_args(package, name))
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.args(bin_build_args(package, name))
             .arg("--target-dir")
-            .arg(target_root)
-            // The suite's runner gives this process RUSTC_BOOTSTRAP=1 for `--report-time`
-            // (s634); build scripts rerun when it changes, so a build that kept it would
-            // recompile the workspace the suite's build just compiled without it.
-            .env_remove("RUSTC_BOOTSTRAP")
-            .status()
-            .unwrap()
-            .success();
+            .arg(target_root);
+        // The suite's runner gives this process RUSTC_BOOTSTRAP=1 (s634) and cargo gives it
+        // CARGO_MANIFEST_DIR, CARGO_PKG_*; build scripts (`ring`'s) rerun when those change,
+        // so a build that kept them would recompile the workspace the suite's build compiled.
+        strip_nested_cargo_env(&mut cmd);
+        let ok = cmd.status().unwrap().success();
         assert!(ok, "could not build {name}");
         built.push(name.to_string());
         report_phase(&format!("bin:{name}"), started.elapsed().as_millis());
     }
     target.join(name)
+}
+
+/// Where a helper binary is when the suite's build step built it (`built`): the file under the
+/// profile's `target`, or an error naming that step when it is missing. `Ok(None)` when it was not
+/// built by the suite (a test run by hand): the caller builds it.
+pub fn helper_path(target: &Path, name: &str, built: bool) -> Result<Option<PathBuf>, String> {
+    if !built {
+        return Ok(None);
+    }
+    let path = target.join(name);
+    if path.exists() {
+        Ok(Some(path))
+    } else {
+        Err(format!(
+            "{} is missing: the helper binaries are built by the suite's build step; run \
+             `scripts/build-test-helpers.sh`",
+            path.display()
+        ))
+    }
+}
+
+/// The variables to drop from a nested `cargo`, given the names of the current environment.
+/// Cargo and `scripts/test-shard.py` set these for a test binary; `ring`'s build script declares
+/// `rerun-if-env-changed` for `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, so a nested build that
+/// kept them reruns it and rebuilds rustls and everything above it. `CARGO`, `CARGO_HOME`,
+/// `CARGO_TARGET_DIR`, `CARGO_BUILD_*` and the like are kept: the nested build needs them.
+/// A copy lives in `crates/adapters/tests/common/mod.rs`; keep the two in step.
+pub fn nested_cargo_env_removals<I, S>(names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    names
+        .into_iter()
+        .map(|n| n.as_ref().to_string())
+        .filter(|n| {
+            matches!(
+                n.as_str(),
+                "CARGO_MANIFEST_DIR"
+                    | "CARGO_MANIFEST_PATH"
+                    | "CARGO_CRATE_NAME"
+                    | "CARGO_PRIMARY_PACKAGE"
+                    | "CARGO_TARGET_TMPDIR"
+                    | "RUSTC_BOOTSTRAP"
+            ) || n.starts_with("CARGO_PKG_")
+                || n.starts_with("CARGO_BIN_")
+        })
+        .collect()
+}
+
+/// Remove from `cmd` every variable of this process that a nested cargo must not inherit.
+pub fn strip_nested_cargo_env(cmd: &mut std::process::Command) {
+    for name in
+        nested_cargo_env_removals(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()))
+    {
+        cmd.env_remove(name);
+    }
 }
 
 /// The `cargo` arguments that build `name` of `package` for [`bin`]. A daemon binary is built
@@ -704,6 +783,9 @@ impl Scratch {
         // (s1576). A short one keeps the retries and drops the clock; tests about the backoff
         // set their own.
         c.network_backoff = vec![Duration::from_millis(TEST_NETWORK_BACKOFF_MS); 3];
+        // A batch held for want of a network looks again after this long (15 s in production);
+        // tests that hold one would wait it out (#2890).
+        c.network_probe = Duration::from_millis(200);
         c
     }
 
@@ -1249,10 +1331,54 @@ impl Drop for Masond {
         let pid = self.child.id();
         DAEMONS.with(|d| d.borrow_mut().retain(|p| *p != pid));
         forget_daemon(pid);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if std::env::var_os("MASON_COVMAP").is_some() {
+            // The coverage job: let the daemon exit so it writes its profile.
+            stop_child(&mut self.child, STOP_POLLS, &mut || {
+                std::thread::sleep(Duration::from_millis(10))
+            });
+        } else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
         kill_hosts(&self.data_dir);
     }
+}
+
+/// How many times [`stop_child`] looks for the child's exit before it kills it.
+pub const STOP_POLLS: u32 = 500;
+
+/// How [`stop_child`] ended the child.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stop {
+    Exited,
+    Killed,
+}
+
+/// SIGTERM, then up to `polls` looks (`tick` between them) for the exit, then SIGKILL.
+#[cfg(unix)]
+pub fn stop_child(child: &mut Child, polls: u32, tick: &mut dyn FnMut()) -> Stop {
+    #[cfg(unix)]
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    for _ in 0..polls {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Stop::Exited;
+        }
+        tick();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Stop::Killed
+}
+
+/// Windows has no SIGTERM: the child is killed at once.
+#[cfg(not(unix))]
+pub fn stop_child(child: &mut Child, _polls: u32, _tick: &mut dyn FnMut()) -> Stop {
+    let _ = child.kill();
+    let _ = child.wait();
+    Stop::Killed
 }
 
 /// Step hosts outlive the daemon by design; tests must not leak them.
@@ -1361,7 +1487,9 @@ impl Scratch {
             if let Ok(Some(st)) = m.child.try_wait() {
                 panic!("masond exited early: {st}");
             }
-            self.mason(&["status", "--json"]).status.success()
+            self.mason_within(&["status", "--json"], Duration::from_secs(20))
+                .map(|o| o.status.success())
+                .unwrap_or(false)
         });
     }
 
@@ -1372,6 +1500,15 @@ impl Scratch {
             .args(["--config-dir", &self.config_dir.display().to_string()])
             .args(args);
         c
+    }
+
+    /// Like `mason`, with extra environment applied after the defaults of `mason_cmd`.
+    pub fn mason_with_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let mut c = self.mason_cmd(args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().expect("mason runs")
     }
 
     pub fn mason(&self, args: &[&str]) -> Output {
@@ -1420,7 +1557,12 @@ impl Scratch {
 
     pub fn wait_task(&self, id: u64, state: &str, secs: u64) {
         wait_for(&format!("task {id} to be {state}"), secs, || {
-            let o = self.mason(&["task", "show", &id.to_string(), "--json"]);
+            let Ok(o) = self.mason_within(
+                &["task", "show", &id.to_string(), "--json"],
+                Duration::from_secs(20),
+            ) else {
+                return false; // one slow call is "not yet"
+            };
             if !o.status.success() {
                 return false; // the daemon may be down or restarting
             }

@@ -15,6 +15,10 @@ object TaskCardGrid {
     /** The preference view of a stage page ("section.queued"). */
     fun sectionView(name: String): String = "section.$name"
     const val LANDED_VIEW = "landed"
+
+    /** The preference view of one of Home's stage lists ("home.developing"). */
+    fun homeView(state: String): String = "home.$state"
+    val HOME_DEFAULT = TaskCardSize.S
     val SECTION_DEFAULT = TaskCardSize.M
     val LANDED_DEFAULT = TaskCardSize.S
 

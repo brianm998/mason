@@ -291,6 +291,30 @@ impl CoverageMap {
         self.tests_where(bin, |e| e.reads.binary_search(&id).is_ok())
     }
 
+    /// The tests of `bin` that started a binary of any package in `pkgs` (`exec:<pkg>/<bin>`
+    /// reads).
+    pub fn tests_executing<'a>(
+        &'a self,
+        bin: &'a str,
+        pkgs: &BTreeSet<&str>,
+    ) -> BTreeSet<&'a str> {
+        let ids: BTreeSet<u32> = self
+            .syms
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.strip_prefix("exec:")
+                    .and_then(|r| r.split_once('/'))
+                    .is_some_and(|(p, _)| pkgs.contains(p))
+            })
+            .map(|(i, _)| i as u32)
+            .collect();
+        if ids.is_empty() {
+            return BTreeSet::new();
+        }
+        self.tests_where(bin, |e| e.reads.iter().any(|r| ids.contains(r)))
+    }
+
     /// Rust source files that most of `bin`'s tests open: shared setup (a harness, a spawned
     /// daemon, a fixture copy) reads them, not the tests' own bodies. More than half of at least
     /// [`AMBIENT_MIN_TESTS`] tests. A change to one is judged by its changed functions and
@@ -948,6 +972,71 @@ pub fn executables(json_lines: &str) -> Vec<Exe> {
         .collect()
 }
 
+/// The pid prefix of a strace line (`1234 call(` or `[pid 1234] call(`) and the rest of the line.
+fn strace_pid(line: &str) -> (Option<u32>, &str) {
+    let t = line.trim_start();
+    if let Some(r) = t.strip_prefix("[pid") {
+        if let Some((n, rest)) = r.split_once(']') {
+            if let Ok(p) = n.trim().parse() {
+                return (Some(p), rest.trim_start());
+            }
+        }
+    }
+    if let Some((n, rest)) = t.split_once(' ') {
+        if let Ok(p) = n.parse() {
+            return (Some(p), rest);
+        }
+    }
+    (None, t)
+}
+
+/// The pids of build tools (`cargo`, `rustc`, `rustdoc`, `cc`, `ld`, `rust-lld`, `clang`) a test
+/// started, with all their descendants, from `strace -f -e trace=file,process` output. Their
+/// reads are the build's, not the test's. `git` is not listed: a test that runs it in the
+/// checkout reads tracked files through it.
+pub fn ignored_pids(out: &str) -> BTreeSet<u32> {
+    let mut roots = BTreeSet::new();
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for line in out.lines() {
+        let (Some(pid), rest) = strace_pid(line) else {
+            continue;
+        };
+        if let Some(args) = rest.strip_prefix("execve(\"") {
+            let Some(end) = args.find('"') else { continue };
+            let name = args[..end].rsplit('/').next().unwrap_or("");
+            if matches!(
+                name,
+                "cargo" | "rustc" | "rustdoc" | "cc" | "ld" | "rust-lld" | "clang"
+            ) {
+                roots.insert(pid);
+            }
+        } else if rest.contains("clone") || rest.contains("fork") {
+            let Some(at) = rest.rfind(") = ") else {
+                continue;
+            };
+            let num: String = rest[at + 4..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(child) = num.parse::<u32>() {
+                if child > 0 {
+                    children.entry(pid).or_default().push(child);
+                }
+            }
+        }
+    }
+    let mut all = roots.clone();
+    let mut todo: Vec<u32> = roots.into_iter().collect();
+    while let Some(p) = todo.pop() {
+        for c in children.get(&p).into_iter().flatten() {
+            if all.insert(*c) {
+                todo.push(*c);
+            }
+        }
+    }
+    all
+}
+
 /// The tracked paths a test opened, from `strace -f -e trace=file` output. A path under `root`
 /// (or relative, taken from `cwd`) that is tracked is kept as it is; a directory that holds
 /// tracked files, with a trailing slash. Calls that failed count: a test that looks for a file
@@ -958,9 +1047,15 @@ pub fn reads_from_strace(
     cwd: &Path,
     tracked: &BTreeSet<String>,
     dirs: &BTreeSet<String>,
+    ignored: &BTreeSet<u32>,
 ) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for line in out.lines() {
+        if let Some(pid) = strace_pid(line).0 {
+            if ignored.contains(&pid) {
+                continue;
+            }
+        }
         let Some(open) = line.find('(') else { continue };
         let head = line[..open].trim();
         let call = head.rsplit(' ').next().unwrap_or(head);
@@ -1018,6 +1113,34 @@ pub fn reads_from_strace(
             found.insert(rel);
         } else if dirs.contains(&rel) {
             found.insert(format!("{rel}/"));
+        }
+    }
+    found
+}
+
+/// The workspace binaries a test started, from `strace -f -e trace=file` output: an `execve`
+/// of a path in `exes` (canonical executable path to `package/bin`) is kept as
+/// `exec:<package>/<bin>`. A failed call counts, as it does for opens.
+pub fn execs_from_strace(out: &str, exes: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for line in out.lines() {
+        let Some(open) = line.find("execve(") else {
+            continue;
+        };
+        if line[..open].contains('"') {
+            continue;
+        }
+        let args = &line[open + "execve(".len()..];
+        let Some(rest) = args.strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = rest.find('"') else { continue };
+        let path = &rest[..end];
+        let key = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string());
+        if let Some(name) = exes.get(&key).or_else(|| exes.get(path)) {
+            found.insert(format!("exec:{name}"));
         }
     }
     found
@@ -1377,6 +1500,28 @@ struct Built {
 
 /// Build with coverage and run every test of every binary, several at once and each alone; merge
 /// each test's profiles and read the functions it ran. Stops early (`go_on`) with a partial map.
+/// `changed` with an `exec:<pkg>/<bin>` token for every binary of a package that is, or depends
+/// on, a package with a changed source file: a test that started it does not carry over.
+pub fn with_changed_execs(changed: &BTreeSet<String>, pkgs: &[Pkg]) -> BTreeSet<String> {
+    let mut out = changed.clone();
+    for path in changed {
+        let Some(p) = crate::affected::owner(pkgs, path) else {
+            continue;
+        };
+        let rel = &path[p.dir.len() + 1..];
+        if !(rel.starts_with("src/") || rel == "build.rs") {
+            continue;
+        }
+        let fam = crate::affected::family(pkgs, &p.name);
+        for q in pkgs.iter().filter(|q| fam.contains(q.name.as_str())) {
+            for b in &q.bins {
+                out.insert(format!("exec:{}/{b}", q.name));
+            }
+        }
+    }
+    out
+}
+
 pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     let (profdata, cov) = llvm_tools().ok_or(JobError::NoLlvmTools)?;
     // The profiles carry the paths the compiler saw: use the canonical root throughout.
@@ -1410,6 +1555,24 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         .iter()
         .filter(|e| !e.is_test && e.kind == "bin")
         .collect();
+    // Executable path to `package/bin`, for the `exec:` reads, and the directory they sit in.
+    let mut exec_names: BTreeMap<String, String> = BTreeMap::new();
+    for e in &spawned {
+        let dir = Path::new(&e.manifest_dir)
+            .strip_prefix(&root)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(p) = pkgs.iter().find(|p| p.dir == dir) {
+            let canon = std::fs::canonicalize(&e.path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| e.path.clone());
+            exec_names.insert(canon, format!("{}/{}", p.name, e.name));
+        }
+    }
+    let bins_dir = spawned
+        .first()
+        .and_then(|e| Path::new(&e.path).parent())
+        .map(|d| d.to_string_lossy().into_owned());
     let mut bins: Vec<Built> = vec![];
     for e in exes.iter().filter(|e| {
         e.is_test
@@ -1516,11 +1679,12 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     let cur = Current::new(&read);
     // Entries the prior map still answers for are not run again (only shard 1 writes them).
     let listed: BTreeSet<String> = all.iter().cloned().collect();
+    let changed_x = with_changed_execs(j.changed, &pkgs);
     let carried = match j.prior {
-        Some(p) if j.shard.0 <= 1 => carry(&mut map, p, &listed, j.changed, &cur),
+        Some(p) if j.shard.0 <= 1 => carry(&mut map, p, &listed, &changed_x, &cur),
         Some(p) => {
             let mut scratch = CoverageMap::default();
-            carry(&mut scratch, p, &listed, j.changed, &cur)
+            carry(&mut scratch, p, &listed, &changed_x, &cur)
         }
         None => BTreeSet::new(),
     };
@@ -1546,7 +1710,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         // The run's own status does not matter: a red test still leaves its profile.
         let mut c = if strace {
             let mut c = Command::new("strace");
-            c.args(["-f", "-qq", "-s", "4096", "-e", "trace=file", "-o"])
+            c.args(["-f", "-qq", "-s", "4096", "-e", "trace=file,process", "-o"])
                 .arg(dir.join("strace.txt"))
                 .arg("--")
                 .arg(exe);
@@ -1554,9 +1718,17 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         } else {
             Command::new(exe)
         };
+        if let Some(d) = &bins_dir {
+            c.env("MASON_COVMAP_BINS", d);
+        }
         c.args([name, "--exact"])
             .current_dir(cwd)
             .env("LLVM_PROFILE_FILE", dir.join("p-%p-%m.profraw"))
+            // Helper binaries come from this job's instrumented build, and a spawned daemon is
+            // stopped so that it writes its profile (tests/support/mod.rs).
+            .env("RUSTFLAGS", flags)
+            .env("CARGO_TARGET_DIR", j.target_dir)
+            .env("MASON_COVMAP", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -1571,7 +1743,11 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         }
         let reads = if strace {
             std::fs::read_to_string(dir.join("strace.txt"))
-                .map(|t| reads_from_strace(&t, &root, cwd, &tracked, &dirs))
+                .map(|t| {
+                    let mut r = reads_from_strace(&t, &root, cwd, &tracked, &dirs, &ignored_pids(&t));
+                    r.extend(execs_from_strace(&t, &exec_names));
+                    r
+                })
                 .unwrap_or_default()
         } else {
             BTreeSet::new()
@@ -2008,11 +2184,13 @@ pub fn make_remote(
     use crate::remote as rm;
     // `pass` already decided a run is due (staleness included): only the other causes are
     // checked again here, and a stale-entry run is let through once the map is past the floor.
-    if !due(want.old, want.now_secs, want.changed_src, want.forced, true) {
+    let spec = rm::with_site_env(covmap_spec(want, project, limit, "ubuntu-latest"), site);
+    // A run an earlier daemon left going is collected whether or not a new one is due.
+    let out_already = rm::live_run_ids(log_dir, &spec.id).contains(&spec.id);
+    if !out_already && !due(want.old, want.now_secs, want.changed_src, want.forced, true) {
         return Ok(None);
     }
     clear_results(&site.cwd);
-    let spec = rm::with_site_env(covmap_spec(want, project, limit, "ubuntu-latest"), site);
     let out = match rm::execute_sharded(
         site,
         &spec,
@@ -2023,6 +2201,10 @@ pub fn make_remote(
         Ok(o) => o,
         Err(rm::Fail::Environmental(e)) | Err(rm::Fail::Error(e)) => return Err(e),
     };
+    // The daemon stopped and the run goes on: the next start collects it. Not a failure.
+    if matches!(out, rm::Outcome::Stopped(rm::StopWhy::Detached)) {
+        return Ok(None);
+    }
     read_map(out, &site.cwd, want.tip, want.shards.max(1)).map(Some)
 }
 
@@ -2527,7 +2709,13 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
             continue;
         };
-        let tip = tip.trim().to_string();
+        let mut tip = tip.trim().to_string();
+        // A map run a stopped daemon left going is waited for, not made again for a newer tip.
+        let adopted = adoptable_tip(&p.path, &dir.join("remote"));
+        if let Some(t) = &adopted {
+            tracing::info!(tip = %t, "coverage map: attaching to the run left going by an earlier daemon");
+            tip = t.clone();
+        }
         let old = std::fs::read_to_string(file_in(&dir))
             .ok()
             .and_then(|t| CoverageMap::decode(&t));
@@ -2549,17 +2737,22 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             .map_or(true, |o| !o.trim().is_empty())
         });
         let forced = request_file(&dir).exists();
+        let changed_src = changed_src || adopted.is_some();
         // Staleness is looked at only once the age floor has passed: it costs git calls.
         let stale_over = old.as_ref().is_some_and(|m| {
             now_secs().saturating_sub(m.made_at) >= REFRESH_FLOOR_SECS
                 && stale_estimate(&p.path, Some(m), &tip)
                     .is_some_and(|n| n > refresh_stale(&d.cfg.config_dir))
         });
-        if !due(old.as_ref(), now_secs(), changed_src, forced, stale_over) {
+        if adopted.is_none() && !due(old.as_ref(), now_secs(), changed_src, forced, stale_over) {
             continue;
         }
-        // One run at a time, and not again at once after a failure (#1618).
-        if let Err(why) = load_state(&dir).may_start(now_secs()) {
+        // One run at a time, and not again at once after a failure (#1618). A run already out
+        // is attached to, not started, so the back-off does not hold it.
+        if let Err(why) = load_state(&dir)
+            .may_start(now_secs())
+            .or_else(|e| if adopted.is_some() { Ok(()) } else { Err(e) })
+        {
             tracing::debug!("coverage map: not started: {why}");
             continue;
         }
@@ -2664,6 +2857,25 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         }
         d.broker.lease_close(id);
     }
+}
+
+/// Where the records of the map's GitHub runs are kept, once the job is on.
+pub fn remote_dir() -> Option<PathBuf> {
+    DIR.get().map(|d| d.join("remote"))
+}
+
+/// The commit of a map run an earlier daemon left going on GitHub: its record in `records` is
+/// not collected and not cancelled. The id names the commit by its first 12 characters, which
+/// `repo` expands. `None` when no run is out, or its commit is not known here.
+pub fn adoptable_tip(repo: &Path, records: &Path) -> Option<String> {
+    let id = crate::remote::live_run_ids(records, "covmap-").into_iter().next()?;
+    let short = id.strip_prefix("covmap-")?;
+    if short.is_empty() || !short.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    mason_landing::git::run(repo, &["rev-parse", "--verify", &format!("{short}^{{commit}}")])
+        .ok()
+        .map(|t| t.trim().to_string())
 }
 
 /// How many of the older map's tests no longer hold at `tip` (their functions or files changed):
@@ -2842,7 +3054,7 @@ fn make_away(
                     project,
                     &dir.join("remote"),
                     REMOTE_LIMIT,
-                    &|| d.is_shutting_down().then_some(crate::remote::StopWhy::Gone),
+                    &|| d.is_shutting_down().then_some(crate::remote::StopWhy::Detached),
                 )
             }
             None => Err("the project has no [remote_runs] section".into()),
@@ -3290,6 +3502,79 @@ mod tests {
     }
 
     #[test]
+    fn execs_from_strace_keeps_workspace_binaries() {
+        let exes: BTreeMap<String, String> = [(
+            "/w/target/covmap/debug/mason".to_string(),
+            "mason-cli/mason".to_string(),
+        )]
+        .into();
+        let out = concat!(
+            "123 execve(\"/w/target/covmap/debug/mason\", [\"mason\"], 0x1 /* 3 vars */) = 0\n",
+            "123 execve(\"/usr/bin/git\", [\"git\"], 0x1 /* 3 vars */) = 0\n",
+            "124 execve(\"/w/target/covmap/debug/mason\", [\"mason\"], 0x1 /* 3 vars */) = -1 ENOENT (No such file)\n",
+            "125 openat(AT_FDCWD, \"/w/target/covmap/debug/mason\", O_RDONLY) = 3\n",
+        );
+        assert_eq!(
+            execs_from_strace(out, &exes),
+            set(&["exec:mason-cli/mason"])
+        );
+        let failed = "124 execve(\"/w/target/covmap/debug/mason\", [], 0x1) = -1 ENOENT (No such file)\n";
+        assert_eq!(
+            execs_from_strace(failed, &exes),
+            set(&["exec:mason-cli/mason"])
+        );
+        assert!(execs_from_strace("1 execve(\"/usr/bin/git\", [], 0x1) = 0\n", &exes).is_empty());
+    }
+
+    #[test]
+    fn exec_reads_round_trip() {
+        let mut m = map();
+        m.insert_test(
+            "c/it",
+            "t::spawns",
+            &set(&["crates/c/src/a.rs::run"]),
+            &set(&["exec:mason-cli/mason", "exec:mason-daemon/masond"]),
+        );
+        let back = CoverageMap::decode(&m.encode()).unwrap();
+        assert_eq!(back, m);
+        assert!(back
+            .reads_of("c/it/t::spawns")
+            .any(|r| r == "exec:mason-cli/mason"));
+        assert_eq!(FORMAT, 2);
+    }
+
+    #[test]
+    fn carry_drops_test_that_ran_changed_binary() {
+        let mut old = map();
+        old.insert_test(
+            "c/it",
+            "t::spawns",
+            &set(&["crates/c/src/a.rs::run"]),
+            &set(&["exec:c/tool"]),
+        );
+        let pkgs = vec![Pkg {
+            name: "c".into(),
+            dir: "crates/c".into(),
+            bins: vec!["tool".into()],
+            ..Default::default()
+        }];
+        let f = files();
+        let read = |p: &str| f.get(p).cloned();
+        let cur = Current::new(&read);
+        let listed = set(&["c/it/t::spawns", "c/it/t::works"]);
+        // A source file of `c` changed that neither test's functions hold.
+        let changed = with_changed_execs(&set(&["crates/c/src/other.rs"]), &pkgs);
+        assert!(changed.contains("exec:c/tool"));
+        let mut m = CoverageMap::default();
+        let carried = carry(&mut m, &old, &listed, &changed, &cur);
+        assert!(!carried.contains("c/it/t::spawns"), "{carried:?}");
+        assert!(carried.contains("c/it/t::works"));
+        // A file outside `src/` adds no binary.
+        let none = with_changed_execs(&set(&["crates/c/tests/x.rs"]), &pkgs);
+        assert!(!none.contains("exec:c/tool"));
+    }
+
+    #[test]
     fn the_note_shows_the_maps_age_and_stale_count_and_the_alert_waits_twelve_hours() {
         let m = map();
         assert_eq!(
@@ -3586,13 +3871,48 @@ mod tests {
 1235 read(3, \"/w/crates/c/tests/data/x.json\", 10) = 10\n\
 1235 +++ exited with 0 +++\n";
         assert_eq!(
-            reads_from_strace(out, root, cwd, &tracked, &dirs),
+            reads_from_strace(out, root, cwd, &tracked, &dirs, &BTreeSet::new()),
             set(&[
                 "crates/c/tests/data/x.json",
                 ".mason/mason.toml",
                 "crates/c/tests/data/"
             ])
         );
+    }
+
+    const BUILD_STRACE: &str = "\
+10 execve(\"/t/it\", [], 0x1) = 0\n\
+10 clone(child_stack=NULL, flags=SIGCHLD) = 11\n\
+11 execve(\"/usr/bin/cargo\", [], 0x1) = 0\n\
+11 clone(child_stack=NULL, flags=SIGCHLD) = 12\n\
+12 execve(\"/x/rustc\", [], 0x1) = 0\n\
+12 openat(AT_FDCWD, \"/w/crates/a/src/x.rs\", O_RDONLY) = 3\n\
+10 openat(AT_FDCWD, \"/w/data/y.txt\", O_RDONLY) = 4\n\
+10 clone(child_stack=NULL, flags=SIGCHLD) = 13\n\
+13 execve(\"/bin/bash\", [], 0x1) = 0\n\
+13 openat(AT_FDCWD, \"/w/data/z.txt\", O_RDONLY) = 5\n";
+
+    #[test]
+    fn ignored_pids_follow_build_tools_and_their_children() {
+        let ig = ignored_pids(BUILD_STRACE);
+        assert_eq!(ig, [11u32, 12].into_iter().collect());
+        let ig2 = ignored_pids("[pid 5] execve(\"/a/rustc\", [], 0) = 0\n");
+        assert!(ig2.contains(&5));
+    }
+
+    #[test]
+    fn reads_by_build_tools_are_dropped_and_other_children_kept() {
+        let tracked = set(&["crates/a/src/x.rs", "data/y.txt", "data/z.txt"]);
+        let dirs = BTreeSet::new();
+        let got = reads_from_strace(
+            BUILD_STRACE,
+            Path::new("/w"),
+            Path::new("/w"),
+            &tracked,
+            &dirs,
+            &ignored_pids(BUILD_STRACE),
+        );
+        assert_eq!(got, set(&["data/y.txt", "data/z.txt"]));
     }
 
     #[test]
@@ -4074,6 +4394,7 @@ mod tests {
             phase: None,
             run_s: None,
             timeout_min: None,
+            platform: None,
             ran_on: String::new(),
             parts: vec![],
             missing: vec![],
@@ -4091,6 +4412,7 @@ mod tests {
             phase: None,
             run_s: None,
             timeout_min: None,
+            platform: None,
             ran_on: String::new(),
             parts: vec![],
             missing: vec![],
@@ -4112,6 +4434,7 @@ mod tests {
             phase: None,
             run_s: None,
             timeout_min: None,
+            platform: None,
             ran_on: String::new(),
             parts: vec![],
             missing: vec![],

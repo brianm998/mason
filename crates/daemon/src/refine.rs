@@ -835,7 +835,7 @@ fn run_inner(
             );
             Ok(verdict)
         }
-        Err(e) if e == "no slot" => {
+        Err(e) if defers(&e) => {
             // Nothing ran; the marker goes back to what the current brief says.
             let back = current(&dir).and_then(|b| match b["verdict"].as_str() {
                 Some("needs_owner") => Some(RefineMark::NeedsOwner),
@@ -979,6 +979,16 @@ fn remove_checkout(d: &Daemon, task: TaskId, p: &crate::config::ProjectCfg, wt: 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a refine session's error starts with when it did not run for want of the account: it
+/// is a deferral, never a failure (task 2930).
+const DEFERRED: &str = "deferred: ";
+
+/// An error that is a deferral, not a failure: nothing ran, so it is not counted toward the
+/// two in a row that file a needs_owner brief.
+fn defers(e: &str) -> bool {
+    e == "no slot" || e.starts_with(DEFERRED)
+}
+
 fn run_session(
     d: &Arc<Daemon>,
     t: &Task,
@@ -993,6 +1003,9 @@ fn run_session(
             h.0, h.1, h.2
         ));
     }
+    // The one gate for side sessions (task 2930): a held or paused account defers the refine.
+    let sess = crate::holds::side_session(d, &p.account, Some(t.id.0), crate::holds::SideKind::Refine)
+        .map_err(|why| format!("{DEFERRED}{why}"))?;
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let mapped = eff.mapping.entry(
         mason_definition::tiers::Tier::Light,
@@ -1020,13 +1033,7 @@ fn run_session(
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(900));
     spec.run_key = Some(key.clone());
-    let guard = crate::task_budget::Guard::for_task(d, t.id);
-    {
-        let d2 = d.clone();
-        spec.on_tokens = Some(std::sync::Arc::new(move |stream, tk| {
-            guard.watch(&d2, stream, tk)
-        }));
-    }
+    spec.on_tokens = sess.sink(d);
     let model = spec.model.clone();
     let started = std::time::Instant::now();
     // The lowest rank among LLM work, behind every pipeline step: a debt's band. It counts
@@ -1038,7 +1045,7 @@ fn run_session(
         &format!("#{} refine", t.id.0),
         rank,
         needs,
-        &|| true,
+        &crate::fallback::slot_alive(d, t.id),
         &mut |_why| {},
     ) {
         Ok(s) => s,
@@ -1055,24 +1062,21 @@ fn run_session(
     if let Some(u) = &report.usage {
         crate::usage::record_snapshot(d, &p.account, u);
     }
-    // The session counts toward the task's budget (task 2416).
-    let adapter_name = d
-        .accounts
-        .iter()
-        .find(|a| a.name == p.account)
-        .map(|a| crate::providers::adapter_name(a.adapter))
-        .unwrap_or_default();
-    let who = crate::usage::Attempt {
-        key: &key,
-        task: t.id.0,
-        project: &p.id,
-        step: "refine",
-        account: &p.account,
-        model: model.as_deref(),
-        adapter: adapter_name,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    };
-    crate::usage::record_tokens(d, &who, &report.tokens);
+    // The session counts toward the task's budget (task 2416), and a limit holds the account.
+    if let StepEnd::Hold(reason) = &report.end {
+        sess.ended_hold(d, reason);
+    }
+    sess.record(
+        d,
+        &p.id,
+        &key,
+        model.as_deref(),
+        started.elapsed().as_millis() as u64,
+        &report.tokens,
+    );
+    if let StepEnd::Hold(_) = &report.end {
+        return Err(format!("{DEFERRED}the provider is holding the account"));
+    }
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(d, t.project, said);
     }
@@ -1155,6 +1159,13 @@ pub fn row(d: &Daemon, t: &Task, pid: &str, number: u64) -> Option<mason_protoco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_usage_limit_in_refine_is_a_deferral_not_a_failure() {
+        assert!(defers(&format!("{DEFERRED}the provider is holding the account")));
+        assert!(defers("no slot"));
+        assert!(!defers("the session failed: Crash"));
+    }
 
     fn ready() -> Value {
         json!({"summary": "s", "problem": "p", "cause": "a.rs:1", "change": "c",

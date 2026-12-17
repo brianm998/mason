@@ -8,6 +8,7 @@
 use crate::support::release_fake::{FakeRelease, Scenario};
 use mason_adapter_api::release_provider::{ReleaseProvider, ReleaseRef, Visibility};
 use mason_core::*;
+use mason_daemon::releases::ci_read::CiReading;
 use mason_daemon::releases::githost::{GitHost, Judge};
 use mason_daemon::releases::runner::*;
 use mason_engine::World;
@@ -73,6 +74,9 @@ struct Stub {
     ci: Mutex<Ci>,
     secret: Mutex<Option<String>>,
     on_ci: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Scripted readings (task 3060): each look takes the next; none left, `ci` answers.
+    readings: Mutex<std::collections::VecDeque<CiReading>>,
+    reads: Mutex<u32>,
 }
 
 impl Judge for Stub {
@@ -84,6 +88,13 @@ impl Judge for Stub {
             f();
         }
         Ok(self.ci.lock().unwrap().clone())
+    }
+    fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
+        *self.reads.lock().unwrap() += 1;
+        if let Some(r) = self.readings.lock().unwrap().pop_front() {
+            return Ok(r);
+        }
+        self.ci(sha).map(CiReading::plain)
     }
     fn secret_missing(&self, _t: &Train) -> Result<Option<String>, String> {
         Ok(self.secret.lock().unwrap().clone())
@@ -110,6 +121,10 @@ impl Host for Spy {
     fn ci(&self, sha: &str) -> Result<Ci, String> {
         self.inner.ci(sha)
     }
+    fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
+        self.inner.ci_reading(sha)
+    }
+    fn ci_pause(&self) {}
     fn secret_missing(&self, t: &Train) -> Result<Option<String>, String> {
         self.inner.secret_missing(t)
     }
@@ -204,6 +219,8 @@ fn stub() -> Arc<Stub> {
         ci: Mutex::new(Ci::Green),
         secret: Mutex::new(None),
         on_ci: Mutex::new(None),
+        readings: Mutex::default(),
+        reads: Mutex::new(0),
     })
 }
 
@@ -957,4 +974,127 @@ fn files_already_at_the_values_bump_nothing_and_tag_the_base() {
     assert_eq!(gi(&rig.origin, &["rev-parse", "main"]).trim(), base);
     let r = rig.records().pop().unwrap();
     assert!(r.runs.iter().all(|x| x.step != "bump"), "{r:?}");
+}
+
+// ---- task 3060: the gate waits for pending CI ----
+
+fn going() -> CiReading {
+    CiReading {
+        pending: true,
+        ..CiReading::plain(Ci::Unknown).with_why("still running (CI)")
+    }
+}
+
+fn no_runs() -> CiReading {
+    CiReading::plain(Ci::Unknown).with_why("no CI runs on it")
+}
+
+/// Records the text of every note the runner emits.
+struct Rec(Arc<dyn Ledger>, Arc<Mutex<Vec<String>>>);
+
+impl Ledger for Rec {
+    fn emit(&self, kind: EventKind) -> Result<(), String> {
+        if let EventKind::ReleaseNotesDrafted { text, .. } = &kind {
+            self.1.lock().unwrap().push(text.clone());
+        }
+        self.0.emit(kind)
+    }
+    fn world(&self) -> Result<Arc<World>, String> {
+        self.0.world()
+    }
+}
+
+/// The rig's runner with its notes recorded.
+fn recording(rig: &mut Rig) -> Arc<Mutex<Vec<String>>> {
+    let texts = Arc::new(Mutex::new(vec![]));
+    rig.runner.ledger = Arc::new(Rec(rig.runner.ledger.clone(), texts.clone()));
+    texts
+}
+
+fn script(rig: &Rig, rs: Vec<CiReading>) {
+    rig.stub.readings.lock().unwrap().extend(rs);
+}
+
+#[test]
+fn pending_ci_is_waited_for_then_the_build_goes_on() {
+    let mut rig = Rig::new();
+    let texts = recording(&mut rig);
+    script(&rig, vec![going(), going()]);
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 3);
+    let t = texts.lock().unwrap().clone();
+    assert_eq!(
+        t.iter().filter(|l| l.starts_with("waiting for CI")).count(),
+        1,
+        "{t:?}"
+    );
+    assert_eq!(
+        t.iter()
+            .filter(|l| l.starts_with("stopped waiting for CI after 2 min"))
+            .count(),
+        1,
+        "{t:?}"
+    );
+}
+
+#[test]
+fn pending_past_the_bound_fails_and_names_it() {
+    let mut rig = Rig::new();
+    rig.train.ci_wait.max_minutes = 3;
+    script(&rig, (0..10).map(|_| going()).collect());
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "gate", "ci-not-green");
+    let r = rig.records().pop().unwrap();
+    let reason = &r.steps.iter().find(|s| s.name == "gate").unwrap().reason;
+    assert!(reason.contains("still waiting after 3 min"), "{reason}");
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 4);
+}
+
+#[test]
+fn pending_then_red_ends_the_wait_at_once() {
+    let rig = Rig::new();
+    script(
+        &rig,
+        vec![
+            going(),
+            CiReading::plain(Ci::Red).with_why("failed (CI)"),
+            going(),
+        ],
+    );
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "gate", "ci-not-green");
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 2);
+}
+
+#[test]
+fn no_runs_yet_then_runs_appear() {
+    let rig = Rig::new();
+    script(&rig, vec![no_runs(), going()]);
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 3);
+}
+
+#[test]
+fn no_runs_for_good_gives_up_after_a_few_looks() {
+    let rig = Rig::new();
+    script(&rig, (0..50).map(|_| no_runs()).collect());
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "gate", "ci-not-green");
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 7);
+}
+
+#[test]
+fn the_rerun_record_survives_a_restart() {
+    use mason_daemon::releases::ci_read::{load_requested, save_requested};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("release-ci-reruns");
+    assert!(load_requested(&path).is_empty());
+    let set: std::collections::HashSet<(String, u32)> =
+        [("4242".to_string(), 1), ("4242".to_string(), 2)].into();
+    save_requested(&path, &set);
+    assert_eq!(load_requested(&path), set);
 }

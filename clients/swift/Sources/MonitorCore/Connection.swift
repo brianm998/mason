@@ -127,7 +127,9 @@ public final class MonitorConnection {
                 break
             }
             if welcomed { timing.policy.reset() }
-            let pause = timing.policy.nextPause()
+            var pause = timing.policy.nextPause()
+            // A planned restart: try once right when the daemon is due back.
+            if let wait = model.restartRetryWait(now: Date()), wait < pause { pause = wait }
             try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
         }
     }
@@ -262,6 +264,11 @@ public final class MonitorConnection {
         s.rowBodies = model.search.wantsRowBodies
         s.diskSpanMs = model.disk.span.ms
         s.session = model.ownerSessionDialog ?? 0
+        // The pause dialog asks for what it would cover, for its one project, only while it is open.
+        if let a = model.testingPauseAsk, model.visible {
+            s.views.append(.testingPauseOptions)
+            if model.project.isEmpty { s.projects = [a.project] }
+        }
         s.downloadsBy = model.downloadsBy
         s.downloadsOther = model.downloadsOther
         // Only the graph page asks for its chosen layout; Home's mini graph always takes `auto`.

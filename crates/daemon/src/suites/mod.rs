@@ -89,8 +89,6 @@ struct Who {
     /// The reuse plan of the suite now running (s707): what it ran is recorded as green or red
     /// against its input keys.
     reuse: Option<Arc<crate::reuse::Plan>>,
-    /// This run is a suite's fail-first phase (s1462): it ran only some of each target's tests.
-    fail_first: bool,
     /// Raised when this run is no longer wanted: its check then says `Gone`. Set for the
     /// exit-scripts run that goes beside the cargo suite, when cargo ends red (#1582).
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -380,22 +378,48 @@ impl Members {
         self
     }
 
-    /// Why the batch is to stop waiting on its remaining verification because the owner
-    /// pressed Land now on a member while it ran, if it is. Unlike force, it keeps the
-    /// freeze: a frozen project's batch is stopped only when a member is the fix.
-    pub fn land_now(&self, d: &Daemon) -> Option<String> {
-        let t = self.tasks.iter().find(|t| {
-            d.store.landing_flag(t.0).ok().flatten().as_deref() == Some(LAND_NOW_RUNNING)
-        })?;
+    /// The members the owner pressed Land now on while their batch ran. Under a freeze only
+    /// the fix counts: the rest are held back whatever the mark.
+    fn land_now_marked(&self, d: &Daemon) -> Vec<TaskId> {
         let frozen = d
             .store
             .freezes()
             .ok()
             .and_then(|v| v.into_iter().find(|f| f.project == self.project));
-        if let Some(f) = frozen {
-            if !self.tasks.iter().any(|x| Some(x.0) == f.fix_task) {
-                return None;
-            }
+        self.tasks
+            .iter()
+            .filter(|t| {
+                d.store.landing_flag(t.0).ok().flatten().as_deref() == Some(LAND_NOW_RUNNING)
+            })
+            .filter(|t| frozen.as_ref().is_none_or(|f| f.fix_task == Some(t.0)))
+            .copied()
+            .collect()
+    }
+
+    /// The members Land now takes out of a batch of several: marked, while some other member is
+    /// not. Each lands in a batch of its own; the rest are verified again as a smaller batch.
+    /// The whole-batch form marks every member and takes none out.
+    pub fn land_now_split(&self, d: &Daemon) -> Vec<TaskId> {
+        if self.tasks.len() < 2 {
+            return vec![];
+        }
+        let marked = self.land_now_marked(d);
+        if marked.len() == self.tasks.len() {
+            return vec![];
+        }
+        marked
+    }
+
+    /// Why the batch is to stop waiting on its remaining verification because the owner
+    /// pressed Land now on every member while it ran (a batch of one, or the whole-batch
+    /// form), if it is. Unlike force, it keeps the freeze: a frozen project's batch is stopped
+    /// only when a member is the fix. Land now on one member of several does not stop the
+    /// others: see [`Members::land_now_split`].
+    pub fn land_now(&self, d: &Daemon) -> Option<String> {
+        let marked = self.land_now_marked(d);
+        let t = marked.first()?;
+        if !self.land_now_split(d).is_empty() {
+            return None;
         }
         Some(format!(
             "land now by the owner (task #{}): the remaining tests run after the merge",
@@ -415,6 +439,12 @@ impl Members {
     pub fn forced(&self, d: &Daemon) -> Option<String> {
         if let Some(why) = self.superseded.as_ref().and_then(|f| f()) {
             return Some(why);
+        }
+        if let Some(t) = self.land_now_split(d).first() {
+            return Some(format!(
+                "land now by the owner (task #{}): it lands alone, the others are verified again in a smaller batch",
+                t.0
+            ));
         }
         self.tasks
             .iter()
@@ -1024,11 +1054,10 @@ fn run_suite_observed(
                     Some(ran.ran_on.as_deref().unwrap_or("ran on this Mac")),
                 );
             }
-            let phase = if who.fail_first { "fail-first" } else { "run" };
             note_phase(
                 who,
                 &suite.name,
-                phase,
+                "run",
                 began,
                 end,
                 runner_counts(who, suite),
@@ -1061,14 +1090,19 @@ fn run_suite_observed(
         if who.task.is_none() && suite.narrowed && run_finished(&ran) {
             crate::batch_suite::counted(&d.store, &who.id_prefix, &suite.name, cwd, &j.results);
         }
+        if who.task.is_none() {
+            let word = match &j.verdict {
+                Verdict::Green => "green",
+                Verdict::Red { .. } => "red",
+                _ => "vacuous",
+            };
+            crate::batch_suite::verdict(&d.store, &who.id_prefix, &suite.name, word);
+        }
         if let Some(report) = report.as_deref_mut() {
             report_passes(report, suite, &j.results);
         }
-        record_test_times(who, &suite.name, &j.results);
-        // A first phase's filtered executables say nothing of a target's time (s1462).
-        if !who.fail_first {
-            record_target_times(who, &suite.name, &j.output);
-        }
+        record_test_times(who, &suite.name, &ran.host, &j.results);
+        record_target_times(who, &suite.name, &j.output);
         record_target_counts(who, &suite.name, &j.output);
         let out = |extra: &str| {
             format!(
@@ -1117,7 +1151,7 @@ fn run_suite_observed(
                     );
                 }
                 // Each target this run built and ran is green on its input key (s707).
-                if let Some(plan) = who.reuse.as_ref().filter(|_| !who.fail_first) {
+                if let Some(plan) = who.reuse.as_ref() {
                     plan.record_green(
                         &d.store,
                         &j.output,
@@ -1257,11 +1291,17 @@ fn run_suite_observed(
                     .cloned()
                     .collect();
                 let mut none_selected = false;
+                let mut in_place_passed: Vec<String> = vec![];
                 let rerun = if failures.is_empty() || yielding || selectable.is_empty() {
                     None
                 } else {
                     let from = now_ms();
-                    let r = rerun_failing(who, suite, cwd, &selectable, attempt, dev.as_ref());
+                    // A sharded cargo run already ran its failed tests again where it was built:
+                    // only the names it did not mark go to a new job (decision 2754).
+                    let (r, passed_here) = rerun_with_marks(&j.output, &selectable, |names| {
+                        rerun_failing(who, suite, cwd, names, attempt, dev.as_ref())
+                    });
+                    in_place_passed = passed_here;
                     note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                     match r {
                         Rerun::Ran(mut v) => {
@@ -1305,13 +1345,7 @@ fn run_suite_observed(
                 let mut own_selected: Vec<String> = vec![];
                 let mut own_note = String::new();
                 {
-                    let own_passed: Vec<String> = rerun.as_ref().map_or(vec![], |again| {
-                        own_failing
-                            .iter()
-                            .filter(|t| !again.contains(t))
-                            .cloned()
-                            .collect()
-                    });
+                    let own_passed = own_passed_rerun(&own_failing, rerun.as_deref());
                     if !own_passed.is_empty() {
                         let mut failed = vec![0usize; own_passed.len()];
                         let mut done = 0usize;
@@ -1654,11 +1688,23 @@ fn run_suite_observed(
                             crate::autoquarantine::consider(d, pid, &suite.name, &tests);
                         }
                         let mut notes = vec![];
-                        if !tests.is_empty() {
+                        let (here, later): (Vec<&String>, Vec<&String>) =
+                            tests.iter().partition(|t| in_place_passed.contains(t));
+                        let join = |v: &[&String]| {
+                            v.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", ")
+                        };
+                        if !later.is_empty() {
                             notes.push(format!(
                                 "{}: flaky, passed on an immediate rerun: {}",
                                 suite.name,
-                                tests.join(", ")
+                                join(&later)
+                            ));
+                        }
+                        if !here.is_empty() {
+                            notes.push(format!(
+                                "{}: flaky, passed on an in-place rerun: {}",
+                                suite.name,
+                                join(&here)
                             ));
                         }
                         if !not_run.is_empty() {
@@ -1753,6 +1799,20 @@ fn run_suite_observed(
                             return SuiteRun::Network {
                                 line,
                                 feedback: out(""),
+                            };
+                        }
+                        // A timeout whose named tests are all excused is not this task's red.
+                        if why == RAN_OUT_OF_TIME
+                            && timeout_excused(&j.output, &tests, &excused)
+                        {
+                            return SuiteRun::Done {
+                                outcome: SuiteOutcome::Excused,
+                                results: None,
+                                notes: vec![format!(
+                                    "{}: excused, ran out of time with only excused tests running or failing: {}",
+                                    suite.name,
+                                    excused.join(", ")
+                                )],
                             };
                         }
                         let mut extra = format!("`{}` is red ({why}).", suite.name);
@@ -1935,6 +1995,93 @@ pub struct OverRun {
     pub(crate) test_report: crate::batch_red_tests::Report,
 }
 
+/// The change's own failing tests that passed the first rerun (in place or dispatched): each is
+/// run again `OWN_RERUNS` times with fresh dispatched reruns (#2390).
+fn own_passed_rerun(own_failing: &[String], rerun: Option<&[String]>) -> Vec<String> {
+    rerun.map_or(vec![], |again| {
+        own_failing
+            .iter()
+            .filter(|t| !again.contains(t))
+            .cloned()
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Runs `rerun_with_marks`, returning its answer, the in-place passes and the names it
+    /// dispatched (None when the fake runner was not called).
+    fn run(output: &str, failing: &[&str]) -> (Rerun, Vec<String>, Option<Vec<String>>) {
+        let called = RefCell::new(None);
+        let (r, p) = rerun_with_marks(output, &names(failing), |n| {
+            *called.borrow_mut() = Some(n.to_vec());
+            Rerun::Ran(vec![])
+        });
+        (r, p, called.into_inner())
+    }
+
+    #[test]
+    fn a_pass_in_place_is_flaky_and_dispatches_nothing() {
+        let out = "test a ... FAILED\ntest-shard: rerun in place: a: ok\n";
+        let (r, passed, called) = run(out, &["a"]);
+        assert_eq!(r, Rerun::Ran(vec![]));
+        assert_eq!(passed, names(&["a"]));
+        assert_eq!(called, None, "no job is dispatched");
+    }
+
+    #[test]
+    fn a_fail_in_place_is_red_and_dispatches_nothing() {
+        let out = "test a ... FAILED\ntest-shard: rerun in place: a: FAILED\n";
+        let (r, passed, called) = run(out, &["a"]);
+        assert_eq!(r, Rerun::Ran(names(&["a"])));
+        assert!(passed.is_empty());
+        assert_eq!(called, None);
+    }
+
+    #[test]
+    fn no_mark_dispatches_as_before() {
+        let (r, passed, called) = run("test a ... FAILED\n", &["a", "b"]);
+        assert_eq!(r, Rerun::Ran(vec![]));
+        assert!(passed.is_empty());
+        assert_eq!(called, Some(names(&["a", "b"])));
+    }
+
+    #[test]
+    fn a_mix_dispatches_only_the_unmarked() {
+        let out = "test-shard: rerun in place: a: ok\ntest-shard: rerun in place: b: FAILED\n";
+        let (r, passed, called) = run(out, &["a", "b", "c"]);
+        assert_eq!(called, Some(names(&["c"])));
+        assert_eq!(passed, names(&["a"]));
+        assert_eq!(r, Rerun::Ran(names(&["b"])));
+    }
+
+    #[test]
+    fn a_name_marked_both_ways_is_failed() {
+        let out = "test-shard: rerun in place: a: ok\ntest-shard: rerun in place: a: FAILED\n";
+        let (r, passed, called) = run(out, &["a"]);
+        assert_eq!(r, Rerun::Ran(names(&["a"])));
+        assert!(passed.is_empty());
+        assert_eq!(called, None);
+    }
+
+    #[test]
+    fn an_own_test_that_passed_in_place_is_still_rerun_own_reruns_times() {
+        let out = "test-shard: rerun in place: own: ok\ntest-shard: rerun in place: other: FAILED\n";
+        let (r, _, called) = run(out, &["own", "other"]);
+        assert_eq!(called, None);
+        let Rerun::Ran(again) = r else { panic!("ran") };
+        let own = names(&["own", "other"]);
+        assert_eq!(own_passed_rerun(&own, Some(&again)), names(&["own"]));
+    }
+}
+
 #[cfg(test)]
 mod batch_cover_tests {
     use super::*;
@@ -2114,6 +2261,7 @@ mod unfinished_base_run_tests {
             narrowed: false,
             resumed: None,
             ran_on: None,
+            host: "local".into(),
             step: None,
         }
     }
@@ -2164,6 +2312,7 @@ mod not_selectable_tests {
             resumed: None,
             step: None,
             ran_on: None,
+            host: "local".into(),
         }
     }
 

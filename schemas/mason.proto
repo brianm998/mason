@@ -397,7 +397,21 @@ message ServerMessage {
     StepProgress step_progress = 8;
     // The owner chat session the client subscribed to changed (additive, task 1620).
     SessionUpdate session_update = 9;
+    // masond is about to restart on purpose (additive; older clients skip it).
+    Restarting restarting = 10;
   }
+}
+
+// Sent to every monitor just before a planned restart (a self-update takeover, a
+// restart or a stop), so it can count down instead of reporting a lost daemon.
+message Restarting {
+  // "update", "restart" or "stop".
+  string reason = 1;
+  // The new build's hash for an update; may be empty.
+  string to = 2;
+  // Epoch ms by when the new daemon is expected to serve.
+  int64 expected_back_ms = 3;
+  int64 planned_downtime_ms = 4;
 }
 
 enum ResumeKind {
@@ -747,6 +761,11 @@ message TaskRow {
   // of its landing batch: the job's page, else the run's, else the Actions list of its branch,
   // else the runners page while it waits for a runner unit. Additive.
   repeated CiLink active_github = 37;
+  // What the task waits on, for the card's colour (#3057): `landing` (a file hold: another task
+  // must land first), `resource` (a slot, CPU, disk, memory, an LLM session the broker holds it for, or a
+  // provider limit), `other` (a start time, a red base, the daemon's own command), or empty (not
+  // waiting, waiting for the owner, or held only by `--after` blockers). Additive.
+  string waiting_on = 38;
 }
 
 // The task health badge (#2206): the one thing that is not right with a task, and what.
@@ -1183,7 +1202,8 @@ message GraphEdge {
   // Draw as an arc above the lane: another card of the same lane lies between the two ends.
   bool arc = 3;
   // What the edge stands for: empty for a blocker (`--after`), "hold" for a file hold (the
-  // `to` task waits for `from` because both change a file; it lapses by itself).
+  // `to` task waits for `from` because both change a file; it lapses by itself), "wait" for a
+  // diagnosis wait (the failed `to` task retries by itself when `from` lands).
   string kind = 4;
 }
 
@@ -1367,6 +1387,10 @@ message AttentionItem {
   Approval approval = 3;
   // Set for an owner-action task that waits for steps only the owner can do. Additive.
   OwnerActionNeed owner_action = 4;
+  // For an item of `HomeView.failed`: the failure line, and whether a diagnosis session runs
+  // now (a card, when there is one, still wins on the page). Additive (#2986).
+  string failure = 5;
+  bool diagnosing = 6;
 }
 
 // What an owner-action task waits for: the filer's summary, how far it is, and the first open
@@ -1538,6 +1562,9 @@ message HomeView {
   // The `gha` and `gha-macos` runner pools, for the limit control (#1261). Additive; an older
   // daemon sends none.
   repeated RunnerPool runner_pools = 17;
+  // One item per failed task, for the Failed page: its pending diagnosis card when it has one.
+  // `attention` stays without them. Additive (#2986).
+  repeated AttentionItem failed = 18;
 }
 
 // One job of a remote run, from the Actions jobs API.
@@ -2057,6 +2084,58 @@ message BatchLine {
   // it may take; 0 when not known. `split_round` is now 0 until a split search has started.
   uint32 verify_round = 26;
   uint32 round_limit = 27;
+  // s2959: one line of the repair's live progress or result, and of the round's rungs.
+  // (Numbered after #2658's 26 and 27, which develop took first.)
+  string fix_line = 28;
+  string rung_line = 29;
+  // #2659: the step id the batch is stuck in, when `severity` is "stuck" for a step (the reason
+  // names it); empty otherwise.
+  string stuck_step = 30;
+  // Members the batch held back (sent back or deferred at assembly); each also has its
+  // standing in `members`. Empty from an older daemon. (31: develop took 28-30 first.)
+  repeated uint64 held_back = 31;
+  // #3010: "lands ~07:25 if green, +~40 min per red round" (with the recent miss of such
+  // estimates), empty when not known or the batch has ended; `eta_green_ms` is the time left if
+  // every round from here is green and `eta_red_round_ms` what each red round adds (0: unknown). (32-34: develop took 28-31 first.)
+  string eta_text = 32;
+  uint64 eta_green_ms = 33;
+  uint64 eta_red_round_ms = 34;
+  // #2958: the landing lane ("rust" | "clients"), "client-only" for clients (empty for rust),
+  // the best member priority ("urgent" | "high" | "normal" | "low"), the batch's place among the
+  // running ones in words ("running 1st of 2 · high priority"), and the queued tasks this batch
+  // keeps out (the other side of their `kept_apart`). `waits_on` is reserved for a batch stacked
+  // on another; the daemon does not fill it yet.
+  string lane = 35;
+  string lane_text = 36;
+  string priority = 37;
+  string rank_text = 38;
+  repeated KeptApart kept_apart = 39;
+  optional Blocker waits_on = 40;
+}
+
+// #2958: a queued task kept out of a batch (or group), and by what.
+message KeptApart {
+  uint64 task = 1;
+  // The task it is kept apart from (0: none, e.g. a full group) and that task's batch, when the
+  // batch has formed (`from_batch`) or is the planned group `from_group` (1-based, 0: none).
+  uint64 from_task = 2;
+  uint64 from_batch = 3;
+  uint32 from_group = 4;
+  // "predicted" | "resolved" | "same_behaviour" | "lane" | "max_size".
+  string kind = 5;
+  // "#2420: predicted conflict with #2769 (batch #1616)".
+  string text = 6;
+}
+
+// #2958: what keeps a group from starting beside the running batches.
+message Blocker {
+  // "cap" | "overlap".
+  string kind = 1;
+  uint64 batch = 2;
+  repeated string files = 3;
+  repeated string suites = 4;
+  // "shares crates/daemon/src/http.rs with batch #1616" or "1 of 1 Rust batch running".
+  string text = 5;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2076,6 +2155,8 @@ message BatchCurrentStep {
   // and one line saying what it is doing now. Display only.
   optional BatchProgress progress = 8;
   string detail = 9;
+  // #2659: the median of the project's finished stays in this step, 0 with fewer than three.
+  uint64 typical_ms = 10;
 }
 
 // A progress figure: `done` of `total` `unit`s, `approximate` when the total is a guess ("~").
@@ -2315,6 +2396,20 @@ message PlannedGroup {
   // True only for the first group while it waits out the window (`ordinal` 1 and `ends` is
   // "window"): the Close window command applies.
   bool can_close_window = 7;
+  // #3010: "lands ~07:25": when the group's tasks land, from the batch ahead and the recent
+  // batch length. Empty when not known.
+  string lands_text = 8;
+  // #2958: the group's lane, "rust" | "clients", and "client-only" for clients (empty for rust).
+  string lane = 9;
+  string lane_text = 10;
+  // The best member priority and where the group lands: "lands 2nd · high priority" (with
+  // "land now" first when its first member is flagged).
+  string priority = 11;
+  string rank_text = 12;
+  // Why each task is not in an earlier group or batch.
+  repeated KeptApart kept_apart = 13;
+  // What the group waits on to start (also in `starts`); absent when nothing.
+  optional Blocker waits_on = 14;
 }
 
 // One batch of a project, in the history list.
@@ -2417,6 +2512,50 @@ message BatchDetail {
   repeated BatchStep steps = 16;
   // Why each suite ran whole or narrowed, where, and where its time went.
   repeated BatchSuiteRun suite_runs = 17;
+  // The repair or conflict-resolver session running now, and every one that ended (s2959).
+  optional FixLive fix_live = 18;
+  repeated FixResult fix_results = 19;
+  // Every rung of every round, in order, each with its runs and its verdict.
+  repeated RungDetail rungs = 20;
+}
+
+// The live progress of a repair or conflict-resolver session.
+message FixLive {
+  string kind = 1;
+  uint64 started_ms = 2;
+  uint64 elapsed_ms = 3;
+  uint32 turns = 4;
+  // "editing crates/core/src/access.rs", "running git diff".
+  string last_tool = 5;
+  // Where the step host's journal can be read for more.
+  string journal = 6;
+}
+
+// What a repair session left on the batch.
+message FixResult {
+  uint32 round = 1;
+  uint32 attempt = 2;
+  uint64 at_ms = 3;
+  // "fixed", "still red", "refused by gate", "timed out".
+  string outcome = 4;
+  string commit = 5;
+  repeated string files = 6;
+  // The first 600 characters of the closing summary.
+  string summary = 7;
+  string detail = 8;
+}
+
+// One rung of the red ladder in one round.
+message RungDetail {
+  uint32 round = 1;
+  // "rerun-failed", "fix-base", "fix-forward", "bisect".
+  string name = 2;
+  // Members of a bisect subset.
+  repeated uint64 members = 3;
+  repeated BatchSuiteRun runs = 4;
+  string verdict = 5;
+  // The run's own id prefix, e.g. b1619-r1-bis2.
+  string id = 6;
 }
 
 message ResolverRunDetail {
@@ -2437,6 +2576,11 @@ message BatchSuiteRun {
   string placed = 4;
   repeated BatchSuiteSegment segments = 5;
   string actual = 6;
+  // When the command began, "green" / "red" / "vacuous", and the runner label it ran on
+  // ("ubuntu-latest", "windows-2022", a node's name) (s2959).
+  uint64 started_ms = 7;
+  string result = 8;
+  string runner = 9;
 }
 
 message BatchSuiteSegment {

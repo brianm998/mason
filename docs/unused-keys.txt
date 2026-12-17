@@ -30,6 +30,7 @@ needs: used by other projects' suites that hold a resource beyond the default
 fast_command: PENDING owner edit of .mason/mason.toml (skipped-batch fast unit tier, #500)
 ci_jobs: PENDING owner edit of .mason/mason.toml (CI job to suite mapping, s781)
 keep_on_skip: PENDING owner edit of .mason/mason.toml (#2062)
+compile_only: PENDING owner edit of .mason/mason.toml (windows-check, swift-build, compose-build; s2954 follow-up)
 #
 # Landing keys
 base: the base branch comes from the registration file; landing.toml may override it
@@ -47,3 +48,4 @@ request_full_test: obsolete and ignored since 9a8728e29, still parsed so old pro
 narrow_past_red: obsolete and ignored since 9a8728e29, still parsed so old project files load; MASON no longer sets it (#2388)
 ledger_rerun_grace: optional tuning (#2978); the 2 h default is right for every project, none sets it
 testing_pause_hint: the defaults (tasks 30, oldest_h 4, batch_min 60) are kept; a project sets it only to tune when the testing pause is offered (#2814)
+fix_task_rounds: optional tuning (#2922); the default of 3 is right for every project, none sets it

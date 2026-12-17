@@ -49,6 +49,9 @@ struct Mem {
     alerts: Vec<AlertRow>,
     /// Deliveries made but not recorded.
     sent: Vec<DeliveryRow>,
+    /// What each folded summary stood for: (title, target) per folded announcement, by the
+    /// summary's key. Daemon-side state only; a summary lost with a restart is old news by then.
+    parts: std::collections::BTreeMap<String, Vec<(String, String)>>,
 }
 
 impl Runtime {
@@ -1272,6 +1275,15 @@ fn fold_for_speech(
         })
         .collect();
     let sentence = n::summary_sentence(&items);
+    let parts: Vec<(String, String)> = folded
+        .iter()
+        .map(|r| {
+            (
+                title_of(&r.sentence),
+                target_of(&r.key, &r.kind, &|prefix, id| task_behind(d, prefix, id)),
+            )
+        })
+        .collect();
     let kind = folded
         .iter()
         .min_by_key(|r| n::sound_for(&r.kind))
@@ -1279,6 +1291,17 @@ fn fold_for_speech(
     let sound = folded.iter().any(|r| r.sound);
     let key = format!("summary:{client}:{now}");
     let mut kept: Vec<AnnouncementRow> = rows.into_iter().filter(|r| !r.speech).collect();
+    {
+        let mut m = d.notify.mem();
+        // Only the latest few summaries are kept: a monitor shows one as it is spoken.
+        while m.parts.len() >= 20 {
+            let Some(first) = m.parts.keys().next().cloned() else {
+                break;
+            };
+            m.parts.remove(&first);
+        }
+        m.parts.insert(key.clone(), parts);
+    }
     if d.store
         .enqueue_announcement(&key, kind, &sentence, sound, true, now)
         .unwrap_or(false)
@@ -1329,8 +1352,83 @@ fn run_audio_command(command: &mut Command, limit: std::time::Duration) {
 
 // ---- who speaks ------------------------------------------------------------------------
 
-fn announcement_json(r: &AnnouncementRow) -> Value {
+/// The `mason://` page an announcement is about. `resolve(prefix, id)` names the task behind a
+/// key such as `diagnosis:<id>`. A task's alert opens the task, never health; health is only
+/// for what names nothing better.
+fn target_of(key: &str, kind: &str, resolve: &dyn Fn(&str, u64) -> Option<u64>) -> String {
+    let alert = parse_alert_key(key);
+    let key = alert.as_ref().map_or(key, |a| a.0.as_str());
+    if let Some(t) = task_of_key(key) {
+        return format!("mason://task/{t}");
+    }
+    if let Some((prefix, rest)) = key.split_once(':') {
+        if matches!(prefix, "diagnosis" | "diagnosis-applied" | "silent") {
+            if let Some(t) = rest.parse().ok().and_then(|id| resolve(prefix, id)) {
+                return format!("mason://task/{t}");
+            }
+        }
+        if matches!(prefix, "landing" | "testing-pause") {
+            return "mason://landing".into();
+        }
+        if matches!(prefix, "account-hold" | "extra-billing" | "usage-warn") {
+            return "mason://usage".into();
+        }
+    }
+    if kind == "landing" {
+        "mason://landing".into()
+    } else if kind.starts_with("provider_") {
+        "mason://usage".into()
+    } else {
+        "mason://health".into()
+    }
+}
+
+/// A short title for a bar row: the spoken sentence, cut at 80 characters.
+fn title_of(sentence: &str) -> String {
+    let s = sentence.trim();
+    if s.chars().count() <= 80 {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(79).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// The task behind a `diagnosis:<id>` or `silent:<step run id>` key.
+fn task_behind(d: &Daemon, prefix: &str, id: u64) -> Option<u64> {
+    match prefix {
+        "diagnosis" | "diagnosis-applied" => d
+            .store
+            .diagnoses(None)
+            .unwrap_or_default()
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.task),
+        "silent" => d
+            .world()
+            .ok()?
+            .step_runs
+            .get(&StepRunId(id))
+            .map(|r| r.task.0),
+        _ => None,
+    }
+}
+
+fn announcement_json(d: &Daemon, r: &AnnouncementRow) -> Value {
+    let target = target_of(&r.key, &r.kind, &|prefix, id| task_behind(d, prefix, id));
+    let parts: Vec<Value> = d
+        .notify
+        .mem()
+        .parts
+        .get(&r.key)
+        .map(|p| {
+            p.iter()
+                .map(|(title, target)| json!({"title": title, "target": target}))
+                .collect()
+        })
+        .unwrap_or_default();
     json!({
+        "target": target, "title": title_of(&r.sentence), "parts": parts,
+        "alert": parse_alert_key(&r.key).map(|a| a.0),
         "id": r.id, "key": r.key, "kind": r.kind, "sentence": r.sentence,
         "sound": r.sound, "speech": r.speech,
         "sound_name": n::sound_for(&r.kind).name(),
@@ -1440,7 +1538,13 @@ pub fn claim_at(d: &Daemon, client: &str, muted: bool, now: u64) -> Value {
         "reaches_without_monitor": settings.reaches_without_monitor(),
         "speaker": me,
         "speaker_id": *speaker,
-        "announcements": rows.iter().map(announcement_json).collect::<Vec<_>>(),
+        // The alerts that still hold: a monitor drops the bar row of one that is not listed.
+        "live_alerts": if me {
+            live_alerts(d, true).unwrap_or_default().into_iter().map(|a| a.key).collect::<Vec<_>>()
+        } else {
+            vec![]
+        },
+        "announcements": rows.iter().map(|r| announcement_json(d, r)).collect::<Vec<_>>(),
     })
 }
 
@@ -1533,13 +1637,61 @@ pub fn status(d: &Daemon) -> Value {
         "deliveries": d.store.recent_audible_deliveries(20).unwrap_or_default().iter().map(|r| json!({
             "alert": r.alert, "since": r.since, "channel": r.channel, "delivery": r.delivery, "ok": r.ok, "at": r.at,
         })).collect::<Vec<_>>(),
-        "recent": d.store.announcements(10).unwrap_or_default().iter().map(announcement_json).collect::<Vec<_>>(),
+        "recent": d.store.announcements(10).unwrap_or_default().iter().map(|r| announcement_json(d, r)).collect::<Vec<_>>(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_task(_: &str, _: u64) -> Option<u64> {
+        None
+    }
+
+    #[test]
+    fn every_announcement_carries_a_target() {
+        for (key, kind, want) in [
+            ("alert:failed:12:100:initial:01", "failed", "mason://task/12"),
+            ("alert:question:7:100:initial:11", "needs_you", "mason://task/7"),
+            ("landed:44", "landed", "mason://task/44"),
+            ("alert:landing:2:frozen:100:initial:01", "landing", "mason://landing"),
+            ("testing-pause:3:warn", "notice", "mason://landing"),
+            ("alert:provider-x:100:initial:01", "provider_limit", "mason://usage"),
+            ("alert:disk:100:initial:01", "disk", "mason://health"),
+            ("test:5", "info", "mason://health"),
+        ] {
+            assert_eq!(target_of(key, kind, &no_task), want, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_task_alert_targets_the_task_not_health() {
+        let resolve = |p: &str, id: u64| (p == "diagnosis" && id == 9).then_some(31);
+        assert_eq!(
+            target_of("alert:diagnosis:9:100:initial:01", "diagnosis", &resolve),
+            "mason://task/31"
+        );
+        assert_eq!(
+            target_of("alert:diagnosis:8:100:initial:01", "diagnosis", &resolve),
+            "mason://health"
+        );
+    }
+
+    #[test]
+    fn a_folded_summary_keeps_each_parts_target() {
+        let rows = [
+            ("alert:failed:3:1:initial:01", "failed", "Task 3 failed."),
+            ("landed:4", "landed", "Task 4 landed."),
+        ];
+        let parts: Vec<(String, String)> = rows
+            .iter()
+            .map(|(k, kind, s)| (title_of(s), target_of(k, kind, &no_task)))
+            .collect();
+        assert_eq!(parts[0], ("Task 3 failed.".into(), "mason://task/3".into()));
+        assert_eq!(parts[1].1, "mason://task/4");
+        assert!(title_of(&"x".repeat(200)).chars().count() <= 80);
+    }
 
     #[test]
     fn empty_settings_are_the_defaults() {

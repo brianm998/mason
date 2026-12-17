@@ -232,6 +232,9 @@ pub struct LandingConfig {
     pub resolve_parallel: usize,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
+    /// How many times a failed base-fix task is sent back to development with the red logs
+    /// before a fresh fix task is filed in its place (#2922).
+    pub fix_task_rounds: u32,
     /// `[resolve] max_deferrals`: batches in a row a task may be deferred for a conflict with
     /// its mates before it is sent back to development (#2783).
     pub max_deferrals: u32,
@@ -273,6 +276,10 @@ pub struct LandingConfig {
     /// `[plan] predict_jobs` (#2822): the most git processes the background conflict prediction
     /// runs at once. 0: prediction is off.
     pub predict_jobs: usize,
+    /// `[plan] difficult_max` (#3052): the most tasks in a batch that holds a difficult task.
+    pub difficult_max: usize,
+    /// `[plan] hotspots` (#3052): globs of files whose change makes a task difficult.
+    pub hotspots: Vec<String>,
     /// Keys this build does not know, skipped by [`parse_lenient`] (a newer MASON's file). Never
     /// set by [`parse`], which refuses them. Each is a sentence for the operator.
     pub ignored: Vec<String>,
@@ -322,6 +329,7 @@ impl Default for LandingConfig {
             resolve: Default::default(),
             resolve_parallel: 1,
             max_fold: 3,
+            fix_task_rounds: DEFAULT_FIX_TASK_ROUNDS,
             max_deferrals: 2,
             ci_local: Default::default(),
             floor_where: None,
@@ -334,6 +342,8 @@ impl Default for LandingConfig {
             testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
             predict_jobs: DEFAULT_PREDICT_JOBS,
+            difficult_max: DEFAULT_DIFFICULT_MAX,
+            hotspots: vec![],
             ignored: vec![],
         }
     }
@@ -435,8 +445,14 @@ impl Default for TestingPauseHint {
     }
 }
 
+/// The default of `fix_task_rounds`.
+pub const DEFAULT_FIX_TASK_ROUNDS: u32 = 3;
+
 /// The default of `[plan] predict_jobs`.
 pub const DEFAULT_PREDICT_JOBS: usize = 4;
+
+/// The default of `[plan] difficult_max`.
+pub const DEFAULT_DIFFICULT_MAX: usize = 3;
 
 pub const TOP: &[&str] = &[
     "mode",
@@ -453,6 +469,7 @@ pub const TOP: &[&str] = &[
     "json_union",
     "resolve",
     "max_fold",
+    "fix_task_rounds",
     "ci",
     "floor_where",
     "full_test_max_age",
@@ -522,6 +539,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "max_fold" => match v.as_integer() {
                 Some(n) if (1..=20).contains(&n) => c.max_fold = n as u32,
                 _ => p.push("max_fold: must be a whole number from 1 to 20".into()),
+            },
+            "fix_task_rounds" => match v.as_integer() {
+                Some(n) if (1..=20).contains(&n) => c.fix_task_rounds = n as u32,
+                _ => p.push("fix_task_rounds: must be a whole number from 1 to 20".into()),
             },
             "verify" => match v.as_str() {
                 Some("before") => c.verify = Verify::Before,
@@ -627,6 +648,35 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "generated" {
+                            let list: Option<Vec<crate::resolve::Generated>> =
+                                rv.as_array().and_then(|a| {
+                                    a.iter()
+                                        .map(|x| {
+                                            let t = x.as_inline_table()?;
+                                            let get = |k: &str| {
+                                                t.get(k)
+                                                    .and_then(|v| v.as_str())
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .map(String::from)
+                                            };
+                                            Some(crate::resolve::Generated {
+                                                file: get("file")?,
+                                                command: get("command")?,
+                                            })
+                                        })
+                                        .collect()
+                                });
+                            match list {
+                                Some(l) => c.resolve.generated = l,
+                                None => p.push(
+                                    "resolve.generated: must be a list of { file, command } \
+                                     tables"
+                                        .into(),
+                                ),
+                            }
+                            continue;
+                        }
                         let globs: Option<Vec<String>> = rv.as_array().and_then(|a| {
                             a.iter()
                                 .map(|x| {
@@ -650,7 +700,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  generated_lists (a list built from the directory), \
-                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals, \
+                                 sorted_lines, append_lines, sorted_rows, generated, json_union, max_deferrals, \
                                  parallel"
                             )),
                         }
@@ -668,8 +718,28 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                     "plan.predict_jobs: must be a whole number from 0 to 64".into(),
                                 ),
                             },
+                            "difficult_max" => match pv.as_integer() {
+                                Some(n) if (1..=1000).contains(&n) => {
+                                    c.difficult_max = n as usize
+                                }
+                                _ => p.push(
+                                    "plan.difficult_max: must be a whole number from 1 to 1000"
+                                        .into(),
+                                ),
+                            },
+                            "hotspots" => match pv.as_array().map(|a| {
+                                a.iter()
+                                    .map(|x| x.as_str().filter(|s| !s.trim().is_empty()))
+                                    .collect::<Option<Vec<_>>>()
+                            }) {
+                                Some(Some(g)) => {
+                                    c.hotspots = g.into_iter().map(String::from).collect()
+                                }
+                                _ => p.push("plan.hotspots: must be a list of glob strings".into()),
+                            },
                             other => unknown.push(format!(
-                                "plan: unknown key `{other}`; the key is predict_jobs"
+                                "plan: unknown key `{other}`; the keys are predict_jobs, \
+                                 difficult_max, hotspots"
                             )),
                         }
                     }
@@ -1013,6 +1083,22 @@ pub fn whole_later_problems(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn resolve_generated_entries_parse() {
+        let text =
+            "[resolve]\ngenerated = [{ file = \"docs/c.tsv\", command = \"python3 -I g.py\" }]\n";
+        let c = super::parse(text).unwrap();
+        assert_eq!(
+            c.resolve.generated,
+            vec![crate::resolve::Generated {
+                file: "docs/c.tsv".into(),
+                command: "python3 -I g.py".into()
+            }]
+        );
+        assert!(super::parse("[resolve]\ngenerated = [{ file = \"x\" }]\n").is_err());
+        assert!(super::parse("[resolve]\ngenerated = [\"x\"]\n").is_err());
+    }
+
+    #[test]
     fn lenient_parse_skips_keys_a_newer_mason_wrote() {
         let text = "window = \"5m\"\nfuture_key = 1\n[[tier]]\nname = \"lint\"\nnext_thing = true\n\n[resolve]\nmigrations = [\"a\"]\nfancy = [\"b\"]\n";
         let c = parse_lenient(text).unwrap();
@@ -1134,6 +1220,17 @@ mod tests {
         assert_eq!(parse("[plan]\npredict_jobs = 0\n").unwrap().predict_jobs, 0);
         assert!(parse("[plan]\npredict_jobs = -1\n").is_err());
         assert!(parse("[plan]\nother = 1\n").is_err());
+    }
+
+    #[test]
+    fn difficult_max_and_hotspots_read_the_plan_table() {
+        let c = parse("").unwrap();
+        assert_eq!((c.difficult_max, c.hotspots.len()), (3, 0));
+        let c = parse("[plan]\ndifficult_max = 2\nhotspots = [\"a/**\", \"b.rs\"]\n").unwrap();
+        assert_eq!(c.difficult_max, 2);
+        assert_eq!(c.hotspots, vec!["a/**".to_string(), "b.rs".to_string()]);
+        assert!(parse("[plan]\ndifficult_max = 0\n").is_err());
+        assert!(parse("[plan]\nhotspots = [1]\n").is_err());
     }
 
     #[test]
@@ -1305,6 +1402,19 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
         }
         let err = parse("[on_red]\nladder = [\"fix\"]\nfix_attempts = \"3\"").unwrap_err();
         assert!(err.iter().any(|e| e.contains("must be 1 to 5")));
+    }
+
+    #[test]
+    fn fix_task_rounds_defaults_to_three_and_is_checked() {
+        assert_eq!(parse("mode = \"direct\"").unwrap().fix_task_rounds, 3);
+        assert_eq!(parse("fix_task_rounds = 5").unwrap().fix_task_rounds, 5);
+        for bad in ["0", "21", "\"3\""] {
+            let err = parse(&format!("fix_task_rounds = {bad}")).unwrap_err();
+            assert!(
+                err.iter().any(|e| e.contains("fix_task_rounds:")),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

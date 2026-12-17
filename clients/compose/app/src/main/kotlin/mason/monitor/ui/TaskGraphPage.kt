@@ -53,11 +53,17 @@ import mason.v1.ProgressCell
 import mason.v1.TaskGraphView
 
 /** A card's colour by status: running green, waiting amber, problem red, done the muted neutral. */
-internal fun Theme.graph(tone: GraphTone): Color = when (tone) {
-    GraphTone.Running -> ok
-    GraphTone.Waiting -> slow
-    GraphTone.Problem -> attention
-    GraphTone.Done -> muted
+internal fun Theme.graph(tone: GraphTone, waiting: Boolean = false): Color {
+    val c = when (tone) {
+        GraphTone.Running -> ok
+        GraphTone.Waiting -> slow
+        GraphTone.Problem -> attention
+        GraphTone.Done -> muted
+    }
+    if (!waiting) return c
+    // A waiting card keeps the hue and the lightness at 45% of the saturation (#3057).
+    val (r, g, b) = CardFade.fade(c.red.toDouble(), c.green.toDouble(), c.blue.toDouble(), true)
+    return Color(r.toFloat(), g.toFloat(), b.toFloat(), c.alpha)
 }
 
 private fun Theme.edgeColor() = text.copy(alpha = 0.55f)
@@ -78,7 +84,11 @@ internal fun TaskGraphEdges(graph: TaskGraphView, geometry: TaskGraphGeometry, m
                 else lineTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
             }
             drawPath(line, color, style = Stroke(width = 1.5f * d,
-                    pathEffect = if (e.isHold) PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d)) else null))
+                    pathEffect = when {
+                        e.isHold -> PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d))
+                        e.isWait -> PathEffect.dashPathEffect(floatArrayOf(1.5f * d, 3.5f * d))
+                        else -> null
+                    }))
             val head = Path().apply {
                 moveTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                 lineTo(e.wingA.x.toFloat() * d, e.wingA.y.toFloat() * d)
@@ -112,6 +122,9 @@ internal fun GraphNodePanel(node: GraphNode, openNeed: (Long) -> Unit, modifier:
         Text(GraphTone.of(node.status).word, style = theme.small(FontWeight.SemiBold, theme.graph(GraphTone.of(node.status))),
             modifier = Modifier.testTag("graph:panel:status"))
         if (node.status_text.isNotEmpty()) Text(node.status_text, style = theme.small(color = theme.text), modifier = Modifier.testTag("graph:panel:status-text"))
+        CardFade.phrase(node.row?.waiting_on ?: "").takeIf { it.isNotEmpty() }?.let {
+            Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("graph:panel:waiting"))
+        }
         val run = if (node.state in GraphProgress.FINISHED) null else cells.running
         if (run != null) {
             val now = if (model != null) rememberDaemonNow(model) else System.currentTimeMillis()
@@ -208,7 +221,91 @@ internal fun Modifier.zoneHeadingDoubleClick(model: MonitorModel?, state: String
         .testTag("graph:zone")
 }
 
-/** The whole graph: zone headings and separators, then the edges, then the cards on top. */
+/** The zone headings and the "Landed N >" cell at their canvas positions, in a box of the canvas' size. */
+@Composable
+internal fun TaskGraphHeadingCells(graph: TaskGraphView, g: TaskGraphGeometry, model: MonitorModel?, openLanded: () -> Unit) {
+    Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp)) {
+        graph.zones.forEachIndexed { i, z ->
+            val r = g.zoneRect(z.first_slot, z.last_slot)
+            Box(Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).zoneHeadingDoubleClick(model, z.state)) {
+                ZoneHeading(z.state, "${z.title} ${z.count}", Modifier.fillMaxWidth().testTag("graph:zone:$i"))
+            }
+        }
+        if (g.hasLanded) {
+            val r = g.landedRect()
+            ZoneHeading("landed", LandedPageData.cellText(graph.landed_count),
+                Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).clickable(onClick = openLanded).testTag("graph:landed"))
+        }
+    }
+}
+
+/** The label of a board group, as the Swift monitor words it: a pool says it has no dependencies; a cluster over several projects lists them. */
+internal fun groupTitle(g: mason.v1.GraphGroup): String =
+    if (g.kind == "pool") "No dependencies · ${g.label}"
+    else if (g.projects.size > 1) "${g.label}\n${g.projects.joinToString(", ")}" else g.label
+
+/** The priority labels of the bands and the board layout's group labels at their canvas positions; [background] puts the page colour behind each. */
+@Composable
+internal fun TaskGraphBandCells(graph: TaskGraphView, g: TaskGraphGeometry, background: Boolean = false) {
+    val theme = LocalTheme.current
+    Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp)) {
+        graph.bands.forEach { b ->
+            val r = g.bandLabelRect(b)
+            Text("${b.priority.replaceFirstChar { it.uppercase() }} ${b.count}", style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = 1,
+                modifier = Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).let { if (background) it.background(theme.background) else it }
+                    .testTag("graph:band:${b.priority}"))
+        }
+        // The board layout has no bands: its group labels share their edge.
+        graph.groups.forEachIndexed { i, grp ->
+            val r = g.groupLabelRect(grp)
+            Text(groupTitle(grp), style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = if (g.vertical) 3 else 6, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.offset(r.minX.dp, r.minY.dp).size(r.width.dp, r.height.dp).let { if (background) it.background(theme.background) else it }
+                    .testTag("graph:group:$i"))
+        }
+    }
+}
+
+/** A strip pinned to the left (or top) edge: [extent] thick (null: no strip, no background), cells moved by [shift] dp. */
+@Composable
+private fun PinnedStrip(left: Boolean, extent: Double?, shiftX: Double, shiftY: Double, tag: String, cells: @Composable () -> Unit) {
+    val theme = LocalTheme.current
+    val base = if (left) Modifier.fillMaxHeight().let { if (extent != null) it.width(extent.dp) else it.fillMaxWidth() }
+               else Modifier.fillMaxWidth().let { if (extent != null) it.height(extent.dp) else it.fillMaxHeight() }
+    Box(base.clipToBounds().let { if (extent != null) it.background(theme.background) else it }.testTag(tag)) {
+        Box(Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).offset(shiftX.dp, shiftY.dp)) { cells() }
+    }
+}
+
+/**
+ * The state labels and the band labels pinned over a scrolled graph. [scrollX] and [scrollY] are the
+ * scroll offsets in dp. The state labels are drawn after the band labels, so they are above them in the corner.
+ */
+@Composable
+internal fun TaskGraphPinnedLayers(
+    graph: TaskGraphView,
+    scrollX: Double,
+    scrollY: Double,
+    size: TaskCardSize = TaskCardSize.S,
+    vertical: Boolean = false,
+    model: MonitorModel? = null,
+    openLanded: () -> Unit = {},
+) {
+    val theme = LocalTheme.current
+    val g = remember(graph, size, vertical, theme.scale) { TaskGraphGeometry.of(graph, 1.0, vertical, theme.scale, size) }
+    Box(Modifier.fillMaxSize().clipToBounds()) {
+        if (graph.bands.isNotEmpty() || graph.groups.isNotEmpty()) {
+            val s = g.pinnedShift(scrollX, scrollY, headings = false)
+            if (vertical) PinnedStrip(false, g.bandStripExtent, s.x, s.y, "graph:pinned-bands") { TaskGraphBandCells(graph, g) }
+            else Box(Modifier.testTag("graph:pinned-bands").wrapContentSize(Alignment.TopStart, unbounded = true).offset(s.x.dp, s.y.dp)) {
+                TaskGraphBandCells(graph, g, background = true)
+            }
+        }
+        val h = g.pinnedShift(scrollX, scrollY, headings = true)
+        PinnedStrip(vertical, g.headingStripExtent, h.x, h.y, "graph:pinned-headings") { TaskGraphHeadingCells(graph, g, model, openLanded) }
+    }
+}
+
+/** The whole graph: zone headings and separators, then the edges, then the cards on top. With [labels] off the zone and band labels are left to the pinned layers. */
 @Composable
 internal fun TaskGraphCanvas(
     graph: TaskGraphView,
@@ -216,34 +313,33 @@ internal fun TaskGraphCanvas(
     size: TaskCardSize = TaskCardSize.S,
     vertical: Boolean = false,
     model: MonitorModel? = null,
+    labels: Boolean = true,
     open: (Long) -> Unit,
 ) {
     val theme = LocalTheme.current
     val g = remember(graph, size, vertical, theme.scale) { TaskGraphGeometry.of(graph, 1.0, vertical, theme.scale, size) }
     Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:canvas")) {
+        if (labels) {
+            TaskGraphHeadingCells(graph, g, model, openLanded)
+            TaskGraphBandCells(graph, g)
+        }
         graph.zones.forEachIndexed { i, z ->
-            val r = g.zoneRect(z.first_slot, z.last_slot)
-            Box(Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).zoneHeadingDoubleClick(model, z.state)) {
-                ZoneHeading(z.state, "${z.title} ${z.count}", Modifier.fillMaxWidth().testTag("graph:zone:$i"))
-            }
             if (i > 0) {
                 val rule = g.zoneRule(z.first_slot)
                 Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border))
             }
         }
+        graph.groups.forEachIndexed { i, grp ->
+            if (i > 0) {
+                val rule = g.groupRule(grp)
+                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border).testTag("graph:group-rule:$i"))
+            }
+        }
         graph.bands.forEachIndexed { i, b ->
-            val r = g.bandLabelRect(b)
-            Text("${b.priority.replaceFirstChar { it.uppercase() }} ${b.count}", style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = 1,
-                modifier = Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).testTag("graph:band:${b.priority}"))
             if (i > 0) {
                 val rule = g.bandRule(b)
                 Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border).testTag("graph:band-rule:${b.priority}"))
             }
-        }
-        if (g.hasLanded) {
-            val r = g.landedRect()
-            ZoneHeading("landed", LandedPageData.cellText(graph.landed_count),
-                Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).clickable(onClick = openLanded).testTag("graph:landed"))
         }
         TaskGraphEdges(graph, g, Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:edges"))
         for (n in graph.nodes) {
@@ -266,12 +362,34 @@ internal fun RotateIcon(color: Color, modifier: Modifier = Modifier) {
     }
 }
 
+/** The Auto / Timeline / Board picker (#2757): a menu button; a choice is kept and sent as `Subscribe.graph_layout`. */
+@Composable
+internal fun GraphLayoutPicker(model: MonitorModel) {
+    val theme = LocalTheme.current
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Link("Layout: ${model.graphLayout.title}", modifier = Modifier.padding(horizontal = 8.dp).testTag("graph:layout").semantics {
+            contentDescription = "Graph layout: Auto, Timeline or Board"
+        }) { open = true }
+        androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            for (c in GraphLayoutChoice.values()) {
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Text(c.title, style = theme.small(color = theme.text)) },
+                    onClick = { model.pickGraphLayout(c); open = false },
+                    modifier = Modifier.testTag("graph:layout:${c.wire}"),
+                )
+            }
+        }
+    }
+}
+
 /** The size and orientation controls, in the page's upper right, outside the scroll area. */
 @Composable
 internal fun GraphControls(model: MonitorModel) {
     val theme = LocalTheme.current
     Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         TaskCardSizeControls(model, "graph", MonitorModel.KEY_GRAPH_SCALE, "graph")
+        GraphLayoutPicker(model)
         IconButton(onClick = model::toggleGraphOrientation,
             modifier = Modifier.testTag("graph:rotate").semantics {
                 contentDescription = if (model.graphVertical) "Show the graph horizontally" else "Show the graph vertically"
@@ -330,10 +448,11 @@ fun TaskGraphPage(model: MonitorModel) {
             Link("Timeline", modifier = Modifier.padding(horizontal = 8.dp).testTag("graph:timeline")) { model.go(Page.Timeline) }
             GraphControls(model)
         }
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(down), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+        Column(Modifier.fillMaxSize().verticalScroll(down), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
             if (g != null && (g.nodes.isNotEmpty() || g.landed_count > 0)) {
                 Box(Modifier.fillMaxWidth().horizontalScroll(horizontal)) {
-                    TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = size, vertical = vertical, model = model) { model.go(Page.Task(it)) }
+                    TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = size, vertical = vertical, model = model, labels = false) { model.go(Page.Task(it)) }
                 }
                 if (g.hidden_history > 0) {
                     Text("${g.hidden_history} older failed tasks not shown", style = theme.small(),
@@ -342,6 +461,11 @@ fun TaskGraphPage(model: MonitorModel) {
             } else {
                 Text("Nothing to show", style = theme.body(color = theme.muted), modifier = Modifier.testTag("graph:empty"))
             }
+        }
+        if (g != null && (g.nodes.isNotEmpty() || g.landed_count > 0)) {
+            // Pinned over the scrolled graph: it is the Column's first child, so its origin is this box's.
+            TaskGraphPinnedLayers(g, horizontal.value / density.toDouble(), down.value / density.toDouble(), size, vertical, model) { model.go(Page.Landed) }
+        }
         }
     }
 }
@@ -371,8 +495,10 @@ internal fun MiniTaskGraph(model: MonitorModel) {
         snapshotFlow { horizontal.maxValue }.first { it > 0 || x <= 0 }
         horizontal.scrollTo(x.toInt())
     }
-    Box(Modifier.fillMaxWidth().height((MINI_GRAPH_HEIGHT * theme.scale).dp).verticalScroll(down).horizontalScroll(horizontal)
-        .testTag("home:graph-strip")) {
-        TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = TaskCardSize.XS, vertical = false, model = model) { model.go(Page.Task(it)) }
+    Box(Modifier.fillMaxWidth().height((MINI_GRAPH_HEIGHT * theme.scale).dp).testTag("home:graph-strip")) {
+        Box(Modifier.fillMaxSize().verticalScroll(down).horizontalScroll(horizontal)) {
+            TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = TaskCardSize.XS, vertical = false, model = model, labels = false) { model.go(Page.Task(it)) }
+        }
+        TaskGraphPinnedLayers(g, horizontal.value / density.toDouble(), down.value / density.toDouble(), TaskCardSize.XS, false, model) { model.go(Page.Landed) }
     }
 }

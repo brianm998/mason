@@ -339,6 +339,18 @@ pub(crate) fn lists_partial(s: &Suite) -> bool {
             .is_some_and(|c| c.contains("test-shard.py"))
 }
 
+/// What the shards of a suite are balanced by: each test's median on GitHub (a node runs short
+/// tests about three times slower), else the one recorded before hosts were kept (#2903).
+pub(crate) fn shard_weights(
+    store: &mason_store::Store,
+    project: &str,
+    suite: &str,
+) -> std::collections::BTreeMap<String, u64> {
+    store
+        .test_medians(project, suite, Some(crate::placetimes::GITHUB))
+        .unwrap_or_default()
+}
+
 /// Which tests go to which shard, from the times and names this daemon has recorded for the
 /// suite (#701). Nothing recorded gives empty lists: every test then runs on its hash shard.
 pub(crate) fn shard_lists(
@@ -347,10 +359,7 @@ pub(crate) fn shard_lists(
     suite: &Suite,
     shards: u32,
 ) -> Vec<Vec<String>> {
-    let weights = d
-        .store
-        .test_medians(project, &suite.name)
-        .unwrap_or_default();
+    let weights = shard_weights(&d.store, project, &suite.name);
     let mut names: std::collections::BTreeSet<String> = weights.keys().cloned().collect();
     names.extend(d.store.passing_names(&suite.name).unwrap_or_default());
     // A test that was running far past its time at a cut-off has a shard of its own, so a real
@@ -543,7 +552,8 @@ pub(crate) fn exit_only_paths_command(command: &str, paths: &[String]) -> String
 
 /// The exit scripts a landing batch runs (decision 2200): the union of what its members add or
 /// edit (`own`, from the batch's diff) and what was red for a member in its last round (`red`),
-/// as sorted paths, each once. The coverage map is not read: the nightly run has the whole set.
+/// as sorted paths, each once. The map's picks are added on top of this list
+/// (decision 2809, `exitcov::landing_picks`); with no fresh map this is the whole list.
 pub fn landing_exit_scripts(own: &[String], red: &[String]) -> Vec<String> {
     let mut v: Vec<String> = own.iter().chain(red.iter()).cloned().collect();
     v.sort();
@@ -590,7 +600,7 @@ pub fn narrow_exit_for_landing(suite: &Suite, list: &[String]) -> Result<(Suite,
     }
     let s = narrowed_exit_step(suite, list);
     let note = format!(
-        "{}: narrowed to the batch's own {} script(s); the nightly full run has the rest",
+        "{}: narrowed to {} script(s) (the batch's own, its reds and the map's picks); the nightly full run has the rest",
         suite.name,
         list.len()
     );
@@ -681,7 +691,6 @@ pub(super) fn narrow_step(
     suite: &Suite,
     since: Option<&Since>,
     reds: Option<&Vec<String>>,
-    fail_first: bool,
     paths: Option<&[String]>,
 ) -> StepNarrow {
     // The exit scripts of a task's test step are its own (decision 1762), not the coverage map's.
@@ -695,7 +704,7 @@ pub(super) fn narrow_step(
     if suite.narrow_packages {
         let red_since = since.and(reds);
         let mut not_run = None;
-        let step = package_step(red_since, fail_first, || {
+        let step = package_step(red_since, || {
             match narrow_packages_for_step(c, suite, since, reds, paths) {
                 Ok(x) => Some(x),
                 Err(note) => {
@@ -705,7 +714,8 @@ pub(super) fn narrow_step(
             }
         });
         return match (step, not_run) {
-            (StepNarrow::Whole, Some(note)) => StepNarrow::NotRun(note),
+            // A suite with reds since the last green step is never left unrun.
+            (StepNarrow::Whole, Some(note)) if red_since.is_none() => StepNarrow::NotRun(note),
             (step, _) => step,
         };
     }
@@ -714,87 +724,50 @@ pub(super) fn narrow_step(
 }
 
 /// [`narrow_step`] for a package-narrowed suite. Tests that failed since the last green step
-/// (`red_since`) are not tracked by package, so the suite runs whole unless the fail-first
-/// phase will run every one of them by name before the narrowed pick (s1462). `narrow` gives
-/// `None` when the change cannot be read or reaches everything: the suite runs whole.
+/// (`red_since`) are not tracked by package, so the suite runs whole unless the narrowed pick
+/// is known to hold every one of them ([`reds_in_pick`]). `narrow` gives `None` when the change
+/// cannot be read or reaches everything: the suite runs whole.
 pub(super) fn package_step(
     red_since: Option<&Vec<String>>,
-    fail_first: bool,
     narrow: impl FnOnce() -> Option<(Suite, String, Option<Vec<String>>)>,
 ) -> StepNarrow {
-    if red_since.is_some_and(|r| !fail_first || !reds_fit_first_phase(r)) {
-        return StepNarrow::Whole;
-    }
     match narrow() {
+        Some((s, ..)) if red_since.is_some_and(|r| !reds_in_pick(r, &s)) => StepNarrow::Whole,
         Some((s, n, g)) => StepNarrow::Run(Box::new(s), n, g),
         None => StepNarrow::Whole,
     }
 }
 
-/// The most tests the fail-first phase runs.
+/// The most of a task's own reds that run first in each shard of the main run.
 pub(super) const FAIL_FIRST_CAP: usize = 20;
 
-/// How far back a red or a flake makes a test likely to fail.
-pub(super) const FAIL_FIRST_WINDOW_MS: u64 = 14 * 86_400_000;
-
-/// Whether a round's reds can all run in the first phase: each is known by name, and there are
-/// no more than it takes. A red with no names (a build, a hang) cannot be run by name.
+/// Whether a round's reds can all be run first: each is known by name, and there are no more
+/// than it takes. A red with no names (a build, a hang) cannot be run by name.
 pub(super) fn reds_fit_first_phase(reds: &[String]) -> bool {
     !reds.is_empty() && reds.len() <= FAIL_FIRST_CAP
 }
 
-/// The risk of each test of `suite` seen red lately: 2 for each task whose check last saw it
-/// red and for a test that failed on every run of a task's step, 1 for each flake.
-pub(super) fn fail_risk(
-    suite: &str,
-    sightings: &[(u64, String, String, u64)],
-    flaky: &[(String, String, u64)],
-    persistent: &[(String, String, u64)],
-) -> std::collections::BTreeMap<String, u32> {
-    let seen = sightings.iter().map(|(_, s, t, _)| (s, t, 2));
-    let stayed = persistent.iter().map(|(s, t, _)| (s, t, 2));
-    let flaked = flaky.iter().map(|(s, t, _)| (s, t, 1));
-    let mut risk: std::collections::BTreeMap<String, u32> = Default::default();
-    for (s, t, by) in seen.chain(stayed).chain(flaked) {
-        if s == suite {
-            *risk.entry(t.clone()).or_default() += by;
-        }
+/// The tests each shard of the main run runs first: the task's own reds that are not known-red,
+/// when they all fit ([`reds_fit_first_phase`]); empty otherwise (nothing goes first).
+pub(super) fn first_list(own_reds: &[String], known: &[String]) -> Vec<String> {
+    if !reds_fit_first_phase(own_reds) {
+        return vec![];
     }
-    risk
-}
-
-/// The tests of `risk` to run first: the riskiest, then by name, no known-red one, at most
-/// [`FAIL_FIRST_CAP`].
-pub(super) fn rank_by_risk(
-    risk: &std::collections::BTreeMap<String, u32>,
-    quarantined: &[String],
-) -> Vec<String> {
-    let mut ranked: Vec<(&String, u32)> = risk
+    own_reds
         .iter()
-        .filter(|(t, r)| **r > 0 && !quarantined.contains(t))
-        .map(|(t, r)| (t, *r))
-        .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    ranked
-        .into_iter()
-        .take(FAIL_FIRST_CAP)
-        .map(|(t, _)| t.clone())
+        .filter(|t| !known.contains(t))
+        .cloned()
         .collect()
 }
 
-/// The risk map of `suite` from the store, over [`FAIL_FIRST_WINDOW_MS`].
-pub(super) fn fail_history(
-    store: &mason_store::Store,
-    suite: &str,
-    now: u64,
-) -> std::collections::BTreeMap<String, u32> {
-    let since = now.saturating_sub(FAIL_FIRST_WINDOW_MS);
-    fail_risk(
-        suite,
-        &store.red_sightings_since(since).unwrap_or_default(),
-        &store.flaky_since(since).unwrap_or_default(),
-        &store.persistent_reds_since(since).unwrap_or_default(),
-    )
+/// Whether every red is known to be in `pick`'s tests: the pick names its tests
+/// ([`Suite::selected_tests`], libtest filters) and each red contains one of them. A pick that
+/// does not name its tests proves nothing, so the suite runs whole.
+pub(super) fn reds_in_pick(reds: &[String], pick: &Suite) -> bool {
+    !reds.is_empty()
+        && reds
+            .iter()
+            .all(|r| pick.selected_tests.iter().any(|t| r.contains(t.as_str())))
 }
 
 /// The narrowed copy of `suite` for this task's test step (s386), with a note naming what it
@@ -1007,7 +980,7 @@ pub(super) fn narrow_packages_for_step(
         times: c
             .d
             .store
-            .test_medians(&c.project.id, &suite.name)
+            .test_medians(&c.project.id, &suite.name, None)
             .unwrap_or_default(),
         failed: reds.into_iter().flatten().cloned().collect(),
     });
@@ -2165,5 +2138,31 @@ mod landing_exit_tests {
             assert_eq!(narrowed_exit_step(&base, &list).shards, want);
         }
         assert!(narrow_exit_for_landing(&base, &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod shard_weight_tests {
+    use super::shard_weights;
+
+    #[test]
+    fn shards_balance_on_github_times_not_a_nodes() {
+        let d = tempfile::tempdir().unwrap();
+        let store = mason_store::Store::open(d.path().join("s.db")).unwrap();
+        let t = |n: &str, ms: u64| vec![(n.to_string(), ms)];
+        for n in ["a", "b", "c", "d"] {
+            store
+                .record_test_times("p", "cargo", "github", &t(n, 100), 1)
+                .unwrap();
+        }
+        store
+            .record_test_times("p", "cargo", "marmot", &t("a", 300), 2)
+            .unwrap();
+        let w = shard_weights(&store, "p", "cargo");
+        assert_eq!(w.get("a"), Some(&100));
+        let names = w.keys().cloned().collect();
+        let lists = crate::shards::assign(&names, &w, 2);
+        assert_eq!(lists[0].len(), 2);
+        assert_eq!(lists[1].len(), 2);
     }
 }

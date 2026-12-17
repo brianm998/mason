@@ -328,6 +328,7 @@ async fn session(
     let mut progress_bus = d.progress_bus.subscribe();
     let mut session_bus = d.session_bus.subscribe();
     let mut revoked = d.lan.revoked.subscribe();
+    let mut restart_bus = d.restart_bus.subscribe();
     let mut sub = Sub::default();
     if hello.commands_only {
         sub.views.clear();
@@ -654,6 +655,19 @@ async fn session(
                 let began = tokio::time::Instant::now();
                 if !send(&d, &mut sock, server(S::StepProgress(m)), enc).await { return }
                 skip_progress_until = progress_pause(began, began.elapsed());
+            }
+            note = restart_bus.recv() => {
+                let Ok(n) = note else { continue };
+                let m = Restarting {
+                    reason: n.reason.clone(),
+                    to: n.to.clone(),
+                    expected_back_ms: n.expected_back_ms as i64,
+                    planned_downtime_ms: n.planned_downtime_ms as i64,
+                };
+                let ok = send(&d, &mut sock, server(S::Restarting(m)), enc).await;
+                // Counted either way, so the announcer does not wait for a session that is gone.
+                d.restart_acks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if !ok { return }
             }
             push = session_bus.recv() => {
                 use tokio::sync::broadcast::error::RecvError;

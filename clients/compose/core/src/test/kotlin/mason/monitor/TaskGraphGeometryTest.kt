@@ -3,6 +3,7 @@ package mason.monitor
 
 import mason.v1.GraphBand
 import mason.v1.GraphEdge
+import mason.v1.GraphGroup
 import mason.v1.GraphNode
 import mason.v1.GraphZone
 import mason.v1.TaskGraphView
@@ -27,6 +28,13 @@ class TaskGraphGeometryTest {
         val paths = TaskGraphGeometry.of(v).edges(v)
         assertEquals(listOf("blocker", "hold"), paths.map { it.kind })
         assertEquals(listOf(false, true), paths.map { it.isHold })
+    }
+
+    @Test fun waitEdgeReadsAsAWait() {
+        val v = fixture().copy(edges = listOf(GraphEdge(from = 1, to = 3, kind = "wait")))
+        val p = TaskGraphGeometry.of(v).edges(v).single()
+        assertEquals(true, p.isWait)
+        assertEquals(false, p.isHold)
     }
 
     @Test fun pageRoundTripsThroughItsAddress() {
@@ -312,5 +320,78 @@ class TaskGraphGeometryTest {
             }
             assertTrue(g.cardRect(0, 0).minX >= g.zoneRect(0, 0).maxX)
         }
+    }
+
+    @Test fun pinnedHeadingOffsetFollowsOnlyTheFreeAxis() {
+        val m = TaskGraphGeometry.MARGIN
+        val col = TaskGraphGeometry.of(fixture(), 1.0, vertical = true)
+        assertEquals(GPoint(m, m + 80.0), col.pinnedHeadingOrigin(120.0, 80.0))
+        assertEquals(GPoint(0.0, -80.0), col.pinnedShift(120.0, 80.0, headings = true))
+        val row = TaskGraphGeometry.of(fixture(), 1.0, vertical = false)
+        assertEquals(GPoint(m + 120.0, m), row.pinnedHeadingOrigin(120.0, 80.0))
+        assertEquals(GPoint(-120.0, 0.0), row.pinnedShift(120.0, 80.0, headings = true))
+    }
+
+    @Test fun pinnedBandLabelOffsetFollowsTheOtherAxis() {
+        val m = TaskGraphGeometry.MARGIN
+        val col = TaskGraphGeometry.of(fixture(), 1.0, vertical = true)
+        assertEquals(GPoint(m + 120.0, m), col.pinnedBandLabelOrigin(120.0, 80.0))
+        assertEquals(GPoint(-120.0, 0.0), col.pinnedShift(120.0, 80.0, headings = false))
+        val row = TaskGraphGeometry.of(fixture(), 1.0, vertical = false)
+        assertEquals(GPoint(m, m + 80.0), row.pinnedBandLabelOrigin(120.0, 80.0))
+        assertEquals(GPoint(0.0, -80.0), row.pinnedShift(120.0, 80.0, headings = false))
+    }
+
+    /** Task #2757: a board view, two strips of lanes (a cluster of two, a pool of one), sharing three slots. */
+    private fun board() = TaskGraphView(
+        nodes = listOf(node(1, 0, 0), node(2, 1, 1), node(3, 2, 2), node(4, 0, 2)),
+        zones = listOf(zone("Queued", 0, 2)),
+        groups = listOf(
+            GraphGroup(label = "#1 · 3", first_lane = 0, last_lane = 1, count = 3, kind = "cluster"),
+            GraphGroup(label = "mason", first_lane = 2, last_lane = 2, count = 1, kind = "pool"),
+        ),
+        layout = "board",
+    )
+
+    @Test fun boardWidthIsTheGutterPlusTheSharedSlotsNotOneSlotPerCard() {
+        val g = TaskGraphGeometry.of(board())
+        assertEquals(TaskGraphGeometry.GROUP_GUTTER_WIDTH, g.groupGutter)
+        val slots = 3
+        val expect = TaskGraphGeometry.MARGIN * 2 + g.groupGutter + slots * g.cardWidth + (slots - 1) * TaskGraphGeometry.SLOT_GAP
+        assertEquals(expect, g.canvasWidth, 0.001)
+        assertEquals(3, g.laneCount)
+        assertTrue(g.cardRect(0, 0).minX >= TaskGraphGeometry.MARGIN + g.groupGutter)
+    }
+
+    @Test fun groupLabelsSitInTheGutterBesideTheirLanes() {
+        val v = board()
+        val g = TaskGraphGeometry.of(v)
+        val a = g.groupLabelRect(v.groups[0])
+        assertEquals(g.cardRect(0, 0).minY, a.minY, 0.001)
+        assertEquals(g.cardRect(0, 1).maxY, a.maxY, 0.001)
+        assertTrue(a.maxX <= g.cardRect(0, 0).minX)
+        assertEquals(g.cardRect(0, 2).minY, g.groupLabelRect(v.groups[1]).minY, 0.001)
+        assertTrue(g.groupRule(v.groups[1]).minY < g.cardRect(0, 2).minY)
+        val t = TaskGraphGeometry.of(v, vertical = true)
+        assertEquals(TaskGraphGeometry.GROUP_HEADER_HEIGHT, t.groupGutter)
+        assertTrue(t.groupLabelRect(v.groups[0]).maxY <= t.cardRect(0, 0).minY)
+        assertEquals(TaskGraphGeometry.MARGIN + TaskGraphGeometry.GROUP_HEADER_HEIGHT, t.bandStripExtent)
+    }
+
+    @Test fun timelineGeometryIsUnchangedByTheGroupFields() {
+        val g = TaskGraphGeometry.of(fixture())
+        assertEquals(0.0, g.groupGutter)
+        assertEquals(TaskGraphGeometry.MARGIN, g.cardRect(0, 0).minX, 0.001)
+        assertEquals(TaskGraphGeometry.MARGIN, TaskGraphGeometry.of(fixture()).slotOffset(0), 0.001)
+        assertEquals(TaskGraphGeometry.MARGIN + TaskGraphGeometry.BAND_LABEL_HEIGHT, TaskGraphGeometry.of(fixture(), vertical = true).slotOffset(0), 0.001)
+        // Bands present: still a timeline, no gutter.
+        val banded = fixture().copy(bands = listOf(GraphBand(priority = "normal", first_lane = 0, last_lane = 1, count = 4)))
+        assertEquals(0.0, TaskGraphGeometry.of(banded).groupGutter)
+    }
+
+    @Test fun theLayoutChoiceReadsKeptValuesAndFallsBackToAuto() {
+        assertEquals(GraphLayoutChoice.Board, GraphLayoutChoice.of("board"))
+        assertEquals(GraphLayoutChoice.Auto, GraphLayoutChoice.of(null))
+        assertEquals(GraphLayoutChoice.Auto, GraphLayoutChoice.of("nonsense"))
     }
 }

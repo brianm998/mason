@@ -33,6 +33,8 @@ pub struct Predict {
     sem_pairs: Vec<(u64, u64, Vec<Finding>)>,
     /// What a task's change breaks in the base tip (struct literals), by task.
     sem_base: BTreeMap<u64, Vec<Finding>>,
+    /// A resolve-ahead pass is running (#3052).
+    pub(crate) ahead_running: bool,
 }
 
 impl Predict {
@@ -49,6 +51,12 @@ impl Predict {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Record a predicted conflict between two waiting tasks (for tests of the views).
+    #[doc(hidden)]
+    pub fn note_pair(&mut self, a: u64, b: u64, files: Vec<String>) {
+        self.pairs.push((a, b, files));
     }
 
     /// The files `task` is predicted to conflict with the base tip over.
@@ -143,7 +151,7 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, waiting: &[
         .spawn(move || {
             let cache = pass(&worker, &repo, &old, &tip, &cfg, &waiting);
             let (sem_pairs, sem_base) = semantic_pass(&repo, &tip, &waiting);
-            crate::landing::with_predict(&worker, pid, |st| {
+            let todo = crate::landing::with_predict(&worker, pid, |st| {
                 st.running = false;
                 if st.tip == tip {
                     st.rebuild(&cache, &cfg);
@@ -153,8 +161,16 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, waiting: &[
                     }
                     let n = waiting.iter().map(|w| &w.1).collect::<BTreeSet<_>>().len();
                     st.complete = st.waiting == waiting && cache.len() == n * (n + 1) / 2;
+                    // Tasks predicted to conflict with the base are resolved while they wait.
+                    return waiting
+                        .iter()
+                        .filter(|(t, _)| st.base.contains_key(t))
+                        .cloned()
+                        .collect();
                 }
+                vec![]
             });
+            crate::difficult::start(&worker, pid, &cfg, &tip, todo);
         });
     if spawned.is_err() {
         crate::landing::with_predict(d, pid, |st| st.running = false);

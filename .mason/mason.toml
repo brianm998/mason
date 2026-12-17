@@ -66,22 +66,22 @@ ci_jobs = ["test (ubuntu-latest, *)"]
 # machine, seven times in b387-b418 (s702, decision 0695). The per-task narrowed runs are far
 # shorter and are not affected in practice; a run that hangs still ends here.
 timeout = "60m"
-build ="{project_test} --no-run"
+build = "{project_test} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" --workspace"
 # Per-test times (s634, decision 0627): libtest's `--report-time` ends each result line in
 # `<1.234s>`. Stable libtest accepts it only with RUSTC_BOOTSTRAP=1 in the test process's own
 # environment, so the variable goes to the test executables through a cargo `runner` and to the
 # doc tests through `RUSTDOC`, never to cargo or rustc: anyhow, thiserror and proc-macro2 rerun
 # their build scripts when it changes, and a run or build that differs from the last recompiles
 # most of the workspace (the in-test `cargo build` of tests/support strips it for the same reason).
-command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
-rerun = "{project_test} -- --exact {tests}"
+command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+rerun = "MASON_TEST_HELPERS_BUILT=1 {project_test} -- --exact {tests}"
 # The fast unit tier (#500, #2152): a landing batch whose tasks were all skipped by the owner runs this
 # instead of nothing, so two green tasks whose merge breaks a quick test are parked naming it (develop
 # went red twice on codec::tests::every_event_kind_round_trips). The library and binary tests of the
 # whole workspace, the same set and runner as [suite.cargo-unit]; no doc tests, no integration targets.
 # Duration on the node: not measured (no measurement was taken in this session).
 # The full run stays owed under the skip debts.
-fast_command = '''{project_test} --lib --bins --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+fast_command = '''MASON_TEST_HELPERS_BUILT=1 {project_test} --lib --bins --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 # On GitHub the whole suite does not fit one runner's 40 minutes (the `it` binary alone is 553 tests),
 # so it is split `shards` ways, balanced by the per-test times recorded above (#701, decision 0722).
 # Each runner runs `shard_command` instead of `command`: scripts/test-shard.py lists every test
@@ -90,7 +90,7 @@ fast_command = '''{project_test} --lib --bins --config 'target."cfg(unix)".runne
 # ignores both keys; a narrowed run (`dev_command`) is not split.
 # On since 2026-11-20, now that the daemon that reads these keys is running (s729 had them commented out).
 shards = 8
-shard_command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+shard_command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 # The affected tests, not the whole workspace (decision 0539, superseding 0205). `{tests_for_change}`
 # is the test targets a change can affect, selected from the measured coverage map
 # (crates/daemon/src/affected.rs): a changed test file runs itself, and a changed `src` file runs
@@ -101,12 +101,12 @@ shard_command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" p
 # (owner-edited). The landing batch keeps the narrowed selection past a red (`narrow_past_red` in
 # landing.toml) and the nightly full test (`[schedule.full-ci]`) is the backstop.
 # `: {packages}` is a no-op that a daemon older than s546 needs to accept the key.
-dev_command = ''': {packages}; RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
-dev_build = ": {packages}; {project_test} {tests_for_change} --no-run"
+dev_command = ''': {packages}; MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_build = ": {packages}; {project_test} {tests_for_change} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" {tests_for_change}"
 # A narrowed run that picks the packages or one whole test target is split like the whole run, with
 # the same script, so a change that selects the daemon's `it` binary is not one runner's 90 minutes
 # (#880, decision 0836). Several groups or a name filter stay on one runner.
-dev_shard_command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_shard_command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 narrow_packages = true
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$'
@@ -141,7 +141,7 @@ timeout = "60m"
 build = "{project_test} --lib --bins --no-run"
 command = '''{project_test} --lib --bins --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 dev_command = ''': {packages}; {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
-dev_build = ": {packages}; {project_test} {tests_for_change} --no-run"
+dev_build = ": {packages}; {project_test} {tests_for_change} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" {tests_for_change}"
 narrow_packages = true
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$'
@@ -205,10 +205,11 @@ uses = { test-suite = 1 }
 
 # The iOS app's unit bundle (#2865): `make ios-test` is a host-less XCTest bundle on a simulator (no UI test,
 # nothing on a screen) and refuses to run unless CI is set, because the coordinator's Xcode test certificate
-# hangs it; so it runs on GitHub's macOS runner only.
+# hangs it; so it runs on GitHub's macOS runner only. mason-run.yml's macOS image has no
+# XcodeGen, so the command installs it when missing.
 [suite.ios-unit]
 ci_jobs = ["monitor-ios"]
-command = "cd clients/swift && make ios-test"
+command = "command -v xcodegen >/dev/null 2>&1 || brew install xcodegen; cd clients/swift && make ios-test"
 parser = "xctest"
 min_tests = 1
 level = "unit"
@@ -257,7 +258,8 @@ ci_jobs = ["exit-scripts (ubuntu-latest, *)"]
 # Base runs still use the selection the daemon makes from its measured coverage map (decisions 1657
 # and 1658): the scripts the map says execute or open what the change touched, plus every script not
 # in the map; every script when there is no map. The landing `exit-scripts-landing` tier below
-# runs only the batch's own scripts (decision 2200).
+# runs the batch's own scripts and reds plus the scripts the map picks for its changed files, while
+# its budget allows (decision 2809, amending 2200); with no fresh map it runs only the own ones.
 # The nightly full run of every script is the `[schedule.full-ci]` run of ci.yml in the project
 # registration.
 timeout = "90m"
@@ -363,7 +365,12 @@ uses = { compile = 1 }
 # lint errors and five unformatted files landed in two days because neither the batch's tests nor
 # the rebuild of a skipped batch ran them (s521).
 [suite.lint]
-command = '''bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo run -q -p mason-conformance -- features clients/features.toml && echo "lint clean"'''
+# Each check is announced by `lint step K of 7: name`, so the monitors can say how far the lint
+# has got (display only: crates/daemon/src/batch_progress.rs reads the markers, and neither the
+# markers nor cargo's progress lines match pass_regex or fail_regex). Clippy writes its
+# `Building [=>] N/M: crate` lines without a terminal. The conformance run is not `-q`, so its
+# build shows in the log and the run does not look stalled.
+command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && cargo fmt --all -- --check && echo "lint step 6 of 7: clippy" && CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings && echo "lint step 7 of 7: conformance" && cargo run -p mason-conformance -- features clients/features.toml && echo "lint clean"'''
 parser = "regex"
 # Every check above prints nothing when clean, so the command ends with one result line.
 # '^$' would match no line of a clean run (see windows-check) and judge it vacuous.
@@ -373,6 +380,23 @@ min_tests = 1
 # Not "unit": [binding.unit] would also bind it to run_check and the test step. No binding
 # names this level, so only the landing tier runs it.
 level = "landing"
+
+# The regression set (decision 2756, amending 2811): tests that went red on develop before, from
+# `.mason/regression-tests.txt`. The landing daemon adds it to a batch of which every task is immune to
+# testing (a testing pause); it is in no step's `suites` and no impact line, so no other batch runs it
+# here (a change to C0 code gets the same lines through the narrowing, as the smoke set does).
+# `keep_on_skip`: a `tests:all` debt does not skip it, only a debt that names `regression` does. Its
+# green is evidence of `regression` alone, never of `cargo-workspace`, so no debt is settled by it.
+[suite.regression]
+command = '''bash "${MASON_GATES:-.}/scripts/run-regression-tests.sh" {project_test}'''
+timeout = "20m"
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
+level = "landing"
+keep_on_skip = true
+uses = { test-suite = 1 }
 
 # Optional mechanical repair for the lint suite. Only the landing fix rung invokes it.
 [suite.lint-fix]
@@ -403,11 +427,17 @@ min_tests = 1
 # development. The landing tier still runs it once over the batch's union.
 level = "portability"
 runs_on = "windows-2022"
+# The CI job that runs the same compile: a base-red freeze on this suite lifts when it is green on a later commit (task 3005).
+ci_jobs = ["windows"]
 
 # The exit scripts the batch's members add or edit, plus those red for a member in its last round,
-# run once over the merged tree (the `exit` tier of .mason/landing.toml, s669; decision 2200). The
-# daemon gives the list as MASON_EXIT_ONLY and runs nothing when it is empty; the coverage map is
-# not read here. The whole set is the nightly `[schedule.full-ci]` run.
+# run once over the merged tree (the `exit` tier of .mason/landing.toml, s669; decision 2200), plus
+# the scripts the exit-coverage map picks for the batch's changed files (decision 2809): not the
+# ones carrying `# mason: cargo-only`, not the ones the map does not hold, highest failure count
+# first, while the estimate by scripts/exit/weights.txt fits this limit minus the runner's 120 s
+# margin. The rest are named in the batch's notes ("left to the nightly") and run in the nightly
+# `[schedule.full-ci]` run. The daemon gives the list as MASON_EXIT_ONLY and runs nothing when it
+# is empty; with no map, or one older than 7 days, the list is the own scripts only.
 [suite.exit-scripts-landing]
 # The limit (20m) is a guess (decision 2200): a handful of scripts at up to 900 s each; revisit with `suite_times`.
 # Explicit, so a selection that cannot finish stops at a known limit; the runner's `not run` lines
@@ -470,11 +500,16 @@ when = ["test_step"]
 # it/landing_exit_tier reads it.
 ".mason/landing.toml" = ["cargo-workspace"]
 ".mason/smoke-tests.txt" = ["cargo-workspace"]
+# The regression set (decision 2756) is read by the `regression` suite and by `narrow_for`; the
+# repo test of its lines (`tests/regression_set`) is in the cargo suite.
+".mason/regression-tests.txt" = ["cargo-workspace"]
 # The tier manifest is read by the tier tests (`it` code_tiers) and `mason tiers why`.
 ".mason/tiers.toml" = ["cargo-workspace"]
 # The seed rules (s1152) are read by the daemon's rules tests (include_str!).
 ".mason/rules/**" = ["cargo-workspace"]
 ".mason/serial-tests.txt" = ["cargo-workspace"]
+# Read by crates/daemon/tests/it/doc_test_packages.rs and scripts/test-shard.py.
+".mason/doc-test-packages.txt" = ["cargo-workspace"]
 # The releases crate's repo_release_toml test reads the mason train (include_str!, s2291).
 ".mason/release.toml" = ["cargo-workspace"]
 # The conformance crate reads the mascot art list.

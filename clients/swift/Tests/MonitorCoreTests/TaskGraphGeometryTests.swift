@@ -214,4 +214,38 @@ final class TaskGraphGeometryTests: XCTestCase {
         XCTAssertEqual(paths.map(\.kind), ["", "hold"])
         XCTAssertEqual(paths.map(\.isHold), [false, true])
     }
+
+    func testAWaitEdgeReadsAsAWaitNotABlockerNorAHold() {
+        var v = TaskGraphView()
+        v.nodes = [node(1, slot: 0, lane: 0), node(2, slot: 1, lane: 0)]
+        var w = edge(2, 1)
+        w.kind = "wait"
+        v.edges = [w]
+        let paths = TaskGraphGeometry(v).edges(of: v)
+        XCTAssertEqual(paths.map(\.isWait), [true])
+        XCTAssertEqual(paths.map(\.isHold), [false])
+    }
+
+    func testPinnedHeadingOffsetFollowsOnlyTheFreeAxis() {
+        let m = TaskGraphGeometry.margin
+        let scroll = CGPoint(x: 120, y: 80)
+        let col = TaskGraphGeometry(slotCount: 3, laneCount: 2, vertical: true)
+        XCTAssertEqual(col.pinnedHeadingOrigin(scroll: scroll), CGPoint(x: m, y: m + 80))
+        XCTAssertEqual(col.pinnedShift(scroll: scroll, headings: true), CGPoint(x: 0, y: -80))
+        let row = TaskGraphGeometry(slotCount: 3, laneCount: 2, vertical: false)
+        XCTAssertEqual(row.pinnedHeadingOrigin(scroll: scroll), CGPoint(x: m + 120, y: m))
+        XCTAssertEqual(row.pinnedShift(scroll: scroll, headings: true), CGPoint(x: -120, y: 0))
+    }
+
+    func testPinnedBandLabelOffsetFollowsTheOtherAxis() {
+        let m = TaskGraphGeometry.margin
+        let scroll = CGPoint(x: 120, y: 80)
+        let col = TaskGraphGeometry(slotCount: 3, laneCount: 2, gutter: 22, vertical: true)
+        XCTAssertEqual(col.pinnedBandLabelOrigin(scroll: scroll), CGPoint(x: m + 120, y: m))
+        XCTAssertEqual(col.pinnedShift(scroll: scroll, headings: false), CGPoint(x: -120, y: 0))
+        XCTAssertEqual(col.bandStripExtent, m + 22)
+        let row = TaskGraphGeometry(slotCount: 3, laneCount: 2, gutter: 56, vertical: false)
+        XCTAssertEqual(row.pinnedBandLabelOrigin(scroll: scroll), CGPoint(x: m, y: m + 80))
+        XCTAssertEqual(row.pinnedShift(scroll: scroll, headings: false), CGPoint(x: 0, y: -80))
+    }
 }

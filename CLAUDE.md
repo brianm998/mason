@@ -47,6 +47,8 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   run `run_check` name `tests` with `tests: ["sNNNN"]` and get it green before `submit_change`.
 - If you add an exit script: After adding `scripts/exit/sNNNN.sh`, run `python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv`
   and commit the census with the script (the `exit-census` suite fails a script without a row).
+- If you add an exit script: run `bash scripts/check-exit-guards.sh && bash scripts/check-exit-portability.sh` (shell only, allowed on this Mac)
+  before `submit_change`; the landing `lint` tier runs them and one red parks the whole batch.
 - If you add an exit script: Don't add a line to `scripts/exit/weights.txt` for a new exit script: unknown scripts weigh 60 and
   `record-exit-weights.sh` measures them; appending there makes batch-mates conflict.
 - An exit-scripts `FAIL sN (not run: out of time; ...)` is not a failure: run the check again to
@@ -54,6 +56,7 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   scripts that ran and failed, and are not known red at the base, as yours. This is for a check
   or test step only: a landing batch whose runner ran out of time is held, not sent back, so a
   landing send-back never turns on a `not run` line and you do not resubmit unchanged for one.
+- A `cargo-workspace` red whose only named failures are marked "not yours" (base reds with a fix task), and that GitHub cut at its 3600 s runner limit, is not yours: change no code for it; resubmit unchanged and name the fix tasks it waits on.
 - `run_check` `build` and `unit` are cargo-only and select nothing for clients/swift or
   clients/compose: before `submit_change` on a client change, run `run_check` name `tests` with
   `changed: true` (it runs swift-clients/compose-clients on their node) and get it green.
@@ -118,4 +121,5 @@ A field added to a struct that several crates build literally (e.g. `AgentCaps` 
 - Add a new `[feature.<name>]` table to `clients/features.toml` right after the related feature's table, never at the end of the file: every client task appends there, so batch-mates conflict (#1649, #1690).
 - A `[feature.<name>]` table in clients/features.toml whose clients differ (one "done", another "todo" or "na") needs `platform_reason`, and android "todo"/"na" its own `android_reason`; only the landing lint tier checks it (conformance features), so add them before you submit (#2193, #2206, #2216, #2218-#2220, #2251).
 - A new `EventKind`: put its variant (crates/core/src/event.rs), its `encode`/`decode` arms and its `samples()` entry (crates/store/src/codec.rs) right after the kind it relates to, not after the last one; tasks that all append at the end conflict in every batch.
+- A land refusal "breaks code on the base: adds <field> to <Struct>" whose flagged lines are a same-named struct in another module or crate, or a `-> path::Type {` return type, is a false semantic finding: resubmit unchanged and say so in the submission; never rename your structs to get past it.
 - A conflict in docs/config/census.tsv: take develop's file, then run `python3 -I docs/config/config-census.py` on the merged tree and commit its output; never hand-merge its rows.

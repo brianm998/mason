@@ -42,14 +42,21 @@ struct LandingBatchPage: View {
         let color = batchSeverityColor(b.severity, theme)
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text(LandingPages.headline(d)).font(theme.title()).foregroundStyle(color)
-            if !b.severityReason.isEmpty && b.severity != "ok" {
+            if b.steps.isEmpty && !b.severityReason.isEmpty && b.severity != "ok" {
                 Text("\(b.severity): \(b.severityReason)").font(theme.body()).foregroundStyle(color)
             }
-            if b.running { Text(LandingCardText.timing(b)).font(theme.body()).foregroundStyle(theme.muted) }
+            if b.running && b.steps.isEmpty { Text(LandingCardText.timing(b)).font(theme.body()).foregroundStyle(theme.muted) }
+            if b.running { LandingStepStripView(batch: b, compact: compact) }
+            if b.lastProgressMs > 0 {
+                Text("Nothing reported for \(LandingCardText.duration(b.lastProgressMs))").font(theme.small()).foregroundStyle(theme.muted)
+            }
             let w = LandingPages.waiting(d)
             if !w.isEmpty { Text(w).font(theme.body()) }
             LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
         }
+        LandingBatchStepsSection(steps: Array(d.steps))
+        LandingRedTestsSection(tests: Array(d.redTests))
+        LandingSuiteRunsSection(runs: Array(d.suiteRuns))
         section("Tasks") {
             ForEach(d.members, id: \.task) { m in
                 TaskLink(title: LandingPages.memberText(m), font: theme.body()) { model.go(.task(m.task)) }
@@ -82,9 +89,6 @@ struct LandingBatchPage: View {
         let all = GithubLinks.all(Array(d.githubLinks))
         if !all.isEmpty || !live.isEmpty {
             section("GitHub") { GithubLinkList(links: all.isEmpty ? live : all) }
-        }
-        if !d.phases.isEmpty {
-            section("Phases", folded: true) { ForEach(Array(d.phases.enumerated()), id: \.offset) { _, p in Text(LandingPages.phaseText(p)).font(theme.body()) } }
         }
         if !d.note.isEmpty || !b.note.isEmpty {
             section("Notes") { Text(d.note.isEmpty ? b.note : d.note).font(theme.body()) }

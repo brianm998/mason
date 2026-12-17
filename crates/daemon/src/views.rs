@@ -283,6 +283,12 @@ pub(crate) fn owner_action_open(d: &Daemon, w: &World, t: &Task) -> Option<Owner
 }
 
 impl<'a> Ctx<'a> {
+    /// The same views as of `now` (a test drives the clock through this).
+    pub fn at(mut self, now: u64) -> Ctx<'a> {
+        self.now = now;
+        self
+    }
+
     pub fn new(d: &'a Daemon, w: &'a World) -> Ctx<'a> {
         let mut issues = std::collections::HashMap::new();
         for p in d.projects().values() {
@@ -749,60 +755,93 @@ impl<'a> Ctx<'a> {
     /// [`Self::why_waiting`], with the task a file hold holds it for when the sentence is the
     /// file hold's (#2253), from one call of `file_hold`.
     pub(crate) fn why_waiting_held(&self, t: &Task) -> (String, Option<TaskId>) {
-        let plain = |s: String| (s, None);
+        let (s, h, _) = self.why_waiting_kind(t);
+        (s, h)
+    }
+
+    /// What the task waits on, as `TaskRow.waiting_on` says it (#3057): `landing`, `resource`,
+    /// `other` or "".
+    pub(crate) fn waiting_on(&self, t: &Task) -> String {
+        self.why_waiting_kind(t).2.to_string()
+    }
+
+    /// [`Self::why_waiting_held`], with what the wait is on: `landing` (a file hold),
+    /// `resource` (a slot, CPU, disk, memory, an LLM session the broker holds it for, a provider limit), `other` (a
+    /// start time, a red base, the daemon's own command) or "" (not waiting, waiting for the
+    /// owner, or held only by `--after` blockers): one call, so the words and the kind agree.
+    pub(crate) fn why_waiting_kind(&self, t: &Task) -> (String, Option<TaskId>, &'static str) {
+        let plain = |s: String, k: &'static str| (s, None, k);
         // A session waiting at a provider limit says so, with when it should pass (task 1645).
         if let Some(l) = crate::moves::line(self.d, t.id.0) {
-            return plain(l);
+            return plain(l, "resource");
         }
         if let Some(i) = self.own_command(t) {
-            return plain(i.sentence);
+            return plain(i.sentence, "other");
         }
         // The sentence comes with the structured wait, from the same plan.
         if let Some(i) = self.wait_view.tasks.get(&t.id.0) {
             return plain(
                 crate::nodewait::line_for(self.d, i, self.now)
                     .unwrap_or_else(|| i.sentence.clone()),
+                "resource",
             );
         }
         if let Some(w) = self.waits.get(&t.id) {
-            return plain(w.clone());
+            return plain(w.clone(), "resource");
         }
         if let Some(i) = self.red_wait(t) {
-            return plain(i.sentence);
+            return plain(i.sentence, "other");
         }
         if t.state == State::Proposed && !t.blockers.is_empty() {
-            return plain(format!(
-                "Proposed, held behind {}",
-                t.blockers
-                    .iter()
-                    .map(|b| format!("#{}", b.0))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+            return plain(
+                format!(
+                    "Proposed, held behind {}",
+                    t.blockers
+                        .iter()
+                        .map(|b| format!("#{}", b.0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "",
+            );
         }
         if matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
-            return self
-                .d
-                .queued_wait_in(self.w, t, self.nightly())
-                .unwrap_or_else(|| plain("Waiting for an LLM session to be free".into()));
+            return match self.d.queued_wait_in(self.w, t, self.nightly()) {
+                Some((s, Some(other))) => (s, Some(other), "landing"),
+                // Admitted past the freeze is not a wait (#2978).
+                Some((s, None)) if s == crate::inflight::FREEZE_ADMIT => (s, None, ""),
+                Some((s, None)) => (s, None, "other"),
+                // Ready: the next free LLM session claims it. A session it already waits for
+                // comes with the broker's wait above.
+                None => plain("Waiting for an LLM session to be free".into(), ""),
+            };
         }
-        plain(match &t.activity {
-            Activity::Waiting(WaitReason::On(w)) => w.clone(),
-            Activity::Waiting(WaitReason::NotBefore(_)) => "Waiting for its start time".into(),
-            Activity::Waiting(WaitReason::Owner) => "Waiting for your answer".into(),
-            Activity::Held(_) if crate::blockers::held_line(self.w, t).is_some() => {
-                crate::blockers::held_line(self.w, t).unwrap_or_default()
+        match &t.activity {
+            Activity::Waiting(WaitReason::On(w)) => {
+                let own = w == APPROVAL_WAIT || w == OWNER_ACTION_WAIT;
+                plain(w.clone(), if own { "" } else { "other" })
             }
-            Activity::Held(by) => format!(
-                "Held, blocked by {}",
-                by.iter()
-                    .map(|b| format!("#{}", b.0))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            Activity::Waiting(WaitReason::NotBefore(_)) => {
+                plain("Waiting for its start time".into(), "other")
+            }
+            Activity::Waiting(WaitReason::Owner) => plain("Waiting for your answer".into(), ""),
+            Activity::Held(_) if crate::blockers::held_line(self.w, t).is_some() => plain(
+                crate::blockers::held_line(self.w, t).unwrap_or_default(),
+                "",
             ),
-            Activity::Paused => "Paused".into(),
-            _ => String::new(),
-        })
+            Activity::Held(by) => plain(
+                format!(
+                    "Held, blocked by {}",
+                    by.iter()
+                        .map(|b| format!("#{}", b.0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "",
+            ),
+            Activity::Paused => plain("Paused".into(), ""),
+            _ => plain(String::new(), ""),
+        }
     }
 
     /// When the task entered its present state.
@@ -917,6 +956,7 @@ impl<'a> Ctx<'a> {
             state: state_name(t.state).to_string(),
             activity,
             why_waiting: self.why_waiting(t),
+            waiting_on: self.waiting_on(t),
             wait: self
                 .wait_view
                 .tasks
@@ -1968,6 +2008,8 @@ impl<'a> Ctx<'a> {
             .collect();
         let mut attention: Vec<&&Task> = tasks.iter().filter(|t| self.wants_owner(t)).collect();
         attention.sort_by_key(|t| (t.enqueued_at, t.id));
+        let mut failed: Vec<&&Task> = tasks.iter().filter(|t| t.state == State::Failed).collect();
+        failed.sort_by_key(|t| (std::cmp::Reverse(t.state_entered_at), t.id));
         let (sessions_used, sessions_limit) = self.d.accounts.iter().fold((0, 0), |(u, l), a| {
             let r = crate::sched::llm_resource(&a.name);
             (
@@ -1993,6 +2035,20 @@ impl<'a> Ctx<'a> {
                     card: self.card(t),
                     approval: self.approval(t),
                     owner_action: self.owner_action_need(t),
+                    ..Default::default()
+                })
+                .collect(),
+            failed: failed
+                .iter()
+                .map(|t| {
+                    let diagnosing = crate::diagnose::running(self.d, t.id.0).is_some();
+                    AttentionItem {
+                        task: Some(self.row(t)),
+                        card: self.card(t),
+                        failure: t.failure.clone().unwrap_or_default(),
+                        diagnosing,
+                        ..Default::default()
+                    }
                 })
                 .collect(),
             active: tasks
@@ -2363,6 +2419,9 @@ impl<'a> Ctx<'a> {
                     if c.speculate > 1 {
                         s.push_str(&format!(", up to {} stacked", c.speculate));
                     }
+                    if let Some(n) = crate::landing::batch_size_note(self.d, *pid, &c) {
+                        s.push_str(&format!(", {n}"));
+                    }
                     s
                 }
                 Err(e) => e,
@@ -2444,6 +2503,98 @@ impl<'a> Ctx<'a> {
         view
     }
 
+    /// What the current step of a batch waits on: the freeze, or CI that is queued or running.
+    fn step_waiting(&self, b: &mason_store::BatchRow) -> String {
+        if self
+            .d
+            .store
+            .freezes()
+            .unwrap_or_default()
+            .iter()
+            .any(|f| f.project == b.project)
+        {
+            "the freeze on landing".to_string()
+        } else {
+            self.d
+                .landing
+                .ci
+                .get(b.id)
+                .map(|c| crate::batch_ci::to_proto(&c))
+                .filter(|c| matches!(c.state.as_str(), "queued" | "running"))
+                .map(|c| format!("CI {}", c.state))
+                .unwrap_or_default()
+        }
+    }
+
+    /// "behind batch #N, step suites 3 of 5, 12 min" for a queued task behind batch `b`.
+    fn ahead_why(&self, b: &mason_store::BatchRow) -> Option<String> {
+        let entries =
+            crate::landing::step_entries(&self.d.store.batch_steps(b.id).unwrap_or_default());
+        let views = steps_view(&entries);
+        let mut cur = current_step(&entries, &views, String::new())?;
+        note_step(&mut cur, b.id, &[]);
+        Some(crate::landing_stuck::behind_text(
+            b.id,
+            &cur.id,
+            cur.progress.as_ref().map(|p| (p.done, p.total)),
+            self.now.saturating_sub(cur.entered_ms),
+        ))
+    }
+
+    /// Judge an open batch's current step ([`crate::landing_stuck`]): put its usual time on the
+    /// step and, when the step is stuck or warns, its reason on the batch's state.
+    fn judge_step(
+        &self,
+        b: &mason_store::BatchRow,
+        info: &mut BatchInfo,
+        cur: &mut BatchCurrentStep,
+        stuck_step: &mut String,
+    ) -> Option<crate::landing_stuck::Verdict> {
+        let runs: Vec<String> = info.suites.iter().map(crate::batch_progress::line).collect();
+        let a = crate::landing_stuck::assess(self.d, b, cur, &runs, info.limit_ms, self.now);
+        cur.typical_ms = a.typical_ms.unwrap_or(0);
+        let v = a.verdict?;
+        info.state.severity = if v.severity == "stuck" { "stuck" } else { "warn" };
+        info.state.reason = if info.state.reason.is_empty() {
+            v.reason.clone()
+        } else {
+            format!("{}; {}", v.reason, info.state.reason)
+        };
+        stuck_step.clone_from(&v.stuck_step);
+        Some(v)
+    }
+
+    /// Judge every open batch, oldest first so a stacked one sees the batch ahead, and raise,
+    /// log and clear the `landing-stuck` alerts (#2659).
+    pub fn sweep_stuck(&self) {
+        let mut open: Vec<_> = self
+            .d
+            .store
+            .batches(None, 200)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.finished_at.is_none())
+            .collect();
+        open.sort_by_key(|b| b.id);
+        let mut histories = std::collections::HashMap::new();
+        let in_flight = crate::running::runs(self.d, self.w);
+        let mut judged = vec![];
+        for b in &open {
+            let mut info = self.batch_info(b, &mut histories, &in_flight);
+            let entries =
+                crate::landing::step_entries(&self.d.store.batch_steps(b.id).unwrap_or_default());
+            let views = steps_view(&entries);
+            let Some(mut cur) = current_step(&entries, &views, self.step_waiting(b)) else {
+                continue;
+            };
+            note_step(&mut cur, b.id, &info.suites);
+            let mut stuck_step = String::new();
+            let v = self.judge_step(b, &mut info, &mut cur, &mut stuck_step);
+            judged.push((b.project.clone(), b.id, v));
+        }
+        crate::landing_stuck::sweep(self.d, &judged);
+    }
+
     /// One batch as the client draws it.
     fn batch_line(
         &self,
@@ -2488,28 +2639,23 @@ impl<'a> Ctx<'a> {
         let entries =
             crate::landing::step_entries(&self.d.store.batch_steps(b.id).unwrap_or_default());
         let views = steps_view(&entries);
-        let waiting = if self
-            .d
-            .store
-            .freezes()
-            .unwrap_or_default()
-            .iter()
-            .any(|f| f.project == b.project)
-        {
-            "the freeze on landing".to_string()
-        } else {
-            self.d
-                .landing
-                .ci
-                .get(b.id)
-                .map(|c| crate::batch_ci::to_proto(&c))
-                .filter(|c| matches!(c.state.as_str(), "queued" | "running"))
-                .map(|c| format!("CI {}", c.state))
-                .unwrap_or_default()
-        };
+        let waiting = self.step_waiting(b);
         let mut current_step = current_step(&entries, &views, waiting);
         if let Some(cur) = current_step.as_mut().filter(|_| open) {
             note_step(cur, b.id, &info.suites);
+            // A step that plans no suites still says what its waiting run waits for (#2770).
+            if cur.waiting.is_empty() {
+                if let Some(w) = info.suites.iter().find(|s| !s.waiting.is_empty()) {
+                    cur.waiting = w.waiting.clone();
+                }
+            }
+        }
+        // Stuck is judged per step (#2659); the verdict replaces the phase's only when it
+        // has one. Display only.
+        let mut info = info;
+        let mut stuck_step = String::new();
+        if let Some(cur) = current_step.as_mut().filter(|_| open) {
+            self.judge_step(b, &mut info, cur, &mut stuck_step);
         }
         // The round limit is landing's, known while the batch runs.
         let round_limit = if open {
@@ -2524,6 +2670,17 @@ impl<'a> Ctx<'a> {
                 .batch_splits(b.id)
                 .unwrap_or_default()
                 .is_empty();
+        let estimate = if open {
+            crate::landing_eta::for_batch(
+                self.d,
+                b,
+                &entries,
+                &info.suites,
+                crate::daemon::now_ms(),
+            )
+        } else {
+            None
+        };
         let line = BatchLine {
             id: b.id,
             project: b.project.clone(),
@@ -2544,8 +2701,10 @@ impl<'a> Ctx<'a> {
             split_round: if split_started { b.round as u32 } else { 0 },
             verify_round: b.round as u32,
             round_limit,
+            stuck_step,
             remaining: info.state.remaining as u32,
             members: info.members,
+            held_back: info.held_back,
             phase_words: info.state.phase_words,
             suites: info.suites,
             last_progress_ms: info.last_progress_ms,
@@ -2553,11 +2712,74 @@ impl<'a> Ctx<'a> {
             pr_url,
             current_step,
             steps: step_lines(&views, &entries),
+            eta_text: estimate
+                .as_ref()
+                .map(|e| e.text.clone())
+                .unwrap_or_default(),
+            eta_green_ms: estimate.as_ref().and_then(|e| e.green_ms).unwrap_or(0),
+            eta_red_round_ms: estimate.as_ref().and_then(|e| e.red_round_ms).unwrap_or(0),
+            fix_line: String::new(),
+            rung_line: String::new(),
+            ..Default::default()
+        };
+        let line = {
+            let mut line = line;
+            if open {
+                self.badge_batch(b, &mut line);
+            }
+            let (_, fixes, live, rungs) = self.fix_view(b);
+            line.fix_line = crate::fixvisible::fix_line(live.as_ref(), &fixes);
+            line.rung_line = crate::fixvisible::rung_line(&rungs, &fixes);
+            line
         };
         if open {
             crate::github_links::check_batch(&base, &line);
         }
         line
+    }
+
+    /// A running batch's lane, priority, place among the running ones and the queued tasks it
+    /// keeps out (#2958).
+    fn badge_batch(&self, b: &mason_store::BatchRow, line: &mut BatchLine) {
+        let Some(pid) = self
+            .d
+            .projects()
+            .iter()
+            .find(|(_, p)| p.id == b.project)
+            .map(|(i, _)| *i)
+        else {
+            return;
+        };
+        let running = crate::landing::running_footprints(self.d, pid);
+        if let Some((_, fp)) = running.iter().find(|(id, _)| *id == b.id) {
+            line.lane = fp.lane.name().into();
+            line.lane_text = fp.lane.badge().into();
+        }
+        let mut ids: Vec<u64> = running.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        let best = line
+            .tasks
+            .iter()
+            .filter_map(|t| self.w.tasks.get(&TaskId(*t)))
+            .map(|t| t.priority)
+            .min();
+        let prio = match best {
+            Some(Priority::Urgent) => "urgent",
+            Some(Priority::High) => "high",
+            Some(Priority::Normal) => "normal",
+            Some(Priority::Low) => "low",
+            None => "",
+        };
+        line.priority = prio.into();
+        if let Some(p) = ids.iter().position(|id| *id == b.id) {
+            let mut t = format!("running {} of {}", ordinal_word(p + 1), ids.len());
+            if !prio.is_empty() {
+                t.push_str(&format!(" · {prio} priority"));
+            }
+            line.rank_text = t;
+        }
+        let extras = crate::landing::plan_extras(self.d, pid, &[]);
+        line.kept_apart = keeps_out(&extras.from_running, b.id);
     }
 
     /// The batch as one thing (s788): its state in words, severity, time in the phase and the
@@ -2706,11 +2928,14 @@ impl<'a> Ctx<'a> {
                     position,
                     why: with_update_hold(
                         queued_why_apart(
-                            queued_why(
-                                frozen,
-                                false,
-                                live.len(),
-                                cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
+                            crate::landing_stuck::with_batch_ahead(
+                                queued_why(
+                                    frozen,
+                                    false,
+                                    live.len(),
+                                    cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
+                                ),
+                                live.last().and_then(|b| self.ahead_why(b)),
                             ),
                             frozen.is_some(),
                             position,
@@ -2735,7 +2960,12 @@ impl<'a> Ctx<'a> {
                 .tasks
                 .get(&TaskId(x.task))
                 .is_some_and(|t| t.state == State::Landed);
-        let (state, state_why) = debt_state(x, crate::suites::debt_running(x.id), landed);
+        let (state, state_why) = debt_state_at(
+            x,
+            crate::suites::debt_running(x.id),
+            landed,
+            self.d.debt_pay_queue.position(x.id),
+        );
         DebtLine {
             id: x.id,
             task: x.task,
@@ -2813,8 +3043,15 @@ impl<'a> Ctx<'a> {
                 .map(|b| self.batch_line(b, live, histories, in_flight))
                 .collect();
             let groups = crate::landing::planned_groups(self.d, pid);
+            let extras = crate::landing::plan_extras(self.d, pid, &groups);
             let behind = follows_batch(&groups, &crate::landing::queue_waits(self.d, pid));
-            let first = self.first_group_starts(pid, &c.project, &c.freezes, &groups);
+            let first = self.first_group_starts(
+                pid,
+                &c.project,
+                &c.freezes,
+                &groups,
+                extras.first_blocker.as_ref(),
+            );
             c.holds = self.hold_reasons(pid, &c.project, &c.freezes, !groups.is_empty());
             c.planned = groups
                 .iter()
@@ -2827,9 +3064,27 @@ impl<'a> Ctx<'a> {
                         line.ends_text = format!("after #{n}'s batch lands");
                         line.starts = line.ends_text.clone();
                     }
+                    badge_planned(&mut line, i, &groups, &extras);
                     line
                 })
                 .collect();
+            // When each group lands: after the batches running now, a recent batch length each.
+            let running: Vec<u64> = c
+                .batches
+                .iter()
+                .filter(|b| b.running && b.eta_green_ms > 0)
+                .map(|b| b.eta_green_ms)
+                .collect();
+            let lands = crate::landing_eta::queue_texts(
+                self.d,
+                &c.project,
+                c.planned.len(),
+                &running,
+                crate::daemon::now_ms(),
+            );
+            for (g, t) in c.planned.iter_mut().zip(lands) {
+                g.lands_text = t;
+            }
             // The owner closed the window: the first group forms on the next look.
             if self.d.landing().window_close_pending(pid) {
                 if let Some(g) = c.planned.first_mut().filter(|g| g.can_close_window) {
@@ -2933,8 +3188,9 @@ impl<'a> Ctx<'a> {
         project: &str,
         freezes: &[FreezeLine],
         groups: &[mason_landing::plan::PlannedGroup],
+        blocker: Option<&mason_landing::plan::Blocker>,
     ) -> String {
-        use mason_landing::plan::GroupEnd;
+        use mason_landing::plan::{Blocker, GroupEnd};
         let Some(first) = groups.first() else {
             return String::new();
         };
@@ -2973,6 +3229,10 @@ impl<'a> Ctx<'a> {
         let cap = crate::landing::load_config(self.d, pid)
             .map(|c| c.parallel.max(1))
             .unwrap_or(1);
+        if let Some(Blocker::Overlap { batch, .. }) = blocker {
+            // A running batch shares a file or suite with the group: it waits for that one.
+            return format!("after batch #{batch} lands");
+        }
         if running.len() >= cap {
             // The oldest running batch lands first.
             let oldest = running.iter().min().copied().unwrap_or(0);
@@ -2982,6 +3242,39 @@ impl<'a> Ctx<'a> {
             GroupEnd::Window(t) => format!("window ends in {} s", t.as_secs()),
             _ => "now".into(),
         }
+    }
+
+    /// What the owner sees of a batch's repair (s2959): the suite runs, the repair results, the
+    /// live session (a conflict resolver's is kept per project, so it shows on the project's open
+    /// batch) and every rung with its runs.
+    fn fix_view(
+        &self,
+        b: &mason_store::BatchRow,
+    ) -> (
+        Vec<BatchSuiteRun>,
+        Vec<FixResult>,
+        Option<FixLive>,
+        Vec<RungDetail>,
+    ) {
+        let data = &self.d.cfg.data_dir;
+        let runs = crate::batch_suite::read(&self.d.store, b.id);
+        let fixes = crate::fixvisible::results(data, b.id);
+        let live = if b.finished_at.is_some() {
+            None
+        } else {
+            crate::fixvisible::live(data, &format!("b{}", b.id), self.now)
+                .or_else(|| crate::fixvisible::live(data, &format!("p{}", b.project), self.now))
+        };
+        let splits: Vec<(u32, Vec<u64>)> = self
+            .d
+            .store
+            .batch_splits(b.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.round as u32, r.tasks))
+            .collect();
+        let rungs = crate::fixvisible::rungs(b.id, &runs, &fixes, &splits);
+        (runs, fixes, live, rungs)
     }
 
     /// Everything known about one batch.
@@ -3050,7 +3343,11 @@ impl<'a> Ctx<'a> {
                 parallel: r.parallel,
             })
             .collect();
+        let (_, fix_results, fix_live, rungs) = self.fix_view(&b);
         BatchDetail {
+            fix_live,
+            fix_results,
+            rungs,
             resolver_runs,
             started_ms: b.at,
             finished_ms: b.finished_at.unwrap_or(0),
@@ -3619,6 +3916,125 @@ fn planned_line(i: usize, g: &mason_landing::plan::PlannedGroup, starts: String)
         starts,
         window_left_s: left,
         can_close_window: i == 0 && ends == "window",
+        lands_text: String::new(),
+        ..Default::default()
+    }
+}
+
+/// "1st", "2nd", "3rd", "4th", ...
+fn ordinal_word(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// The badge text of a kept-apart task, one function for groups and batches:
+/// "#2420: predicted conflict with #2769 (batch #1616)".
+fn kept_text(
+    task: u64,
+    kind: mason_landing::plan::KeptApartKind,
+    from_task: u64,
+    from_batch: u64,
+    from_group: u32,
+) -> String {
+    let mut s = format!("#{task}: {}", kind.phrase(from_task));
+    if from_batch > 0 {
+        s.push_str(&format!(" (batch #{from_batch})"));
+    } else if from_group > 0 && kind != mason_landing::plan::KeptApartKind::Lane {
+        s.push_str(&format!(" (group {from_group})"));
+    }
+    s
+}
+
+fn kept_line(
+    task: u64,
+    kind: mason_landing::plan::KeptApartKind,
+    from_task: u64,
+    from_batch: u64,
+    from_group: u32,
+) -> mason_protocol::KeptApart {
+    mason_protocol::KeptApart {
+        task,
+        from_task,
+        from_batch,
+        from_group,
+        kind: kind.name().into(),
+        text: kept_text(task, kind, from_task, from_batch, from_group),
+    }
+}
+
+/// The queued tasks batch `batch` keeps out: the other side of their `kept_apart`.
+fn keeps_out(kept: &[crate::landing::RunKept], batch: u64) -> Vec<mason_protocol::KeptApart> {
+    kept.iter()
+        .filter(|k| k.from_batch == batch)
+        .map(|k| kept_line(k.task, k.kind, k.from_task, k.from_batch, 0))
+        .collect()
+}
+
+/// Fill a planned group's lane, rank, kept-apart reasons and what it waits on (#2958).
+fn badge_planned(
+    line: &mut PlannedGroup,
+    i: usize,
+    groups: &[mason_landing::plan::PlannedGroup],
+    x: &crate::landing::PlanExtras,
+) {
+    let g = &groups[i];
+    line.lane = g.lane.name().into();
+    line.lane_text = g.lane.badge().into();
+    let best = g
+        .tasks
+        .iter()
+        .filter_map(|t| x.ranks.get(t))
+        .min()
+        .copied();
+    let prio = best.map_or("", crate::landing::priority_of_rank);
+    line.priority = prio.into();
+    let mut rank = String::new();
+    if g.tasks.first().is_some_and(|t| x.land_now.contains(t)) {
+        rank.push_str("land now · ");
+    }
+    rank.push_str(&format!("lands {}", ordinal_word(i + 1)));
+    if !prio.is_empty() {
+        rank.push_str(&format!(" · {prio} priority"));
+    }
+    line.rank_text = rank;
+    for k in &g.kept_apart {
+        let from_group = groups[..i]
+            .iter()
+            .position(|e| e.tasks.contains(&k.from_task))
+            .map_or(0, |p| p as u32 + 1);
+        line.kept_apart
+            .push(kept_line(k.task, k.kind, k.from_task, 0, from_group));
+    }
+    for k in x.from_running.iter().filter(|k| g.tasks.contains(&k.task)) {
+        line.kept_apart
+            .push(kept_line(k.task, k.kind, k.from_task, k.from_batch, 0));
+    }
+    if i == 0 {
+        if let Some(b) = &x.first_blocker {
+            use mason_landing::plan::Blocker;
+            line.waits_on = Some(mason_protocol::Blocker {
+                kind: b.kind().into(),
+                batch: match b {
+                    Blocker::Overlap { batch, .. } => *batch,
+                    Blocker::Cap { .. } => 0,
+                },
+                files: match b {
+                    Blocker::Overlap { files, .. } => files.clone(),
+                    Blocker::Cap { .. } => vec![],
+                },
+                suites: match b {
+                    Blocker::Overlap { suites, .. } => suites.clone(),
+                    Blocker::Cap { .. } => vec![],
+                },
+                text: b.text(x.parallel),
+            });
+        }
     }
 }
 
@@ -3655,12 +4071,28 @@ pub fn split_tree(rows: &[mason_store::BatchSplitRow]) -> Vec<SplitNode> {
 /// `owed` for a task that has not landed, and `queued for a runner` once the task landed and no
 /// run has had it yet. Empty once it is paid or waived.
 pub fn debt_state(x: &mason_store::DebtRow, running: bool, task_landed: bool) -> (String, String) {
+    debt_state_at(x, running, task_landed, None)
+}
+
+/// [`debt_state`] with the debt's place in the debt-pay queue (`ahead`: payments before it), if
+/// it is in the queue: a queued debt that is not running reads `queued to pay`.
+pub fn debt_state_at(
+    x: &mason_store::DebtRow,
+    running: bool,
+    task_landed: bool,
+    ahead: Option<usize>,
+) -> (String, String) {
     if x.status != "open" {
         return (String::new(), String::new());
     }
     let yielded = crate::suites::debt_yielded(x.id);
     let (state, why) = if running {
         ("running", "a run is paying it on the base now".to_string())
+    } else if let Some(n) = ahead {
+        (
+            "queued to pay",
+            format!("{n} ahead of it in the debt-pay queue"),
+        )
     } else if let Some(to) = yielded {
         (
             "queued for a runner",
@@ -3861,9 +4293,13 @@ struct BatchInfo {
     phase_ms: u64,
     typical_ms: Option<u64>,
     members: Vec<BatchMember>,
+    /// The members the batch held back (sent back or deferred).
+    held_back: Vec<u64>,
     suites: Vec<mason_protocol::BatchSuiteProgress>,
     /// Milliseconds since the runs last reported; 0 when there is none to watch.
     last_progress_ms: u64,
+    /// The runs' own stale limit; 0 when there is none to watch.
+    limit_ms: u64,
 }
 
 /// Phases in which the batch's runs report progress, so their liveness says whether it is
@@ -3952,8 +4388,14 @@ fn describe_batch_with(
         phase_ms,
         typical_ms,
         members,
+        held_back: all
+            .iter()
+            .copied()
+            .filter(|t| held.iter().any(|r| r.task == *t))
+            .collect(),
         suites: live.map(|l| l.suites.clone()).unwrap_or_default(),
         last_progress_ms: live.map_or(0, |l| now.saturating_sub(l.last_progress_ms)),
+        limit_ms: live.map_or(0, |l| l.limit_ms),
     }
 }
 
@@ -5044,7 +5486,7 @@ mod batch_state_tests {
 
     // ---- s1444: the run's own progress ----
 
-    use crate::batch_progress::{assemble, Inputs, Live};
+    use crate::batch_progress::{assemble, BatchProgressInputs, Live};
     use crate::remote_runs::{Job, Seen};
     use crate::running::{Host, Kind, Run};
     use mason_core::progress::{Figure, Progress, SubProgress};
@@ -5072,6 +5514,8 @@ mod batch_state_tests {
             .map(|run| {
                 let mut p = Progress::new(run, "land", ENTERED);
                 p.message = "batch: running suites".into();
+                // The landing record carries the batch's own counts (unit "phases").
+                p.unit = "phases".into();
                 p.updated_at_ms = updated;
                 if run <= 2 {
                     p.subs.push(SubProgress {
@@ -5117,16 +5561,18 @@ mod batch_state_tests {
     }
 
     fn live(run: Run, records: &[Progress], remote: &[Seen]) -> Live {
-        assemble(&Inputs {
+        assemble(&BatchProgressInputs {
             entered_ms: ENTERED,
             records,
             runs: &[run],
             remote,
             node_waits: &[],
             slot_wait: None,
+            broker_waits: &[],
             expected: &|_| Some(3635),
             whole: &|_| Some(3635),
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         })
@@ -5277,16 +5723,18 @@ mod batch_state_tests {
     #[test]
     fn a_batch_waiting_for_a_slot_is_not_stuck() {
         let now = ENTERED + 45 * MIN;
-        let live = assemble(&Inputs {
+        let live = assemble(&BatchProgressInputs {
             entered_ms: ENTERED,
             records: &records(ENTERED, 0),
             runs: &[],
             remote: &[],
             node_waits: &[],
             slot_wait: Some("waiting for a compile slot".into()),
+            broker_waits: &[],
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         });
@@ -5354,6 +5802,35 @@ mod banner_level_tests {
             .unwrap()
             .starts_with("sent back"));
         assert_eq!(held_standing(&[row("deferred")], 8), None);
+    }
+
+    #[test]
+    fn a_held_back_member_is_listed_in_held_back() {
+        let b = mason_store::BatchRow {
+            id: 1,
+            project: "mason".into(),
+            phase: "verifying".into(),
+            tasks: "1,2".into(),
+            landed: String::new(),
+            parked: String::new(),
+            note: String::new(),
+            round: 1,
+            ..Default::default()
+        };
+        let held = [mason_store::HeldBackRow {
+            task: 1,
+            kind: "ejected".into(),
+            files: "crates/daemon/src/lib.rs".into(),
+            mates: String::new(),
+        }];
+        let h = PhaseHistory {
+            rows: vec![],
+            finished: Default::default(),
+        };
+        let info = describe_batch(&b, &h, None, false, &held, 0);
+        assert_eq!(info.held_back, vec![1]);
+        assert_eq!(info.members[0].standing, "sent back: crates/daemon/src/lib.rs");
+        assert_ne!(info.members[1].standing, info.members[0].standing);
     }
 
     #[test]
@@ -5433,6 +5910,96 @@ mod banner_level_tests {
 mod landing_card_tests {
     use super::*;
 
+    #[test]
+    fn planned_groups_carry_lane_rank_and_kept_apart() {
+        use crate::landing::{PlanExtras, RunKept};
+        use mason_landing::plan::{
+            Blocker, GroupEnd, KeptApart, KeptApartKind, Lane, PlannedGroup as G,
+        };
+        let groups = [
+            G {
+                tasks: vec![2769],
+                end: GroupEnd::MaxSize,
+                lane: Lane::Rust,
+                kept_apart: vec![],
+            },
+            G {
+                tasks: vec![2900],
+                end: GroupEnd::EndOfQueue,
+                lane: Lane::Clients,
+                kept_apart: vec![KeptApart {
+                    task: 2900,
+                    from_task: 2769,
+                    kind: KeptApartKind::Lane,
+                }],
+            },
+            G {
+                tasks: vec![2420, 2421],
+                end: GroupEnd::EndOfQueue,
+                lane: Lane::Rust,
+                kept_apart: vec![KeptApart {
+                    task: 2421,
+                    from_task: 2769,
+                    kind: KeptApartKind::Resolved,
+                }],
+            },
+        ];
+        let x = PlanExtras {
+            ranks: [(2769, 2_000_000_000 + 2769), (2420, 1_000_000_000 + 2420)].into(),
+            from_running: vec![RunKept {
+                task: 2420,
+                from_task: 2769,
+                from_batch: 1616,
+                kind: KeptApartKind::Predicted,
+            }],
+            first_blocker: Some(Blocker::Cap {
+                lane: Lane::Rust,
+                running: 1,
+            }),
+            parallel: 1,
+            ..Default::default()
+        };
+        let line = |i| {
+            let mut l = planned_line(i, &groups[i], String::new());
+            badge_planned(&mut l, i, &groups, &x);
+            l
+        };
+        let (a, b, c) = (line(0), line(1), line(2));
+        assert_eq!((a.lane.as_str(), a.lane_text.as_str()), ("rust", ""));
+        assert_eq!(a.rank_text, "lands 1st · normal priority");
+        assert_eq!(a.waits_on.as_ref().unwrap().text, "1 of 1 Rust batch running");
+        assert_eq!((b.lane.as_str(), b.lane_text.as_str()), ("clients", "client-only"));
+        assert_eq!(b.kept_apart[0].text, "#2900: client-only, lands in its own batch");
+        assert_eq!(b.kept_apart[0].from_group, 1);
+        assert_eq!(c.rank_text, "lands 3rd · high priority");
+        let texts: Vec<&str> = c.kept_apart.iter().map(|k| k.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "#2421: overlaps #2769 (group 1)",
+                "#2420: predicted conflict with #2769 (batch #1616)"
+            ]
+        );
+        assert!(c.waits_on.is_none());
+    }
+
+    #[test]
+    fn a_running_batch_names_the_tasks_it_keeps_out() {
+        use crate::landing::RunKept;
+        use mason_landing::plan::KeptApartKind::Predicted;
+        let k = |task, from_batch| RunKept {
+            task,
+            from_task: 2769,
+            from_batch,
+            kind: Predicted,
+        };
+        let out = keeps_out(&[k(2420, 1616), k(2421, 1616), k(5, 99)], 1616);
+        let tasks: Vec<u64> = out.iter().map(|o| o.task).collect();
+        assert_eq!(tasks, [2420, 2421]);
+        assert_eq!(out[0].text, "#2420: predicted conflict with #2769 (batch #1616)");
+        assert!(keeps_out(&[k(1, 7)], 8).is_empty());
+    }
+
     fn debt(status: &str) -> mason_store::DebtRow {
         mason_store::DebtRow {
             id: 1,
@@ -5484,6 +6051,19 @@ mod landing_card_tests {
         y.attempts = 1;
         y.last_result = "red".into();
         assert_eq!(debt_state(&y, true, true).0, "running");
+    }
+
+    #[test]
+    fn a_queued_debt_reads_queued_to_pay_with_its_position() {
+        let x = debt("open");
+        let (s, why) = debt_state_at(&x, false, true, Some(2));
+        assert_eq!(s, "queued to pay");
+        assert!(why.contains("2 ahead of it in the debt-pay queue"), "{why}");
+        assert_eq!(debt_state_at(&x, true, true, Some(0)).0, "running");
+        assert_eq!(
+            debt_state_at(&debt("paid"), false, true, Some(1)),
+            (String::new(), String::new())
+        );
     }
 
     #[test]
@@ -5577,10 +6157,14 @@ mod landing_card_tests {
             PlannedGroup {
                 tasks: vec![2769],
                 end: GroupEnd::Window(Duration::from_secs(237)),
+                lane: mason_landing::plan::Lane::Rust,
+                kept_apart: vec![],
             },
             PlannedGroup {
                 tasks: vec![2420, 2421],
                 end: GroupEnd::Window(Duration::from_secs(237)),
+                lane: mason_landing::plan::Lane::Rust,
+                kept_apart: vec![],
             },
         ];
         let waits = [QueueWait {
@@ -5601,10 +6185,14 @@ mod landing_card_tests {
         let full = PlannedGroup {
             tasks: vec![1, 2],
             end: GroupEnd::MaxSize,
+            lane: mason_landing::plan::Lane::Rust,
+            kept_apart: vec![],
         };
         let wait = PlannedGroup {
             tasks: vec![3],
             end: GroupEnd::Window(Duration::from_secs(40)),
+            lane: mason_landing::plan::Lane::Rust,
+            kept_apart: vec![],
         };
         let a = planned_line(0, &full, "now".into());
         assert_eq!(
@@ -5626,6 +6214,8 @@ mod landing_card_tests {
         let g = |end| PlannedGroup {
             tasks: vec![1],
             end,
+            lane: mason_landing::plan::Lane::Rust,
+            kept_apart: vec![],
         };
         let window = g(GroupEnd::Window(Duration::from_secs(40)));
         assert!(planned_line(0, &window, String::new()).can_close_window);

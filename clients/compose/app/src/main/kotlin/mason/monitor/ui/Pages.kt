@@ -27,6 +27,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -63,6 +64,13 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Timeline -> TimelinePage(model)
             is Page.Section -> SectionPage(model, p.name)
         }
+        // While the panel is hidden the toggle floats where the panel's edge would be.
+        if (model.sidebarHidden) {
+            Box(
+                Modifier.align(Alignment.TopStart).padding(theme.spacingSmall)
+                    .background(theme.surface, RoundedCornerShape(theme.radius)).padding(theme.spacingSmall),
+            ) { SidebarToggle(model) }
+        }
     }
 }
 
@@ -98,16 +106,26 @@ internal fun Section(
     open: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
+    /** Home's stage lists: a chevron that folds the list (null: not foldable) and the task count shown after the title. */
+    expanded: Boolean? = null,
+    onToggle: (() -> Unit)? = null,
+    count: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val theme = LocalTheme.current
     Column(modifier, verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
             modifier = if (trailing != null) Modifier.fillMaxWidth() else Modifier) {
+            if (expanded != null && onToggle != null && state != null) {
+                Text(if (expanded) "▾" else "▸", style = theme.title(color = theme.muted),
+                    modifier = Modifier.clickable(onClick = onToggle).testTag("home:stage:$state:toggle")
+                        .semantics { contentDescription = "$title, ${if (expanded) "expanded" else "collapsed"}"; stateDescription = if (expanded) "expanded" else "collapsed" })
+            }
             // The title and the '>' next to it both open the section's page.
             Text(title, style = theme.title(),
                 modifier = if (open != null) Modifier.clickable(onClick = open).testTag("section-title:$title") else Modifier)
             if (state != null) StateIcon(state)
+            if (count != null) Text(count, style = theme.body(color = theme.muted))
             if (open != null) {
                 Text("›", style = theme.title(color = theme.muted),
                     modifier = Modifier.clickable(onClick = open).testTag("section-open:$title")
@@ -228,20 +246,16 @@ fun HomePage(model: MonitorModel) {
         }
         if (model.standingApprovals.isNotEmpty()) StandingNotice(model, rememberDaemonNow(model))
         h?.stages?.forEach { st ->
-            Section(st.title, st.state, open = Page.sectionPage(st.state)?.let { p -> { model.go(p) } }) {
-                st.rows.forEach { r ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.pointingHand().clickable { model.go(Page.Task(r.id)) }) {
-                        ProgressCells(model, r.progress, r.slow)
-                        Text("${r.project} ${r.key}", style = theme.linked(theme.body(FontWeight.SemiBold)))
-                        Text(r.title, style = theme.linked(theme.body()))
-                        r.wait?.let { WaitBadge(it.cause) }
-                        // LinkedText: a task this line names opens that task; elsewhere the row's click still applies.
-                        LinkedText(
-                            model,
-                            if (r.why_waiting.isEmpty()) Format.duration(r.inState(model.daemonNow())) else "${r.why_waiting}, ${Format.duration(r.inState(model.daemonNow()))}",
-                            theme.small(color = if (r.slow) theme.slow else theme.muted),
-                        )
+            val open = model.isHomeSectionExpanded(st.state)
+            val view = TaskCardGrid.homeView(st.state)
+            val size = model.taskCardSize(view, fallback = TaskCardGrid.HOME_DEFAULT)
+            Section(st.title, st.state, open = Page.sectionPage(st.state)?.let { p -> { model.go(p) } },
+                trailing = if (open) { { TaskCardSizeControls(model, view, idPrefix = "home:cards:${st.state}", fallback = TaskCardGrid.HOME_DEFAULT) } } else null,
+                expanded = open, onToggle = { model.setHomeSectionExpanded(st.state, !open) }, count = "${st.rows.size}",
+                modifier = Modifier.testTag("home:stage:${st.state}")) {
+                if (open) StageCardGrid(st.rows, size) { r ->
+                    Box(Modifier.testTag("home:stage-card:${st.state}:${r.id}")) {
+                        TaskCard(TaskCardContent.of(r, canAct = false), size, model = model, open = { model.go(Page.Task(it)) })
                     }
                 }
             }
@@ -249,9 +263,11 @@ fun HomePage(model: MonitorModel) {
         Section("Task graph", open = { model.go(Page.Graph) }) { MiniTaskGraph(model) }
         h?.queue_hold?.let { QueueHoldBanner(model, it) }
         Section("Landing", open = { model.go(Page.Landing) }) {
+            TestingPauseBanners(model)
             HomeLandingPreview(model)
             Pill("Open landing queue ›", modifier = Modifier.testTag("home:open-landing")) { model.go(Page.Landing) }
         }
+        TestingPauseHost(model)
         PlacementControl(model, PlacementScope.Global)
         h?.project?.takeIf { it.isNotEmpty() }?.let { PlacementControl(model, PlacementScope.Project(it)) }
         CpuDiskRow(model)
@@ -268,10 +284,7 @@ fun SessionStepper(model: MonitorModel) {
     val limit = model.home?.sessions_limit ?: 0
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
         modifier = Modifier.testTag("sessions")) {
-        Text("Sessions (all projects): $used of", style = theme.body())
-        Pill("−", modifier = Modifier.testTag("sessions:decrease")) { model.setSessionLimit(if (limit > 0) limit - 1 else 0) }
-        Text("$limit", style = theme.body(FontWeight.SemiBold))
-        Pill("+", modifier = Modifier.testTag("sessions:increase")) { model.setSessionLimit(limit + 1) }
+        NumberEntry(limit, 0..1000, "sessions", before = "Sessions (all projects): $used of") { model.setSessionLimit(it) }
     }
 }
 
@@ -285,10 +298,7 @@ fun RunnerLimitRows(model: MonitorModel, p: mason.v1.RunnerPool) {
     val theme = LocalTheme.current
     Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.testTag("runners:${p.name}")) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-            Text(RunnerLimit.head(p), style = theme.body())
-            Pill("−", enabled = RunnerLimit.canDecrease(p), modifier = Modifier.testTag("${p.name}:decrease")) { model.stepRunnerLimit(p.name, -1) }
-            Text("${p.limit}", style = theme.body(FontWeight.SemiBold))
-            Pill("+", enabled = RunnerLimit.canIncrease(p), modifier = Modifier.testTag("${p.name}:increase")) { model.stepRunnerLimit(p.name, 1) }
+            NumberEntry(p.limit.toInt(), 0..p.ceiling.toInt(), p.name, before = RunnerLimit.head(p)) { model.setRunnerLimit(p.name, it) }
         }
         Text(RunnerLimit.detail(p), style = theme.body(color = theme.muted))
         RunnerLimit.notes(p).forEach { Text(it, style = theme.body(color = theme.muted)) }
@@ -309,28 +319,18 @@ fun CompilationSection(model: MonitorModel, c: Compilation, open: (() -> Unit)? 
     Section("Compilation (all projects)", open = open) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
             modifier = Modifier.testTag("compile")) {
-            Text("Compiling: ${c.used} of at most", style = theme.body())
-            Pill("−", modifier = Modifier.testTag("compile:decrease")) { model.setCompileLimit(if (c.limit > 1) c.limit - 1 else 1) }
-            Text("${c.limit}", style = theme.body(FontWeight.SemiBold))
-            Pill("+", modifier = Modifier.testTag("compile:increase")) { model.setCompileLimit(c.limit + 1) }
+            NumberEntry(c.limit.toInt(), 1..10_000, "compile", before = "Compiling: ${c.used} of at most") { model.setCompileLimit(it) }
             Text(c.cpuLine, style = theme.body(color = theme.muted))
             c.policyLine?.let { Text(it, style = theme.body(color = theme.muted)) }
         }
         model.runnerPools.forEach { p -> RunnerLimitRows(model, p) }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
             modifier = Modifier.testTag("compile:cpu")) {
-            Text("Start another compile below", style = theme.body())
-            Pill("−", modifier = Modifier.testTag("compile:cpu:decrease")) { model.setCompileCpuGate(c.cpu_max_pct - 5) }
-            Text("${c.cpu_max_pct}% CPU", style = theme.body(FontWeight.SemiBold))
-            Pill("+", modifier = Modifier.testTag("compile:cpu:increase")) { model.setCompileCpuGate(c.cpu_max_pct + 5) }
+            NumberEntry(c.cpu_max_pct.toInt(), MonitorModel.CPU_GATE_MIN..MonitorModel.CPU_GATE_MAX, "compile:cpu", before = "Start another compile below", unit = "%", after = "CPU", step = 5) { model.setCompileCpuGate(it) }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
             modifier = Modifier.testTag("compile:settle")) {
-            Text("and wait", style = theme.body())
-            Pill("−", modifier = Modifier.testTag("compile:settle:decrease")) { model.setCompileSettle(c.settle_s - 5) }
-            Text("${c.settle_s} s", style = theme.body(FontWeight.SemiBold))
-            Pill("+", modifier = Modifier.testTag("compile:settle:increase")) { model.setCompileSettle(c.settle_s + 5) }
-            Text("after the last one started", style = theme.body())
+            NumberEntry(c.settle_s.toInt(), 0..MonitorModel.SETTLE_MAX, "compile:settle", before = "and wait", unit = " s", after = "after the last one started", step = 5) { model.setCompileSettle(it) }
         }
         model.lastResult?.let {
             Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("compile:refused"))
@@ -590,6 +590,8 @@ fun LandingPage(model: MonitorModel) {
     }
     Scrolling(model) {
         Text("Landing", style = theme.title())
+        TestingPauseBanners(model)
+        TestingPauseHost(model)
         landing?.let { l ->
             LandingCards.drainLine(l)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain")) }
             if (l.note.isNotEmpty()) Text(l.note, style = theme.body(color = if (l.frozen) theme.attention else theme.muted))
@@ -655,6 +657,7 @@ fun batchText(b: mason.v1.BatchLine): String {
     if (b.landed.isNotEmpty()) t += ", landed ${list(b.landed)}"
     if (b.parked.isNotEmpty()) t += ", parked ${list(b.parked)}"
     if (b.note.isNotEmpty()) t += ". ${b.note}"
+    if (b.eta_text.isNotEmpty()) t += ". ${b.eta_text}"
     return t
 }
 
@@ -845,6 +848,7 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
                 }
                 grp.header?.let { LandNowButton(model, LandNowTarget.Batch(it.id), model.canLandNow(it)) }
             }
+            batchStepBar(grp)?.let { StepBar(it, theme) }
             val why = grp.header?.severity_reason.orEmpty()
             if (why.isNotEmpty() && grp.header?.severity != "ok") {
                 Text(why, style = theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
@@ -1013,6 +1017,39 @@ fun batchSuiteCount(s: mason.v1.BatchSuiteProgress): String {
     return "${grouped(s.done)} of ${if (s.total_expected) "~" else ""}${grouped(s.total)} tests"
 }
 
+private val stepOf = Regex("^step (\\d+) of (\\d+)")
+private val cratesOf = Regex(", (\\d+) of (\\d+) crates")
+
+/**
+ * How far a suite's "step K of N (name)" activity has got, 0..1: the steps before K are done, and
+ * "A of B crates" says how much of step K is. Null for any other activity ("running").
+ */
+fun batchStepFraction(activity: String): Double? {
+    val m = stepOf.find(activity) ?: return null
+    val k = m.groupValues[1].toDouble()
+    val n = m.groupValues[2].toDouble()
+    if (n <= 0.0 || k < 1.0 || k > n) return null
+    val u = cratesOf.find(activity)
+    val inner = if (u != null && u.groupValues[2].toDouble() > 0.0) {
+        minOf(u.groupValues[1].toDouble() / u.groupValues[2].toDouble(), 1.0)
+    } else 0.0
+    return (k - 1 + inner) / n
+}
+
+/** The step bar of a batch's first suite that reports a step; null when none does. */
+fun batchStepBar(g: LandingBatchGroup): Double? =
+    g.header?.suites?.firstNotNullOfOrNull { batchStepFraction(it.activity) }
+
+/** A thin bar filled to [fraction]. */
+@Composable
+internal fun StepBar(fraction: Double, theme: Theme) {
+    Box(
+        Modifier.fillMaxWidth().height(3.dp).background(theme.muted.copy(alpha = 0.25f)).testTag("suitestepbar"),
+    ) {
+        Box(Modifier.fillMaxWidth(fraction.toFloat().coerceIn(0f, 1f)).height(3.dp).background(theme.text))
+    }
+}
+
 /** Stuck is the attention colour, a warning the slow (amber) one, else the normal text. */
 fun batchSeverityColor(severity: String, theme: Theme) = when (severity) {
     "stuck" -> theme.attention
@@ -1047,7 +1084,8 @@ fun SettingsPage(model: MonitorModel) {
     val theme = LocalTheme.current
     Scrolling(model) {
         Text("Settings", style = theme.title())
-        model.settingsNotice?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("settings:notice")) }
+        // Always drawn, so a save clearing and then setting the notice never moves what is below.
+        Text(model.settingsNotice ?: " ", style = theme.body(color = theme.muted), modifier = Modifier.heightIn(min = 20.dp).testTag("settings:notice"))
         Section("Pipeline review") {
             val r = model.reviewSettings
             if (r == null) Text("Loading the pipeline review.", style = theme.body(color = theme.muted))
@@ -1065,8 +1103,8 @@ fun SettingsPage(model: MonitorModel) {
                 SettingsSnapshot.INTROSPECTION_KEYS.forEach { k ->
                     SettingChoice(k, "settings:introspection:$k", s.introspection[k] ?: "proposed") { model.changeProjectSetting(SettingsPayload.introspection(k, it)) }
                 }
-                SettingStepper("At most ${s.perTask} per task", s.perTask, 1, 50, "settings:per_task") { model.changeProjectSetting(SettingsPayload.cap("per_task", it)) }
-                SettingStepper("At most ${s.perDay} per day", s.perDay, 1, 500, "settings:per_day") { model.changeProjectSetting(SettingsPayload.cap("per_day", it)) }
+                NumberEntry(s.perTask, 1..50, "settings:per_task", before = "At most", after = "per task", answers = model.settingsAnswers) { model.changeProjectSetting(SettingsPayload.cap("per_task", it)) }
+                NumberEntry(s.perDay, 1..500, "settings:per_day", before = "At most", after = "per day", answers = model.settingsAnswers) { model.changeProjectSetting(SettingsPayload.cap("per_day", it)) }
             }
             Section("Recurring jobs") {
                 if (s.schedules.isEmpty()) Text("None. Add one to the project file.", style = theme.body(color = theme.muted))
@@ -1077,7 +1115,7 @@ fun SettingsPage(model: MonitorModel) {
                 if (t == null) {
                     Text("No tracker is configured for this project.", style = theme.body(color = theme.muted))
                 } else {
-                    SettingStepper("Look every ${t.intervalS} s", t.intervalS, 5, 3600, "settings:tracker:interval_s", step = 5) { model.changeProjectSetting(SettingsPayload.tracker("interval_s", it)) }
+                    NumberEntry(t.intervalS, 5..3600, "settings:tracker:interval_s", before = "Look every", unit = " s", step = 5, answers = model.settingsAnswers) { model.changeProjectSetting(SettingsPayload.tracker("interval_s", it)) }
                     SettingChoice("import as", "settings:tracker:import_as", t.importAs) { model.changeProjectSetting(SettingsPayload.tracker("import_as", it)) }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         androidx.compose.material3.Checkbox(
@@ -1163,7 +1201,7 @@ internal fun ReviewSectionBody(model: MonitorModel, review: ReviewSettings, chan
             ) { Text(label) }
         }
     }
-    SettingStepper(review.everyText, review.everyDays, 1, 30, "settings:review:every") { change(SettingsPayload.reviewEvery(it)) }
+    NumberEntry(review.everyDays, 1..30, "settings:review:every", before = "Every", after = if (review.everyDays == 1) "day" else "days", enabled = review.enabled, answers = model.settingsAnswers) { change(SettingsPayload.reviewEvery(it)) }
     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
         ReviewSettings.PRESETS.forEach { (name, days) ->
             androidx.compose.material3.TextButton(
@@ -1221,19 +1259,9 @@ internal fun SettingChoice(
     }
 }
 
-@Composable
-private fun SettingStepper(label: String, value: Int, min: Int, max: Int, tag: String, step: Int = 1, set: (Int) -> Unit) {
-    val theme = LocalTheme.current
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-        Text(label, style = theme.body())
-        androidx.compose.material3.TextButton(onClick = { set((value - step).coerceAtLeast(min)) }, modifier = Modifier.testTag("$tag:less")) { Text("-") }
-        androidx.compose.material3.TextButton(onClick = { set((value + step).coerceAtMost(max)) }, modifier = Modifier.testTag("$tag:more")) { Text("+") }
-    }
-}
-
 /** Work in progress (#2839): the project's in-flight cap and what it counts. */
 @Composable
-private fun InFlightBody(model: MonitorModel, f: SettingsSnapshot.InFlight?) {
+internal fun InFlightBody(model: MonitorModel, f: SettingsSnapshot.InFlight?) {
     val theme = LocalTheme.current
     if (f == null) {
         Text("This daemon does not report the in-flight cap.", style = theme.body(color = theme.muted))
@@ -1249,7 +1277,7 @@ private fun InFlightBody(model: MonitorModel, f: SettingsSnapshot.InFlight?) {
         Text("No cap", style = theme.body())
     }
     if (f.cap != null) {
-        SettingStepper("At most $n tasks in flight", n, 1, 200, "settings:in-flight:cap") { model.changeProjectSetting(SettingsPayload.inFlightCap(it)) }
+        NumberEntry(n, 1..200, "settings:in-flight:cap", before = "At most", after = "tasks in flight", answers = model.settingsAnswers) { model.changeProjectSetting(SettingsPayload.inFlightCap(it)) }
     }
     Text(f.line, style = theme.body(color = theme.muted), modifier = Modifier.testTag("settings:in-flight:line"))
 }
@@ -1287,6 +1315,7 @@ fun SectionPage(model: MonitorModel, name: String) {
     Scrolling(model) {
         when (name) {
             "needs_attention" -> NeedsYouList(model)
+            "failed" -> FailedList(model)
             "cpu" -> CpuSection(model)
             "disk" -> DiskSection(model)
             "compilation" -> {

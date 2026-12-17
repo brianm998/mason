@@ -310,7 +310,7 @@ impl Collector {
                 } else {
                     (t.median_ms as f64 * 1000.0 / t.suite_total_ms as f64).round() / 10.0
                 };
-                json!({"project": t.project, "suite": t.suite, "test": t.test,
+                json!({"project": t.project, "suite": t.suite, "test": t.test, "host": t.host,
                        "median_ms": t.median_ms, "runs": t.runs, "share_percent": share})
             })
             .collect();
@@ -574,6 +574,28 @@ mod tests {
             at: Timestamp(at),
             kind,
         }
+    }
+
+    #[test]
+    fn a_round_row_with_no_first_phase_time_still_reports() {
+        let row = |phase1_ms, red_first, first_red_ms| mason_store::RoundPhase {
+            project: "p".into(),
+            task: 1,
+            suite: "cargo".into(),
+            round: 1,
+            phase1_ms,
+            red_first,
+            saved_ms: None,
+            first_red_ms,
+            at_ms: 1,
+        };
+        // An old row (a first phase ended the round) and a new one (null `phase1_ms`).
+        let rows = [row(Some(5), true, Some(7)), row(None, false, Some(9))];
+        let v = fail_first(rows.iter());
+        assert_eq!(v[0]["rounds"], 2);
+        assert_eq!(v[0]["red_rounds"], 2);
+        assert_eq!(v[0]["red_in_first_phase"], 1);
+        assert_eq!(v[0]["mean_first_red_ms"], 8);
     }
 
     fn filed(at: u64, p: u64) -> mason_core::Event {
@@ -893,6 +915,7 @@ mod tests {
                     project: "p".into(),
                     suite: "cargo".into(),
                     test: t.to_string(),
+                    host: "marmot".into(),
                     median_ms: m,
                     runs: 3,
                     suite_total_ms: 10_000,
@@ -936,6 +959,7 @@ mod tests {
         let names: Vec<_> = slow.iter().map(|t| t["test"].as_str().unwrap()).collect();
         assert_eq!(names, ["a", "b", "c"]);
         assert_eq!(slow[0]["median_ms"], 4_000);
+        assert_eq!(slow[0]["host"], "marmot");
         assert_eq!(slow[0]["share_percent"], 40.0);
         assert_eq!(
             v["ledger_runs"],
