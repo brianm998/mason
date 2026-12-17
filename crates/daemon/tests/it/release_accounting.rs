@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 
-const TRAIN: &str = r#"# SPDX-License-Identifier: GPL-3.0-or-later
+pub(crate) const TRAIN: &str = r#"# SPDX-License-Identifier: GPL-3.0-or-later
 schema = 1
 
 [[train]]
@@ -30,7 +30,7 @@ input = "BUILD"
 command = "scripts/release.sh"
 "#;
 
-fn get(d: &Arc<Daemon>, path: &str) -> (u16, Value) {
+pub(crate) fn get(d: &Arc<Daemon>, path: &str) -> (u16, Value) {
     let d = d.clone();
     let path = path.to_string();
     tokio::runtime::Builder::new_current_thread()
@@ -88,7 +88,7 @@ fn build(d: &Arc<Daemon>, pid: ProjectId, version: &str, build: u64, public: boo
 }
 
 /// Land task `n` the way the pipeline does: a branch named for it, merged with a merge commit.
-fn land(repo: &Path, n: u64, file: &str) {
+pub(crate) fn land(repo: &Path, n: u64, file: &str) {
     let branch = format!("mason/scratch/t{n}");
     // The scratch clone may be behind what was pushed to origin: start from origin's tip.
     sh(repo, &["fetch", "-q", "origin"]);
@@ -114,7 +114,7 @@ fn land(repo: &Path, n: u64, file: &str) {
     sh(repo, &["push", "-q", "origin", "main"]);
 }
 
-fn tag(repo: &Path, name: &str) {
+pub(crate) fn tag(repo: &Path, name: &str) {
     sh(repo, &["tag", name, "origin/main"]);
     sh(repo, &["push", "-q", "origin", name]);
 }
@@ -143,7 +143,7 @@ fn file(d: &Arc<Daemon>, title: &str) -> TaskId {
         .unwrap()
 }
 
-fn ids(v: &Value) -> Vec<u64> {
+pub(crate) fn ids(v: &Value) -> Vec<u64> {
     v.as_array()
         .unwrap()
         .iter()

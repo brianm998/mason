@@ -25,6 +25,8 @@ public struct GraphHoverPanel: Equatable, Sendable {
     public let needs: [Need]
     /// The health badge, led with in the panel (#2209); nil when the task has none.
     public let badge: TaskBadgeStyle?
+    /// "waiting: for another task to land" and the like (#3057); empty when the task is not waiting.
+    public let waitingPhrase: String
 
     /// What the panel says when there is no need.
     public static let needsNothing = "Needs nothing"
@@ -37,6 +39,7 @@ public struct GraphHoverPanel: Equatable, Sendable {
         statusWord = GraphHoverPanel.word(tone)
         statusText = n.statusText
         badge = TaskBadgeStyle(n.hasBadge ? n.badge : nil)
+        waitingPhrase = CardFade.phrase(waitingOn: n.hasRow ? n.row.waitingOn : "")
         needs = n.needs.map { d in
             Need(id: d.id, line: d.title.isEmpty ? d.key : "\(d.key) \(d.title)", state: d.state)
         }
@@ -61,6 +64,7 @@ public struct GraphHoverPanel: Equatable, Sendable {
         var s = "\(key) \(title). \(statusWord)"
         if !statusText.isEmpty { s += ", \(statusText)" }
         s += "."
+        if !waitingPhrase.isEmpty { s += " \(waitingPhrase)." }
         if !needs.isEmpty { s += " \(needsSpoken)." }
         if !running.isEmpty { s += " \(running)." }
         return s

@@ -22,6 +22,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import mason.MasonTokens
 import mason.monitor.MonitorModel
@@ -39,7 +40,7 @@ fun RootView(model: MonitorModel, dark: Boolean = isSystemInDarkTheme()) {
             return@CompositionLocalProvider
         }
         Column(Modifier.fillMaxSize().background(theme.background)) {
-            TopBar(model)
+            Box(Modifier.testTag("top-bar")) { TopBar(model) }
             HorizontalDivider(color = theme.border)
             BannersView(model)
             BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -50,7 +51,7 @@ fun RootView(model: MonitorModel, dark: Boolean = isSystemInDarkTheme()) {
                         SidebarPane(model, width.dp)
                         SidebarHandle(model, factor)
                     }
-                    MainPane(model, Modifier.fillMaxSize())
+                    MainPane(model, Modifier.fillMaxSize().testTag("main-pane"))
                 }
             }
         }
