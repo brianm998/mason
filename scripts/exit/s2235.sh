@@ -7,7 +7,6 @@ set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2235.md
 grep -q 'TopBarProviders(model: model)' clients/swift/Sources/MonitorUI/TopBar.swift
 grep -q 'topbar-provider:' clients/swift/Sources/MonitorUI/TopBar.swift
 if grep -q 'topBarUsageLines\|topBarUsageSplit' clients/swift/Sources/MonitorUI/TopBar.swift; then

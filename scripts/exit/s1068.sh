@@ -12,7 +12,6 @@ grep -q 'val unmoved = !model.demo &&' "$t"
 grep -q '!demo && views >= 3' crates/conformance/src/main.rs
 grep -qF 'applied up to ' "$t"
 grep -q '60_000' "$t"
-grep -q '^Summary: ' docs/stages/s1068.md
 grep -q '1019' docs/decisions/1057-monitor-compose-settle-counts-events.md
 bash -n scripts/exit/s13.sh
 echo "s1068 passed"

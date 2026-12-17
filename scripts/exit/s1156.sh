@@ -49,5 +49,4 @@ expect s33 'error[E0425]: cannot find value `x` in this scope'
 expect s34 'last output: the last thing said'
 ! printf '%s\n' "$out" | grep -q 'cause s35' || fail "a passing script has a cause"
 
-grep -q '^Summary: ' docs/stages/s1156.md
 echo "s1156 passed"

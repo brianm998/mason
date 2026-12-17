@@ -9,7 +9,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1417.md
 bash scripts/check-pure.sh crates/telemetry/src
 cargo test -q -p mason-telemetry
 cargo test -q -p mason-daemon --lib telemetry

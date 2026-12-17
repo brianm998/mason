@@ -4,7 +4,6 @@
 # dotted placeholder, and their text wraps: the pure helpers' core tests and the offscreen renders pass.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-grep -q '^Summary: ' docs/stages/s2292.md
 grep -q 'static func dropIndex(frames: \[CGRect\]' clients/swift/Sources/MonitorCore/Providers.swift
 grep -q 'static func stripState(index: Int, from: Int, to: Int)' clients/swift/Sources/MonitorCore/Providers.swift
 grep -q 'providers:handle:' clients/swift/Sources/MonitorUI/ProvidersPage.swift

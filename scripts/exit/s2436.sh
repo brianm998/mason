@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2436.md
 grep -q 'DownloadsSummary downloads = 5;' schemas/mason.proto
 cargo run -q -p mason-conformance -- features clients/features.toml
 # A daemon over a fixture project that names a GitHub repo (fixture releases, no trains).

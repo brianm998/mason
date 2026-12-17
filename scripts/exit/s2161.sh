@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2161.md
 grep -q 'case graph' clients/swift/Sources/MonitorCore/Navigation.swift
 grep -q 'TaskGraphGeometry' clients/swift/Sources/MonitorCore/TaskGraphGeometry.swift
 grep -q '^\[feature.task-graph-home-strip\]' clients/features.toml

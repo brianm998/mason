@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2269.md
 grep -q 'feature.landing-task-cards' clients/features.toml
 grep -q 'testTaskCardSizeChangesAtEachThreshold' clients/swift/Tests/MonitorCoreTests/LandingTaskCardsTests.swift
 

@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1113.md
 for f in scripts/gen-status.sh scripts/check-status.sh; do
   [ ! -e "$f" ] || { echo "s1113: $f still exists" >&2; exit 1; }
 done

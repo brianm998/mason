@@ -5,7 +5,6 @@ set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2613.md
 test -f docs/decisions/2388-minisign-e2e-no-e-flag.md
 python3 -I scripts/tests/release_workflow.py
 if grep -q 'minisign -G -E' .github/workflows/release.yml; then

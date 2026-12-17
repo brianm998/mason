@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 2412 exit test (#2392): a direct-ci landing waits for the configured workflow. A fast
 # unrelated workflow does not land it, an all-skipped configured workflow is not verified (alert,
 # nobody blamed), and the adapter's verdict reads every page and the commit statuses.

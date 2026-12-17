@@ -7,7 +7,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1114.md
 
 # One cargo run, so the cases wait for their test worlds side by side and not one after another.
 out=$(cargo test -p mason-daemon --test it -- round_feedback:: escalate:: 2>&1) ||

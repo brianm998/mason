@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2117 exit test (#2089): a red batch is killed with its daemon in the middle of its split; the
 # restarted daemon reopens it (it is not abandoned), no subset that had a verdict runs again,
 # and the culprit goes back while the other task lands, as without the restart. The test copies

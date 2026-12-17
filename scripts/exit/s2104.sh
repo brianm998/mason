@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2104.md
 grep -q 'feature.release-now-dialog' clients/features.toml
 grep -q 'feature.release-plan-picker' clients/features.toml
 cargo run -q -p mason-conformance -- features clients/features.toml

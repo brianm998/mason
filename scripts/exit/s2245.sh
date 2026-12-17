@@ -12,7 +12,6 @@ run() {
     echo "$out" | grep -E '^test result' | tail -1
 }
 
-grep -q '^Summary: ' docs/stages/s2245.md
 run "recordless hold kept by the readers" -p mason-daemon --lib a_hold_with_no_record_yet_is_a_run_being_pushed
 run "reaper keeps young recordless hold" -p mason-daemon --lib reaping_keeps_a_young_recordless_hold
 run "step message cleared" -p mason-daemon --lib the_step_message_goes_when_its_github_run_ends

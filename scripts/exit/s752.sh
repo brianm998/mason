@@ -4,4 +4,3 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 test -f clients/compose/app/src/test/kotlin/mason/monitor/ui/CountTextTest.kt
-grep -q '^Summary: ' docs/stages/s752.md

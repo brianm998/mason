@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1586 exit test (decision 1576): cargo-only.sh answers a line from the tests the main run passed
 # and runs the others with the suite's cargo arguments.
 set -euo pipefail

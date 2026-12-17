@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1572 exit test: CI-watch attaches a second red of one run to the open ticket, and holds a
 # long red whose job a task landed a fix for after the red.
 set -euo pipefail
