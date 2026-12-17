@@ -114,12 +114,65 @@ fn class_from(
         .or_else(|| Some(FailClass::classify(state, reason?)))
 }
 
+/// The projects whose base is frozen right now.
+fn frozen_projects(d: &Daemon) -> Vec<String> {
+    d.store
+        .freezes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| f.project)
+        .collect()
+}
+
+/// Whether the automatic retry looks at this failed task: it failed outside the code, or it
+/// failed on a red base whose freeze has lifted (#2921). A base-red task is never retried while
+/// its project is frozen.
+fn eligible(d: &Daemon, t: &Task, frozen: &[String]) -> bool {
+    if t.state != State::Failed {
+        return false;
+    }
+    if t.failure_cause == Some(FailCause::BaseRed) {
+        return d.project(t.project).is_some_and(|p| !frozen.contains(&p.id));
+    }
+    class_of(t) == Some(FailClass::Outside)
+}
+
+/// What an attempt looked at: the task's head, the base tip and the failure's signature. A retry
+/// that would meet all three again would fail the same way (#2921).
+fn fingerprint(d: &Daemon, project: ProjectId, task: u64, reason: &str) -> String {
+    let (head, base) = d.project(project).map_or_else(Default::default, |p| {
+        let rev = |r: &str| {
+            mason_landing::git::run(&p.path, &["rev-parse", r])
+                .map(|c| c.trim().to_string())
+                .unwrap_or_default()
+        };
+        (rev(&p.branch(task)), rev(&p.base))
+    });
+    format!("{head}|{base}|{}", crate::health::signature(reason))
+}
+
+/// The marker a recorded attempt's reason carries before its fingerprint.
+const FP_MARK: &str = "\n\u{1}fp:";
+
+/// Whether the last automatic attempt inside the window met this same head, base tip and
+/// failure signature.
+fn unchanged(d: &Daemon, project: ProjectId, task: u64, reason: &str, since: u64) -> bool {
+    let last = d
+        .store
+        .auto_retry_reasons_since(task, since)
+        .unwrap_or_default()
+        .pop()
+        .and_then(|r| r.split_once(FP_MARK).map(|(_, fp)| fp.to_string()));
+    last.is_some_and(|fp| fp == fingerprint(d, project, task, reason))
+}
+
 /// The tasks that failed outside the code, newest state: class `outside`, in a project that has
 /// not turned automatic retries off.
 fn candidates(d: &Daemon, w: &World) -> Vec<(Failed, bool)> {
+    let frozen = frozen_projects(d);
     w.tasks
         .values()
-        .filter(|t| t.state == State::Failed && class_of(t) == Some(FailClass::Outside))
+        .filter(|t| eligible(d, t, &frozen))
         .filter_map(|t| {
             let on = d
                 .project(t.project)
@@ -231,7 +284,7 @@ pub fn burst_alerts(d: &Daemon, w: &World) -> (Vec<(String, String, String)>, Ve
 /// What `mason task show` says about a failed task: retries made in the window, and when the
 /// next one is due (`None`: none will be made).
 pub fn status(d: &Daemon, t: &Task) -> Option<(usize, Option<u64>)> {
-    if t.state != State::Failed || class_of(t) != Some(FailClass::Outside) {
+    if !eligible(d, t, &frozen_projects(d)) {
         return None;
     }
     let on = d.project(t.project).is_some_and(|p| p.auto_retry);
@@ -242,6 +295,10 @@ pub fn status(d: &Daemon, t: &Task) -> Option<(usize, Option<u64>)> {
         .unwrap_or_default()
         .len();
     if !on {
+        return Some((done, None));
+    }
+    let reason = t.failure.as_deref().unwrap_or_default();
+    if done > 0 && unchanged(d, t.project, t.id.0, reason, since) {
         return Some((done, None));
     }
     match due(
@@ -307,6 +364,12 @@ pub fn pass(d: &Arc<Daemon>) {
             }
             Due::At(_) => continue,
         }
+        // Nothing changed since the last attempt (task head, base tip, failure signature): another
+        // would fail the same way, so the failure goes to recovery (#2921).
+        if done > 0 && unchanged(d, f.project, f.task, &f.reason, since) {
+            crate::recovery::on_stuck(d, TaskId(f.task), crate::recovery::Cause::GaveUp);
+            continue;
+        }
         let latest = crate::http::latest_run(&w, TaskId(f.task));
         // A retry the guard refuses (the owner got there first) is not counted. It is counted
         // right after it is made; a crash between the two costs at most one retry more.
@@ -315,9 +378,27 @@ pub fn pass(d: &Arc<Daemon>) {
             auto: true,
             ..Default::default()
         };
-        if let Ok((to, step)) = crate::http::retry_task(d, f.task, ask) {
-            let _ = d.store.record_auto_retry(f.task, now, &f.reason);
-            tracing::info!(task = f.task, ?to, %step, "automatic retry after a failure outside the code");
+        let fp = fingerprint(d, f.project, f.task, &f.reason);
+        let noted = format!("{}{FP_MARK}{fp}", f.reason);
+        match crate::http::retry_task(d, f.task, ask) {
+            Ok((to, step)) => {
+                if let Err(e) = d.store.record_auto_retry(f.task, now, &noted) {
+                    tracing::warn!(task = f.task, "could not record the automatic retry: {e}");
+                }
+                tracing::info!(task = f.task, ?to, %step, "automatic retry after a failure outside the code");
+            }
+            Err(e) => {
+                // The owner got there first: nothing to do. Any other refusal ends the automatic
+                // retry: it is recorded (so the failed alert shows) and goes to recovery.
+                if e.1 .0.to_string().contains("already retried") {
+                    continue;
+                }
+                tracing::warn!(task = f.task, "automatic retry refused: {}", e.1 .0);
+                if let Err(e) = d.store.record_auto_retry(f.task, now, &noted) {
+                    tracing::warn!(task = f.task, "could not record the automatic retry: {e}");
+                }
+                crate::recovery::on_stuck(d, TaskId(f.task), crate::recovery::Cause::GaveUp);
+            }
         }
     }
 }
