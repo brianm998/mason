@@ -566,6 +566,22 @@ class MonitorCoreTest {
 
     // ---- commands (the client sends what the daemon allows; it decides nothing) ----
 
+    @Test fun steppingASecondProviderSendsItsOwnLimitPlusOrMinusOne() {
+        val m = MonitorModel()
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        m.usage = mason.v1.UsageView(providers = listOf(
+            mason.v1.ProviderStatus(name = "claude", sessions_limit = 4),
+            mason.v1.ProviderStatus(name = "codex", sessions_limit = 2),
+            mason.v1.ProviderStatus(name = "idle", sessions_limit = 0),
+        ))
+        m.stepProviderSessionLimit("codex", 1)
+        m.stepProviderSessionLimit("codex", -1)
+        m.stepProviderSessionLimit("idle", -1)
+        assertEquals(listOf("llm:codex", "llm:codex", "llm:idle"), sent.map { it.set_limit?.resource })
+        assertEquals(listOf(3, 1, 0), sent.map { it.set_limit?.units }, "0 stays 0")
+    }
+
     @Test fun commandsAreBuiltForTheDaemonWithTheOwnersIdentity() {
         val m = MonitorModel()
         m.identity = "brian"
@@ -573,7 +589,7 @@ class MonitorCoreTest {
         m.sender = { sent += it }
         m.cancel(4)
         m.answer(2, "1", "abc")
-        m.setSessionLimit(3)
+        m.setProviderSessionLimit("claude", 3)
         m.skipTest(5, "test")
         assertEquals(4, sent.size)
         assertTrue(sent.all { it.actor == "brian" }, "every command says who sent it")
