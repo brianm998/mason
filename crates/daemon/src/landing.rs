@@ -8569,7 +8569,21 @@ impl Runner {
             red_names.extend(crate::greenreuse::check_exit_red(&self.d.task_dir(*t)));
         }
         let red = crate::greenreuse::exit_paths_of(wt, &red_names);
-        let list = crate::suites::landing_exit_scripts(&own, &red);
+        let mut list = crate::suites::landing_exit_scripts(&own, &red);
+        // Decision 2809: add what the exit-coverage map picks for the batch's changed files, while
+        // the tier's budget allows. No fresh map, or no way to read the diff: the list stays as it
+        // is, never "every script".
+        if !list.is_empty() || !paths.is_empty() {
+            match Self::map_picks(wt, base, &paths, &list) {
+                Ok(p) => {
+                    list.extend(p.run.iter().cloned());
+                    list.sort();
+                    list.dedup();
+                    notes.push(format!("exit scripts: {}", p.note()));
+                }
+                Err(why) => notes.push(format!("exit scripts: own scripts only ({why})")),
+            }
+        }
         let mut out = def.clone();
         let mut any = false;
         for name in names {
@@ -8593,6 +8607,34 @@ impl Runner {
         }
         // A suite left out counts as a change too, so the run does not reuse a whole-suite green.
         any.then_some(out)
+    }
+
+    /// The exit-coverage map's extra picks for a batch (decision 2809): `have` is the list of own
+    /// and red scripts. `Err` says why the tier stays own-only.
+    fn map_picks(
+        wt: &Path,
+        base: &str,
+        paths: &[String],
+        have: &[String],
+    ) -> Result<crate::exitcov::LandingPicks, String> {
+        let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())
+            .ok_or("no exit-coverage map newer than 7 days")?;
+        let git = |args: &[&str], stdin: Option<&[u8]>| {
+            crate::exitcov::git_in_dir(wt, args, stdin)
+        };
+        let (sel, _) = crate::exitcov::decide(&git, Some(&map), base, "HEAD", Some(paths))?;
+        let read = |p: &str| std::fs::read_to_string(wt.join(p)).ok();
+        let weights = crate::exitcov_job::weights(&|p| read(p));
+        let fails = crate::exitcov::failure_counts(&|p| read(p));
+        let cargo_only = |p: &str| read(p).is_some_and(|t| crate::exitcov::is_cargo_only(&t));
+        Ok(crate::exitcov::landing_picks(
+            &sel,
+            have,
+            &cargo_only,
+            &weights,
+            &fails,
+            crate::exitcov::LANDING_BUDGET_S,
+        ))
     }
 
     /// The batch landed at `commit`: if its tier ran whole because `whole_every` was due, record
