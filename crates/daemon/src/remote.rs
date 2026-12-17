@@ -10714,7 +10714,13 @@ mod tests {
             );
             // No planning job: the one job takes its runner and matrix from the inputs.
             assert!(!text.contains("  plan:"), "{rel}");
-            assert!(!text.contains("needs:"), "{rel}");
+            // The only job a run may wait for is the build (it takes no decision).
+            assert!(
+                text.lines()
+                    .filter(|l| l.trim_start().starts_with("needs:"))
+                    .all(|l| l.trim() == "needs: build"),
+                "{rel}"
+            );
             assert!(text.contains("runs-on: ${{ fromJSON(inputs.runs_on) }}"));
             assert!(text.contains("shard: ${{ fromJSON(inputs.matrix) }}"));
             // The first step after checkout compares every input to run.json and fails the job.
