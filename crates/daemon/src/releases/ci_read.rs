@@ -7,7 +7,7 @@
 use mason_adapter_api::service::{BuildSystemAdapter, CommitRun, JobFailure};
 use mason_releases::release_run::Ci;
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 /// The CI of a sha, with the reason and the runs that were judged.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,14 +180,47 @@ pub fn red_runs<'a>(runs: &'a [CommitRun], which: &Which) -> Vec<&'a CommitRun> 
         .collect()
 }
 
-/// Reruns already requested in this process: `(run id, attempt)`. GitHub shows the new attempt
-/// a moment later, so this keeps the gate from asking twice for the same attempt.
+/// Reruns already requested: `(run id, attempt)`, kept in a file across restarts. GitHub shows
+/// the new attempt a moment later, so this keeps the gate from asking twice for the same attempt.
 pub type Requested = Mutex<HashSet<(String, u32)>>;
 
-/// The process-wide record of requested reruns.
-pub fn requested() -> &'static Requested {
-    static R: OnceLock<Requested> = OnceLock::new();
-    R.get_or_init(Default::default)
+/// The requests recorded in the file at `path`: one `run-id attempt` per line. A missing or
+/// unreadable file is an empty record.
+pub fn load_requested(path: &std::path::Path) -> HashSet<(String, u32)> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let (id, n) = l.split_once(' ')?;
+            Some((id.to_string(), n.trim().parse().ok()?))
+        })
+        .collect()
+}
+
+/// Write the record to `path` (task 3060): a restart then neither skips nor repeats a rerun.
+pub fn save_requested(path: &std::path::Path, set: &HashSet<(String, u32)>) {
+    let mut lines: Vec<String> = set.iter().map(|(id, n)| format!("{id} {n}")).collect();
+    lines.sort();
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, lines.join("\n") + "\n").is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// [`read_rerunning`] with its record of requested reruns kept in the file at `path`.
+pub fn read_rerunning_persisted(
+    adapter: Option<&dyn BuildSystemAdapter>,
+    which: &Which,
+    sha: &str,
+    path: &std::path::Path,
+) -> CiReading {
+    let seen: Requested = Mutex::new(load_requested(path));
+    let reading = read_rerunning(adapter, which, sha, &seen);
+    if let Ok(s) = seen.lock() {
+        save_requested(path, &s);
+    }
+    reading
 }
 
 /// Like [`read`], but a red whose every red job is infrastructure is rerun once (the failed jobs
