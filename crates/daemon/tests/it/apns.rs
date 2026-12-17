@@ -25,9 +25,9 @@ use std::time::Duration;
 use support::*;
 
 /// What the fake APNs saw: the request line and headers, and the body.
-type Seen = Arc<Mutex<Vec<(String, String)>>>;
+pub(crate) type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-fn fake_apns(status: u16, reply: &'static str) -> (String, Seen, listener::Listener) {
+pub(crate) fn fake_apns(status: u16, reply: &'static str) -> (String, Seen, listener::Listener) {
     let seen: Seen = Arc::default();
     let g = seen.clone();
     let (addr, server) = listener::Listener::start(move |connections| {
@@ -68,7 +68,7 @@ fn fake_apns(status: u16, reply: &'static str) -> (String, Seen, listener::Liste
     (format!("http://{addr}"), seen, server)
 }
 
-fn start(s: &Scratch) -> Arc<Daemon> {
+pub(crate) fn start(s: &Scratch) -> Arc<Daemon> {
     s.start_with(|c| {
         c.owner_names = vec!["brian".into()];
         c.reload_interval = Duration::from_secs(3600);
@@ -76,7 +76,7 @@ fn start(s: &Scratch) -> Arc<Daemon> {
 }
 
 /// A `.p8` in the scratch config dir (mode 0600) and the public half of its key.
-fn write_key(s: &Scratch, mode: u32) -> (String, Vec<u8>) {
+pub(crate) fn write_key(s: &Scratch, mode: u32) -> (String, Vec<u8>) {
     use std::os::unix::fs::PermissionsExt;
     let rng = SystemRandom::new();
     let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
@@ -98,7 +98,7 @@ fn write_key(s: &Scratch, mode: u32) -> (String, Vec<u8>) {
     )
 }
 
-fn config(s: &Scratch, key: &str, endpoint: &str, extra: &str) {
+pub(crate) fn config(s: &Scratch, key: &str, endpoint: &str, extra: &str) {
     std::fs::write(
         s.config_dir.join("notify.toml"),
         format!(
@@ -113,7 +113,7 @@ fn pause(d: &Arc<Daemon>) {
     attention::sync_alerts(d);
 }
 
-fn register(d: &Daemon, name: &str, role: &str, token: &str, env: &str) -> u64 {
+pub(crate) fn register(d: &Daemon, name: &str, role: &str, token: &str, env: &str) -> u64 {
     let id = d.store.create_device(name, role, name, 1).unwrap();
     notify::set_own_push(d, id, Some((token, env))).unwrap();
     id
