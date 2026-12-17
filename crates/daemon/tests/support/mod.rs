@@ -36,6 +36,14 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
             return exe;
         }
     }
+    // A sharded run's build job shipped the binaries (`scripts/test-shard.py --prebuilt`) and
+    // names where they are: a nested build here would recompile the workspace per shard.
+    if let Some(dir) = std::env::var_os("MASON_PREBUILT_BINS") {
+        let exe = PathBuf::from(dir).join(name);
+        if exe.exists() {
+            return exe;
+        }
+    }
     let exe = std::env::current_exe().unwrap();
     let target = exe.parent().unwrap().parent().unwrap();
     let mut built = BUILT.lock().unwrap();

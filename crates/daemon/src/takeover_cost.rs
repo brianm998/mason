@@ -248,6 +248,26 @@ pub fn history_line(row: &TakeoverRow) -> String {
     )
 }
 
+/// The downtime promised when no takeover has been served yet.
+const DEFAULT_DOWNTIME_MS: u64 = 30_000;
+const MIN_DOWNTIME_MS: u64 = 10_000;
+const MAX_DOWNTIME_MS: u64 = 300_000;
+
+/// How long a planned restart is expected to take: the median of `served_ms - at_ms` of the last
+/// ten served takeovers, rounded up to 5 s and kept within 10 s to 5 min; 30 s with no history.
+pub fn expected_downtime_ms(rows: &[TakeoverRow]) -> u64 {
+    let mut served: Vec<&TakeoverRow> = rows.iter().filter(|r| r.served_ms > r.at_ms).collect();
+    served.sort_by_key(|r| std::cmp::Reverse(r.at_ms));
+    served.truncate(10);
+    let mut took: Vec<u64> = served.iter().map(|r| r.served_ms - r.at_ms).collect();
+    if took.is_empty() {
+        return DEFAULT_DOWNTIME_MS;
+    }
+    took.sort_unstable();
+    let median = took[took.len() / 2];
+    (median.div_ceil(5_000) * 5_000).clamp(MIN_DOWNTIME_MS, MAX_DOWNTIME_MS)
+}
+
 /// The detail of `mason update --show <n>`.
 pub fn detail_lines(row: &TakeoverRow) -> Vec<String> {
     let c = Cost::from_json(&serde_json::from_str(&row.body).unwrap_or(Value::Null));
@@ -664,6 +684,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path().join("s.db")).unwrap();
         (dir, s)
+    }
+
+    fn served_row(id: u64, at: u64, took: u64) -> TakeoverRow {
+        TakeoverRow {
+            id,
+            at_ms: at,
+            from_sha: String::new(),
+            to_sha: String::new(),
+            kind: "planned".into(),
+            served_ms: at + took,
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn expected_downtime_is_the_median_of_recent_takeovers() {
+        // Twelve takeovers: the two oldest (huge) fall outside the last ten.
+        let mut rows = vec![served_row(1, 1, 200_000), served_row(2, 2, 200_000)];
+        for (i, t) in [12_000u64, 14_000, 16_000, 18_000, 20_000, 22_000, 24_000, 26_000, 28_000, 31_000]
+            .iter()
+            .enumerate()
+        {
+            rows.push(served_row(10 + i as u64, 1_000 + i as u64, *t));
+        }
+        // Sorted: 12..31 s; the sixth (index 5) is 22 s, rounded up to 25 s.
+        assert_eq!(expected_downtime_ms(&rows), 25_000);
+        // A takeover not served yet does not count.
+        rows.push(TakeoverRow { served_ms: 0, ..served_row(99, 99_999, 0) });
+        assert_eq!(expected_downtime_ms(&rows), 25_000);
+    }
+
+    #[test]
+    fn expected_downtime_defaults_with_no_history() {
+        assert_eq!(expected_downtime_ms(&[]), 30_000);
+        let unserved = TakeoverRow { served_ms: 0, ..served_row(1, 5, 0) };
+        assert_eq!(expected_downtime_ms(&[unserved]), 30_000);
+    }
+
+    #[test]
+    fn expected_downtime_is_clamped() {
+        assert_eq!(expected_downtime_ms(&[served_row(1, 0, 1_000)]), 10_000);
+        assert_eq!(expected_downtime_ms(&[served_row(1, 0, 3_600_000)]), 300_000);
     }
 
     #[test]

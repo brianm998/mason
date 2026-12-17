@@ -225,6 +225,7 @@ impl AgentAdapter for OpencodeAdapter {
             read_only_mode: false,
             model_on_resume: false,
             models: vec![],
+            ..Default::default()
         }
     }
 
