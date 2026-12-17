@@ -967,7 +967,7 @@ pub(super) fn run_remote(
                 output: String::new(),
                 stop: match why {
                     rm::StopWhy::Skipped => Stop::Skipped,
-                    rm::StopWhy::Gone => Stop::Gone,
+                    rm::StopWhy::Gone | rm::StopWhy::Detached => Stop::Gone,
                 },
                 timed_out: false,
                 stalled: None,
@@ -1144,7 +1144,7 @@ pub(super) fn run_on_node(
             output: String::new(),
             stop: match why {
                 rm::StopWhy::Skipped => Stop::Skipped,
-                rm::StopWhy::Gone => Stop::Gone,
+                rm::StopWhy::Gone | rm::StopWhy::Detached => Stop::Gone,
             },
             timed_out: false,
             stalled: None,
