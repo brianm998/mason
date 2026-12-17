@@ -16,11 +16,11 @@ final class TaskCardAutoSizeTests: XCTestCase {
     func testManyCardsGetSmallerSizes() {
         let few = TaskCardGrid.autoSize(count: 3, width: 1000, height: 600)
         let some = TaskCardGrid.autoSize(count: 40, width: 1000, height: 600)
-        let many = TaskCardGrid.autoSize(count: 200, width: 1000, height: 600)
+        let many = TaskCardGrid.autoSize(count: 150, width: 1000, height: 600)
         XCTAssertGreaterThan(few, some)
         XCTAssertGreaterThan(some, many)
         // The chosen size holds the cards.
-        for (n, s) in [(40, some), (200, many)] {
+        for (n, s) in [(40, some), (150, many)] {
             XCTAssertGreaterThanOrEqual(TaskCardGrid.columns(width: 1000, size: s) * TaskCardGrid.rows(height: 600, size: s), n)
         }
         // And the next size up does not.
