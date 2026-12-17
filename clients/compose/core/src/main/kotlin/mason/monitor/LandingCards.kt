@@ -174,6 +174,34 @@ object LandingCards {
         return parts.joinToString(" · ")
     }
 
+    // ---- badges (#2960, the Compose side of #2959) ----
+    /** The chips and lines a batch or planned group adds; empty from an older daemon. */
+    data class Badges(val chips: List<String>, val lines: List<String>) {
+        val isEmpty get() = chips.isEmpty() && lines.isEmpty()
+    }
+
+    private fun chips(rank: String, priority: String, lane: String, laneText: String): List<String> = buildList {
+        if (rank.isNotEmpty()) add(rank)
+        // The priority is a word, never colour alone; skip it when the rank text already says it.
+        if (priority.isNotEmpty() && !rank.contains(priority)) add("$priority priority")
+        if (lane == "clients" || laneText == "client-only") add("client-only")
+    }
+
+    fun plannedBadges(g: PlannedGroup): Badges = Badges(
+        chips(g.rank_text, g.priority, g.lane, g.lane_text),
+        g.kept_apart.map { it.text }.filter { it.isNotEmpty() } + listOfNotNull(g.waits_on?.text?.takeIf { it.isNotEmpty() }?.let { "waits on: $it" }),
+    )
+
+    /** A running batch lists the queued tasks it keeps out ("keeps out: ...") and what it waits on. */
+    fun batchBadges(b: BatchLine): Badges {
+        val out = b.kept_apart.map { it.text }.filter { it.isNotEmpty() }
+        return Badges(
+            chips(b.rank_text, b.priority, b.lane, b.lane_text),
+            (if (out.isEmpty()) emptyList() else listOf("keeps out: " + out.joinToString("; "))) +
+                listOfNotNull(b.waits_on?.text?.takeIf { it.isNotEmpty() }?.let { "waits on: $it" }),
+        )
+    }
+
     fun debtLine(count: Int) = "$count unresolved debt${if (count == 1) "" else "s"}"
 
     // ---- the pages the buttons open (#1572); see [LandingPages] ----

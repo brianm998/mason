@@ -28,6 +28,15 @@ window   = "10m"
 # first time at landing, went red, and needed about five split rounds to find the culprits.
 max_size = 4
 parallel = 1
+# 2026-12-17, owner (#3012): a task whose test step ran on the current base, and whose files the
+# base has not moved in since, lands alone with lint and the build floor; the batch and exit tiers
+# run on the new tip afterwards (#1673). Landing a combined batch of tested tasks spent about 16 min
+# of cargo and ~25 min of exit scripts per batch and split every red; a red after the push is
+# rerun once, the folded landings are bisected, and one urgent "Fix or revert" task is filed while
+# admission is held. The hold and the owed post-land runs are kept in the store, so a restart
+# keeps the hold and runs the post-land run again (decision 2870). Tasks that do not qualify keep
+# the batch path, capped by max_size above.
+verify   = "after"
 # At most this many unexpired known-red entries (tests red at the base, each with a fix task and a
 # 14-day expiry) before landing freezes and only fix tasks pass (#2387).
 known_red_max = 20
