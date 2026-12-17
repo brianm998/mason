@@ -6,7 +6,13 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const CHECK: &str = r#"
-if [ -f hang ]; then exec sleep 600; fi
+# Hang until the fixture's tree goes away (the test ended) or the suite timeout kills this shell.
+# Each pause is one second, so a child that outlives a kill holds the output pipe for a second,
+# not ten minutes.
+if [ -f hang ]; then
+    while [ -f hang ]; do sleep 1; done
+    exit 1
+fi
 echo '1..1'
 if [ ! -e tests/batch.rs ] || grep -q '#\[ignore\]' tests/batch.rs; then
     echo 'ok 1 - batch'
@@ -20,6 +26,11 @@ echo 'ok 1 - batch'
 "#;
 
 pub(crate) fn fixture(actions: Value, lint: bool, suite_times_out: bool) -> W {
+    fixture_with(actions, lint, suite_times_out, "")
+}
+
+/// `fixture`, with `extra` landing.toml keys added at the top level.
+pub(crate) fn fixture_with(actions: Value, lint: bool, suite_times_out: bool, extra: &str) -> W {
     let scratch = Scratch::new("true", json!({"turns": [actions]}));
     scratch.write_project("scratch", "true", "");
     let mut definition = String::from(
@@ -65,11 +76,13 @@ level = "landing"
         r#"
 window = "60s"
 max_size = 2
+EXTRA
 [[tier]]
 name = "batch"
 suites = ["integration"]
 "#,
     );
+    landing = landing.replace("EXTRA", extra);
     if lint {
         landing.push_str("\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n");
     }

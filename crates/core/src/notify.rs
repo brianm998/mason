@@ -83,6 +83,7 @@ pub const CONDITIONS: &[&str] = &[
     "recovery_handoff",
     "failed",
     "landing",
+    "landing_frozen",
     "daemon_down",
     "credentials",
     "provider_outage",
@@ -110,6 +111,7 @@ pub const ALERT_KINDS: &[&str] = &[
     "recovery_handoff",
     "failed",
     "landing",
+    "landing_frozen",
     "landed",
     "daemon_down",
     "credentials",
@@ -142,6 +144,9 @@ pub const MONITOR_ONLY: &[&str] = &["paused", "debt", "provider_hold", "notice"]
 /// `Routing::repeat_ms` until the alert is acknowledged or clears. Every other kind is
 /// reminded once.
 pub const REPEATING: &[&str] = &["stalled", "disk"];
+
+/// Kinds whose notices go out in quiet hours too: the owner asked to be paged for them.
+pub const IGNORES_QUIET: &[&str] = &["landing_frozen"];
 
 /// Kinds that report something that happened and are never reminded of.
 pub const ONCE: &[&str] = &["review", "project_ready"];
@@ -263,6 +268,19 @@ impl Routing {
         ] {
             put(k, broke.clone());
         }
+        // A landing that stayed frozen past `[notify] frozen_page_after_min` with its recovery
+        // ladder spent: the phone, in quiet hours too (see `IGNORES_QUIET`), and the daemon's own
+        // voice where no phone channel is set up (the dispatcher decides that).
+        put(
+            "landing_frozen",
+            vec![
+                rule(Monitor, 0),
+                rule(Sound, 0),
+                rule(Speech, 0),
+                rule(Push, 0),
+                rule(Apns, 0),
+            ],
+        );
         put("landing", phone); // the base branch is frozen, or a landing is stuck
                                // `paused`, `debt` and `provider_hold` (see `MONITOR_ONLY`) are left unrouted on purpose:
                                // the owner did them, or they stop nothing. `rules` gives them the monitor alone.
@@ -398,6 +416,7 @@ pub fn due(
     if st.acked {
         return vec![];
     }
+    let quiet = |c: Channel| !IGNORES_QUIET.contains(&kind) && r.is_quiet(c, minute_of_day);
     let round = r.reminder_round(kind, st.since_ms, now_ms);
     // Attempts at or after this time belong to the current reminder round (all of them in round 0).
     let round_start = if round == 0 {
@@ -431,7 +450,7 @@ pub fn due(
     let mut out = vec![];
     let rules = r.rules(kind);
     for ru in &rules {
-        if ru.channel == Channel::Monitor || r.is_quiet(ru.channel, minute_of_day) {
+        if ru.channel == Channel::Monitor || quiet(ru.channel) {
             continue;
         }
         if now_ms >= st.since_ms + ru.after_ms && settled(ru.channel, Delivery::Initial).is_none() {
@@ -440,7 +459,7 @@ pub fn due(
     }
     if now_ms >= st.since_ms + r.reminder_ms && !ONCE.contains(&kind) {
         for ru in &rules {
-            if ru.channel == Channel::Monitor || r.is_quiet(ru.channel, minute_of_day) {
+            if ru.channel == Channel::Monitor || quiet(ru.channel) {
                 continue;
             }
             // Only where the initial notice arrived, and was due before the reminder was: an
@@ -500,6 +519,7 @@ pub const BROKE_KINDS: &[&str] = &[
     "failed",
     "daemon_bug",
     "landing",
+    "landing_frozen",
     "daemon_down",
     "credentials",
     "provider_outage",
@@ -556,6 +576,7 @@ pub const KIND_PLACES: &[(&str, Place)] = &[
     ("blocked", Place::Attention),
     ("environment", Place::ByKey),
     ("landing", Place::ByKey),
+    ("landing_frozen", Place::Header),
     ("credentials", Place::Banner),
     ("provider_outage", Place::Banner),
     ("provider_limit", Place::Banner),
@@ -815,8 +836,9 @@ pub fn sentence(kind: &str, subject: &str, detail: &str, reminder: bool) -> Stri
         return format!("{}.", text.trim_end_matches('.'));
     }
     let subject = one_line(subject, 80);
-    let detail = one_line(detail, 100);
+    let detail = one_line(detail, if kind == "landing_frozen" { 400 } else { 100 });
     let text = match kind {
+        "landing_frozen" => format!("Landing is frozen and nothing is lifting it: {detail}"),
         "needs_you" if detail.is_empty() => {
             format!("{subject}, needs a decision; open the card and answer it")
         }
@@ -1586,5 +1608,34 @@ mod tests {
             sentence("disk", "MASON", "9 tasks waiting", false),
             "mason is stopped: disk is nearly full, 9 tasks waiting."
         );
+    }
+
+    #[test]
+    fn a_frozen_landing_page_goes_out_in_quiet_hours_and_other_kinds_do_not() {
+        let mut r = Routing::defaults();
+        r.quiet.insert(
+            Channel::Apns,
+            QuietHours {
+                start: 22 * 60,
+                end: 7 * 60,
+            },
+        );
+        let s = AlertState {
+            since_ms: 0,
+            acked: false,
+        };
+        let night = 23 * 60;
+        let paged = due(&r, "landing_frozen", s, &[], 0, night);
+        assert!(
+            paged.contains(&(Channel::Apns, Delivery::Initial)),
+            "{paged:?}"
+        );
+        let held = due(&r, "failed", s, &[], 0, night);
+        assert!(
+            !held.contains(&(Channel::Apns, Delivery::Initial)),
+            "{held:?}"
+        );
+        let again = due(&r, "landing_frozen", s, &[], 31 * MINUTE_MS, night);
+        assert!(!again.contains(&(Channel::Apns, Delivery::Reminder)));
     }
 }

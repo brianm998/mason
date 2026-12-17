@@ -79,6 +79,8 @@ pub(crate) enum Failure {
     Refused(String),
     TimedOut,
     Unrepaired(String),
+    /// The owner stopped the batch (abandon, Force, Land now) while the repair ran.
+    Stopped(String),
 }
 
 impl Failure {
@@ -87,10 +89,12 @@ impl Failure {
             Self::Refused(why) => ("refused by gate", why),
             Self::TimedOut => ("timed out", "the repair exceeded its time limit"),
             Self::Unrepaired(why) => ("still red", why),
+            Self::Stopped(why) => ("stopped", why),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn session(
     d: &Daemon,
     p: &ProjectCfg,
@@ -99,6 +103,7 @@ pub(crate) fn session(
     context: &str,
     repairable: &[String],
     time_left: Duration,
+    stop: Option<&crate::conflictagent::StopCheck<'_>>,
 ) -> Result<(), Failure> {
     let prompt = format!("{}\n\n{context}", instructions(repairable));
     let before = git::rev_parse(wt, "HEAD").ok();
@@ -114,6 +119,7 @@ pub(crate) fn session(
             None,
         ),
         Some((format!("b{batch}"), "repair session".to_string())),
+        stop,
     );
     // What the session left, kept for the result the ladder records next (s2959).
     let after = git::rev_parse(wt, "HEAD").ok();
@@ -138,6 +144,7 @@ pub(crate) fn session(
     match end {
         End::TimedOut => return Err(Failure::TimedOut),
         End::Failed(why) => return Err(Failure::Unrepaired(why)),
+        End::Stopped(why) => return Err(Failure::Stopped(why)),
         End::Done => {}
     }
     if let Some(decision) = text
@@ -156,8 +163,12 @@ pub(crate) fn mechanical(
     commands: &[&str],
     began: Instant,
     timeout: Duration,
+    stop: Option<&crate::conflictagent::StopCheck<'_>>,
 ) -> Result<bool, Failure> {
     for command in commands {
+        if let Some(why) = stop.and_then(|f| f()) {
+            return Err(Failure::Stopped(why));
+        }
         let limit = remaining(began, timeout)?;
         let mut shell =
             mason_platform::shell::shell_command(command).map_err(Failure::Unrepaired)?;
@@ -377,6 +388,7 @@ pub(crate) fn counts(d: &Daemon, project: Option<&str>, from: u64, to: u64) -> s
         ("fixed", 0u64),
         ("refused by gate", 0),
         ("still red", 0),
+        ("stopped", 0),
         ("timed out", 0),
     ]);
     if let Ok(f) = std::fs::File::open(d.cfg.data_dir.join(RUNS_FILE)) {
