@@ -101,7 +101,17 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
     let w = fixture(turns, &marker);
     let a = w.task("left half", &[("left", "1")]);
     let b = w.task("right half", &[("right", "2")]);
-    wait_for("both tasks to land", 240, || w.landed(a) && w.landed(b));
+    let end = std::time::Instant::now() + Duration::from_secs(240);
+    while !(w.landed(a) && w.landed(b)) {
+        if std::time::Instant::now() > end {
+            let rows = w.d.store.batches(Some("scratch"), 20).unwrap();
+            let notes: Vec<_> = rows.iter().map(|r| r.note.clone()).collect();
+            let fixes =
+                std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl")).unwrap_or_default();
+            panic!("batches did not land: {notes:#?}\n{fixes}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
     let runs: Vec<Value> = std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
         .unwrap_or_default()
         .lines()
