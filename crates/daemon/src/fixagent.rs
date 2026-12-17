@@ -416,6 +416,7 @@ mod instructions_tests {
             "added by a task of this batch and nothing landed depends on them yet, so you may \
              repair them: scripts/exit/s1.sh, scripts/exit/s2.sh."
         ));
+        assert!(!text.contains("or edit protected files. "));
         assert!(text.contains("Do not delete, skip, or weaken tests"));
     }
 
