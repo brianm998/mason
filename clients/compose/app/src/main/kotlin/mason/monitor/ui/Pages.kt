@@ -843,14 +843,19 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
         layout.groups.forEach { grp ->
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), modifier = Modifier.testTag("batchheader:${grp.batch}")) {
                 Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                    LinkedText(model, batchHeaderText(grp), theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
+                    LinkedText(model, batchHeaderText(grp, withTime = grp.header?.steps.isNullOrEmpty()), theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
                     grp.header?.let { GithubHeaderLink(it) }
                 }
                 grp.header?.let { LandNowButton(model, LandNowTarget.Batch(it.id), model.canLandNow(it)) }
             }
-            batchStepBar(grp)?.let { StepBar(it, theme) }
+            val hasSteps = !grp.header?.steps.isNullOrEmpty()
+            if (hasSteps) {
+                grp.header?.let { LandingStepStrip(it, model.daemonNow()) }
+                grp.header?.let { mason.monitor.LandingSteps.nothingReported(it) }?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("batchheader:progress:${grp.batch}")) }
+            } else batchStepBar(grp)?.let { StepBar(it, theme) }
             val why = grp.header?.severity_reason.orEmpty()
-            if (why.isNotEmpty() && grp.header?.severity != "ok") {
+            // With steps the stuck reason is the first line of the strip.
+            if (!hasSteps && why.isNotEmpty() && grp.header?.severity != "ok") {
                 Text(why, style = theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
             }
             grp.members.forEach { i ->
@@ -987,7 +992,7 @@ fun landingLayout(items: List<mason.v1.TaskLanding>, batches: List<mason.v1.Batc
  * "Batch #494 · 10 tasks · running suites · 17 min (usually ~6 min)", or with the suites in flight
  * "Batch #1010 · 6 tasks · running suites · cargo-workspace on GitHub · step 4 of 7 (cargo test) · 19 min".
  */
-fun batchHeaderText(g: LandingBatchGroup): String {
+fun batchHeaderText(g: LandingBatchGroup, withTime: Boolean = true): String {
     val parts = mutableListOf("Batch #${g.batch}")
     parts += mason.monitor.LandingCards.batchSizeText(g.header, g.members.size)
     val b = g.header ?: return parts.joinToString(" · ")
@@ -1002,9 +1007,8 @@ fun batchHeaderText(g: LandingBatchGroup): String {
             if (tests.isNotEmpty()) parts += tests
         }
     }
-    var time = "${b.phase_ms / 60000} min"
-    if (b.typical_ms > 0) time += " (usually ~${maxOf(1L, b.typical_ms / 60000)} min)"
-    parts += time
+    // With steps the time in step is a line of the strip (#2661).
+    if (withTime) parts += mason.monitor.LandingSteps.phaseTiming(b)
     return parts.joinToString(" · ")
 }
 

@@ -30,9 +30,6 @@ object LandingCards {
     /** The batches still going, lowest number first. */
     fun liveBatches(c: ProjectLanding): List<BatchLine> = c.batches.filter(::isLive).sortedBy { it.id }
 
-    /** The batch the card shows as current: the oldest live one. */
-    fun current(c: ProjectLanding): BatchLine? = liveBatches(c).firstOrNull()
-
     /** Tasks the card lists: those in batches and those waiting. */
     fun taskCount(c: ProjectLanding) = maxOf(c.items.size, c.planned.sumOf { it.tasks.size })
 
@@ -120,11 +117,7 @@ object LandingCards {
     }
 
     /** The accessory line under a card: its standing in the batch, or its place in the queue and why. Empty when the item says neither. */
-    fun extras(i: TaskLanding): String = when {
-        i.status == "in_batch" -> i.standing
-        i.position > 0 -> if (i.why.isEmpty()) "queued #${i.position}" else "queued #${i.position}, ${i.why}"
-        else -> i.why
-    }
+    fun extras(i: TaskLanding): String = LandingSteps.taskExtras(i)
 
     /** The card's item for a task, or one made from the id alone (a member or planned task the items lack). */
     fun item(c: ProjectLanding, task: Long): TaskLanding =
