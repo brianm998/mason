@@ -1113,6 +1113,7 @@ mod tests {
             credential_helper: None,
             card_rewriter: None,
             overlay_text: String::new(),
+            account_pool: vec![],
             services: Default::default(),
             self_cfg: None,
             protect_minimal: true,

@@ -2010,6 +2010,9 @@ pub struct ProjectCfg {
     pub card_rewriter: Option<String>,
     /// The overlay file's text, for the configuration layers.
     pub overlay_text: String,
+    /// The daemon's accounts (name, adapter) in the owner's order, filled by the loaders; the
+    /// default adapter list reads it (task 3111).
+    pub account_pool: Vec<(String, Provider)>,
     /// The outside services: git host, build system, issue tracker.
     pub services: ServicesCfg,
     /// Present when this project is MASON's own repository (`[self]`): its changes
@@ -2070,6 +2073,11 @@ pub struct AgentCfg {
     /// `agents_ack` in the overlay: acknowledgements of protections a listed adapter lacks
     /// (`codex-without-guard-hook`).
     pub agents_ack: Vec<String>,
+    /// The file names no `agents`, `provider` or `account` and the list is every configured
+    /// adapter (task 3111), not the owner's.
+    pub agents_default: bool,
+    /// With `agents_default`: configured adapters left out, and why.
+    pub agents_skipped: Vec<(Provider, String)>,
     /// `account` in the overlay: a name from providers.toml.
     pub account: Option<String>,
     /// `accounts` in the overlay: the accounts the provider proxy may pick from; empty means
@@ -2129,11 +2137,14 @@ pub fn default_network_hosts(provider: Provider) -> Vec<String> {
 /// with the first entry, and any later entry whose adapter lacks the command guard hook (a
 /// Claude step runs under MASON's guard, such a step only under its sandbox) without the
 /// acknowledgement `<adapter>-without-guard-hook`.
+type ParsedAgents = (Vec<Provider>, Vec<String>, bool, Vec<(Provider, String)>);
+
 fn parse_agents(
     id: &str,
     doc: &DocumentMut,
     provider: Option<Provider>,
-) -> Result<(Vec<Provider>, Vec<String>), String> {
+    pool: &[(String, Provider)],
+) -> Result<ParsedAgents, String> {
     let ack: Vec<String> = match doc.get("agents_ack") {
         None => vec![],
         Some(v) => v
@@ -2148,7 +2159,12 @@ fn parse_agents(
             .collect::<Result<_, _>>()?,
     };
     let Some(item) = doc.get("agents") else {
-        return Ok((vec![provider.unwrap_or_default()], ack));
+        if provider.is_none() && doc.get("account").is_none() {
+            if let Some((agents, skipped)) = default_agents(doc, pool, &ack) {
+                return Ok((agents, ack, true, skipped));
+            }
+        }
+        return Ok((vec![provider.unwrap_or_default()], ack, false, vec![]));
     };
     let list = item.as_array().ok_or_else(|| {
         format!(
@@ -2199,7 +2215,51 @@ fn parse_agents(
             ));
         }
     }
-    Ok((agents, ack))
+    Ok((agents, ack, false, vec![]))
+}
+
+/// The default list of a project that pins nothing (task 3111): every adapter with an account
+/// in `pool` (name, adapter; narrowed by the file's `accounts`), in account order. The first
+/// stays whatever it lacks, as a lone `provider` does; a later one that runs without the command
+/// guard hook is left out unless `agents_ack` accepts it, and the reason is returned. `None`
+/// when the pool is empty (no daemon accounts known: the single Claude default).
+fn default_agents(
+    doc: &DocumentMut,
+    pool: &[(String, Provider)],
+    ack: &[String],
+) -> Option<(Vec<Provider>, Vec<(Provider, String)>)> {
+    let narrow: Vec<&str> = doc
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let mut agents: Vec<Provider> = vec![];
+    let mut skipped = vec![];
+    for (name, p) in pool {
+        if (!narrow.is_empty() && !narrow.contains(&name.as_str()))
+            || agents.contains(p)
+            || skipped.iter().any(|(s, _)| s == p)
+        {
+            continue;
+        }
+        if !agents.is_empty() {
+            let caps = (crate::adapter_registry::desc(*p).bare)().capabilities();
+            let key = format!("{}-without-guard-hook", p.name());
+            if !caps.guard_hook && !ack.contains(&key) {
+                skipped.push((
+                    *p,
+                    format!("its steps run without the command guard hook; add `agents_ack = [\"{key}\"]` to accept that"),
+                ));
+                continue;
+            }
+        }
+        agents.push(*p);
+    }
+    if agents.is_empty() {
+        None
+    } else {
+        Some((agents, skipped))
+    }
 }
 
 /// `network` and `network_hosts` of the project file.
@@ -2274,6 +2334,16 @@ fn parse_user_skills_off(id: &str, doc: &DocumentMut) -> Result<bool, String> {
 }
 
 pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
+    parse_agent_with(id, doc, &[])
+}
+
+/// [`parse_agent`] knowing the daemon's accounts (name, adapter, in the owner's order), which
+/// give the default adapter list of a project that pins nothing (task 3111).
+pub fn parse_agent_with(
+    id: &str,
+    doc: &DocumentMut,
+    pool: &[(String, Provider)],
+) -> Result<AgentCfg, String> {
     let s = |k: &str| doc.get(k).and_then(|v| v.as_str()).map(String::from);
     // `provider = "codex"`, or, when the file also holds `[provider.claude]`
     // mapping tables (TOML cannot hold both a string and a table under one
@@ -2294,7 +2364,8 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
             )
         })?,
     };
-    let (agents, agents_ack) = parse_agents(id, doc, chosen.is_some().then_some(provider))?;
+    let (agents, agents_ack, agents_default, agents_skipped) =
+        parse_agents(id, doc, chosen.is_some().then_some(provider), pool)?;
     let provider = agents[0];
     let account = match doc.get("account") {
         None => None,
@@ -2397,6 +2468,8 @@ pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
     Ok(AgentCfg {
         agents,
         agents_ack,
+        agents_default,
+        agents_skipped,
         develop_attempts,
         llm_policy,
         llm_routing,
@@ -3468,12 +3541,47 @@ impl ProjectCfg {
             .collect()
     }
 
+    /// Whether the adapter list is the default (every configured adapter) or the owner's, and
+    /// the adapters the default left out with why (task 3111). For `mason project show` and
+    /// `mason doctor`.
+    pub fn agents_origin_report(&self) -> Vec<String> {
+        let a = self.agent();
+        let names: Vec<&str> = a.adapters().iter().map(|p| p.name()).collect();
+        let mut v = vec![if a.agents_default {
+            format!("adapters: {} (the default: every configured adapter)", names.join(", "))
+        } else {
+            format!("adapters: {} (the owner's: set in the project file)", names.join(", "))
+        }];
+        for (p, why) in &a.agents_skipped {
+            v.push(format!("left out of the default: {}: {why}", p.name()));
+        }
+        v
+    }
+
+    /// A warning when the project is locked to one adapter or one account, so a task waiting at
+    /// its limit cannot move. Never a refusal (task 3111).
+    pub fn lock_warning(&self) -> Option<String> {
+        let a = self.agent();
+        let adapters = a.adapters();
+        let what = if let Some(acc) = &a.account {
+            format!("account {acc}")
+        } else if adapters.len() == 1 && self.account_pool.iter().any(|(_, p)| *p != adapters[0]) {
+            adapters[0].name().to_string()
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{} only runs on {what}; a task waiting at its limit cannot move (`agents`/`account` in {}.toml)",
+            self.id, self.id
+        ))
+    }
+
     /// Provider, retry ladder and sandbox, from the overlay.
     pub fn agent(&self) -> AgentCfg {
         self.overlay_text
             .parse::<DocumentMut>()
             .ok()
-            .and_then(|d| parse_agent(&self.id, &d).ok())
+            .and_then(|d| parse_agent_with(&self.id, &d, &self.account_pool).ok())
             .unwrap_or_default()
     }
     pub fn branch(&self, task: u64) -> String {
@@ -3867,6 +3975,7 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .unwrap_or(false),
         config_dir: PathBuf::new(),
         overlay_text: text.to_string(),
+        account_pool: vec![],
         services: parse_services(id, &doc)?,
         self_cfg: parse_self(id, &doc)?,
         protect_minimal: doc
@@ -3941,6 +4050,11 @@ pub fn changed_keys(old: &str, new: &str) -> Vec<String> {
     keys
 }
 
+/// The accounts as the default adapter list reads them: name and adapter, in file order.
+pub fn account_pool(accounts: &[crate::providers::Account]) -> Vec<(String, Provider)> {
+    accounts.iter().map(|a| (a.name.clone(), a.adapter)).collect()
+}
+
 /// One project's registration file, parsed and its account resolved.
 pub fn load_project(config_dir: &Path, id: &str) -> Result<ProjectCfg, String> {
     let file = config_dir.join("projects").join(format!("{id}.toml"));
@@ -3948,6 +4062,7 @@ pub fn load_project(config_dir: &Path, id: &str) -> Result<ProjectCfg, String> {
     let mut c = parse_project(id, &text)?;
     c.config_dir = config_dir.to_path_buf();
     let accounts = crate::providers::load(config_dir)?;
+    c.account_pool = account_pool(&accounts);
     let a = c.agent();
     c.account = crate::providers::resolve_project_account(&accounts, &a)
         .map_err(|e| format!("{}: {e}", c.id))?;
@@ -3981,6 +4096,7 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
             Ok(t) => match parse_project(&id, &t) {
                 Ok(mut c) => {
                     c.config_dir = config_dir.to_path_buf();
+                    c.account_pool = account_pool(&accounts);
                     let a = c.agent();
                     match crate::providers::resolve_project_account(&accounts, &a) {
                         Ok(n) => {
@@ -4245,6 +4361,69 @@ mod tests {
 
     fn agents_of(extra: &str) -> Result<AgentCfg, String> {
         parse_agent("p", &extra.parse::<DocumentMut>().unwrap())
+    }
+
+    fn pooled(extra: &str, pool: &[(&str, Provider)]) -> ProjectCfg {
+        let mut p = parse_project(
+            "p",
+            &format!("path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n{extra}"),
+        )
+        .unwrap();
+        p.account_pool = pool.iter().map(|(n, a)| (n.to_string(), *a)).collect();
+        p
+    }
+
+    const POOL: &[(&str, Provider)] = &[
+        ("cx", Provider::Codex),
+        ("claude", Provider::Claude),
+    ];
+
+    #[test]
+    fn a_project_with_no_agent_keys_accepts_every_configured_adapter() {
+        let p = pooled("agents_ack=[\"codex-without-guard-hook\"]\n", POOL);
+        let a = p.agent();
+        assert!(a.agents_default);
+        assert_eq!(a.adapters(), vec![Provider::Codex, Provider::Claude]);
+        assert!(p.agents_origin_report()[0].contains("the default"));
+        // No accounts known: the single Claude default, as before.
+        assert_eq!(pooled("", &[]).agent().adapters(), vec![Provider::Claude]);
+        // `accounts` narrows the pool.
+        let n = pooled("accounts=[\"claude\"]\n", POOL).agent();
+        assert_eq!(n.adapters(), vec![Provider::Claude]);
+    }
+
+    #[test]
+    fn the_default_skips_an_adapter_whose_ack_is_missing() {
+        let pool = [("claude", Provider::Claude), ("cx", Provider::Codex)];
+        let p = pooled("", &pool);
+        let a = p.agent();
+        assert_eq!(a.adapters(), vec![Provider::Claude]);
+        assert_eq!(a.agents_skipped.len(), 1);
+        let r = p.agents_origin_report().join("\n");
+        assert!(r.contains("left out of the default: codex"), "{r}");
+        assert!(r.contains("codex-without-guard-hook"), "{r}");
+    }
+
+    #[test]
+    fn an_explicit_single_agent_keeps_its_meaning() {
+        for extra in ["provider=\"codex\"\n", "agents=[\"codex\"]\n"] {
+            let a = pooled(extra, POOL).agent();
+            assert!(!a.agents_default);
+            assert_eq!(a.adapters(), vec![Provider::Codex]);
+        }
+        let a = pooled("account=\"claude\"\n", POOL).agent();
+        assert!(!a.agents_default);
+        assert_eq!(a.adapters(), vec![Provider::Claude]);
+    }
+
+    #[test]
+    fn a_single_agent_or_pinned_project_gets_a_lock_warning() {
+        let w = pooled("agents=[\"codex\"]\n", POOL).lock_warning().unwrap();
+        assert!(w.contains("only runs on codex") && w.contains("cannot move"), "{w}");
+        let w = pooled("account=\"claude\"\n", POOL).lock_warning().unwrap();
+        assert!(w.contains("only runs on account claude"), "{w}");
+        assert_eq!(pooled("", POOL).lock_warning(), None);
+        assert_eq!(pooled("agents=[\"claude\"]\n", &[("claude", Provider::Claude)]).lock_warning(), None);
     }
 
     #[test]

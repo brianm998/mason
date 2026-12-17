@@ -861,6 +861,12 @@ fn check_providers(p: &ProjectCfg, config_dir: &Path, out: &mut Vec<Finding>) {
         p.id,
         providers::name(provider)
     )));
+    for line in p.agents_origin_report() {
+        out.push(ok(format!("project {}: {line}", p.id)));
+    }
+    if let Some(w) = p.lock_warning() {
+        out.push(warn(w));
+    }
     for line in p.agents_report() {
         out.push(ok(format!("project {}: agent {line}", p.id)));
     }

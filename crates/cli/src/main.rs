@@ -904,13 +904,19 @@ fn main() {
             let names: Vec<&str> = ag.adapters().iter().map(|x| x.name()).collect();
             println!(
                 "{:#}",
-                json!({"project": p.id, "agents": names, "protections": p.agents_report()})
+                json!({"project": p.id, "agents": names, "adapters_default": ag.agents_default, "adapters": p.agents_origin_report(), "lock_warning": p.lock_warning(), "protections": p.agents_report()})
             );
             exit(0);
         }
         println!("project {}", p.id);
         println!("account: {}", p.account);
         println!("preferred adapter: {}", ag.provider.name());
+        for line in p.agents_origin_report() {
+            println!("{line}");
+        }
+        if let Some(w) = p.lock_warning() {
+            println!("warning: {w}");
+        }
         println!("agents:");
         for line in p.agents_report() {
             println!("  {line}");
@@ -1807,6 +1813,14 @@ fn main() {
             ));
             if json_out {
                 return println!("{r:#}");
+            }
+            if r["result"].as_str() == Some("applied") {
+                if let Some(w) = mason_daemon::config::load_project(&config_dir, &project)
+                    .ok()
+                    .and_then(|p| p.lock_warning())
+                {
+                    eprintln!("warning: {w}");
+                }
             }
             match r["result"].as_str() {
                 Some("applied") => println!(
