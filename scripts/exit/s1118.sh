@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 grep -q '^Summary: ' docs/stages/s1118.md
 # Two takeovers in a scratch data dir with two fake runtimes: the same exec path both times,
 # under the configured root, and `codesign --verify --strict` passes (macOS only; empty elsewhere).
-cargo test -q -p mason-daemon --test stable_bundle
+cargo test -q -p mason-daemon --test it -- --exact stable_bundle::two_takeovers_run_masond_from_the_same_stable_bundle_path
 cargo test -q -p mason-daemon --lib stable_app::
 cargo test -q -p mason-daemon --lib no_route_to_a_private_address_that_pings
 echo "OK s1118"
