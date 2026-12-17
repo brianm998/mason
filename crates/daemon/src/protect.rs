@@ -47,6 +47,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: which exit scripts a change runs",
     ),
     (
+        "scripts/run-regression-tests.sh",
+        "gates: the regression suite's command",
+    ),
+    (
         "scripts/cargo-only.sh",
         "gates: what the daemon and the exit-scripts suite run to tell a cargo-only change",
     ),
