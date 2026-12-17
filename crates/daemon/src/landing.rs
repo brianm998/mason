@@ -6258,7 +6258,7 @@ impl Runner {
                                         // The red is the base's own: the base fix is filed, and the batch goes on
                                         // without those checks (the freeze, if raised, still holds promotion).
                                         note = base_excused_note(batch_id, &vr, &why);
- base_excused = true;
+                                        base_excused = true;
                                         vr.green = true;
                                         resolved = true;
                                         break;
@@ -6676,7 +6676,7 @@ impl Runner {
                                     // The red is the base's own: the base fix is filed, and the batch goes on
                                     // without those checks (the freeze, if raised, still holds promotion).
                                     note = base_excused_note(batch_id, &vr, &why);
- base_excused = true;
+                                    base_excused = true;
                                     vr.green = true;
                                     resolved = true;
                                     break;
@@ -7053,7 +7053,7 @@ impl Runner {
                                         // The red is the base's own: the base fix is filed, and the batch goes on
                                         // without those checks (the freeze, if raised, still holds promotion).
                                         note = base_excused_note(batch_id, &vr, &why);
- base_excused = true;
+                                        base_excused = true;
                                         vr.green = true;
                                         resolved = true;
                                         break;
@@ -7408,7 +7408,7 @@ impl Runner {
                                     // The red is the base's own: the base fix is filed, and the batch goes on
                                     // without those checks (the freeze, if raised, still holds promotion).
                                     note = base_excused_note(batch_id, &vr, &why);
- base_excused = true;
+                                    base_excused = true;
                                     vr.green = true;
                                     resolved = true;
                                     break;
