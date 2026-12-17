@@ -7161,9 +7161,8 @@ fn github_line(r: &Value) -> Option<String> {
         .map(|(u, l)| format!("; macOS {u} of {l}"))
         .unwrap_or_default();
     let mut line = format!("{head}: {}{mac}", parts.join(", "));
-    if let Some(n) = r["confirmed_units"].as_u64() {
-        let used = pool("gha").map_or(0, |(u, _)| u);
-        line.push_str(&format!("; GitHub confirms {n} of {used} in use"));
+    if let Some(t) = resources::github_jobs_text(&r["github"]) {
+        line.push_str(&format!("; {t}"));
     }
     for h in r["stale_holds"].as_array().into_iter().flatten() {
         line.push_str(&format!(
@@ -7328,6 +7327,27 @@ mod answer_tests {
             Some("13 of 16 runners: 7 checks, 4 test steps, 2 debts; macOS 2 of 4")
         );
         assert_eq!(super::github_line(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn gha_line_shows_github_jobs_next_to_held_units_and_lists_mismatches() {
+        let r = serde_json::json!({
+            "pools": [{"name": "gha", "used": 19, "limit": 20}],
+            "checks": 3, "test_steps": 0, "batches": 0, "debts": 0,
+            "github": {
+                "running": 19, "queued": 2, "held": 19,
+                "mismatches": ["run 7 (#9 check): held 8, jobs 3"],
+                "unowned": ["unowned run 9: 2 jobs"],
+            },
+        });
+        let line = super::github_line(&r).unwrap();
+        assert!(
+            line.contains("GitHub: 19 jobs running, 2 queued (MASON's runs); held 19"),
+            "{line}"
+        );
+        assert!(line.contains("run 7 (#9 check): held 8, jobs 3"), "{line}");
+        assert!(line.contains("unowned run 9: 2 jobs"), "{line}");
+        assert!(!line.contains("confirms"), "{line}");
     }
 }
 

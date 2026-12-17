@@ -1178,6 +1178,16 @@ pub fn retry_task(
     id: u64,
     ask: RetryAsk,
 ) -> Result<(State, String), (StatusCode, Json<Value>)> {
+    retry_task_at(d, id, ask, crate::daemon::now_ms())
+}
+
+/// [`retry_task`] with the clock the restart guard judges by given (the sweep's, and a test's).
+pub fn retry_task_at(
+    d: &Arc<Daemon>,
+    id: u64,
+    ask: RetryAsk,
+    now: u64,
+) -> Result<(State, String), (StatusCode, Json<Value>)> {
     let _gate = RETRY_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let w = d.world().map_err(store_err)?;
     let t = w
@@ -1206,7 +1216,7 @@ pub fn retry_task(
     } else {
         mason_core::restart::Actor::Automated
     };
-    crate::restartguard::check(d, &w, t, actor).map_err(|why| fail(StatusCode::CONFLICT, why))?;
+    crate::restartguard::check_at(d, &w, t, actor, now).map_err(|why| fail(StatusCode::CONFLICT, why))?;
     if ask.seen.is_none() && t.state.is_step() && !ask.restart {
         return Err(fail(
             StatusCode::CONFLICT,

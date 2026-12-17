@@ -2776,6 +2776,9 @@ message UsageWindow {
   // Task 2296: this window's zone, by the rule the card level uses: "ok" | "low" | "blocked";
   // "" when not reported.
   string zone = 16;
+  // Task 2989: not in the latest snapshot; drawn from the newest earlier reading. `age` then
+  // reads "last reading 2 h 0 m ago".
+  bool last_known = 17;
 }
 
 message SpendView {

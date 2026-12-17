@@ -2970,11 +2970,14 @@ fn live_batches(d: &Daemon) -> Vec<mason_store::BatchRow> {
 
 /// Pure: must a takeover that began waiting at `since_ms` wait for this batch? Not for one the
 /// new daemon reopens (#2033): forming, merged or in its first verification. It waits for one
-/// that a restart would lose work of: `promoting` (the push itself), `red` (the ladder), or in a
-/// later round. A batch that began after the wait did is not waited for either, so what the wait
-/// covers is what was running when it began and cannot grow.
+/// that a restart would lose work of: `promoting` (the push itself), `fixing`, or `verifying` in a
+/// later round. Not a `red` batch in any round: it is only searching for its culprit, and the
+/// new daemon reopens its split from the verdicts in `batch_runs` at its round (reopen.rs, #2089,
+/// #2970), so a takeover loses only the run in flight. A batch that began after the wait did is
+/// not waited for either, so what the wait covers is what was running when it began and cannot grow.
 pub fn takeover_waits_for(b: &mason_store::BatchRow, busy: &[String], since_ms: u64) -> bool {
-    let reopened = matches!(b.phase.as_str(), "forming" | "merged" | "verifying") && b.round <= 1;
+    let reopened = b.phase == "red"
+        || (matches!(b.phase.as_str(), "forming" | "merged" | "verifying") && b.round <= 1);
     b.finished_at.is_none() && busy.contains(&b.project) && b.at <= since_ms && !reopened
 }
 
@@ -3117,11 +3120,31 @@ pub fn drain_page_line(d: &Daemon) -> Option<(String, u64)> {
         l.push_str("; ");
         l.push_str(&wait_text(&checks, &batches));
     }
+    let reds: Vec<mason_store::BatchRow> = live_batches(d)
+        .into_iter()
+        .filter(|b| b.phase == "red" && (since_ms == 0 || b.at <= since_ms))
+        .collect();
+    let red_lines: Vec<String> = reds.iter().map(|b| batch_line(d, b)).collect();
+    if let Some(n) = red_split_note(&red_lines) {
+        l.push_str("; ");
+        l.push_str(&n);
+    }
     if !deadline.is_empty() {
         l.push_str(&format!("; it takes over at {deadline} regardless"));
     }
     l.push('.');
     Some((l, since_ms))
+}
+
+/// Pure: the drain page's note on red batches that are splitting and not waited for (#3084).
+pub fn red_split_note(lines: &[String]) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "not waited for: {} (red, splitting; a takeover goes on without it)",
+        lines.join(", ")
+    ))
 }
 
 /// `waiting for 2 checks and 1 batch: <lines>` (#1329); a part with none is left out.
@@ -3767,6 +3790,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     fn run_watchdog(log: &str, pid: u32, since: u64, deadline: u64) -> std::process::ExitStatus {
         Command::new("/bin/sh")
             .arg("-c")
@@ -4935,7 +4959,9 @@ mod tests {
         // Lost by a restart: waited for.
         assert!(w(&brow("promoting", 1, 50)));
         assert!(w(&brow("verifying", 2, 50)));
-        assert!(w(&brow("red", 1, 50)));
+        // A red split is reopened from its recorded round, in any round (#3084).
+        assert!(!w(&brow("red", 1, 50)));
+        assert!(!w(&brow("red", 3, 50)));
         // One that began after the wait did never extends it.
         assert!(!w(&brow("promoting", 1, 150)));
         // A row a dead daemon left (its project runs nothing) is not waited for.
