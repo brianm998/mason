@@ -45,8 +45,8 @@ final class TaskCardRenderTests: XCTestCase {
             let r = ImageRenderer(content: TaskCard(content: content(status: "running"), size: .m).environment(\.theme, z))
             r.scale = 1
             let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(r.cgImage))
-            XCTAssertEqual(CGFloat(rep.pixelsWide), TaskCardSize.m.box(zoom: zoom).width.rounded(), "width at \(zoom)", accuracy: 1)
-            XCTAssertEqual(CGFloat(rep.pixelsHigh), TaskCardSize.m.box(zoom: zoom).height.rounded(), "height at \(zoom)", accuracy: 1)
+            XCTAssertEqual(CGFloat(rep.pixelsWide), TaskCardSize.m.box(zoom: zoom).width.rounded(), accuracy: 1, "width at \(zoom)")
+            XCTAssertEqual(CGFloat(rep.pixelsHigh), TaskCardSize.m.box(zoom: zoom).height.rounded(), accuracy: 1, "height at \(zoom)")
             let fit = TaskCardLayout.fit(content: content(status: "running"), size: .m, width: TaskCardSize.m.box(zoom: zoom).width, zoom: zoom)
             XCTAssertGreaterThan(fit.titleLines, 0, "the title shows at \(zoom)")
             XCTAssertLessThanOrEqual(fit.height, TaskCardSize.m.box(zoom: zoom).height + 0.001, "the lines fit the box at \(zoom)")

@@ -74,7 +74,7 @@ class TaskGraphPageTest {
             CompositionLocalProvider(LocalTheme provides theme) { TaskGraphCanvas(model.taskGraph!!) { model.go(Page.Task(it)) } }
         }
         val img = onNodeWithTag("graph:canvas").captureToImage()
-        val g = TaskGraphGeometry.of(view())
+        val g = TaskGraphGeometry.of(view(), 1.0, false, 1.0, TaskCardSize.S)
         // Edge 1 -> 4 runs from card 1's right side to card 4's left side: through cards 2 and 3's column band.
         val path = g.edges(view())[0]
         val c2 = g.cardRect(1, 0)
@@ -146,7 +146,7 @@ class TaskGraphPageTest {
         }
         onNodeWithTag("graph:zone:0").assertExists()
         val card = onNodeWithTag("graph:card:1").fetchSemanticsNode().boundsInRoot
-        assertEquals(true, card.width <= 80f * density, "card is xs sized: ${card.width}")
+        assertEquals(true, card.width <= (TaskCardSize.XS.width + 1.0).toFloat() * density, "card is xs sized: ${card.width}")
         val h = onNodeWithTag("home:graph-strip").fetchSemanticsNode().boundsInRoot.height
         assertEquals(MINI_GRAPH_HEIGHT * theme.scale.toFloat() * density, h, 1f)
     }
@@ -346,7 +346,7 @@ class TaskGraphPageTest {
 
     @Test fun pinnedHeadingColumnStaysAtTheLeftWhenScrolledSideways() = runComposeUiTest {
         val d = pinned(view(), true, 500.0, 20.0)
-        val r = TaskGraphGeometry.of(view(), 1.0, true).zoneRect(1, 2)
+        val r = TaskGraphGeometry.of(view(), 1.0, true, 1.0, TaskCardSize.S).zoneRect(1, 2)
         val b = bounds("graph:zone:1")
         assertEquals(r.minX.toFloat() * d, b.left, 1f)
         // It follows the vertical scroll.
@@ -355,7 +355,7 @@ class TaskGraphPageTest {
 
     @Test fun pinnedHeadingRowStaysAtTheTopWhenScrolledDown() = runComposeUiTest {
         val d = pinned(view(), false, 60.0, 400.0)
-        val r = TaskGraphGeometry.of(view(), 1.0, false).zoneRect(1, 2)
+        val r = TaskGraphGeometry.of(view(), 1.0, false, 1.0, TaskCardSize.S).zoneRect(1, 2)
         val b = bounds("graph:zone:1")
         assertEquals(r.minY.toFloat() * d, b.top, 1f)
         // It follows the sideways scroll.
@@ -382,7 +382,7 @@ class TaskGraphPageTest {
 
     @Test fun pinnedBandLabelRowStaysAtTheTopWhenScrolledDown() = runComposeUiTest {
         val d = pinned(bandedView(), true, 60.0, 300.0)
-        val g = TaskGraphGeometry.of(bandedView(), 1.0, true)
+        val g = TaskGraphGeometry.of(bandedView(), 1.0, true, 1.0, TaskCardSize.S)
         val r = g.bandLabelRect(bandedView().bands[1])
         val b = bounds("graph:band:low")
         assertEquals(r.minY.toFloat() * d, b.top, 1f)
@@ -392,7 +392,7 @@ class TaskGraphPageTest {
 
     @Test fun pinnedBandLabelColumnStaysAtTheLeftWhenScrolledSideways() = runComposeUiTest {
         val d = pinned(bandedView(), false, 400.0, 30.0)
-        val g = TaskGraphGeometry.of(bandedView(), 1.0, false)
+        val g = TaskGraphGeometry.of(bandedView(), 1.0, false, 1.0, TaskCardSize.S)
         val r = g.bandLabelRect(bandedView().bands[1])
         val b = bounds("graph:band:low")
         assertEquals(r.minX.toFloat() * d, b.left, 1f)
