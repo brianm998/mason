@@ -4,5 +4,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-test "$(grep -c '^#\[cfg(unix)\]' crates/daemon/tests/it/provider_api.rs)" -eq 4
+test "$(grep -c '^#\[cfg(unix)\]' crates/daemon/tests/it/provider_api.rs)" -eq 5
 echo "OK s2053"
