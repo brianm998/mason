@@ -332,6 +332,8 @@ struct State {
     /// Projects whose tasks failed by a refused landing configuration were looked at since the
     /// configuration was last refused (#2852).
     config_swept: HashSet<ProjectId>,
+    /// The base tip at which a freeze's failed fix task was last sent back to landing (#2918).
+    fix_swept: HashMap<(ProjectId, u64), String>,
     /// Since when a project's landing configuration could not be read (git failed).
     unread_since: HashMap<ProjectId, Instant>,
     /// A self-update is waiting for the running batches to finish: no new batch starts and
@@ -2490,6 +2492,48 @@ fn requeue_config_failed(d: &Arc<Daemon>, pid: ProjectId) {
     }
 }
 
+/// Whether a task failed by a batch's "red on the base alone" verdict.
+pub fn failed_on_base_alone(failure: &str) -> bool {
+    failure.contains("red on the base alone")
+}
+
+/// The freeze's fix task, failed by a "red on the base alone" verdict by an earlier build, goes
+/// back to landing once after each change of the base tip (#2918).
+fn requeue_failed_fix(d: &Arc<Daemon>, pid: ProjectId) {
+    let Some(p) = d.project(pid) else { return };
+    let Some(fix) = freeze_fix_of(&d.store, &p.id) else {
+        return;
+    };
+    let Ok(w) = d.world() else { return };
+    let Some(t) = w.tasks.get(&TaskId(fix)) else {
+        return;
+    };
+    if t.state != mason_core::State::Failed || !t.failure.as_deref().is_some_and(failed_on_base_alone)
+    {
+        return;
+    }
+    let Ok(tip) = git::rev_parse(&p.path, &p.base_ref()) else {
+        return;
+    };
+    {
+        let mut g = d.landing.lock();
+        let seen = g.fix_swept.entry((pid, fix)).or_default();
+        if *seen == tip {
+            return;
+        }
+        *seen = tip;
+    }
+    let ask = crate::http::RetryAsk {
+        to: Some("landing".into()),
+        auto: true,
+        ..Default::default()
+    };
+    match crate::http::retry_task(d, fix, ask) {
+        Ok(_) => tracing::info!(task = fix, "the base-fix task is back in landing: the base moved"),
+        Err((code, _)) => tracing::warn!(task = fix, "could not requeue the base-fix task: {code}"),
+    }
+}
+
 /// A finished batch's integration branch is disposable, but the one-shot cleanup after the
 /// batch ignores a momentary git failure (an index.lock in the worktree). Retry it on every
 /// pass: delete `mason/int/<project>/b<id>` for batches whose row is finished. A running
@@ -3313,6 +3357,7 @@ fn form_and_start(
             note_read(d, pid, None, UNREAD_ALERT_AFTER);
             d.landing.clear(pid, "config-refused");
             requeue_config_failed(d, pid);
+            requeue_failed_fix(d, pid);
             c
         }
         Err(ConfigError::Unread(e)) => {
@@ -6069,6 +6114,10 @@ impl Runner {
                                         continue 'outer;
                                     }
                                     Settled::Base(why) => {
+                                        if self.freeze_fix_in(&active).is_some() {
+                                            fix_notes.push(base_fix_not_blamed(&why));
+                                            continue;
+                                        }
                                         self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                         break 'outer Err(why);
                                     }
@@ -6470,6 +6519,10 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
+                                    if self.freeze_fix_in(&active).is_some() {
+                                        fix_notes.push(base_fix_not_blamed(&why));
+                                        continue;
+                                    }
                                     self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     break 'outer Err(why);
                                 }
@@ -6710,6 +6763,7 @@ impl Runner {
                                 || self.ci_infra_now()
                                 || self.forced()
                                 || self.land_now()
+                                || !fix_rung_applies(&vr)
                             {
                                 continue;
                             }
@@ -7185,6 +7239,10 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
+                                    if self.freeze_fix_in(&active).is_some() {
+                                        fix_notes.push(base_fix_not_blamed(&why));
+                                        continue;
+                                    }
                                     self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     break 'outer Err(why);
                                 }
@@ -7954,6 +8012,17 @@ impl Runner {
         }
         match &outcome {
             Ok(()) => {
+                // The freeze's own fix task landed, as already landed too, where nothing reached
+                // `batch_verified`: the freeze it was filed for is over.
+                if let Some(fix) = freeze_fix_of(&d.store, &p.id) {
+                    if all_ids.contains(&fix)
+                        && !parked.iter().any(|x| x.task == fix)
+                        && !deferred.contains(&fix)
+                    {
+                        let _ = d.store.clear_freeze(&p.id);
+                        d.landing.clear(self.pid, "redbase");
+                    }
+                }
                 for id in &all_ids {
                     if delivered.contains(id) || deferred.contains(id) {
                         continue;
@@ -10752,6 +10821,10 @@ impl Runner {
         if green && !reuse_green {
             return None;
         }
+        // While a freeze has a fix task, the fix's batch is judged afresh (#2918).
+        if !red_reusable(freeze_fix_of(&self.d.store, &self.project().id)) && !green {
+            return None;
+        }
         let v: serde_json::Value = serde_json::from_str(&detail).ok()?;
         // An infra-only red proved nothing (decision 2595); rows an older daemon kept are
         // refused too, by the flag or by their notes.
@@ -12610,6 +12683,10 @@ impl Runner {
                             .is_empty()
                     }),
             );
+        }
+        // A suite bound to a host kind cannot be read on another: the reading is unknown.
+        if host_bound_elsewhere(red.failed.iter().chain(ci_jobs.iter())) {
+            return Ok(None);
         }
         self.say(&format!(
             "batch #{batch_id}: checking the failing checks on the base before fix-forward"
@@ -17139,6 +17216,37 @@ mod tests {
         assert_eq!(files, BTreeSet::from(["src/paint.rs".to_string()]));
         assert!(covered_files_of(&map, &["unknown".to_string()]).is_empty());
     }
+}
+
+/// The fix task of the freeze `project` holds, if any.
+fn freeze_fix_of(store: &mason_store::Store, project: &str) -> Option<u64> {
+    store
+        .freezes()
+        .ok()?
+        .into_iter()
+        .find(|f| f.project == project)?
+        .fix_task
+}
+
+/// A batch's red is kept for the same base and heads, except while a freeze names a fix task
+/// (#2918): that task's batch gets a fresh verdict, never a stale "red on the base alone".
+pub fn red_reusable(freeze_fix: Option<u64>) -> bool {
+    freeze_fix.is_none()
+}
+
+/// A failed check that only a Windows host reproduces cannot be read on this host (#2918).
+pub fn host_bound_elsewhere<'a>(names: impl IntoIterator<Item = &'a String>) -> bool {
+    !cfg!(windows) && names.into_iter().any(|n| n.to_lowercase().contains("windows"))
+}
+
+/// The fix rung has a red to repair only when some check failed.
+pub fn fix_rung_applies(vr: &crate::suites::OverRun) -> bool {
+    !vr.green && !vr.failed.is_empty()
+}
+
+/// The note when the batch holds the freeze's fix task: it is judged by its own head.
+fn base_fix_not_blamed(why: &str) -> String {
+    format!("the base-fix task is judged on its own head, not failed for the base's red ({why})")
 }
 
 /// Why a batch red on the base alone failed: the failing checks by name, then the evidence.
