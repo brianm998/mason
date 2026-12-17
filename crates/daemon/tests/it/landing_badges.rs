@@ -131,10 +131,8 @@ fn a_predicted_conflict_shows_on_both_batches() {
         .iter()
         .find(|g| g.tasks.contains(&swift.0))
         .expect("the client-only group");
-    if defn {
-            assert_eq!(client.lane, "clients");
-            assert_eq!(client.lane_text, "client-only");
-        }
+    assert_eq!(client.lane, "clients");
+    assert_eq!(client.lane_text, "client-only");
     }));
     // Leave nothing open for the daemon's shutdown to wait on: end the recorded batch, let the
     // queue land.
