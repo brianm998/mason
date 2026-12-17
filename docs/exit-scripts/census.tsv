@@ -260,7 +260,7 @@ s1456-real.sh	cargo-manifest	-p mason-daemon --test it -- --nocapture landing::r
 s1456.sh	cargo-manifest	-p mason-landing -- plan::tests::the_window plan::tests::the_batch_size plan::tests::a_result_counts ;; -p mason-daemon --test it -- landing::three_tasks_in_two_batches landing::second_batch_stacks_on_running_batch landing::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1457.sh	cargo-manifest	-p mason-core --lib restart:: ;; -p mason-daemon --test it restart_rule::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1460.sh	e2e	-	$root/d/t/0/ci/run-500/job-5001.log ;; never instructions ;; pr-gate-linux-logs ;; FAILED remove red.marker ;; /repos/o/r/actions/artifacts/11/zip	y	n	-	-
-s1462.sh	cargo-manifest	-p mason-daemon --test it a_red_round_runs_the_suite_once_and_records_no_first_phase -- --quiet ;; -p mason-daemon --lib "$t" -- --quiet ;; -p mason-store --test store a_round_phase_row -- --quiet	-	n	n	-	-
+s1462.sh	cargo-manifest	-p mason-daemon --lib "$t" -- --quiet ;; -p mason-store --test store a_round_phase_row -- --quiet	-	n	n	-	-
 s1466.sh	wrapper	-	fn a_symlinked_directory_is_mapped_under_both_names ;; #[cfg(unix)]	n	n	-	-
 s1467.sh	cargo+text	-p "$1" --lib "$2" 2>&1) || { tail -40 <<<"$out" >&2; exit 1; } ;; run mason-daemon landed_tasks_give_the_judge_a_typical_landing_time ;; run mason-daemon a_last_land_run_ends_when_its_task_landed ;; run mason-core a_landing_without_history_gets_the_long_landing_floor	^Summary:  ;; test result: ok. 1 passed	n	n	-	mentions docs/stages; tests MASON_TESTS_ALREADY_RAN; cargo via helper function
 s1468.sh	e2e	-	missing need env:MASON_S1468_SDK ;; ^kotlin here$ ;; ^kotlin node$ ;; ^unit node$ ;; needs_the_port ;; on node studio	y	n	-	sources scripts/lib
@@ -315,7 +315,7 @@ s157.sh	e2e	-	masond stopping: SIGTERM	y	n	-	-
 s1571.sh	cargo+text	-p mason-daemon --test exit_runner_budget -- cargo_call grouped one_cargo_call	^Summary:	n	n	-	mentions docs/stages
 s1572.sh	cargo-manifest	-p mason-daemon --lib a_second_job_with_the_same_error_line -- --quiet ;; -p mason-daemon --lib gradle_dumps_differing_only_in_pids -- --quiet ;; -p mason-core --lib a_job_a_task_landed_for_after_the_red -- --quiet	-	n	n	-	-
 s1574.sh	cargo+text	-p mason-daemon --lib a_step_pick_with_a_lib_filter 2>&1 | tail -5 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
-s1575.sh	e2e	-p mason-daemon --lib a_task_with_no_own_reds_has_no_first_list 2>&1 | tail -3 | grep 'test result: ok' ;; -p mason-daemon --test it a_red_round_runs_the_suite_once_and_records_no_first_phase 2>&1 | tail -3 | grep 'test result:	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1575.sh	e2e	-p mason-daemon --lib a_task_with_no_own_reds_has_no_first_list 2>&1 | tail -3 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1576.sh	text-lint	-	c.network_backoff = vec!\[Duration::from_millis(TEST_NETWORK_BACKOFF_MS); 3\]; ;; network_backoff: \[10, 30, 90\] ;; pre-receive ;; Scratch::new	n	n	-	-
 s1577.sh	cargo-manifest	-p mason-daemon --lib affected:: -- --quiet ;; -p mason-daemon --lib covmap:: -- --quiet	-	n	n	-	-
 s1578.sh	e2e	-	^Summary:  ;; ^mason-workspace-hack =  ;; ^ *Compiling ;; mason-	n	n	-	mentions docs/stages
