@@ -7318,10 +7318,16 @@ impl Runner {
                                     Ok(head) => ("fixed", head.as_str()),
                                     Err(failure) => failure.result(),
                                 };
+                                // A stop by the owner is no failure of the repair: nothing is
+                                // remembered against the red.
                                 crate::fixagent::finish(
                                     &log_dir,
                                     &signature,
-                                    repair.as_ref().err().map(|_| outcome),
+                                    repair
+                                        .as_ref()
+                                        .err()
+                                        .filter(|f| !matches!(f, crate::fixagent::Failure::Stopped(_)))
+                                        .map(|_| outcome),
                                 );
                                 if repair.is_ok() {
                                     fix_attempts += 1;
@@ -13296,9 +13302,20 @@ impl Runner {
             .map_err(Failure::Unrepaired)?
         };
         let began = Instant::now();
+        // The owner abandoning, forcing or pressing Land now ends the repair at once, not when
+        // the rung does.
+        let stop = || -> Option<String> {
+            self.link
+                .abandoned()
+                .map(|why| format!("abandoned by the owner: {why}"))
+                .or_else(|| {
+                    (self.forced() || self.land_now())
+                        .then(|| "stopped by the owner (Force or Land now on a member)".to_string())
+                })
+        };
         self.with_red_evidence(|| {
             let mut mechanical_notes = String::new();
-            let mechanically_edited = mechanical(wt, &commands, began, timeout)?;
+            let mechanically_edited = mechanical(wt, &commands, began, timeout, Some(&stop))?;
             drop(repair_lease);
             if mechanically_edited {
                 remaining(began, timeout)?;
@@ -13355,6 +13372,7 @@ impl Runner {
                 &context,
                 &repairable,
                 remaining(began, timeout)?,
+                Some(&stop),
             )?;
             drop(lease);
             remaining(began, timeout)?;
